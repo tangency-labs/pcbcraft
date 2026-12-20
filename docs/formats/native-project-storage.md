@@ -700,6 +700,9 @@ with a stable UUID, hard limits and preferred routing dimensions. It supports th
 earlier physical fields, including format 18's track/via locks, and requires a
 rule record. Earlier historical headers reject rules.
 See [board-rules.md](../pcb/board-rules.md) for validation, resolution and reset behavior.
+To reuse board limits, net classes and scoped rules without copying the fabrication profile,
+export a [rule set](rule-sets.md). Its [JSON Schema](../schemas/rule-set.schema.json) is
+versioned independently of the saved board format.
 
 Board format `pcbcraft-board/21` adds a `pcbcraft-origin/1` placement origin with a
 stable UUID and one anchor: `board_zero`, `outline_lower_left`, or a `point` with
