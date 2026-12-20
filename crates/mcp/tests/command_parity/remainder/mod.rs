@@ -122,6 +122,7 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [V
         "schematic.draw_wire" => Some("wire_changes"),
         "schematic.place_part" => Some("placed_part"),
         "pcb.add_zone" => Some("zone_id"),
+        "pcb.apply_update" => Some("board_update_result"),
         _ => None,
     };
     if let Some(field) = report {
