@@ -108,6 +108,61 @@ fn where_used_preview_is_read_only_and_does_not_show_stale_rows() {
     h.get_by_label("Instances: 2");
 }
 
+/// Live rows and the saved report below them keep their place relative to the viewport,
+/// even if the expanded pane could fit the entire live list without scrolling.
+#[test]
+fn where_used_keeps_scrolled_rows_across_expand_and_collapse() {
+    use pcbcraft_storage::where_used::{Input, Outcome, Report};
+    let mut h = fixture(1800.);
+    for _ in 0..24 {
+        place(h.state_mut());
+    }
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"scope":"project","type":1,"item":"resistor"})).unwrap();
+    h.run();
+    click(&mut h, "Where used");
+    // Keep the filter bar as a fixed landmark immediately above both viewport sizes.
+    h.state_mut().views.active.library.as_mut().unwrap().uses_filter = "r".into();
+    h.run();
+    h.get_by_label("Search in").scroll_to_me();
+    h.run();
+    let offset = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_label(label).rect().top() - h.get_by_label("Clear filter").rect().bottom();
+    let live = (1..=24).map(|i| format!("R{i} · Schematic only")).find(|label| h.query_by_label(label).is_some() && offset(&h, label) >= 0.).unwrap();
+    assert_ne!(live, "R1 · Schematic only");
+    let before = offset(&h, &live);
+    for action in ["Expand", "Collapse"] {
+        click(&mut h, action);
+        assert!((offset(&h, &live) - before).abs() < 2., "{action}: {live}");
+    }
+
+    let inputs = (0..24)
+        .map(|i| Input {
+            path: format!("/saved/{i}.pc"),
+            outcome: Outcome::Searched {
+                project: i.to_string(),
+                name: format!("Controller {i}"),
+                instance_count: 0,
+                boards: vec![],
+                instances: vec![],
+            },
+        })
+        .collect();
+    let item = Key { kind: Kind::Part, library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    h.state_mut().views.active.library.as_mut().unwrap().saved_where_used =
+        saved_uses::SavedUses::from_report(Report { item, all_revisions: false, incomplete: false, cancelled: false, instance_count: 0, inputs });
+    h.run();
+    let saved = "Controller 23 · 0 instances";
+    h.get_by_label(saved).scroll_to_me();
+    h.run();
+    let before = offset(&h, saved);
+    assert!((0.0..400.).contains(&before));
+    for action in ["Expand", "Collapse"] {
+        click(&mut h, action);
+        assert!((offset(&h, saved) - before).abs() < 2., "{action}: {saved}");
+    }
+}
+
 /// A source selection does not require inventing a live project to reach saved searches.
 #[test]
 fn saved_where_used_is_available_without_an_open_project() {

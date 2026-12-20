@@ -92,6 +92,11 @@ impl Clone for SavedUses {
 }
 
 impl SavedUses {
+    #[cfg(test)]
+    pub(super) fn from_report(report: Report) -> Self {
+        Self(Some(Search::Complete(Ok(Arc::new(report)))))
+    }
+
     pub(super) fn scope_label<'a>(&self, scope: &'a Scope, live: bool) -> &'a str {
         if self.0.is_some() && !scope.last_search.is_empty() {
             &scope.last_search

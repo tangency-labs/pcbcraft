@@ -102,18 +102,26 @@ impl PcbApp {
             let project_matches = self.session.project().is_some_and(|project| project.name().to_lowercase().contains(&filter));
             let rows: Vec<_> = report.instances.iter().filter(|row| project_matches || use_label(row).to_lowercase().contains(&filter)).collect();
             let height = ui.text_style_height(&egui::TextStyle::Body);
-            egui::ScrollArea::vertical()
-                .id_salt("library_where_used_rows")
-                .max_height(if state.uses_expanded { ui.available_height().max(144.) } else { 144. })
-                .show_rows(ui, height, rows.len(), |ui, range| {
-                    for row in &rows[range] {
-                        let mut label = use_label(row);
-                        if report.all_revisions {
-                            label = format!("r{} · {label}", row.definition_revision);
-                        }
-                        ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
+            // Share the preview's scroll offset with saved results. Reserve the same extent
+            // in both modes, but only build labels intersecting the outer viewport.
+            let stride = height + ui.spacing().item_spacing.y;
+            let extent = (stride * rows.len() as f32 - ui.spacing().item_spacing.y).max(0.);
+            let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), extent));
+            let visible = rect.intersect(ui.clip_rect());
+            if visible.is_positive() {
+                let first = ((visible.top() - rect.top()) / stride).floor() as usize;
+                let end = ((visible.bottom() - rect.top()) / stride).ceil() as usize;
+                for (index, row) in rows.iter().enumerate().take(end).skip(first) {
+                    let mut label = use_label(row);
+                    if report.all_revisions {
+                        label = format!("r{} · {label}", row.definition_revision);
                     }
-                });
+                    let origin = rect.min + egui::vec2(0., index as f32 * stride);
+                    let bounds = egui::Rect::from_min_size(origin, egui::vec2(rect.width(), height));
+                    let mut line = ui.new_child(egui::UiBuilder::new().id_salt(("live_use", index)).max_rect(bounds));
+                    line.add(egui::Label::new(&label).truncate()).on_hover_text(label);
+                }
+            }
         }
     }
 
