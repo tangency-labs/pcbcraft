@@ -148,10 +148,11 @@ fn reference_strokes(ctx: &egui::Context, definition: &FootprintDefinition) -> A
 
 /// The silkscreen a placement prints, in local footprint coordinates: the definition's own
 /// `silkscreen` paths, then the `reference` designator strokes. Each path carries the default
-/// board silkscreen stroke; the flag marks the designator strokes.
+/// board silkscreen stroke; the flag marks the designator strokes. Neither source stores an exact
+/// circle or arc, so every path is drawn from its points (`curve: None`).
 fn silkscreen_paths(definition: &FootprintDefinition, reference: &[Vec<Point>]) -> Vec<(Path, bool)> {
     let stroke_nm = pcbcraft_engine::board::silkscreen::Settings::default().stroke_width_nm;
-    let path = |points, closed, reference| (Path { points, closed, stroke_nm, triangles: Vec::new() }, reference);
+    let path = |points, closed, reference| (Path { points, closed, stroke_nm, triangles: Vec::new(), curve: None }, reference);
     let silkscreen = definition.silkscreen.iter().map(|silk| path(silk.points.clone(), silk.closed, false));
     silkscreen.chain(reference.iter().map(|points| path(points.clone(), false, true))).collect()
 }
