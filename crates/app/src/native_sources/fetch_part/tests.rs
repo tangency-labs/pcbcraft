@@ -258,6 +258,7 @@ fn symbol_category_needs_its_own_selected_provider() {
     assert!(rows.iter().any(|row| row.contains("drawing") && row.contains("categories @")));
     let drawing_commit = git::snapshot_details(&manager.registered[2].path).unwrap().commit;
     manager.accept_part(session).unwrap();
+    check_existing_drawing(manager, session, root, &drawing_commit);
     let mut h = place_resistor(app);
     let saved = encode_documents(h.state_mut().session.snapshot().unwrap()).unwrap();
     drop(h);
@@ -276,6 +277,64 @@ fn symbol_category_needs_its_own_selected_provider() {
         let pin = pins.iter().find(|pin| pin["key"] == json!(key)).unwrap();
         assert_eq!(pin["repository"]["commit"], commit);
     }
+}
+
+// A standalone symbol already owns drawing r1. A later part must not silently reuse a
+// different schema at that address, or repin an identical schema to a newer commit.
+fn check_existing_drawing(manager: &mut Sources, original: &Session, root: &Path, commit: &str) {
+    let mut standalone = Session::default();
+    standalone.open_snapshot(original.snapshot().unwrap());
+    run_fetch(manager, &standalone, false);
+    manager.accept_part(&mut standalone).unwrap();
+    let symbol = standalone.libraries().symbol("parts-demo", "resistor", 1).unwrap();
+    let digest = sources::symbol_digest(&symbol).unwrap();
+    standalone
+        .apply(
+            "schematic.place_symbol",
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                "definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":standalone.revision()}),
+        )
+        .unwrap();
+    let saved = encode_documents(standalone.snapshot().unwrap()).unwrap();
+    let repo = root.join("categories");
+    let file = repo.join("native/categories/drawing.json");
+    let text = fs::read_to_string(&file).unwrap();
+    let path = manager.registered[2].path.clone();
+    let selection = git::snapshot_details(&path).unwrap().selection;
+    for conflict in [true, false] {
+        let mut session = Session::default();
+        session.open_snapshot(decode_documents(&saved).unwrap());
+        fs::write(&file, if conflict { text.replace("Resistor", "Different drawing") } else { text.clone() }).unwrap();
+        let new_commit = revision(&repo, Some(commit));
+        assert_ne!(new_commit, commit);
+        let (_, pin) = fetch(&root.join("cache"), selection.clone(), None, &AtomicBool::new(false), |_| {}).unwrap();
+        manager.registered[2].path = format!("git-snapshot:{}", serde_json::to_string(&pin).unwrap());
+        run_fetch(manager, &session, false);
+        manager.accept_part(&mut session).unwrap();
+        let params = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+        let resolved = session.execute("library.resolve_part", &params).unwrap();
+        let before = session.revision();
+        let result = session.apply(
+            "schematic.place_part",
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                "definition_digest":resolved["digest"],"x_nm":25000000,"y_nm":0,"expected_revision":before}),
+        );
+        if conflict {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Category parts-demo/drawing r1"), "{error}");
+            assert_eq!(session.revision(), before);
+            assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+        } else {
+            result.unwrap();
+            let placed = encode_documents(session.snapshot().unwrap()).unwrap();
+            let local: serde_json::Value = serde_json::from_slice(&placed["library/project-items.json"]).unwrap();
+            let pins = local["git_pins"].as_array().unwrap();
+            let drawing = pins.iter().find(|pin| pin["key"]["id"] == "drawing").unwrap();
+            assert_eq!(drawing["repository"]["commit"], commit);
+            assert_eq!(encode_documents(decode_documents(&placed).unwrap()).unwrap(), placed);
+        }
+    }
+    manager.registered[2].path = path;
 }
 
 #[test]

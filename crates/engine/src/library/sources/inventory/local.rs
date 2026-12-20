@@ -117,7 +117,13 @@ impl Catalog {
             let existing = inventory.item(&key).or_else(|| prior.as_ref()?.item(&key)).and_then(Item::category);
             let unchanged =
                 before.and_then(|p| p.components.get(&component.ordinal)).is_some_and(|old| old.definition.category == component.definition.category);
-            let Some(category) = existing.or_else(|| (acquire && !unchanged).then(|| self.category(reference).ok()).flatten()) else { continue };
+            let supplied = if acquire && !unchanged { self.category(reference).ok() } else { None };
+            if let (Some(pinned), Some(incoming)) = (&existing, &supplied)
+                && pinned != incoming
+            {
+                return Err(format!("Conflicting project definition for {}.", key.describe()));
+            }
+            let Some(category) = existing.or(supplied) else { continue };
             if binding.validate_category(&category).is_ok() && inventory.insert(Definition::Category(category.clone()), component.reference()).is_ok()
             {
                 categories.insert(key, category);
