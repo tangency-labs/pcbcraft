@@ -503,7 +503,10 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
-undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md).
+undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
+and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
+against the declared net voltages. Parts it cannot compare are listed as not checked.
+**Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
 or hierarchical label. For a component pin it also selects the symbol. The row summarizes
@@ -1375,7 +1378,8 @@ bounded objects, such as a missing outline, centers its marker instead. Split an
 detached views of the same board keep their cameras; schematic views still reveal the
 linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
 the objects the view's selection filters allow, while framing covers them all. It never
-changes the project, its revision or Undo history. Each row is a live target named
+changes the project, its revision or Undo history. **Waive…** below a focused finding
+[accepts it with a reason](pcb/waivers.md), so it no longer counts. Each row is a live target named
 `board_drc:{view}:finding:{index}`, where `index` is the finding's position in the
 whole report, counted from 0, so the same name means the same finding on every page. The
 card identifies the checked revision and the status bar summarizes its findings.

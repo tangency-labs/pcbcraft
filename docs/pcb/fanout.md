@@ -2,8 +2,16 @@
 
 `pcb.fanout_pads` connects surface pads to their inner-layer planes. For each
 pad it adds one straight stub on the pad's layer, from the pad centre to a new
-through via, in one Undo step. It is a shared command, available in headless
-and live MCP; there is no canvas tool yet.
+through via, in one Undo step. PCB Layout and live and headless MCP use the
+same command.
+
+In PCB Layout, select pads or one footprint, right-click the canvas and choose
+**Fan out to planes**. The dry run shows the proposed stubs and vias on the
+board and lists the pads it could not connect. Move the dialog aside to see
+the copper. **Cancel** discards the preview. **Apply** validates the proposal
+again and adds the proposed copper only if the board and proposal still match.
+Refill and check connectivity afterwards: placement checks zone outlines,
+not filled islands.
 
 In the live editor the command runs in the background copper-edit job. It plans
 one candidate via spot per work unit, so cancelling a long request stops between
@@ -80,6 +88,10 @@ After planning, the edit goes through the same contact and net-class checks as
 `execute` returns `revision` and `fanout`, even with project inspection
 disabled:
 
+- `proposal_hash`: the SHA-256 digest shown in the canvas review. It covers the
+  board ID, all-or-nothing policy, ordered placements without created IDs, and
+  refused pad addresses, net IDs and reasons. It excludes transient obstacle
+  IDs, so the same proposal has the same digest on preview and apply.
 - `fanned`: one row per pad with its `pad`, `net`, `net_id`, `direction`,
   `via` (`at`, `diameter_nm`, `drill_nm`) and `stub` (`layer`, `start`, `end`,
   `width_nm`). When the edit is applied, each row also has `via_id` and

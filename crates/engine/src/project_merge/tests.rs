@@ -407,10 +407,12 @@ fn add_zone(session: &mut Session, every_layer: bool, x_nm: i64) -> uuid::Uuid {
     };
     let points = [[0, 0], [4_000_000, 0], [4_000_000, 4_000_000], [0, 4_000_000]].map(|[x, y]| json!({"x_nm":x + x_nm,"y_nm":y}));
     let target = json!({"kind":"derived","anchor":anchor});
+    // Options of its own, as a new zone without them gets a minimum width and the format for that.
+    let options = json!(crate::board::zones::Options::default());
     let zone = if every_layer {
-        json!({"layers":copper,"points":points,"target":target})
+        json!({"layers":copper,"points":points,"target":target,"options":options})
     } else {
-        json!({"layer":copper[0],"points":points,"target":target})
+        json!({"layer":copper[0],"points":points,"target":target,"options":options})
     };
     apply(session, crate::board::zones::ADD_ZONE, zone);
     session.project().unwrap().board.zones.iter().find(|zone| !before.contains(&zone.id)).unwrap().id
