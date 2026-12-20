@@ -150,7 +150,9 @@ fn a_rule_set_round_trips_into_an_empty_project_as_one_undo_step() {
     let review = import(&mut second, &document, json!({}));
     assert_eq!(second.revision(), revision + 1);
     assert_eq!(rows(&review, "added").len(), 5, "{review}");
-    assert_eq!(review["rows"].as_array().unwrap().len(), 5);
+    // The only limit looser than the built-in default is listed on its own.
+    assert_eq!(rows(&review, "changed"), [(json!("clearance_nm"), json!(200_000), json!(150_000))]);
+    assert_eq!(review["rows"].as_array().unwrap().len(), 6);
     assert_eq!(review["mapping"]["board"]["project"], json!(board(&second)));
 
     let mut expected = with(&document, "/source_board", json!(board(&second)));
@@ -513,4 +515,29 @@ fn rule_sets_need_a_board() {
     session.apply("project.new", &json!({})).unwrap();
     assert!(!session.available(EXPORT));
     assert!(matches!(session.execute(EXPORT, &json!({})), Err(CommandError::Unavailable(_))));
+}
+
+/// The edit's own checks count in the preview. Stored teardrops refuse new board limits, so the
+/// preview gives that reason and no acceptance, and the import changes nothing.
+#[test]
+fn what_the_edit_refuses_is_refused_in_the_preview() {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED};
+    let mut session = routed_fixture();
+    let layer = crate::board::track::tests::copper_layers(&session)[0];
+    let (via, end) = (json!({"x_nm":0,"y_nm":20_000_000}), json!({"x_nm":1_000_000,"y_nm":20_000_000}));
+    edit(&mut session, crate::ADD_VIA, json!({"at":via,"via_diameter_nm":500_000,"via_drill_nm":300_000})).unwrap();
+    edit(&mut session, crate::ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[via,end]})).unwrap();
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+    let record = Record { id: Uuid::from_u128(7), via: view.vias()[0].id, track: view.tracks()[0].id, parameters };
+    let params = json!({"board":board(&session),"edits":{"add":[record],"remove":[]}});
+    edit(&mut session, EDIT_TEARDROPS, params).unwrap();
+
+    let mut other = empty();
+    set_board(&mut other, Values { clearance_nm: 250_000, ..Values::default() }, json!({}));
+    let document = export(&mut other);
+    let review = refused(&mut session, &document, json!({}));
+    assert_eq!(review["errors"], json!([UNSUPPORTED]));
+    assert_eq!(review["unresolved"], json!([]));
 }

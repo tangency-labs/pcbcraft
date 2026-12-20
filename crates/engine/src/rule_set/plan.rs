@@ -97,11 +97,9 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    /// Every reason the import is refused, or `None` when it can run.
-    pub fn refusal(&self) -> Option<String> {
-        let reasons: Vec<&str> =
-            self.unresolved.iter().map(|unresolved| unresolved.message.as_str()).chain(self.errors.iter().map(String::as_str)).collect();
-        (!reasons.is_empty()).then(|| reasons.join(" "))
+    /// Whether anything stops the import.
+    pub fn refused(&self) -> bool {
+        !self.unresolved.is_empty() || !self.errors.is_empty()
     }
 }
 

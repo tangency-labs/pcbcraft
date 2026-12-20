@@ -6,7 +6,7 @@
 
 use super::{BoardRules, ClassRules, ScopedRule};
 use crate::{
-    board::rules::{HOLE_FIELDS, MASK_FIELDS, ParallelRun, Settings},
+    board::rules::{HOLE_FIELDS, MASK_FIELDS, ParallelRun, Settings, Values},
     design_rules::Rule,
     net_classes::{Definition, Property},
 };
@@ -114,10 +114,20 @@ impl Recorder<'_> {
 }
 
 /// Combine the board's rules with the file's. A board without saved rules takes all of the file's,
-/// because the built-in defaults it used so far are not limits anyone chose.
+/// because the built-in defaults it used so far are not limits anyone chose. Each limit that gets
+/// looser than its default is still listed on its own.
 pub(super) fn board(mut record: Recorder, current: Option<&Settings>, file: &BoardRules) -> BoardRules {
     let Some(current) = current else {
         record.push(Change::Added, None, Value::Null, json!(file), Some("The board used the built-in defaults.".into()));
+        let defaults = Values::default();
+        for property in Property::ALL.into_iter().filter(|property| !property.is_preference()) {
+            let (before, after) = (property.value(&defaults), property.value(&file.values));
+            let looser = if property.is_maximum() { after > before } else { after < before };
+            if looser {
+                let reason = Some("Looser than the built-in default.".into());
+                record.push(Change::Changed, Some(property.as_str()), json!(before), json!(after), reason);
+            }
+        }
         return file.clone();
     };
     let mut values = file.values;

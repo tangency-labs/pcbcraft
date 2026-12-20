@@ -122,7 +122,8 @@ By default, the import keeps a limit that the file would make less strict:
 
 This covers the board's saved rules and the limits of a class the project already has, with its
 spacing to other classes. A board that still uses the built-in defaults has no limits of its own to
-keep. Preferred sizes and thermal settings are not limits and take the file's value. Scoped design
+keep, so it takes the file's. The preview then lists each limit that gets looser than its default as
+`changed`, next to the `added` board rules. Preferred sizes and thermal settings are not limits and take the file's value. Scoped design
 rules take it too, since routing and checks do not read them yet.
 
 The preview lists each such limit as `kept`. Set `apply_looser_limits` to take the file's values. If
@@ -153,7 +154,7 @@ Read-only sessions can export and preview.
 | `mapping` | What each ID in the file stands for: `name`, `file`, `project`, and `by`, which is `board`, `id`, `name` or `added` |
 | `rows` | Each difference: `section`, `name`, `id`, `change` (`added`, `changed`, `removed` or `kept`), `field`, `before`, `after` and `reason`. `field` is null when the row is about the whole record |
 | `unresolved` | Classes and references without a match: `section`, `name`, `field`, `reference` and `message` |
-| `errors` | Why the combined rules cannot be used |
+| `errors` | Why the combined rules cannot be used, or why the project refuses the edit, such as a size limit or stored teardrops |
 | `acceptance` | The code `rules.import_set` needs, or null when the import would be refused |
 
 The acceptance code fits only this document, these options and this state of the project. After any

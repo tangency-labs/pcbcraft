@@ -64,7 +64,13 @@ fn rules_move_to_another_project() {
 
     let preview = run(dir.path(), &["rules", "preview", "target.pc", "rules.json"]);
     assert!(preview.status.success(), "{}", text(&preview.stderr));
-    assert!(text(&preview.stdout).contains("added: net class \"Power\""), "{}", text(&preview.stdout));
+    let listed = text(&preview.stdout);
+    assert!(listed.contains("added: net class \"Power\"\n  rules.clearance_nm: 300000\n"), "{listed}");
+    assert!(
+        listed.contains("added: board (The board used the built-in defaults.)\n") && listed.contains("  values.clearance_nm: 250000\n"),
+        "{listed}"
+    );
+    assert!(!listed.contains("Looser"), "{listed}");
 
     for output in ["ruled.pc", "ruled"] {
         let import = run(dir.path(), &["rules", "import", "target.pc", "rules.json", output]);
@@ -96,6 +102,32 @@ fn a_looser_limit_needs_the_option() {
         let board = saved.board_view(saved.board_target().unwrap()).unwrap();
         assert_eq!(board.effective_rules().values.clearance_nm, clearance_nm);
     }
+}
+
+/// A board on the built-in defaults takes the file's limits, and the looser ones are called out.
+#[test]
+fn limits_looser_than_the_defaults_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    save(&project(Some(150_000)), &dir.path().join("source.pc"));
+    save(&project(None), &dir.path().join("target.pc"));
+    assert!(run(dir.path(), &["rules", "export", "source.pc", "rules.json"]).status.success());
+    let preview = run(dir.path(), &["rules", "preview", "target.pc", "rules.json"]);
+    assert!(preview.status.success(), "{}", text(&preview.stderr));
+    let looser: Vec<_> = text(&preview.stdout).lines().filter(|line| line.contains("Looser")).collect();
+    assert_eq!(looser, ["changed: board, clearance_nm: 200000 -> 150000 (Looser than the built-in default.)"]);
+}
+
+/// Text quoted from a bad file can't control the terminal.
+#[test]
+fn a_bad_file_is_quoted_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    save(&project(None), &dir.path().join("target.pc"));
+    let document = json!({"format":"\u{1b}[2Jother","name":"Rules","source_board":"00000000-0000-0000-0000-000000000001"});
+    fs::write(dir.path().join("rules.json"), document.to_string()).unwrap();
+    let preview = run(dir.path(), &["rules", "preview", "target.pc", "rules.json"]);
+    assert_eq!(preview.status.code(), Some(1));
+    let message = text(&preview.stderr);
+    assert!(message.contains("\\u{1b}[2Jother") && !message.contains('\u{1b}'), "{message}");
 }
 
 /// A refused import lists why, writes nothing and exits with 3. A bad file and unknown options

@@ -6273,7 +6273,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: rule_set::IMPORT,
         title: "Import Rule Set",
-        summary: "Apply a previewed rule set in one undo step. Give the preview's document, options and acceptance digest. Limits the document would loosen are kept unless apply_looser_limits is on.",
+        summary: "Apply a previewed rule set in one undo step. Give the preview's document, options and acceptance digest. Limits of the board and of classes the project already has are kept where the document would loosen them, unless apply_looser_limits is on. Scoped rules take the document's values.",
         params: &[
             BOARD,
             EXPECTED_REVISION,

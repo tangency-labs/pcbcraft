@@ -70,9 +70,7 @@ fn export(project: &Path, output: &Path) -> Result<(), String> {
 /// can be imported. The input project is never changed.
 fn compare(project: &Path, rules: &Path, output: Option<&Path>, mut params: Value) -> Result<bool, String> {
     let (snapshot, folder): (_, Option<PathBuf>) = merge::open(project)?;
-    if let Some(output) = output {
-        merge::outside_folders(output, [(project, folder)])?;
-    }
+    let destination = output.map(|output| merge::outside_folders(output, [(project, folder)])).transpose()?;
     let document = read(rules).map_err(|error| format!("could not read {}: {error}", rules.display()))?;
     params["document"] = serde_json::to_value(document).map_err(|error| error.to_string())?;
     let mut session = Session::default();
@@ -82,25 +80,56 @@ fn compare(project: &Path, rules: &Path, output: Option<&Path>, mut params: Valu
     if review["acceptance"].is_null() {
         return Ok(false);
     }
-    if let Some(output) = output {
+    if let (Some(output), Some(destination)) = (output, destination) {
         params["acceptance"] = review["acceptance"].clone();
         params["expected_revision"] = review["revision"].clone();
         session.apply(IMPORT, &params).map_err(|error| error.to_string())?;
-        merge::create(session.snapshot().ok_or("no project is open")?, output)?;
+        merge::create(session.snapshot().ok_or("no project is open")?, &destination)?;
         print(&format!("Project with the rules written to {}\n", output.display()))?;
     }
     Ok(true)
 }
 
-/// Read a rule set file, without reading more than it may hold.
+/// Read a rule set file, without reading more than it may hold. The message about a bad file can
+/// quote it, so control characters are escaped before they reach a terminal.
 fn read(path: &Path) -> Result<RuleSet, String> {
     let mut bytes = Vec::new();
     let limit = u64::try_from(MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
     File::open(path).and_then(|file| file.take(limit).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
-    RuleSet::decode(&bytes)
+    RuleSet::decode(&bytes).map_err(|error| {
+        error.chars().fold(String::with_capacity(error.len()), |mut text, letter| {
+            if letter.is_control() {
+                text.extend(letter.escape_default());
+            } else {
+                text.push(letter);
+            }
+            text
+        })
+    })
 }
 
-/// The preview as text: one line for each difference, then what stops the import.
+/// Add the values of a whole record below its row, one line for each field. Nested fields are
+/// joined with dots; lists stay on one line.
+fn list_values(text: &mut String, path: &str, value: &Value) {
+    match value {
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                match path {
+                    // The row names the record already, and shows IDs only where they differ.
+                    "" if matches!(field.as_str(), "id" | "name") => {}
+                    "" => list_values(text, field, value),
+                    _ => list_values(text, &format!("{path}.{field}"), value),
+                }
+            }
+        }
+        _ => {
+            let _ = writeln!(text, "  {path}: {value}");
+        }
+    }
+}
+
+/// The preview as text: each difference, with all values of an added or removed record, then what
+/// stops the import.
 fn describe(review: &Value) -> String {
     let mut text = String::new();
     let rows = review["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -125,6 +154,9 @@ fn describe(review: &Value) -> String {
             let _ = write!(text, " ({reason})");
         }
         text.push('\n');
+        if row["field"].is_null() {
+            list_values(&mut text, "", if row["after"].is_null() { &row["before"] } else { &row["after"] });
+        }
     }
     let unresolved = review["unresolved"].as_array().into_iter().flatten().filter_map(|entry| entry["message"].as_str());
     let errors = review["errors"].as_array().into_iter().flatten().filter_map(Value::as_str);
