@@ -657,9 +657,26 @@ two-pin part is cut between them, as placing the part on the wire does, so the p
 shorted. This holds when one of its pins is already joined to another part's pin at the same
 point: that join stays, and the wire connects through it. Drawing through two unjoined pins
 stacked at one point is refused, as dropping a wire end there is. A pin under a power symbol or a named label
-already connects through that name, so the drawn wire is not split there. Pin ends that merely touch stay apart until
-joined; a zero-length wire joins them, as KiCad import does, and moving a part away with
-**disconnect** removes that contact.
+already connects through that name, so the drawn wire is not split there.
+
+Placing, moving, rotating, mirroring or pasting a part, or giving it a new position in its properties, so that a pin lands exactly on another part's pin
+connects the two, in the same undo step. The join is the zero-length wire that **Draw Wire** makes
+between touching pins. Moving the part away draws it out into a wire, and moving it away with
+**disconnect** removes it. While you place, paste or drag a part, a ring marks each pin that will connect.
+
+If the edit would join two nets, a dialog lists every pair, and you choose **Join Nets** or
+**Cancel**, which leaves the sheet as it was. While you drag, those pins are ringed in red with the nets beside them. A net counts
+here when it has a name, or a pin with a wire or another part's pin on it; a loose unnamed wire
+connects without asking. The edit is refused at a no-connect marker, and on a stack of pins that
+are not connected to each other yet. Parts that are moved together keep the connections between
+them as they are, and opening a project never connects pins that were left apart.
+
+The commands refuse such a join with `invalid_params`. The error's `details.merges` lists each pair
+in `nets`, with the `pin`, `part` and point `at` where they meet. To accept it, repeat the command
+at the same `expected_revision` with `join_nets: true`. `connect_pins: false` leaves touching pins
+unconnected; pins that land on wires still connect. A paste connects only pins, and leaves wires
+under them alone.
+
 Moving a whole wire onto a part also connects an exactly touching endpoint to its pin.
 `schematic.draw_wire` with both ends at one point and no bends joins two touching pins, or a
 pin and the wire end or wire point under it, and reports when they are already connected.
@@ -741,12 +758,37 @@ and saved arrangements keep them in local application settings. The card's
 chevron collapses it to its header; **View → Selection filters** hides or shows the
 card while retaining its settings.
 
-Selection filters, Layers and Properties have draggable titles and a **…** position
+Net Inspector, Comments and the PCB Pour Inspector each have their own panel.
+Opening one leaves Properties and the other inspectors in place. Use **×** in
+the header to close a panel, even when folded. **View → Panels** reopens Browser,
+Properties, Selection filters, Nets and Comments, plus Layers and Pours in PCB
+Layout. The chevron folds the panel while leaving its header visible.
+
+Drag the edge facing the canvas to change the width of Browser or a docked
+inspector. When floating, these panels also have a bottom edge for changing
+their height.
+
+Browser, the inspectors, Selection filters, Layers and Properties have draggable titles and a **…** position
 menu with **Float**, **Dock left** and **Dock right**. Drag a title away from its
 edge to float the card, or release near either edge to dock it; **Esc** restores
 the position from before the drag. Cards docked on the same edge stack beneath
-one another, with Browser above left-docked cards. Positions belong to the view,
+one another. Drag a title between two panels and release when the blue line
+marks the gap where the panel should go. Short cards use the space their
+content needs, and taller cards share the rest. Collapse a card with its chevron
+to give the others more room. Positions belong to the view,
 survive split and detached layouts, and are kept in local project arrangements.
+Drag a panel by its title until the blue line marks the desired position in the column.
+Selection filters sits just below the preceding panel on its edge. When you release
+a floating panel near another, their edges align. If they overlap, the panel you moved
+settles in the nearest clear space available. Hold **Shift** when releasing to keep
+the exact placement, including overlap, and bypass edge docking.
+
+Floating panels leave the canvas heading, count and zoom toolbar in place.
+Fit still accounts for floating panels when framing the design.
+
+PCBcraft imports arrangements from earlier versions on first use and saves a separate
+copy. If you switch back to an older version, it keeps its original layouts. Later
+changes in either version stay with that version.
 **Preferences → Appearance → Panel style** chooses whether the ribbon, Browser
 and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
@@ -933,11 +975,11 @@ and editor shortcuts still work for the active pane. Browsing never changes the
 project, and the canvas keeps its full size. **Fit** keeps the drawing clear of
 the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspector,
 opens the Parts Catalog, and fits the view. The Net Inspector is also a
-collapsible card of tree rows; click its title to fold it. It has expandable named nets, their
+collapsible card of tree rows. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
-pins; inspecting them does not change the project. In PCB Layout it takes the place
-of Properties and lists the board's nets instead, each with an eye that hides or
-shows that net's airwires in the view; see
+pins without changing the project. In PCB Layout the Net Inspector lists the
+board's nets alongside Properties. Each eye hides or shows that net's airwires
+in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
 **Place ⌄**, opens a menu of the same actions.
 
@@ -1599,6 +1641,11 @@ pins, while visible pads and routed copper on the PCB brighten in their layer co
 With **Follow selection** enabled, the receiving pane brings an off-screen
 net into view in the chosen direction. Zoom, keyboard focus and edit selection
 stay with their panes. **Highlight only** leaves both cameras in place.
+
+To see where the route changes layers, open the
+[3D Net Inspector](pcb/board-3d-view.md#net-inspector-and-opacity).
+It highlights the same net in gold and lets you adjust the opacity of
+individual layers. The **Components** control adjusts all models together.
 
 If a schematic wiring change leaves the board with a different accepted connection,
 the source stays highlighted and the status bar indicates that the counterpart is

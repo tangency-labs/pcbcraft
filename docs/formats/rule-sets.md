@@ -1,9 +1,21 @@
 # Rule sets
 
-A rule set is one JSON file (`pcbcraft-rule-set/1`) with the rules of a board: its limits, the net
+A rule set is one JSON file with the rules of a board: its limits, the net
 classes and the scoped design rules. Export it from one project and import it into another, or keep
 it as a company standard. Export and import are available on the command line and
 [through MCP](../mcp.md); there is no window for them yet.
+
+Export uses `pcbcraft-rule-set/3` if any rule has `scope.nets`, whether or not the file also
+has drill or slot limits. Without net scopes, export uses `pcbcraft-rule-set/2` when
+`board.values` has a non-default minimum or maximum
+for a plated or non-plated drill diameter or slot width, or a net class sets a plated drill or
+slot limit (even a zero minimum). Otherwise export uses `pcbcraft-rule-set/1`. Via limits and
+hole spacing alone do not require `/2`. Reset the board limits to their defaults (0 and 100 mm)
+and remove the class overrides and net scopes to export `/1` again.
+
+On import the tag must match the contents. Omit the eight board drill and slot fields when
+all are at their defaults. A `/1` file cannot include even a default-valued one. A `/2` file
+must contain a non-default board limit or a class override for these openings.
 
 ## Reuse rules on another project
 
@@ -45,7 +57,7 @@ changes nothing and adds no Undo step.
   "name": "Four-layer defaults",
   "source_board": "<board ID>",
   "board": {
-    "values": {"clearance_nm": 150000, "min_track_width_nm": 120000, "…": "all 11 fields"},
+    "values": {"clearance_nm": 150000, "min_track_width_nm": 120000, "…": "all 11 base fields"},
     "hole_spacing": {"hole_to_hole_nm": 250000},
     "solder_mask": {"min_mask_sliver_nm": 100000},
     "parallel_runs": [
@@ -82,6 +94,11 @@ changes nothing and adds no Undo step.
 | `net_classes` | The [net classes](net-classes.md), with the fields `net_classes.create` takes |
 | `scoped_rules` | The [design rules](../pcb/design-rules.md), with the fields `rules.create` takes |
 
+Readers that only support `/1` or `/2` cannot import `/3` files. Net IDs are kept exactly,
+not mapped by name. If any ID
+is missing or inactive in the destination, preview lists it under `unresolved` with the rule name
+and `scope.nets`, and import is refused without changing the project.
+
 `board`, `net_classes` and `scoped_rules` are optional. A missing section says nothing about its
 rules, and an import leaves that part of the project alone. An empty list says there are none. A
 board without rules of its own is exported without `board`. A `board` section is complete: leaving
@@ -89,6 +106,12 @@ out `hole_spacing`, for example, means the board has no such limit.
 
 Lengths are whole nanometres. The values are checked as the commands above check them. A file over
 1 MiB, repeated keys, unknown fields, unknown scope terms and other format versions are refused.
+
+The standalone [JSON Schema](../schemas/rule-set.schema.json) covers `/1` and `/2` only, not `/3`. The reader
+also checks what a schema cannot: IDs that repeat, limits that contradict each other, the size, and
+that numbers are written without a decimal point (`150000`, not `150000.0`).
+It covers both formats. Readers that only support `pcbcraft-rule-set/1` refuse `/2` files. IDs are
+lowercase with hyphens in the schema, as the program writes them.
 
 The file does not have:
 
@@ -118,25 +141,39 @@ By default, the import keeps a limit that the file would make less strict:
   sliver;
 - a maximum the file raises, such as the largest via drill;
 - a parallel run limit, unless the file has one for the same or more nets with at least the same
-  gap and at most the same length.
+  gap and at most the same length;
+- a [design rule](../pcb/design-rules.md), where the file has a looser value, leaves out some of the
+  boards, net classes or nets it applies to, switches off one of its checks, or changes its kind.
+  The rest of the file's version is taken, except when the kind differs: then the whole rule stays.
 
-This covers the board's saved rules and the limits of a class the project already has, with its
-spacing to other classes. A board that still uses the built-in defaults has no limits of its own to
-keep, so it takes the file's. The preview then lists each limit that gets looser than its default as
-`changed`, next to the `added` board rules. Preferred sizes and thermal settings are not limits and take the file's value. Scoped design
-rules take it too, since routing and checks do not read them yet; the preview says when that loosens
-a rule of the project.
+For each scope term, an omitted list covers every ID. Changing nets A and B to A alone, or adding
+an A-only filter where there was none, keeps the original scope unless `apply_looser_limits` is on.
+The preview explains the loss of coverage in either case. The reverse changes widen coverage and
+need no override.
 
-The preview lists each such limit as `kept`. Set `apply_looser_limits` to take the file's values. If
+This covers the board's saved rules, the limits of a class the project already has, with its
+spacing to other classes, and the design rules the project already has. A board that still uses the
+built-in defaults has no limits of its own to keep, so it takes the file's. The preview then lists
+each limit that gets looser than its default as `changed`, next to the `added` board rules.
+Preferred sizes, thermal settings and design rules with both checks off are not limits and take the
+file's value.
+
+Each design rule is compared with its own earlier version. The import does not work out which rule
+wins for each object, so a new priority, a wider scope or an added rule can still give some objects
+a looser limit. Those are listed as `changed` or `added`.
+
+The preview lists each such limit as `kept`. Set `apply_looser_limits` to take the file's values;
+they are then listed as `changed` or `removed`, and `reason` says what gets looser. If
 a kept limit contradicts another value of the file, such as a preferred width below the kept minimum,
 the import is refused with the reason.
 
 ## Remove what the file does not have
 
 Classes and design rules that only the project has stay. Set `remove_missing` to remove them, in the
-sections the file has. A class that still has nets, or that a remaining rule, class or parallel run
-limit names, is never removed: the import is refused, and the message names the class and what uses
-it. Parallel run limits do not depend on this option.
+sections the file has. A design rule that limits something is listed as `kept` and stays, unless
+`apply_looser_limits` is set too. A class that still has nets, or that a remaining rule, class or
+parallel run limit names, is never removed: the import is refused, and the message names the class
+and what uses it. Parallel run limits do not depend on this option.
 
 ## Commands
 

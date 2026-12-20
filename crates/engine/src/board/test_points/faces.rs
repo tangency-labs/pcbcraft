@@ -58,10 +58,12 @@ impl<'a> BoardView<'a> {
         faces
     }
 
-    /// The faces on which a probe can reach `via`. Its pad spans every copper layer, so only its
-    /// protection decides; a via without a protection value is covered on both faces.
+    /// The faces on which a probe can reach `via`. A blind or buried via has
+    /// copper on the faces its span reaches. Its protection decides whether the mask is open there;
+    /// a via without a protection value is covered on both faces.
     pub fn via_probe_faces(self, via: &Via) -> ProbeFaces {
-        let open = |bottom| self.via_protection(via).is_some_and(|protection| protection.opens_mask(bottom));
-        ProbeFaces { copper: [true; 2], open: [open(false), open(true)] }
+        let copper = [false, true].map(|bottom| self.via_on_face(via, bottom));
+        let open = |bottom: bool| copper[usize::from(bottom)] && self.via_protection(via).is_some_and(|protection| protection.opens_mask(bottom));
+        ProbeFaces { copper, open: [open(false), open(true)] }
     }
 }

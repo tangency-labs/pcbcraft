@@ -342,6 +342,11 @@ impl<'a> BoardView<'a> {
     pub fn require_no_teardrops(self) -> Result<(), String> {
         if self.teardrops().is_empty() { Ok(()) } else { Err(super::teardrop::UNSUPPORTED.into()) }
     }
+    /// Refuse `operation` on a board with blind or buried vias, where it only knows through vias.
+    /// The message names the first such via.
+    pub fn require_through_vias(self, operation: &str) -> Result<(), String> {
+        super::via_span::require_through(self.vias(), operation)
+    }
 }
 impl Session {
     /// Replace exact records atomically after catalog, board and revision checks. A dry run

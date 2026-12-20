@@ -66,9 +66,31 @@ struct Accepted {
     diagnostics: Option<Vec<Problem>>,
 }
 
+/// The longest request a worker reads, in bytes of JSON. The sender checks it too, because the
+/// worker's refusal can't name its source and would be taken for a foreign response.
+const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller limit for tests, which need no huge project to pass it.
+    pub(in crate::board) static TEST_REQUEST_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_REQUEST_BYTES) };
+}
+
+/// Refuse a request that a worker would not read, on either side of the exchange.
+fn check_request_size(request: &str) -> Result<(), String> {
+    #[cfg(test)]
+    let limit = TEST_REQUEST_LIMIT.get();
+    #[cfg(not(test))]
+    let limit = MAX_REQUEST_BYTES;
+    if request.len() > limit { Err("Fill worker request exceeds its bound.".into()) } else { Ok(()) }
+}
+
 impl FillJob {
     /// Capture one source bundle for an isolated browser worker. This occurs once per started
     /// committed-source job, never once per pointer sample or queued/coalesced replacement.
+    ///
+    /// # Errors
+    /// An obsolete source, or one that can't be encoded or is too large for a worker.
     pub fn worker_request(&mut self) -> Result<String, String> {
         self.worker_request_with_diagnostics(None)
     }
@@ -84,13 +106,25 @@ impl FillJob {
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         let source = digest(self.source.target, &documents, diagnostics)?;
         self.worker_hash = Some(source.clone());
-        serde_json::to_string(&Request { version: 1, target: self.source.target, documents, source, diagnostics }).map_err(|e| e.to_string())
+        let request =
+            serde_json::to_string(&Request { version: 1, target: self.source.target, documents, source, diagnostics }).map_err(|e| e.to_string())?;
+        check_request_size(&request)?;
+        Ok(request)
     }
 
     /// Validate the addressed response before publication and return the captured slot's
     /// canonical result, which may already have been published. The host still checks live authority.
     pub fn accept_worker_response(&mut self, response: &str) -> Result<Option<Arc<Fill>>, String> {
         self.accept_response(response, false)?.fill.map(Some)
+    }
+
+    /// [`Self::accept_worker_response`] for a job that only needs the copper in some cases: a
+    /// refused calculation is the inner error, which the job reports if it needs the fill.
+    ///
+    /// # Errors
+    /// A malformed, foreign, obsolete or canceled response.
+    pub(in crate::board) fn accept_worker_fill(&mut self, response: &str) -> Result<Result<Arc<Fill>, String>, String> {
+        Ok(self.accept_response(response, false)?.fill)
     }
 
     /// Return canonical geometry with diagnostics for that same material, or unavailable-zone
@@ -164,9 +198,7 @@ pub fn execute(request: &str) -> String {
 /// Execute a worker request, notifying its host after each complete zone evaluation.
 pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String {
     let mut run = || -> Result<Response, String> {
-        if request.len() > 128 * 1024 * 1024 {
-            return Err("Fill worker request exceeds its bound.".into());
-        }
+        check_request_size(request)?;
         let request: Request = serde_json::from_str(request).map_err(|e| e.to_string())?;
         if request.version != 1 || digest(request.target, &request.documents, request.diagnostics)? != request.source {
             return Err("Incompatible fill worker source.".into());
