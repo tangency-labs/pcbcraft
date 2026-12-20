@@ -677,6 +677,10 @@ smallest track, drill, annular ring and clearance with their location and
 objects. `format` (`csv` or `json`) adds the report as file text; see
 [Board statistics](pcb/board-statistics.md).
 
+`pcb.board_mass` estimates the mass of the bare board, its parts and the
+assembled board for Base or one assembly variant. Parts without a mass are
+listed and mark the total incomplete; see [Board mass](pcb/board-mass.md).
+
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
 from the stackup. Given `from` and `to` pads of the net, it also reports the
@@ -788,7 +792,9 @@ with via barrels and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
 
 `pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
-apart, in one undo step. `starts` lists a pad, via or track end for each net and
+apart, in one undo step. `pair_gap_nm` gives the two nets of each saved differential pair
+a gap of their own, `wide_gap_nm` goes on both sides of the nets in `wide_starts`, and
+`keep_start_spacing` keeps the spacing of the starts until the tracks close up for their ends. `starts` lists a pad, via or track end for each net and
 `ends` optionally the matching far ends. Tracks keep the order of their starts; an
 order that would make two nets cross is refused and names them. See
 [Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).

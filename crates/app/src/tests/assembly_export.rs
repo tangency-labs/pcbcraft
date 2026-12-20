@@ -213,6 +213,160 @@ fn variants_table_creates_renames_populates_and_deletes() {
     assert!(matches!(h.state().dialog, Dialog::None));
 }
 
+#[test]
+fn variant_matrix_frames_filtered_parts_without_selecting_them() {
+    let mut h = board_harness();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    for bytes in documents.values_mut() {
+        let mut document: Value = serde_json::from_slice(bytes).unwrap();
+        if let Some(footprints) = document["footprints"].as_array_mut() {
+            for footprint in footprints {
+                footprint["locked"] = json!(true);
+            }
+            *bytes = serde_json::to_vec(&document).unwrap();
+        }
+    }
+    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&documents).unwrap());
+    h.run();
+    let (component, _) = first_component(&h);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.split_editors(&ctx, true);
+    let board = app.views.other_mut().id();
+    app.views.switch_workspace(board, crate::Workspace::Board, &app.session);
+    h.run();
+    for (symbols, footprints, include_locked) in [(true, true, true), (false, true, false), (true, false, true)] {
+        let app = h.state_mut();
+        app.views.active.filters.symbols = symbols;
+        let view = app.views.view_mut(board).unwrap();
+        view.filters.footprints = footprints;
+        view.filters.include_locked = include_locked;
+        view.camera.set_zoom(1024.);
+        app.views.reveal_component(&component, &app.session);
+        h.run();
+        assert_eq!(h.state().views.active.schematic.selection.symbols.contains("symbol-2"), symbols);
+        let view = h.state().views.view(board).unwrap();
+        assert_eq!(view.board.selection.contains("footprint-3"), footprints && include_locked);
+        let layout = h.state().session.project().unwrap().board_view(view.board.target.unwrap()).unwrap();
+        let mut target = pcbcraft_engine::board::clipboard::BoardSelection::default();
+        target.footprints.insert("footprint-3".to_owned());
+        assert!(view.camera.shows(view.camera.board_selection_bounds(layout, &target)));
+    }
+}
+
+#[test]
+fn variant_matrix_inherits_preview_only_when_opening_a_new_sheet() {
+    let mut h = board_harness();
+    let (first, _) = first_component(&h);
+    let id = "00000000-0000-0000-0000-000000000084";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::sheets::CREATE_SHEET, json!({"name":"Power"}));
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"sheet":power.id(),"x_nm":0,"y_nm":0}));
+    let app = h.state_mut();
+    let drawing = app.session.project().unwrap().for_sheet(power).unwrap();
+    let second = drawing.symbols()[0].component_id();
+    let main = app.views.active.id();
+    app.views.active.schematic.variant_preview = id.into();
+    let revision = app.session.revision();
+    app.views.reveal_component(&second, &app.session);
+    let opened = app.views.active.id();
+    assert_ne!(opened, main);
+    assert_eq!(app.views.active.schematic.variant_preview, id);
+
+    // Choose Base on Power. Returning to either cached view must restore its own choice.
+    app.views.active.schematic.variant_preview.clear();
+    app.views.reveal_component(&first, &app.session);
+    assert_eq!(app.views.active.id(), main);
+    assert_eq!(app.views.active.schematic.variant_preview, id);
+    app.views.reveal_component(&second, &app.session);
+    assert_eq!(app.views.active.id(), opened);
+    assert!(app.views.active.schematic.variant_preview.is_empty());
+    assert_eq!(app.session.revision(), revision);
+}
+
+#[test]
+fn variant_matrix_navigation_and_preview_are_read_only() {
+    let mut h = live_harness();
+    let (component, reference) = first_component(&h);
+    let id = "00000000-0000-0000-0000-000000000084";
+    let other = "00000000-0000-0000-0000-000000000085";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":other,"name":"Full, edition"}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":id,"population":{component.as_str():false}}));
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.split_editors(&ctx, true);
+    let board = app.views.other_mut().id();
+    app.views.switch_workspace(board, crate::Workspace::Board, &app.session);
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let csv = h.state().session.project().unwrap().variant_matrix_csv().unwrap();
+    let matrix = command(&mut h, pcbcraft_engine::EXPORT_VARIANT_MATRIX, json!({})).unwrap();
+    assert_eq!(matrix["file"], json!({"name":"Variants.csv","encoding":"utf-8","contents":csv}));
+    assert!(csv.contains("\"Full, edition\""));
+    assert!(csv.contains("Not fitted") && csv.contains("Fitted (Base)"));
+    let outputs = |h: &mut Harness<'_, PcbApp>| {
+        [Value::Null, json!(id), json!(other)].map(|variant| {
+            let bom = h.state().session.export_bom(&json!({"format":"csv","variant":variant})).unwrap();
+            (bom.bytes, variant_archive(h, variant))
+        })
+    };
+    let expected = outputs(&mut h);
+    assert_ne!(expected[0], expected[1]);
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    // At maximum zoom, panning to the footprint center can show only the gap between pads.
+    h.state_mut().views.other_mut().camera.set_zoom(1024.);
+    click(&mut h, &reference);
+    h.run();
+    assert!(h.state().views.active.schematic.selection.symbols.contains("symbol-2"));
+    let view = h.state().views.view(board).unwrap();
+    assert!(view.board.selection.contains("footprint-3"));
+    let layout = h.state().session.project().unwrap().board_view(view.board.target.unwrap()).unwrap();
+    let selection = crate::board_clipboard::selection_in(&view.board, layout);
+    assert!(view.camera.shows(view.camera.board_selection_bounds(layout, &selection)));
+    click(&mut h, "Export matrix CSV");
+    let (name, bytes) = h.state().fabrication_exports.captured_file.as_ref().unwrap();
+    assert_eq!(name, "Variants.csv");
+    assert_eq!(bytes.as_slice(), csv.as_bytes());
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+    live_click(&mut h, "dialog:variants:preview");
+    live_click(&mut h, &format!("dialog:variants:preview:{id}"));
+    live_click(&mut h, "dialog:variants:close");
+    h.run();
+    let painted =
+        |h: &Harness<'_, PcbApp>, label: &str| h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label));
+    assert!(painted(&h, "Variant preview: Lite") && painted(&h, "Not fitted"));
+    let schematic = h.state().views.active.id();
+    h.state_mut().activate_editor(&ctx, board);
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(painted(&h, "Variant preview: Lite") && painted(&h, "Not fitted"));
+    assert!(h.state().views.active.schematic.variant_preview.is_empty());
+    h.state_mut().activate_editor(&ctx, schematic);
+    h.state_mut().browser.open = true;
+    h.run();
+    let browser = h.state().browser.rect();
+    assert!(browser.is_positive());
+    let badge = h.output().shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(t) if t.galley.text() == "Variant preview: Lite" => Some(egui::Rect::from_min_size(t.pos, t.galley.size()).expand(3.)),
+        _ => None,
+    });
+    assert!(!browser.intersects(badge.unwrap()));
+    assert_eq!(outputs(&mut h), expected);
+    assert_eq!(h.state().session.project().unwrap().variant_matrix_csv().unwrap(), csv);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(h.state().session.revision(), revision);
+    h.state_mut().views.active.schematic.variant_preview.clear();
+    h.run();
+    assert!(!painted(&h, "Variant preview: Lite") && !painted(&h, "Not fitted"));
+    h.state_mut().run("edit.undo", &Value::Null);
+    assert!(variants(&h).iter().all(|build| build.population.is_empty()));
+}
+
 /// The BOM table's Build choice is Base by default, else the chosen variant, whose assembly ZIP
 /// holds the same files live MCP returns for it.
 #[test]
