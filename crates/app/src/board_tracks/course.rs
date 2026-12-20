@@ -40,6 +40,8 @@ impl PartialEq for Pad {
     }
 }
 
+impl Eq for Pad {}
+
 impl Pad {
     /// The address for `pcb.route_bundle`, which takes the footprint and number only.
     pub(super) fn number_address(&self) -> Value {
