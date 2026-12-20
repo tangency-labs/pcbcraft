@@ -703,6 +703,7 @@ fn via_count_findings_with_many_vias_keep_the_cursor_bounded() {
         items: (0..400u128).map(|via| Uuid::from_u128(net << 64 | via).to_string()).collect(),
         clearance: None,
         nets: Vec::new(),
+        measure: None,
     };
     let all = [finding(Kind::ViaCount, 1), finding(Kind::ViaCount, 2), finding(Kind::ViaCountUnavailable, 3), finding(Kind::ViaCountUnavailable, 4)];
     let check = |page: Page| {
@@ -722,4 +723,27 @@ fn via_count_findings_with_many_vias_keep_the_cursor_bounded() {
         page = Page::from_params(&params).unwrap();
     }
     assert_eq!(listed, full.violations);
+}
+
+/// Via count findings cannot be waived: `via_count` names every via of its net and changes with
+/// each via, and `via_count_unavailable` says the count was not measured. Both are listed in
+/// [`Kind::ALL`], an unmeasured net marks the check incomplete, and `pcb.waive_finding` refuses a
+/// real `via_count` finding.
+#[test]
+fn via_count_findings_are_listed_and_cannot_be_waived() {
+    assert!(Kind::ALL.contains(&Kind::ViaCount) && Kind::ALL.contains(&Kind::ViaCountUnavailable));
+    assert!(!Kind::ViaCount.can_be_waived() && !Kind::ViaCountUnavailable.can_be_waived());
+    assert!(Kind::ViaCountUnavailable.is_incomplete() && !Kind::ViaCount.is_incomplete());
+
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let (from, to, target, _, _) = two_pad_net(&s);
+    route_with_vias(&mut s, from, to, from.y_nm.max(to.y_nm) + 3_000_000, 2);
+    let class_id = create_class(&mut s, "LowVia", Some(1));
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
+    let report = s.check_design(&json!({})).unwrap();
+    let finding = findings(&report, "via_count")[0].clone();
+    let refused = s.apply(super::waivers::WAIVE_FINDING, &json!({"finding":finding,"reason":"Agreed","expected_revision":s.revision()}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.check_design(&json!({})).unwrap(), report);
 }
