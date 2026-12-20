@@ -88,6 +88,10 @@ fn invalid_or_stale_edits_are_atomic_and_read_only_cannot_write() {
     assert!(matches!(set(&mut read, vec![d.clone()]), Err(CommandError::OutOfScope { .. })));
     assert!(s.set_schematic_directives(before.id(), rev - 1, vec![d.clone()]).is_err());
     assert!(s.set_schematic_directives(Uuid::nil(), rev, vec![d.clone()]).is_err());
+    // Typed callers must not publish a net-class-only property the native decoder rejects.
+    let mut unsupported = d.clone();
+    unsupported.entries = vec![Entry::Rule { property: Property::MinPlatedDrillNm, value_nm: 150_000, priority: 0 }];
+    assert!(set(&mut s, vec![unsupported]).is_err());
     assert!(set(&mut s, vec![d.clone(), d.clone()]).is_err());
     for entries in
         [vec![], vec![Entry::Reference { net: d.net }], vec![Entry::Class { class: Uuid::nil() }], vec![d.entries[0].clone(); MAX_ENTRIES + 1]]

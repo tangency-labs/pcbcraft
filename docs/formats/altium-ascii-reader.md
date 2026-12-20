@@ -188,6 +188,22 @@ unsupported record kinds fail without returning a partial netlist. The sheet
 limit is 100,000 data records and 200,000 wire vertices (2 to 4,096 per wire),
 in addition to the framer's per-record limits.
 
+## Reporting incomplete objects
+
+`known_loss` lets a caller flag incomplete records by kind and either a true
+flag or a missing property. Its synthetic board tests model TrueType text
+without font data and board regions without outline vertices. These are test
+scenarios, not verified board export rules. There are no built-in rules.
+
+For a match, the caller skips the ASCII object. The router asks each
+`ReplacementSource` in order and records the first source to supply outlines
+in nanometres. For `RegionWithoutVertices`, the router skips sources whose
+outlines contain no points and tries the next source. If no source supplies
+a replacement, the report marks the object `source_lossy` with
+its kind, byte offset and line, and `can_sign_off()` returns false. The tests
+use stand-ins for a binary board and Gerber X2 and STEP exports; no replacement
+reader is implemented. Unmatched records stay on the normal reader path.
+
 ## Fuzzing
 
 `crates/altium-ascii/fuzz` holds a cargo-fuzz target that frames arbitrary input

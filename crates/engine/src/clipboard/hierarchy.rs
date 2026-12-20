@@ -169,6 +169,9 @@ impl Fragment {
     /// Duplicated sheets receive new occurrence IDs in the destination use; Cut reuse keeps IDs.
     /// If any new owner carries a lock, adopt storage metadata on the completed hierarchy.
     /// Standalone blocks also retain child paper, parameters and graphical bus drawings.
+    /// Decoupling ties between parts on different copied sheets are remapped after every sheet
+    /// is placed; a tie that fails validation refuses the paste. A relocated part keeps its
+    /// current tie, which follows a copied part it still names.
     pub(super) fn placed_hierarchy(
         &self,
         destination: &Project,
@@ -276,6 +279,8 @@ impl Fragment {
                 }
             }
         }
+        // Parts relocated after Cut keep their current ties; only copies take the captured ones.
+        let retained: BTreeSet<u64> = shared_parts.keys().copied().collect();
         let mut selected = Selection::default();
         let mut introduced_lock = false;
         for (index, source) in sources.iter().enumerate() {
@@ -346,6 +351,13 @@ impl Fragment {
                 selected = added;
             }
             next = candidate;
+        }
+        // Each sheet's fragment keeps only the ties within that sheet. Ties between parts on
+        // different copied sheets come from the complete fragment once every part has its copy.
+        if !self.project.decoupling.ties.is_empty() {
+            let pasted = Arc::make_mut(&mut next.decoupling);
+            pasted.paste(&self.project.decoupling, &shared_parts, &retained);
+            pasted.validate().map_err(invalid)?;
         }
         next = next.for_sheet(root).ok_or_else(|| invalid("root destination unavailable"))?;
         next.named_graph = Arc::default();

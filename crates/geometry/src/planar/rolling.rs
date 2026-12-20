@@ -9,9 +9,11 @@ use solidcore_record::Seg2;
 
 // Keep the established kernel for small islands. Moving their edges by even
 // roundoff can change which intersections a lower priority zone must solve.
-// Bound both offset passes, including quarter arcs created by conversion.
+// Bound both offset passes, including quarter arcs created by conversion. A ground plane on a
+// dense board has several thousand edges, and the general kernel takes most of a minute on one
+// that large (#873). The offset checks keep their own work budget.
 const MIN_EDGES: usize = 32;
-const MAX_EDGES: usize = 4_096;
+const MAX_EDGES: usize = 16_384;
 
 /// Build a candidate offset in millimetres, retrying once at a binary scale
 /// if decimal rounding prevents assembly. The caller must validate the result.
@@ -188,6 +190,30 @@ mod tests {
         assert_eq!(opened.contains([1_500_000, 1_750_000]).unwrap(), Some(true));
     }
 
+    /// A plane with more edges than the former limit of 4,096 still opens directly: necks
+    /// between neighbouring holes go, wider copper stays.
+    #[test]
+    fn a_plane_with_thousands_of_edges_opens_directly() {
+        let plane = Regions::polygon(&[[0, 0], [82_000_000, 0], [82_000_000, 62_000_000], [0, 62_000_000]]).unwrap();
+        // Pairs of holes 0.1 mm apart, with wide copper around each pair.
+        let holes: Vec<_> = (0..2_400)
+            .map(|i| {
+                let (column, row) = (i % 80, i / 80);
+                let x = 1_500_000 + (column / 2) * 2_000_000 + (column % 2) * 900_000;
+                Regions::circle([x, 1_500_000 + row * 2_000_000], 800_000).unwrap()
+            })
+            .collect();
+        let stock = plane.subtract_independent_enclosed(&holes).unwrap().unwrap();
+        // The offset works on at least two arcs for each circle.
+        assert!(stock.regions[0].holes.len() * 2 > 4_096);
+        let opened = stock.try_open_island(74_999, || false).expect("a large plane uses the direct opening");
+        assert_eq!(opened.region_count(), 1);
+        assert_eq!(opened.regions[0].holes.len(), 1_200, "each pair of holes is joined");
+        assert_eq!(stock.contains([1_950_000, 1_500_000]).unwrap(), Some(true));
+        assert_eq!(opened.contains([1_950_000, 1_500_000]).unwrap(), Some(false));
+        assert_eq!(opened.contains([2_950_000, 2_500_000]).unwrap(), Some(true));
+    }
+
     #[test]
     fn tangent_clearances_stay_on_the_checked_path_at_200_microns() {
         // The 199,998 nm gap is exactly twice the erosion radius for a
@@ -244,6 +270,23 @@ mod tests {
             let opened = stock.open_checked(0.124999, &|| false).unwrap();
             assert_eq!(opened.region_count(), expected);
             assert_eq!(opened.contains([2_500_000, 1_000_000]).unwrap(), Some(expected == 1));
+        }
+    }
+
+    /// An offset can be one arc where its source is stored in several. Growing such a core back must be
+    /// accepted, or a whole plane falls back to the general kernel (#873).
+    #[test]
+    fn offset_checks_accept_one_arc_grown_from_several() {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let disk = Regions::circle([0, 0], 2_000_000).unwrap();
+        let mut core = Regions::circle([0, 0], 1_900_000).unwrap();
+        let Seg2::Arc { center, radius, start, sweep } = core.regions[0].outer.segs[0] else { panic!("a circle is an arc") };
+        assert_eq!((core.regions[0].outer.segs.len(), sweep.abs()), (1, TAU));
+        let quarter = sweep.signum() * FRAC_PI_2;
+        core.regions[0].outer.segs = (0..4).map(|i| Seg2::Arc { center, radius, start: start + quarter * f64::from(i), sweep: quarter }).collect();
+        assert!(core.check_offset(&disk, 0.05).is_some());
+        for diameter in [1_999_000, 2_001_000] {
+            assert!(core.check_offset(&Regions::circle([0, 0], diameter).unwrap(), 0.05).is_none(), "{diameter}");
         }
     }
 

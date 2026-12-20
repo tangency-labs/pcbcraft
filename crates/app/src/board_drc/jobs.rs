@@ -26,6 +26,12 @@ pub(crate) trait Work: Send + 'static {
     fn browser_request(&mut self) -> Option<Result<String, String>> {
         None
     }
+    /// A job that [`Self::browser_prepares`] can need more isolated work between its steps. This is
+    /// asked after each unfinished step, and the next step waits for the response.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_continues(&mut self) -> Option<String> {
+        None
+    }
     /// Some isolated work prepares a job that must subsequently resume incremental phases.
     #[cfg(target_arch = "wasm32")]
     fn browser_prepares(&self) -> bool {
@@ -170,6 +176,26 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(self.take_result().transpose())
     }
+    /// A straightening fills zones in an isolated worker when its planning gets to them.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_continues(&mut self) -> Option<String> {
+        self.next_browser_fill_request()
+    }
+    /// A fan-out's zone fill runs in an isolated worker first; the planning then continues here.
+    /// A board that can't be encoded for the worker is filled here, as before.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_request(&mut self) -> Option<Result<String, String>> {
+        self.browser_fill_request().filter(Result::is_ok)
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_prepares(&self) -> bool {
+        true
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
+        self.accept_browser_fill(response)?;
+        Ok(None)
+    }
     /// Share the job's own flag, so a host cancel also stops a fan-out's zone fill mid-step.
     fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         Some(self.cancellation())
@@ -211,6 +237,44 @@ impl Work for pcbcraft_engine::nets::PairEditJob {
     fn step(&mut self, budget: usize) -> bool {
         self.step(budget)
     }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
+impl Work for pcbcraft_engine::nets::PairProposalJob {
+    type Output = Result<pcbcraft_engine::nets::PairProposal, pcbcraft_engine::CommandError>;
+    type Source = pcbcraft_engine::nets::PairEditSource;
+    #[cfg(any(target_arch = "wasm32", test))]
+    const BROWSER_BATCH: usize = 32;
+    fn source(&self) -> &Self::Source {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        let completed = self.work_done();
+        CheckProgress { stage: "Building pair review list", completed, total: completed + usize::from(!self.is_done()) }
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
+impl Work for pcbcraft_engine::board::matching_groups::MatchingGroupEditJob {
+    type Output = Result<pcbcraft_engine::board::matching_groups::PreparedMatchingGroupEdit, pcbcraft_engine::CommandError>;
+    type Source = CheckSource;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    /// Keep engine refusals in the completed output, distinct from worker failures.
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(self.take_result().transpose())
     }
@@ -549,6 +613,13 @@ mod incremental {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     self.run_ns = self.run_ns.saturating_add(duration_ns(batch_start.elapsed()));
+                }
+                #[cfg(target_arch = "wasm32")]
+                if let Some(payload) = request.job.browser_continues() {
+                    match super::browser_worker::start(&payload) {
+                        Ok(id) => self.worker = Some(id),
+                        Err(error) => self.failure = Some(error),
+                    }
                 }
                 return None;
             }

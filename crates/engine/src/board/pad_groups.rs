@@ -344,22 +344,25 @@ fn check_placed_tie(
         return Err(format!("Net tie {:?} on {} touches another footprint.", group.id, placed.reference));
     }
 
-    let touches = |layer: Option<uuid::Uuid>, route: &Contour| {
+    let touches = |layers: Option<&[uuid::Uuid]>, route: &Contour| {
         conductors
             .iter()
             .flatten()
-            .any(|(copper_layer, contour)| layer.is_none_or(|layer| *copper_layer == layer) && connectivity::touching(contour, route))
+            .any(|(copper_layer, contour)| layers.is_none_or(|layers| layers.contains(copper_layer)) && connectivity::touching(contour, route))
     };
     let track_contacts = view
         .tracks()
         .iter()
-        .filter(|track| touches(Some(track.layer), &Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.0)))
+        .filter(|track| touches(Some(&[track.layer]), &Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.0)))
         .map(|track| track.id);
-    let via_contacts =
-        view.vias().iter().filter(|via| touches(None, &Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.0))).map(|via| via.id);
+    let via_contacts = view
+        .vias()
+        .iter()
+        .filter(|via| touches(via.span_layers().as_deref(), &Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.0)))
+        .map(|via| via.id);
     let mut contacts: Vec<_> = track_contacts.chain(via_contacts).collect();
     for arc in view.arc_tracks() {
-        if touches(Some(arc.layer), &Contour::circular(arc).map_err(|error| error.to_string())?) {
+        if touches(Some(&[arc.layer]), &Contour::circular(arc).map_err(|error| error.to_string())?) {
             contacts.push(arc.id);
         }
     }
@@ -585,6 +588,9 @@ mod tests {
             logical.sort_unstable();
             resumable.sort_unstable();
             assert_eq!(resumable, logical);
+            let (mut compared, _) = super::super::track::comparison_islands(&lands, tracks, &[], &ties);
+            compared.sort_unstable();
+            assert_eq!(compared, logical);
         }
     }
 

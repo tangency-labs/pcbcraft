@@ -116,9 +116,9 @@ impl Directive {
         for entry in &self.entries {
             match entry {
                 Entry::Rule { property, value_nm, .. } => {
-                    let (min, max) = property.range();
-                    if !properties.insert(property) || !(min..=max).contains(value_nm) {
-                        return Err(format!("Repeated or out-of-range {} in directive {}.", property.as_str(), self.id));
+                    design_rules::validate_value(*property, *value_nm)?;
+                    if !properties.insert(property) {
+                        return Err(format!("Repeated {} in directive {}.", property.as_str(), self.id));
                     }
                 }
                 Entry::Class { class } => {

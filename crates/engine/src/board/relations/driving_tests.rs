@@ -5,7 +5,7 @@ use super::{commands::*, tests::*};
 use crate::board::movement::MOVE_ITEMS;
 use crate::{
     Session,
-    persistence::{decode_documents, encode_documents, test_board_path},
+    persistence::{decode_documents, decode_documents_with_relation_policy, encode_documents, test_board_path},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -46,7 +46,6 @@ fn footprint_id(s: &Session, index: usize) -> String {
 #[test]
 fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     let mut s = fixture(false);
-    let plain_format = board_format(&s);
     let (a0, a1, a2) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
     let to_first = add(&mut s, "horizontal", origin(), a0.clone());
     let first_to_third = add(&mut s, "horizontal", a0, a2);
@@ -95,13 +94,13 @@ fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     assert_eq!(run(&mut reopened, LIST, json!({})).unwrap()["relations"], run(&mut s, LIST, json!({})).unwrap()["relations"]);
     assert_eq!(positions(&reopened), positions(&s));
 
-    // Back to reference: nothing moves and the earlier header returns.
+    // Back to reference: nothing moves and the reference-only header returns.
     let placed = positions(&s);
     for id in [&to_first, &first_to_third, &vertical] {
         assert_eq!(edit(&mut s, id, json!({"driving":false})).unwrap()["moved"], json!([]));
     }
     assert_eq!(positions(&s), placed);
-    assert_eq!(board_format(&s), plain_format);
+    assert_eq!(board_format(&s), crate::persistence::RELATIONS_BOARD_FORMAT);
 }
 
 /// A driving dimension from the board origin refuses a native move across its first pick. As a
@@ -262,9 +261,16 @@ fn driving_rows_need_board_format_80_and_one_driver_per_axis() {
         doc.insert(path.clone(), serde_json::to_vec(changed).unwrap());
         decode_documents(&doc).map(drop)
     };
-    let mut older = board.clone();
-    older["format"] = json!(crate::persistence::CURRENT_BOARD_FORMAT);
-    assert!(decode(&older).unwrap_err().contains("format 80"));
+    for header in ["pcbcraft-board/43", crate::persistence::CURRENT_BOARD_FORMAT] {
+        let mut older = board.clone();
+        older["format"] = json!(header);
+        let mut doc = docs.clone();
+        doc.insert(path.clone(), serde_json::to_vec(&older).unwrap());
+        for read_early in [true, false] {
+            let error = decode_documents_with_relation_policy(&doc, read_early).unwrap_err();
+            assert!(error.contains("driving relations require board format 80"), "{header}: {error}");
+        }
+    }
     let mut without = board.clone();
     without["relations"]["relations"][0]["driving"] = json!(false);
     assert!(decode(&without).unwrap_err().contains("format 80"));
@@ -279,7 +285,7 @@ fn driving_rows_need_board_format_80_and_one_driver_per_axis() {
 
 /// Format 80 carries every format 75 and 79 record alongside driving relations, while formats
 /// 75 and 79 themselves refuse driving rows; switching the last driving relation back to a
-/// reference returns the board to its earlier format.
+/// reference selects format 96 until the last relation is deleted.
 #[test]
 fn driving_rows_combine_with_format_75_and_79_records() {
     let mut s = fixture(false);
@@ -293,11 +299,13 @@ fn driving_rows_combine_with_format_75_and_79_records() {
     layers.sort();
     let net = s.project().unwrap().net_registry.records[0].id;
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
-    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layers":layers,"net":net,"points":points})).unwrap();
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layers":layers,"net":net,"points":points,"options":crate::board::zones::Options::default()}))
+        .unwrap();
     let zone = s.project().unwrap().board.zones[0].id;
+    assert_eq!(board_format(&s), "pcbcraft-board/79");
     let a0 = pick(&mut s, 0, "fp.origin", None);
     let relation = add(&mut s, "horizontal", origin(), a0);
-    assert_eq!(board_format(&s), "pcbcraft-board/79");
+    assert_eq!(board_format(&s), crate::persistence::RELATIONS_BOARD_FORMAT);
 
     // Driving relation on a format-79 board upgrades to format 80, round-trips, and format 79 refuses it.
     edit(&mut s, &relation, json!({"driving":true})).unwrap();
@@ -312,7 +320,7 @@ fn driving_rows_combine_with_format_75_and_79_records() {
     as_79["format"] = json!("pcbcraft-board/79");
     let mut doc_as_79 = docs_79.clone();
     doc_as_79.insert(path.clone(), serde_json::to_vec(&as_79).unwrap());
-    assert!(decode_documents(&doc_as_79).unwrap_err().contains("format 80"));
+    assert!(decode_documents_with_relation_policy(&doc_as_79, true).unwrap_err().contains("format 80"));
 
     // Adding a zone minimum width (format 75 feature) still writes format 80 and round-trips,
     // format 75 refuses the driving row, and making the relation reference returns to format 75.
@@ -327,9 +335,11 @@ fn driving_rows_combine_with_format_75_and_79_records() {
     as_75["format"] = json!("pcbcraft-board/75");
     let mut doc_as_75 = docs_75.clone();
     doc_as_75.insert(path, serde_json::to_vec(&as_75).unwrap());
-    assert!(decode_documents(&doc_as_75).unwrap_err().contains("format 80"));
+    assert!(decode_documents_with_relation_policy(&doc_as_75, true).unwrap_err().contains("format 80"));
 
     edit(&mut s, &relation, json!({"driving":false})).unwrap();
+    assert_eq!(board_format(&s), crate::persistence::RELATIONS_BOARD_FORMAT);
+    run(&mut s, DELETE, json!({"ids":[relation]})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/75");
 }
 
@@ -395,7 +405,8 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     let layer = crate::board::track::tests::copper_layers(&s)[0];
     let net = s.project().unwrap().net_registry.records[0].id;
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
-    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"net":net,"points":points})).unwrap();
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"net":net,"points":points,"options":crate::board::zones::Options::default()}))
+        .unwrap();
     let zone = s.project().unwrap().board.zones[0].id;
     let plain = s.project().unwrap().board.zones[0].options.clone();
     let limited = crate::board::zones::Options { min_unconnected_island_area_nm2: 2_000_000_000_000, remove_unconnected_islands: false, ..plain };
@@ -404,11 +415,11 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
 
     let a0 = pick(&mut s, 0, "fp.origin", None);
     let relation = add(&mut s, "horizontal", origin(), a0);
-    assert_eq!(board_format(&s), "pcbcraft-board/73", "a reference relation keeps the island area format");
+    assert_eq!(board_format(&s), crate::persistence::RELATIONS_BOARD_FORMAT, "a reference relation selects the relations format");
     edit(&mut s, &relation, json!({"driving":true})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/82");
     let both = bytes(&s);
-    let reopened = decode_documents(&both).unwrap();
+    let reopened = decode_documents_with_relation_policy(&both, false).unwrap();
     assert_eq!(reopened.board.zones[0].options.min_unconnected_island_area_nm2, 2_000_000_000_000);
     assert!(reopened.board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving));
     assert_eq!(encode_documents(reopened).unwrap(), both);
@@ -419,30 +430,48 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
         board["format"] = json!(to);
         let mut doc = both.clone();
         doc.insert(path.clone(), serde_json::to_vec(&board).unwrap());
-        decode_documents(&doc).map(drop).unwrap_err()
+        decode_documents_with_relation_policy(&doc, true).map(drop).unwrap_err()
     };
     let error = as_header("pcbcraft-board/80");
     assert!(
-        error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94"),
+        error.contains(
+            "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 or 99"
+        ),
         "{error}"
     );
     for header in ["pcbcraft-board/73", "pcbcraft-board/81"] {
         let error = as_header(header);
         assert!(
-            error.contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94"),
+            error.contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98 or 99"),
             "{header}: {error}"
         );
     }
 
     // Clearing the limit leaves only the driving row: format 80. Making the row a reference
-    // instead leaves only the limit: format 73.
+    // leaves the limit plus a reference relation: format 96 (and deleting the relation returns 73).
     let cleared = crate::board::zones::Options { min_unconnected_island_area_nm2: 0, ..s.project().unwrap().board.zones[0].options.clone() };
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":cleared})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/80");
     s.execute("edit.undo", &Value::Null).unwrap();
     assert_eq!(bytes(&s), both);
     edit(&mut s, &relation, json!({"driving":false})).unwrap();
-    assert_eq!(board_format(&s), "pcbcraft-board/73");
+    assert_eq!(board_format(&s), crate::persistence::RELATIONS_BOARD_FORMAT);
+
+    // Before format 96, both zone options selected 82 even with only reference dimensions.
+    let options = crate::board::zones::Options { min_width_nm: 150_000, ..s.project().unwrap().board.zones[0].options.clone() };
+    run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":options})).unwrap();
+    let current = bytes(&s);
+    let mut legacy = current.clone();
+    let mut board: Value = serde_json::from_slice(&legacy[&path]).unwrap();
+    board["format"] = json!("pcbcraft-board/82");
+    legacy.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+    for read_early in [true, false] {
+        let upgraded = decode_documents_with_relation_policy(&legacy, read_early).unwrap();
+        assert_eq!(encode_documents(upgraded).unwrap(), current);
+    }
+    s.execute("edit.undo", &Value::Null).unwrap();
     s.execute("edit.undo", &Value::Null).unwrap();
     assert_eq!(bytes(&s), both);
+    run(&mut s, DELETE, json!({"ids":[relation]})).unwrap();
+    assert_eq!(board_format(&s), "pcbcraft-board/73");
 }

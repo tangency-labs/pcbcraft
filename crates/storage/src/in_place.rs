@@ -195,8 +195,8 @@ impl Baseline {
 
     /// Take the archive's writer lock, for a caller that must keep the published archive from
     /// changing while it finishes, such as moving the archived folder to Trash. Hold the
-    /// returned file until done; the lock is released when it is dropped.
-    pub fn lock_archive(&self) -> Result<File, String> {
+    /// returned guard until done; the lock is released when it is dropped.
+    pub fn lock_archive(&self) -> Result<crate::LockedFile, String> {
         lock_archive(&self.path)
     }
 
@@ -283,6 +283,15 @@ fn open_folder(root: &Path) -> Result<(Arc<Project>, Baseline), String> {
         committed: None,
     };
     Ok((snapshot, baseline))
+}
+
+/// Replace the archive at `path` with `bytes` as an in-place Save does, for a caller that wrote
+/// the new archive itself, such as a merge. The archive must still hold exactly `expected`: under
+/// its writer lock the new file is staged beside it with the old file's permissions, the archive
+/// is compared again, and the new file is renamed over it. A held lock, a changed or missing
+/// archive or a failed write is an error and leaves the old archive in place.
+pub fn replace_archive(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<(), String> {
+    publish(path, Some(expected), bytes, false, &mut |_| Ok(())).map(|_| ())
 }
 
 /// Publish `snapshot` at a new `path`, which must not hold a project yet: a `.pc` archive for
@@ -377,10 +386,9 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
 
 /// Lock the archive's sibling lock file across publication or verified folder cleanup.
 /// A lock held by another writer fails at once rather than waiting.
-fn lock_archive(path: &Path) -> Result<File, String> {
+fn lock_archive(path: &Path) -> Result<crate::LockedFile, String> {
     let lock = crate::open_archive_save_lock(path).map_err(|error| format!("Could not open save lock: {error}"))?;
-    crate::try_lock(&lock).map_err(|error| format!("Could not lock project for saving: {error}"))?;
-    Ok(lock)
+    crate::LockedFile::try_lock(lock).map_err(|error| format!("Could not lock project for saving: {error}"))
 }
 
 /// Serialize writers using a persistent sibling lock. Stage, flush, check the destination again,

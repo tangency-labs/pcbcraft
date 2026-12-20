@@ -63,6 +63,55 @@ pub fn is_searching(ui: &Ui) -> bool {
     search::querying(ui)
 }
 
+/// The shared Preferences search, for pages with custom table rows.
+pub use search::{query as search_query, shows_all as page_matched};
+
+/// Keep the matching table rows’ controls visible even when their button labels do not match.
+pub fn custom_rows(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
+    search::push_passthrough(ui);
+    draw(ui);
+    search::pop_passthrough(ui);
+}
+
+/// Invisible search probes count matches but must not process input or register rectangles.
+pub fn is_probing(ui: &Ui) -> bool {
+    !ui.is_visible()
+}
+
+/// Test text against the shared search syntax without counting a hit.
+pub fn matches_query(query: &str, text: &str) -> bool {
+    search::matches_text(query, &[text])
+}
+
+/// Whether the window search field owns keyboard focus instead of a page control.
+pub fn search_focused(ui: &Ui) -> bool {
+    ui.memory(|memory| memory.has_focus(prefs_window::search_id(egui::Id::unique("preferences_window"))))
+}
+
+/// A custom row has already matched, including by its key or section. Count the hit in both
+/// the page probe and the visible pass; navigation needs the final rectangle below.
+pub fn record_search_hit(ui: &mut Ui) {
+    search::reveal(ui);
+}
+
+/// Whether a result was opened for this row ID, so its group must be expanded.
+pub fn is_revealing(ui: &Ui, id: &str) -> bool {
+    search::current_reveal(ui.ctx()).is_some_and(|hit| hit.label == id)
+}
+
+/// After counting a hit with [`record_search_hit`], register its visible rectangle for
+/// cursor navigation. Once search closes, follow the reveal using the same stable ID.
+pub fn outline_custom_row(ui: &mut Ui, id: &str, rect: Rect) {
+    if search::querying(ui) {
+        search::remember_matched(ui, id, Some(&search::query(ui)), rect);
+    } else {
+        search::follow(ui, id, rect);
+        if is_revealing(ui, id) {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// A page's title and the line under it. Hidden while searching, where results are grouped by page.
 pub fn heading(ui: &mut Ui, title: &str, description: &str) {
     kit::settings_heading(ui, title, description);

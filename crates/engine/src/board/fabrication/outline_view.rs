@@ -1,9 +1,15 @@
-//! The outline view of one fabrication export: the board's closed outline contours and their
-//! overall dimensions, in the same output frame as the files.
+//! The closed outline contours and their dimensions in the fabrication output frame.
 
-use super::{Frame, mm};
-use crate::schematic::Point;
+use super::{Drawing, Frame, mm};
+use crate::{
+    board::{
+        drawing::DrawingArc,
+        geometry::{ArcEdge, arc_bounds},
+    },
+    schematic::Point,
+};
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// Overall dimensions are written to 0.01 mm, the usual precision of a fabrication drawing.
 const DIMENSION_DECIMALS: usize = 2;
@@ -11,9 +17,11 @@ const DIMENSION_DECIMALS: usize = 2;
 /// The closed Board Outline drawings of one export and the box that encloses them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct OutlineView {
-    /// Every closed outline drawing as its vertices in the output frame, in drawing order; the
-    /// last vertex joins the first. Cut-outs are contours too.
+    /// Vertices in the output frame, in drawing order; the last joins the first.
     pub contours: Vec<Vec<Point>>,
+    /// Circular edges by contour index. Centres use the output frame; winding is physical.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub arcs: BTreeMap<usize, Vec<DrawingArc>>,
     /// The lower-left corner of the enclosing box in the output frame.
     pub min: Point,
     /// The upper-right corner of the enclosing box in the output frame.
@@ -29,27 +37,38 @@ pub struct OutlineView {
 }
 
 impl OutlineView {
-    /// Describe the closed contours among `drawings`, each given as its vertices and whether it
-    /// is closed. Open drawings are legacy artwork, not the board edge, and are left out, as
-    /// the profile file leaves them out. Outline strokes are linear, so the
-    /// vertices bound the drawn edge. Returns `None` without a closed contour.
-    pub(super) fn new<'a>(frame: Frame, drawings: impl IntoIterator<Item = (&'a [Point], bool)>) -> Option<Self> {
-        let contours: Vec<Vec<Point>> = drawings
-            .into_iter()
-            .filter(|(points, closed)| *closed && !points.is_empty())
-            .map(|(points, _)| points.iter().map(|point| frame.to_output(*point)).collect())
-            .collect();
-        let mut points = contours.iter().flatten();
-        let first = *points.next()?;
-        let (min, max) = points.fold((first, first), |(min, max), point| {
-            (
-                Point { x_nm: min.x_nm.min(point.x_nm), y_nm: min.y_nm.min(point.y_nm) },
-                Point { x_nm: max.x_nm.max(point.x_nm), y_nm: max.y_nm.max(point.y_nm) },
-            )
-        });
+    /// Describe the same selected closed outlines as the profile file, including arc extrema.
+    pub(super) fn new(frame: Frame, closed: &[Drawing]) -> Option<Self> {
+        let first = frame.to_output(*closed.first()?.points.first()?);
+        let (mut min, mut max) = (first, first);
+        let mut include = |point: Point| {
+            min = Point { x_nm: min.x_nm.min(point.x_nm), y_nm: min.y_nm.min(point.y_nm) };
+            max = Point { x_nm: max.x_nm.max(point.x_nm), y_nm: max.y_nm.max(point.y_nm) };
+        };
+        let mut arcs = BTreeMap::new();
+        let mut contours = Vec::with_capacity(closed.len());
+        for (index, drawing) in closed.iter().enumerate() {
+            contours.push(drawing.points.iter().map(|p| frame.to_output(*p)).inspect(|p| include(*p)).collect());
+            if !drawing.arcs.is_empty() {
+                let edges = drawing
+                    .arcs
+                    .iter()
+                    .map(|arc| {
+                        let start = drawing.points[arc.edge];
+                        let end = drawing.points[(arc.edge + 1) % drawing.points.len()];
+                        let [left, top, right, bottom] = arc_bounds(ArcEdge { center: arc.center, start, end, direction: arc.direction });
+                        include(frame.to_output(Point { x_nm: left, y_nm: top }));
+                        include(frame.to_output(Point { x_nm: right, y_nm: bottom }));
+                        DrawingArc { center: frame.to_output(arc.center), ..*arc }
+                    })
+                    .collect();
+                arcs.insert(index, edges);
+            }
+        }
         let (width_nm, height_nm) = (max.x_nm - min.x_nm, max.y_nm - min.y_nm);
         Some(Self {
             contours,
+            arcs,
             min,
             max,
             width_nm,
