@@ -1442,11 +1442,13 @@ impl BoardView<'_> {
         }
         // A net's slot and label can both be reused after a rewire. Bind the entire accepted
         // membership (never pending edits), or the full live symbol-pin set before acceptance.
-        // Board-only memberships already encode a stable local ID in a disjoint range.
-        let network = |index: usize| -> Option<[u8; 32]> {
+        // Index board-only pad and copper assignments once, only for a local conflict.
+        let mut local_assignments = None;
+        let mut network = |index: usize| -> Option<[u8; 32]> {
             use sha2::{Digest, Sha256};
             let bytes = if board.local_nets.name(index).is_some() {
-                serde_json::to_vec(&("local", index))
+                let assignments = local_assignments.get_or_insert_with(|| board.local_nets.assignments_by_net());
+                serde_json::to_vec(&("local", index, assignments.get(&index)?))
             } else if let Some(baseline) = baseline {
                 serde_json::to_vec(&("accepted", baseline.nets.get(index)?))
             } else {

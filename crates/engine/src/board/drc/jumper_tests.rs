@@ -511,10 +511,7 @@ fn accepted_baseline_ignores_unaccepted_schematic_edits_and_deletions_until_upda
     assert!(findings(&after).is_empty(), "{after}");
 }
 
-/// A standalone board-only footprint with conflicting `local_nets` assignments across an internal
-/// jumper group also emits `Kind::JumperNets` naming both local nets and pads.
-#[test]
-fn board_only_local_nets_conflict_across_jumper_group_emits_finding() {
+fn local_jumper() -> (Session, u64) {
     let mut s = fixture(&two_pad_footprint("jumper-2", 5_000_000, true), &[["GND_A", "GND_A"]], true, false);
     let mut project = s.project().unwrap().clone();
     let board = Arc::make_mut(&mut project.board);
@@ -535,7 +532,56 @@ fn board_only_local_nets_conflict_across_jumper_group_emits_finding() {
     ];
     board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
     s.open_snapshot(Arc::new(project));
+    (s, fp_num)
+}
 
+#[test]
+fn local_jumper_waiver_tracks_remote_pad_and_copper_membership() {
+    let (mut s, fp_num) = local_jumper();
+    let layer = copper_layers(&s)[0];
+    let points = json!([{"x_nm": 5_000_000, "y_nm": 5_000_000}, {"x_nm": 8_000_000, "y_nm": 5_000_000}]);
+    s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let mut remote = board.placement(fp_num).unwrap().clone();
+    remote.id += 1;
+    remote.board_reference = Some("J2".into());
+    remote.x_nm = 40_000_000;
+    let pad = Row::Pad { footprint: remote.id, pad: "1".into(), net: 1 };
+    board.append(remote).unwrap();
+    let copper = Row::Copper { object: board.tracks[0].id, net: 1 };
+    let mut rows = board.local_nets.rows().to_vec();
+    rows.extend([pad.clone(), copper.clone()]);
+    board.local_nets = Arc::new(LocalNets::from_rows(rows.clone(), board).unwrap());
+    s.open_snapshot(Arc::new(project));
+    let target = view(&s).target.board;
+    let before = s.check_design(&json!({})).unwrap();
+    let original = findings(&before)[0];
+    s.apply(waivers::WAIVE_FINDING, &json!({"board":target,"finding":original,"reason":"Reviewed","expected_revision":s.revision()})).unwrap();
+    let saved = s.project().unwrap().clone();
+    for removed in [None, Some(pad), Some(copper)] {
+        let mut project = saved.clone();
+        let board = Arc::make_mut(&mut project.board);
+        let remaining = rows.iter().rev().filter(|row| Some(*row) != removed.as_ref()).cloned().collect();
+        board.local_nets = Arc::new(LocalNets::from_rows(remaining, board).unwrap());
+        s.open_snapshot(Arc::new(project));
+        let report = s.check_design(&json!({})).unwrap();
+        if removed.is_none() {
+            assert_eq!(report["waived"][0]["finding"], *original);
+        } else {
+            assert_eq!(report["stale_waivers"][0]["status"], "nets_changed");
+            let changed = findings(&report)[0];
+            assert_ne!(changed["nets"][0]["network"], original["nets"][0]["network"]);
+            assert_eq!(changed["nets"][1], original["nets"][1]);
+        }
+    }
+}
+
+/// A standalone board-only footprint with conflicting `local_nets` assignments across an internal
+/// jumper group also emits `Kind::JumperNets` naming both local nets and pads.
+#[test]
+fn board_only_local_nets_conflict_across_jumper_group_emits_finding() {
+    let (mut s, fp_num) = local_jumper();
     let report = s.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"].clone();
     let found = findings(&report);
     assert_eq!(found.len(), 1, "{found:#?}");
@@ -708,7 +754,7 @@ fn large_overlapping_jumper_component_paginates_within_cursor_limit() {
         if collected.len() == large_idx {
             let cursor = page["next"].as_str().expect("1024-pad finding must emit a continuation cursor");
             assert!(cursor.len() <= MAX_CURSOR_LEN, "cursor len {} exceeds {MAX_CURSOR_LEN}", cursor.len());
-            assert!(cursor.len() <= 256, "compact jumper cursor unexpectedly large: {} bytes", cursor.len());
+            assert!(cursor.len() <= 154, "compact jumper cursor unexpectedly large: {} bytes", cursor.len());
             assert!(Cursor::parse(cursor).is_some(), "emitted jumper cursor must parse");
             saw_large_cursor = true;
         }

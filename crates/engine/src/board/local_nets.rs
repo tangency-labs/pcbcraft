@@ -90,6 +90,17 @@ impl LocalNets {
         self.pads.get(&footprint)?.get(pad).copied().map(Self::membership)
     }
 
+    /// Group assignments without disturbing canonical row order or copying pad strings.
+    pub(super) fn assignments_by_net(&self) -> BTreeMap<usize, Vec<&Row>> {
+        let mut assignments = BTreeMap::<usize, Vec<&Row>>::new();
+        for row in &self.rows {
+            if let Row::Pad { net, .. } | Row::Copper { net, .. } = row {
+                assignments.entry(Self::membership(*net)).or_default().push(row);
+            }
+        }
+        assignments
+    }
+
     /// Read a single local display name without constructing the full copper index.
     pub(super) fn name(&self, member: usize) -> Option<&str> {
         let id = u32::try_from(member.checked_sub(MEMBERSHIP_BASE)?).ok()?;
