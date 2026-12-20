@@ -996,9 +996,10 @@ impl Session {
     }
 
     /// Create, replace or remove one group as a single revision-checked transaction with one
-    /// Undo step, draining the same [`MatchingGroupEditJob`] a live host runs on its worker. A
-    /// dry run validates the same candidate, including the native board size check, and reports
-    /// it without publishing; a dry-run create reports a provisional UUID that a later create does
+    /// Undo step. With a board this drains the same [`MatchingGroupEditJob`] a live host runs on
+    /// its worker, including the native board size check; without one it validates and publishes
+    /// the edit here, and checks the size of the saved project instead. A dry run validates the
+    /// same candidate, including that size check, and reports it without publishing; a dry-run create reports a provisional UUID that a later create does
     /// not reuse. An update equal to the stored group publishes nothing. Refusals leave the
     /// snapshot, revision and history unchanged. Returns the revision, board, `dry_run` and the
     /// created, updated or removed group. The caller reports the committed edit.
@@ -1013,17 +1014,25 @@ impl Session {
     }
 
     /// [`Self::edit_matching_group`] for a project without a board: the groups are saved with the
-    /// project, so no board document is measured; the group and member limits bound them. The reply's `board` is null.
+    /// project, so a create or update is measured with the folder writer's exact limits, for dry
+    /// runs too, before it is published. The reply's `board` is null.
+    ///
+    /// # Errors
+    /// Every refusal of [`plan`], a stale revision, a `board` ID, which names no board here, and
+    /// a candidate whose saved project would exceed the native limits.
     fn edit_schematic_matching_group(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         addressed_board(project, params)?;
         let Planned { candidate, report } = plan(project, None, command, params)?;
         let dry_run = params["dry_run"].as_bool().unwrap_or(false);
-        if let Some(candidate) = candidate
-            && !dry_run
-        {
-            self.adopt_change(Arc::new(candidate), 0);
+        if let Some(candidate) = candidate.map(Arc::new) {
+            if command != REMOVE {
+                crate::persistence::check_documents_size(candidate.clone()).map_err(CommandError::InvalidParams)?;
+            }
+            if !dry_run {
+                self.adopt_change(candidate, 0);
+            }
         }
         Ok(json!({"revision":self.revision(),"board":null,"dry_run":dry_run,"matching_group":report}))
     }

@@ -474,7 +474,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/83`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/84`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -492,7 +492,7 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/80`, `/81`, `/82` and `/83` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/80`, `/81`, `/82`, `/83` and `/84` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -737,7 +737,7 @@ struct ProjectDocument {
     /// Project/82, which requires it, and later: accepted ERC findings.
     #[serde(default, deserialize_with = "present")]
     erc_waivers: Option<Vec<crate::erc::waivers::Waiver>>,
-    /// Project/83 only, which requires it: the matching groups of a project without a board.
+    /// Project/84 only, which requires it: the matching groups of a project without a board.
     #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
     matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.

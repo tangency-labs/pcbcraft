@@ -117,7 +117,8 @@ Reopening the board repeats this check against the current pair assignments.
 ## Commands
 
 All four commands take an optional `board` UUID; omitting it uses the single
-board, and a project without a board refuses them as `unavailable`. They go
+board. In a project without a board, omit it: the commands then edit and list
+the groups saved with the project, and replies have a null `board`. They go
 through the shared engine command path, so GUI, headless MCP, live MCP and
 future plugins get the same revision checks and Undo/Redo.
 
@@ -181,16 +182,21 @@ A refused edit changes nothing. Validation refusals use the code
 
 A malformed parameter shape is `invalid_params` without a reason. An unknown
 `group` or `board` is `not_found`, a 257th group is `cap_exceeded`,
-and a stale `expected_revision` is `stale_revision`. An edit whose saved board
-document would exceed the 18 MiB native limit is `invalid_params`; a dry run
-runs the same exact size check and reports the same refusal.
+and a stale `expected_revision` is `stale_revision`. A `board` UUID in a
+project without a board is `unavailable`. An edit whose saved board
+document would exceed the 18 MiB native limit is `invalid_params`; without a
+board, the same applies to a create or update whose saved project would exceed
+the native limits. A dry run runs the same exact size check and reports the
+same refusal.
 
 ### Live editor
 
 When the live editor receives create, update or remove (dry runs included)
 from MCP or the Assistant, it prepares the edit on the same background worker
-as copper edits. Without a board it runs the edit at once instead. The exact board size check walks the whole board through the
+as copper edits. The exact board size check walks the whole board through the
 Save writer's steps, so it runs on that worker and not in the editor frame.
+Without a board the edit runs at once in the editor frame, size check included;
+a request that has expired or disconnected by then is `cancelled`.
 Command search still runs these commands inline, as it does copper edits.
 
 The job works on the snapshot captured when the request was admitted. If the

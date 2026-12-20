@@ -672,6 +672,52 @@ fn schematic_with_nets(count: usize) -> (Session, Vec<Uuid>) {
     (session, nets)
 }
 
+/// A group that would push the saved project past the native limit is refused, dry runs included,
+/// and one that fits is accepted. Nothing changes on refusal.
+#[test]
+fn schematic_groups_keep_the_project_document_within_its_limit() {
+    use crate::{persistence::MAX_DOCUMENT_BYTES, schematic::fields::Field};
+    for (slack, fits) in [(32, false), (4096, true)] {
+        let (mut session, nets) = schematic_with_nets(2);
+        for index in 0..36 {
+            apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":index % 6 * 25_400_000,"y_nm":25_400_000 + index / 6 * 25_400_000}));
+        }
+        let mut project = session.project().unwrap().clone();
+        for component in Arc::make_mut(&mut project.components).values_mut() {
+            component.metadata.fields =
+                (1..=64).map(|i| (Uuid::from_u128(i).to_string(), Field { name: format!("Test field {i}"), value: String::new() })).collect();
+        }
+        let base = encode_documents(Arc::new(project.clone())).unwrap()[ENTRY_POINT].len();
+        let mut padding = MAX_DOCUMENT_BYTES - base - slack;
+        for field in Arc::make_mut(&mut project.components).values_mut().flat_map(|component| component.metadata.fields.values_mut()) {
+            let chunk = padding.min(2048 * 4);
+            field.value = "😀".repeat(chunk / 4) + ["", "x", "λ", "界"][chunk % 4];
+            padding -= chunk;
+        }
+        assert_eq!(padding, 0);
+        let documents = encode_documents(Arc::new(project)).unwrap();
+        assert_eq!(documents[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES - slack);
+        session.open_snapshot(decode_documents(&documents).unwrap());
+
+        let before = session.snapshot().unwrap();
+        let create = group(&session, &nets);
+        let mut preview = create.clone();
+        preview["dry_run"] = json!(true);
+        let previewed = session.execute(CREATE, &preview);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        let created = session.execute(CREATE, &create);
+        if fits {
+            assert!(previewed.is_ok() && created.is_ok(), "{previewed:?} {created:?}");
+            assert!(encode_documents(session.snapshot().unwrap()).is_ok());
+        } else {
+            let error = created.unwrap_err();
+            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+            assert_eq!(previewed.unwrap_err(), error);
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        }
+    }
+}
+
 /// Groups authored before there is a board are saved with the project, one per line, and go over
 /// to the first board with the same IDs, members and tolerances. Undoing the board returns them.
 #[test]
