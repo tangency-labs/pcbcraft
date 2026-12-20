@@ -462,7 +462,7 @@ fn adoption_review_names_the_package_of_a_changed_model() {
             if *ready {
                 super::adoption::show_changes(ui, &report);
             } else {
-                pcbcraft_chrome::theme::apply(ui.ctx(), true);
+                pcbcraft_chrome::fonts::install(ui.ctx());
                 *ready = true;
             }
         },
