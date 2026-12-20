@@ -190,10 +190,9 @@
   segments with tangent arcs in one undo step; differential pairs bend concentrically with a
   constant gap and the report gives each bend's skew. See [Round track corners](../pcb/round-corners.md).
 - Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops`,
-  optional `remove_vias` (default true) and optional `dry_run`, plus the standalone post-placement
-  command `pcb.remove_loops` (`keep_tracks` and optional `keep_vias`, `remove_vias`, `dry_run`),
-  split straight segments at interior loop contacts to keep outer tails, remove redundant arcs whole, work alongside
-  `replacements` and `via_moves` without removing displaced copper, and keep and report wider old
+  optional `remove_vias` (default true) and optional `dry_run` splits straight segments at
+  interior loop contacts to keep outer tails, removes redundant arcs whole, works alongside
+  `replacements` and `via_moves` without removing displaced copper, and keeps and reports wider old
   paths, paths with locked copper, paths that touch a copper pour that may carry the same net,
   paths with internal vias that have an explicit net assignment
   (including board-local net assignments) or a test-point mark, and (when `remove_vias` is false)

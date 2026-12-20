@@ -1970,7 +1970,7 @@ impl EditorView {
             self.binding = binding;
         }
         self.board.target = board_target;
-        if self.board.tracks.last_route.as_ref().is_some_and(|last| last.revision != session.revision() || Some(last.board) != self.board.target) {
+        if self.board.tracks.last_route.as_ref().is_some_and(|last| !last.matches(self.board.target, session.revision())) {
             self.board.tracks.last_route = None;
         }
         let snapshot_changed = !self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| std::sync::Arc::ptr_eq(old, new));

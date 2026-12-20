@@ -198,6 +198,7 @@ impl<'a> CopperFocus<'a> {
 
 // Preserve the first palette's local-storage key so existing copper overrides survive.
 pub(super) const STORAGE_KEY: &str = "pcbcraft.copper-colors.v1";
+pub(super) const LOOP_STORAGE_KEY: &str = "pcbcraft.net-loop-overrides.v1";
 const MAX_COLORS: usize = 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -318,7 +319,7 @@ pub(super) struct Appearance {
     colors: Vec<Override>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     net_colors: Vec<NetOverride>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     net_loops: Vec<NetLoopRule>,
     #[serde(skip)]
     lookup: BTreeMap<(BoardTarget, String), [u8; 3]>,
@@ -352,9 +353,7 @@ impl Appearance {
             .filter(|data| {
                 let mut keys = BTreeSet::new();
                 let mut net_keys = BTreeSet::new();
-                let mut loop_keys = BTreeSet::new();
                 data.colors.len() + data.net_colors.len() <= MAX_COLORS
-                    && data.net_loops.len() <= MAX_COLORS
                     && data.colors.iter().all(|item| {
                         !item.board.project.is_nil()
                             && !item.board.board.is_nil()
@@ -364,13 +363,6 @@ impl Appearance {
                     && data.net_colors.iter().all(|item| {
                         !item.board.project.is_nil() && !item.board.board.is_nil() && !item.net.is_nil() && net_keys.insert((item.board, item.net))
                     })
-                    && data.net_loops.iter().all(|item| {
-                        !item.board.project.is_nil()
-                            && !item.board.board.is_nil()
-                            && !item.net.is_nil()
-                            && item.mode != NetLoopOverride::Default
-                            && loop_keys.insert((item.board, item.net))
-                    })
             })
             .map(|mut data| {
                 data.lookup = data.colors.iter().map(|item| ((item.board, item.layer.clone()), item.rgb)).collect();
@@ -378,13 +370,38 @@ impl Appearance {
                     let [r, g, b] = item.rgb;
                     data.net_lookup.entry(item.board).or_default().insert(item.net, egui::Color32::from_rgb(r, g, b));
                 }
-                for item in &data.net_loops {
-                    data.net_loop_lookup.entry(item.board).or_default().insert(item.net, item.mode);
-                }
                 data
             })
             .unwrap_or_default()
     }
+    /// Keep the strict v1 color record readable by older versions and give rules their own budget.
+    pub(super) fn with_loop_storage(mut self, text: Option<String>) -> Self {
+        let mut keys = BTreeSet::new();
+        self.net_loops = text
+            .filter(|text| text.len() <= 1_048_576)
+            .and_then(|text| serde_json::from_str::<Vec<NetLoopRule>>(&text).ok())
+            .filter(|rules| {
+                rules.len() <= MAX_COLORS
+                    && rules.iter().all(|item| {
+                        !item.board.project.is_nil()
+                            && !item.board.board.is_nil()
+                            && !item.net.is_nil()
+                            && item.mode != NetLoopOverride::Default
+                            && keys.insert((item.board, item.net))
+                    })
+            })
+            .unwrap_or_default();
+        self.net_loop_lookup.clear();
+        for item in &self.net_loops {
+            self.net_loop_lookup.entry(item.board).or_default().insert(item.net, item.mode);
+        }
+        self
+    }
+
+    pub(super) fn loop_storage_text(&self) -> Option<String> {
+        serde_json::to_string(&self.net_loops).ok()
+    }
+
     /// Serialization writes only local appearance; colors never enter project documents/archives.
     pub(super) fn storage_text(&self) -> Option<String> {
         serde_json::to_string(self).ok()
@@ -1060,5 +1077,25 @@ mod tests {
         appearance.set(board.target, &layer.id.to_string(), Some([4, 5, 6])).unwrap();
         assert!(!appearance.dirty);
         assert_eq!(appearance.storage_text(), before);
+    }
+
+    #[test]
+    fn full_color_and_loop_stores_round_trip_independently() {
+        let board = BoardTarget { project: Uuid::from_u128(1), board: Uuid::from_u128(2) };
+        let mut data = Appearance::default();
+        for i in 1..=MAX_COLORS {
+            let net = Uuid::from_u128(i as u128);
+            data.net_colors.push(NetOverride { board, net, rgb: [255; 3] });
+            data.net_loops.push(NetLoopRule { board, net, mode: NetLoopOverride::AllowLoops });
+        }
+        let colors = data.storage_text().unwrap();
+        assert!(!colors.contains("net_loops"));
+        let restored = Appearance::from_storage(Some(colors)).with_loop_storage(data.loop_storage_text());
+        assert_eq!(restored.net_lookup[&board].len(), MAX_COLORS);
+        assert_eq!(restored.net_loop_lookup[&board].len(), MAX_COLORS);
+        for rule in data.net_loops {
+            assert_eq!(restored.net_loop_override(board, rule.net), NetLoopOverride::AllowLoops);
+            assert_eq!(restored.net_lookup[&board][&rule.net], egui::Color32::WHITE);
+        }
     }
 }

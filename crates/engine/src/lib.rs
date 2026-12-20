@@ -91,9 +91,9 @@ pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_point_report::EXPORT_TEST_POINTS;
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REMOVE_LOOPS, REPLACE_TRACK_PATH,
-    RESHAPE_TRACKS, ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH,
-    TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
+    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH,
+    UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -513,7 +513,6 @@ enum ParamKind {
     TrackSegmentWidths,
     TrackId,
     TrackIds,
-    OptionalViaIds,
     LayerChanges,
     /// Centerline segments of a pair route that step sideways.
     SidewaysSteps,
@@ -1196,9 +1195,6 @@ impl ParamKind {
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
-            Self::OptionalViaIds => {
-                json!({"type":"array","maxItems":board::track::MAX_VIAS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
-            }
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
             Self::DragMode => json!({"type":"string","enum":["shove","shove_vias","walkaround","highlight"]}),
@@ -1803,15 +1799,6 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::OptionalViaIds
-                if value.as_array().is_some_and(|ids| {
-                    ids.len() <= board::track::MAX_VIAS
-                        && ids.iter().all(|id| Self::DrawingId.validate(id).is_ok())
-                        && ids.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
-                }) =>
-            {
-                Ok(())
-            }
             Self::LayerChanges
                 if serde_json::from_value::<Vec<board::track::LayerChange>>(value.clone())
                     .is_ok_and(|changes| changes.len() <= board::track::MAX_PATH_POINTS) =>
@@ -2307,8 +2294,6 @@ impl ParamKind {
             Self::TrackSegmentWidths => Err("must contain 1–255 track widths from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
-            Self::OptionalViaIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_VIAS) => Err("must list at most 16384 IDs"),
-            Self::OptionalViaIds => Err("must contain unique non-nil via UUIDs"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
             Self::SplitLine => Err("must contain 2–64 bounded vertices"),
             Self::BoardDrawingText => {
@@ -6266,39 +6251,6 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
-        id: REMOVE_LOOPS,
-        title: "Remove Loops",
-        summary: "Remove redundant old loops closed by placed copper. Preserves keep_tracks and optional keep_vias in one undo step, splitting straight segments at interior contact points when needed. Keeps wider paths, locked copper, copper touching a pour that may carry the island's net, paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark, and (when remove_vias is false) paths containing an internal old via. Returns the loop_removal diff; dry_run and no-ops leave revision and history unchanged. Refused as unavailable on a board that stores circular arcs.",
-        params: &[
-            BOARD,
-            EXPECTED_REVISION,
-            Param {
-                name: "keep_tracks",
-                required: true,
-                summary: "Non-empty list of unique existing track segment UUIDs representing the placed route to preserve",
-                kind: ParamKind::TrackIds,
-            },
-            Param {
-                name: "keep_vias",
-                required: false,
-                summary: "Optional list of unique existing via UUIDs belonging to the placed route to preserve",
-                kind: ParamKind::OptionalViaIds,
-            },
-            Param {
-                name: "remove_vias",
-                required: false,
-                summary: "Also remove redundant internal old vias along replaced loop spans (default true); when false, preserve loop chains that contain an internal old via",
-                kind: ParamKind::Flag,
-            },
-            Param {
-                name: "dry_run",
-                required: false,
-                summary: "Report the loop removal diff without changing revision or history",
-                kind: ParamKind::Flag,
-            },
-        ],
-    },
-    Command {
         id: STRAIGHTEN_TRACKS,
         title: "Straighten Tracks",
         summary: "Remove needless corners and detours from addressed tracks, or from every track of one net, in one undo step. Routes keep their layer, width and clearances, and every pad, via, branch and zone they touch; nothing else moves. Locked tracks, differential pairs and length-matched nets are left alone and listed in skipped. Returns length, corners and segments per net; dry_run changes nothing.",
@@ -9738,7 +9690,6 @@ impl Session {
             | board::radius_route::ROUTE_RADIUS
             | board::circular_guide::ROUTE_GUIDE
             | MERGE_TRACKS
-            | REMOVE_LOOPS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
             | SET_VIA_SIZE
@@ -9964,7 +9915,7 @@ impl Session {
     /// `net_changes` report (see [`schematic::net_changes`]); their dry runs answer the
     /// revision, `dry_run: true` and that report alone. Wire drawing adds `wire_changes` (see
     /// [`wire::WireChanges`]), and creating board commands add the IDs they created. Circular
-    /// record replacement, track merging and `pcb.remove_loops` return their full authored diff. `pcb.transform_arc_tracks`
+    /// record replacement and track merging return their full authored diff. `pcb.transform_arc_tracks`
     /// returns `arc_tracks.before` and `arc_tracks.after`; a dry run returns that diff without publishing an edit.
     /// `pcb.round_track_corners` returns its `round_track_corners` report, with new arc IDs only when applied.
     /// With `remove_loops` or `dry_run`, `pcb.add_tracks` returns its authored diff and the IDs
@@ -10038,9 +9989,6 @@ impl Session {
         }
         if id == RESHAPE_TRACKS && params.get("remove_loops").and_then(Value::as_bool) == Some(true) {
             return self.reshape_tracks_with_report(params);
-        }
-        if id == REMOVE_LOOPS {
-            return self.remove_loops_with_report(params);
         }
         if id == nets::intent::INSPECT {
             self.validate_project_command(id, params)?;
@@ -10713,9 +10661,6 @@ impl Session {
         if id == RESHAPE_TRACKS && params.get("remove_loops").and_then(Value::as_bool) == Some(true) {
             return self.reshape_tracks_with_report(params);
         }
-        if id == REMOVE_LOOPS {
-            return self.remove_loops_with_report(params);
-        }
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, false);
         }
@@ -11345,7 +11290,6 @@ impl Session {
                 | board::radius_route::ROUTE_RADIUS
                 | board::circular_guide::ROUTE_GUIDE
                 | MERGE_TRACKS
-                | REMOVE_LOOPS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
                 | SET_VIA_SIZE
@@ -12127,8 +12071,7 @@ impl Session {
             ESCAPE_PADS | FANOUT_PADS => {
                 self.plan_pads(id, params)?;
             }
-            ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS
-            | REMOVE_LOOPS => {
+            ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?;
             }
             "edit.undo" => self.step(false),

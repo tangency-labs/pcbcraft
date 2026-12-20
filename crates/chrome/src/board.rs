@@ -435,7 +435,7 @@ pub fn removal_track(p: &Painter, ends: [Pos2; 2], width: f32) {
     for end in ends {
         p.circle_filled(end, body / 2., tint);
     }
-    p.extend(egui::Shape::dashed_line(&ends, Stroke::new(1.5, color), 5., 4.));
+    p.extend(clipped_dashes(ends[0], ends[1], p.clip_rect(), Stroke::new(1.5, color), [5., 4.]));
 }
 
 /// Highlight an old via that automatic cleanup will remove when the active edit commits.
@@ -560,12 +560,23 @@ pub fn decoupling_ties(p: &Painter, ties: &[([Pos2; 2], String, bool)]) {
 /// The dashes of the relation line `a`-`b` that can show in `clip`. The kept part starts on a
 /// whole dash period from `a`, so every dash stays where the unclipped line puts it.
 fn relation_dashes(a: Pos2, b: Pos2, clip: Rect) -> Vec<Shape> {
-    let [dash, gap] = RELATION_DASH;
+    clipped_dashes(a, b, clip, relation_stroke(), RELATION_DASH)
+}
+
+#[test]
+fn removal_dashes_expand_only_visible_periods() {
+    let clip = Rect::from_min_max(Pos2::ZERO, Pos2::new(900., 600.));
+    let dashes = |y| clipped_dashes(Pos2::new(-409_600., y), Pos2::new(409_600., y), clip, Stroke::NONE, [5., 4.]);
+    assert!((100..=103).contains(&dashes(300.).len()));
+    assert!(dashes(-100.).is_empty());
+}
+
+fn clipped_dashes(a: Pos2, b: Pos2, clip: Rect, stroke: Stroke, [dash, gap]: [f32; 2]) -> Vec<Shape> {
     let length = a.distance(b);
     let Some((start, end)) = clip_span(a, b, clip.expand(dash)).filter(|_| length > 0.) else { return Vec::new() };
     let period = dash + gap;
     let start = (start * length / period).floor() * period / length;
-    Shape::dashed_line(&[a + (b - a) * start, a + (b - a) * end], relation_stroke(), dash, gap)
+    Shape::dashed_line(&[a + (b - a) * start, a + (b - a) * end], stroke, dash, gap)
 }
 
 /// The part of the segment `a`-`b` inside `clip`, as start and end fractions of the segment;

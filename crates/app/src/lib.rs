@@ -883,7 +883,8 @@ impl PcbApp {
             library_preferences: placement_filters::Settings::parse(cc.storage.and_then(|s| s.get_string(placement_filters::STORAGE_KEY))),
             board_appearance: board_appearance::Appearance::from_storage(
                 cc.storage.and_then(|storage| storage.get_string(board_appearance::STORAGE_KEY)),
-            ),
+            )
+            .with_loop_storage(cc.storage.and_then(|storage| storage.get_string(board_appearance::LOOP_STORAGE_KEY))),
             routing_presets: board_presets::Presets::from_storage(cc.storage.and_then(|storage| storage.get_string(board_presets::STORAGE_KEY))),
             view_presets: board_view_presets::Presets::from_storage(
                 cc.storage.and_then(|storage| storage.get_string(board_view_presets::STORAGE_KEY)),
@@ -5127,6 +5128,9 @@ impl eframe::App for PcbApp {
         }
         if let Some(text) = self.board_appearance.storage_text() {
             storage.set_string(board_appearance::STORAGE_KEY, text);
+        }
+        if let Some(text) = self.board_appearance.loop_storage_text() {
+            storage.set_string(board_appearance::LOOP_STORAGE_KEY, text);
         }
         self.board_appearance.dirty = false;
         #[cfg(not(target_arch = "wasm32"))]

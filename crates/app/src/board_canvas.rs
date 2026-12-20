@@ -958,9 +958,7 @@ pub(super) fn show(
             hatch_unconfirmed_previews,
         );
     }
-    if hatch_unconfirmed_previews {
-        state.tracks.prepare_first_shove(ui.ctx());
-    }
+    state.tracks.prepare_first_shove(ui.ctx(), routing, hatch_unconfirmed_previews);
     let net_colors = palette.zip(connectivity.as_deref()).map(|(palette, connectivity)| crate::board_appearance::NetColors { palette, connectivity });
     let focus =
         connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), out.net_probe.unwrap_or(highlighted_net)));

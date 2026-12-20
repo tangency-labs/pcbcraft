@@ -22,6 +22,7 @@ struct Key {
 }
 #[derive(Clone, PartialEq)]
 enum RequestCursor {
+    LastRoute(LastRoute, bool),
     Shove(ShoveCursor),
     Stop(StopCursor),
 }
@@ -397,6 +398,7 @@ impl Preparation {
                 let job = match &wanted.key.cursor {
                     Some(RequestCursor::Shove(cursor)) => session.prepare_shove_cursor_with(context, &wanted.key.params, cursor.clone()),
                     Some(RequestCursor::Stop(cursor)) => session.prepare_stop_cursor_with(context, cursor.clone()),
+                    Some(RequestCursor::LastRoute(last, vias)) => session.prepare_last_route_cleanup(context, last, *vias),
                     None if wanted.key.command == pcbcraft_engine::ADD_TRACKS => session
                         .prepare_interactive_route_with(context, &wanted.key.params)
                         .map(|job| job.with_preserved_segments(&wanted.key.preserved_segments)),
@@ -464,6 +466,18 @@ impl PcbApp {
             }
         }
     }
+    /// Only the opaque receipt, never a selection or a command payload, supplies the kept IDs.
+    pub(crate) fn prepare_last_route(&mut self, source: ViewInput, last: LastRoute) {
+        let tracks = &mut self.views.active.board.tracks;
+        let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
+        let cursor = RequestCursor::LastRoute(last, self.preferences.routing.remove_loops_with_vias);
+        let edit = Command::new(source, "last route", Value::Null);
+        let layer = self.views.active.board.active_layer.clone();
+        if let Err(error) = tracks.preparation.request_copper(edit, layer, sizes, true, Some(cursor)) {
+            self.message = Some(error.into());
+        }
+    }
+
     /// Route canvas commands through preparation after releasing the immutable painting borrow.
     pub(crate) fn prepare_canvas_copper(&mut self, edit: Command) {
         let tracks = &mut self.views.active.board.tracks;
@@ -558,7 +572,12 @@ impl PcbApp {
                             }
                         }
                     }
-                    Err(error) => self.message = Some(error),
+                    Err(error) => {
+                        if let Some(draft) = &mut tracks.draft {
+                            draft.pending_contact = None;
+                        }
+                        self.message = Some(error);
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -590,19 +609,16 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    let command = edit.command();
-                    let edit_board = edit.source().target();
                     let report = edit.loop_removal().cloned();
-                    let added_tracks = edit.added_tracks().to_vec();
-                    let added_vias = edit.added_vias().to_vec();
-                    let new_revision = self.session.commit_copper_edit(edit).map_err(|e| e.to_string())?;
-                    Ok((command, edit_board, new_revision, report, added_tracks, added_vias))
+                    let last =
+                        self.session.commit_canvas_edit(edit, self.preferences.routing.post_placement_loop_removal).map_err(|e| e.to_string())?;
+                    Ok((command, report, last))
                 });
                 tracks.committed = None;
                 tracks.committed_paths.clear();
                 tracks.committed_move = None;
                 match result {
-                    Ok((command, edit_board, new_revision, report, added_tracks, added_vias)) => {
+                    Ok((command, report, last)) => {
                         if let Some(mut current) = source {
                             current.revision = self.session.revision();
                             let landing = route
@@ -628,24 +644,13 @@ impl PcbApp {
                         tracks.pair.published();
                         tracks.bundle.published();
                         self.message = None;
-                        if command == pcbcraft_engine::ADD_TRACKS {
-                            if report.is_none() && self.preferences.routing.post_placement_loop_removal && !added_tracks.is_empty() {
-                                tracks.last_route =
-                                    Some(LastRoute { board: edit_board, revision: new_revision, tracks: added_tracks, vias: added_vias });
-                            } else {
-                                tracks.last_route = None;
-                            }
+                        tracks.last_route = last;
+                        if matches!(command, pcbcraft_engine::ADD_TRACKS | pcbcraft_engine::RESHAPE_TRACKS) {
                             self.loop_notice = report.as_ref().and_then(loop_preservation_notice);
-                        } else if command == pcbcraft_engine::RESHAPE_TRACKS {
-                            tracks.last_route = None;
-                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice);
-                        } else if command == pcbcraft_engine::REMOVE_LOOPS {
-                            tracks.last_route = None;
+                        } else if command == "last route" {
                             self.loop_notice = report.as_ref().and_then(loop_preservation_notice).or_else(|| {
                                 report.as_ref().is_some_and(|r| !r.changed()).then(|| "No redundant loop found on the last route.".to_owned())
                             });
-                        } else {
-                            tracks.last_route = None;
                         }
                         changed = true;
                     }

@@ -855,13 +855,47 @@ mod tests {
     }
 
     #[test]
+    fn destination_policy_follows_accepted_contacts_only() {
+        let (_, view, mut draft) = fixture();
+        let board = view.board.target.unwrap();
+        let mut appearance = Appearance::default();
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        appearance.set_net_loop_override(board, a, NetLoopOverride::AllowLoops);
+        appearance.set_net_loop_override(board, b, NetLoopOverride::RemoveLoops);
+        let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
+        let stage = |draft: &mut Draft, id| {
+            let net = RouteNet { net_id: Some(id), ..Default::default() };
+            draft.stage_contact(goal, Some(net), board, &appearance, RoutingPreferences::default());
+        };
+        let start = draft.points[0];
+        let bend = Point { x_nm: goal.x_nm, y_nm: 0 };
+        stage(&mut draft, a);
+        assert!(!draft.route_net.identified()); // No adoption on refusal.
+        draft.pending_contact = None;
+        stage(&mut draft, a);
+        draft.adopt_path(vec![start, bend], 250_000, None);
+        assert!(!draft.route_net.identified()); // Shift fell short.
+        assert!(draft.contacts.is_empty());
+        stage(&mut draft, a);
+        draft.adopt_path(vec![start, bend, goal], 250_000, None);
+        assert_eq!(draft.route_net.net_id, Some(a));
+        assert!(draft.contacts[0].1);
+        draft.back_vertex();
+        assert!(!draft.route_net.identified());
+        stage(&mut draft, b);
+        draft.adopt_path(vec![start, bend, goal], 250_000, None);
+        assert_eq!(draft.route_net.net_id, Some(b));
+        assert!(!draft.contacts[0].1);
+    }
+
+    #[test]
     fn modifier_finish_while_contact_is_pending_releases_only_its_incoming_span() {
         let (s, view, mut draft) = fixture();
         let sizes = (250_000, 600_000, 300_000);
         draft.points.push(Point { x_nm: 2_000_000, y_nm: 0 });
-        draft.contacts.push((1, true));
+        draft.contacts.push((1, true, RouteNet::default()));
         let goal = Point { x_nm: 2_000_000, y_nm: 5_000_000 };
-        draft.pending_contact = Some((goal, true));
+        draft.pending_contact = Some((goal, true, RouteNet::default()));
         let mut p = Planning::default();
         p.request(
             &draft,
@@ -881,7 +915,7 @@ mod tests {
             .unwrap();
         let Action::Vertex { finish: true, remove_loops_modifier } = adopted.action else { panic!("expected finish") };
         draft.adopt_path(adopted.points, sizes.0, adopted.narrowed);
-        assert_eq!(draft.contacts, [(1, true), (2, true)]);
+        assert_eq!(draft.contacts.iter().map(|&(i, keep, _)| (i, keep)).collect::<Vec<_>>(), [(1, true), (2, true)]);
         let command = draft.route_command(json!({}), remove_loops_modifier);
         assert_eq!(command.preserved_segments, [0]);
     }
@@ -1147,6 +1181,21 @@ mod tests {
             let now = p.immediate(&draft, sizes.0, true).1;
             assert_eq!(full.len(), 1);
             assert_eq!(now.len(), usize::from(first));
+            let shift = egui::Modifiers::SHIFT;
+            let both = shift | egui::Modifiers::ALT;
+            let manual = RoutingPreferences { modifier_loop_removal: true, ..Default::default() };
+            let continued = RoutingPreferences { continue_past_contact_modifier: manual.remove_loops_modifier, ..Default::default() };
+            for (keys, routing, partial) in [(shift, manual, true), (both, manual, false), (both, continued, false)] {
+                let mut state = State::default();
+                let ctx = egui::Context::default();
+                ctx.input_mut(|i| i.modifiers = keys);
+                state.prepare_first_shove(&ctx, routing, true);
+                assert_eq!(state.first_only(), partial);
+                assert_eq!(state.first_only(), places_next_section(keys, routing));
+                assert_eq!(p.immediate(&draft, sizes.0, state.first_only()).1.len(), if partial { now.len() } else { full.len() });
+                state.next_section_menu_hovered = true;
+                assert!(state.first_only());
+            }
             let ink = shove_ink(full, now, &[], |m| m.via, true);
             assert_eq!(ink[&full[0].via].last().unwrap().1, if first { PreviewState::CommitHatched } else { PreviewState::DeferredDimmed });
         }

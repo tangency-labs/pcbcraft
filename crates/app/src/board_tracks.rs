@@ -152,14 +152,7 @@ impl RouteNet {
     }
 }
 
-/// Last interactive route placed without loop removal, eligible for post-placement `pcb.remove_loops`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct LastRoute {
-    pub(super) board: BoardTarget,
-    pub(super) revision: u64,
-    pub(super) tracks: Vec<Uuid>,
-    pub(super) vias: Vec<Uuid>,
-}
+use pcbcraft_engine::board::track::preparation::LastRoute;
 
 /// Resolve whether `pcb.add_tracks` should run loop removal for a finished route, honoring the
 /// global Automatic toggle (and `Shift+D`), any per-net override, and the placement modifier.
@@ -198,9 +191,9 @@ struct Draft {
     /// Final vertex of each auto-narrowed step, whose two generated splits are not clicks.
     narrowed_steps: Vec<usize>,
     /// Click-time policy, adopted only if planning actually reaches this contact.
-    pending_contact: Option<(Point, bool)>,
-    /// Fixed contact vertices and whether their incoming span must keep its loop.
-    contacts: Vec<(usize, bool)>,
+    pending_contact: Option<(Point, bool, RouteNet)>,
+    /// Fixed contact vertices, whether to keep their incoming loops and identity before landing.
+    contacts: Vec<(usize, bool, RouteNet)>,
     /// Vias at vertex indices, in increasing order, each switching to the given layer.
     changes: Vec<(usize, String)>,
     /// Captured class spacing for the preview, invalidated with the originating revision.
@@ -273,17 +266,29 @@ impl Draft {
         Some(widths)
     }
 
+    /// Stage a contact without binding a free draft to a target the planner may not reach.
+    fn stage_contact(&mut self, at: Point, net: Option<RouteNet>, board: BoardTarget, appearance: &Appearance, routing: RoutingPreferences) {
+        self.pending_contact = net.map(|net| {
+            let id = self.route_net.net_id.or(net.net_id);
+            let policy = id.map_or(NetLoopOverride::Default, |id| appearance.net_loop_override(board, id));
+            (at, !effective_loop_removal(routing, policy, false).0, net)
+        });
+    }
+
     /// Adopt only the resolved planner geometry, retaining widths across later gestures.
     fn adopt_path(&mut self, points: Vec<Point>, width: i64, narrowed: Option<NarrowedLeg>) {
         self.segment_widths = self.widths(points.len(), width, narrowed);
         if narrowed.is_some() {
             self.narrowed_steps.push(points.len() - 1);
         }
-        if let Some((at, preserve)) = self.pending_contact.take()
+        if let Some((at, preserve, net)) = self.pending_contact.take()
             && points.len() > self.points.len()
             && points.last() == Some(&at)
         {
-            self.contacts.push((points.len() - 1, preserve));
+            self.contacts.push((points.len() - 1, preserve, self.route_net.clone()));
+            if self.route_net.net_id.is_none() && (net.identified() || (!self.route_net.identified() && net.island.is_some())) {
+                self.route_net = net;
+            }
         }
         self.points = points;
     }
@@ -291,7 +296,7 @@ impl Draft {
     fn route_command(&self, params: serde_json::Value, explicit_finish: bool) -> Command {
         let mut edit = Command::new(self.source, pcbcraft_engine::ADD_TRACKS, params);
         let mut start = 0;
-        for &(end, preserve) in &self.contacts {
+        for &(end, preserve, _) in &self.contacts {
             // An explicit modifier finish can revise the final contact's choice, not
             // an earlier closure. Simply switching Automatic back on revises neither.
             if preserve && !(explicit_finish && end + 1 == self.points.len()) {
@@ -311,7 +316,11 @@ impl Draft {
             self.points.pop();
         }
         self.pending_contact = None;
-        self.contacts.retain(|&(end, _)| end < self.points.len());
+        while self.contacts.last().is_some_and(|(end, ..)| *end >= self.points.len()) {
+            if let Some((_, _, prior)) = self.contacts.pop() {
+                self.route_net = prior;
+            }
+        }
         if let Some(widths) = &mut self.segment_widths {
             widths.truncate(self.points.len().saturating_sub(1));
         }
@@ -467,6 +476,8 @@ pub(super) struct State {
     /// Last hovered route preview target and whether it snapped to copper, kept across pointer
     /// exit so clicking the status-bar Place next section button acts on that preview.
     last_preview: Option<(Point, bool)>,
+    last_preview_net: RouteNet,
+    preview_next_section: bool,
     snap: Option<LatchedSnap>,
     snap_source: Option<ViewInput>,
     retry_route: Option<Draft>,
@@ -564,6 +575,8 @@ impl Default for State {
             preview_target: None,
             lined_up: None,
             last_preview: None,
+            last_preview_net: RouteNet::default(),
+            preview_next_section: false,
             snap: None,
             snap_source: None,
             retry_route: None,
@@ -810,12 +823,13 @@ impl State {
             && !self.planning.committing()
             && self.draft.as_ref().is_none_or(|draft| draft.points.len() <= 1)
     }
-    fn first_only(&self, ctx: &egui::Context) -> bool {
-        ctx.input(|input| input.modifiers.shift) || self.next_section_hovered || self.next_section_menu_hovered
+    fn first_only(&self) -> bool {
+        self.preview_next_section || self.next_section_hovered || self.next_section_menu_hovered
     }
 
-    pub(super) fn prepare_first_shove(&mut self, ctx: &egui::Context) {
-        if self.first_only(ctx) && self.draft.is_some() && self.planning.probe_first() {
+    pub(super) fn prepare_first_shove(&mut self, ctx: &egui::Context, routing: RoutingPreferences, hatch: bool) {
+        self.preview_next_section = ctx.input(|input| places_next_section(input.modifiers, routing));
+        if hatch && self.first_only() && self.draft.is_some() && self.planning.probe_first() {
             ctx.request_repaint();
         }
     }
@@ -2414,8 +2428,8 @@ pub(super) fn interact(
                 state.last_preview = Some((at, contacted));
                 let bend = state.bend();
                 if let Some(draft) = &mut state.draft {
-                    let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
-                    draft.pending_contact = contacted.then(|| (at, !effective_loop_removal(routing, net_override, false).0));
+                    state.last_preview_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
+                    draft.stage_contact(at, contacted.then(|| state.last_preview_net.clone()), view.target, appearance, routing);
                     state.planning.request(
                         draft,
                         view.target,
@@ -2432,11 +2446,10 @@ pub(super) fn interact(
                 let last_preview = state.last_preview.map(|(at, contacted)| (at, contacted && routing.auto_finish_on_contact));
                 if state.planning.request_next_section_on_current(draft, sizes, state.bend(), last_preview) {
                     if let Some(draft) = &mut state.draft {
-                        let net_override =
-                            draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
-                        draft.pending_contact = state
-                            .last_preview
-                            .and_then(|(at, contacted)| contacted.then(|| (at, !effective_loop_removal(routing, net_override, false).0)));
+                        draft.pending_contact = None;
+                        if let Some((at, true)) = state.last_preview {
+                            draft.stage_contact(at, Some(state.last_preview_net.clone()), view.target, appearance, routing);
+                        }
                     }
                     if finish {
                         state.planning.finish_pending_vertex(finish_loops);
@@ -2460,8 +2473,8 @@ pub(super) fn interact(
             state.preview_target = Some((at, snapped.contact.is_some()));
             let bend = state.bend();
             let Some(draft) = &mut state.draft else { return out };
-            let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
-            draft.pending_contact = snapped.contact.map(|_| (at, !effective_loop_removal(routing, net_override, false).0));
+            let net = snapped.contact.as_ref().map(|c| RouteNet::from_contact(Some(c), connectivity));
+            draft.stage_contact(at, net, view.target, appearance, routing);
             if let Some(policy) = &draft.via_rules {
                 match policy.via_sizes(state.via_diameter_override, state.via_drill_override) {
                     Ok((diameter, drill)) => {
@@ -2499,12 +2512,8 @@ pub(super) fn interact(
             if let Some(draft) = &mut state.draft
                 && draft.points.last() != Some(&at)
             {
-                if draft.route_net.net_id.is_none() && snapped.contact.is_some() {
-                    let end_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
-                    if end_net.net_id.is_some() || end_net.membership.is_some() || end_net.name.is_some() {
-                        draft.route_net = end_net;
-                    }
-                }
+                let net = snapped.contact.as_ref().map(|c| RouteNet::from_contact(Some(c), connectivity));
+                draft.stage_contact(at, net, view.target, appearance, routing);
                 state.planning.request(
                     draft,
                     view.target,
@@ -2557,15 +2566,10 @@ pub(super) fn interact(
                 Err(error) => out.error = Some(error),
             },
             Some(mut draft) => {
-                if draft.route_net.net_id.is_none() && contact.is_some() {
-                    let end_net = RouteNet::from_contact(contact.as_ref(), connectivity);
-                    if end_net.net_id.is_some() || end_net.membership.is_some() || end_net.name.is_some() {
-                        draft.route_net = end_net;
-                    }
-                }
-                let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
-                draft.pending_contact = contact.as_ref().map(|_| (at, !effective_loop_removal(routing, net_override, false).0));
+                let net = contact.as_ref().map(|c| RouteNet::from_contact(Some(c), connectivity));
+                draft.stage_contact(at, net.clone(), view.target, appearance, routing);
                 if shift_place {
+                    state.last_preview_net = net.unwrap_or_default();
                     state.preview_target = Some((at, contact.is_some()));
                     state.last_preview = Some((at, contact.is_some()));
                     state.planning.request(
@@ -2583,9 +2587,6 @@ pub(super) fn interact(
                     let finish_route = auto_finish || response.double_clicked();
                     if contact.is_some() && click_modifiers.alt && (continue_past_contact || remove_loops_modifier) {
                         state.auto_follow_suppressed = true;
-                    }
-                    if finish_route {
-                        draft.pending_contact = None;
                     }
                     state.planning.request(
                         &draft,
@@ -3364,7 +3365,7 @@ pub(super) fn paint(
     let (replacements, visible_moves) = state.displacements();
     let draft = state.draft.as_ref().filter(|_| hatch_unconfirmed_previews && !drag_active);
     let (immediate, immediate_vias) =
-        draft.map_or((replacements, visible_moves), |draft| state.planning.immediate(draft, state.width_nm, state.first_only(ui.ctx())));
+        draft.map_or((replacements, visible_moves), |draft| state.planning.immediate(draft, state.width_nm, state.first_only()));
     let replacements = shove_ink(replacements, immediate, draft.map_or(&[], |d| d.replacements.as_slice()), |r| r.track, hatch_unconfirmed_previews);
     let working = |id: &Uuid, selected| dragged.contains_key(id) || dragged.is_empty() && selected || replacements.contains_key(id);
     // Selected and dragged tracks keep rising above ordinary copper, so they join the active pass.
@@ -3725,7 +3726,8 @@ pub(super) fn prepare_preview(
             let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
             let (candidate, middle) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
-            hover_net_id = RouteNet::from_contact(snapped.contact.as_ref(), connectivity).net_id;
+            state.last_preview_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
+            hover_net_id = state.last_preview_net.net_id;
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
             state.lined_up = middle.filter(|_| snapped.contact.is_none());
@@ -4036,7 +4038,7 @@ pub(super) fn paint_draft(
         let clearance = width_px(camera, rect, draft.clearance_nm);
         let via_width = width_px(camera, rect, state.via_diameter_nm);
         let via_drill = width_px(camera, rect, state.via_drill_nm);
-        let dim_tail = state.first_only(painter.ctx());
+        let dim_tail = state.first_only();
         let lines = lines.as_ref().map(|lines| lines as &RoundedLines);
         paint_draft_groups(
             painter,

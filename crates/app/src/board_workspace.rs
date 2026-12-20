@@ -93,7 +93,7 @@ impl PcbApp {
         self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::MERGE_TRACKS, params));
     }
 
-    /// Run standalone `pcb.remove_loops` on the last interactive route placed without loop removal,
+    /// Run cleanup on the last interactive route placed without loop removal,
     /// as one separate undo step. Clears stale tracking and shows a brief status hint when no
     /// eligible route exists.
     pub(super) fn trigger_post_placement_loop_removal(&mut self) {
@@ -102,29 +102,13 @@ impl PcbApp {
         }
         let Some(source) = self.views.active.input(&self.session) else { return };
         let Some(target) = self.views.active.board.target else { return };
-        let eligible = self
-            .views
-            .active
-            .board
-            .tracks
-            .last_route
-            .clone()
-            .filter(|last| last.revision == self.session.revision() && last.board == target && !last.tracks.is_empty());
+        let eligible = self.views.active.board.tracks.last_route.clone().filter(|last| last.matches(Some(target), self.session.revision()));
         let Some(last) = eligible else {
             self.views.active.board.tracks.last_route = None;
             self.loop_notice = Some("No recent route available for loop removal.".to_owned());
             return;
         };
-        let mut params = serde_json::json!({
-            "board": target.board,
-            "keep_tracks": last.tracks,
-            "remove_vias": self.preferences.routing.remove_loops_with_vias,
-            "expected_revision": source.revision,
-        });
-        if !last.vias.is_empty() {
-            params["keep_vias"] = serde_json::json!(last.vias);
-        }
-        self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::REMOVE_LOOPS, params));
+        self.prepare_last_route(source, last);
     }
 
     /// Preview the same selection and revision that confirmation will commit.

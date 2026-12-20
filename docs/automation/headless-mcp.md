@@ -404,19 +404,9 @@ Circular tracks participate in cleanup but can only be removed whole;
 `removed_arcs` lists their UUIDs.
 New arcs are protected and included in `loop_removal.added_tracks`.
 
-`pcb.remove_loops` runs the same loop solver as a standalone post-placement
-cleanup step for an already-placed route, taking required non-empty `keep_tracks`
-(unique existing track UUIDs to preserve), required `expected_revision`, optional
-`keep_vias` (unique existing via UUIDs from that route), optional `remove_vias`
-(default true), optional `dry_run` and optional `board`. It treats
-`keep_tracks` and `keep_vias` as the protected new copper, splits straight old
-segments at interior contact points when needed, preserves pads, T-branches,
-pre-existing rings, wider old paths (`kept_narrower`), locked copper and
-explicit-net (including board-local) or test-point vias (`kept_locked`), and
-via-containing chains when `remove_vias` is false (`kept_vias`), and applies in
-one undo step returning `revision` plus `loop_removal`. Dry runs and no-ops
-leave revision and history unchanged, and stale revisions, unknown IDs or
-`cap_exceeded` are refused without changing the board.
+`pcb.reshape_tracks` also accepts `remove_loops` and `remove_vias` for cleanup
+in the same edit. Shaping an existing ring preserves the opposite branch.
+The editor's last-route shortcut is not a standalone automation command.
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a

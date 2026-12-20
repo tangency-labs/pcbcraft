@@ -1,7 +1,7 @@
 //! Loop removal after re-route (`pcb.add_tracks` with `remove_loops: true`) and
-//! standalone post-placement loop cleanup (`pcb.remove_loops`).
+//! the editor's revision-bound last-route cleanup.
 //!
-//! When a new route (or a kept route named by `pcb.remove_loops`) closes a cycle with
+//! When a new route (or the last placed route) closes a cycle with
 //! existing copper on the same island, redundant old chains in that cycle are removed in
 //! the same undo step while keeping pad connectivity and copper outside the cycle intact.
 //!
@@ -143,7 +143,7 @@ impl Planner {
         displaced: Option<BTreeSet<Uuid>>,
         remove_vias: bool,
     ) -> Self {
-        Self::with_preserved(source, candidate, lands, members, added, displaced, remove_vias, BTreeSet::new())
+        Self::with_preserved(source, candidate, lands, members, added, displaced, remove_vias, BTreeSet::new(), false)
     }
 
     /// Keep the pre-edit snapshot for split-tail rule checks. The first planning unit runs when polled.
@@ -158,9 +158,10 @@ impl Planner {
         displaced: Option<BTreeSet<Uuid>>,
         remove_vias: bool,
         preserved: BTreeSet<Uuid>,
+        reshaping: bool,
     ) -> Self {
         Self {
-            work: Box::pin(remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias, preserved)),
+            work: Box::pin(remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias, preserved, reshaping)),
             completed: 0,
         }
     }
@@ -204,6 +205,7 @@ async fn remove_redundant_loops_async(
     displaced: Option<BTreeSet<Uuid>>,
     remove_vias: bool,
     preserved: BTreeSet<Uuid>,
+    reshaping: bool,
 ) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
     let compound = displaced.is_some();
     let displaced = displaced.unwrap_or_default();
@@ -308,6 +310,36 @@ async fn remove_redundant_loops_async(
     let direct_pad_ties =
         candidate.board_target().and_then(|target| candidate.board_view(target)).map_or_else(DirectPadTies::default, DirectPadTies::capture);
     yield_unit().await;
+
+    // A reshaped branch is not a new path. Omitting it from the candidate's old graph
+    // alone would turn the opposite side of an existing ring into removable bridges.
+    let mut source_rings = BTreeSet::new();
+    if reshaping {
+        let original = Strand::all_async(&source).await?;
+        let empty = BTreeSet::new();
+        let ctx = IslandContext {
+            lands: &lands,
+            tracks: &original,
+            vias: &source.board.vias,
+            local_nets: &source.board.local_nets,
+            safe_local_nets: &BTreeSet::new(),
+            direct_pad_ties: &direct_pad_ties,
+            island_lands: &(0..lands.len()).collect::<Vec<_>>(),
+            island_tracks: &(0..original.len()).collect::<Vec<_>>(),
+            island_vias: &(0..source.board.vias.len()).collect::<Vec<_>>(),
+            added_tracks: &empty,
+            added_vias: &empty,
+            preserved: &empty,
+            displaced_tracks: &empty,
+            displaced_vias: &empty,
+            pour_items: &empty,
+            prior_split_tails: &[],
+            compound: false,
+            new_width_nm,
+            remove_vias,
+        };
+        ctx.solve_async(Topology::Capture(&mut source_rings)).await?;
+    }
 
     let n_lands = lands.len();
     let n_tracks = candidate.board.tracks.len();
@@ -416,7 +448,7 @@ async fn remove_redundant_loops_async(
             new_width_nm,
             remove_vias,
         };
-        let outcome = ctx.solve_async().await?;
+        let outcome = ctx.solve_async(Topology::Preserve(&source_rings)).await?;
         // Reserve the entire island before publishing any tails or dependent removals. Whole
         // deletions free slots; each split reuses its original slot for the first tail.
         let mut island_count = projected_track_count;
@@ -1220,6 +1252,12 @@ impl PourScan {
     }
 }
 
+/// The source pass stops at bridge classification. The candidate pass also solves the edit.
+enum Topology<'a> {
+    Capture(&'a mut BTreeSet<Uuid>),
+    Preserve(&'a BTreeSet<Uuid>),
+}
+
 /// Borrowed board data and island membership for one loop-removal solve.
 struct IslandContext<'a> {
     lands: &'a [Land],
@@ -1254,7 +1292,7 @@ impl IslandContext<'_> {
     /// Build the topological graph for one island and remove eligible redundant old chains
     /// inside each `added`-containing biconnected block. Keep the island if a split
     /// would invalidate the compound edit's clearance check.
-    async fn solve_async(&self) -> Result<IslandOutcome, CommandError> {
+    async fn solve_async(&self, mut topology: Topology<'_>) -> Result<IslandOutcome, CommandError> {
         let lands = self.lands;
         let tracks = self.tracks;
         let vias = self.vias;
@@ -1453,8 +1491,24 @@ impl IslandContext<'_> {
 
         // Pre-route bridge flags computed strictly on pre-existing copper (no added tracks or
         // added vias), then dropped before post-route block solving to minimize peak memory.
-        let track_is_old_bridge = old_track_bridge_flags_async(n_tracks, track_port_base, &track_is_added, &mut old_graph).await;
+        let mut track_is_old_bridge = old_track_bridge_flags_async(n_tracks, track_port_base, &track_is_added, &mut old_graph).await;
         drop(old_graph);
+        for (i, bridge) in track_is_old_bridge.iter_mut().enumerate() {
+            if i > 0 && i.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let id = tracks[island_tracks[i]].id();
+            match &mut topology {
+                Topology::Capture(rings) if !*bridge => {
+                    rings.insert(id);
+                }
+                Topology::Preserve(rings) if rings.contains(&id) => *bridge = false,
+                _ => {}
+            }
+        }
+        if matches!(topology, Topology::Capture(_)) {
+            return Ok(IslandOutcome::default());
+        }
 
         // Assign compact vertex IDs to each post-route port root.
         let mut root_to_vert: BTreeMap<usize, usize> = BTreeMap::new();

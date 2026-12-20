@@ -677,7 +677,7 @@ fn modifier_during_placement_removes_loop_only_when_held() {
     }
 }
 
-/// Post-placement shortcut calls `pcb.remove_loops` on the last route as one separate undo step
+/// Post-placement shortcut cleans up the recorded last route as one separate undo step
 /// (1st Undo restores old span while keeping new route; 2nd Undo removes new route), and clears /
 /// refuses with a status hint after any subsequent board edit or undo.
 #[test]
@@ -843,7 +843,7 @@ fn per_net_override_controls_loop_removal_and_persists() {
     // Persistence round-trip.
     h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::AllowLoops);
     let saved = h.state().board_appearance.storage_text();
-    let restored = crate::board_appearance::Appearance::from_storage(saved);
+    let restored = crate::board_appearance::Appearance::from_storage(saved).with_loop_storage(h.state().board_appearance.loop_storage_text());
     assert_eq!(restored.net_loop_override(board_target, net_a), NetLoopOverride::AllowLoops);
 
     let original = tracks(&h);

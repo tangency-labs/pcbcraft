@@ -1767,7 +1767,7 @@ three modes is enabled):
   customizable in **Preferences → Shortcuts**, default **Alt+L**): whenever an interactive
   route finishes without loop removal, the editor remembers that route's tracks, vias, and
   board revision until the next board edit or Undo. Pressing the shortcut runs
-  `pcb.remove_loops` as one separate undo step (the first Undo restores the old span while
+  cleanup on just that recorded route as one separate undo step (the first Undo restores the old span while
   keeping the new route; a second Undo removes the new route). If no eligible last route
   exists, it leaves the board unchanged and shows a brief status hint.
 
@@ -1816,11 +1816,10 @@ and `dry_run: true`. The preview returns the same `loop_removal` diff fields
 provisional. Use `split_tracks[].kept_tracks` from the applied response for
 the actual tail IDs.
 
-The same solver is also available as a
-standalone post-placement cleanup command, `pcb.remove_loops`, which preserves
-the named `keep_tracks` (and optional `keep_vias`) while removing redundant old
-loop spans in one undo step under identical mid-segment split, protection,
-`remove_vias` and `dry_run` rules.
+The post-placement shortcut is an editor action, not a command for cleaning up an
+arbitrary selection. Moving one side of an existing ring does not erase the other
+side. Moving an open stub into contact can create a new loop, in which case the
+preview marks the redundant old copper before you commit.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind
