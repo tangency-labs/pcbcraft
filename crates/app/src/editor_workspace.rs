@@ -109,6 +109,8 @@ impl<T> Deref for PaintHighlight<T> {
 /// A reveal addresses one live recipient and expires on input/revision or policy changes.
 #[derive(Debug)]
 struct PendingReveal {
+    // Manual navigation while a replacement preview loads supersedes the selection.
+    render_camera: Option<solidcraft_viewport::Camera>,
     source: ViewInput,
     target: ViewInput,
     policy: SelectionFollow,
@@ -852,7 +854,8 @@ impl EditorViews {
                 }
             {
                 let inspection = !net && self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
-                self.pending_reveal.insert(id, PendingReveal { source, target, policy, net, inspection });
+                let render_camera = view.render.as_ref().map(|state| state.reveal_camera());
+                self.pending_reveal.insert(id, PendingReveal { render_camera, source, target, policy, net, inspection });
             }
         }
     }
@@ -1207,13 +1210,26 @@ impl EditorViews {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn take_render_reveal(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
         let target = self.view(id).and_then(|view| view.layer_color_input(session)).map(|(input, _)| input);
-        self.take_reveal(id, session, policy, target).is_some_and(|pending| !pending.net)
+        let Some(pending) = self.take_reveal(id, session, policy, target) else { return false };
+        let Some(state) = self.view(id).and_then(|view| view.render.as_ref()) else { return false };
+        if pending.net || state.cancel_reveal() {
+            return false;
+        }
+        if !state.preview_current(session) {
+            // Only the preview worker needs to wake us. Revalidate the same token on its next paint.
+            self.pending_reveal.insert(id, pending);
+            return false;
+        }
+        true
     }
 
     /// Discard a queued pan if its source, recipient, policy or inspection has changed.
     fn take_reveal(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, target: Option<ViewInput>) -> Option<PendingReveal> {
         let pending = self.pending_reveal.remove(&id)?;
         if pending.policy != policy
+            || pending
+                .render_camera
+                .is_some_and(|pose| self.view(id).and_then(|v| v.render.as_ref()).is_none_or(|state| state.reveal_camera() != pose))
             || self.owner(id).is_none()
             || self.owner(pending.source.view()).is_none()
             || !self.view(pending.source.view()).is_some_and(|view| view.accepts(pending.source, session))
@@ -1400,7 +1416,7 @@ impl EditorViews {
             && let Some(source) = self.view(source).and_then(|view| view.input(session))
             && let Some(target) = self.view(shown).and_then(|view| view.input(session))
         {
-            self.pending_reveal.insert(shown, PendingReveal { source, target, policy, net: false, inspection: inspecting });
+            self.pending_reveal.insert(shown, PendingReveal { render_camera: None, source, target, policy, net: false, inspection: inspecting });
         }
         true
     }

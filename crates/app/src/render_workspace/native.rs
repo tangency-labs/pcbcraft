@@ -217,6 +217,21 @@ impl State {
         self.target
     }
 
+    /// Preserve the pose at selection time so later user navigation takes priority.
+    pub(crate) fn reveal_camera(&self) -> Camera {
+        self.camera
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cancel_reveal(&self) -> bool {
+        self.fit || self.frame.is_some() || self.error.is_some()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn preview_current(&self, session: &Session) -> bool {
+        self.displayed == self.request && self.displayed.is_some_and(|frame| frame.source_is_current(session))
+    }
+
     /// Show the copper color applied through this pane's layer picker.
     pub(crate) fn show_layout_copper_colors(&mut self) {
         self.use_layout_copper = true;
@@ -1535,44 +1550,10 @@ fn fit_clear(camera: &mut Camera, bounds: &Bounds, canvas: Rect, clear: Rect) {
     }
 }
 
-/// Pan once, without fitting or orbiting. A pan translates parallel to the image plane, so
-/// each corner's screen displacement is linear in the drag but can vary with perspective
-/// depth. Intersect the allowed drag intervals and choose the displacement nearest zero.
 #[cfg(not(target_arch = "wasm32"))]
-fn pan_to_selection(camera: &mut Camera, canvas: Rect, cards: &[Rect], scene: &Bounds, boxes: &[Bounds]) {
-    let (w, h) = (f64::from(canvas.width()), f64::from(canvas.height()));
-    let radius = scene.diagonal().max(1.0);
-    let mut shifted = *camera;
-    shifted.pan(h, h, h);
-    let mut visible = Rect::NOTHING;
-    let clear = workspace::catalog::uncovered(canvas, cards);
-    if !clear.is_positive() {
-        return;
-    }
-    let mut low = [f64::NEG_INFINITY; 2];
-    let mut high = [f64::INFINITY; 2];
-    for corner in boxes.iter().flat_map(super::components::corners) {
-        let Some((x, y, _)) = camera.to_screen(corner, w, h, radius) else { continue };
-        let Some((sx, sy, _)) = shifted.to_screen(corner, w, h, radius) else { continue };
-        let point = canvas.min + egui::vec2(x as f32, y as f32);
-        visible.extend_with(point);
-        for (axis, step) in [sx - x, sy - y].into_iter().enumerate() {
-            if step > 0.0 {
-                low[axis] = low[axis].max(f64::from(clear.min[axis] - point[axis]) * h / step);
-                high[axis] = high[axis].min(f64::from(clear.max[axis] - point[axis]) * h / step);
-            }
-        }
-    }
-    if !visible.is_positive() || canvas.contains_rect(visible) && !cards.iter().any(|card| card.intersects(visible)) {
-        return;
-    }
-    // If the selection is larger than the viewport, keep the nearest edge in view.
-    let delta = |i: usize| 0.0_f64.clamp(low[i].min(high[i]), low[i].max(high[i]));
-    let (dx, dy) = (delta(0), delta(1));
-    if dx.abs() > 0.001 || dy.abs() > 0.001 {
-        camera.pan(dx, dy, h);
-    }
-}
+mod reveal;
+#[cfg(not(target_arch = "wasm32"))]
+use reveal::pan_to_selection;
 
 /// The screen outlines of `boxes` in the scene frame, seen through `camera` on `canvas`. A box
 /// with a corner behind the camera is left out; `scene` sizes the depth range only.
@@ -1903,6 +1884,72 @@ mod tests {
         assert!(canvas.expand(0.01).contains_rect(rect));
         assert!((rect.right() - canvas.right()).abs() < 0.01);
         assert!((rect.bottom() - bar.top()).abs() < 0.01);
+    }
+
+    #[test]
+    fn render_follow_uses_the_space_beside_partial_overlays() {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 600.));
+        let compass = Rect::from_min_max(egui::pos2(870., 8.), egui::pos2(992., 130.));
+        let bar = Rect::from_min_max(egui::pos2(350., 540.), egui::pos2(650., 600.));
+        let bounds = Bounds { min: Vec3::new(-1., -1., 0.), max: Vec3::new(1., 1., 0.) };
+        let mut camera = Camera { distance: 100., ..Camera::default() };
+        camera.set_view(StandardView::Top);
+        camera.pan(600., 0., 600.);
+        pan_to_selection(&mut camera, canvas, &[compass, bar], &bounds, &[bounds]);
+        let rect = Rect::from_points(&selection_outlines(canvas, &camera, &bounds, &[bounds])[0]);
+        assert!((rect.right() - canvas.right()).abs() < 0.01);
+        assert!((rect.center().y - canvas.center().y).abs() < 0.01);
+
+        let other = Bounds { min: Vec3::new(-11., -1., 0.), max: Vec3::new(-9., 1., 0.) };
+        let parts = [bounds, other];
+        let outlines = selection_outlines(canvas, &camera, &bounds, &parts);
+        let left = Rect::from_points(&outlines[1]);
+        let between = Rect::from_min_max(egui::pos2(left.right() + 1., 0.), egui::pos2(rect.left() - 1., 600.));
+        assert!(between.is_positive() && canvas.contains_rect(left));
+        let before = camera;
+        pan_to_selection(&mut camera, canvas, &[between], &bounds, &parts);
+        assert_eq!(camera, before);
+    }
+
+    #[test]
+    fn render_follow_waits_for_a_restored_placement_in_the_replacement_preview() {
+        use crate::{editor_view::Workspace, preferences::SelectionFollow};
+        let mut h = harness();
+        h.state_mut().start_new_project_in(Workspace::Board);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        populated::populate(&mut app.session);
+        let [front, _] = populated::placements(&app.session);
+        let delete = json!({"footprints":[pick::footprint_id(front)],"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::DELETE_FOOTPRINTS, &delete).unwrap();
+        let layout = app.views.active.id();
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        wait_for_preview(&mut h);
+        let app = h.state_mut();
+        let render = app.views.active.id();
+        let state = app.views.active.render.as_mut().unwrap();
+        state.fit = false;
+        state.camera.set_view(StandardView::Top);
+        state.camera.pan(4000., 0., 600.);
+        let away = state.camera;
+        assert!(state.selection_boxes(&BTreeSet::from([front])).is_empty());
+        app.session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+        app.preferences.selection_follow = SelectionFollow::Both;
+        let params = json!({"view":layout.0,"footprints":[pick::footprint_id(front)]});
+        app.run_window_command(&ctx, "view.select_footprints", &params).unwrap();
+        assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
+        assert_ne!(app.views.pending_reveals(), 0);
+        app.views.active.render.as_mut().unwrap().camera.pan(100., 0., 600.);
+        assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
+        assert_eq!(app.views.pending_reveals(), 0, "manual navigation cancels the deferred pan");
+        app.views.active.render.as_mut().unwrap().camera = away;
+        app.run_window_command(&ctx, "view.select_footprints", &params).unwrap();
+        wait_for_preview(&mut h);
+        let state = h.state_mut().views.active.render.as_mut().unwrap();
+        assert_ne!(state.camera, away);
+        state.camera = away;
+        h.step();
+        assert_eq!(h.state().views.active.render.as_ref().unwrap().camera, away);
     }
 
     /// A PCB or schematic selection may reveal the part once, not lock the camera to it.
