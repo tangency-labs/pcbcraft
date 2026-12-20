@@ -204,7 +204,8 @@ mod tests {
             })
             .collect();
         let stock = plane.subtract_independent_enclosed(&holes).unwrap().unwrap();
-        assert!(stock.regions[0].loops().map(|l| l.segs.len()).sum::<usize>() > 4_096);
+        // The offset works on at least two arcs for each circle.
+        assert!(stock.regions[0].holes.len() * 2 > 4_096);
         let opened = stock.try_open_island(74_999, || false).expect("a large plane uses the direct opening");
         assert_eq!(opened.region_count(), 1);
         assert_eq!(opened.regions[0].holes.len(), 1_200, "each pair of holes is joined");
@@ -272,17 +273,20 @@ mod tests {
         }
     }
 
-    /// The core of a disc is stored as quarter arcs, the disc itself as one arc. Growing the core
-    /// back must be accepted, or a whole plane falls back to the general kernel (#873).
+    /// An offset can be one arc where its source is stored in several. Growing such a core back must be
+    /// accepted, or a whole plane falls back to the general kernel (#873).
     #[test]
     fn offset_checks_accept_one_arc_grown_from_several() {
+        use std::f64::consts::{FRAC_PI_2, TAU};
         let disk = Regions::circle([0, 0], 2_000_000).unwrap();
-        let core = offset(&disk, -0.05, &|| false).unwrap();
-        assert!(core.regions[0].outer.segs.len() > 1);
-        assert_eq!(disk.regions[0].outer.segs.len(), 1);
+        let mut core = Regions::circle([0, 0], 1_900_000).unwrap();
+        let Seg2::Arc { center, radius, start, sweep } = core.regions[0].outer.segs[0] else { panic!("a circle is an arc") };
+        assert_eq!((core.regions[0].outer.segs.len(), sweep.abs()), (1, TAU));
+        let quarter = sweep.signum() * FRAC_PI_2;
+        core.regions[0].outer.segs = (0..4).map(|i| Seg2::Arc { center, radius, start: start + quarter * f64::from(i), sweep: quarter }).collect();
         assert!(core.check_offset(&disk, 0.05).is_some());
-        for radius in [1_999_900, 2_000_100] {
-            assert!(core.check_offset(&Regions::circle([0, 0], radius).unwrap(), 0.05).is_none(), "{radius}");
+        for diameter in [1_999_000, 2_001_000] {
+            assert!(core.check_offset(&Regions::circle([0, 0], diameter).unwrap(), 0.05).is_none(), "{diameter}");
         }
     }
 

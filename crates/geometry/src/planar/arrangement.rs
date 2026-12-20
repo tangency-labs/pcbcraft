@@ -1136,13 +1136,13 @@ mod tests {
     #[test]
     fn a_plane_with_more_than_a_thousand_clearances_stays_in_one_arrangement() {
         const PITCH: i64 = 1_000_000;
-        const RADIUS: i64 = 400_000;
+        const DIAMETER: i64 = 800_000;
         let stock = rectangle(-PITCH, -PITCH, 50 * PITCH, 30 * PITCH);
-        let vias: Vec<_> = (0..1_500).map(|i| Regions::circle([i % 50 * PITCH, i / 50 * PITCH], RADIUS).unwrap()).collect();
+        let vias: Vec<_> = (0..1_500).map(|i| Regions::circle([i % 50 * PITCH, i / 50 * PITCH], DIAMETER).unwrap()).collect();
         let cut = difference_many(&stock, &vias).expect("1,501 input loops fit the limits and the work budget");
         assert_eq!(cut.region_count(), 1);
         assert_eq!(cut.regions[0].holes.len(), vias.len());
-        let expected = stock.area().unwrap().value_nm2 - vias.len() as f64 * std::f64::consts::PI * (RADIUS * RADIUS) as f64;
+        let expected = stock.area().unwrap().value_nm2 - vias.len() as f64 * std::f64::consts::PI * (DIAMETER * DIAMETER) as f64 / 4.0;
         assert!((cut.area().unwrap().value_nm2 / expected - 1.0).abs() < 1e-6);
         assert_eq!(cut.contains([0, 0]).unwrap(), Some(false));
         assert_eq!(cut.contains([PITCH / 2, PITCH / 2]).unwrap(), Some(true));
