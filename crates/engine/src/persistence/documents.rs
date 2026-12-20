@@ -362,7 +362,7 @@ pub(crate) const HATCHED_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/95";
 /// list of accepted design check findings. Written whenever the board has a waiver, and requires
 /// one, so a release that reads formats up to 95 reports the board as newer instead of refusing an
 /// unknown field.
-pub(crate) const WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/96";
+pub(crate) const WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/97";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1127,7 +1127,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// saved before format 72 existed.
 /// Board formats 83 and 84 require nonempty reference intent and validate it against the board's
 /// copper stack and net registry. Only format 84 requires an exact lineage review; formats 84 to
-/// 96 permit one, and formats 85 to 96 accept reference intent optionally.
+/// 97 permit one, and formats 85 to 97 accept reference intent optionally.
 /// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
 /// zones, matching groups and solder mask entries each optional), and requires a driving
 /// relation. Board format 82 accepts every format 80 record with driving relations optional,
@@ -1135,21 +1135,21 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// zone minimum width or a driving relation. Board format 85 accepts every format 84 record with
 /// each optional and requires a circular-arc drawing edge. Board format 86 accepts every format
 /// 85 record with each optional, drawing arcs included, and requires a via stitch group, which only
-/// formats 86 to 96 accept; a board whose vias carry one is also refused unless it has a board
+/// formats 86 to 97 accept; a board whose vias carry one is also refused unless it has a board
 /// setup. Board format 87 accepts every format 86 record, each optional, and requires a relation
 /// witness on a slanted edge. Board format 88 accepts every format 87 record, each optional, and
 /// requires a solder mask rule. Format 89 accepts every format 88 record, each optional, and
 /// requires a matching-group path member. Format 90 accepts every format 89 record, each
 /// optional, and requires `dimension_follow` as `keep_layout`. Format 91 accepts every format 90
-/// record, each optional, and requires a code drawing, which only formats 91 to 96 accept. Format
+/// record, each optional, and requires a code drawing, which only formats 91 to 97 accept. Format
 /// 92 accepts every format 91 record, each optional, and requires a parallel run limit, which only
-/// formats 92 to 96 accept. Format 93 accepts every format 92 record, each optional, and requires
+/// formats 92 to 97 accept. Format 93 accepts every format 92 record, each optional, and requires
 /// a matching-group pair member or pair skew limit, which earlier formats refuse. Format 94 adds required
 /// non-default text readability to the optional format 93 vocabulary. Format 95 accepts every
-/// format 94 record, each optional, and requires a hatched zone. Format 96 accepts
+/// format 94 record, each optional, and requires a hatched zone. Format 97 accepts
 /// every format 95 record, each optional, and requires a waiver. Only formats
-/// 88 to 96 accept the solder mask rule, only formats 89 to 96 accept path members, and only
-/// formats 87 to 96 accept slanted witnesses.
+/// 88 to 97 accept the solder mask rule, only formats 89 to 97 accept path members, and only
+/// formats 87 to 97 accept slanted witnesses.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -2087,7 +2087,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Format 93 accepts every format 92 record, each optional, and requires a matching-group pair
     // member or pair skew limit. Format 94 adds required non-default text readability to the
     // optional format 93 vocabulary. Format 95 accepts every format 94 record, each optional, and
-    // requires a hatched zone. Format 96 accepts every format 95 record, each optional, and
+    // requires a hatched zone. Format 97 accepts every format 95 record, each optional, and
     // requires a waiver.
     let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
@@ -2207,7 +2207,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // unconnected-island area limit; format 81 accepts the format 79 records and requires both a
     // multi-layer zone and that limit. Format 82 accepts every format 80 record with driving
     // relations optional, and requires an island area limit together with a zone minimum width
-    // or a driving relation. Formats 85 to 96 accept every format 75, 80 and 82 record
+    // or a driving relation. Formats 85 to 97 accept every format 75, 80 and 82 record
     // without requiring any of them. Format 70 and older refuse matching groups.
     let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
     let combined_island_area_format = board.format == COMBINED_ISLAND_AREA_BOARD_FORMAT;
@@ -2220,7 +2220,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
     // Format 71 exists for matching groups and requires them; the solder-mask format 72, the
-    // reference formats 83 and 84 and formats 85 to 96 carry the group vocabulary with the
+    // reference formats 83 and 84 and formats 85 to 97 carry the group vocabulary with the
     // groups optional.
     if (matching_group_format && board.matching_groups.is_none())
         || (!matching_group_format
@@ -2233,24 +2233,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96, and format 71 requires matching_groups"
+            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 97, and format 71 requires matching_groups"
                 .into(),
         );
     }
-    // Formats 83 and 84 require reference intent. Formats 85 to 96 carry those records
+    // Formats 83 and 84 require reference intent. Formats 85 to 97 carry those records
     // optionally, with the exact lineage itself identifying the stronger review.
     if (reference_format && board.reference_intent.is_none())
         || (!reference_format && !curved_vocabulary && board.reference_intent.is_some())
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
         return Err(
-            "board.json: reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96 and must be nonempty; formats 83 and 84 require it"
+            "board.json: reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 97 and must be nonempty; formats 83 and 84 require it"
                 .into(),
         );
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary {
-            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96 record".into());
+            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 97 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
@@ -2259,11 +2259,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_exact_lineage = board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage());
     if !curved_vocabulary && (board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT) != has_exact_lineage {
         return Err(
-            "board.json: exact reference review requires board format 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96; format 84 requires at least one exact review"
+            "board.json: exact reference review requires board format 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 97; format 84 requires at least one exact review"
                 .into(),
         );
     }
-    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 96 also
+    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 97 also
     // accept one, and every other format refuses one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
     let supports_zone_min_width = zone_min_width_format || curved_vocabulary || driving_format || combined_island_area_format || reference_format;
@@ -2273,7 +2273,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
     let supports_multi_layer_zones =
         multi_layer_zone_format || min_width_format || curved_vocabulary || driving_format || combined_island_area_format || reference_format;
-    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 96
+    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 97
     // also accept one, and every other format refuses one.
     let supports_island_area = island_area_format || curved_vocabulary || reference_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
@@ -2333,24 +2333,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: test-point marks require format 43, 59–73, 75 or 79–96 and a nonempty array.".into());
+        return Err("board.json: test-point marks require format 43, 59–73, 75 or 79–97 and a nonempty array.".into());
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–73, 75 or 79–96 and a nonempty array".into());
+        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–73, 75 or 79–97 and a nonempty array".into());
     }
     let arc_and_footprint_lock_format = board.format == ARC_LOCKED_FOOTPRINT_BOARD_FORMAT;
     let curved = board.format == ARC_BOARD_FORMAT || arc_and_footprint_lock_format;
     if (!current && !grouped && curved != board.arcs.is_some()) || board.arcs.as_ref().is_some_and(Vec::is_empty) {
         return Err(
-            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–73, 75 or 79–96 and a nonempty array; format 26 requires arcs, as does format 35."
+            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–73, 75 or 79–97 and a nonempty array; format 26 requires arcs, as does format 35."
                 .into(),
         );
     }
     let footprint_locks = board.format == LOCKED_FOOTPRINT_BOARD_FORMAT || arc_and_footprint_lock_format;
     if !current && !grouped && !with_teardrops && footprint_locks != board.footprints.iter().any(|footprint| footprint.locked) {
         return Err(
-            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–73, 75 or 79–96; each of formats 34 and 35 requires an authored footprint lock."
+            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–73, 75 or 79–97; each of formats 34 and 35 requires an authored footprint lock."
                 .into(),
         );
     }
@@ -2360,7 +2360,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
         return Err(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–96; format 24 requires an assignment."
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–97; format 24 requires an assignment."
                 .into(),
         );
     }
@@ -2370,7 +2370,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
         return Err(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–96. Format 22 requires at least one profile."
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–97. Format 22 requires at least one profile."
                 .into(),
         );
     }
@@ -2383,7 +2383,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
         return Err(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–96, and format 21 requires a placement origin."
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–97, and format 21 requires a placement origin."
                 .into(),
         );
     }
@@ -2396,7 +2396,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
         return Err(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–96 and a nonempty array; format 20 requires zones."
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–97 and a nonempty array; format 20 requires zones."
                 .into(),
         );
     }
@@ -2642,7 +2642,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
         if let Some(groups) = value["stackup"].get("layer_groups") {
             if !current {
-                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–73, 75 or 79–96.".into());
+                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–73, 75 or 79–97.".into());
             }
             if groups.as_array().is_some_and(Vec::is_empty) {
                 return Err("board.json: layer_groups must be omitted when empty.".into());
@@ -2822,7 +2822,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if (driving_format && !has_driving) || (has_driving && !driving_format && !combined_island_area_format && !curved_vocabulary && !reference_format)
     {
         return Err(
-            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96, and format 80 requires a driving relation"
+            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 97, and format 80 requires a driving relation"
                 .into(),
         );
     }
@@ -2835,20 +2835,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err(
-            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75 or 79–96; format 41 requires at least one group.".into()
+            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75 or 79–97; format 41 requires at least one group.".into()
         );
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
         return Err(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–96; format 25 requires at least one of them."
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–97; format 25 requires at least one of them."
                 .into(),
         );
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
         return Err(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–96; format 23 requires at least one of them."
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–97; format 23 requires at least one of them."
                 .into(),
         );
     }
@@ -3305,9 +3305,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
 /// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
-/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96) and a minimum width only when `supports_min_width` (format 69, 75, 80,
-/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96); each is omitted, never stored as 0, when disabled. A `layers` list needs
-/// board format 70, 75 or 79–96 (`supports_multi_layer`); the shared record refuses it with fewer
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 97) and a minimum width only when `supports_min_width` (format 69, 75, 80,
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 97); each is omitted, never stored as 0, when disabled. A `layers` list needs
+/// board format 70, 75 or 79–97 (`supports_multi_layer`); the shared record refuses it with fewer
 /// than two layers, so a one-layer zone has the single `layer` encoding only.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
@@ -3339,23 +3339,23 @@ fn decode_zone(
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75 or 79–96".into());
+        return Err("board.json: a zone layers list requires board format 70, 75 or 79–97".into());
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–96 zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–97 zone options and forbidden in earlier formats"
         ));
     }
     if let Some(limit) = policy.options.min_unconnected_island_area_nm2
         && (!supports_island_area || limit == 0)
     {
         return Err(
-            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96 and must be omitted when 0"
+            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 97 and must be omitted when 0"
                 .into(),
         );
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–96 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–97 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -5812,7 +5812,7 @@ impl BoardDrawingFormat {
     }
 }
 
-/// Select the native writer's generation from the board's features. A waiver needs format 96.
+/// Select the native writer's generation from the board's features. A waiver needs format 97.
 /// Otherwise a hatched zone needs format 95.
 /// Otherwise readable text needs format 94. Otherwise a matching-group pair
 /// member or pair skew limit needs format 93, otherwise a parallel run limit needs format 92, otherwise a code drawing needs format 91, otherwise Keep layout needs format 90, and each carries every lower record optionally. Otherwise
