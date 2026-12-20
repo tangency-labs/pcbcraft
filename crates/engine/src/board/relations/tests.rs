@@ -2060,6 +2060,11 @@ fn a_eco_compat_exact_base_command_contracts() {
             assert!(params.remove("then").is_some());
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
+        // Optional choices for pins that land on other pins or on another net (#967).
+        if let Some(connect_pins) = props.remove("connect_pins") {
+            assert_eq!(connect_pins, json!({"type": "boolean", "default": true}), "{name}");
+            assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
+        }
         match name.as_str() {
             // Final pose is optional for single assigned placement (#841).
             crate::PLACE_ASSIGNED_FOOTPRINT => {

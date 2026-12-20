@@ -1092,7 +1092,7 @@ fn paint_dangling(painter: &Painter, pos: Pos2, color: Color32) {
 }
 
 /// Mark an explicit connectable endpoint with the shared schematic pin styling.
-fn paint_pin(painter: &Painter, pos: Pos2, color: Color32) {
+pub(super) fn paint_pin(painter: &Painter, pos: Pos2, color: Color32) {
     painter.circle_stroke(pos, theme::SCHEMATIC_PIN_RADIUS, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color));
 }
 
