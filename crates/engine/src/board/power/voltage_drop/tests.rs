@@ -241,6 +241,7 @@ fn solve_network_solves_track_stitched_via_ladder() {
 fn solve_network_refuses_non_via_cycles() {
     let parallel_tracks = [net_edge(0, 1, 1.0, false), net_edge(0, 1, 2.0, false)];
     assert_eq!(solve_network(2, &parallel_tracks, 0, &[load(1, 1.0)]).unwrap_err(), FlowError::ParallelPaths);
+    assert_eq!(solve_network(3, &parallel_tracks, 0, &[load(1, 1.0), load(2, 1.0)]).unwrap_err(), FlowError::UnreachableLoad);
 
     let track_ring = [net_edge(0, 1, 1.0, false), net_edge(1, 2, 1.0, false), net_edge(2, 0, 1.0, false), net_edge(2, 3, 0.5, true)];
     assert_eq!(solve_network(4, &track_ring, 0, &[load(3, 1.0)]).unwrap_err(), FlowError::ParallelPaths);
