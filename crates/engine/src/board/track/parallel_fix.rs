@@ -807,23 +807,45 @@ struct UnlockedEntry {
     len: f64,
 }
 
-struct ChainCheckWork {
-    order: Vec<Uuid>,
-    start: Point,
-    end: Point,
-    width_nm: i64,
-    total_len: f64,
-    collinear_idx: usize,
-    proj_idx: usize,
-    f_min: f64,
-    f_max: f64,
-    items: BTreeSet<usize>,
+enum ChainWork {
+    BuildEndpoints {
+        idx: usize,
+        width_nm: Option<i64>,
+        at_point: BTreeMap<(i64, i64), Vec<usize>>,
+    },
+    FindFreeEnds {
+        width_nm: i64,
+        at_point: BTreeMap<(i64, i64), Vec<usize>>,
+        last_pt: Option<(i64, i64)>,
+        free: Vec<Point>,
+    },
+    WalkChain {
+        start: Point,
+        end: Point,
+        width_nm: i64,
+        total_len: f64,
+        at_point: BTreeMap<(i64, i64), Vec<usize>>,
+        visited: BTreeSet<usize>,
+        order: Vec<Uuid>,
+        point: Point,
+    },
+    Project {
+        order: Vec<Uuid>,
+        start: Point,
+        end: Point,
+        width_nm: i64,
+        total_len: f64,
+        proj_idx: usize,
+        f_min: f64,
+        f_max: f64,
+        items: BTreeSet<usize>,
+    },
 }
 
 struct LayerRunWork {
     layer: Uuid,
     unlocked: Vec<UnlockedEntry>,
-    chain: Option<ChainCheckWork>,
+    chain: Option<Box<ChainWork>>,
     single_idx: usize,
 }
 
@@ -833,7 +855,7 @@ enum CandidateRunsPhase {
         per_track: BTreeMap<Uuid, (usize, f64, f64, f64)>,
     },
     ClassifyTracks {
-        entries: IntoIter<(Uuid, (usize, f64, f64, f64))>,
+        entries: std::collections::btree_map::IntoIter<Uuid, (usize, f64, f64, f64)>,
         target_layers: Vec<Uuid>,
         by_layer: BTreeMap<Uuid, Vec<UnlockedEntry>>,
         locked_layers: BTreeSet<Uuid>,
@@ -883,13 +905,13 @@ impl CandidateRunsBuilder {
                         if per_track.is_empty() {
                             return Err(CommandError::InvalidParams("no straight track stretch was found to move".into()));
                         }
-                        let entries: Vec<_> = std::mem::take(per_track).into_iter().collect();
+                        let entries = std::mem::take(per_track).into_iter();
                         let target_layers = match self.target.layers {
                             ParallelLayers::Same => vec![self.target.layer_ids[0]],
                             ParallelLayers::Neighboring => vec![self.target.layer_ids[0], self.target.layer_ids[1]],
                         };
                         self.phase = CandidateRunsPhase::ClassifyTracks {
-                            entries: entries.into_iter(),
+                            entries,
                             target_layers,
                             by_layer: BTreeMap::new(),
                             locked_layers: BTreeSet::new(),
@@ -936,54 +958,162 @@ impl CandidateRunsBuilder {
                 }
                 CandidateRunsPhase::ProcessLayers { target_layers, by_layer, locked_layers, runs, top_singles, layer_work } => {
                     if let Some(work) = layer_work.as_mut() {
-                        if let Some(chain) = work.chain.as_mut() {
-                            if chain.collinear_idx < chain.order.len() {
-                                while *remaining > 0 && chain.collinear_idx < chain.order.len() {
-                                    *remaining -= 1;
-                                    let id = chain.order[chain.collinear_idx];
-                                    chain.collinear_idx += 1;
-                                    let ok = tracks.binary_search_by_key(&id, |t| t.id).ok().is_some_and(|i| {
-                                        cross_i128(chain.start, chain.end, tracks[i].start) == 0
-                                            && cross_i128(chain.start, chain.end, tracks[i].end) == 0
-                                    });
-                                    if !ok {
-                                        work.chain = None;
-                                        break;
+                        if let Some(chain) = work.chain.as_deref_mut() {
+                            let mut clear_chain = false;
+                            match chain {
+                                ChainWork::BuildEndpoints { idx, width_nm, at_point } => {
+                                    while *remaining > 0 && *idx < work.unlocked.len() {
+                                        *remaining -= 1;
+                                        let pos = *idx;
+                                        *idx += 1;
+                                        let track = &tracks[work.unlocked[pos].track_idx];
+                                        match *width_nm {
+                                            None => *width_nm = Some(track.width_nm),
+                                            Some(w) if w != track.width_nm => {
+                                                clear_chain = true;
+                                                break;
+                                            }
+                                            Some(_) => {}
+                                        }
+                                        for pt in [track.start, track.end] {
+                                            let touching = at_point.entry((pt.x_nm, pt.y_nm)).or_default();
+                                            touching.push(pos);
+                                            if touching.len() > 2 {
+                                                clear_chain = true;
+                                                break;
+                                            }
+                                        }
+                                        if clear_chain {
+                                            break;
+                                        }
+                                    }
+                                    if !clear_chain && *idx >= work.unlocked.len() {
+                                        if let Some(width_nm) = *width_nm {
+                                            let at_point = std::mem::take(at_point);
+                                            *chain = ChainWork::FindFreeEnds { width_nm, at_point, last_pt: None, free: Vec::new() };
+                                        } else {
+                                            clear_chain = true;
+                                        }
                                     }
                                 }
-                            } else {
-                                let u = unit_dir(chain.start, chain.end);
-                                while *remaining > 0 && chain.proj_idx < work.unlocked.len() {
-                                    *remaining -= 1;
-                                    let entry = &work.unlocked[chain.proj_idx];
-                                    chain.proj_idx += 1;
-                                    chain.items.insert(entry.item);
-                                    let track = &tracks[entry.track_idx];
-                                    let tu = unit_dir(track.start, track.end);
-                                    for s in [entry.from, entry.to] {
-                                        let px = track.start.x_nm as f64 + tu[0] * s;
-                                        let py = track.start.y_nm as f64 + tu[1] * s;
-                                        let proj = (px - chain.start.x_nm as f64) * u[0] + (py - chain.start.y_nm as f64) * u[1];
-                                        chain.f_min = chain.f_min.min(proj);
-                                        chain.f_max = chain.f_max.max(proj);
+                                ChainWork::FindFreeEnds { width_nm, at_point, last_pt, free } => {
+                                    while *remaining > 0 {
+                                        let next = match *last_pt {
+                                            None => at_point.first_key_value().map(|(&k, v)| (k, v.len())),
+                                            Some(prev) => at_point
+                                                .range((std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded))
+                                                .next()
+                                                .map(|(&k, v)| (k, v.len())),
+                                        };
+                                        let Some(((x_nm, y_nm), deg)) = next else {
+                                            if free.len() == 2 {
+                                                let (start, end) = (free[0], free[1]);
+                                                let total_len = dist_nm(start, end);
+                                                if total_len > 1. {
+                                                    let at_point = std::mem::take(at_point);
+                                                    let width_nm = *width_nm;
+                                                    *chain = ChainWork::WalkChain {
+                                                        start,
+                                                        end,
+                                                        width_nm,
+                                                        total_len,
+                                                        at_point,
+                                                        visited: BTreeSet::new(),
+                                                        order: Vec::with_capacity(work.unlocked.len()),
+                                                        point: start,
+                                                    };
+                                                } else {
+                                                    clear_chain = true;
+                                                }
+                                            } else {
+                                                clear_chain = true;
+                                            }
+                                            break;
+                                        };
+                                        *remaining -= 1;
+                                        *last_pt = Some((x_nm, y_nm));
+                                        if deg == 1 {
+                                            free.push(Point { x_nm, y_nm });
+                                            if free.len() > 2 {
+                                                clear_chain = true;
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
-                                if chain.proj_idx >= work.unlocked.len()
-                                    && let Some(chain) = work.chain.take()
-                                {
-                                    let f_min = chain.f_min.clamp(0., chain.total_len);
-                                    let f_max = chain.f_max.clamp(f_min, chain.total_len);
-                                    runs.push(StraightRun {
-                                        tracks: chain.order,
-                                        items: chain.items,
-                                        start: chain.start,
-                                        end: chain.end,
-                                        width_nm: chain.width_nm,
-                                        layer: work.layer,
-                                        facing_span: [f_min, f_max],
-                                        length_nm: chain.total_len,
-                                    });
+                                ChainWork::WalkChain { start, end, width_nm, total_len, at_point, visited, order, point } => {
+                                    while *remaining > 0 {
+                                        *remaining -= 1;
+                                        let next = at_point
+                                            .get(&(point.x_nm, point.y_nm))
+                                            .and_then(|touching| touching.iter().copied().find(|i| !visited.contains(i)));
+                                        if let Some(next) = next {
+                                            visited.insert(next);
+                                            let track = &tracks[work.unlocked[next].track_idx];
+                                            if cross_i128(*start, *end, track.start) != 0 || cross_i128(*start, *end, track.end) != 0 {
+                                                clear_chain = true;
+                                                break;
+                                            }
+                                            order.push(track.id);
+                                            *point = if track.start == *point { track.end } else { track.start };
+                                        } else {
+                                            if order.len() != work.unlocked.len() {
+                                                clear_chain = true;
+                                            } else {
+                                                let order = std::mem::take(order);
+                                                let (start, end, width_nm, total_len) = (*start, *end, *width_nm, *total_len);
+                                                *chain = ChainWork::Project {
+                                                    order,
+                                                    start,
+                                                    end,
+                                                    width_nm,
+                                                    total_len,
+                                                    proj_idx: 0,
+                                                    f_min: f64::INFINITY,
+                                                    f_max: f64::NEG_INFINITY,
+                                                    items: BTreeSet::new(),
+                                                };
+                                            }
+                                            break;
+                                        }
+                                    }
                                 }
+                                ChainWork::Project { order, start, end, width_nm, total_len, proj_idx, f_min, f_max, items } => {
+                                    let u = unit_dir(*start, *end);
+                                    while *remaining > 0 && *proj_idx < work.unlocked.len() {
+                                        *remaining -= 1;
+                                        let entry = &work.unlocked[*proj_idx];
+                                        *proj_idx += 1;
+                                        items.insert(entry.item);
+                                        let track = &tracks[entry.track_idx];
+                                        let tu = unit_dir(track.start, track.end);
+                                        for s in [entry.from, entry.to] {
+                                            let px = track.start.x_nm as f64 + tu[0] * s;
+                                            let py = track.start.y_nm as f64 + tu[1] * s;
+                                            let proj = (px - start.x_nm as f64) * u[0] + (py - start.y_nm as f64) * u[1];
+                                            *f_min = f_min.min(proj);
+                                            *f_max = f_max.max(proj);
+                                        }
+                                    }
+                                    if *proj_idx >= work.unlocked.len() {
+                                        let f_min = f_min.clamp(0., *total_len);
+                                        let f_max = f_max.clamp(f_min, *total_len);
+                                        runs.push(StraightRun {
+                                            tracks: std::mem::take(order),
+                                            items: std::mem::take(items),
+                                            start: *start,
+                                            end: *end,
+                                            width_nm: *width_nm,
+                                            layer: work.layer,
+                                            facing_span: [f_min, f_max],
+                                            length_nm: *total_len,
+                                        });
+                                        clear_chain = true;
+                                    }
+                                }
+                            }
+                            if clear_chain {
+                                work.chain = None;
                             }
                         } else if work.single_idx < work.unlocked.len() {
                             while *remaining > 0 && work.single_idx < work.unlocked.len() {
@@ -1021,29 +1151,8 @@ impl CandidateRunsBuilder {
                     } else if let Some(layer) = target_layers.next() {
                         *remaining -= 1;
                         let Some(unlocked) = by_layer.remove(&layer) else { continue };
-                        let mut chain = None;
-                        if !locked_layers.contains(&layer) && unlocked.len() > 1 {
-                            let ids: Vec<Uuid> = unlocked.iter().map(|entry| tracks[entry.track_idx].id).collect();
-                            if let Ok(replace_path::ResolvedChain { order, ends: (start, end), width_nm: Some(width_nm) }) =
-                                replace_path::resolve_chain(tracks, &ids)
-                            {
-                                let total_len = dist_nm(start, end);
-                                if total_len > 1. {
-                                    chain = Some(ChainCheckWork {
-                                        order,
-                                        start,
-                                        end,
-                                        width_nm,
-                                        total_len,
-                                        collinear_idx: 0,
-                                        proj_idx: 0,
-                                        f_min: f64::INFINITY,
-                                        f_max: f64::NEG_INFINITY,
-                                        items: BTreeSet::new(),
-                                    });
-                                }
-                            }
-                        }
+                        let chain = (!locked_layers.contains(&layer) && unlocked.len() > 1)
+                            .then(|| Box::new(ChainWork::BuildEndpoints { idx: 0, width_nm: None, at_point: BTreeMap::new() }));
                         *layer_work = Some(LayerRunWork { layer, unlocked, chain, single_idx: 0 });
                     } else {
                         let keep = MAX_CANDIDATE_RUNS.saturating_sub(runs.len());
@@ -1058,27 +1167,37 @@ impl CandidateRunsBuilder {
     }
 }
 
+/// Resumable monotonic-jog gap scan across `SpaceCheckWork::run_contours`.
+struct MonotonicCheck {
+    decision: clearance::Decision,
+    contour_idx: usize,
+    min_orig_gap: Option<f64>,
+}
+
 /// Resumable candidate-space check over a `JogPath`'s moved segments and probe decisions.
 struct SpaceCheckWork {
     jog: JogPath,
     move_len: f64,
     seg_idx: usize,
     run_contours: Vec<PadContour>,
-    contour_iter: Option<IntoIter<usize>>,
-    decisions: Option<IntoIter<clearance::Decision>>,
+    contours_done: bool,
+    last_item: Option<usize>,
+    decisions: Option<IntoIterclearance::Decision>,
+    monotonic_check: Option<MonotonicCheck>,
     is_jog: bool,
 }
 
 impl SpaceCheckWork {
     fn new(jog: JogPath, move_len: f64, run: &StraightRun) -> Self {
-        let items: Vec<usize> = run.items.iter().copied().collect();
         Self {
             jog,
             move_len,
             seg_idx: 0,
-            run_contours: Vec::with_capacity(items.len()),
-            contour_iter: Some(items.into_iter()),
+            run_contours: Vec::with_capacity(run.items.len()),
+            contours_done: false,
+            last_item: None,
             decisions: None,
+            monotonic_check: None,
             is_jog: false,
         }
     }
@@ -1095,15 +1214,42 @@ impl SpaceCheckWork {
         remaining: &mut usize,
     ) -> Result<bool, CommandError> {
         while *remaining > 0 {
-            if let Some(iter) = self.contour_iter.as_mut() {
-                if let Some(idx) = iter.next() {
+            if !self.contours_done {
+                let next = match self.last_item {
+                    None => run.items.first().copied(),
+                    Some(prev) => run.items.range((std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded)).next().copied(),
+                };
+                if let Some(idx) = next {
                     *remaining -= 1;
+                    self.last_item = Some(idx);
                     if let Some(obj) = query.objects().get(idx) {
                         self.run_contours.push(obj.contour.clone());
                     }
                     continue;
                 }
-                self.contour_iter = None;
+                self.contours_done = true;
+            }
+            if let Some(check) = self.monotonic_check.as_mut() {
+                if check.contour_idx < self.run_contours.len() {
+                    *remaining -= 1;
+                    let object = &query.objects()[check.decision.second];
+                    let gap = self.run_contours[check.contour_idx].gap(&object.contour);
+                    check.min_orig_gap = Some(check.min_orig_gap.map_or(gap, |cur| cur.min(gap)));
+                    check.contour_idx += 1;
+                    continue;
+                }
+                if let Some(done) = self.monotonic_check.take()
+                    && !done.min_orig_gap.is_some_and(|orig| done.decision.gap_nm + 1. >= orig)
+                {
+                    let object = &query.objects()[done.decision.second];
+                    return Err(CommandError::InvalidParams(format!(
+                        "no room to space track {} outward: the moved path would {}, inside the {} nm clearance",
+                        run.tracks[0],
+                        tune::approach(done.decision.gap_nm, &tune::describe(view, object)),
+                        done.decision.clearance_nm
+                    )));
+                }
+                continue;
             }
             if let Some(decisions) = self.decisions.as_mut() {
                 if let Some(decision) = decisions.next() {
@@ -1117,23 +1263,16 @@ impl SpaceCheckWork {
                         )));
                     }
                     if decision.clearance_violation {
-                        let monotonic_jog_away = same_layer_target
-                            && self.is_jog
-                            && object.intended_nets.as_slice() == [other_net]
-                            && self
-                                .run_contours
-                                .iter()
-                                .map(|c| c.gap(&object.contour))
-                                .reduce(f64::min)
-                                .is_some_and(|orig| decision.gap_nm + 1. >= orig);
-                        if !monotonic_jog_away {
-                            return Err(CommandError::InvalidParams(format!(
-                                "no room to space track {} outward: the moved path would {}, inside the {} nm clearance",
-                                run.tracks[0],
-                                tune::approach(decision.gap_nm, &tune::describe(view, object)),
-                                decision.clearance_nm
-                            )));
+                        if same_layer_target && self.is_jog && object.intended_nets.as_slice() == [other_net] {
+                            self.monotonic_check = Some(MonotonicCheck { decision, contour_idx: 0, min_orig_gap: None });
+                            continue;
                         }
+                        return Err(CommandError::InvalidParams(format!(
+                            "no room to space track {} outward: the moved path would {}, inside the {} nm clearance",
+                            run.tracks[0],
+                            tune::approach(decision.gap_nm, &tune::describe(view, object)),
+                            decision.clearance_nm
+                        )));
                     }
                     continue;
                 }
@@ -1175,7 +1314,7 @@ impl SpaceCheckWork {
 struct SideCandidates {
     mover_net: usize,
     other_net: usize,
-    other_track_ids: Vec<Uuid>,
+    other_track_ids: BTreeSet<Uuid>,
     runs: Vec<StraightRun>,
     preexisting_others: NetViolations,
 }
@@ -1187,7 +1326,7 @@ enum ShiftPrepPhase {
 
 enum RunPrepPhase {
     CollectOthers {
-        id_idx: usize,
+        last_id: Option<Uuid>,
         other_indices: Vec<usize>,
         signed_sum: f64,
         weight_sum: f64,
@@ -1199,6 +1338,7 @@ enum RunPrepPhase {
         shift: Option<(i64, i64)>,
         shift_prep: Option<ShiftPrepPhase>,
         space_check: Option<Box<SpaceCheckWork>>,
+        ready_jog: Option<(i64, JogPath, f64)>,
         anchor_idx: usize,
         growth_step: usize,
         target_offset_len: f64,
@@ -1242,13 +1382,14 @@ impl SideCursor {
             self.advance_run(gap_bands_len, runs_len);
             return;
         };
-        let RunPrepPhase::Ready { normals, normal_idx, shift, shift_prep, space_check, anchor_idx, growth_step, target_offset_len, .. } =
+        let RunPrepPhase::Ready { normals, normal_idx, shift, shift_prep, space_check, ready_jog, anchor_idx, growth_step, target_offset_len, .. } =
             &mut active.phase
         else {
             self.advance_run(gap_bands_len, runs_len);
             return;
         };
         *space_check = None;
+        *ready_jog = None;
         *growth_step = 0;
         *target_offset_len = initial_excess_nm.max(1.);
         *anchor_idx += 1;
@@ -1315,8 +1456,8 @@ struct ActiveVerify {
 
 enum PendingSidePhase {
     CollectOtherIds { stretch_idx: usize, ids: BTreeSet<Uuid> },
-    BuildRuns { other_track_ids: Vec<Uuid>, builder: CandidateRunsBuilder },
-    BaselineThirdNets { other_track_ids: Vec<Uuid>, runs: Vec<StraightRun>, stepper: NetViolationsStepper },
+    BuildRuns { other_track_ids: BTreeSet<Uuid>, builder: CandidateRunsBuilder },
+    BaselineThirdNets { other_track_ids: BTreeSet<Uuid>, runs: Vec<StraightRun>, stepper: NetViolationsStepper },
 }
 
 struct PendingSideSetup {
@@ -1529,7 +1670,7 @@ impl Planner {
                                 *stretch_idx += 1;
                             }
                             if *stretch_idx >= stretches.len() {
-                                let other_track_ids = std::mem::take(ids).into_iter().collect();
+                                let other_track_ids = std::mem::take(ids);
                                 pending.phase = PendingSidePhase::BuildRuns { other_track_ids, builder: CandidateRunsBuilder::new(setup.target) };
                             }
                         }
@@ -1890,7 +2031,7 @@ impl Planner {
                 *env.completed = env.completed.saturating_add(1);
                 search.cursors[side_idx].active = Some(ActiveRunCursor {
                     target_gap_nm,
-                    phase: RunPrepPhase::CollectOthers { id_idx: 0, other_indices: Vec::new(), signed_sum: 0., weight_sum: 0. },
+                    phase: RunPrepPhase::CollectOthers { last_id: None, other_indices: Vec::new(), signed_sum: 0., weight_sum: 0. },
                 });
                 continue;
             }
@@ -1899,13 +2040,21 @@ impl Planner {
             let ready_jog: Option<(i64, JogPath, f64)> = {
                 let Some(active) = search.cursors[side_idx].active.as_mut() else { continue };
                 match &mut active.phase {
-                    RunPrepPhase::CollectOthers { id_idx, other_indices, signed_sum, weight_sum } => {
+                    RunPrepPhase::CollectOthers { last_id, other_indices, signed_sum, weight_sum } => {
                         let other_ids = &search.sides[side_idx].other_track_ids;
                         let start_rem = remaining;
-                        while remaining > 0 && *id_idx < other_ids.len() {
+                        let mut finished = false;
+                        while remaining > 0 {
+                            let next = match *last_id {
+                                None => other_ids.first().copied(),
+                                Some(prev) => other_ids.range((std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded)).next().copied(),
+                            };
+                            let Some(id) = next else {
+                                finished = true;
+                                break;
+                            };
                             remaining -= 1;
-                            let id = other_ids[*id_idx];
-                            *id_idx += 1;
+                            *last_id = Some(id);
                             if let Ok(idx) = tracks.binary_search_by_key(&id, |t| t.id) {
                                 let track = &tracks[idx];
                                 if track.layer == other_layer {
@@ -1922,7 +2071,7 @@ impl Planner {
                             }
                         }
                         *env.completed = env.completed.saturating_add(start_rem - remaining);
-                        if *id_idx < other_ids.len() {
+                        if !finished {
                             continue;
                         }
                         if other_indices.is_empty() {
@@ -1938,6 +2087,7 @@ impl Planner {
                             shift: None,
                             shift_prep: None,
                             space_check: None,
+                            ready_jog: None,
                             anchor_idx: 0,
                             growth_step: 0,
                             target_offset_len: search.initial_excess_nm.max(1.),
@@ -1946,8 +2096,13 @@ impl Planner {
                         continue;
                     }
                     RunPrepPhase::Ready {
-                        other_indices, normals, normal_idx, shift, shift_prep, space_check, anchor_idx, target_offset_len, ..
+                        other_indices, normals, normal_idx, shift, shift_prep, space_check, ready_jog, anchor_idx, target_offset_len, ..
                     } => {
+                        if let Some(ready) = ready_jog.take() {
+                            remaining -= 1;
+                            *env.completed = env.completed.saturating_add(1);
+                            Some(ready)
+                        } else {
                         let normal = normals[*normal_idx];
                         if shift.is_none() {
                             let prep = shift_prep.get_or_insert(ShiftPrepPhase::Base { idx: 0, needed: 0., any: false });
@@ -2043,12 +2198,16 @@ impl Planner {
                         *env.completed = env.completed.saturating_add(start_rem - remaining);
                         match check_res {
                             Ok(false) => continue,
-                            Ok(true) => space_check.take().map(|done| (shift_nm, done.jog, done.move_len)),
+                            Ok(true) => {
+                                *ready_jog = space_check.take().map(|done| (shift_nm, done.jog, done.move_len));
+                                continue;
+                            }
                             Err(error) => {
                                 search.record_error(error);
                                 search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
                                 continue;
                             }
+                        }
                         }
                     }
                 }

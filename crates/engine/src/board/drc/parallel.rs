@@ -713,10 +713,27 @@ struct PairMembershipsBuilder {
     phase: PairMembershipsPhase,
 }
 
+enum TerminalLookup {
+    Baseline(crate::board::update::TerminalNets),
+    Live(crate::hierarchy::Connectivity),
+}
+
 enum PairMembershipsPhase {
     Init,
-    Intent { entries: std::collections::btree_map::IntoIter<Uuid, usize> },
-    Expand { pair_idx: usize, pos_list: Vec<usize>, neg_list: Vec<usize>, pos_idx: usize, neg_idx: usize },
+    Terminals {
+        lookup: Box<TerminalLookup>,
+        entries: std::collections::btree_map::IntoIter<(u64, String), Uuid>,
+    },
+    Intent {
+        entries: std::collections::btree_map::IntoIter<Uuid, usize>,
+    },
+    Expand {
+        pair_idx: usize,
+        pos_list: Vec<usize>,
+        neg_list: Vec<usize>,
+        pos_idx: usize,
+        neg_idx: usize,
+    },
 }
 
 impl PairMembershipsBuilder {
@@ -733,17 +750,28 @@ impl PairMembershipsBuilder {
                     if project.differential_pairs().is_empty() {
                         return Some(BTreeSet::new());
                     }
-                    let accepted = project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
-                    let graph = accepted.is_none().then(|| project.electrical_connectivity());
-                    for ((component, terminal), net) in project.persistent_terminal_nets().unwrap_or_default() {
-                        let member = match &accepted {
-                            Some(accepted) => accepted.get(&(component, terminal.as_str())).copied(),
-                            None => project.component_terminal(component, &terminal).and_then(|terminal| graph.as_ref()?.net_index_for(terminal)),
+                    let lookup = Box::new(match project.board.baseline.as_ref() {
+                        Some(baseline) => TerminalLookup::Baseline(baseline.terminal_nets()),
+                        None => TerminalLookup::Live(project.electrical_connectivity()),
+                    });
+                    let entries = project.persistent_terminal_nets().unwrap_or_default().into_iter();
+                    self.phase = PairMembershipsPhase::Terminals { lookup, entries };
+                }
+                PairMembershipsPhase::Terminals { lookup, entries } => {
+                    while *remaining > 0 {
+                        let Some(((component, terminal), net)) = entries.next() else {
+                            *remaining -= 1;
+                            let entries = project.board_intent_memberships().ids.into_iter();
+                            self.phase = PairMembershipsPhase::Intent { entries };
+                            break;
+                        };
+                        *remaining -= 1;
+                        let member = match lookup.as_ref() {
+                            TerminalLookup::Baseline(accepted) => accepted.get(component, &terminal),
+                            TerminalLookup::Live(graph) => project.component_terminal(component, &terminal).and_then(|t| graph.net_index_for(t)),
                         };
                         self.members.entry(net).or_default().extend(member);
                     }
-                    let entries = project.board_intent_memberships().ids.into_iter();
-                    self.phase = PairMembershipsPhase::Intent { entries };
                 }
                 PairMembershipsPhase::Intent { entries } => {
                     while *remaining > 0 {
@@ -1026,7 +1054,7 @@ impl PairAnalysisStepper {
                         }
                         self.limits.push((
                             ApplicableLimit { index, layers: rule.layers, gap_nm: rule.gap_nm, length_nm: rule.length_nm },
-                            Limit { classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 },
+                            Limit { index, classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 },
                         ));
                     }
                     if *rule_idx >= rules.len() {
@@ -1103,8 +1131,10 @@ impl PairAnalysisStepper {
                                 ParallelLayers::Neighboring => &mut self.reach[1],
                             };
                             *slot = Some(slot.map_or(limit.gap, |known| known.max(limit.gap)));
-                            self.applicable
-                                .push((*info, Limit { classes: limit.classes, layers: limit.layers, gap: limit.gap, length: limit.length }));
+                            self.applicable.push((
+                                *info,
+                                Limit { index: limit.index, classes: limit.classes, layers: limit.layers, gap: limit.gap, length: limit.length },
+                            ));
                             self.applicable_limits.push(*info);
                         }
                     }
@@ -1524,10 +1554,12 @@ impl NetViolationsStepper {
                     }
                     while remaining > 0 && *rule_idx < rules.len() {
                         remaining -= 1;
-                        let rule = &rules[*rule_idx];
+                        let index = *rule_idx;
+                        let rule = &rules[index];
                         *rule_idx += 1;
                         if rule.classes.iter().flatten().all(|class| view.net_class_name(*class).is_some()) {
                             self.limits.push(Limit {
+                                index,
                                 classes: rule.classes,
                                 layers: rule.layers,
                                 gap: rule.gap_nm as f64,

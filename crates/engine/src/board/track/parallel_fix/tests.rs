@@ -1307,3 +1307,103 @@ fn global_band_order_prefers_narrower_band_on_second_mover() {
     assert_eq!(proposal["after"]["passes"], json!(true));
     assert!(parallel_findings(&s).is_empty());
 }
+
+/// On a board with differential pairs, `PairAnalysisStepper` must step through persistent
+/// terminal memberships within `budget` and `CopperEditJob` must honor cancellation between steps.
+#[test]
+fn differential_pair_memberships_step_and_cancel_within_budget() {
+    let mut s = forty_mm_at_015();
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    for symbol in [symbols[0], symbols[2]] {
+        apply(&mut s, PROMOTE, json!({"anchor": {"symbol": symbol, "terminal": "2"}}));
+    }
+    let persistent: Vec<_> = s.project().unwrap().net_registry.records.iter().map(|record| record.id).collect();
+    apply(&mut s, CREATE_PAIR, json!({"pair": new_pair_id().unwrap(), "name": "DIFF0", "positive": persistent[0], "negative": persistent[1]}));
+    let project_id = s.project().unwrap().id;
+    let scope = s.project().unwrap().net_scope();
+    let pair_nets = json!([
+        {"kind": "persistent", "id": persistent[0], "project": project_id, "scope": scope},
+        {"kind": "persistent", "id": persistent[1], "project": project_id, "scope": scope},
+    ]);
+
+    let target = s.project().unwrap().board_target().unwrap();
+    let prep = s.copper_preparation(target).unwrap();
+    let source = prep.source();
+    let view = source.snapshot.board_view(source.target).unwrap();
+    let query = ClearanceQuery::for_source(source).unwrap();
+    let uncanceled = AtomicBool::new(false);
+    let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": pair_nets}), &uncanceled).unwrap();
+
+    let mut stepper = drc::parallel::PairAnalysisStepper::new(req.nets[0], req.nets[1]);
+    let mut steps = 0usize;
+    let analysis = loop {
+        steps += 1;
+        if let Some(done) = stepper.step(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, 1) {
+            break done;
+        }
+        assert!(steps < 10_000, "differential-pair stepper did not converge");
+    };
+    assert!(analysis.is_differential_pair);
+    assert!(steps > 10, "expected incremental stepping across tracks, persistent terminals, intent, and pair expansion, got {steps}");
+
+    // Production job stepped with budget = 1 yields cleanly and honors cancellation mid-plan.
+    let rev_before = s.revision();
+    let params = json!({"nets": pair_nets, "expected_revision": rev_before});
+    let mut job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
+    for _ in 0..5 {
+        assert!(!job.step(1), "job should still be stepping at budget 1");
+    }
+    job.cancellation().store(true, Ordering::Release);
+    assert!(job.step(1), "canceled job must finish immediately on next step");
+    assert!(job.take_result().unwrap().is_none());
+    assert_eq!(s.revision(), rev_before);
+}
+
+/// A multi-segment collinear chain must resolve, probe monotonic jog clearance, and apply cleanly
+/// when `CopperEditJob` is stepped one work unit at a time.
+#[test]
+fn collinear_chain_steps_within_budget_one_and_passes() {
+    let mut s = fixture(2);
+    let front = copper_layers(&s)[0];
+    // Net 0: 4-segment collinear chain (4 x 10 mm) along y = 14.80 mm.
+    let pad0 = left_pad(&s, 5);
+    apply(
+        &mut s,
+        ADD_TRACKS,
+        json!({
+            "layer": front,
+            "width_nm": WIDTH,
+            "points": [
+                pad0,
+                Point { x_nm: 8 * MM, y_nm: 5 * MM },
+                Point { x_nm: 8 * MM, y_nm: 14_800_000 },
+                Point { x_nm: 18 * MM, y_nm: 14_800_000 },
+                Point { x_nm: 28 * MM, y_nm: 14_800_000 },
+                Point { x_nm: 38 * MM, y_nm: 14_800_000 },
+                Point { x_nm: 48 * MM, y_nm: 14_800_000 },
+            ]
+        }),
+    );
+    // Net 1: 40 mm straight run at y = 15.20 mm (0.15 mm edge gap).
+    route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+    assert_eq!(parallel_findings(&s).len(), 1);
+
+    let net0 = net_target(&s, 0);
+    let net1 = net_target(&s, 1);
+    let params = json!({"nets": [net0.clone(), net1], "move_net": net0, "dry_run": false, "expected_revision": s.revision()});
+    let mut job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
+    let mut steps = 0usize;
+    while !job.step(1) {
+        steps += 1;
+        assert!(steps < 50_000, "collinear chain budget=1 job did not converge");
+    }
+    let prepared = job.take_result().unwrap().expect("expected prepared collinear-chain proposal");
+    let (_, report) = s.commit_copper_edit_with_report(prepared).unwrap();
+    let report = report.expect("expected parallel-run proposal report");
+    let proposal = &report["propose_parallel_run_fix"]["proposal"];
+    assert_eq!(proposal["after"]["passes"], json!(true));
+    assert_eq!(proposal["tracks"].as_array().unwrap().len(), 4);
+    assert!(parallel_findings(&s).is_empty());
+}
