@@ -1088,9 +1088,7 @@ fn the_merged_design_rules_take_the_format_their_content_needs() {
         apply(session, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
         session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id
     };
-    let rule = |name: &str, scope: Value, value_nm: i64| {
-        json!({"definition":{"name":name,"kind":"clearance_nm","scope":scope,"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}}})
-    };
+    let rule = |name: &str, scope: Value, value_nm: i64| json!({"definition":{"name":name,"kind":"clearance_nm","scope":scope,"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}}});
     let set = |name: &str, clearance_nm: i64| json!({"definition":{"name":name,"values":{"clearance_nm":clearance_nm}}});
     let add_rule = |session: &mut Session, name: &str, scope: Value, value_nm: i64| -> uuid::Uuid {
         let before: BTreeSet<uuid::Uuid> = session.project().unwrap().design_rules().iter().map(|rule| rule.id).collect();

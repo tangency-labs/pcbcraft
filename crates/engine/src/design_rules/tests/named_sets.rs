@@ -213,9 +213,7 @@ fn equal_rank_matrix_cells_tighten_minimum_clearance_before_uuid_tie_break() {
     let b = class(&mut s, "B");
     let set = add_set(&mut s);
     let pair_scope = json!({"class_pair":[a,b]});
-    let inline = |name: &str, scope: Value, value_nm: i64, priority: u32| {
-        json!({"name":name,"kind":"clearance_nm","scope":scope,"value_nm":value_nm,"priority":priority,"enabled":{"live":true,"full":true}})
-    };
+    let inline = |name: &str, scope: Value, value_nm: i64, priority: u32| json!({"name":name,"kind":"clearance_nm","scope":scope,"value_nm":value_nm,"priority":priority,"enabled":{"live":true,"full":true}});
 
     // Order two equal-priority project cells by UUID and give the higher UUID the stricter value.
     let first = create(&mut s, inline("First", pair_scope.clone(), 250_000, 1));
