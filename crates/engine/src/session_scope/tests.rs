@@ -531,11 +531,16 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
-            sources::PREVIEW_LOCAL_FOOTPRINT => {
+            sources::PREVIEW_LOCAL_FOOTPRINT | sources::PREVIEW_LOCAL_SYMBOL => {
                 // Read-only preview shares the same lookup/validation errors as edit sessions
                 // without ever mutating project state or returning OutOfScope.
-                let item = serde_json::to_value(crate::authoring::Item::new(crate::authoring::Kind::Footprint).unwrap()).unwrap();
-                let params = json!({"part_instance":"component-999","item":item});
+                let kind = if id == sources::PREVIEW_LOCAL_SYMBOL { crate::authoring::Kind::Symbol } else { crate::authoring::Kind::Footprint };
+                let item = serde_json::to_value(crate::authoring::Item::new(kind).unwrap()).unwrap();
+                let params = if id == sources::PREVIEW_LOCAL_SYMBOL {
+                    json!({"instances":["component-999"],"item":item})
+                } else {
+                    json!({"part_instance":"component-999","item":item})
+                };
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {

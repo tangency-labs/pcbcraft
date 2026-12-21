@@ -40,6 +40,11 @@ export interface CommandSignatures {
     "expected_revision": number;
   }): unknown;
   /** Window command. */
+  "app.library_apply_local_symbol"(options: {
+    "document": number;
+    "expected_revision": number;
+  }): unknown;
+  /** Window command. */
   "app.library_browse"(options: {
     "browser_width"?: number;
     "definition_revision"?: number;
@@ -677,6 +682,11 @@ export interface CommandSignatures {
     "item": object;
     "part_instance": string;
   }): unknown;
+  "library.apply_local_symbol"(options: {
+    "expected_revision": number;
+    "instances": Array<string>;
+    "item": object;
+  }): unknown;
   "library.available_revisions"(options: Record<string, never>): unknown;
   "library.check"(options: {
     "documents": Record<string, string>;
@@ -918,6 +928,11 @@ export interface CommandSignatures {
     "expected_revision"?: number;
     "item": object;
     "part_instance": string;
+  }): unknown;
+  "library.preview_local_symbol"(options: {
+    "expected_revision"?: number;
+    "instances": Array<string>;
+    "item": object;
   }): unknown;
   "library.preview_pin_remap"(options: {
     "base_revision"?: string;

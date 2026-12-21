@@ -894,6 +894,36 @@
         "type": "object"
       }
     },
+    "library.apply_local_symbol": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instances": {
+            "items": {
+              "pattern": "^component-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "item": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "instances",
+          "item",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "library.available_revisions": {
       "params": {
         "additionalProperties": false,
@@ -2233,6 +2263,35 @@
         },
         "required": [
           "part_instance",
+          "item"
+        ],
+        "type": "object"
+      }
+    },
+    "library.preview_local_symbol": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instances": {
+            "items": {
+              "pattern": "^component-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "item": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "instances",
           "item"
         ],
         "type": "object"
@@ -40774,6 +40833,27 @@
       "scope": "window"
     },
     "app.library_apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_apply_local_symbol": {
       "params": {
         "additionalProperties": false,
         "properties": {

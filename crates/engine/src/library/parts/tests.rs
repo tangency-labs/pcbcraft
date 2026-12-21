@@ -784,7 +784,8 @@ fn symbol_category_binding_round_trips_without_reinterpreting_older_formats() {
     let docs = documents();
     let mut symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
     symbol.library = "parts-demo".into();
-    symbol.provenance = Some(crate::library::sources::Provenance { library_name: "Native Parts Demo".into(), license: "MIT OR Apache-2.0".into() });
+    symbol.provenance =
+        Some(crate::library::sources::Provenance { library_name: "Native Parts Demo".into(), license: "MIT OR Apache-2.0".into(), origin: None });
     let mut item = crate::authoring::Item::from_symbol(&symbol).unwrap();
     item.behavior = Some(crate::library::Behavior::Power { terminal: "1".into() });
     item.defaults = Some(crate::library::Defaults::default());
