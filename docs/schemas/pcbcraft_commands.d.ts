@@ -6778,6 +6778,56 @@ export interface CommandSignatures {
     "x_nm": number;
     "y_nm": number;
   }): unknown;
+  "schematic.set_directives"(options: {
+    "directives": Array<{
+      "entries": Array<({
+        "class"?: never;
+        "gap_nm"?: never;
+        "kind": "rule";
+        "name"?: never;
+        "negative"?: never;
+        "net"?: never;
+        "priority": number;
+        "property": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
+        "value_nm": number;
+      } | {
+        "class": string;
+        "gap_nm"?: never;
+        "kind": "class";
+        "name"?: never;
+        "negative"?: never;
+        "net"?: never;
+        "priority"?: never;
+        "property"?: never;
+        "value_nm"?: never;
+      } | {
+        "class"?: never;
+        "gap_nm": number;
+        "kind": "pair";
+        "name": string;
+        "negative": string;
+        "net"?: never;
+        "priority"?: never;
+        "property"?: never;
+        "value_nm"?: never;
+      } | {
+        "class"?: never;
+        "gap_nm"?: never;
+        "kind": "reference";
+        "name"?: never;
+        "negative"?: never;
+        "net": string;
+        "priority"?: never;
+        "property"?: never;
+        "value_nm"?: never;
+      })>;
+      "id": string;
+      "net": string;
+      "topology_changed"?: boolean;
+    }>;
+    "expected_revision": number;
+    "project": string;
+  }): unknown;
   "schematic.set_graphic"(options: {
     "dry_run"?: boolean;
     "expected_revision": number;
