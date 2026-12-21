@@ -21,8 +21,9 @@ pub struct InstanceOverrides {
 }
 
 impl InstanceOverrides {
-    /// Pin a selection from the project's component library closure, or reset to the shared part.
-    /// Its package key, requirements and manufacturer travel with the pinned part revision.
+    /// Pin a selection from the project's pinned library closure (components and assembly
+    /// variants), or reset to the shared part. Its package key, requirements and manufacturer
+    /// travel with the pinned part revision.
     pub fn set_part(&mut self, selection: Option<&Selection>) {
         self.part = selection.map(Selection::record);
     }
@@ -112,8 +113,16 @@ impl Project {
         apply().map_err(|error| format!("{} (component-{}): {error}", row.reference, row.id))
     }
 
+    /// Resolve a stored part record against the project's pinned selections (components and
+    /// assembly-variant substitutions). Rejects any part or manufacturer absent from that
+    /// closure (`Missing pinned instance part.` / `Missing pinned instance manufacturer.`) or
+    /// failing [`Selection::validate`].
     fn instance_selection(&self, record: &Record) -> Result<Selection, String> {
-        let pinned = || self.components.values().filter_map(|part| part.part.as_ref());
+        let pinned = || {
+            let parts = self.components.values().filter_map(|part| part.part.as_ref());
+            let substitutes = self.assembly_variants.iter().flat_map(|variant| variant.substitutions.values());
+            parts.chain(substitutes)
+        };
         let source = pinned().find(|s| s.resolved.definition.reference() == record.definition).ok_or("Missing pinned instance part.")?;
         let manufacturer = match &record.manufacturer {
             Some(key) => Some(

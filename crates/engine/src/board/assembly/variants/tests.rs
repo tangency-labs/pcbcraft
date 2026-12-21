@@ -756,6 +756,8 @@ mod substitution {
         (s, component)
     }
 
+    /// Channel part overrides enforce symbol compatibility and typed value checks using pinned
+    /// parts, leaving the saved board and assembly variants byte-for-byte unchanged.
     #[test]
     fn channel_overrides_use_pinned_parts_without_changing_the_board_or_variant() {
         let (mut s, _) = fixture();
@@ -793,6 +795,8 @@ mod substitution {
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     }
 
+    /// When a project edit makes multiple channel bindings stale at once, unaffected bindings
+    /// remain inspectable and each stale binding can be reset or updated independently.
     #[test]
     fn channel_overrides_recover_when_multiple_bindings_become_stale() {
         use crate::instances::InstanceOverrides;
@@ -831,6 +835,7 @@ mod substitution {
         assert_eq!(netlist.components[2].value, p.components().next().unwrap().value());
     }
 
+    /// Power symbols refuse part overrides as well as value overrides.
     #[test]
     fn channel_overrides_reject_part_override_on_power_symbols() {
         use crate::instances::InstanceOverrides;
@@ -848,6 +853,74 @@ mod substitution {
         choice.set_part(p.components().find_map(|c| c.part.as_ref()));
         let error = p.with_instance_overrides(&records, power.circuit_use, power.definition, choice).unwrap_err();
         assert!(error.contains("Power symbols"), "{error}");
+    }
+
+    /// A part or manufacturer pinned only by an assembly variant substitution resolves in
+    /// channel overrides (including after save/reopen) without mutating the board or variant,
+    /// while selections absent from both components and variants remain rejected.
+    #[test]
+    fn channel_overrides_resolve_variant_pinned_parts_and_reject_unpinned() {
+        use crate::{instances::InstanceOverrides, part_instances::Selection};
+        use std::{collections::BTreeMap, sync::Arc};
+        let (mut s, component) = fixture();
+        substitute(&mut s, &component, request(&s, "resistor-weighed", Some("test-resistor-weighed"))).unwrap();
+        let p = s.project().unwrap();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+        let row = &records.component_instances[1];
+        let variant_selection = p.assembly_variants()[0].substitutions.values().next().unwrap();
+        let mut choices = InstanceOverrides::default();
+        choices.set_part(Some(variant_selection));
+        let edited = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap();
+        let inspected = p.instance_properties(&edited, row.circuit_use, row.definition).unwrap();
+        assert_eq!(inspected.default.part.as_ref().unwrap().resolved.definition.id, "resistor");
+        assert!(inspected.default.part.as_ref().unwrap().manufacturer.is_none());
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor-weighed");
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().manufacturer.as_ref().unwrap().id, "test-resistor-weighed");
+        assert_eq!(inspected.resolved.value(), p.instance_netlist(&edited).unwrap().components[1].value);
+        let reopened = decode_documents(&before).unwrap();
+        let reopened_inspected = reopened.instance_properties(&edited, row.circuit_use, row.definition).unwrap();
+        assert_eq!(reopened_inspected.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor-weighed");
+        assert_eq!(reopened_inspected.resolved.part.as_ref().unwrap().manufacturer.as_ref().unwrap().id, "test-resistor-weighed");
+        assert_eq!(reopened.instance_netlist(&edited).unwrap(), p.instance_netlist(&edited).unwrap());
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+        let unpinned_ref = Reference { library: "parts-demo".into(), id: "resistor-described".into(), revision: 1 };
+        let unpinned_part = Selection {
+            resolved: Arc::new(s.libraries.resolve_part(&unpinned_ref).unwrap().clone()),
+            package: Some("0603".into()),
+            manufacturer: None,
+            requirements: BTreeMap::new(),
+        };
+        choices.set_part(Some(&unpinned_part));
+        let error = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap_err();
+        assert!(error.contains("Missing pinned instance part."), "{error}");
+
+        let base_ref = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let unpinned_mpn = s.libraries.manufacturers_for(&base_ref).into_iter().find(|m| m.id == "test-resistor-alt").unwrap();
+        let mut unpinned_mfg = p.components().next().unwrap().part.clone().unwrap();
+        unpinned_mfg.manufacturer = Some(unpinned_mpn);
+        choices.set_part(Some(&unpinned_mfg));
+        let error = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap_err();
+        assert!(error.contains("Missing pinned instance manufacturer."), "{error}");
+
+        substitute(&mut s, &component, Value::Null).unwrap();
+        let cleared = s.project().unwrap();
+        let error = cleared.instance_properties(&edited, row.circuit_use, row.definition).unwrap_err();
+        assert!(error.contains("Missing pinned instance part."), "{error}");
+        let error = cleared.instance_netlist(&edited).unwrap_err();
+        assert!(error.contains("Missing pinned instance part."), "{error}");
+
+        substitute(&mut s, &component, request(&s, "resistor", Some("test-resistor-alt"))).unwrap();
+        let p = s.project().unwrap();
+        let mfg_only = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices).unwrap();
+        let inspected = p.instance_properties(&mfg_only, row.circuit_use, row.definition).unwrap();
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor");
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().manufacturer.as_ref().unwrap().id, "test-resistor-alt");
+        substitute(&mut s, &component, Value::Null).unwrap();
+        let cleared = s.project().unwrap();
+        let error = cleared.instance_properties(&mfg_only, row.circuit_use, row.definition).unwrap_err();
+        assert!(error.contains("Missing pinned instance manufacturer."), "{error}");
     }
 
     /// The exact pinned request for a part of the demo library, with an optional MPN record.

@@ -115,6 +115,8 @@ fn channel_session(locals: &[&str]) -> Session {
     s
 }
 
+/// Sparse value overrides survive renames, row reordering and shared default edits, while
+/// clearing restores the current default and invalid values are rejected.
 #[test]
 fn channel_overrides_follow_identity_and_reset_to_the_current_default() {
     let mut s = channel_session(&["SIGNAL"]);
@@ -166,6 +168,8 @@ fn channel_overrides_follow_identity_and_reset_to_the_current_default() {
     assert!(p.instance_netlist(&invalid).unwrap_err().contains(&format!("component-{}", third.id)));
 }
 
+/// Power symbols define electrical net connectivity and refuse value overrides on both
+/// editing and netlist/inspection resolution while still allowing stale overrides to reset.
 #[test]
 fn channel_overrides_reject_power_symbols() {
     let mut s = channel_session(&["SIGNAL"]);
