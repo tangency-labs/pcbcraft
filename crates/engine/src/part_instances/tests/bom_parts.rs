@@ -110,8 +110,7 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
     for grouped in [false, true] {
         let view = s.bom_view(&json!({"grouped":grouped})).unwrap();
         assert_eq!(view.rows.len(), 2, "grouped={grouped}: {:?}", view.rows);
-        assert!(view.columns.iter().any(|c| c == "BOM Only"));
-        let bom_only_col = view.columns.iter().position(|c| c == "BOM Only").unwrap();
+        let bom_only_col = view.columns.iter().position(|c| c == "BOM Only (attachment)").unwrap();
         let qty_col = view.columns.len() - 1;
         let screw_rows: Vec<_> = view.rows.iter().filter(|r| r[1] == "M3 screw").collect();
         assert_eq!(screw_rows.len(), 1, "4 M3 screws on J1 must produce one row");
@@ -495,10 +494,43 @@ fn check_bom_and_compare_bom_handle_bom_only_parts_and_quantities() {
     assert_eq!(screw_removed["after"], json!({"references":[],"quantity":0}));
 }
 
-/// Without BOM-only parts, the `BOM Only` column is omitted so existing BOM headers stay unchanged.
+/// Adding or removing custom fields must not move saved rows between matching pools.
+#[test]
+fn saved_bom_only_roles_survive_field_changes() {
+    const CUSTOM: &str = "6f9a2a3c-0c6b-4a55-9d2e-2b1d7f0c1a11";
+    for grouped in [false, true] {
+        let mut s = two_parts();
+        let id = &components(&s)[0];
+        let export = json!({"format":"csv","grouped":grouped});
+        run(&mut s, json!([{"component":id,"reference":"J1","value":"Conn_4P","bom_parts":[m3_screw(4)]}]), false).unwrap();
+        let saved = s.execute(EXPORT_BOM, &export).unwrap()["file"]["contents"].as_str().unwrap().to_owned();
+        let field = json!({"name":"BOM Only","value":"Yes"});
+        run(&mut s, json!([{"component":id,"fields":{CUSTOM:field}}]), false).unwrap();
+        for before in [&saved, &saved.replace("BOM Only (attachment)", "BOM Only")] {
+            let diff = s.execute(COMPARE_BOM, &json!({"before_bom":before})).unwrap();
+            assert_eq!(diff["counts"]["changed"], 1, "{diff}");
+            assert_eq!(diff["changes"].as_array().unwrap().len(), 1, "{diff}");
+        }
+        run(&mut s, json!([{"component":id,"bom_parts":[]}]), false).unwrap();
+        for name in ["BOM Only", "BOM Only (attachment)", "BOM Only (attachment) (custom field)"] {
+            if name != "BOM Only" {
+                run(&mut s, json!([{"component":id,"fields":{CUSTOM:{"name":name,"value":"Yes"}}}]), false).unwrap();
+            }
+            let saved = s.execute(EXPORT_BOM, &export).unwrap();
+            let before = json!({"before_bom":saved["file"]["contents"]});
+            assert_eq!(s.execute(COMPARE_BOM, &before).unwrap()["same"], json!(true));
+            run(&mut s, json!([{"component":id,"fields":{CUSTOM:null}}]), false).unwrap();
+            let diff = s.execute(COMPARE_BOM, &before).unwrap();
+            assert_eq!(diff["counts"]["changed"], 1, "{diff}");
+            assert_eq!(diff["changes"][0]["fields"][0]["column"], name, "{diff}");
+        }
+    }
+}
+
+/// Without BOM-only parts, the attachment column is omitted.
 #[test]
 fn bom_only_column_is_omitted_when_no_component_has_bom_parts() {
     let s = fixture();
     let view = s.bom_view(&json!({"grouped":false})).unwrap();
-    assert!(!view.columns.iter().any(|c| c == "BOM Only"), "{:?}", view.columns);
+    assert!(!view.columns.iter().any(|c| c == "BOM Only (attachment)"), "{:?}", view.columns);
 }

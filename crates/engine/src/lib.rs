@@ -12286,6 +12286,8 @@ impl Session {
         self.place_symbol_from(definition, params, false)
     }
 
+    /// Place a unit from a library or catalog. New components start without BOM-only parts;
+    /// another unit of an existing component retains that component's attachments.
     fn place_symbol_from(&mut self, definition: Arc<SymbolDefinition>, params: &Value, catalog: bool) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;

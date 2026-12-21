@@ -711,8 +711,7 @@ impl PcbApp {
         let mut library_action = None;
         let mut pin_function = None;
         let mut save_bom_parts = false;
-        let can_save_bom = !edit.changed();
-        let can_choose = can_save_bom && !edit.bom_parts_changed();
+        let can_choose = !edit.changed() && !edit.bom_parts_changed();
         let title = format!("{} · Symbol properties", edit.original.0);
         let footprint = self.package_label(&edit.component);
         let project = self.views.active.snapshot(&self.session);
@@ -773,8 +772,8 @@ impl PcbApp {
                     ui.label(shell::dim(
                         "BOM-only parts (screws, standoffs, heatsinks) appear in the BOM with their quantity, disappear when this component is deleted, and never enter the netlist or board.",
                     ));
-                    if !can_save_bom {
-                        ui.label(shell::dim("Apply or cancel pending placement and field changes before saving BOM-only parts."));
+                    if edit.changed() {
+                        ui.label(shell::dim("Save BOM-only parts here, then use OK to apply your other changes."));
                     }
                     ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
                     let mut remove = None;
@@ -819,7 +818,7 @@ impl PcbApp {
                         }
                         if pcbcraft_chrome::controls::named_button(
                             ui,
-                            can_save_bom && edit.bom_parts_changed(),
+                            edit.bom_parts_changed(),
                             "Save BOM-only parts",
                             format!("{scope}:bom_part:save"),
                         )
@@ -945,9 +944,14 @@ impl PcbApp {
                     if let Some(error) = self.message.take() {
                         edit.refuse(error);
                         self.dialog = Dialog::EditFields(Box::new(edit));
-                    } else if let Some(mut refreshed) = self.read_property_edit() {
-                        refreshed.tab = Tab::BomParts;
-                        self.dialog = Dialog::EditFields(Box::new(refreshed));
+                    } else if let Some(refreshed) = self.read_property_edit().filter(|current| current.symbol == edit.symbol) {
+                        // SET_FIELDS changed only the attachments. Keep even invalid General input
+                        // and advance the draft to the revision that includes the saved parts.
+                        edit.source = refreshed.source;
+                        edit.bom_parts = refreshed.bom_parts;
+                        edit.original_bom_parts = refreshed.original_bom_parts;
+                        edit.error = None;
+                        self.dialog = Dialog::EditFields(Box::new(edit));
                     }
                 }
                 Err(error) => {

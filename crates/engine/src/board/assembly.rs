@@ -221,7 +221,7 @@ const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "D
 const TOLERANCE_HEADER: &str = "Tolerance";
 const REQUIRED_TOLERANCE_HEADER: &str = "Required Tolerance";
 /// The header and cell text of the column marking BOM-only parts (present only when any exist).
-const BOM_ONLY_HEADER: &str = "BOM Only";
+const BOM_ONLY_HEADER: &str = "BOM Only (attachment)";
 const BOM_ONLY_VALUE: &str = "Yes";
 /// Standard fields that are the Manufacturer and MPN columns.
 const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
@@ -640,11 +640,14 @@ impl<'a> Tables<'a> {
         if required {
             headers.insert(REQUIRED_TOLERANCE_HEADER.to_lowercase());
         }
-        if bom_only {
-            headers.insert(BOM_ONLY_HEADER.to_lowercase());
-        }
+        // Reserve the attachment header even without attachments. Escape the entire family
+        // so a literal suffix can be decoded without consulting the current project's fields.
+        let attachment = BOM_ONLY_HEADER.to_lowercase();
         headers.extend(alternates.iter().map(|header| header.to_lowercase()));
-        for header in custom.values_mut() {
+        for (name, header) in &mut custom {
+            if name.trim_end_matches(CUSTOM_FIELD_MARK) == attachment {
+                header.push_str(CUSTOM_FIELD_MARK);
+            }
             while !headers.insert(cell(header).to_lowercase()) {
                 header.push_str(CUSTOM_FIELD_MARK);
             }
@@ -874,6 +877,8 @@ impl<'a> Tables<'a> {
         (0..=generated).map(|_| Contents::Generated).chain(custom).chain(notes).chain([const { Contents::Generated }; 3]).collect()
     }
 
+    /// Write one row per part. Attachments reuse their owner's reference and component ID
+    /// but carry their own stored quantity rather than one unit per designator.
     fn bom(&self, parts: &[Part]) -> Grid {
         let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
         let rows = parts

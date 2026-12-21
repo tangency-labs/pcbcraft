@@ -1349,8 +1349,14 @@ fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_
     let scope = format!("properties:{}:symbol:{symbol}", h.state().views.active.id().0);
     live_click(&mut h, &format!("{scope}:more"));
     assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
+    live_click(&mut h, &format!("{scope}:value"));
+    h.event(egui::Event::Text("Edited".into()));
+    h.run();
     live_click(&mut h, &format!("{scope}:tab:bom_parts"));
     live_click(&mut h, &format!("{scope}:bom_part:add"));
+    // The blank part fails validation; both it and the General draft remain editable.
+    live_click(&mut h, &format!("{scope}:bom_part:save"));
+    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
 
     live_click(&mut h, &format!("{scope}:bom_part:0:value"));
     h.event(egui::Event::Text("M3 screw".into()));
@@ -1375,7 +1381,10 @@ fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_
     assert_eq!(saved[0].value, "M3 screw");
     assert_eq!(saved[0].quantity, 4);
     assert_eq!(saved[0].mpn.as_deref(), Some("91292A113"));
-    live_click(&mut h, "edit_fields:cancel");
+    live_click(&mut h, "edit_fields:primary");
+    let owner = h.state().session.project().unwrap().components().next().unwrap();
+    assert!(owner.display_value().contains("Edited"));
+    assert_eq!(owner.bom_parts.len(), 1);
 
     // Live BOM view shows M3 screw with quantity 4 (3 schematic parts + 4 screws = 7 parts, 4 rows).
     click_tab(&mut h, "Analyze");
