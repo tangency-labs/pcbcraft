@@ -275,8 +275,9 @@ impl Segments {
 enum Subject {
     /// A track outside the run on the run's layer, with its outline.
     Track(Uuid, PadContour),
-    /// A via, with its outline.
-    Via(Uuid, PadContour),
+    /// A via with copper on the run's layer, with its outline and the layers it reaches, `None`
+    /// for all of them.
+    Via(Uuid, PadContour, Option<Vec<Uuid>>),
     /// A projected land on the run's layer, by index into the lands, with its outline.
     Land(usize, PadContour),
     /// A recorded contact tested against the new path, by index into the contacts.
@@ -368,7 +369,7 @@ impl ContactCheck {
     /// one per run segment the box lookup returns, since collecting and ordering those matches
     /// grows with their number; the caller's step then yields once that spends its budget.
     fn consider(&mut self, subject: Subject) -> usize {
-        let (Subject::Track(_, shape) | Subject::Via(_, shape) | Subject::Land(_, shape)) = &subject else { return 1 };
+        let (Subject::Track(_, shape) | Subject::Via(_, shape, _) | Subject::Land(_, shape)) = &subject else { return 1 };
         let bounds = shape.bounds();
         if !boxes_meet(bounds, self.reach) {
             return 1;
@@ -388,7 +389,7 @@ impl ContactCheck {
     fn resume(&mut self, lands: &[Land], budget: usize) -> usize {
         let Some(probe) = self.probe.as_mut() else { return 0 };
         let (segments, shape) = match &probe.subject {
-            Subject::Track(_, shape) | Subject::Via(_, shape) | Subject::Land(_, shape) => (&self.old, shape),
+            Subject::Track(_, shape) | Subject::Via(_, shape, _) | Subject::Land(_, shape) => (&self.old, shape),
             Subject::Kept(index) => (&self.new, &self.contacts[*index].shape),
         };
         let (mut spent, mut hit) = (0, None);
@@ -405,7 +406,7 @@ impl ContactCheck {
         if let Some(run) = hit {
             match subject {
                 Subject::Track(id, shape) => self.record(format!("track {id}"), run, Some(vec![self.run_layer]), shape),
-                Subject::Via(id, shape) => self.record(format!("via {id}"), run, None, shape),
+                Subject::Via(id, shape, layers) => self.record(format!("via {id}"), run, layers, shape),
                 Subject::Land(index, shape) => {
                     let land = &lands[index];
                     self.touched_pads.entry(land.key.clone()).or_insert(run);
@@ -455,7 +456,11 @@ impl ContactCheck {
                     None => self.advance(Stage::Vias),
                 },
                 Stage::Vias => match view.vias().get(index) {
-                    Some(via) => self.consider(Subject::Via(via.id, PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.))),
+                    Some(via) if via.reaches(self.run_layer) => {
+                        let contour = PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
+                        self.consider(Subject::Via(via.id, contour, via.span_layers()))
+                    }
+                    Some(_) => 1,
                     None => self.advance(Stage::Lands),
                 },
                 Stage::Lands => match lands.get(index) {

@@ -115,6 +115,100 @@ fn bodies_pick_from_their_own_side_of_the_board() {
     assert_eq!(bodies.unwrap().footprints(), BTreeSet::from([front, back]));
 }
 
+/// The back component becomes pickable only once the transparent board has replaced the old frame.
+#[test]
+fn substrate_occlusion_tracks_the_displayed_frame() {
+    let mut h = harness();
+    h.state_mut().start_new_project_in(crate::editor_view::Workspace::Board);
+    populate(&mut h.state_mut().session);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+    wait_for_preview(&mut h);
+    let app = h.state_mut();
+    let id = app.views.active.id();
+    let [_, back] = placements(&app.session);
+    let pick_back = |state: &mut State| {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        let bounds = state.mesh.as_ref().unwrap().0;
+        state.camera.set_view(StandardView::Top);
+        fit_clear(&mut state.camera, &bounds, canvas, canvas);
+        let point = state.bodies.as_ref().unwrap().footprint_bounds(back).center();
+        let (x, y, _) = state.camera.to_screen(point, 800., 600., bounds.diagonal()).unwrap();
+        state.pick_at(canvas, egui::pos2(x as f32, y as f32))
+    };
+    app.run_window_command(&ctx, "view.set_render_opacity", &json!({"view":id.0,"filter":"substrate","percent":0})).unwrap();
+    assert_eq!(pick_back(app.views.active.render.as_mut().unwrap()), None);
+    wait_for_preview(&mut h);
+    assert_eq!(pick_back(h.state_mut().views.active.render.as_mut().unwrap()), Some(back));
+}
+
+/// Unsupported connectivity must leave the ordinary geometry and opacity settings available.
+#[test]
+fn teardrop_probe_keeps_the_preview() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    outline(&mut s, [[-20_000_000, -20_000_000], [60_000_000, -20_000_000], [60_000_000, 40_000_000], [-20_000_000, 40_000_000]]);
+    let target = s.project().unwrap().board_target().unwrap();
+    let top = crate::render_workspace::copper::layers(s.project().unwrap().board_view(target).unwrap())[0].id;
+    let at = json!({"x_nm":0,"y_nm":20_000_000});
+    edit(&mut s, pcbcraft_engine::ADD_VIA, json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+    edit(&mut s, pcbcraft_engine::ADD_TRACKS, json!({"layer":top,"width_nm":100_000,"points":[at,{"x_nm":600_000,"y_nm":20_000_000}]}));
+    let board = s.project().unwrap().board_view(target).unwrap();
+    let (via, track) = (board.vias()[0].id, board.tracks()[0].id);
+    edit(
+        &mut s,
+        pcbcraft_engine::board::teardrop::EDIT_TEARDROPS,
+        json!({"board":target.board,"edits":{"add":[{
+        "id":Uuid::from_u128(1),"via":via,"track":track,"parameters":{"length":{"percent":20},"width_pct":80}
+    }],"remove":[]}}),
+    );
+    let mut colors = crate::render_workspace::scene::Colors::default();
+    colors.1.net = Some(0);
+    colors.1.opacity.substrate = 40;
+    let request = Request {
+        view: ViewId(0),
+        target,
+        revision: s.revision(),
+        net_inspected: true,
+        fill_generation: None,
+        library_generation: s.libraries().generation(),
+        color_generation: 1,
+        visible_layers: u128::MAX,
+        visibility: Visibility { pours: false, ..Visibility::ALL },
+    };
+    let input = SceneInput { project: s.snapshot().unwrap(), catalog: s.model_catalog(), bodies: None, fill: None, colors: Arc::new(colors) };
+    let mesh = build(&input, request, &mut None).unwrap();
+    assert_eq!(mesh.source.inspection.net, None);
+    assert_eq!(mesh.source.inspection.opacity.substrate, 40);
+    assert!(!mesh.scene.trans.is_empty());
+}
+
+/// A zero-opacity request immediately retires readiness and drops body hit targets on completion.
+#[test]
+fn invisible_components_leave_no_pickable_bodies() {
+    let mut h = harness();
+    h.state_mut().start_new_project_in(crate::editor_view::Workspace::Board);
+    populate(&mut h.state_mut().session);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+    wait_for_preview(&mut h);
+    let app = h.state_mut();
+    let id = app.views.active.id();
+    let previous = app.views.active.render.as_ref().unwrap().displayed.unwrap();
+    assert!(app.views.active.render.as_ref().unwrap().bodies.is_some());
+    app.run_window_command(&ctx, "view.set_render_opacity", &json!({"view":id.0,"filter":"components","percent":0})).unwrap();
+    assert!(app.views.active.render.as_ref().unwrap().request.is_none());
+    wait_for_preview(&mut h);
+    let state = h.state().views.active.render.as_ref().unwrap();
+    assert!(state.error.is_none(), "{:?}", state.error);
+    assert!(state.mesh.is_some());
+    assert_ne!(state.displayed.unwrap(), previous);
+    assert_eq!(state.displayed, state.request);
+    assert!(state.visibility.components);
+    assert!(state.bodies.is_none());
+}
+
 /// A published frame must be interactive before the importer finishes the remaining parts.
 #[test]
 fn progressive_preview_picks_and_frames_visible_bodies() {
@@ -147,7 +241,7 @@ fn progressive_preview_picks_and_frames_visible_bodies() {
     fit_clear(&mut state.camera, &part, canvas, canvas);
     let board = app.session.project().unwrap().board_view(request.target).unwrap();
     let all_ids: BTreeSet<String> = board.footprint_ids().collect();
-    let pads = pick::pad_faces(board, &state.stock, state.copper_pass, request.visible_layers, request.visibility, &all_ids);
+    let pads = pick::pad_faces(board, &state.stock, state.copper_pass, request.visible_layers, request.visibility, &Default::default(), &all_ids);
     let (origin, direction) = state.camera.ray(400., 300., 800., 600.);
     assert_eq!(pick::pick(origin, direction, None, &pads, None, &state.frame_source.as_ref().unwrap().openings), None, "between the pads");
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
@@ -166,7 +260,7 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     let project = s.snapshot().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
     let all_ids: BTreeSet<String> = view.footprint_ids().collect();
-    let pads = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &all_ids);
+    let pads = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &Default::default(), &all_ids);
     let center = mesh.stock.center();
     for pad in &pads {
         let face = if pad.footprint == back { board.min.z - copper::RASTER_OFFSET_MM } else { board.max.z + copper::RASTER_OFFSET_MM };
@@ -191,7 +285,7 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     assert!(boxes[0].min.x <= x && x <= boxes[0].max.x && boxes[0].min.y <= y && y <= boxes[0].max.y, "{boxes:?}");
     let only_back = BTreeSet::from([pick::footprint_id(back)]);
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
-    let back_pads = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &only_back);
+    let back_pads = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &Default::default(), &only_back);
     assert!(!back_pads.is_empty());
     assert!(back_pads.iter().all(|pad| pad.footprint == back));
     assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.get()), 1, "only requested unbodied footprint is resolved");
@@ -303,16 +397,44 @@ fn hidden_lands_do_not_pick_or_outline() {
         pick::pick(Vec3::new(x, y, z), dir, None, pads, Some(&board_box), &mesh.source.openings)
     };
 
+    let mut style = mesh.source.inspection.clone();
+    style.opacity.smd = 0;
+    let faded = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &style, &all_ids);
+    assert_eq!(pick_pt(&faded, pad_point(view, front_smd, "1"), 100.), None);
+    assert!(pick::footprint_boxes(None, &faded, &BTreeSet::from([front_smd])).is_empty());
+    assert_eq!(pick_pt(&faded, pad_point(view, th, "1"), 100.), Some(th));
+    style.opacity.smd = 100;
+    style.layers.insert(crate::render_workspace::copper::layers(view)[0].id, 0);
+    let faded = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &style, &all_ids);
+    assert_eq!(pick_pt(&faded, pad_point(view, front_smd, "1"), 100.), None);
+    assert_eq!(pick_pt(&faded, pad_point(view, back_smd, "1"), -100.), Some(back_smd));
+    assert!(pick::footprint_boxes(None, &faded, &BTreeSet::from([front_smd])).is_empty());
+
     // Hiding SMD pads suppresses SMD picks and boxes while keeping through-hole picks intact.
-    let no_smd = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility { smd: false, ..Visibility::ALL }, &all_ids);
+    let no_smd = pick::pad_faces(
+        view,
+        &mesh.stock,
+        pick::CopperPass::Raster,
+        u128::MAX,
+        Visibility { smd: false, ..Visibility::ALL },
+        &Default::default(),
+        &all_ids,
+    );
     assert_eq!(pick_pt(&no_smd, pad_point(view, front_smd, "1"), 100.), None);
     assert_eq!(pick_pt(&no_smd, pad_point(view, back_smd, "1"), -100.), None);
     assert!(pick::footprint_boxes(None, &no_smd, &BTreeSet::from([front_smd])).is_empty());
     assert_eq!(pick_pt(&no_smd, pad_point(view, th, "1"), 100.), Some(th));
 
     // Hiding through-hole pads suppresses TH picks while keeping SMD picks intact.
-    let no_th =
-        pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility { through_hole: false, ..Visibility::ALL }, &all_ids);
+    let no_th = pick::pad_faces(
+        view,
+        &mesh.stock,
+        pick::CopperPass::Raster,
+        u128::MAX,
+        Visibility { through_hole: false, ..Visibility::ALL },
+        &Default::default(),
+        &all_ids,
+    );
     assert_eq!(pick_pt(&no_th, pad_point(view, th, "1"), 100.), None);
     assert_eq!(pick_pt(&no_th, pad_point(view, th, "1"), -100.), None);
     assert!(pick::footprint_boxes(None, &no_th, &BTreeSet::from([th])).is_empty());
@@ -320,7 +442,7 @@ fn hidden_lands_do_not_pick_or_outline() {
 
     // Hiding F.Cu (layer bit 0) hides front SMD and front TH face, while B.Cu (bit 1) stays active.
     let back_only_layers = crate::render_workspace::scene::layer_bit(1);
-    let back_only = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, back_only_layers, Visibility::ALL, &all_ids);
+    let back_only = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, back_only_layers, Visibility::ALL, &Default::default(), &all_ids);
     assert_eq!(pick_pt(&back_only, pad_point(view, front_smd, "1"), 100.), None);
     assert!(pick::footprint_boxes(None, &back_only, &BTreeSet::from([front_smd])).is_empty());
     assert_eq!(pick_pt(&back_only, pad_point(view, back_smd, "1"), -100.), Some(back_smd));
@@ -329,7 +451,7 @@ fn hidden_lands_do_not_pick_or_outline() {
 
     // Hiding all copper layers does no footprint resolution and returns nothing.
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|c| c.set(0));
-    assert!(pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, 0, Visibility::ALL, &all_ids).is_empty());
+    assert!(pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, 0, Visibility::ALL, &Default::default(), &all_ids).is_empty());
     assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|c| c.get()), 0);
 
     // Explicitly omitting mounting-side (F.Cu) copper on TH pad 1 prevents top clicks on pad 1
@@ -343,7 +465,8 @@ fn hidden_lands_do_not_pick_or_outline() {
     edit(&mut s, "pcb.set_pad_properties", json!({"footprint":th_id,"pad":"1","properties":omitted}));
     let project2 = s.snapshot().unwrap();
     let view2 = project2.board_view(project2.board_target().unwrap()).unwrap();
-    let pads2 = pick::pad_faces(view2, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &BTreeSet::from([th_id]));
+    let pads2 =
+        pick::pad_faces(view2, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &Default::default(), &BTreeSet::from([th_id]));
     assert_eq!(pick_pt(&pads2, pad_point(view2, th, "1"), 100.), None, "omitted top face of pad 1 must not pick");
     assert_eq!(pick_pt(&pads2, pad_point(view2, th, "1"), -100.), Some(th), "bottom face of pad 1 still picks");
     assert_eq!(pick_pt(&pads2, pad_point(view2, th, "2"), 100.), Some(th), "non-omitted pad 2 still picks");
@@ -442,7 +565,7 @@ fn pad_fallback_uses_resolved_overrides_and_exact_land_shapes() {
     let project = s.snapshot().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
     let all_ids: BTreeSet<String> = view.footprint_ids().collect();
-    let pads = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &all_ids);
+    let pads = pick::pad_faces(view, &mesh.stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &Default::default(), &all_ids);
 
     let pad_center = |number: u64, pad_num: &str| {
         let fp = view.footprints().find(|fp| pick::footprint_number(&fp.id) == Some(number)).unwrap();
@@ -478,7 +601,7 @@ fn pad_fallback_uses_resolved_overrides_and_exact_land_shapes() {
     // Show just the facing layer, so a ray through the opening cannot hit the far ring.
     for (pass, offset) in [(pick::CopperPass::Raster, copper::RASTER_OFFSET_MM), (pick::CopperPass::Traced, copper::RAYTRACE_OFFSET_MM)] {
         for (mask, side, surface) in [(1, 1., board_box.max.z), (2, -1., board_box.min.z)] {
-            let faces = pick::pad_faces(view, &mesh.stock, pass, mask, Visibility::ALL, &all_ids);
+            let faces = pick::pad_faces(view, &mesh.stock, pass, mask, Visibility::ALL, &Default::default(), &all_ids);
             let boxes = pick::footprint_boxes(None, &faces, &BTreeSet::from([th]));
             let z = surface + side * offset;
             assert!((boxes[0].min.z - z).abs() < 1e-9 && (boxes[0].max.z - z).abs() < 1e-9);
@@ -586,6 +709,7 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
         state.request = Some(partial_req);
         let (bounds, thickness, _) = state.mesh.as_ref().unwrap();
         let source = FrameSource {
+            inspection: Default::default(),
             project: Arc::clone(&mid_snapshot),
             request: partial_req,
             openings: Arc::new(pick::Openings::new(mid_snapshot.board_view(target).unwrap())),
@@ -648,6 +772,7 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
     state.request = Some(request);
     let (bounds, thickness, _) = state.mesh.as_ref().unwrap();
     let source = FrameSource {
+        inspection: Default::default(),
         project: Arc::clone(&new_snapshot),
         request,
         openings: Arc::new(pick::Openings::new(new_snapshot.board_view(target).unwrap())),
@@ -714,6 +839,7 @@ fn preview(s: &Session, cache: &mut Option<gpu::PreviewCache>, components: bool)
         view: ViewId(0),
         target: project.board_target().unwrap(),
         revision: s.revision(),
+        net_inspected: false,
         fill_generation: None,
         library_generation: s.libraries().generation(),
         color_generation: 0,
@@ -798,6 +924,7 @@ fn check_embedded_colors(id: &str) {
         view: ViewId(0),
         target: project.board_target().unwrap(),
         revision: 0,
+        net_inspected: false,
         fill_generation: None,
         library_generation: 0,
         color_generation: 0,
