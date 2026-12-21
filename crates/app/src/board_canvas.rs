@@ -618,43 +618,54 @@ pub(super) fn show(
         appearance,
         route_copper,
     );
-    let zone = crate::board_drawing::interact(
-        ui,
-        &response,
-        camera,
-        project,
-        &mut state.zones,
-        state.tracks.width_nm,
-        state.active_layer.as_deref(),
-        &state.hidden_layers,
-        source,
-        enabled
-            && state.draft.is_none()
-            && state.box_drag.is_none()
-            && !footprint_drag
-            && !route.consumed
-            && !state.tracks.busy()
-            && state.drawing.tool.is_none()
-            && state.drawing.source().is_none(),
-        state.move_requested,
-        filters.zones,
-    );
+    let suspend_for_last_route = enabled && state.tracks.is_last_route_commit(source);
+    let zone = if suspend_for_last_route {
+        state.zones.clear_key_requests();
+        crate::board_drawing::Interaction::default()
+    } else {
+        crate::board_drawing::interact(
+            ui,
+            &response,
+            camera,
+            project,
+            &mut state.zones,
+            state.tracks.width_nm,
+            state.active_layer.as_deref(),
+            &state.hidden_layers,
+            source,
+            enabled
+                && state.draft.is_none()
+                && state.box_drag.is_none()
+                && !footprint_drag
+                && !route.consumed
+                && !state.tracks.busy()
+                && state.drawing.tool.is_none()
+                && state.drawing.source().is_none(),
+            state.move_requested,
+            filters.zones,
+        )
+    };
     let drawing_enabled =
         enabled && state.draft.is_none() && state.box_drag.is_none() && !footprint_drag && !route.consumed && !zone.consumed && !state.tracks.busy();
-    let edge = crate::board_drawing::interact(
-        ui,
-        &response,
-        camera,
-        project,
-        &mut state.drawing,
-        state.tracks.width_nm,
-        state.active_layer.as_deref(),
-        &state.hidden_layers,
-        source,
-        drawing_enabled,
-        state.move_requested,
-        filters.graphics,
-    );
+    let edge = if suspend_for_last_route {
+        state.drawing.clear_key_requests();
+        crate::board_drawing::Interaction::default()
+    } else {
+        crate::board_drawing::interact(
+            ui,
+            &response,
+            camera,
+            project,
+            &mut state.drawing,
+            state.tracks.width_nm,
+            state.active_layer.as_deref(),
+            &state.hidden_layers,
+            source,
+            drawing_enabled,
+            state.move_requested,
+            filters.graphics,
+        )
+    };
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
     if secondary_click {
         // Exposed copper is above a footprint's body, and a footprint's own pads above copper.

@@ -2451,6 +2451,9 @@ fn per_net_remove_loops_keeps_via_policy_editable_when_global_triggers_off() {
     assert!(!h.state().preferences.routing.remove_loops_with_vias, "Route context menu must toggle via policy");
     h.key_press(Key::Escape);
     h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.tracks.tool);
 
     // 4. Track-shaping context menu keeps Remove loops with vias enabled and editable.
     let trunk_mid = p((a1.x_nm + a2.x_nm) / 2, -5_080_000);

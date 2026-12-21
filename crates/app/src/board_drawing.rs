@@ -424,6 +424,12 @@ impl State {
     pub(super) fn has_pending_edit(&self) -> bool {
         self.source().is_some() || self.press.is_some()
     }
+    /// Drop frame-only key requests while an unrelated last-route cleanup briefly owns the canvas.
+    pub(super) fn clear_key_requests(&mut self) {
+        self.delete_requested = false;
+        self.finish_requested = false;
+        self.backspace_requested = false;
+    }
 }
 
 /// Whether the active layer exists and is visible. Copper uses validated conductive paths.

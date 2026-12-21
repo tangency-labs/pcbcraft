@@ -1362,6 +1362,10 @@ impl State {
     pub(super) fn committing(&self) -> bool {
         self.preparation.committing() || self.planning.committing()
     }
+    /// Whether an in-flight post-placement last-route cleanup commit belongs to `source`.
+    pub(super) fn is_last_route_commit(&self, source: Option<ViewInput>) -> bool {
+        self.preparation.is_last_route_commit(source)
+    }
     /// Whether a finished copper edit is prepared and held back by [`Self::pause_publication`].
     #[cfg(test)]
     pub(crate) fn publication_waits(&self) -> bool {
