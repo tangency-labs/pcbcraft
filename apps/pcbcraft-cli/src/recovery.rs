@@ -148,6 +148,19 @@ impl Backend for Workspace {
     fn take_timing(&mut self) -> Option<PhaseDetails> {
         self.last_timing.take().or_else(|| self.headless.take_timing())
     }
+
+    fn supports_execute_batch(&self) -> bool {
+        self.headless.supports_execute_batch()
+    }
+
+    fn execute_batch(&mut self, params: Value, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+        self.last_timing = None;
+        self.headless.execute_batch(params, cancelled)
+    }
+
+    fn take_step_timings(&mut self) -> Vec<pcbcraft_mcp::timing::StepTiming> {
+        self.headless.take_step_timings()
+    }
 }
 
 impl Workspace {

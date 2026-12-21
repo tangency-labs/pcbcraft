@@ -413,6 +413,42 @@ fn overrides_drive_the_variant_bom_cells_and_grouping() {
     );
 }
 
+/// The matrix lists the parts the BOM or the placement file can list, in the BOM's natural
+/// reference order rather than component order. A power symbol has no row, nor does a part
+/// excluded from both the BOM and the placement file; a part left out of the BOM alone is still
+/// placed, so it keeps its row, and a part the build does not fit is listed as not fitted.
+#[test]
+fn the_matrix_lists_assembly_parts_in_reference_order() {
+    let mut f = valued();
+    let [_, _, r1, r2, r3] = f.symbols.clone();
+    let root = f.s.project().unwrap().sheet_target();
+    let definition = f.s.libraries().latest_symbol("power", "3v3").unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        &mut f.s,
+        crate::PLACE_SYMBOL,
+        json!({"sheet":root.id(),"library":"power","definition":"3v3","definition_revision":definition.revision(),
+            "definition_digest":digest,"value":"+3V3","x_nm":0,"y_nm":-30_000_000}),
+    );
+    apply(&mut f.s, SET_SYMBOL_FIELDS, json!({"symbol":r1,"reference":"R10"}));
+    metadata(&mut f.s, &r2, json!({}), &["exclude_from_bom"]);
+    metadata(&mut f.s, &r3, json!({}), &["exclude_from_bom", "exclude_from_position_files"]);
+    let r10 = component_of(&f.s, &r1);
+    create(&mut f.s, LITE, "Lite");
+    populate(&mut f.s, LITE, json!({r10.clone(): false}));
+    let project = f.s.project().unwrap();
+    let power = project.components().find(|part| part.value() == "+3V3").unwrap();
+    assert!(power.metadata.attributes.exclude_from_board, "the bundled power symbol starts off the board");
+    let matrix = project.variant_matrix();
+    let references: Vec<_> = matrix.rows.iter().map(|(_, cells)| cells[0].as_str()).collect();
+    assert_eq!(references, ["R2", "R10", "U1"]);
+    assert!(matrix.rows.iter().any(|(key, _)| key == &r10));
+    let csv = project.variant_matrix_csv().unwrap();
+    assert!(csv.contains("R10,10k,Fitted,Not fitted\r\n"), "{csv}");
+    assert!(csv.contains("R2,10k,Fitted,Fitted (Base)\r\n"), "{csv}");
+    assert!(!csv.contains("+3V3") && !csv.contains("R3,"), "{csv}");
+}
+
 /// A not-fitted part keeps its overrides and lists them, but stays DNP, out of the grouped
 /// quantities and out of the placement file.
 #[test]
