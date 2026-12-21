@@ -62,6 +62,13 @@ const MAX_GAP_WIDTHS: i64 = 4;
 /// The smallest edge-to-edge gap refused as uncoupled, whatever the track width: 1 mm.
 const MIN_UNCOUPLED_GAP_NM: i64 = 1_000_000;
 
+/// The widest edge-to-edge gap, in nanometres, at which two parallel tracks `width_nm` wide
+/// still count as one coupled pair for `pcb.tune_pair_length`: [`MAX_GAP_WIDTHS`] track widths
+/// or [`MIN_UNCOUPLED_GAP_NM`], whichever is larger. A non-positive width gives the 1 mm floor.
+pub fn widest_coupled_gap_nm(width_nm: i64) -> i64 {
+    MAX_GAP_WIDTHS.saturating_mul(width_nm).max(MIN_UNCOUPLED_GAP_NM)
+}
+
 /// One track of the pair as the tuner resolves it.
 struct Lane {
     /// `positive` or `negative`, for refusals and the report.
@@ -248,7 +255,7 @@ fn coupled_run(positive: &Track, negative: &Track) -> Result<Run, CommandError> 
         )));
     }
     let gap_nm = offset_nm.abs() - positive.width_nm as f64;
-    let widest_nm = (MAX_GAP_WIDTHS * positive.width_nm).max(MIN_UNCOUPLED_GAP_NM);
+    let widest_nm = widest_coupled_gap_nm(positive.width_nm);
     if gap_nm > widest_nm as f64 {
         return Err(CommandError::InvalidParams(format!(
             "the tracks are {gap_nm:.0} nm apart edge to edge, more than the {widest_nm} nm a coupled pair allows ({MAX_GAP_WIDTHS} track widths or 1 mm, whichever is larger); they are not one coupled run"

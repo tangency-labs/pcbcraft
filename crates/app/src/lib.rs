@@ -220,6 +220,9 @@ const TEMPLATE_DIRECTORY_KEY: &str = "pcbcraft.template_directory";
 /// App bar width below which the Help menu gives way, leaving About and Connect AI assistants
 /// to the Home page.
 const COMPACT_APP_BAR: f32 = 380.0;
+/// The least room, in points, left in the status bar for a board status label after a tool's
+/// status; with less, the label is left out instead of shrinking to its elision mark.
+const STATUS_LABEL_ROOM: f32 = 48.0;
 #[cfg(not(target_arch = "wasm32"))]
 const ASSISTANT_LAYOUT_KEY: &str = "pcbcraft.assistant.layout";
 #[cfg(not(target_arch = "wasm32"))]
@@ -2676,26 +2679,31 @@ impl PcbApp {
                         ui.label(dim(self.views.active.board.tracks.bundle.prompt(&self.keymap)));
                     }
                     if self.views.active.board.tracks.tune.tool {
-                        // The tune tool's refusal in the pointer label's words, never the copper
-                        // worker's raw reason or route lifecycle text.
-                        ui.label(dim(self.views.active.board.tracks.tune.prompt()));
-                        if let Some(status) = self.views.active.board.tracks.tune_status() {
-                            ui.label(dim(status));
-                        }
+                        // The tune tool's refusal, in the pointer label's words, takes the place of
+                        // its prompt; never the copper worker's raw reason or route lifecycle text.
+                        match self.views.active.board.tracks.tune_status() {
+                            Some(refusal) => ui.label(dim(format!("Tune length · {refusal}"))),
+                            None => ui.label(dim(self.views.active.board.tracks.tune.prompt())),
+                        };
                     } else if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
                     }
-                    if !empty {
+                    // A label squeezed out by a long tool status would show only its elision mark.
+                    let fits = |ui: &Ui| ui.available_width() >= STATUS_LABEL_ROOM;
+                    if !empty && fits(ui) {
                         ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, &self.session)));
                         if let Some(hint) = self.views.active.board.drc.collapsed_focus_hint(
                             self.views.active.board.target,
                             &self.session,
                             self.views.active.camera.has_pending_frame(),
-                        ) {
+                        ) && fits(ui)
+                        {
                             ui.label(dim(hint));
                         }
                     }
-                    if let Some(status) = self.views.active.board.fills.status() {
+                    if let Some(status) = self.views.active.board.fills.status()
+                        && fits(ui)
+                    {
                         ui.add(egui::Label::new(dim(status)).truncate());
                     }
                     if cancelable.is_some() {

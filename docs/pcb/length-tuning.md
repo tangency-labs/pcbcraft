@@ -275,8 +275,10 @@ gets, in one undo step.
 1. Start the tool. Straight, unlocked tracks on the active layer highlight under the pointer.
    On a saved [differential pair](route-planning.md#differential-pairs), the track of the other
    net that runs beside it, parallel, on the same layer and at the same width, along at least a
-   quarter of its length, highlights too, and both are tuned together. A short stub of the other
-   net beside one end does not count. A track stays the target while the pointer moves away from it,
+   quarter of its length and no further away than a coupled pair allows (the gap
+   `pcb.tune_pair_length` accepts, below), highlights too, and both are tuned together. A short
+   stub of the other net beside one end does not count. Without such a track the hovered track
+   is tuned by itself, as for skew matching within the pair. A track stays the target while the pointer moves away from it,
    until the pointer is over another track.
 2. Move along the track and to one side of it. The meander is previewed on that side. Its
    height is the pointer's distance from the track (for a pair, from its centerline), in steps
@@ -290,7 +292,7 @@ the target, for example `RXD2 41.20 → 46.20 mm` and `group RX 0.00 mm left` (o
 the target). If the meander does not fit, the label gives the reason in red, lengths in the
 display unit, such as the track that is too close, and no meander is previewed; a click does
 nothing. Common reasons say what to do: move further out for taller bumps, lower the spacing,
-or tune a longer stretch. The status bar shows the same text. Long reasons wrap beside the
+or tune a longer stretch. The status bar shows the same text in place of the tool's prompt. Long reasons wrap beside the
 pointer inside the canvas.
 
 - **Target.** When the net or pair is a member of a

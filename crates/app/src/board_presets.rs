@@ -485,12 +485,15 @@ impl PcbApp {
         let choices = [(false, "one", "One side"), (true, "both", "Both sides")];
         let current = choices.iter().find(|(both, _, _)| *both == tune.both_sides).map_or("", |(_, _, name)| *name);
         let mut both = tune.both_sides;
+        let was_open = tune.sides_open;
+        let mut open = false;
         workspace::ribbon_field(ui, SIDES, compact, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
-                let response = controls::Choice::from_id_salt(SIDES)
-                    .selected_text(current)
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
+                // The last field of the strip: keep the box, its arrow and its border inside the
+                // ribbon's visible controls area, which the wider Active layer field can push it past.
+                let visible = ui.clip_rect().right() - ui.max_rect().left() - pcbcraft_chrome::Tokens::get().space_4;
+                let choice =
+                    controls::Choice::from_id_salt(SIDES).selected_text(current).width(ui.available_width().min(visible)).show_ui(ui, |ui| {
                         for (value, key, name) in choices {
                             let response = ui.selectable_label(value == both, name);
                             automation::publish(ui, &response, format!("{handle}:{key}"));
@@ -498,14 +501,21 @@ impl PcbApp {
                                 both = value;
                             }
                         }
-                    })
-                    .response;
+                    });
+                open = choice.inner.is_some();
+                let response = choice.response;
+                // Closing the list, by a choice, Escape or a click elsewhere, hands focus back to
+                // the canvas, so the box does not stay highlighted while the tool is used.
+                if was_open && !open {
+                    response.surrender_focus();
+                }
                 automation::publish(ui, &response, &handle);
                 response.accessible_name("Meander bumps")
             })
             .inner
         });
         tune.both_sides = both;
+        tune.sides_open = open;
     }
 }
 

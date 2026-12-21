@@ -88,6 +88,28 @@ fn a_short_stub_beside_one_end_is_not_the_partner() {
     assert_eq!(partner_track(&stub, [&own]).map(|t| t.id), Some(own.id));
 }
 
+/// A partner must lie within the edge-to-edge gap a coupled pair allows, as `pcb.tune_pair_length`
+/// checks it: for 0.2 mm tracks the 1 mm floor. The other net's segment 4.5 mm away is not the
+/// partner, so the hovered track is tuned by itself.
+#[test]
+fn a_distant_track_of_the_other_net_is_not_the_partner() {
+    let layer = fresh_id();
+    let own = track(layer, p(0, 0), p(20_000_000, 0));
+    let distant = track(layer, p(0, -4_500_000), p(20_000_000, -4_500_000));
+    assert!(partner_track(&own, [&distant]).is_none());
+    // 1 mm edge to edge is still coupled; just beyond it is not.
+    let edge = track(layer, p(0, 1_200_000), p(20_000_000, 1_200_000));
+    let beyond = track(layer, p(0, -1_210_000), p(20_000_000, -1_210_000));
+    assert_eq!(partner_track(&own, [&edge, &distant]).map(|t| t.id), Some(edge.id));
+    assert!(partner_track(&own, [&beyond]).is_none());
+    // Wide tracks allow four widths: 0.5 mm tracks 2 mm apart edge to edge stay coupled.
+    let mut wide = track(layer, p(0, 0), p(20_000_000, 0));
+    wide.width_nm = 500_000;
+    let mut wide_partner = track(layer, p(0, 2_500_000), p(20_000_000, 2_500_000));
+    wide_partner.width_nm = 500_000;
+    assert_eq!(partner_track(&wide, [&wide_partner]).map(|t| t.id), Some(wide_partner.id));
+}
+
 /// The groups listing a member, in order, and the choice that G steps wraps around them.
 #[test]
 fn groups_hold_the_member_and_g_cycles_through_them() {

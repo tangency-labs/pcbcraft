@@ -605,3 +605,11 @@ fn a_stretch_too_short_for_a_bump_is_named_as_the_side_by_side_stretch() {
     assert!(!error.contains("segment"), "{error}");
     assert_eq!(f.s.revision(), revision);
 }
+
+/// The coupled-gap limit the canvas tool shares: four track widths, never under 1 mm.
+#[test]
+fn the_widest_coupled_gap_is_four_widths_or_one_millimetre() {
+    assert_eq!(widest_coupled_gap_nm(200_000), 1_000_000);
+    assert_eq!(widest_coupled_gap_nm(500_000), 2_000_000);
+    assert_eq!(widest_coupled_gap_nm(0), 1_000_000);
+}

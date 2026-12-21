@@ -25,7 +25,7 @@ use crate::board_appearance::Connectivity;
 use pcbcraft_chrome::units::Unit;
 use pcbcraft_engine::board::{
     matching_groups::Member,
-    track::{PairRole, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, pair_for_membership},
+    track::{PairRole, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, pair_for_membership, widest_coupled_gap_nm},
 };
 use serde_json::Value;
 
@@ -132,6 +132,8 @@ pub(crate) struct TuneTool {
     pub(crate) edited: bool,
     /// The display unit for the label, from the preferences.
     pub(crate) unit: Unit,
+    /// The ribbon's Bumps list was open last frame, so its closing can release the box's focus.
+    pub(crate) sides_open: bool,
 }
 
 impl TuneTool {
@@ -303,8 +305,9 @@ pub(crate) fn side(offset_nm: f64, both: bool) -> &'static str {
 }
 
 /// The track of `candidates` that runs beside `track` as the other half of a pair: same layer and
-/// width, parallel, beside at least [`MIN_OVERLAP_SHARE`] of `track`'s length, and nearest to it.
-/// `None` when none does; the commands then check the gap and the stretch both share.
+/// width, parallel, beside at least [`MIN_OVERLAP_SHARE`] of `track`'s length, no further apart
+/// edge to edge than a coupled pair allows ([`widest_coupled_gap_nm`], the limit
+/// `pcb.tune_pair_length` applies), and nearest to it. `None` when none does.
 pub(crate) fn partner_track<'a>(track: &Track, candidates: impl IntoIterator<Item = &'a Track>) -> Option<&'a Track> {
     let (dx, dy) = ((track.end.x_nm - track.start.x_nm) as f64, (track.end.y_nm - track.start.y_nm) as f64);
     let length = dx.hypot(dy);
@@ -312,6 +315,7 @@ pub(crate) fn partner_track<'a>(track: &Track, candidates: impl IntoIterator<Ite
         return None;
     }
     let (ux, uy) = (dx / length, dy / length);
+    let widest = widest_coupled_gap_nm(track.width_nm) as f64;
     let along = |p: Point| (p.x_nm - track.start.x_nm) as f64 * ux + (p.y_nm - track.start.y_nm) as f64 * uy;
     candidates
         .into_iter()
@@ -324,8 +328,9 @@ pub(crate) fn partner_track<'a>(track: &Track, candidates: impl IntoIterator<Ite
             }
             let (a, b) = (along(other.start), along(other.end));
             let overlap = a.max(b).min(length) - a.min(b).max(0.);
-            (overlap > 0. && overlap >= MIN_OVERLAP_SHARE * length)
-                .then(|| (left_of((track.start, track.end), track.start, other.start).abs(), other))
+            let apart = left_of((track.start, track.end), track.start, other.start).abs();
+            let gap = apart - track.width_nm as f64;
+            (overlap > 0. && overlap >= MIN_OVERLAP_SHARE * length && gap <= widest).then_some((apart, other))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, other)| other)
@@ -345,8 +350,10 @@ pub(crate) fn groups_of(inspected: &[Value], member: Member) -> Vec<Group> {
 }
 
 /// Resolve the track under the pointer into a target: its net or pair, the pair's other track
-/// and the groups it is in. Refuses a locked track, a pair that awaits review and a pair track
-/// with no partner track beside it, with a reason for the pointer label.
+/// and the groups it is in. A pair track with no partner track close beside it ([`partner_track`])
+/// is tuned by itself, as its net, since meandering one side alone is how skew within a pair is
+/// matched. Refuses a locked track and a pair that awaits review, with a reason for the pointer
+/// label.
 fn resolve(view: BoardView<'_>, connectivity: Option<&Connectivity>, track: &Track, source: ViewInput) -> Result<Target, String> {
     if track.locked {
         return Err("This track is locked. Unlock it to tune it.".into());
@@ -360,24 +367,37 @@ fn resolve(view: BoardView<'_>, connectivity: Option<&Connectivity>, track: &Tra
     if let Some((pair, role)) = pair_for_membership(view, membership)? {
         let other = pair.partner(role);
         let candidates = view.tracks().iter().filter(|candidate| connectivity.and_then(|c| c.copper_membership(&candidate.id)) == Some(other));
-        let partner = partner_track(track, candidates).ok_or_else(|| {
-            format!("No track of the other net of pair {} runs beside this one. Tune a stretch where both run side by side.", pair.name)
-        })?;
-        let (positive, negative) = if role == PairRole::Positive { (track, partner) } else { (partner, track) };
-        if positive.locked || negative.locked {
-            return Err("A track of this pair is locked. Unlock it to tune the pair.".into());
+        if let Some(partner) = partner_track(track, candidates) {
+            return pair_target(source, track, partner, role, &pair.name, pair.id, &inspected);
         }
-        let member = Member::Pair { pair: pair.id };
-        return Ok(Target {
-            source,
-            copper: Copper::Pair { pair: pair.id, positive: positive.clone(), negative: negative.clone() },
-            name: pair.name.clone(),
-            groups: groups_of(&inspected, member),
-            member: Some(member),
-        });
     }
     let member = Member::Net { net };
     Ok(Target { source, copper: Copper::Track(track.clone()), name, groups: groups_of(&inspected, member), member: Some(member) })
+}
+
+/// The target for the pair `pair` (named `name`) of which `track` plays `role`, with `partner`
+/// the other net's track beside it. Refuses when either track is locked.
+fn pair_target(
+    source: ViewInput,
+    track: &Track,
+    partner: &Track,
+    role: PairRole,
+    name: &str,
+    pair: Uuid,
+    inspected: &[Value],
+) -> Result<Target, String> {
+    let (positive, negative) = if role == PairRole::Positive { (track, partner) } else { (partner, track) };
+    if positive.locked || negative.locked {
+        return Err("A track of this pair is locked. Unlock it to tune the pair.".into());
+    }
+    let member = Member::Pair { pair };
+    Ok(Target {
+        source,
+        copper: Copper::Pair { pair, positive: positive.clone(), negative: negative.clone() },
+        name: name.to_owned(),
+        groups: groups_of(inspected, member),
+        member: Some(member),
+    })
 }
 
 /// The dry-run (or, with `dry_run` false, committing) request for `target` with the pointer
