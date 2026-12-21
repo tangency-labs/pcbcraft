@@ -390,7 +390,12 @@ fn shrink_non_step_fields(target: &mut Value, is_error: bool, drop_extra_keys: b
         let is_preserved = preserved.contains(&key.as_str());
         if drop_extra_keys && !is_preserved {
             dropped_count += 1;
-            dropped_bytes = dropped_bytes.saturating_add(key.len().saturating_add(value.to_string().len()));
+            let value_bytes = if is_truncation_marker(value) {
+                value["bytes"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or_else(|| value.to_string().len())
+            } else {
+                value.to_string().len()
+            };
+            dropped_bytes = dropped_bytes.saturating_add(key.len().saturating_add(value_bytes));
             to_remove.push(key.clone());
             continue;
         }
@@ -570,7 +575,7 @@ fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
         }
     }
 
-    for drop_extra_keys in [false, true] {
+    for (drop_extra_keys, compact_error) in [(false, false), (true, true)] {
         let target = if is_error { body.pointer_mut("/error/details") } else { Some(&mut body) };
         if let Some(target) = target {
             shrink_non_step_fields(target, is_error, drop_extra_keys);
@@ -579,9 +584,7 @@ fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
         if reply.to_string().len() <= BATCH_REPLY_LIMIT {
             return reply;
         }
-    }
 
-    for compact_error in [false, true] {
         if let Some(steps) = batch_steps_mut(&mut body, is_error) {
             for step in steps.iter_mut() {
                 bound_step_entry(step, compact_error);
