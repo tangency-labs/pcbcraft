@@ -49,11 +49,11 @@ the limit, and marks the middle of the gap. Equality passes.
   non-plated holes and slots. Nets do not matter, so two vias of one net are checked
   too. Holes that overlap or touch always violate it, even at a zero limit. With the
   rule unset they are still reported, as `hole_to_hole` findings against a limit of 0
-  with the message `Drilled holes overlap or touch`. Two vias on the same position, net
-  and layers, with the same size, protection and test point marks, are named in the
-  message so that one can be removed. A via's net is its assigned net, or else its
-  board-local net; stacked vias on different nets keep the plain message. A hole is
-  never compared with itself.
+  with the message `Drilled holes overlap or touch`. Two vias that are identical
+  apart from their IDs (position, layers, assigned or board-local net, size, protection,
+  lock, stitch group and test point marks) are named in the message so that one can be
+  removed. Any other stacked pair keeps the plain message. A hole is never compared
+  with itself.
 - **Hole to copper** (`hole_to_copper_nm`, finding `hole_to_copper`) measures from a
   drill edge to pads, tracks, arcs and vias of another net, or of no net, on every
   copper layer, including inner layers where the hole has no land. The hole's own

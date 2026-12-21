@@ -435,6 +435,39 @@ fn stacked_vias_with_different_protection_are_not_named_as_copies() {
     assert_eq!(found[0]["message"], "Drilled holes overlap or touch", "{report:#}");
 }
 
+/// The removal advice is only for vias that are identical apart from their IDs. A via with a
+/// board-local net stacked on a via without one keeps the plain overlap message.
+#[test]
+fn a_stacked_via_with_a_net_on_one_without_is_not_named_as_a_copy() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    let copies = vias_at(&s, 10 * MM, 10 * MM);
+    assign_local_nets(&mut s, &[(1, "FIRST", &copies[..1])]);
+    let report = check(&s, json!({}));
+    assert_eq!(findings(&report, "hole_to_hole")[0]["message"], "Drilled holes overlap or touch", "{report:#}");
+}
+
+/// A grouped stitching via stacked on an ungrouped via keeps the plain overlap message, so
+/// the group stays removable as a unit. Two vias of one group are copies and are named.
+#[test]
+fn stacked_vias_in_different_stitch_groups_are_not_named_as_copies() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    let (board, copies) = (view(&s).target.board, vias_at(&s, 10 * MM, 10 * MM));
+    let group = uuid::Uuid::from_u128(9);
+    let message = |s: &Session| findings(&check(s, json!({})), "hole_to_hole")[0]["message"].clone();
+    let set = |s: &mut Session, vias: &[String]| {
+        let params = json!({"board":board,"vias":vias,"group":group,"expected_revision":s.revision()});
+        s.apply(crate::board::stitch::SET_VIA_STITCH_GROUP, &params).unwrap();
+    };
+    set(&mut s, &copies[..1]);
+    assert_eq!(message(&s), "Drilled holes overlap or touch");
+    set(&mut s, &copies[1..]);
+    assert_eq!(message(&s), format!("Vias {} and {} are on the same position, net and layers; remove one of them", copies[0], copies[1]));
+}
+
 /// The resumable job reports rule-free overlaps exactly as the synchronous check does.
 #[test]
 fn resumable_job_reports_overlapping_holes_without_a_hole_rule() {

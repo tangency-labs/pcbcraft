@@ -14,30 +14,11 @@ use crate::board::{
     clearance::{BoardGeometry, ObjectKind, index::Tree},
     geometry::Contour,
     rules::HoleSpacing,
-    test_points::Flags,
-    via_protection::ViaProtection,
+    track::Via,
     view::{BoardView, FootprintView},
 };
-use crate::nets::NetAddress;
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
-
-/// The net a via declares: its authored assignment, or else its board-local net.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum ViaNet {
-    Assigned(NetAddress),
-    Local(usize),
-}
-
-/// What decides whether one via is a copy of another on the same layers.
-#[derive(Clone, PartialEq)]
-pub(super) struct ViaFacts {
-    at: Point,
-    /// `None` when the via declares no net and follows the copper it touches.
-    net: Option<ViaNet>,
-    /// Land diameter, drill, authored protection and test-point marks: what fabrication builds.
-    build: (i64, i64, Option<ViaProtection>, Flags),
-}
 
 /// One drilled opening. `name` uses the item names reported for the same object elsewhere:
 /// a via UUID, `footprint-N:pad`, `footprint-N:npth:index` or `footprint-N:np_slot:index`.
@@ -47,8 +28,9 @@ pub(super) struct Hole {
     pub(super) contour: Contour,
     /// The copper layers it passes through; `None` for the whole board.
     pub(super) layers: Option<Vec<Uuid>>,
-    /// For a via drill, what makes it a copy of another via; `None` for footprint holes.
-    pub(super) via: Option<ViaFacts>,
+    /// For a via drill, the via without its ID and its board-local net, which is all that
+    /// can make it a copy of another via; `None` for footprint holes.
+    pub(super) via: Option<(Via, Option<usize>)>,
 }
 
 impl Hole {
@@ -60,17 +42,11 @@ impl Hole {
         }
     }
 
-    /// Whether both holes are vias that copy each other: one centre, the same layers, one
-    /// net, and the same land, drill, protection and test-point marks, so that either can be
-    /// removed. Vias on one centre and the same layers share their copper, so a via that
-    /// declares no net matches any; two different declared nets keep them apart.
+    /// Whether both holes are vias that are identical apart from their IDs: position, layers,
+    /// assigned and board-local net, size, protection, lock, stitch group and test-point
+    /// marks. Only then can either of them be removed with nothing else changing.
     fn duplicates(&self, other: &Self) -> bool {
-        match (&self.via, &other.via) {
-            (Some(a), Some(b)) => {
-                a.at == b.at && self.layers == other.layers && a.build == b.build && (a.net.is_none() || b.net.is_none() || a.net == b.net)
-            }
-            _ => false,
-        }
+        self.via.is_some() && self.via == other.via
     }
 }
 
@@ -108,11 +84,7 @@ fn via_holes(view: BoardView<'_>) -> impl Iterator<Item = Hole> + '_ {
         name: via.id.to_string(),
         contour: Contour::capsule(via.at, via.at, via.drill_nm as f64 / 2.),
         layers: via.span_layers(),
-        via: Some(ViaFacts {
-            at: via.at,
-            net: via.net_assignment.map(ViaNet::Assigned).or_else(|| local.copper(via.id).map(ViaNet::Local)),
-            build: (via.diameter_nm, via.drill_nm, via.protection, via.test_points),
-        }),
+        via: Some((Via { id: Uuid::nil(), ..via.clone() }, local.copper(via.id))),
     })
 }
 
