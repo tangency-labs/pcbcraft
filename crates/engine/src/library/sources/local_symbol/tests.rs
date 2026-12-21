@@ -905,8 +905,7 @@ fn encoded_library_copy_omits_forked_symbol_while_live_draft_keeps_it() {
     let mut replacement = forked_edited_symbol(&session, &first);
     replacement.name = "Replacement".into();
     session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": replacement, "expected_revision": session.revision()})).unwrap();
-    let err = session
-        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": draft, "expected_revision": session.revision()}))
-        .unwrap_err();
+    let err =
+        session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": draft, "expected_revision": session.revision()})).unwrap_err();
     assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("draft is stale")), "{err:?}");
 }
