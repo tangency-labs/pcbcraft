@@ -298,7 +298,7 @@ pub(super) fn interact(
         return out;
     }
     if !enabled {
-        if popup_suspended && (state.preparation.committing() || state.planning.committing()) {
+        if (popup_suspended && (state.preparation.committing() || state.planning.committing())) || state.preparation.is_last_route_commit(source) {
             return out;
         }
         if guide.approaching {

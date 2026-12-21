@@ -2322,7 +2322,9 @@ pub(super) fn interact(
     }
     if !enabled || stale_route {
         state.planning.cancel();
-        state.preparation.cancel();
+        if !state.preparation.is_last_route_commit(source) {
+            state.preparation.cancel();
+        }
         state.snap = None;
         state.last_preview = None;
         state.next_section_hovered = false;

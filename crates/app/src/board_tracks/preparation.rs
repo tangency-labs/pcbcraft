@@ -224,6 +224,13 @@ impl Preparation {
     pub(super) fn shove_landing(&self) -> Option<&ShoveLanding> {
         self.ready.as_ref()?.edit.shove_landing()
     }
+    /// Whether an in-flight post-placement last-route cleanup commit belongs to `source` and must
+    /// survive canvas-level `enabled == false` while another tool is merely armed.
+    pub(super) fn is_last_route_commit(&self, source: Option<ViewInput>) -> bool {
+        self.wanted.as_ref().is_some_and(|wanted| {
+            wanted.commit && Some(wanted.key.source) == source && matches!(wanted.key.cursor, Some(RequestCursor::LastRoute(..)))
+        })
+    }
     /// Revoke publication immediately; worker cancellation remains cooperative and never joins.
     pub(super) fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);

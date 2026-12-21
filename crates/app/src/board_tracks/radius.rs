@@ -202,7 +202,7 @@ pub(super) fn interact(
     // Opening a routing-settings choice suspends canvas input without discarding the start
     // and tangent. The host cancels pending work while modal operations own the view.
     if !enabled {
-        if !popup_suspended || !state.preparation.committing() {
+        if !state.preparation.is_last_route_commit(source) && (!popup_suspended || !state.preparation.committing()) {
             state.preparation.cancel();
         }
         return out;

@@ -2285,9 +2285,9 @@ fn free_drag_reports_skipped_cleanup_only_when_requested_and_preserves_copper() 
 fn post_placement_shortcut_blocks_unfinished_drawing_and_zone_edits() {
     use crate::board_drawing::Tool;
 
-    let place_uncleaned_loop = |h: &mut Harness<'_, PcbApp>, a1: Point, a2: Point| {
-        let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
-        let pt_b = p(a2.x_nm - 2_540_000, -5_080_000);
+    let pt_a = p(2_540_000, -5_080_000);
+    let pt_b = p(12_700_000, -5_080_000);
+    let place_uncleaned_loop = |h: &mut Harness<'_, PcbApp>| {
         h.key_press(Key::X);
         h.run();
         click_route(h, pt_a);
@@ -2301,9 +2301,10 @@ fn post_placement_shortcut_blocks_unfinished_drawing_and_zone_edits() {
     {
         let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        let original = tracks(&h);
         h.state_mut().preferences.routing.auto_remove_loops = false;
         h.state_mut().preferences.routing.post_placement_loop_removal = true;
-        place_uncleaned_loop(&mut h, a1, a2);
+        place_uncleaned_loop(&mut h);
 
         let layer = h.state().views.active.board.active_layer.clone();
         h.state_mut().views.active.board.tracks.cancel();
@@ -2316,6 +2317,7 @@ fn post_placement_shortcut_blocks_unfinished_drawing_and_zone_edits() {
         h.key_press_modifiers(Modifiers::ALT, Key::L);
         h.run_steps(40);
         assert_eq!(h.state().session.revision(), rev_before + 1, "merely armed Lines must allow Alt+L cleanup");
+        assert_trunk_replaced(&original, &tracks(&h), pt_a, pt_b);
         assert_eq!(h.state().views.active.board.drawing.tool, Some(Tool::Lines), "armed Lines tool must survive cleanup");
     }
 
@@ -2325,7 +2327,7 @@ fn post_placement_shortcut_blocks_unfinished_drawing_and_zone_edits() {
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
         h.state_mut().preferences.routing.auto_remove_loops = false;
         h.state_mut().preferences.routing.post_placement_loop_removal = true;
-        place_uncleaned_loop(&mut h, a1, a2);
+        place_uncleaned_loop(&mut h);
 
         let layer = h.state().views.active.board.active_layer.clone();
         h.state_mut().views.active.board.tracks.cancel();
@@ -2346,14 +2348,14 @@ fn post_placement_shortcut_blocks_unfinished_drawing_and_zone_edits() {
     }
 
     // 3. Starting a zone via the real New Zone dialog and placing a point blocks Alt+L and
-    // preserves the unfinished zone draft; clearing the unfinished draft and captured source
-    // allows Alt+L cleanup.
+    // preserves the unfinished zone draft; escaping the draft and then the tool allows Alt+L.
     {
         let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        let original = tracks(&h);
         h.state_mut().preferences.routing.auto_remove_loops = false;
         h.state_mut().preferences.routing.post_placement_loop_removal = true;
-        place_uncleaned_loop(&mut h, a1, a2);
+        place_uncleaned_loop(&mut h);
 
         h.state_mut().begin_zone();
         h.run();
@@ -2379,15 +2381,22 @@ fn post_placement_shortcut_blocks_unfinished_drawing_and_zone_edits() {
         assert!(h.state().loop_notice.is_none());
         assert!(h.state().views.active.board.zones.has_pending_edit(), "zone draft must remain intact");
 
-        // Escape cancels the draft, and clearing captured zone authority allows Alt+L cleanup.
+        // First Escape drops the draft while keeping captured zone authority; second Escape exits
+        // the zone tool so Alt+L cleanup can proceed.
         h.key_press(Key::Escape);
         h.run();
-        h.state_mut().views.active.board.zones.zone_source = None;
+        assert!(h.state().views.active.board.zones.has_pending_edit());
+        h.key_press_modifiers(Modifiers::ALT, Key::L);
+        h.run_steps(40);
+        assert_eq!(h.state().session.revision(), rev_before, "captured zone authority must still block Alt+L after draft Escape");
+
+        h.key_press(Key::Escape);
         h.run();
         assert!(!h.state().views.active.board.zones.has_pending_edit());
         h.key_press_modifiers(Modifiers::ALT, Key::L);
         h.run_steps(40);
-        assert_eq!(h.state().session.revision(), rev_before + 1, "merely armed zone tool without pending source must allow Alt+L");
+        assert_eq!(h.state().session.revision(), rev_before + 1, "exiting zone tool must allow Alt+L");
+        assert_trunk_replaced(&original, &tracks(&h), pt_a, pt_b);
     }
 }
 
@@ -2418,8 +2427,9 @@ fn per_net_remove_loops_keeps_via_policy_editable_when_global_triggers_off() {
     pref_vias.click();
     h.run();
     assert!(!h.state().preferences.routing.remove_loops_with_vias);
-    h.state_mut().dialog = crate::Dialog::None;
-    h.run();
+    click(&mut h, "OK");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(!h.state().preferences.routing.remove_loops_with_vias);
 
     // 2. Router Settings panel keeps Remove loops with vias enabled and editable.
     h.state_mut().views.active.board.router_settings_open = true;
