@@ -76,9 +76,10 @@ fn one_page_per_side_with_that_sides_parts_and_references() {
     assert!(bottom.iter().any(|line| line == "R2") && !bottom.iter().any(|line| line == "R1"), "{bottom:?}");
     assert!(top.iter().any(|line| line.contains("Top side")), "{top:?}");
     assert!(bottom.iter().any(|line| line.contains("Bottom side") && line.contains("mirrored")), "{bottom:?}");
-    // The outline and the side's one fabrication rectangle are the closed paths.
-    assert_eq!(path_counts(&objects, pages[0]), (2, 2));
-    assert_eq!(path_counts(&objects, pages[1]), (2, 2));
+    // The outline and the side's one fabrication rectangle are the closed paths; the origin
+    // datum cross is the one open stroke.
+    assert_eq!(path_counts(&objects, pages[0]), (3, 2));
+    assert_eq!(path_counts(&objects, pages[1]), (3, 2));
 }
 
 /// The bottom page is mirrored left to right: R2, right of the board centre seen from the top,
@@ -107,7 +108,7 @@ fn notes_from_the_chosen_user_layer_appear_on_each_page() {
     let with_notes = view(&s).assembly_drawing(Some(notes), None).unwrap();
     let objects = objects(&with_notes.bytes);
     for page in kids(&objects) {
-        assert_eq!(path_counts(&objects, page), (3, 2), "the open note path is one more stroke");
+        assert_eq!(path_counts(&objects, page), (4, 2), "the open note path is one more stroke");
     }
 }
 
@@ -178,7 +179,7 @@ fn references_on_a_large_board_print_at_least_4_pt() {
     let page = objects[kids(&objects)[0] - 1];
     let contents = objects[page.split_once("/Contents ").unwrap().1.split_whitespace().next().unwrap().parse::<usize>().unwrap() - 1];
     let sizes: Vec<_> = contents.lines().filter_map(|line| line.split_once(" Tf <")?.0.split_whitespace().nth(1)).collect();
-    assert_eq!(sizes, ["12.00000", "12.00000", "4.00000"], "the title, project name, then R1");
+    assert_eq!(sizes, ["12.00000", "12.00000", "8.00000", "4.00000"], "the title, project name, origin legend, then R1");
 }
 
 /// Copper does not enter the drawing, so a board with a circular track still gets one through
@@ -245,8 +246,8 @@ fn fabrication_layer_artwork_prints_with_its_part() {
     let drawing = view(&s).assembly_drawing(None, None).unwrap();
     let objects = objects(&drawing.bytes);
     let pages = kids(&objects);
-    assert_eq!(path_counts(&objects, pages[0]), (3, 3), "the outline, the rectangle and the artwork outline");
-    assert_eq!(path_counts(&objects, pages[1]), (2, 2), "the bottom page keeps only R2");
+    assert_eq!(path_counts(&objects, pages[0]), (4, 3), "the outline, the rectangle, the artwork outline and the datum cross");
+    assert_eq!(path_counts(&objects, pages[1]), (3, 2), "the bottom page keeps only R2 and the datum cross");
 }
 
 /// A reference whose assembly label sits far from every outline still lands on the page.
@@ -308,7 +309,7 @@ fn parts_the_build_does_not_fit_are_crossed_out() {
         let objects = objects(&drawing.bytes);
         kids(&objects).into_iter().map(|page| path_counts(&objects, page).0).collect::<Vec<_>>()
     };
-    assert_eq!((strokes(&base), strokes(&lite)), (vec![2, 2], vec![4, 2]), "two lines over R1, on top");
+    assert_eq!((strokes(&base), strokes(&lite)), (vec![3, 3], vec![5, 3]), "two lines over R1, on top");
     let objects = objects(&lite.bytes);
     let heading = |page: usize| {
         text_runs(&objects, kids(&objects)[page]).into_iter().map(|(text, _)| text).find(|text| text.contains("Variant: Lite.")).unwrap()
@@ -795,7 +796,7 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
         tc += n_905;
         let mdeg_895 = top_open[tc..tc + n_895].to_vec();
         tc += n_895;
-        assert_eq!(tc, top_open.len(), "consumed every open stroke on top page");
+        assert_eq!(tc + 1, top_open.len(), "consumed every open stroke on top page but the last, the origin datum cross");
 
         let mut bot_runs = Vec::new();
         let mut bc = 0;
@@ -816,7 +817,7 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
             bc += n_val;
             bot_runs.push((direct, linked, lit, field, val));
         }
-        assert_eq!(bc, bot_open.len(), "consumed every open stroke on bottom page");
+        assert_eq!(bc + 1, bot_open.len(), "consumed every open stroke on bottom page but the last, the origin datum cross");
 
         (drawing.bytes, top_runs, bot_runs, mdeg_905, mdeg_895)
     };
@@ -928,6 +929,180 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
     }
     assert_eq!(split_mdeg(&s), (base_905, base_895), "Off millidegree Layout restored");
     assert_eq!(view(&s).assembly_drawing(None, None).unwrap().bytes, baseline_pdf, "Off assembly PDF must be byte-identical to baseline");
+}
+
+/// Every stroked path of one PDF page's vector content, in order, with whether it is closed.
+fn pdf_paths(objects: &[&str], page: usize) -> Vec<(Vec<[f64; 2]>, bool)> {
+    let ink = vector_ink(objects, page).concat();
+    let mut paths = Vec::new();
+    let mut current = Vec::new();
+    let mut closed = false;
+    for line in ink.lines() {
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [x, y, "m" | "l"] => current.push([x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap()]),
+            ["h"] => closed = true,
+            ["S" | "B"] => paths.push((std::mem::take(&mut current), std::mem::take(&mut closed))),
+            _ => {}
+        }
+    }
+    paths
+}
+
+/// The drawing is made from the origin it records: each page prints a datum cross centred on
+/// the origin's point and a legend with its kind and board coordinates, so a placement-origin
+/// drawing and a board-origin drawing of one board differ in bytes. By default the drawing uses
+/// the board's placement origin, as the default placement file does.
+#[test]
+fn the_drawing_prints_the_origin_it_records() {
+    use base64::Engine as _;
+    let (mut s, _) = fixture();
+    let board = view(&s).target.board;
+    apply(&mut s, crate::SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"outline_lower_left"}}));
+    // The fixture outline spans x -5..25 mm and y -5..35 mm (Y down): its lower-left is (-5, 35).
+    let placement = OriginRecord::new(crate::board::origin::OriginKind::PlacementOrigin, Point { x_nm: -5_000_000, y_nm: 35_000_000 });
+    assert_eq!(view(&s).placement_origin().unwrap().record().unwrap(), placement);
+    let by_default = view(&s).assembly_drawing(None, None).unwrap();
+    let placement = placement.with_bottom(BottomSide::ViewedFromBottom);
+    assert_eq!(by_default.origin, placement);
+    use crate::board::origin::{Axes, Units};
+    let foreign = OriginRecord { units: Some(Units::In), axes: Some(Axes::RightDown), bottom_side: None, ..placement };
+    let incomplete = OriginRecord { units: None, axes: None, ..foreign };
+    for input in [foreign, incomplete] {
+        let drawing = view(&s).assembly_drawing_with_origin(None, None, input).unwrap();
+        assert_eq!(drawing.origin, placement);
+        assert_eq!(drawing.bytes, by_default.bytes);
+    }
+    let at_board_zero = view(&s).assembly_drawing_with_origin(None, None, OriginRecord::board_origin()).unwrap();
+    assert_eq!(at_board_zero.origin, OriginRecord::board_origin().with_bottom(BottomSide::ViewedFromBottom));
+    assert_ne!(by_default.bytes, at_board_zero.bytes, "the printed origin changes the file");
+
+    // Where the cross sits as a fraction of the outline's page box, per page: x from the left
+    // edge, y from the bottom edge. The bottom page is mirrored left to right.
+    let check = |drawing: &AssemblyDrawing, legend: &str, fractions: [[f64; 2]; 2]| {
+        let objects = objects(&drawing.bytes);
+        let pages = kids(&objects);
+        assert_eq!(pages.len(), 2);
+        for (page, [fx, fy]) in pages.into_iter().zip(fractions) {
+            let texts: Vec<_> = text_runs(&objects, page).into_iter().map(|(text, _)| text).collect();
+            assert!(texts.iter().any(|text| text == legend), "{legend} in {texts:?}");
+            let paths = pdf_paths(&objects, page);
+            let (outline, closed) = &paths[0];
+            assert!(*closed, "the Board Outline is drawn first");
+            let (cross, closed) = paths.last().unwrap();
+            assert!(!*closed && cross.len() == 5, "the datum cross is the last stroke: {cross:?}");
+            let [left, right] = [outline.iter().map(|p| p[0]).fold(f64::MAX, f64::min), outline.iter().map(|p| p[0]).fold(f64::MIN, f64::max)];
+            let [bottom, top] = [outline.iter().map(|p| p[1]).fold(f64::MAX, f64::min), outline.iter().map(|p| p[1]).fold(f64::MIN, f64::max)];
+            let expected = [left + fx * (right - left), bottom + fy * (top - bottom)];
+            let centre = cross[2];
+            assert!((centre[0] - expected[0]).abs() < 1e-3 && (centre[1] - expected[1]).abs() < 1e-3, "cross at {centre:?}, origin at {expected:?}");
+            assert_eq!([cross[0][1], cross[1][1]], [centre[1]; 2], "horizontal arm");
+            assert_eq!([cross[3][0], cross[4][0]], [centre[0]; 2], "vertical arm");
+        }
+    };
+    // The outline's lower-left corner: left and bottom on the top page, right and bottom when mirrored.
+    check(&by_default, "Origin: placement_origin (-5.000000 mm, 35.000000 mm)", [[0., 0.], [1., 0.]]);
+    // Board zero is 5 mm from the left of the 30 mm outline and 35 mm above the bottom of its 40 mm.
+    check(&at_board_zero, "Origin: board_origin (0.000000 mm, 0.000000 mm)", [[5. / 30., 35. / 40.], [25. / 30., 35. / 40.]]);
+
+    // The command prints and reports the same origin: placement_origin by default.
+    let reply = s.execute(EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap();
+    assert_eq!(reply["origin"], json!(placement));
+    let reply = s.execute(EXPORT_ASSEMBLY_DRAWING, &json!({"origin":"board_origin"})).unwrap();
+    assert_eq!(reply["origin"], json!(at_board_zero.origin));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    assert_eq!(bytes, at_board_zero.bytes);
+}
+
+/// A distant origin never shrinks the board: nearby same-side references stay legibly separated,
+/// and each page marks the off-page datum with an outward direction arrow on the drawing boundary
+/// plus its exact coordinates, mirrored on the bottom page.
+#[test]
+fn a_far_origin_stays_on_the_page() {
+    let (mut s, _) = bare_board();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm": x, "y_nm": y});
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer": outline_layer, "points": [p(0, 0), p(10_000_000, 0), p(10_000_000, 10_000_000), p(0, 10_000_000)], "closed": true, "stroke_nm": 150_000}),
+    );
+    add_resistor(&mut s, 0, Point { x_nm: 4_000_000, y_nm: 5_000_000 }, "front");
+    add_resistor(&mut s, 10_000_000, Point { x_nm: 6_000_000, y_nm: 5_000_000 }, "front");
+    add_resistor(&mut s, 20_000_000, Point { x_nm: 5_000_000, y_nm: 5_000_000 }, "back");
+
+    let near = view(&s).assembly_drawing_with_origin(None, None, OriginRecord::board_origin()).unwrap();
+    let far = OriginRecord::new(crate::board::origin::OriginKind::PlacementOrigin, Point { x_nm: 0, y_nm: 980_000_000 });
+    let remote = view(&s).assembly_drawing_with_origin(None, None, far).unwrap();
+    assert_eq!(remote.origin, far.with_bottom(BottomSide::ViewedFromBottom));
+    assert_eq!(remote.bytes, view(&s).assembly_drawing_with_origin(None, None, far).unwrap().bytes, "deterministic bytes");
+
+    let near_objects = objects(&near.bytes);
+    let remote_objects = objects(&remote.bytes);
+    let near_pages = kids(&near_objects);
+    let remote_pages = kids(&remote_objects);
+    assert_eq!(remote_pages.len(), 2);
+
+    let outline_size = |objs: &[&str], page: usize| {
+        let (path, closed) = &pdf_paths(objs, page)[0];
+        assert!(*closed);
+        let width = path.iter().map(|p| p[0]).fold(f64::MIN, f64::max) - path.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
+        let height = path.iter().map(|p| p[1]).fold(f64::MIN, f64::max) - path.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+        [width, height]
+    };
+    let near_size = outline_size(&near_objects, near_pages[0]);
+    let remote_size = outline_size(&remote_objects, remote_pages[0]);
+    assert!(
+        (remote_size[0] - near_size[0]).abs() < 1e-3 && (remote_size[1] - near_size[1]).abs() < 1e-3,
+        "remote origin must not shrink the board: near={near_size:?}, remote={remote_size:?}"
+    );
+
+    let find_text = |objs: &[&str], page: usize, label: &str| {
+        text_runs(objs, page).into_iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("{label} missing")).1
+    };
+    let near_r1 = find_text(&near_objects, near_pages[0], "R1");
+    let near_r2 = find_text(&near_objects, near_pages[0], "R2");
+    let remote_r1 = find_text(&remote_objects, remote_pages[0], "R1");
+    let remote_r2 = find_text(&remote_objects, remote_pages[0], "R2");
+    let near_gap = (near_r2[4] - near_r1[4]).abs();
+    let remote_gap = (remote_r2[4] - remote_r1[4]).abs();
+    assert!((remote_gap - near_gap).abs() < 1e-3, "reference spacing must match on-page fit: near={near_gap}, remote={remote_gap}");
+    assert!(remote_gap > 40., "2 mm same-baseline references must stay legibly separated, got {remote_gap} pt");
+
+    let legend = "Origin: placement_origin (0.000000 mm, 980.000000 mm)";
+    let callout = "Origin off-page: placement_origin (0.000000 mm, 980.000000 mm)";
+    let mut horiz_dirs = Vec::new();
+    for page in remote_pages {
+        let texts: Vec<_> = text_runs(&remote_objects, page).into_iter().map(|(text, _)| text).collect();
+        assert!(texts.iter().any(|text| text == legend), "{legend} in {texts:?}");
+        assert!(texts.iter().any(|text| text == callout), "{callout} in {texts:?}");
+        let (arrow, closed) = pdf_paths(&remote_objects, page).pop().unwrap();
+        assert!(!closed && arrow.len() == 5, "off-page datum arrow: {arrow:?}");
+        let [edge, tip] = [arrow[0], arrow[1]];
+        assert!((MARGIN - 1e-6..=PAPER[0] - MARGIN + 1e-6).contains(&edge[0]), "edge x: {edge:?}");
+        assert!((MARGIN - 1e-6..=PAPER[1] - MARGIN - TITLE_BAND + 1e-6).contains(&edge[1]), "edge y: {edge:?}");
+        assert!((0.0..=PAPER[0]).contains(&tip[0]) && (0.0..=PAPER[1]).contains(&tip[1]), "tip inside page: {tip:?}");
+        assert!(tip[1] < edge[1], "origin at Y=980 mm lies below the 0..10 mm board: {arrow:?}");
+        horiz_dirs.push(tip[0] - edge[0]);
+    }
+    assert!(horiz_dirs[0] < 0. && horiz_dirs[1] > 0., "bottom page mirrors horizontal datum direction: {horiz_dirs:?}");
+
+    // Also verify a top/side off-page datum (board far from origin in upper-right/upper-left).
+    let (s_fix, _) = fixture();
+    let upper = OriginRecord::new(crate::board::origin::OriginKind::PlacementOrigin, Point { x_nm: 200_000_000, y_nm: -100_000_000 });
+    let upper_drawing = view(&s_fix).assembly_drawing_with_origin(None, None, upper).unwrap();
+    let upper_objects = objects(&upper_drawing.bytes);
+    for page in kids(&upper_objects) {
+        let texts: Vec<_> = text_runs(&upper_objects, page).into_iter().map(|(text, _)| text).collect();
+        assert!(texts.iter().any(|text| text == "Origin off-page: placement_origin (200.000000 mm, -100.000000 mm)"), "{texts:?}");
+        let (arrow, closed) = pdf_paths(&upper_objects, page).pop().unwrap();
+        assert!(!closed && arrow.len() == 5);
+        for pt in arrow {
+            assert!(
+                (0.0..=PAPER[0]).contains(&pt[0]) && (0.0..=PAPER[1] - MARGIN - TITLE_LINE - TITLE / 2.).contains(&pt[1]),
+                "clear of title: {pt:?}"
+            );
+        }
+    }
 }
 
 /// Replace the pinned definition of the placement at `index` by an edited copy at a revision no
@@ -1049,7 +1224,7 @@ fn outline_source_order_is_fabrication_then_courtyard_then_bounds() {
     let drawing = board.assembly_drawing(None, None).unwrap();
     assert_eq!(drawing.sides, [Side::Front]);
     let objects = objects(&drawing.bytes);
-    assert_eq!(path_counts(&objects, kids(&objects)[0]), (4, 4));
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (5, 4));
     let text: Vec<_> = text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect();
     for footprint in &footprints {
         assert!(text.iter().any(|line| *line == footprint.reference), "{} is searchable text: {text:?}", footprint.reference);
@@ -1109,7 +1284,7 @@ fn a_bottom_part_without_fabrication_or_courtyard_prints_its_mirrored_bounds() {
     let drawing = board.assembly_drawing(None, None).unwrap();
     let objects = objects(&drawing.bytes);
     assert_eq!(drawing.sides, [Side::Front, Side::Back]);
-    assert_eq!(path_counts(&objects, kids(&objects)[1]), (2, 2), "the Board Outline and the box");
+    assert_eq!(path_counts(&objects, kids(&objects)[1]), (3, 2), "the Board Outline, datum and the box");
 }
 
 #[test]
@@ -1262,7 +1437,7 @@ fn opposite_fabrication_artwork_falls_back_to_courtyard_then_bounds_and_keeps_mo
     assert_eq!(parts[0].label.as_ref().unwrap().at, mounting_centre, "offset opposite artwork does not shift the unset label");
     let drawing = board.assembly_drawing(None, None).unwrap();
     let objects = objects(&drawing.bytes);
-    assert_eq!(path_counts(&objects, kids(&objects)[0]), (2, 2), "the Board Outline and the mounting-side fabrication outline");
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (3, 2), "the Board Outline, datum and the mounting-side fabrication outline");
 }
 
 /// A bounds-only footprint with a board-local pad override calculates its fallback rectangle and
@@ -1366,7 +1541,7 @@ fn bounds_fallback_uses_effective_pad_overrides_with_holes_and_slots() {
     let drawing = board.assembly_drawing(None, None).unwrap();
     assert_eq!(drawing.sides, [Side::Back]);
     let objects = objects(&drawing.bytes);
-    assert_eq!(path_counts(&objects, kids(&objects)[0]), (2, 2), "the Board Outline and the mirrored box");
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (3, 2), "the Board Outline, datum and the mirrored box");
 
     // An authored assembly label position still stays fixed when a pad override is active.
     let authored = point(-200_000, 150_000);

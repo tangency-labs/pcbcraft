@@ -20,7 +20,7 @@ cancelling the form changes no project data.
 | Minimum / maximum non-plated slot width | 0 / 100 mm | Non-plated mechanical slot finished width bounds (0 disables minimum) |
 | Preferred track width | 0.25 mm | Initial width for upcoming routes |
 | Preferred via diameter / drill | 0.6 / 0.3 mm | Initial dimensions for upcoming vias |
-| Hole to hole (optional) | Not checked | Minimum drill edge to drill edge distance |
+| Hole to hole (optional) | Overlap and contact only | Minimum drill edge to drill edge distance |
 | Hole to copper (optional) | Not checked | Minimum drill edge to other-net copper distance |
 | Minimum mask sliver (optional) | Not checked | Narrowest strip of solder mask between two openings on one side |
 | [Parallel runs](#parallel-runs) (optional) | None | How long two nets may run side by side closer than a gap |
@@ -37,17 +37,23 @@ width/via limits. Obstacle clearance enforcement while routing remains separate 
 
 ## Drill spacing
 
-The two optional drill-spacing minimums are unset by default, and an unset rule is
-not checked. On **Board defaults** they are under **Drill spacing**; clear a field to
-stop checking it. `pcb.check_design` and the resumable DRC job report them with their
+The two optional drill-spacing minimums are unset by default. An unset hole-to-copper
+rule is not checked. An unset hole-to-hole rule still reports drilled holes that overlap
+or touch, because they cannot be manufactured. On **Board defaults** they are under
+**Drill spacing**; clear a field to stop checking its minimum. `pcb.check_design` and the resumable DRC job report them with their
 own finding kinds. Each finding names both objects, states the measured distance and
 the limit, and marks the middle of the gap. Equality passes.
 
 - **Hole to hole** (`hole_to_hole_nm`, finding `hole_to_hole`) measures between the
   drill edges of any two drilled holes: vias, plated pad drills and slots, and
   non-plated holes and slots. Nets do not matter, so two vias of one net are checked
-  too. Holes that overlap or touch always violate it, even at a zero limit. A hole is
-  never compared with itself.
+  too. Holes that overlap or touch always violate it, even at a zero limit. With the
+  rule unset they are still reported, as `hole_to_hole` findings against a limit of 0
+  with the message `Drilled holes overlap or touch`. Two vias that are identical
+  apart from their IDs (position, layers, assigned or board-local net, size, protection,
+  lock, stitch group and test point marks) are named in the message so that one can be
+  removed. Any other stacked pair keeps the plain message. A hole is never compared
+  with itself.
 - **Hole to copper** (`hole_to_copper_nm`, finding `hole_to_copper`) measures from a
   drill edge to pads, tracks, arcs and vias of another net, or of no net, on every
   copper layer, including inner layers where the hole has no land. The hole's own
@@ -154,7 +160,7 @@ both. Omitted limits revert to built-ins. A `null` reset accepts no limits.
 The optional `hole_spacing` parameter holds the drill-spacing
 minimums `hole_to_hole_nm` and `hole_to_copper_nm`, integer nanometres from 0 to the
 board coordinate range. A given `hole_spacing` replaces both: an omitted field (or
-`{}`) leaves that rule unchecked, and explicit `null` fields are refused. Omitting the
+`{}`) leaves that rule unset, and explicit `null` fields are refused. Omitting the
 parameter keeps the saved drill-spacing rules, so clients that only send `rules` do
 not clear them; `rules: null` removes them with the other defaults, and refuses a
 nonempty `hole_spacing`. The optional `solder_mask` parameter holds

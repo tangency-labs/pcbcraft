@@ -99,6 +99,8 @@ pub const SYMBOL_FORMAT_V9: &str = "pcbcraft-symbol/9";
 pub const SYMBOL_FORMAT_V10: &str = "pcbcraft-symbol/10";
 /// Native symbol definitions with semiconductor models and ordered terminal mappings.
 pub const SYMBOL_FORMAT_V11: &str = "pcbcraft-symbol/11";
+/// Format 11 (and optional format 12 swap groups) for a saved Project-only symbol, which also records its exact origin address and revision.
+pub const SYMBOL_FORMAT_V13: &str = "pcbcraft-symbol/13";
 
 /// Solver-independent identity of a supported schematic primitive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +148,22 @@ pub struct SimulationBinding {
     pub terminals: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, String>,
+}
+
+/// Resolve legacy shipped models before a Project-only fork replaces their identity.
+/// From format 10 onward, only an explicit binding selects a model.
+pub fn simulation_binding(definition: &SymbolDefinition) -> Option<SimulationBinding> {
+    if definition.format_version >= 10 {
+        return definition.simulation.clone();
+    }
+    let model = match (definition.library.as_str(), definition.id.as_str(), definition.revision()) {
+        ("simulation", "voltage-source", 1) | ("simulation-demo", "voltage-pulse", 1) => SimulationModel::VoltageSource,
+        ("simulation", "current-source", 1) => SimulationModel::CurrentSource,
+        ("basic-components", "resistor" | "resistor-iec", _) => SimulationModel::Resistor,
+        ("basic-components", "capacitor", _) => SimulationModel::Capacitor,
+        _ => return None,
+    };
+    Some(SimulationBinding { model, terminals: vec!["1".into(), "2".into()], parameters: BTreeMap::new() })
 }
 
 pub const MAX_SIMULATION_PARAMETERS: usize = 128;
@@ -421,7 +439,7 @@ struct PinFile {
 /// that reach of the center. Errors name the first problem found.
 pub fn parse_symbol(text: &str) -> Result<SymbolDefinition, String> {
     let value = parse_symbol_json(text.as_bytes()).map_err(|error| format!("invalid symbol JSON: {error}"))?;
-    parse_symbol_mode(value, false)
+    parse_symbol_mode(value, false, false)
 }
 
 /// Parse standalone and pinned symbol JSON without letting map normalization hide duplicate
@@ -480,8 +498,9 @@ pub(crate) fn validate_swap_groups_json(swap_groups: &Value) -> Result<(), Strin
 }
 
 /// Legacy drafts may temporarily have no pins. Format 6 also allows published pinless units.
+/// Format 13 is reserved for a saved Project-only symbol with validated origin provenance.
 /// More than [`MAX_TERMINALS`] terminals is refused with the limit and the count.
-fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, String> {
+fn parse_symbol_mode(value: Value, draft: bool, project_origin: bool) -> Result<SymbolDefinition, String> {
     let format_version = match value["format"].as_str() {
         Some(SYMBOL_FORMAT) => 1,
         Some(SYMBOL_FORMAT_V2) => 2,
@@ -495,6 +514,8 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         Some(SYMBOL_FORMAT_V11) => 11,
         Some(SYMBOL_FORMAT_V9) => 9,
         Some(SWAP_GROUP_FORMAT) => SWAP_GROUP_FORMAT_VERSION,
+        Some(SYMBOL_FORMAT_V13) if project_origin => 13,
+        Some(SYMBOL_FORMAT_V13) => return Err("pcbcraft-symbol/13 requires saved Project-only origin provenance".into()),
         _ => return Err("unsupported symbol format".into()),
     };
     if format_version == 1 && (value.get("behavior").is_some() || value.get("defaults").is_some()) {
@@ -518,7 +539,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         return Err("Simulation model parameters require pcbcraft-symbol/11.".into());
     }
     if let Some(swap_groups) = value.get("swap_groups") {
-        if format_version != SWAP_GROUP_FORMAT_VERSION {
+        if format_version < SWAP_GROUP_FORMAT_VERSION {
             return Err(format!("swap groups require {SWAP_GROUP_FORMAT}"));
         }
         validate_swap_groups_json(swap_groups)?;
@@ -594,7 +615,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         }
     }
     if file.units.is_empty() || file.units.len() > 32 || (format_version < 4 && file.units.len() != 1) {
-        return Err("formats 1–3 require one unit; formats 4–12 support 1 to 32 units".into());
+        return Err("formats 1–3 require one unit; formats 4–13 support 1 to 32 units".into());
     }
     let reach_nm = symbol_reach_nm(format_version);
     let mut unit_ids = BTreeSet::new();
@@ -723,11 +744,12 @@ fn read_saved_mode(value: Value, draft: bool) -> Result<Arc<SymbolDefinition>, S
         _ => return Err("a saved symbol definition needs its `library` ID".to_owned()),
     };
     check_id(&library).map_err(|error| format!("library {error}"))?;
-    let provenance = fields.remove("provenance").map(serde_json::from_value::<sources::Provenance>).transpose().map_err(|e| e.to_string())?;
-    if let Some(provenance) = &provenance {
-        provenance.validate()?;
+    let provenance = fields.remove("provenance").map(sources::Provenance::from_json).transpose()?;
+    let project_origin = provenance.as_ref().is_some_and(|record| record.origin.is_some());
+    if project_origin && fields.get("format").and_then(Value::as_str) != Some(SYMBOL_FORMAT_V13) {
+        return Err("Project-only origin provenance requires pcbcraft-symbol/13".into());
     }
-    let mut definition = parse_symbol_mode(Value::Object(fields), draft)?;
+    let mut definition = parse_symbol_mode(Value::Object(fields), draft, project_origin)?;
     definition.provenance = provenance;
     definition.library = library;
     let basic = if definition.library == "starter" { compatibility::starter() } else { basic_components() };
