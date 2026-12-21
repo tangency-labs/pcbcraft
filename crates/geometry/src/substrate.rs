@@ -134,7 +134,7 @@ pub fn build_with_depth_drills(
     let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
     let solid = if recesses.is_empty() { solid } else { kernel::cut_recesses(solid, recesses, thickness_nm)? };
     let solid = if depth_drills.is_empty() { solid } else { kernel::cut_depth_drills(solid, depth_drills, thickness_nm)? };
-    Ok(Body { name: "Board substrate".into(), solid })
+    Ok(Body { name: "Board substrate".into(), solid, block: None })
 }
 
 /// Mesh the board with Z = 0 at the top. Use direct profile triangulation for separated

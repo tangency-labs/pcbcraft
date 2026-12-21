@@ -362,7 +362,8 @@ impl ViaCountCheck {
         scan: Option<&ContactScan>,
         found: &mut Findings,
     ) {
-        let short_net = ShortNet { net: target.membership, name: target.name.clone(), terminals: target.terminals.clone() };
+        let short_net =
+            ShortNet { net: target.membership, name: target.name.clone(), terminals: target.terminals.clone(), pads: Vec::new(), network: None };
         let unavailable = |message: String, found: &mut Findings| {
             let (at, items) = self.representative_copper(geometry, target.membership);
             found.push(Violation {

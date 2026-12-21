@@ -217,6 +217,53 @@ fn a_repeated_import_changes_nothing() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// Build the source from native records, not the importer: a matching mistake in both directions
+/// must not hide a changed ID, selector or dimension. Only the native records have revisions.
+#[test]
+fn the_published_fixture_matches_the_original_board() {
+    let bytes = include_bytes!("fixtures/five-rules.json");
+    let document: Value = serde_json::from_slice(bytes).unwrap();
+    let mut snapshot = empty().snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let pcb = Arc::make_mut(&mut project.board);
+    let crate::board::identity::Ownership::Explicit(Some(registration)) = &mut pcb.ownership else {
+        panic!("expected a registered board");
+    };
+    registration.id = serde_json::from_value(document["source_board"].clone()).unwrap();
+    let mut settings = document["board"].clone();
+    settings["format"] = json!("pcbcraft-rules/1");
+    settings["id"] = json!(Uuid::from_u128(42));
+    pcb.rules = Some(serde_json::from_value(settings).unwrap());
+
+    let native = |record: &Value| {
+        let mut record = record.clone();
+        record["revision"] = json!(1);
+        record
+    };
+    let catalog = Arc::make_mut(&mut project.net_classes);
+    for class in document["net_classes"].as_array().unwrap() {
+        catalog.definitions.push(serde_json::from_value(native(class)).unwrap());
+    }
+    catalog.format = catalog.content_format().into();
+    let rules = Arc::make_mut(&mut project.design_rules);
+    for rule in document["scoped_rules"].as_array().unwrap() {
+        rules.push(Arc::new(serde_json::from_value(native(rule)).unwrap()));
+    }
+
+    // Save and reopen to check references and dimensions under the project's own validation.
+    let reopened = decode_documents(&encode_documents(snapshot).unwrap()).unwrap();
+    assert_eq!(reopened.net_classes().definitions.len(), 2);
+    assert_eq!(reopened.design_rules().len(), 5);
+    let mut session = Session::default();
+    session.open_snapshot(reopened);
+    let params = json!({"name":document["name"],"board":board(&session)});
+    for _ in 0..2 {
+        let result = session.execute(EXPORT, &params).unwrap();
+        assert_eq!(result["rule_set"], document);
+        assert_eq!(RuleSet::from_value(&result["rule_set"]).unwrap().encode().unwrap(), bytes.as_slice());
+    }
+}
+
 /// The shared fixture, which the published schema is checked against too, is in canonical form. In
 /// another project its source board stands for that project's board, and only those IDs change.
 #[test]
@@ -312,9 +359,14 @@ fn portable_hole_formats_follow_the_exported_keys() {
         }
         let rules = if class_limit { json!({"min_plated_slot_width_nm":400_000}) } else { json!({"clearance_nm":300_000}) };
         let id = class(&mut session, "Power", rules);
+        rule(&mut session, "Power clearance", json!({"net_classes":[id]}));
         let document = export(&mut session);
         let extended = board_limit || class_limit;
         assert_eq!(document["format"], if extended { HOLE_FORMAT } else { FORMAT });
+        // Neither vocabulary can express a net restriction. Ignoring it would broaden the rule.
+        let mut restricted = document.clone();
+        restricted["scoped_rules"][0]["scope"]["nets"] = json!([Uuid::from_u128(7)]);
+        assert!(RuleSet::from_value(&restricted).is_err());
         let wrong = with(&document, "/format", json!(if extended { FORMAT } else { HOLE_FORMAT }));
         let mut target = empty();
         assert!(target.execute(PREVIEW, &json!({"document":wrong})).is_err());
