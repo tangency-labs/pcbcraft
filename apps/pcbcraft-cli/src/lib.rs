@@ -843,14 +843,18 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 /// serve the snapshot with the desktop's in-memory opening upgrades applied, such as paper for
 /// a sheet without any. The upgraded snapshot is what `file.save` compares against, so an
 /// upgrade alone writes nothing: a document keeps its bytes until the session edits it, and
-/// then it is written with the upgrade. The baseline's disk check still uses the bytes read.
+/// then it is written with the upgrade. When bundled library migration ran on open, `disk`
+/// keeps the pre-migration library addresses with paper adoption applied, so the first edited
+/// or format-upgraded save writes rekeyed library assets and references together without
+/// persisting auto-selected paper on untouched sheets. The baseline's disk check still uses
+/// the bytes read.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
     let (read, baseline) = pcbcraft_storage::in_place::open(&path)?;
     let migrated = migrate_bundled_libraries(read.clone())?;
     let project = adopt_paper(migrated.clone());
     let original = SavedDesign::before_upgrade(&read, &project);
-    let disk = if Arc::ptr_eq(&migrated, &read) { project.clone() } else { read };
+    let disk = if Arc::ptr_eq(&migrated, &read) { project.clone() } else { adopt_paper(read) };
     let saved = SaveState { opened: project.clone(), disk, baseline };
     Ok(Opened { project, saved: Some(saved), original })
 }
@@ -1065,7 +1069,8 @@ fn save_in_place(saved: &mut Option<SaveState>, project: Arc<Project>) -> Result
     Ok(result)
 }
 
-/// The saved bytes may predate in-memory library upgrades until the first edit.
+/// The saved bytes may predate in-memory library upgrades until the first edit; `disk` retains
+/// pre-migration library addresses while matching opening-time paper adoption for sheet retention.
 struct SaveState {
     opened: Arc<Project>,
     disk: Arc<Project>,
@@ -2027,6 +2032,80 @@ mod tests {
         let written = save(&mut session);
         assert_ne!(written["isError"], true, "{written}");
         assert_eq!(files(&path), before);
+    }
+
+    /// Editing one sheet of a current-format project that needs bundled library migration writes
+    /// the migrated library assets and references consistently, while untouched sheets keep their
+    /// original paper settings and exact bytes across saves.
+    #[test]
+    fn headless_save_after_library_migration_preserves_untouched_sheet_paper() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, CREATE_SHEET, MOVE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, Session, library::sources};
+        let mut base = Session::default();
+        base.apply("project.new", &json!({"create_board": true})).unwrap();
+        let symbol = base.libraries().symbol("starter", "led", 2).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        base.apply(
+            PLACE_SYMBOL,
+            &json!({"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
+                "x_nm":0,"y_nm":0,"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        let component_id = base.project().unwrap().components().next().unwrap().id();
+        base.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component_id,"library":"starter","definition":"led-0402","definition_revision":4,
+                "mapping":{"1":"2","2":"1"},"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        base.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component_id,"x_nm":0,"y_nm":0,"expected_revision":base.revision()})).unwrap();
+        base.apply(CREATE_SHEET, &json!({"name":"Untouched","expected_revision":base.revision()})).unwrap();
+        let sheets: Vec<_> = base.project().unwrap().sheets().map(|info| info.target).collect();
+        assert_eq!(sheets.len(), 2);
+        base.apply(
+            PLACE_SYMBOL,
+            &json!({"sheet":sheets[1].sheet,"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
+                "x_nm":0,"y_nm":0,"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        let sheet1_symbol = base.project().unwrap().for_sheet(sheets[0]).unwrap().symbols()[0].id();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("project");
+        pcbcraft_storage::conversion::create(base.snapshot().unwrap(), &path, Encoding::Json).unwrap();
+        let sheet1_path = path.join("sheets").join(format!("{}.json", sheets[0].sheet));
+        let sheet2_path = path.join("sheets").join(format!("{}.json", sheets[1].sheet));
+        for sheet_path in [&sheet1_path, &sheet2_path] {
+            let text = std::fs::read_to_string(sheet_path).unwrap();
+            let stripped: String = text.lines().filter(|line| !line.trim_start().starts_with("\"page\":")).map(|line| format!("{line}\n")).collect();
+            assert_ne!(stripped, text, "expected sheet to start with a page field");
+            std::fs::write(sheet_path, stripped).unwrap();
+        }
+
+        let (read, baseline) = pcbcraft_storage::in_place::open(&path).unwrap();
+        assert!(!baseline.needs_upgrade(), "fixture must already use current formats");
+        let migrated = migrate_bundled_libraries(Arc::clone(&read)).unwrap();
+        assert!(!Arc::ptr_eq(&migrated, &read), "fixture must need bundled library migration");
+        let prepared = adopt_paper(Arc::clone(&migrated));
+        assert!(!Arc::ptr_eq(&prepared, &migrated), "fixture must need opening-time paper adoption");
+        assert!(read.for_sheet(sheets[0]).unwrap().page().is_none());
+        assert!(read.for_sheet(sheets[1]).unwrap().page().is_none());
+
+        let sheet2_before = std::fs::read(&sheet2_path).unwrap();
+        let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
+
+        for x_nm in [2_540_000_i64, 5_080_000_i64] {
+            let move_cmd = json!({"command":MOVE_SYMBOL,"params":{"symbol":sheet1_symbol,"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}});
+            let moved = pcbcraft_mcp::call_tool(&mut session, "execute", &move_cmd, None);
+            assert_ne!(moved["isError"], true, "{moved}");
+            let written = save(&mut session);
+            assert_ne!(written["isError"], true, "{written}");
+
+            assert_eq!(std::fs::read(&sheet2_path).unwrap(), sheet2_before, "untouched sheet bytes and paper must remain unchanged");
+            let saved_raw = pcbcraft_storage::preview_saved(&path).unwrap();
+            assert!(saved_raw.for_sheet(sheets[0]).unwrap().page().is_some(), "edited sheet should persist its adopted paper");
+            assert!(saved_raw.for_sheet(sheets[1]).unwrap().page().is_none(), "untouched sheet must keep its original paperless setting");
+        }
     }
 
     /// An editable session opened with `--project` writes its edits back with `file.save`; the
