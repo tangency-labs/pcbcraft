@@ -95,7 +95,7 @@ pub(super) enum Outcome {
     Completed,
     /// The person stopped it, or the agent ended it early.
     Stopped,
-    /// The agent exited, lost its session or needs sign-in.
+    /// The agent exited, lost its session, needs sign-in, or its request failed.
     Failed,
 }
 
@@ -679,7 +679,12 @@ impl Chat {
                 if early {
                     self.push(Item::Notice(format!("Stopped: {reason}")));
                 }
-                self.end_task(if early { Outcome::Stopped } else { Outcome::Completed });
+                self.end_task(match reason.as_str() {
+                    "" | "end_turn" => Outcome::Completed,
+                    // The agent's own failure, not a stop: its request failed or it wants sign-in.
+                    "error" | "auth" => Outcome::Failed,
+                    _ => Outcome::Stopped,
+                });
                 self.close_turn("The chat turn ended.");
                 if self.state == State::Running {
                     self.state = State::Ready;
@@ -1110,6 +1115,23 @@ mod tests {
         chat.task_started = Some(Instant::now());
         chat.new_conversation();
         assert!(chat.items.is_empty() && chat.elapsed().is_none());
+    }
+
+    /// A request error or a sign-in demand ends the task as failed, and the sign-in event that
+    /// follows adds nothing; an answer the agent cut short is still a stop.
+    #[test]
+    fn error_and_sign_in_endings_are_recorded_as_failed() {
+        let outcomes = |reason: &str| {
+            let mut chat = Chat::default();
+            chat.task_started = Some(Instant::now());
+            chat.event(Event::TurnEnded { reason: reason.to_owned() }, Mode::Ask, false);
+            chat.event(Event::AuthRequired { methods: Vec::new() }, Mode::Ask, false);
+            chat.items.iter().filter_map(|item| if let Item::Task { outcome, .. } = item { Some(*outcome) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(outcomes("error"), [Outcome::Failed]);
+        assert_eq!(outcomes("auth"), [Outcome::Failed]);
+        assert_eq!(outcomes("max_tokens"), [Outcome::Stopped]);
+        assert_eq!(outcomes(""), [Outcome::Completed]);
     }
 
     /// Replies are capped in bytes on a character boundary, from their first chunk on, and once
