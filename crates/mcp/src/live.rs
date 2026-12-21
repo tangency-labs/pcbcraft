@@ -87,6 +87,9 @@ fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: 
         pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
             "The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog."
         }
+        pcbcraft_engine::EXPORT_TEST_POINT_PLOT => {
+            "The test-point plot PDF exceeds the 16 MiB live reply limit. Use Plot Test Points in the desktop editor or run pcb.export_test_point_plot in a headless session."
+        }
         _ => return Ok(()),
     };
     check_execute_reply_size(request, reply, max_bytes).map_err(|_| Failure::new(ErrorCode::CapExceeded, guidance))
@@ -1121,6 +1124,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                     id,
                     pcbcraft_engine::board::fill::INSPECT_FILL
                         | pcbcraft_engine::schematic_pdf::EXPORT_PDF
+                        | pcbcraft_engine::EXPORT_TEST_POINT_PLOT
                         | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
                 ) {
                     let size_start = Instant::now();
@@ -1744,6 +1748,77 @@ mod reply_size_tests {
             let error = run(size - 1).unwrap_err();
             assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
             assert!(error.message().contains("`sheet`"));
+            assert_eq!(run(size).unwrap(), reply);
+        }
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+    }
+
+    /// Both live socket paths must check the complete JSON envelope for test-point PDF plots,
+    /// refusing one byte over the limit with local export guidance and answering at the exact
+    /// boundary without editing the project.
+    #[test]
+    fn test_point_plot_reply_limit_includes_the_envelope() {
+        use pcbcraft_engine::{
+            ASSIGN_FOOTPRINT, EXPORT_TEST_POINT_PLOT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_TEST_POINT,
+            board::{definition::basic_components, update::INITIALIZE_BASELINE},
+        };
+
+        let mut editor = TestEditor(Session::default());
+        let apply = |session: &mut Session, command: &str, mut params: Value| {
+            if command != "project.new" {
+                params["expected_revision"] = json!(session.revision());
+            }
+            session.apply(command, &params).unwrap();
+        };
+        apply(&mut editor.0, "project.new", json!({"create_board":true}));
+        apply(&mut editor.0, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+        let (component, at) = {
+            let project = editor.0.project().unwrap();
+            let symbol = &project.symbols()[0];
+            (format!("component-{}", symbol.component_id()), project.terminal_position(symbol.terminals()[0]).unwrap())
+        };
+        apply(&mut editor.0, pcbcraft_engine::net_labels::ADD, json!({"name":"TP1","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        let definition = basic_components("resistor-0402").unwrap();
+        apply(
+            &mut editor.0,
+            ASSIGN_FOOTPRINT,
+            json!({
+                "component":component,
+                "library":definition.library,
+                "definition":definition.id,
+                "definition_revision":definition.revision,
+                "mapping":{"1":"2","2":"1"}
+            }),
+        );
+        apply(&mut editor.0, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":2_000_000}));
+        apply(&mut editor.0, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        apply(&mut editor.0, INITIALIZE_BASELINE, json!({}));
+        let board = editor.0.project().unwrap().board_target().unwrap().board;
+        let footprint = editor.0.inspect()["project"]["board"]["footprints"][0]["id"].clone();
+        apply(
+            &mut editor.0,
+            SET_TEST_POINT,
+            json!({"board":board,"target":{"kind":"pad","footprint":footprint,"pad":"2"},"purpose":"fabrication","sides":"top"}),
+        );
+
+        let params = json!({"board":board,"purpose":"fabrication"});
+        let request = json!({"method":"engine.execute","params":{"command":EXPORT_TEST_POINT_PLOT,"params":params}});
+        let before = editor.0.snapshot().unwrap();
+        let reply = editor.0.execute(EXPORT_TEST_POINT_PLOT, &params).unwrap();
+        let size = serde_json::to_vec(&success_reply(&request, reply.clone())).unwrap().len();
+        for timed in [false, true] {
+            let mut run = |limit| {
+                let authorize = || panic!("test-point plot export requested commit authority");
+                if timed {
+                    call_editor_with_commit_limit_timed(&mut editor, &request, limit, &mut EditorTiming::default(), authorize)
+                } else {
+                    call_editor_with_commit_limit(&mut editor, &request, limit, authorize)
+                }
+            };
+            let error = run(size - 1).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
+            assert!(error.message().contains("16 MiB"), "{error}");
+            assert!(error.message().contains("Plot Test Points") && error.message().contains("headless"), "{error}");
             assert_eq!(run(size).unwrap(), reply);
         }
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));

@@ -289,7 +289,10 @@ The pages share a scale fitted to the board and marks, not a 1:1 print scale.
 
 The reply includes `revision`, `file` (`name`, `encoding: "base64"`, `contents`),
 `sides` (`front` and/or `back`) and `points` (dot counts in page order). Save the
-decoded file as the suggested `…-test-points.pdf`.
+decoded file as the suggested `…-test-points.pdf`. Live MCP replies are limited
+to 16 MiB, including base64 encoding and the JSON reply envelope; if a live call
+returns `cap_exceeded`, use **Plot Test Points** in the desktop editor or run
+`pcb.export_test_point_plot` in a headless session.
 
 ## Via protection
 
