@@ -636,7 +636,7 @@ fn hierarchical_label_on_a_pin_connects_it() {
     let child = s.project().unwrap().sheets().nth(1).unwrap().target;
     apply(&mut s, PLACE_RESISTOR, json!({"sheet":child.id(),"x_nm":5_080_000,"y_nm":0}));
     let first = last_symbol(&s, child);
-    let WireEndpoint::Terminal(pin) = terminal(&s, child, &first, "1") else { unreachable!() };
+    let WireEndpoint::Terminal(pin) = terminal(&s, child, &first, "1") else { panic!("the helper returns a terminal") };
     let at = s.project().unwrap().for_sheet(child).unwrap().terminal_position(pin).unwrap();
     // The port's net holds the pin it sits on, in the connectivity and in the export.
     let connected = |s: &Session, pin: crate::schematic::Terminal, name: &str| {
@@ -664,7 +664,7 @@ fn hierarchical_label_on_a_pin_connects_it() {
     apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"C","direction":"input","x_nm":below.x_nm,"y_nm":below.y_nm}));
     apply(&mut s, PLACE_RESISTOR, json!({"sheet":child.id(),"x_nm":5_080_000,"y_nm":20_320_000}));
     let second = last_symbol(&s, child);
-    let WireEndpoint::Terminal(placed) = terminal(&s, child, &second, "1") else { unreachable!() };
+    let WireEndpoint::Terminal(placed) = terminal(&s, child, &second, "1") else { panic!("the helper returns a terminal") };
     assert_eq!(s.project().unwrap().for_sheet(child).unwrap().terminal_position(placed), Some(below));
     assert!(connected(&s, placed, "C"), "a pin placed on the label connects to it");
     s.apply("edit.undo", &Value::Null).unwrap();
