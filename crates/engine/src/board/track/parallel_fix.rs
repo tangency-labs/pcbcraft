@@ -10,11 +10,10 @@
 use super::{replace_path, tune, *};
 use crate::{
     board::{
-        class_rules::NetRules,
-        clearance::{self, BoardGeometry, ClearanceQuery},
+        clearance::{self, ClearanceQuery},
         drc::{
             self,
-            parallel::{LimitEvaluation, PairAnalysis, TrackStretch},
+            parallel::{LimitEvaluation, NetViolations, NetViolationsStepper, PairAnalysis, PairAnalysisStepper, TrackStretch},
         },
         footprint_rule_area::Restriction,
         power,
@@ -708,365 +707,792 @@ fn check_candidate_space(
     Ok(())
 }
 
-/// Self-verify a candidate `replace_track_path` edit in memory: run contact preservation, project
-/// the candidate board's geometry, verify that every parallel-run limit between `nets` on
-/// `target` passes, and ensure no other pair-layer or third-net parallel-run violation is
-/// introduced or worsened.
-enum VerifyOutcome {
-    Pass { after_length_nm: f64, after_gap_nm: Option<f64> },
-    StillExceeds { excess_nm: f64, after_length_nm: f64 },
-}
-
-struct VerifyTarget<'a> {
-    nets: [usize; 2],
+/// Per-mover candidate data computed once per mover side (at most 2) before searching across gap
+/// bands.
+struct SideCandidates {
     mover_side: usize,
+    mover_net: usize,
+    other_net: usize,
+    other_track_ids: Vec<Uuid>,
+    runs: Vec<StraightRun>,
+    preexisting_others: NetViolations,
+}
+
+/// Active candidate-run position for one mover side, retained across budgeted steps so movers
+/// can be interleaved fairly at each verification trial.
+struct ActiveRunCursor {
+    target_gap_nm: i64,
+    normals: Vec<[f64; 2]>,
+    normal_idx: usize,
+    shift: Option<(i64, i64)>,
+    anchor_idx: usize,
+    growth_step: usize,
+    target_offset_len: f64,
+    last_move_len: f64,
+}
+
+struct SideCursor {
+    band_idx: usize,
+    run_idx: usize,
+    active: Option<ActiveRunCursor>,
+    exhausted: bool,
+}
+
+impl SideCursor {
+    fn new(gap_bands_len: usize, runs_len: usize) -> Self {
+        Self { band_idx: 0, run_idx: 0, active: None, exhausted: gap_bands_len == 0 || runs_len == 0 }
+    }
+
+    fn advance_run(&mut self, gap_bands_len: usize, runs_len: usize) {
+        self.active = None;
+        self.run_idx += 1;
+        if self.run_idx >= runs_len {
+            self.run_idx = 0;
+            self.band_idx += 1;
+            if self.band_idx >= gap_bands_len {
+                self.exhausted = true;
+            }
+        }
+    }
+
+    fn advance_anchor(&mut self, gap_bands_len: usize, runs_len: usize, initial_excess_nm: f64) {
+        let Some(active) = &mut self.active else {
+            self.advance_run(gap_bands_len, runs_len);
+            return;
+        };
+        active.growth_step = 0;
+        active.target_offset_len = initial_excess_nm.max(1.);
+        active.anchor_idx += 1;
+        if active.anchor_idx >= 2 {
+            active.anchor_idx = 0;
+            active.normal_idx += 1;
+            active.shift = None;
+            if active.normal_idx >= active.normals.len() {
+                self.advance_run(gap_bands_len, runs_len);
+            }
+        }
+    }
+}
+
+/// In-flight verification of one candidate `replace_track_path` edit, stepped within `budget`.
+enum ActiveVerifyPhase {
+    Contacts {
+        candidate: Option<Project>,
+        contacts: replace_path::ContactCheck,
+    },
+    CandidateQuery {
+        candidate: Arc<Project>,
+        prep: Box<clearance::preparation::Preparation>,
+    },
+    AnalyzePair {
+        candidate: Arc<Project>,
+        cand_query: Arc<ClearanceQuery>,
+        stepper: PairAnalysisStepper,
+    },
+    CheckThirdNets {
+        candidate: Arc<Project>,
+        cand_query: Arc<ClearanceQuery>,
+        after_length_nm: f64,
+        after_gap_nm: Option<f64>,
+        stepper: NetViolationsStepper,
+    },
+}
+
+struct ActiveVerify {
+    side_idx: usize,
+    run_idx: usize,
+    target_gap_nm: i64,
+    shift_nm: i64,
+    at_gap_length_nm: i64,
+    points: Vec<Point>,
+    replace: Value,
+    phase: ActiveVerifyPhase,
+}
+
+struct PendingSideSetup {
+    mover_side: usize,
+    mover_net: usize,
+    other_net: usize,
+    other_track_ids: Vec<Uuid>,
+    runs: Vec<StraightRun>,
+    stepper: NetViolationsStepper,
+}
+
+struct SideSetupState {
+    req: ResolvedRequest,
     target: ViolationTarget,
-    preexisting_other_pair: &'a BTreeMap<(usize, ViolationTarget), f64>,
-    preexisting_others: &'a BTreeMap<(usize, usize, Uuid, Uuid), f64>,
+    before_length_nm: f64,
+    before_gap_nm: f64,
+    initial_excess_nm: f64,
+    applicable_gaps: Vec<i64>,
+    preexisting_other_pair: BTreeMap<(usize, ViolationTarget), f64>,
+    gap_bands: Vec<i64>,
+    mover_sides: Vec<usize>,
+    violated_stretches: [Vec<TrackStretch>; 2],
+    side_pos: usize,
+    pending: Option<PendingSideSetup>,
+    sides: Vec<SideCandidates>,
+    first_error: Option<CommandError>,
 }
 
-fn verify_candidate(
-    source: &crate::board::work::Source,
-    view: BoardView<'_>,
-    query: &ClearanceQuery,
-    replace: &Value,
-    verify: &VerifyTarget<'_>,
-    canceled: &AtomicBool,
-) -> Result<VerifyOutcome, CommandError> {
-    check_canceled(canceled)?;
-    let edit = edit_candidate(&source.snapshot, REPLACE_TRACK_PATH, replace, None)?;
-    if let Some(mut contacts) = edit.contact_check {
-        while !contacts.step(view, &query.geometry().lands, drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH)? {
-            check_canceled(canceled)?;
-        }
-    }
-    check_canceled(canceled)?;
-    let candidate = edit.candidate.ok_or_else(|| CommandError::Unavailable("spacing candidate produced no board".into()))?;
-    let cand_view = candidate.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let cand_geom = BoardGeometry::try_with_arcs(cand_view).map_err(CommandError::Unavailable)?;
-    let cand_net_rules = NetRules::new(cand_view, source.effective.clone())?;
-    let cand_class_rules = cand_net_rules.as_ref().map(|r| r.capture(cand_view, &cand_geom)).transpose()?;
-    let after = drc::parallel::analyze_pair(cand_view, &cand_geom, cand_class_rules.as_ref(), &source.effective.parallel_runs, verify.nets, canceled)
-        .map_err(|_| canceled_error())?;
-    let target_evals: Vec<&LimitEvaluation> =
-        after.evaluations.iter().filter(|eval| eval.limit.layers == verify.target.layers && eval.layer_ids == verify.target.layer_ids).collect();
-    let max_excess =
-        target_evals.iter().filter(|eval| eval.violated).map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max);
-    let after_length_nm = target_evals.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
-    let after_gap_nm = target_evals.iter().map(|eval| eval.gap_nm).reduce(f64::min);
-    if let Some(excess_nm) = max_excess {
-        return Ok(VerifyOutcome::StillExceeds { excess_nm, after_length_nm });
-    }
-    for eval in after
-        .evaluations
-        .iter()
-        .filter(|eval| eval.violated && !(eval.limit.layers == verify.target.layers && eval.layer_ids == verify.target.layer_ids))
-    {
-        let key = (eval.limit.index, ViolationTarget { layers: eval.limit.layers, layer_ids: eval.layer_ids });
-        if verify.preexisting_other_pair.get(&key).is_none_or(|&before_len| eval.length_nm > before_len + 1.) {
-            let kind = match eval.limit.layers {
-                ParallelLayers::Same => "same-layer",
-                ParallelLayers::Neighboring => "neighbouring-layer",
-            };
-            return Err(CommandError::InvalidParams(format!(
-                "no room to space outward: moving the track would violate a {kind} parallel-run limit with the paired net"
-            )));
-        }
-    }
-    let mover_net = verify.nets[verify.mover_side];
-    let other_net = verify.nets[1 - verify.mover_side];
-    let after_others = drc::parallel::net_violations_excluding(
-        cand_view,
-        &cand_geom,
-        cand_class_rules.as_ref(),
-        &source.effective.parallel_runs,
-        mover_net,
-        other_net,
-        canceled,
-    )
-    .map_err(|_| canceled_error())?;
-    for (key, after_len) in after_others {
-        if verify.preexisting_others.get(&key).is_none_or(|&before_len| after_len > before_len + 1.) {
-            let third = view.net_membership_name(key.1).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("net #{}", key.1));
-            return Err(CommandError::InvalidParams(format!(
-                "no room to space outward: moving the track would violate a parallel-run limit with net {third}"
-            )));
-        }
-    }
-    Ok(VerifyOutcome::Pass { after_length_nm, after_gap_nm })
+struct SearchState {
+    req: ResolvedRequest,
+    target: ViolationTarget,
+    before_length_nm: f64,
+    before_gap_nm: f64,
+    initial_excess_nm: f64,
+    applicable_gaps: Vec<i64>,
+    preexisting_other_pair: BTreeMap<(usize, ViolationTarget), f64>,
+    gap_bands: Vec<i64>,
+    sides: Vec<SideCandidates>,
+    cursors: Vec<SideCursor>,
+    next_side: usize,
+    verify_trials: usize,
+    first_error: Option<CommandError>,
+    verifying: Option<Box<ActiveVerify>>,
 }
 
-/// Plan a geometric parallel-run spacing proposal against the snapshot a copper job captured, on
-/// the job's worker: resolve the violated pair (same-layer or neighbouring-layer), choose the
-/// target gap band and minimal shifted stretch with room for both transitions, check
-/// clearance/outline/rule-area/contacts on the mover's physical layer, and self-verify against
-/// [`crate::board::drc::parallel`]. Returns the `pcb.replace_track_path` parameters and the
-/// proposal report; nothing is published here.
-pub(crate) fn plan(source: &crate::board::work::Source, params: &Value, canceled: &AtomicBool) -> Result<tune::TunePlan, CommandError> {
-    check_canceled(canceled)?;
-    let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let query = ClearanceQuery::for_source(source)?;
-    check_canceled(canceled)?;
-    let req = resolve_request(&source.snapshot, view, &query, params, canceled)?;
-    let analysis =
-        drc::parallel::analyze_pair(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, req.nets, canceled)
-            .map_err(|_| canceled_error())?;
-    check_canceled(canceled)?;
-    let target = select_violated_target(view, &analysis, req.explicit_layer, &req.track_layers)?;
-    let violated_target: Vec<&LimitEvaluation> = analysis
-        .evaluations
-        .iter()
-        .filter(|eval| eval.violated && eval.limit.layers == target.layers && eval.layer_ids == target.layer_ids)
-        .collect();
-    // Refuse if either net's participating stretch contains an arc track (straight tracks only).
-    if violated_target.iter().any(|eval| eval.stretches.iter().flatten().any(|s| s.arc_id.is_some())) {
-        return Err(CommandError::InvalidParams(
-            "arc tracks in parallel-run stretches are not supported for automatic spacing; only straight tracks can be spaced".into(),
-        ));
-    }
-    let before_length_nm = violated_target.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
-    let before_gap_nm = violated_target.iter().map(|eval| eval.gap_nm).reduce(f64::min).unwrap_or(0.);
-    let initial_excess_nm = violated_target.iter().map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max).unwrap_or(0.);
-    let applicable_gaps: Vec<i64> = analysis
-        .applicable_limits
-        .iter()
-        .filter(|limit| limit.layers == target.layers)
-        .map(|limit| limit.gap_nm)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let preexisting_other_pair: BTreeMap<(usize, ViolationTarget), f64> = analysis
-        .evaluations
-        .iter()
-        .filter(|eval| eval.violated && !(eval.limit.layers == target.layers && eval.layer_ids == target.layer_ids))
-        .map(|eval| ((eval.limit.index, ViolationTarget { layers: eval.limit.layers, layer_ids: eval.layer_ids }), eval.length_nm))
-        .collect();
-    let gap_bands = target_gap_bands(&analysis, target, &violated_target);
-    let mover_sides: Vec<usize> = match req.move_side {
-        Some(side) => vec![side],
-        None => vec![0, 1],
-    };
-
-    let mut first_error: Option<CommandError> = None;
-    let mut record_error = |error: CommandError| {
-        if first_error.is_none() {
-            first_error = Some(error);
+impl SearchState {
+    fn record_error(&mut self, error: CommandError) {
+        if self.first_error.is_none() {
+            self.first_error = Some(error);
         }
-    };
-
-    struct SideCandidates<'a> {
-        mover_side: usize,
-        mover_net: usize,
-        other_net: usize,
-        other_tracks: Vec<&'a Track>,
-        runs: Vec<StraightRun>,
-        preexisting_others: BTreeMap<(usize, usize, Uuid, Uuid), f64>,
     }
 
-    // Precompute candidate runs and pre-existing third-net violations once per mover side (at most 2)
-    // instead of repeating them across every target gap band.
-    let mut sides: Vec<SideCandidates<'_>> = Vec::with_capacity(mover_sides.len());
-    for &mover_side in &mover_sides {
+    fn build_plan(&self, view: BoardView<'_>, active: &ActiveVerify, after_length_nm: f64, after_gap_nm: Option<f64>) -> tune::TunePlan {
+        let side = &self.sides[active.side_idx];
+        let run = &side.runs[active.run_idx];
+        let net_name = |net: usize| view.net_membership_name(net).unwrap_or_default();
+        let layer_name = |id: Uuid| {
+            view.setup()
+                .and_then(|setup| setup.layers().iter().find(|l| l.id == id))
+                .map_or_else(String::new, |l| l.name.clone())
+        };
+        let (layers_mode, violation_layers) = match self.target.layers {
+            ParallelLayers::Same => ("same", vec![self.target.layer_ids[0]]),
+            ParallelLayers::Neighboring => ("neighboring", vec![self.target.layer_ids[0], self.target.layer_ids[1]]),
+        };
+        let report = json!({
+            "dry_run": self.req.dry_run,
+            "proposal": {
+                "net": {"net": side.mover_net, "name": net_name(side.mover_net)},
+                "other_net": {"net": side.other_net, "name": net_name(side.other_net)},
+                "layer": run.layer,
+                "layer_name": layer_name(run.layer),
+                "layers": layers_mode,
+                "violation_layers": violation_layers,
+                "tracks": run.tracks,
+                "points": active.points,
+                "moved_length_nm": active.at_gap_length_nm,
+                "offset_nm": active.shift_nm,
+                "target_gap_nm": active.target_gap_nm,
+                "gap_bands_nm": self.applicable_gaps,
+                "before": {
+                    "length_nm": self.before_length_nm.round() as i64,
+                    "gap_nm": self.before_gap_nm.round() as i64,
+                },
+                "after": {
+                    "length_nm": after_length_nm.round() as i64,
+                    "gap_nm": after_gap_nm.map(|g| g.round() as i64),
+                    "passes": true,
+                },
+            },
+        });
+        tune::TunePlan { replace: active.replace.clone(), report }
+    }
+}
+
+enum PlannerState {
+    ResolveRequest,
+    AnalyzeSourcePair {
+        req: ResolvedRequest,
+        stepper: PairAnalysisStepper,
+    },
+    PrepareSides(Box<SideSetupState>),
+    Search(Box<SearchState>),
+    Done,
+}
+
+/// Resumable parallel-run spacing planner owned by [`super::CopperEditJob`]. Advances request
+/// resolution, source pair analysis, per-mover third-net baselines, interleaved candidate
+/// search, candidate geometry projection, and candidate verification within each step's `budget`
+/// so hosts can cancel or report progress between calls.
+pub(crate) struct Planner {
+    source: crate::board::work::Source,
+    query: Arc<ClearanceQuery>,
+    params: Arc<Value>,
+    completed: usize,
+    state: PlannerState,
+}
+
+impl Planner {
+    pub(crate) fn new(source: crate::board::work::Source, query: Arc<ClearanceQuery>, params: Arc<Value>) -> Self {
+        Self { source, query, params, completed: 0, state: PlannerState::ResolveRequest }
+    }
+
+    pub(crate) fn completed(&self) -> usize {
+        self.completed
+    }
+
+    pub(crate) fn step(&mut self, budget: usize, canceled: &AtomicBool) -> Result<Option<tune::TunePlan>, CommandError> {
+        if budget == 0 {
+            return Ok(None);
+        }
         check_canceled(canceled)?;
-        let mover_net = req.nets[mover_side];
-        let other_net = req.nets[1 - mover_side];
-        let mover_stretches: Vec<TrackStretch> = violated_target.iter().flat_map(|eval| eval.stretches[mover_side].iter().copied()).collect();
-        let other_track_ids: BTreeSet<Uuid> =
-            violated_target.iter().flat_map(|eval| eval.stretches[1 - mover_side].iter().filter_map(|s| s.track_id)).collect();
-        let other_tracks: Vec<&Track> =
-            other_track_ids.iter().filter_map(|id| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|i| &view.tracks()[i])).collect();
+        let view = self.source.snapshot.board_view(self.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        match &mut self.state {
+            PlannerState::ResolveRequest => {
+                view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+                let req = resolve_request(&self.source.snapshot, view, &self.query, &self.params, canceled)?;
+                let nets = req.nets;
+                self.completed = self.completed.saturating_add(1);
+                self.state = PlannerState::AnalyzeSourcePair { req, stepper: PairAnalysisStepper::new(nets) };
+                Ok(None)
+            }
+            PlannerState::AnalyzeSourcePair { req, stepper } => {
+                let Some(analysis) =
+                    stepper.step(view, self.query.geometry(), self.query.authority().class_rules(), &self.source.effective.parallel_runs, budget)
+                else {
+                    self.completed = self.completed.saturating_add(budget);
+                    return Ok(None);
+                };
+                self.completed = self.completed.saturating_add(1);
+                let target = select_violated_target(view, &analysis, req.explicit_layer, &req.track_layers)?;
+                let violated_target: Vec<&LimitEvaluation> = analysis
+                    .evaluations
+                    .iter()
+                    .filter(|eval| eval.violated && eval.limit.layers == target.layers && eval.layer_ids == target.layer_ids)
+                    .collect();
+                if violated_target.iter().any(|eval| eval.stretches.iter().flatten().any(|s| s.arc_id.is_some())) {
+                    return Err(CommandError::InvalidParams(
+                        "arc tracks in parallel-run stretches are not supported for automatic spacing; only straight tracks can be spaced".into(),
+                    ));
+                }
+                let before_length_nm = violated_target.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
+                let before_gap_nm = violated_target.iter().map(|eval| eval.gap_nm).reduce(f64::min).unwrap_or(0.);
+                let initial_excess_nm =
+                    violated_target.iter().map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max).unwrap_or(0.);
+                let applicable_gaps: Vec<i64> = analysis
+                    .applicable_limits
+                    .iter()
+                    .filter(|limit| limit.layers == target.layers)
+                    .map(|limit| limit.gap_nm)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let preexisting_other_pair: BTreeMap<(usize, ViolationTarget), f64> = analysis
+                    .evaluations
+                    .iter()
+                    .filter(|eval| eval.violated && !(eval.limit.layers == target.layers && eval.layer_ids == target.layer_ids))
+                    .map(|eval| ((eval.limit.index, ViolationTarget { layers: eval.limit.layers, layer_ids: eval.layer_ids }), eval.length_nm))
+                    .collect();
+                let gap_bands = target_gap_bands(&analysis, target, &violated_target);
+                let mover_sides: Vec<usize> = match req.move_side {
+                    Some(side) => vec![side],
+                    None => vec![0, 1],
+                };
+                let violated_stretches = [
+                    violated_target.iter().flat_map(|eval| eval.stretches[0].iter().copied()).collect(),
+                    violated_target.iter().flat_map(|eval| eval.stretches[1].iter().copied()).collect(),
+                ];
+                let req_owned = ResolvedRequest {
+                    nets: req.nets,
+                    explicit_layer: req.explicit_layer,
+                    track_layers: std::mem::take(&mut req.track_layers),
+                    move_side: req.move_side,
+                    dry_run: req.dry_run,
+                };
+                self.state = PlannerState::PrepareSides(Box::new(SideSetupState {
+                    req: req_owned,
+                    target,
+                    before_length_nm,
+                    before_gap_nm,
+                    initial_excess_nm,
+                    applicable_gaps,
+                    preexisting_other_pair,
+                    gap_bands,
+                    mover_sides,
+                    violated_stretches,
+                    side_pos: 0,
+                    pending: None,
+                    sides: Vec::new(),
+                    first_error: None,
+                }));
+                Ok(None)
+            }
+            PlannerState::PrepareSides(setup) => {
+                if let Some(mut pending) = setup.pending.take() {
+                    if let Some(preexisting_others) = pending.stepper.step(
+                        view,
+                        self.query.geometry(),
+                        self.query.authority().class_rules(),
+                        &self.source.effective.parallel_runs,
+                        budget,
+                    ) {
+                        setup.sides.push(SideCandidates {
+                            mover_side: pending.mover_side,
+                            mover_net: pending.mover_net,
+                            other_net: pending.other_net,
+                            other_track_ids: pending.other_track_ids,
+                            runs: pending.runs,
+                            preexisting_others,
+                        });
+                        setup.side_pos += 1;
+                        self.completed = self.completed.saturating_add(1);
+                    } else {
+                        setup.pending = Some(pending);
+                        self.completed = self.completed.saturating_add(budget);
+                    }
+                    return Ok(None);
+                }
+                if setup.side_pos < setup.mover_sides.len() {
+                    let mover_side = setup.mover_sides[setup.side_pos];
+                    let mover_net = setup.req.nets[mover_side];
+                    let other_net = setup.req.nets[1 - mover_side];
+                    let other_track_ids: Vec<Uuid> = setup.violated_stretches[1 - mover_side]
+                        .iter()
+                        .filter_map(|s| s.track_id)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    match candidate_runs(view, setup.target, &setup.violated_stretches[mover_side]) {
+                        Ok(runs) => {
+                            setup.pending = Some(PendingSideSetup {
+                                mover_side,
+                                mover_net,
+                                other_net,
+                                other_track_ids,
+                                runs,
+                                stepper: NetViolationsStepper::new(mover_net, other_net),
+                            });
+                        }
+                        Err(error) => {
+                            if setup.first_error.is_none() {
+                                setup.first_error = Some(error);
+                            }
+                            setup.side_pos += 1;
+                        }
+                    }
+                    self.completed = self.completed.saturating_add(1);
+                    return Ok(None);
+                }
+                let PlannerState::PrepareSides(setup) = std::mem::replace(&mut self.state, PlannerState::Done) else {
+                    return Ok(None);
+                };
+                let cursors: Vec<SideCursor> = setup.sides.iter().map(|side| SideCursor::new(setup.gap_bands.len(), side.runs.len())).collect();
+                self.state = PlannerState::Search(Box::new(SearchState {
+                    req: setup.req,
+                    target: setup.target,
+                    before_length_nm: setup.before_length_nm,
+                    before_gap_nm: setup.before_gap_nm,
+                    initial_excess_nm: setup.initial_excess_nm,
+                    applicable_gaps: setup.applicable_gaps,
+                    preexisting_other_pair: setup.preexisting_other_pair,
+                    gap_bands: setup.gap_bands,
+                    sides: setup.sides,
+                    cursors,
+                    next_side: 0,
+                    verify_trials: 0,
+                    first_error: setup.first_error,
+                    verifying: None,
+                }));
+                Ok(None)
+            }
+            PlannerState::Search(search) => {
+                if let Some(mut active) = search.verifying.take() {
+                    match self.step_verify(view, search, &mut active, budget, canceled)? {
+                        VerifyStep::Pending => {
+                            search.verifying = Some(active);
+                            return Ok(None);
+                        }
+                        VerifyStep::Finished => return Ok(None),
+                        VerifyStep::Passed(plan) => {
+                            self.state = PlannerState::Done;
+                            return Ok(Some(plan));
+                        }
+                    }
+                }
+                self.step_select_candidate(view, search, budget, canceled)
+            }
+            PlannerState::Done => Ok(None),
+        }
+    }
 
-        let runs = match candidate_runs(view, target, &mover_stretches) {
-            Ok(runs) => runs,
-            Err(error) => {
-                record_error(error);
+    fn step_verify(
+        &mut self,
+        view: BoardView<'_>,
+        search: &mut SearchState,
+        active: &mut ActiveVerify,
+        budget: usize,
+        canceled: &AtomicBool,
+    ) -> Result<VerifyStep, CommandError> {
+        let gap_bands_len = search.gap_bands.len();
+        let runs_len = search.sides[active.side_idx].runs.len();
+        match &mut active.phase {
+            ActiveVerifyPhase::Contacts { candidate, contacts } => match contacts.step(view, &self.query.geometry().lands, budget) {
+                Ok(false) => {
+                    self.completed = self.completed.saturating_add(budget);
+                    Ok(VerifyStep::Pending)
+                }
+                Ok(true) => {
+                    self.completed = self.completed.saturating_add(1);
+                    let candidate =
+                        Arc::new(candidate.take().ok_or_else(|| CommandError::Unavailable("spacing candidate produced no board".into()))?);
+                    let mut cand_source = self.source.clone();
+                    cand_source.snapshot = candidate.clone();
+                    let prep = Box::new(clearance::preparation::Preparation::new(cand_source));
+                    active.phase = ActiveVerifyPhase::CandidateQuery { candidate, prep };
+                    Ok(VerifyStep::Pending)
+                }
+                Err(error) => {
+                    check_canceled(canceled)?;
+                    search.record_error(error);
+                    search.cursors[active.side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                    Ok(VerifyStep::Finished)
+                }
+            },
+            ActiveVerifyPhase::CandidateQuery { candidate, prep } => match prep.step(budget) {
+                Ok(None) => {
+                    self.completed = self.completed.saturating_add(budget);
+                    Ok(VerifyStep::Pending)
+                }
+                Ok(Some(cand_query)) => {
+                    self.completed = self.completed.saturating_add(1);
+                    let candidate = candidate.clone();
+                    active.phase =
+                        ActiveVerifyPhase::AnalyzePair { candidate, cand_query, stepper: PairAnalysisStepper::new(search.req.nets) };
+                    Ok(VerifyStep::Pending)
+                }
+                Err(error) => {
+                    check_canceled(canceled)?;
+                    search.record_error(error);
+                    search.cursors[active.side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                    Ok(VerifyStep::Finished)
+                }
+            },
+            ActiveVerifyPhase::AnalyzePair { candidate, cand_query, stepper } => {
+                let cand_view =
+                    candidate.board_view(self.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                let Some(after) = stepper.step(
+                    cand_view,
+                    cand_query.geometry(),
+                    cand_query.authority().class_rules(),
+                    &self.source.effective.parallel_runs,
+                    budget,
+                ) else {
+                    self.completed = self.completed.saturating_add(budget);
+                    return Ok(VerifyStep::Pending);
+                };
+                self.completed = self.completed.saturating_add(1);
+                let target_evals: Vec<&LimitEvaluation> = after
+                    .evaluations
+                    .iter()
+                    .filter(|eval| eval.limit.layers == search.target.layers && eval.layer_ids == search.target.layer_ids)
+                    .collect();
+                let max_excess = target_evals
+                    .iter()
+                    .filter(|eval| eval.violated)
+                    .map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.))
+                    .reduce(f64::max);
+                let after_length_nm = target_evals.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
+                let after_gap_nm = target_evals.iter().map(|eval| eval.gap_nm).reduce(f64::min);
+                if let Some(excess_nm) = max_excess {
+                    let run = &search.sides[active.side_idx].runs[active.run_idx];
+                    let run_len = run.length_nm;
+                    let first_track = run.tracks[0];
+                    let cursor = &mut search.cursors[active.side_idx];
+                    let maxed_out = cursor.active.as_ref().is_some_and(|a| a.last_move_len >= run_len - 1.);
+                    if maxed_out {
+                        search.record_error(CommandError::InvalidParams(format!(
+                            "spacing track {first_track} to {} nm still leaves {after_length_nm:.0} nm of parallel run, exceeding the limit by {excess_nm:.0} nm",
+                            active.target_gap_nm
+                        )));
+                        search.cursors[active.side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                    } else if let Some(a) = &mut cursor.active {
+                        a.growth_step += 1;
+                        if a.growth_step >= MAX_STRETCH_GROWTH_STEPS {
+                            search.cursors[active.side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                        } else {
+                            a.target_offset_len += excess_nm.ceil().max(1.);
+                        }
+                    }
+                    return Ok(VerifyStep::Finished);
+                }
+                for eval in after
+                    .evaluations
+                    .iter()
+                    .filter(|eval| eval.violated && !(eval.limit.layers == search.target.layers && eval.layer_ids == search.target.layer_ids))
+                {
+                    let key = (eval.limit.index, ViolationTarget { layers: eval.limit.layers, layer_ids: eval.layer_ids });
+                    if search.preexisting_other_pair.get(&key).is_none_or(|&before_len| eval.length_nm > before_len + 1.) {
+                        let kind = match eval.limit.layers {
+                            ParallelLayers::Same => "same-layer",
+                            ParallelLayers::Neighboring => "neighbouring-layer",
+                        };
+                        search.record_error(CommandError::InvalidParams(format!(
+                            "no room to space outward: moving the track would violate a {kind} parallel-run limit with the paired net"
+                        )));
+                        search.cursors[active.side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                        return Ok(VerifyStep::Finished);
+                    }
+                }
+                let side = &search.sides[active.side_idx];
+                let candidate = candidate.clone();
+                let cand_query = cand_query.clone();
+                active.phase = ActiveVerifyPhase::CheckThirdNets {
+                    candidate,
+                    cand_query,
+                    after_length_nm,
+                    after_gap_nm,
+                    stepper: NetViolationsStepper::new(side.mover_net, side.other_net),
+                };
+                Ok(VerifyStep::Pending)
+            }
+            ActiveVerifyPhase::CheckThirdNets { candidate, cand_query, after_length_nm, after_gap_nm, stepper } => {
+                let cand_view =
+                    candidate.board_view(self.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                let Some(after_others) = stepper.step(
+                    cand_view,
+                    cand_query.geometry(),
+                    cand_query.authority().class_rules(),
+                    &self.source.effective.parallel_runs,
+                    budget,
+                ) else {
+                    self.completed = self.completed.saturating_add(budget);
+                    return Ok(VerifyStep::Pending);
+                };
+                self.completed = self.completed.saturating_add(1);
+                let preexisting_others = &search.sides[active.side_idx].preexisting_others;
+                for (key, after_len) in after_others {
+                    if preexisting_others.get(&key).is_none_or(|&before_len| after_len > before_len + 1.) {
+                        let third = view.net_membership_name(key.1).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("net #{}", key.1));
+                        search.record_error(CommandError::InvalidParams(format!(
+                            "no room to space outward: moving the track would violate a parallel-run limit with net {third}"
+                        )));
+                        search.cursors[active.side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                        return Ok(VerifyStep::Finished);
+                    }
+                }
+                let plan = search.build_plan(view, active, *after_length_nm, *after_gap_nm);
+                Ok(VerifyStep::Passed(plan))
+            }
+        }
+    }
+
+    fn step_select_candidate(
+        &mut self,
+        view: BoardView<'_>,
+        search: &mut SearchState,
+        budget: usize,
+        canceled: &AtomicBool,
+    ) -> Result<Option<tune::TunePlan>, CommandError> {
+        let mut remaining = budget;
+        let num_sides = search.cursors.len();
+        let gap_bands_len = search.gap_bands.len();
+        while remaining > 0 {
+            check_canceled(canceled)?;
+            let Some(side_idx) = (0..num_sides).map(|offset| (search.next_side + offset) % num_sides).find(|&i| !search.cursors[i].exhausted) else {
+                let error = search.first_error.take().unwrap_or_else(|| {
+                    CommandError::InvalidParams("could not find a valid geometric spacing proposal that resolves the parallel-run violation".into())
+                });
+                return Err(error);
+            };
+            remaining -= 1;
+            self.completed = self.completed.saturating_add(1);
+            let runs_len = search.sides[side_idx].runs.len();
+            let band_idx = search.cursors[side_idx].band_idx;
+            let run_idx = search.cursors[side_idx].run_idx;
+            let target_gap_nm = search.gap_bands[band_idx];
+            let run = &search.sides[side_idx].runs[run_idx];
+            let other_layer = match search.target.layers {
+                ParallelLayers::Same => run.layer,
+                ParallelLayers::Neighboring => {
+                    if run.layer == search.target.layer_ids[0] {
+                        search.target.layer_ids[1]
+                    } else {
+                        search.target.layer_ids[0]
+                    }
+                }
+            };
+            let run_other_tracks: Vec<&Track> = search.sides[side_idx]
+                .other_track_ids
+                .iter()
+                .filter_map(|id| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|i| &view.tracks()[i]))
+                .filter(|t| t.layer == other_layer)
+                .collect();
+            if run_other_tracks.is_empty() {
+                search.cursors[side_idx].advance_run(gap_bands_len, runs_len);
                 continue;
             }
-        };
-        let preexisting_others = drc::parallel::net_violations_excluding(
-            view,
-            query.geometry(),
-            query.authority().class_rules(),
-            &source.effective.parallel_runs,
-            mover_net,
-            other_net,
-            canceled,
-        )
-        .map_err(|_| canceled_error())?;
-        sides.push(SideCandidates { mover_side, mover_net, other_net, other_tracks, runs, preexisting_others });
-    }
-
-    let mut verify_trials: usize = 0;
-    for target_gap_nm in gap_bands {
-        for side in &sides {
-            for run in &side.runs {
-                check_canceled(canceled)?;
-                let other_layer = match target.layers {
-                    ParallelLayers::Same => run.layer,
-                    ParallelLayers::Neighboring => {
-                        if run.layer == target.layer_ids[0] {
-                            target.layer_ids[1]
-                        } else {
-                            target.layer_ids[0]
+            if search.cursors[side_idx].active.is_none() {
+                let normals = candidate_normals(run, &run_other_tracks, search.target.layers);
+                search.cursors[side_idx].active = Some(ActiveRunCursor {
+                    target_gap_nm,
+                    normals,
+                    normal_idx: 0,
+                    shift: None,
+                    anchor_idx: 0,
+                    growth_step: 0,
+                    target_offset_len: search.initial_excess_nm.max(1.),
+                    last_move_len: 0.,
+                });
+            }
+            let u = unit_dir(run.start, run.end);
+            let (normal, shift_nm, jog_along, anchor, target_offset_len) = {
+                let Some(active) = search.cursors[side_idx].active.as_mut() else { continue };
+                let normal = active.normals[active.normal_idx];
+                let (shift_nm, jog_along) = match active.shift {
+                    Some(cached) => cached,
+                    None => {
+                        let mut shift_nm = base_shift_along_normal(run, &run_other_tracks, normal, active.target_gap_nm, search.before_gap_nm);
+                        for _ in 0..MAX_OFFSET_NUDGE_NM {
+                            let p_a = offset_point(run.start, u, run.facing_span[0], normal, shift_nm as f64);
+                            let p_b = offset_point(run.start, u, run.facing_span[1], normal, shift_nm as f64);
+                            let achieved = run_other_tracks
+                                .iter()
+                                .map(|other| shifted_edge_gap_to_track(p_a, p_b, run.width_nm, other))
+                                .reduce(f64::min)
+                                .unwrap_or(active.target_gap_nm as f64);
+                            if achieved + 0.01 >= active.target_gap_nm as f64 {
+                                break;
+                            }
+                            shift_nm += 1;
                         }
+                        let jog_along = nominal_jog_along(run, shift_nm);
+                        active.shift = Some((shift_nm, jog_along));
+                        (shift_nm, jog_along)
                     }
                 };
-                let run_other_tracks: Vec<&Track> = side.other_tracks.iter().copied().filter(|t| t.layer == other_layer).collect();
-                if run_other_tracks.is_empty() {
-                    continue;
+                let anchor = if active.anchor_idx == 0 { Anchor::End } else { Anchor::Start };
+                (normal, shift_nm, jog_along, anchor, active.target_offset_len)
+            };
+            let move_len = (target_offset_len + 2. * jog_along as f64).min(run.length_nm);
+            let (s0, s1) = match anchor {
+                Anchor::End => {
+                    let s1 = run.facing_span[1].min(run.length_nm);
+                    let s0 = (s1 - move_len).max(0.);
+                    let s1 = (s0 + move_len).min(run.length_nm);
+                    (s0, s1)
                 }
-                let normals = candidate_normals(run, &run_other_tracks, target.layers);
-                let u = unit_dir(run.start, run.end);
-
-                for normal in normals {
-                    // Compensate for integer rounding on diagonal tracks so the shifted centreline
-                    // genuinely reaches at least `target_gap_nm` edge-to-edge against `run_other_tracks`.
-                    let mut shift_nm = base_shift_along_normal(run, &run_other_tracks, normal, target_gap_nm, before_gap_nm);
-                    for _ in 0..MAX_OFFSET_NUDGE_NM {
-                        let p_a = offset_point(run.start, u, run.facing_span[0], normal, shift_nm as f64);
-                        let p_b = offset_point(run.start, u, run.facing_span[1], normal, shift_nm as f64);
-                        let achieved = run_other_tracks
-                            .iter()
-                            .map(|other| shifted_edge_gap_to_track(p_a, p_b, run.width_nm, other))
-                            .reduce(f64::min)
-                            .unwrap_or(target_gap_nm as f64);
-                        if achieved + 0.01 >= target_gap_nm as f64 {
-                            break;
-                        }
-                        shift_nm += 1;
-                    }
-
-                    let jog_along = nominal_jog_along(run, shift_nm);
-                    for anchor in [Anchor::End, Anchor::Start] {
-                        // Reserve room for both transitions in addition to the excess so the full
-                        // excess length sits at `target_gap_nm` wherever track length permits.
-                        let mut target_offset_len = initial_excess_nm.max(1.);
-                        for _step in 0..MAX_STRETCH_GROWTH_STEPS {
-                            check_canceled(canceled)?;
-                            let move_len = (target_offset_len + 2. * jog_along as f64).min(run.length_nm);
-                            let (s0, s1) = match anchor {
-                                Anchor::End => {
-                                    let s1 = run.facing_span[1].min(run.length_nm);
-                                    let s0 = (s1 - move_len).max(0.);
-                                    let s1 = (s0 + move_len).min(run.length_nm);
-                                    (s0, s1)
-                                }
-                                Anchor::Start => {
-                                    let s0 = run.facing_span[0].max(0.);
-                                    let s1 = (s0 + move_len).min(run.length_nm);
-                                    let s0 = (s1 - move_len).max(0.);
-                                    (s0, s1)
-                                }
-                            };
-                            let Some(jog) = build_jog_path(run, s0, s1, normal, shift_nm) else {
-                                record_error(CommandError::InvalidParams(format!(
-                                    "track {} is too short to accommodate a 45-degree spacing transition of {} nm",
-                                    run.tracks[0], shift_nm
-                                )));
-                                break;
-                            };
-                            if let Err(error) =
-                                check_candidate_space(view, &query, run, side.mover_net, side.other_net, target.layers == ParallelLayers::Same, &jog)
-                            {
-                                record_error(error);
-                                break;
-                            }
-                            check_canceled(canceled)?;
-                            if verify_trials >= MAX_VERIFY_TRIALS {
-                                let detail = match first_error {
-                                    Some(err) => format!(
-                                        "parallel-run spacing search reached its {MAX_VERIFY_TRIALS}-trial verification limit without finding a passing proposal ({err})"
-                                    ),
-                                    None => format!(
-                                        "parallel-run spacing search reached its {MAX_VERIFY_TRIALS}-trial verification limit without finding a passing proposal"
-                                    ),
-                                };
-                                return Err(CommandError::InvalidParams(detail));
-                            }
-                            verify_trials += 1;
-                            let mut replace = json!({
-                                "tracks": run.tracks,
-                                "points": jog.points,
-                                "dry_run": req.dry_run,
-                            });
-                            for key in ["board", "expected_revision"] {
-                                if let Some(value) = params.get(key) {
-                                    replace[key] = value.clone();
-                                }
-                            }
-                            let verify_target = VerifyTarget {
-                                nets: req.nets,
-                                mover_side: side.mover_side,
-                                target,
-                                preexisting_other_pair: &preexisting_other_pair,
-                                preexisting_others: &side.preexisting_others,
-                            };
-                            match verify_candidate(source, view, &query, &replace, &verify_target, canceled) {
-                                Ok(VerifyOutcome::Pass { after_length_nm, after_gap_nm }) => {
-                                    let net_name = |net: usize| view.net_membership_name(net).unwrap_or_default();
-                                    let layer_name = |id: Uuid| {
-                                        view.setup()
-                                            .and_then(|setup| setup.layers().iter().find(|l| l.id == id))
-                                            .map_or_else(String::new, |l| l.name.clone())
-                                    };
-                                    let (layers_mode, violation_layers) = match target.layers {
-                                        ParallelLayers::Same => ("same", vec![target.layer_ids[0]]),
-                                        ParallelLayers::Neighboring => ("neighboring", vec![target.layer_ids[0], target.layer_ids[1]]),
-                                    };
-                                    let report = json!({
-                                        "dry_run": req.dry_run,
-                                        "proposal": {
-                                            "net": {"net": side.mover_net, "name": net_name(side.mover_net)},
-                                            "other_net": {"net": side.other_net, "name": net_name(side.other_net)},
-                                            "layer": run.layer,
-                                            "layer_name": layer_name(run.layer),
-                                            "layers": layers_mode,
-                                            "violation_layers": violation_layers,
-                                            "tracks": run.tracks,
-                                            "points": jog.points,
-                                            "moved_length_nm": jog.at_gap_length_nm,
-                                            "offset_nm": shift_nm,
-                                            "target_gap_nm": target_gap_nm,
-                                            "gap_bands_nm": applicable_gaps,
-                                            "before": {
-                                                "length_nm": before_length_nm.round() as i64,
-                                                "gap_nm": before_gap_nm.round() as i64,
-                                            },
-                                            "after": {
-                                                "length_nm": after_length_nm.round() as i64,
-                                                "gap_nm": after_gap_nm.map(|g| g.round() as i64),
-                                                "passes": true,
-                                            },
-                                        },
-                                    });
-                                    return Ok(tune::TunePlan { replace, report });
-                                }
-                                Ok(VerifyOutcome::StillExceeds { excess_nm, after_length_nm }) => {
-                                    if move_len >= run.length_nm - 1. {
-                                        record_error(CommandError::InvalidParams(format!(
-                                            "spacing track {} to {} nm still leaves {:.0} nm of parallel run, exceeding the limit by {:.0} nm",
-                                            run.tracks[0], target_gap_nm, after_length_nm, excess_nm
-                                        )));
-                                        break;
-                                    }
-                                    target_offset_len += excess_nm.ceil().max(1.);
-                                }
-                                Err(error) => {
-                                    check_canceled(canceled)?;
-                                    record_error(error);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                Anchor::Start => {
+                    let s0 = run.facing_span[0].max(0.);
+                    let s1 = (s0 + move_len).min(run.length_nm);
+                    let s0 = (s1 - move_len).max(0.);
+                    (s0, s1)
+                }
+            };
+            let Some(jog) = build_jog_path(run, s0, s1, normal, shift_nm) else {
+                let first_track = run.tracks[0];
+                search.record_error(CommandError::InvalidParams(format!(
+                    "track {first_track} is too short to accommodate a 45-degree spacing transition of {shift_nm} nm"
+                )));
+                search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                continue;
+            };
+            let side = &search.sides[side_idx];
+            if let Err(error) = check_candidate_space(
+                view,
+                &self.query,
+                run,
+                side.mover_net,
+                side.other_net,
+                search.target.layers == ParallelLayers::Same,
+                &jog,
+            ) {
+                search.record_error(error);
+                search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                continue;
+            }
+            if search.verify_trials >= MAX_VERIFY_TRIALS {
+                let detail = match search.first_error.take() {
+                    Some(err) => format!(
+                        "parallel-run spacing search reached its {MAX_VERIFY_TRIALS}-trial verification limit without finding a passing proposal ({err})"
+                    ),
+                    None => format!(
+                        "parallel-run spacing search reached its {MAX_VERIFY_TRIALS}-trial verification limit without finding a passing proposal"
+                    ),
+                };
+                return Err(CommandError::InvalidParams(detail));
+            }
+            search.verify_trials += 1;
+            let mut replace = json!({
+                "tracks": run.tracks,
+                "points": jog.points,
+                "dry_run": search.req.dry_run,
+            });
+            for key in ["board", "expected_revision"] {
+                if let Some(value) = self.params.get(key) {
+                    replace[key] = value.clone();
                 }
             }
+            let edit = match edit_candidate(&self.source.snapshot, REPLACE_TRACK_PATH, &replace, None) {
+                Ok(edit) => edit,
+                Err(error) => {
+                    search.record_error(error);
+                    search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                    search.next_side = (side_idx + 1) % num_sides;
+                    return Ok(None);
+                }
+            };
+            let Some(candidate) = edit.candidate else {
+                search.record_error(CommandError::Unavailable("spacing candidate produced no board".into()));
+                search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                search.next_side = (side_idx + 1) % num_sides;
+                return Ok(None);
+            };
+            if let Some(active) = &mut search.cursors[side_idx].active {
+                active.last_move_len = move_len;
+            }
+            let phase = match edit.contact_check {
+                Some(contacts) => ActiveVerifyPhase::Contacts { candidate: Some(candidate), contacts },
+                None => {
+                    let candidate = Arc::new(candidate);
+                    let mut cand_source = self.source.clone();
+                    cand_source.snapshot = candidate.clone();
+                    ActiveVerifyPhase::CandidateQuery { candidate, prep: Box::new(clearance::preparation::Preparation::new(cand_source)) }
+                }
+            };
+            search.verifying = Some(Box::new(ActiveVerify {
+                side_idx,
+                run_idx,
+                target_gap_nm,
+                shift_nm,
+                at_gap_length_nm: jog.at_gap_length_nm,
+                points: jog.points,
+                replace,
+                phase,
+            }));
+            search.next_side = (side_idx + 1) % num_sides;
+            return Ok(None);
+        }
+        Ok(None)
+    }
+}
+
+enum VerifyStep {
+    Pending,
+    Finished,
+    Passed(tune::TunePlan),
+}
+
+/// Drive [`Planner`] to completion synchronously in bounded cancellation batches.
+#[cfg(test)]
+pub(crate) fn plan(source: &crate::board::work::Source, params: &Value, canceled: &AtomicBool) -> Result<tune::TunePlan, CommandError> {
+    check_canceled(canceled)?;
+    let mut prep = clearance::preparation::Preparation::new(source.clone());
+    let query = loop {
+        check_canceled(canceled)?;
+        if let Some(query) = prep.step(drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH)? {
+            break query;
+        }
+    };
+    let mut planner = Planner::new(source.clone(), query, Arc::new(params.clone()));
+    loop {
+        check_canceled(canceled)?;
+        if let Some(plan) = planner.step(drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH, canceled)? {
+            return Ok(plan);
         }
     }
-
-    Err(first_error.unwrap_or_else(|| {
-        CommandError::InvalidParams("could not find a valid geometric spacing proposal that resolves the parallel-run violation".into())
-    }))
 }
 
 impl Session {

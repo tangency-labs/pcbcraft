@@ -366,40 +366,13 @@ fn evaluate_runs(pieces: &[Piece], runs: &Runs) -> ([Coverage; 2], f64, f64, [f6
 
 trait PairObserver {
     fn on_cancel_check(&mut self) {}
+    fn on_piece_scan(&mut self) {}
     fn on_candidate_pair(&mut self) {}
     fn on_limit_measurement(&mut self) {}
 }
 
 struct NoopObserver;
 impl PairObserver for NoopObserver {}
-
-struct CancelBudget<'a> {
-    canceled: &'a AtomicBool,
-    remaining: usize,
-}
-
-impl<'a> CancelBudget<'a> {
-    fn new(canceled: &'a AtomicBool) -> Self {
-        Self { canceled, remaining: 0 }
-    }
-
-    fn check_now(&mut self, observer: &mut impl PairObserver) -> Result<(), AnalysisCanceled> {
-        observer.on_cancel_check();
-        if self.canceled.load(Ordering::Acquire) {
-            return Err(AnalysisCanceled);
-        }
-        self.remaining = PAIR_ANALYSIS_CANCEL_BATCH;
-        Ok(())
-    }
-
-    fn step(&mut self, observer: &mut impl PairObserver) -> Result<(), AnalysisCanceled> {
-        if self.remaining == 0 {
-            self.check_now(observer)?;
-        }
-        self.remaining -= 1;
-        Ok(())
-    }
-}
 
 /// One valid saved parallel-run limit that applies to a pair of nets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -449,14 +422,334 @@ pub(in crate::board) struct PairAnalysis {
     pub(in crate::board) evaluations: Vec<LimitEvaluation>,
 }
 
-/// Work counters captured by [`analyze_pair_observed`] in tests to verify spatial pruning and
-/// bounded cancellation batches.
+/// Work counters captured by [`analyze_pair_observed`] and [`net_violations_excluding_observed`]
+/// in tests to verify spatial pruning and bounded cancellation batches.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::board) struct PairAnalysisStats {
+    pub(in crate::board) piece_scans: usize,
     pub(in crate::board) candidate_pairs: usize,
     pub(in crate::board) limit_measurements: usize,
     pub(in crate::board) cancel_checks: usize,
+}
+
+type PairRunKey = (usize, usize, usize);
+
+enum PairAnalysisPhase {
+    Init,
+    CollectTracks {
+        track_idx: usize,
+    },
+    CollectArcs {
+        arc_idx: usize,
+    },
+    BucketSideB {
+        next: usize,
+        by_layer: Vec<Vec<usize>>,
+    },
+    BuildTrees {
+        by_layer: IntoIter<Vec<usize>>,
+        layers_b: Vec<(Vec<usize>, Tree)>,
+    },
+    ScanSideA {
+        layers_b: Vec<(Vec<usize>, Tree)>,
+        a_idx: usize,
+        current_a: usize,
+        candidates: Vec<usize>,
+        cand_idx: usize,
+        limit_idx: usize,
+        runs_map: BTreeMap<PairRunKey, Runs>,
+    },
+    EvaluateRuns {
+        pending: Vec<(PairRunKey, Runs)>,
+        eval_idx: usize,
+        evaluations: Vec<LimitEvaluation>,
+    },
+    Done,
+}
+
+/// Resumable parallel-run analysis for one pair of distinct nets `[net_a, net_b]`.
+/// Each call to [`Self::step`] performs at most `budget` bounded units across track/arc
+/// collection, spatial index preparation, candidate measurement, and run evaluation.
+pub(in crate::board) struct PairAnalysisStepper {
+    nets: [usize; 2],
+    unavailable_limits: Vec<String>,
+    limits: Vec<(ApplicableLimit, Limit)>,
+    order: Vec<Uuid>,
+    classes: BTreeMap<usize, BTreeSet<Uuid>>,
+    pieces: Vec<Piece>,
+    sources: Vec<(Option<Uuid>, Option<Uuid>)>,
+    is_differential_pair: bool,
+    applicable: Vec<(ApplicableLimit, Limit)>,
+    applicable_limits: Vec<ApplicableLimit>,
+    side_a: Vec<usize>,
+    side_b: Vec<usize>,
+    reach: [Option<f64>; 2],
+    phase: PairAnalysisPhase,
+}
+
+impl PairAnalysisStepper {
+    pub(in crate::board) fn new(nets: [usize; 2]) -> Self {
+        Self {
+            nets,
+            unavailable_limits: Vec::new(),
+            limits: Vec::new(),
+            order: Vec::new(),
+            classes: BTreeMap::new(),
+            pieces: Vec::new(),
+            sources: Vec::new(),
+            is_differential_pair: false,
+            applicable: Vec::new(),
+            applicable_limits: Vec::new(),
+            side_a: Vec::new(),
+            side_b: Vec::new(),
+            reach: [None, None],
+            phase: PairAnalysisPhase::Init,
+        }
+    }
+
+    pub(in crate::board) fn step(
+        &mut self,
+        view: BoardView<'_>,
+        geometry: &BoardGeometry,
+        context: Option<&crate::board::class_rules::Context>,
+        rules: &[ParallelRun],
+        budget: usize,
+    ) -> Option<PairAnalysis> {
+        self.step_observed(view, geometry, context, rules, budget, &mut NoopObserver)
+    }
+
+    fn add_piece(
+        &mut self,
+        geometry: &BoardGeometry,
+        context: Option<&crate::board::class_rules::Context>,
+        item: usize,
+        layer: Uuid,
+        width_nm: i64,
+        path: Path,
+        track_id: Option<Uuid>,
+        arc_id: Option<Uuid>,
+    ) {
+        let (Some(object), Some(layer)) = (geometry.items.get(item), self.order.iter().position(|id| *id == layer)) else { return };
+        let [net] = object.intended_nets[..] else { return };
+        if net != self.nets[0] && net != self.nets[1] {
+            return;
+        }
+        if let Some(policy) = context.and_then(|context| context.object(item)) {
+            self.classes.entry(net).or_default().extend(policy.bindings.iter().map(|binding| binding.class));
+        }
+        self.pieces.push(Piece { net, layer, path, half: width_nm as f64 / 2., item });
+        self.sources.push((track_id, arc_id));
+    }
+
+    fn finish_with(&mut self, evaluations: Vec<LimitEvaluation>) -> PairAnalysis {
+        self.phase = PairAnalysisPhase::Done;
+        PairAnalysis {
+            is_differential_pair: self.is_differential_pair,
+            unavailable_limits: std::mem::take(&mut self.unavailable_limits),
+            applicable_limits: std::mem::take(&mut self.applicable_limits),
+            evaluations,
+        }
+    }
+
+    fn step_observed(
+        &mut self,
+        view: BoardView<'_>,
+        geometry: &BoardGeometry,
+        context: Option<&crate::board::class_rules::Context>,
+        rules: &[ParallelRun],
+        budget: usize,
+        observer: &mut impl PairObserver,
+    ) -> Option<PairAnalysis> {
+        let mut remaining = budget;
+        while remaining > 0 {
+            match &mut self.phase {
+                PairAnalysisPhase::Init => {
+                    remaining -= 1;
+                    for (index, rule) in rules.iter().enumerate() {
+                        let known = rule.classes.iter().flatten().all(|class| view.net_class_name(*class).is_some());
+                        if !known {
+                            self.unavailable_limits
+                                .push(format!("Parallel run limit {} was not checked: its net class no longer exists", index + 1));
+                            continue;
+                        }
+                        self.limits.push((
+                            ApplicableLimit { index, layers: rule.layers, gap_nm: rule.gap_nm, length_nm: rule.length_nm },
+                            Limit { classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 },
+                        ));
+                    }
+                    self.order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
+                    self.phase = PairAnalysisPhase::CollectTracks { track_idx: 0 };
+                }
+                PairAnalysisPhase::CollectTracks { track_idx } => {
+                    let tracks = view.tracks();
+                    let base = geometry.lands.len();
+                    let mut idx = *track_idx;
+                    while remaining > 0 && idx < tracks.len() {
+                        remaining -= 1;
+                        observer.on_piece_scan();
+                        let track = &tracks[idx];
+                        if track.start != track.end {
+                            self.add_piece(geometry, context, base + idx, track.layer, track.width_nm, Path::Line(track.start, track.end), Some(track.id), None);
+                        }
+                        idx += 1;
+                    }
+                    if idx < tracks.len() {
+                        self.phase = PairAnalysisPhase::CollectTracks { track_idx: idx };
+                    } else {
+                        self.phase = PairAnalysisPhase::CollectArcs { arc_idx: 0 };
+                    }
+                }
+                PairAnalysisPhase::CollectArcs { arc_idx } => {
+                    let arcs = view.arc_tracks();
+                    let base = geometry.lands.len() + view.tracks().len() + view.vias().len();
+                    let mut idx = *arc_idx;
+                    while remaining > 0 && idx < arcs.len() {
+                        remaining -= 1;
+                        observer.on_piece_scan();
+                        let arc = &arcs[idx];
+                        if let Ok(shape) = ArcGeometry::from_track(arc) {
+                            self.add_piece(geometry, context, base + idx, arc.layer, arc.width_nm, Path::Arc(shape), None, Some(arc.id));
+                        }
+                        idx += 1;
+                    }
+                    if idx < arcs.len() {
+                        self.phase = PairAnalysisPhase::CollectArcs { arc_idx: idx };
+                    } else {
+                        self.is_differential_pair = pair_memberships(view).contains(&(self.nets[0], self.nets[1]));
+                        let limits = std::mem::take(&mut self.limits);
+                        self.applicable = limits.into_iter().filter(|(_, limit)| limit_covers(&self.classes, limit, self.nets)).collect();
+                        self.applicable_limits = self.applicable.iter().map(|(info, _)| *info).collect();
+                        if self.is_differential_pair || self.applicable.is_empty() {
+                            return Some(self.finish_with(Vec::new()));
+                        }
+                        self.side_a = (0..self.pieces.len()).filter(|&i| self.pieces[i].net == self.nets[0]).collect();
+                        self.side_b = (0..self.pieces.len()).filter(|&i| self.pieces[i].net == self.nets[1]).collect();
+                        if self.side_a.is_empty() || self.side_b.is_empty() {
+                            return Some(self.finish_with(Vec::new()));
+                        }
+                        self.reach = widest_reach(self.applicable.iter().map(|(_, limit)| limit));
+                        let by_layer = vec![Vec::new(); self.order.len()];
+                        self.phase = PairAnalysisPhase::BucketSideB { next: 0, by_layer };
+                    }
+                }
+                PairAnalysisPhase::BucketSideB { next, by_layer } => {
+                    while remaining > 0 && *next < self.side_b.len() {
+                        remaining -= 1;
+                        let index = self.side_b[*next];
+                        if let Some(bucket) = by_layer.get_mut(self.pieces[index].layer) {
+                            bucket.push(index);
+                        }
+                        *next += 1;
+                    }
+                    if *next >= self.side_b.len() {
+                        let buckets = std::mem::take(by_layer);
+                        self.phase = PairAnalysisPhase::BuildTrees { by_layer: buckets.into_iter(), layers_b: Vec::with_capacity(self.order.len()) };
+                    }
+                }
+                PairAnalysisPhase::BuildTrees { by_layer, layers_b } => {
+                    while remaining > 0 {
+                        let Some(own) = by_layer.next() else {
+                            let built = std::mem::take(layers_b);
+                            self.phase = PairAnalysisPhase::ScanSideA {
+                                layers_b: built,
+                                a_idx: 0,
+                                current_a: 0,
+                                candidates: Vec::new(),
+                                cand_idx: 0,
+                                limit_idx: 0,
+                                runs_map: BTreeMap::new(),
+                            };
+                            return None;
+                        };
+                        remaining -= 1;
+                        let tree = Tree::new(own.iter().map(|&index| self.pieces[index].bounds()).collect());
+                        layers_b.push((own, tree));
+                    }
+                }
+                PairAnalysisPhase::ScanSideA { layers_b, a_idx, current_a, candidates, cand_idx, limit_idx, runs_map } => {
+                    if *cand_idx < candidates.len() {
+                        let a = *current_a;
+                        let b = candidates[*cand_idx];
+                        let first = self.pieces[a];
+                        let second = self.pieces[b];
+                        if *limit_idx == 0 {
+                            observer.on_candidate_pair();
+                        }
+                        let layers = if first.layer == second.layer { ParallelLayers::Same } else { ParallelLayers::Neighboring };
+                        let upper = first.layer.min(second.layer);
+                        let lower = first.layer.max(second.layer);
+                        while *limit_idx < self.applicable.len() && remaining > 0 {
+                            remaining -= 1;
+                            let pos = *limit_idx;
+                            *limit_idx += 1;
+                            let (_, limit) = &self.applicable[pos];
+                            if limit.layers != layers {
+                                continue;
+                            }
+                            observer.on_limit_measurement();
+                            let sides = [(a, first.faces(&second, limit.gap)), (b, second.faces(&first, limit.gap))];
+                            for (side, (piece, facing)) in sides.into_iter().enumerate() {
+                                let Some((stretches, gap)) = facing else { continue };
+                                let runs = runs_map.entry((pos, upper, lower)).or_default();
+                                runs.stretches[side].extend(stretches.into_iter().map(|stretch| (piece, stretch)));
+                                runs.gap = Some(runs.gap.map_or(gap, |known| known.min(gap)));
+                            }
+                        }
+                        if *limit_idx >= self.applicable.len() {
+                            *cand_idx += 1;
+                            *limit_idx = 0;
+                        }
+                    } else if *a_idx < self.side_a.len() {
+                        remaining -= 1;
+                        *current_a = self.side_a[*a_idx];
+                        *a_idx += 1;
+                        *candidates = layer_candidates(layers_b, self.pieces[*current_a], self.reach);
+                        *cand_idx = 0;
+                        *limit_idx = 0;
+                    } else {
+                        let pending: Vec<(PairRunKey, Runs)> = std::mem::take(runs_map).into_iter().collect();
+                        let cap = pending.len();
+                        self.phase = PairAnalysisPhase::EvaluateRuns { pending, eval_idx: 0, evaluations: Vec::with_capacity(cap) };
+                        return None;
+                    }
+                }
+                PairAnalysisPhase::EvaluateRuns { pending, eval_idx, evaluations } => {
+                    while remaining > 0 && *eval_idx < pending.len() {
+                        remaining -= 1;
+                        let ((pos, upper, lower), runs) = &pending[*eval_idx];
+                        *eval_idx += 1;
+                        let (info, limit) = &self.applicable[*pos];
+                        let (Some(&upper_id), Some(&lower_id)) = (self.order.get(*upper), self.order.get(*lower)) else { continue };
+                        let (_, length_nm, noise_nm, _) = evaluate_runs(&self.pieces, runs);
+                        let stretches = runs.stretches.each_ref().map(|list| {
+                            list.iter()
+                                .filter_map(|&(piece_idx, span)| {
+                                    let piece = self.pieces.get(piece_idx)?;
+                                    let &(track_id, arc_id) = self.sources.get(piece_idx)?;
+                                    Some(TrackStretch { item: piece.item, track_id, arc_id, span })
+                                })
+                                .collect()
+                        });
+                        evaluations.push(LimitEvaluation {
+                            limit: *info,
+                            layer_ids: [upper_id, lower_id],
+                            length_nm,
+                            gap_nm: runs.gap.unwrap_or_default(),
+                            violated: length_nm > limit.length + noise_nm,
+                            stretches,
+                        });
+                    }
+                    if *eval_idx >= pending.len() {
+                        let evaluations = std::mem::take(evaluations);
+                        return Some(self.finish_with(evaluations));
+                    }
+                }
+                PairAnalysisPhase::Done => return None,
+            }
+        }
+        None
+    }
 }
 
 /// Inspect one pair of distinct nets `[net_a, net_b]` using the same limit matching, spatial
@@ -492,6 +785,9 @@ pub(in crate::board) fn analyze_pair_observed(
         fn on_cancel_check(&mut self) {
             self.stats.cancel_checks += 1;
         }
+        fn on_piece_scan(&mut self) {
+            self.stats.piece_scans += 1;
+        }
         fn on_candidate_pair(&mut self) {
             self.stats.candidate_pairs += 1;
         }
@@ -514,129 +810,317 @@ fn analyze_pair_core(
     canceled: &AtomicBool,
     observer: &mut impl PairObserver,
 ) -> Result<PairAnalysis, AnalysisCanceled> {
-    let mut budget = CancelBudget::new(canceled);
-    budget.check_now(observer)?;
-    let mut unavailable_limits = Vec::new();
-    let mut limits = Vec::new();
-    for (index, rule) in rules.iter().enumerate() {
-        let known = rule.classes.iter().flatten().all(|class| view.net_class_name(*class).is_some());
-        if !known {
-            unavailable_limits.push(format!("Parallel run limit {} was not checked: its net class no longer exists", index + 1));
-            continue;
+    let mut stepper = PairAnalysisStepper::new(nets);
+    loop {
+        observer.on_cancel_check();
+        if canceled.load(Ordering::Acquire) {
+            return Err(AnalysisCanceled);
         }
-        limits.push((index, rule, Limit { classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 }));
-    }
-    let order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
-    let mut classes = BTreeMap::<usize, BTreeSet<Uuid>>::new();
-    let mut pieces = Vec::new();
-    let mut sources: Vec<(Option<Uuid>, Option<Uuid>)> = Vec::new();
-    let mut add = |item: usize, layer: Uuid, width_nm: i64, path: Path, track_id: Option<Uuid>, arc_id: Option<Uuid>| {
-        let (Some(object), Some(layer)) = (geometry.items.get(item), order.iter().position(|id| *id == layer)) else { return };
-        let [net] = object.intended_nets[..] else { return };
-        if net != nets[0] && net != nets[1] {
-            return;
-        }
-        if let Some(policy) = context.and_then(|context| context.object(item)) {
-            classes.entry(net).or_default().extend(policy.bindings.iter().map(|binding| binding.class));
-        }
-        pieces.push(Piece { net, layer, path, half: width_nm as f64 / 2., item });
-        sources.push((track_id, arc_id));
-    };
-    let tracks = geometry.lands.len();
-    for (index, track) in view.tracks().iter().enumerate() {
-        budget.step(observer)?;
-        if track.start != track.end {
-            add(tracks + index, track.layer, track.width_nm, Path::Line(track.start, track.end), Some(track.id), None);
+        if let Some(analysis) = stepper.step_observed(view, geometry, context, rules, PAIR_ANALYSIS_CANCEL_BATCH, observer) {
+            return Ok(analysis);
         }
     }
-    let arcs = tracks + view.tracks().len() + view.vias().len();
-    for (index, arc) in view.arc_tracks().iter().enumerate() {
-        budget.step(observer)?;
-        if let Ok(shape) = ArcGeometry::from_track(arc) {
-            add(arcs + index, arc.layer, arc.width_nm, Path::Arc(shape), None, Some(arc.id));
-        }
-    }
-    let is_differential_pair = pair_memberships(view).contains(&(nets[0], nets[1]));
-    let applicable: Vec<(usize, ApplicableLimit, Limit)> = limits
-        .into_iter()
-        .filter(|(_, _, limit)| limit_covers(&classes, limit, nets))
-        .map(|(index, rule, limit)| (index, ApplicableLimit { index, layers: rule.layers, gap_nm: rule.gap_nm, length_nm: rule.length_nm }, limit))
-        .collect();
-    let applicable_limits: Vec<ApplicableLimit> = applicable.iter().map(|(_, info, _)| *info).collect();
-    if is_differential_pair || applicable.is_empty() {
-        return Ok(PairAnalysis { is_differential_pair, unavailable_limits, applicable_limits, evaluations: Vec::new() });
-    }
-    let side_a: Vec<usize> = (0..pieces.len()).filter(|&i| pieces[i].net == nets[0]).collect();
-    let side_b: Vec<usize> = (0..pieces.len()).filter(|&i| pieces[i].net == nets[1]).collect();
-    if side_a.is_empty() || side_b.is_empty() {
-        return Ok(PairAnalysis { is_differential_pair, unavailable_limits, applicable_limits, evaluations: Vec::new() });
-    }
-    budget.check_now(observer)?;
-    let widest = |layers| applicable.iter().filter(|(_, _, limit)| limit.layers == layers).map(|(_, _, limit)| limit.gap).reduce(f64::max);
-    let reach = [widest(ParallelLayers::Same), widest(ParallelLayers::Neighboring)];
-    let layers_b = build_layer_trees(order.len(), &pieces, &side_b);
-    // Key: (position in `applicable`, upper copper stack index, lower copper stack index).
-    let mut runs_map: BTreeMap<(usize, usize, usize), Runs> = BTreeMap::new();
-    for &a in &side_a {
-        budget.step(observer)?;
-        let first = pieces[a];
-        for b in layer_candidates(&layers_b, first, reach) {
-            observer.on_candidate_pair();
-            let second = pieces[b];
-            let layers = if first.layer == second.layer { ParallelLayers::Same } else { ParallelLayers::Neighboring };
-            let upper = first.layer.min(second.layer);
-            let lower = first.layer.max(second.layer);
-            for (pos, (_, _, limit)) in applicable.iter().enumerate() {
-                if limit.layers != layers {
-                    continue;
-                }
-                budget.step(observer)?;
-                observer.on_limit_measurement();
-                let sides = [(a, first.faces(&second, limit.gap)), (b, second.faces(&first, limit.gap))];
-                for (side, (piece, facing)) in sides.into_iter().enumerate() {
-                    let Some((stretches, gap)) = facing else { continue };
-                    let runs = runs_map.entry((pos, upper, lower)).or_default();
-                    runs.stretches[side].extend(stretches.into_iter().map(|stretch| (piece, stretch)));
-                    runs.gap = Some(runs.gap.map_or(gap, |known| known.min(gap)));
-                }
-            }
-        }
-    }
-    budget.check_now(observer)?;
-    let mut evaluations = Vec::with_capacity(runs_map.len());
-    for ((pos, upper, lower), runs) in runs_map {
-        budget.step(observer)?;
-        let (_, info, limit) = &applicable[pos];
-        let (Some(&upper_id), Some(&lower_id)) = (order.get(upper), order.get(lower)) else { continue };
-        let (_, length_nm, noise_nm, _) = evaluate_runs(&pieces, &runs);
-        let stretches = runs.stretches.map(|list| {
-            list.into_iter()
-                .filter_map(|(piece_idx, span)| {
-                    let piece = pieces.get(piece_idx)?;
-                    let &(track_id, arc_id) = sources.get(piece_idx)?;
-                    Some(TrackStretch { item: piece.item, track_id, arc_id, span })
-                })
-                .collect()
-        });
-        evaluations.push(LimitEvaluation {
-            limit: *info,
-            layer_ids: [upper_id, lower_id],
-            length_nm,
-            gap_nm: runs.gap.unwrap_or_default(),
-            violated: length_nm > limit.length + noise_nm,
-            stretches,
-        });
-    }
-    Ok(PairAnalysis { is_differential_pair, unavailable_limits, applicable_limits, evaluations })
 }
 
 /// Violated parallel-run lengths keyed by `(limit_index, other_net, upper_layer_id, lower_layer_id)`.
 pub(in crate::board) type NetViolations = BTreeMap<(usize, usize, Uuid, Uuid), f64>;
 
+enum NetViolationsPhase {
+    Init,
+    CollectTracks {
+        track_idx: usize,
+    },
+    CollectArcs {
+        arc_idx: usize,
+    },
+    BucketPieces {
+        next: usize,
+        by_layer: Vec<Vec<usize>>,
+    },
+    BuildTrees {
+        by_layer: IntoIter<Vec<usize>>,
+        layers: Vec<(Vec<usize>, Tree)>,
+    },
+    ScanNetPieces {
+        layers: Vec<(Vec<usize>, Tree)>,
+        a_pos: usize,
+        current_a: usize,
+        candidates: Vec<usize>,
+        cand_idx: usize,
+        limit_pos: usize,
+        runs_map: BTreeMap<Key, Runs>,
+    },
+    EvaluateRuns {
+        pending: Vec<(Key, Runs)>,
+        eval_idx: usize,
+        violated: NetViolations,
+    },
+    Done,
+}
+
+/// Resumable third-net parallel-run violation scan for `net` against every net other than
+/// `exclude_other`. Advances collection, spatial index construction, candidate queries, limit
+/// measurements, and run evaluation in bounded `budget` batches so hosts can yield or cancel
+/// during preprocessing as well as scanning.
+pub(in crate::board) struct NetViolationsStepper {
+    net: usize,
+    exclude_other: usize,
+    limits: Vec<Limit>,
+    order: Vec<Uuid>,
+    classes: BTreeMap<usize, BTreeSet<Uuid>>,
+    pieces: Vec<Piece>,
+    pairs: BTreeSet<(usize, usize)>,
+    net_limits: Vec<usize>,
+    net_pieces: Vec<usize>,
+    net_reach: [Option<f64>; 2],
+    phase: NetViolationsPhase,
+}
+
+impl NetViolationsStepper {
+    pub(in crate::board) fn new(net: usize, exclude_other: usize) -> Self {
+        Self {
+            net,
+            exclude_other,
+            limits: Vec::new(),
+            order: Vec::new(),
+            classes: BTreeMap::new(),
+            pieces: Vec::new(),
+            pairs: BTreeSet::new(),
+            net_limits: Vec::new(),
+            net_pieces: Vec::new(),
+            net_reach: [None, None],
+            phase: NetViolationsPhase::Init,
+        }
+    }
+
+    pub(in crate::board) fn step(
+        &mut self,
+        view: BoardView<'_>,
+        geometry: &BoardGeometry,
+        context: Option<&crate::board::class_rules::Context>,
+        rules: &[ParallelRun],
+        budget: usize,
+    ) -> Option<NetViolations> {
+        self.step_observed(view, geometry, context, rules, budget, &mut NoopObserver)
+    }
+
+    fn add_piece(
+        &mut self,
+        geometry: &BoardGeometry,
+        context: Option<&crate::board::class_rules::Context>,
+        item: usize,
+        layer: Uuid,
+        width_nm: i64,
+        path: Path,
+    ) {
+        let (Some(object), Some(layer)) = (geometry.items.get(item), self.order.iter().position(|id| *id == layer)) else { return };
+        let [net] = object.intended_nets[..] else { return };
+        if let Some(policy) = context.and_then(|context| context.object(item)) {
+            self.classes.entry(net).or_default().extend(policy.bindings.iter().map(|binding| binding.class));
+        }
+        self.pieces.push(Piece { net, layer, path, half: width_nm as f64 / 2., item });
+    }
+
+    fn step_observed(
+        &mut self,
+        view: BoardView<'_>,
+        geometry: &BoardGeometry,
+        context: Option<&crate::board::class_rules::Context>,
+        rules: &[ParallelRun],
+        budget: usize,
+        observer: &mut impl PairObserver,
+    ) -> Option<NetViolations> {
+        let mut remaining = budget;
+        while remaining > 0 {
+            match &mut self.phase {
+                NetViolationsPhase::Init => {
+                    remaining -= 1;
+                    self.limits = rules
+                        .iter()
+                        .filter(|rule| rule.classes.iter().flatten().all(|class| view.net_class_name(*class).is_some()))
+                        .map(|rule| Limit { classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 })
+                        .collect();
+                    if self.limits.is_empty() {
+                        self.phase = NetViolationsPhase::Done;
+                        return Some(BTreeMap::new());
+                    }
+                    self.order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
+                    self.phase = NetViolationsPhase::CollectTracks { track_idx: 0 };
+                }
+                NetViolationsPhase::CollectTracks { track_idx } => {
+                    let tracks = view.tracks();
+                    let base = geometry.lands.len();
+                    let mut idx = *track_idx;
+                    while remaining > 0 && idx < tracks.len() {
+                        remaining -= 1;
+                        observer.on_piece_scan();
+                        let track = &tracks[idx];
+                        if track.start != track.end {
+                            self.add_piece(geometry, context, base + idx, track.layer, track.width_nm, Path::Line(track.start, track.end));
+                        }
+                        idx += 1;
+                    }
+                    if idx < tracks.len() {
+                        self.phase = NetViolationsPhase::CollectTracks { track_idx: idx };
+                    } else {
+                        self.phase = NetViolationsPhase::CollectArcs { arc_idx: 0 };
+                    }
+                }
+                NetViolationsPhase::CollectArcs { arc_idx } => {
+                    let arcs = view.arc_tracks();
+                    let base = geometry.lands.len() + view.tracks().len() + view.vias().len();
+                    let mut idx = *arc_idx;
+                    while remaining > 0 && idx < arcs.len() {
+                        remaining -= 1;
+                        observer.on_piece_scan();
+                        let arc = &arcs[idx];
+                        if let Ok(shape) = ArcGeometry::from_track(arc) {
+                            self.add_piece(geometry, context, base + idx, arc.layer, arc.width_nm, Path::Arc(shape));
+                        }
+                        idx += 1;
+                    }
+                    if idx < arcs.len() {
+                        self.phase = NetViolationsPhase::CollectArcs { arc_idx: idx };
+                    } else {
+                        if self.pieces.is_empty() {
+                            self.phase = NetViolationsPhase::Done;
+                            return Some(BTreeMap::new());
+                        }
+                        self.net_limits = self
+                            .limits
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, limit)| limit_can_cover_net(&self.classes, limit, self.net))
+                            .map(|(index, _)| index)
+                            .collect();
+                        if self.net_limits.is_empty() {
+                            self.phase = NetViolationsPhase::Done;
+                            return Some(BTreeMap::new());
+                        }
+                        self.net_pieces = (0..self.pieces.len()).filter(|&i| self.pieces[i].net == self.net).collect();
+                        if self.net_pieces.is_empty() {
+                            self.phase = NetViolationsPhase::Done;
+                            return Some(BTreeMap::new());
+                        }
+                        self.net_reach = widest_reach(self.net_limits.iter().map(|&index| &self.limits[index]));
+                        self.pairs = pair_memberships(view);
+                        let by_layer = vec![Vec::new(); self.order.len()];
+                        self.phase = NetViolationsPhase::BucketPieces { next: 0, by_layer };
+                    }
+                }
+                NetViolationsPhase::BucketPieces { next, by_layer } => {
+                    while remaining > 0 && *next < self.pieces.len() {
+                        remaining -= 1;
+                        if let Some(bucket) = by_layer.get_mut(self.pieces[*next].layer) {
+                            bucket.push(*next);
+                        }
+                        *next += 1;
+                    }
+                    if *next >= self.pieces.len() {
+                        let buckets = std::mem::take(by_layer);
+                        self.phase = NetViolationsPhase::BuildTrees { by_layer: buckets.into_iter(), layers: Vec::with_capacity(self.order.len()) };
+                    }
+                }
+                NetViolationsPhase::BuildTrees { by_layer, layers } => {
+                    while remaining > 0 {
+                        let Some(own) = by_layer.next() else {
+                            let built = std::mem::take(layers);
+                            self.phase = NetViolationsPhase::ScanNetPieces {
+                                layers: built,
+                                a_pos: 0,
+                                current_a: 0,
+                                candidates: Vec::new(),
+                                cand_idx: 0,
+                                limit_pos: 0,
+                                runs_map: BTreeMap::new(),
+                            };
+                            return None;
+                        };
+                        remaining -= 1;
+                        let tree = Tree::new(own.iter().map(|&index| self.pieces[index].bounds()).collect());
+                        layers.push((own, tree));
+                    }
+                }
+                NetViolationsPhase::ScanNetPieces { layers, a_pos, current_a, candidates, cand_idx, limit_pos, runs_map } => {
+                    if *cand_idx < candidates.len() {
+                        let a = *current_a;
+                        let b = candidates[*cand_idx];
+                        let first = self.pieces[a];
+                        let second = self.pieces[b];
+                        if *limit_pos == 0 {
+                            remaining -= 1;
+                            observer.on_candidate_pair();
+                            if second.net == self.net || second.net == self.exclude_other || self.pairs.contains(&(first.net, second.net)) {
+                                *cand_idx += 1;
+                                continue;
+                            }
+                        }
+                        let layers_kind = if first.layer == second.layer { ParallelLayers::Same } else { ParallelLayers::Neighboring };
+                        while *limit_pos < self.net_limits.len() && remaining > 0 {
+                            remaining -= 1;
+                            let index = self.net_limits[*limit_pos];
+                            *limit_pos += 1;
+                            let limit = &self.limits[index];
+                            if limit.layers != layers_kind || !limit_covers(&self.classes, limit, [first.net, second.net]) {
+                                continue;
+                            }
+                            observer.on_limit_measurement();
+                            let sides = [(a, first.faces(&second, limit.gap)), (b, second.faces(&first, limit.gap))];
+                            for (side, (piece, facing)) in sides.into_iter().enumerate() {
+                                let Some((stretches, gap)) = facing else { continue };
+                                let key = (index, second.net, first.layer.min(second.layer), first.layer.max(second.layer));
+                                let runs = runs_map.entry(key).or_default();
+                                runs.stretches[side].extend(stretches.into_iter().map(|stretch| (piece, stretch)));
+                                runs.gap = Some(runs.gap.map_or(gap, |known| known.min(gap)));
+                            }
+                        }
+                        if *limit_pos >= self.net_limits.len() {
+                            *cand_idx += 1;
+                            *limit_pos = 0;
+                        }
+                    } else if *a_pos < self.net_pieces.len() {
+                        remaining -= 1;
+                        *current_a = self.net_pieces[*a_pos];
+                        *a_pos += 1;
+                        *candidates = layer_candidates(layers, self.pieces[*current_a], self.net_reach);
+                        *cand_idx = 0;
+                        *limit_pos = 0;
+                    } else {
+                        let pending: Vec<(Key, Runs)> = std::mem::take(runs_map).into_iter().collect();
+                        self.phase = NetViolationsPhase::EvaluateRuns { pending, eval_idx: 0, violated: BTreeMap::new() };
+                        return None;
+                    }
+                }
+                NetViolationsPhase::EvaluateRuns { pending, eval_idx, violated } => {
+                    while remaining > 0 && *eval_idx < pending.len() {
+                        remaining -= 1;
+                        let ((index, other, upper, lower), runs) = &pending[*eval_idx];
+                        *eval_idx += 1;
+                        let Some(limit) = self.limits.get(*index) else { continue };
+                        let (Some(&upper_id), Some(&lower_id)) = (self.order.get(*upper), self.order.get(*lower)) else { continue };
+                        let (_, length, noise, _) = evaluate_runs(&self.pieces, runs);
+                        if length > limit.length + noise {
+                            violated.insert((*index, *other, upper_id, lower_id), length);
+                        }
+                    }
+                    if *eval_idx >= pending.len() {
+                        let violated = std::mem::take(violated);
+                        self.phase = NetViolationsPhase::Done;
+                        return Some(violated);
+                    }
+                }
+                NetViolationsPhase::Done => return None,
+            }
+        }
+        None
+    }
+}
+
 /// Violated parallel-run lengths involving `net` against every net other than `exclude_other`,
 /// keyed by `(limit_index, other_net, upper_layer_id, lower_layer_id)`. Used so spacing one
 /// net away from `exclude_other` does not introduce or worsen a parallel-run violation with a
-/// third net. Checks `canceled` in bounded batches of [`PAIR_ANALYSIS_CANCEL_BATCH`] work units.
+/// third net. Checks `canceled` in bounded batches of [`PAIR_ANALYSIS_CANCEL_BATCH`] work units,
+/// including during the initial track/arc board scan and spatial index preparation.
 pub(in crate::board) fn net_violations_excluding(
     view: BoardView<'_>,
     geometry: &BoardGeometry,
@@ -669,6 +1153,9 @@ pub(in crate::board) fn net_violations_excluding_observed(
         fn on_cancel_check(&mut self) {
             self.stats.cancel_checks += 1;
         }
+        fn on_piece_scan(&mut self) {
+            self.stats.piece_scans += 1;
+        }
         fn on_candidate_pair(&mut self) {
             self.stats.candidate_pairs += 1;
             (self.on_candidate)(&self.stats);
@@ -678,6 +1165,42 @@ pub(in crate::board) fn net_violations_excluding_observed(
         }
     }
     let mut observer = StatsObserver { stats: PairAnalysisStats::default(), on_candidate: |s: &PairAnalysisStats| on_candidate(s) };
+    let result = net_violations_excluding_core(view, geometry, context, rules, net, exclude_other, canceled, &mut observer);
+    (result, observer.stats)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::board) fn net_violations_excluding_scan_observed(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    context: Option<&crate::board::class_rules::Context>,
+    rules: &[ParallelRun],
+    net: usize,
+    exclude_other: usize,
+    canceled: &AtomicBool,
+    mut on_scan: impl FnMut(&PairAnalysisStats),
+) -> (Result<NetViolations, AnalysisCanceled>, PairAnalysisStats) {
+    struct ScanObserver<F> {
+        stats: PairAnalysisStats,
+        on_scan: F,
+    }
+    impl<F: FnMut(&PairAnalysisStats)> PairObserver for ScanObserver<F> {
+        fn on_cancel_check(&mut self) {
+            self.stats.cancel_checks += 1;
+        }
+        fn on_piece_scan(&mut self) {
+            self.stats.piece_scans += 1;
+            (self.on_scan)(&self.stats);
+        }
+        fn on_candidate_pair(&mut self) {
+            self.stats.candidate_pairs += 1;
+        }
+        fn on_limit_measurement(&mut self) {
+            self.stats.limit_measurements += 1;
+        }
+    }
+    let mut observer = ScanObserver { stats: PairAnalysisStats::default(), on_scan: |s: &PairAnalysisStats| on_scan(s) };
     let result = net_violations_excluding_core(view, geometry, context, rules, net, exclude_other, canceled, &mut observer);
     (result, observer.stats)
 }
@@ -693,63 +1216,16 @@ fn net_violations_excluding_core(
     canceled: &AtomicBool,
     observer: &mut impl PairObserver,
 ) -> Result<NetViolations, AnalysisCanceled> {
-    let mut budget = CancelBudget::new(canceled);
-    budget.check_now(observer)?;
-    let check = ParallelCheck::new(view, geometry, context, rules);
-    budget.check_now(observer)?;
-    if check.limits.is_empty() || check.pieces.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let net_limits: Vec<(usize, &Limit)> =
-        check.limits.iter().enumerate().filter(|(_, limit)| limit_can_cover_net(&check.classes, limit, net)).collect();
-    if net_limits.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let net_reach = widest_reach(net_limits.iter().map(|(_, limit)| *limit));
-    let order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
-    let mut runs_map: BTreeMap<Key, Runs> = BTreeMap::new();
-    for (a, &first) in check.pieces.iter().enumerate() {
-        budget.step(observer)?;
-        if first.net != net {
-            continue;
+    let mut stepper = NetViolationsStepper::new(net, exclude_other);
+    loop {
+        observer.on_cancel_check();
+        if canceled.load(Ordering::Acquire) {
+            return Err(AnalysisCanceled);
         }
-        for b in layer_candidates(&check.layers, first, net_reach) {
-            budget.step(observer)?;
-            observer.on_candidate_pair();
-            let second = check.pieces[b];
-            if second.net == net || second.net == exclude_other || check.pairs.contains(&(first.net, second.net)) {
-                continue;
-            }
-            let layers = if first.layer == second.layer { ParallelLayers::Same } else { ParallelLayers::Neighboring };
-            for &(index, limit) in &net_limits {
-                budget.step(observer)?;
-                if limit.layers != layers || !limit_covers(&check.classes, limit, [first.net, second.net]) {
-                    continue;
-                }
-                observer.on_limit_measurement();
-                let sides = [(a, first.faces(&second, limit.gap)), (b, second.faces(&first, limit.gap))];
-                for (side, (piece, facing)) in sides.into_iter().enumerate() {
-                    let Some((stretches, gap)) = facing else { continue };
-                    let key = (index, second.net, first.layer.min(second.layer), first.layer.max(second.layer));
-                    let runs = runs_map.entry(key).or_default();
-                    runs.stretches[side].extend(stretches.into_iter().map(|stretch| (piece, stretch)));
-                    runs.gap = Some(runs.gap.map_or(gap, |known| known.min(gap)));
-                }
-            }
+        if let Some(violated) = stepper.step_observed(view, geometry, context, rules, PAIR_ANALYSIS_CANCEL_BATCH, observer) {
+            return Ok(violated);
         }
     }
-    budget.check_now(observer)?;
-    let mut violated = BTreeMap::new();
-    for ((index, other, upper, lower), runs) in runs_map {
-        budget.step(observer)?;
-        let Some(limit) = check.limits.get(index) else { continue };
-        let (Some(&upper_id), Some(&lower_id)) = (order.get(upper), order.get(lower)) else { continue };
-        let (_, length, noise, _) = evaluate_runs(&check.pieces, &runs);
-        if length > limit.length + noise {
-            violated.insert((index, other, upper_id, lower_id), length);
-        }
-    }
-    Ok(violated)
 }
 
 /// Both orders of every two memberships that the nets of one differential pair have on this

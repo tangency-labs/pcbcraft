@@ -309,6 +309,7 @@ pub struct CopperEditJob {
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
+    parallel_fix: Option<Box<super::parallel_fix::Planner>>,
     /// The zone fills a straightening asks the browser for while it is planned.
     host_fill: super::host_fill::HostFill,
     /// The zone fill an isolated browser worker is calculating for this edit.
@@ -526,6 +527,7 @@ impl Session {
             unroute: None,
             merge: None,
             fanout: None,
+            parallel_fix: None,
             host_fill: Default::default(),
             fill_worker: None,
             worker_fill: None,
@@ -706,6 +708,38 @@ impl CopperEditJob {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Prepare the shared clearance query and advance parallel-run spacing planning within
+    /// `budget`, then continue as its path replacement.
+    fn advance_parallel_fix(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if self.parallel_fix.is_none() {
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Parallel-run obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            self.parallel_fix = Some(Box::new(super::parallel_fix::Planner::new(self.context.source.clone(), query, self.params.clone())));
+            return Ok(false);
+        }
+        let Some(mut planner) = self.parallel_fix.take() else {
+            return Err(CommandError::Unavailable("Missing parallel-run spacing planner.".into()));
+        };
+        match planner.step(budget, &self.canceled)? {
+            None => {
+                self.work = planner.completed();
+                self.parallel_fix = Some(planner);
+                Ok(false)
+            }
+            Some(plan) => {
+                self.command = REPLACE_TRACK_PATH;
+                self.params = Arc::new(plan.replace);
+                self.tune = Some(("propose_parallel_run_fix", plan.report));
+                self.work = 0;
+                Ok(false)
+            }
+        }
     }
 
     /// Keep the unroute continuation private until the shared deletion checks finish.
@@ -913,6 +947,9 @@ impl CopperEditJob {
         if self.command == super::straighten::STRAIGHTEN_TRACKS && self.phase == 0 {
             return Progress { stage: "Straightening tracks", completed: self.work, total: self.work.saturating_add(1) };
         }
+        if self.command == super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX && self.phase == 0 {
+            return Progress { stage: "Planning parallel-run spacing", completed: self.work, total: self.work.saturating_add(1) };
+        }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
         }
@@ -989,6 +1026,7 @@ impl CopperEditJob {
     /// `Ok(None)` like other cancelled snapshot jobs.
     fn finish_canceled(&mut self) -> bool {
         self.fanout = None;
+        self.parallel_fix = None;
         self.fill_worker = None;
         self.worker_fill = None;
         self.escape_documents = None;
@@ -1033,6 +1071,7 @@ impl CopperEditJob {
         let done = match advanced {
             Ok(done) => done,
             Err(error) => {
+                self.parallel_fix = None;
                 self.regeneration = None;
                 self.finalize = None;
                 self.loop_planner = None;
@@ -1645,11 +1684,7 @@ impl CopperEditJob {
             return Ok(false);
         }
         if self.command == super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX {
-            let plan = super::parallel_fix::plan(&self.context.source, &self.params, &self.canceled)?;
-            self.command = REPLACE_TRACK_PATH;
-            self.params = Arc::new(plan.replace);
-            self.tune = Some(("propose_parallel_run_fix", plan.report));
-            return Ok(false);
+            return self.advance_parallel_fix(budget);
         }
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
             return self.advance_unroute(budget);

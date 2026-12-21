@@ -1001,3 +1001,119 @@ fn resolve_request_tracks_uses_direct_lookup_and_honors_cancellation() {
         .expect("canceled resolve_request should fail");
     assert!(matches!(err, CommandError::Unavailable(_)), "expected Unavailable on cancellation, got: {err:?}");
 }
+
+/// On a board with more than `PAIR_ANALYSIS_CANCEL_BATCH` tracks, flipping `canceled` during
+/// the initial piece scan must stop `net_violations_excluding` within one bounded scan batch
+/// rather than scanning every track on the board first.
+#[test]
+fn net_violations_excluding_cancels_during_initial_board_scan_batch() {
+    let mut s = fixture(2);
+    let front = copper_layers(&s)[0];
+    let mut pts = vec![left_pad(&s, 5), Point { x_nm: 8 * MM, y_nm: 5 * MM }];
+    let total_segments = (drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH * 2 + 100) as i64;
+    for i in 1..=total_segments {
+        pts.push(Point { x_nm: (8 + i) * MM, y_nm: 5 * MM });
+    }
+    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": pts}));
+    route(&mut s, 25, &[(8 * MM, 15 * MM), (20 * MM, 15 * MM)]);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 10)]);
+
+    let target = s.project().unwrap().board_target().unwrap();
+    let prep = s.copper_preparation(target).unwrap();
+    let source = prep.source();
+    let view = source.snapshot.board_view(source.target).unwrap();
+    let query = ClearanceQuery::for_source(source).unwrap();
+    let uncanceled = AtomicBool::new(false);
+    let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": [net_target(&s, 0), net_target(&s, 1)]}), &uncanceled).unwrap();
+
+    let canceled = AtomicBool::new(false);
+    let (res, stats) = drc::parallel::net_violations_excluding_scan_observed(
+        view,
+        query.geometry(),
+        query.authority().class_rules(),
+        &source.effective.parallel_runs,
+        req.nets[0],
+        req.nets[1],
+        &canceled,
+        |stats| {
+            if stats.piece_scans == 1 {
+                canceled.store(true, Ordering::Release);
+            }
+        },
+    );
+    assert_eq!(res.unwrap_err(), drc::parallel::AnalysisCanceled);
+    assert!(
+        stats.piece_scans <= drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH + 1,
+        "expected initial board scan to stop within one batch ({} + 1), got {} piece scans",
+        drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH,
+        stats.piece_scans
+    );
+    assert!(stats.cancel_checks >= 2, "expected cancellation check after initial scan batch, got {}", stats.cancel_checks);
+}
+
+/// When `move_net` is omitted on a pair where the first net has 32 unresolvable alternating-width
+/// candidates and the second net has a movable straight run, interleaving movers verifies the
+/// second net instead of letting the first net exhaust `MAX_VERIFY_TRIALS`.
+#[test]
+fn omitting_move_net_interleaves_movers_when_first_net_hits_trial_cap() {
+    let mut s = fixture(2);
+    let front = copper_layers(&s)[0];
+    let pad = left_pad(&s, 5);
+    let mut prev = Point { x_nm: 8 * MM, y_nm: 14_800_000 };
+    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [pad, Point { x_nm: 8 * MM, y_nm: 5 * MM }, prev]}));
+    for i in 0..40_i64 {
+        let next = Point { x_nm: (9 + i) * MM, y_nm: 14_800_000 };
+        let w = if i % 2 == 0 { WIDTH } else { WIDTH + 2_000 };
+        apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": w, "points": [prev, next]}));
+        prev = next;
+    }
+    route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 10), limit([None, None], "same", 300, 50)]);
+    assert!(!parallel_findings(&s).is_empty());
+
+    let net0 = net_target(&s, 0);
+    let net1 = net_target(&s, 1);
+    let out = propose(&mut s, json!({"nets": [net0, net1], "dry_run": false})).expect("interleaved mover search should find net 1 proposal");
+    assert_eq!(out["proposal"]["after"]["passes"], json!(true));
+    assert_eq!(out["proposal"]["net"]["net"], json!(1));
+    assert!(parallel_findings(&s).is_empty(), "expected parallel-run DRC to pass after moving net 1");
+}
+
+/// `CopperEditJob::step(7)` advances parallel-run planning incrementally within the step budget,
+/// allowing a host to cancel between calls, and stepping to completion with a small budget
+/// produces a passing fix.
+#[test]
+fn copper_edit_job_steps_parallel_fix_within_budget_and_cancels_between_steps() {
+    let mut s = fixture(2);
+    route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    set_rules(&mut s, 100_000, 200, 20);
+    assert_eq!(parallel_findings(&s).len(), 1);
+
+    let rev_before = s.revision();
+    let params = json!({"nets": [net_target(&s, 0), net_target(&s, 1)], "dry_run": false, "expected_revision": rev_before});
+
+    // Small budget must yield control before completing the planner, allowing cancellation between steps.
+    let mut canceled_job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
+    assert!(!canceled_job.step(7), "step(7) must yield before finishing proposal planning");
+    assert!(!canceled_job.step(7), "second step(7) should still be planning or preparing");
+    canceled_job.cancellation().store(true, Ordering::Release);
+    assert!(canceled_job.step(7), "canceled job must finish on next step");
+    assert!(canceled_job.take_result().unwrap().is_none());
+    assert_eq!(s.revision(), rev_before);
+    assert_eq!(parallel_findings(&s).len(), 1);
+
+    // Stepping to completion with budget=7 must take multiple steps and apply the passing fix.
+    let mut job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
+    let mut steps = 0usize;
+    while !job.step(7) {
+        steps += 1;
+        assert!(steps < 50_000, "bounded stepping did not converge");
+    }
+    assert!(steps >= 5, "expected multiple bounded steps for geometry + planning + verification, got {steps}");
+    let prepared = job.take_result().unwrap().expect("expected prepared parallel-run edit");
+    let (_, report) = s.commit_copper_edit_with_report(prepared).unwrap();
+    let report = report.expect("expected parallel-run proposal report");
+    assert_eq!(report["proposal"]["after"]["passes"], json!(true));
+    assert!(parallel_findings(&s).is_empty(), "expected DRC to pass after budgeted apply");
+}
