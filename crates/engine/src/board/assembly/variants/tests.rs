@@ -782,7 +782,8 @@ mod substitution {
         let [first, second, third] = &records.component_instances[..] else { panic!() };
         let definition = first.definition;
         let pinned = p.components().next().unwrap().part.as_ref();
-        let kept = InstanceOverrides { value: Some("220 Ohm".into()), ..Default::default() };
+        let mut kept = InstanceOverrides::default();
+        kept.value = Some("220 Ohm".into());
         let edited = p.with_instance_overrides(&records, first.circuit_use, definition, kept).unwrap();
         let mut stale_choice = InstanceOverrides::default();
         stale_choice.set_part(pinned);
@@ -796,10 +797,12 @@ mod substitution {
         assert!(p.instance_properties(&edited, third.circuit_use, definition).unwrap_err().contains("Missing pinned instance manufacturer."));
         let after_second = p.with_instance_overrides(&edited, second.circuit_use, definition, InstanceOverrides::default()).unwrap();
         assert!(p.instance_netlist(&after_second).unwrap_err().contains(&format!("component-{}", third.id)));
-        let updated = InstanceOverrides { value: Some("330 Ohm".into()), ..Default::default() };
+        let mut updated = InstanceOverrides::default();
+        updated.value = Some("330 Ohm".into());
         let after_second = p.with_instance_overrides(&after_second, second.circuit_use, definition, updated).unwrap();
         assert_eq!(p.instance_properties(&after_second, second.circuit_use, definition).unwrap().resolved.value(), "330 Ohm");
-        let bad = InstanceOverrides { value: Some("not a resistance".into()), ..Default::default() };
+        let mut bad = InstanceOverrides::default();
+        bad.value = Some("not a resistance".into());
         assert!(p.with_instance_overrides(&after_second, second.circuit_use, definition, bad).is_err());
         let recovered = p.with_instance_overrides(&after_second, third.circuit_use, definition, InstanceOverrides::default()).unwrap();
         let netlist = p.instance_netlist(&recovered).unwrap();

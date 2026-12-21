@@ -182,7 +182,8 @@ fn channel_overrides_reject_power_symbols() {
         records.component_instances.iter().filter(|row| p.components[&row.definition].definition.power_terminal().is_some()).collect();
     assert_eq!(power_rows.len(), 2);
     let resistor_row = records.component_instances.iter().find(|row| p.components[&row.definition].definition.power_terminal().is_none()).unwrap();
-    let override_value = InstanceOverrides { value: Some("GND".into()), ..Default::default() };
+    let mut override_value = InstanceOverrides::default();
+    override_value.value = Some("GND".into());
     for row in &power_rows {
         assert_eq!(p.instance_properties(&records, row.circuit_use, row.definition).unwrap().resolved.value(), "VCC");
         let error = p.with_instance_overrides(&records, row.circuit_use, row.definition, override_value.clone()).unwrap_err();
