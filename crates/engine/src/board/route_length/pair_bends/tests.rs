@@ -298,7 +298,7 @@ fn an_arc_leg_reaches_only_its_tangent_extent() {
     };
 
     let (positive, negative) = conductors(0.3 * MM);
-    assert!(0.3 * MM < PITCH && PITCH < FRAC_PI_2 * 0.3 * MM, "the cross-section lies between the tangent extent and the swept length");
+    const { assert!(0.3 * MM < PITCH && PITCH < FRAC_PI_2 * 0.3 * MM, "the cross-section lies between the tangent extent and the swept length") };
     let found = analyse(&positive, &negative).unwrap();
     assert!(found.coupled.is_empty(), "{found:?}");
     assert_eq!(found.bends, [2, 1]);
