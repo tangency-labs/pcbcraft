@@ -1640,7 +1640,7 @@ impl BoardView<'_> {
                 groups => format!("Internal jumper groups {} join intended nets {}", groups.join(", "), names.join(", ")),
             };
             let message = format!("{message} on {}", items.join(", "));
-            Some(Violation { kind: Kind::JumperNets, message, at, items, clearance: None, nets, measure: None })
+            Some(Violation { origin: Origin::Standard, kind: Kind::JumperNets, message, at, items, clearance: None, nets, measure: None })
         };
         let mut by_definition = BTreeMap::<(&str, &str, u32), DefinitionJumpers<'_>>::new();
         // Recover a compact jumper cursor's full item tie-breaker before streaming any jumper

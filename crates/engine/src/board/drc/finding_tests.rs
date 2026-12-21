@@ -296,6 +296,7 @@ fn fixtures() -> Vec<Report> {
     reports.push(report(&mut crate::board::ratsnest::tests::fixture(), json!({})));
     reports.push(report(&mut crate::board::fill::tests::one_spoke_board(), json!({})));
     reports.push(report(&mut crate::board::footprint_rule_area::tests::report_board(), json!({})));
+    reports.push(report(&mut super::jumper_tests::report_board(), json!({})));
     reports.push(report(&mut super::mask_bridge_tests::report_board(), json!({})));
     reports.push(report(
         &mut super::mask_tests::report_board(),
@@ -414,6 +415,14 @@ fn every_kind_has_a_valid_serialized_fixture() {
                     assert_eq!(row["measure"]["gap_limit"], 300_000);
                 }
                 Kind::ParallelRunUnavailable => assert_eq!(row["rule_index"], 0),
+                Kind::JumperNets => {
+                    assert_eq!(id, "jumper_net_consistency");
+                    assert_eq!(row["rule_source"], "implicit");
+                    assert!(row.get("measure").is_none());
+                    let nets = row["nets"].as_array().unwrap();
+                    assert_eq!(nets.len(), 2);
+                    assert!(nets.iter().all(|net| !net["pads"].as_array().unwrap().is_empty() && net["network"].as_array().unwrap().len() == 32));
+                }
                 _ => {}
             }
         }
@@ -461,6 +470,71 @@ fn fractional_gap_rounds_once_and_invalid_results_are_rejected() {
             }
             assert!(draft2020_12::validate(schema(), &bad).is_err(), "accepted {field} at {path}");
         }
+    }
+}
+
+#[test]
+fn jumper_reports_validate_active_waived_stale_and_reject_invalid_fields() {
+    use crate::board::update::{APPLY_UPDATE, PREVIEW_UPDATE};
+
+    let mut s = super::jumper_tests::report_board();
+    let board = view(&s).target.board;
+    let active = report(&mut s, json!({}));
+    let jumper_idx = active.violations.iter().position(|v| v.kind == Kind::JumperNets).unwrap();
+    let finding = json!(&active.violations[jumper_idx]);
+    assert_eq!(finding["rule_id"], "jumper_net_consistency");
+    assert_eq!(finding["rule_source"], "implicit");
+    assert!(finding.get("measure").is_none());
+
+    apply(&mut s, waivers::WAIVE_FINDING, json!({"board":board,"finding":finding,"reason":"Reviewed"}));
+    let waived = report(&mut s, json!({}));
+    assert_eq!(json!(waived.waived[0].finding), finding);
+
+    let label = s.project().unwrap().net_labels()[1].clone();
+    let set = json!({"id":label.object_id(),"name":"GND_C","style":"global","x_nm":label.at.x_nm,"y_nm":label.at.y_nm});
+    apply(&mut s, crate::net_labels::SET, set);
+    apply(&mut s, PREVIEW_UPDATE, json!({"board":board}));
+    let token = s.cached_board_update().unwrap().plan_token;
+    apply(&mut s, APPLY_UPDATE, json!({"board":board,"plan_token":token}));
+    let stale = report(&mut s, json!({}));
+    assert_eq!(stale.counts.get(&Kind::JumperNets), Some(&1));
+    let stale_envelope = json!({"revision":s.revision(),"design_check":stale});
+    assert_eq!(stale_envelope["design_check"]["stale_waivers"][0]["status"], "nets_changed");
+    assert_eq!(stale_envelope["design_check"]["stale_waivers"][0]["waiver"]["jumper_conflict"].as_array().unwrap().len(), 32);
+
+    let active_path = format!("/design_check/violations/{jumper_idx}");
+    for (envelope, path) in [
+        (json!({"revision":0,"design_check":active}), active_path.as_str()),
+        (json!({"revision":0,"design_check":waived}), "/design_check/waived/0/finding"),
+    ] {
+        for case in ["rule_id", "measure", "rule_index", "empty_pads", "short_network", "bad_network_byte"] {
+            let mut bad = envelope.clone();
+            let row = bad.pointer_mut(path).unwrap();
+            match case {
+                "rule_id" => {
+                    row.as_object_mut().unwrap().remove("rule_id").unwrap();
+                }
+                "measure" => row["measure"] = json!({"value":0,"limit":0}),
+                "rule_index" => row["rule_index"] = json!(0),
+                "empty_pads" => row["nets"][0]["pads"] = json!([]),
+                "short_network" => row["nets"][0]["network"] = json!(vec![0u8; 31]),
+                "bad_network_byte" => row["nets"][0]["network"][0] = json!(256),
+                _ => unreachable!(),
+            }
+            assert!(draft2020_12::validate(schema(), &bad).is_err(), "accepted {case} at {path}");
+        }
+    }
+
+    for case in ["short_conflict", "bad_conflict_byte", "bad_status"] {
+        let mut bad = stale_envelope.clone();
+        let entry = &mut bad["design_check"]["stale_waivers"][0];
+        match case {
+            "short_conflict" => entry["waiver"]["jumper_conflict"] = json!(vec![0u8; 31]),
+            "bad_conflict_byte" => entry["waiver"]["jumper_conflict"][0] = json!(256),
+            "bad_status" => entry["status"] = json!("unknown_status"),
+            _ => unreachable!(),
+        }
+        assert!(draft2020_12::validate(schema(), &bad).is_err(), "accepted stale {case}");
     }
 }
 

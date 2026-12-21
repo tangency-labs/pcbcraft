@@ -99,6 +99,7 @@ impl Violation {
             MaskSliverUnavailable => implicit("sliver_availability"),
             DecouplingUnavailable => implicit("decoupling_availability"),
             RuleArea => implicit("rule_area_restriction"),
+            JumperNets => implicit("jumper_net_consistency"),
         })
     }
 

@@ -19,12 +19,20 @@
       "additionalProperties": false,
       "required": ["component", "terminal"]
     },
+    "digest": {
+      "type": "array",
+      "items": {"type": "integer", "minimum": 0, "maximum": 255},
+      "minItems": 32,
+      "maxItems": 32
+    },
     "net": {
       "type": "object",
       "properties": {
         "net": {"type": "integer", "minimum": 0},
         "name": {"type": "string"},
-        "terminals": {"type": "array", "items": {"$ref": "#/$defs/terminal"}}
+        "terminals": {"type": "array", "items": {"$ref": "#/$defs/terminal"}},
+        "pads": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "network": {"$ref": "#/$defs/digest"}
       },
       "additionalProperties": false,
       "required": ["net", "name", "terminals"]
@@ -79,6 +87,7 @@
         "mask_sliver_unavailable",
         "decoupling_unavailable",
         "rule_area",
+        "jumper_nets",
         "thermal_spokes",
         "clearance",
         "edge_clearance",
@@ -290,6 +299,15 @@
           "properties": {
             "kind": {"const": "rule_area"},
             "rule_id": {"const": "rule_area_restriction"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "jumper_nets"},
+            "rule_id": {"const": "jumper_net_consistency"},
             "rule_source": {"const": "implicit"},
             "measure": false,
             "rule_index": false
@@ -509,7 +527,8 @@
         "items": {"type": "array", "items": {"type": "string"}},
         "at": {"$ref": "#/$defs/point"},
         "reason": {"type": "string"},
-        "measure": {"type": "object"}
+        "measure": {"type": "object"},
+        "jumper_conflict": {"$ref": "#/$defs/digest"}
       },
       "additionalProperties": false,
       "required": ["id", "kind", "items", "at", "reason"]
@@ -517,7 +536,7 @@
     "stale": {
       "type": "object",
       "properties": {
-        "status": {"enum": ["worse", "limit_changed", "moved", "object_missing", "resolved", "not_checked"]},
+        "status": {"enum": ["worse", "limit_changed", "moved", "nets_changed", "object_missing", "resolved", "not_checked"]},
         "waiver": {"$ref": "#/$defs/waiver"}
       },
       "additionalProperties": false,
@@ -687,6 +706,7 @@
             "mask_sliver_unavailable": {"type": "integer", "minimum": 0},
             "decoupling_unavailable": {"type": "integer", "minimum": 0},
             "rule_area": {"type": "integer", "minimum": 0},
+            "jumper_nets": {"type": "integer", "minimum": 0},
             "thermal_spokes": {"type": "integer", "minimum": 0},
             "clearance": {"type": "integer", "minimum": 0},
             "edge_clearance": {"type": "integer", "minimum": 0},
