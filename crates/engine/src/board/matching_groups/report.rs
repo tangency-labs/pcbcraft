@@ -290,6 +290,17 @@ pub(crate) fn evaluate_group(project: &Project, view: BoardView<'_>, group: &Mat
     (evaluate(group, &lengths, &project.net_registry), lengths)
 }
 
+/// Evaluate `groups` exactly as `pcb.matching_group_report` does, returning each group's report
+/// row in the given order and the measurement of every member. Each distinct member is measured
+/// once even when several groups share it, and the board copper is prepared once, only when
+/// there is a member to measure. The design check reads its matching group findings from here,
+/// so the report and the findings always agree.
+pub(crate) fn evaluate_groups(project: &Project, view: BoardView<'_>, groups: &[&MatchingGroup]) -> (Vec<Value>, BTreeMap<Member, MemberLength>) {
+    let lengths = measure_members(project, view, groups.iter().flat_map(|group| group.members.iter()));
+    let reports = groups.iter().map(|group| evaluate(group, &lengths, &project.net_registry)).collect();
+    (reports, lengths)
+}
+
 impl Session {
     /// Evaluate every matching group on the addressed board, or one `group`, against routed
     /// lengths without changing revision, history or saved bytes.
@@ -314,8 +325,7 @@ impl Session {
         } else {
             LENGTH_REPORT_VERSION
         };
-        let lengths = measure_members(project, view, groups.iter().flat_map(|group| group.members.iter()));
-        let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths, &project.net_registry)).collect();
+        let (reports, _) = evaluate_groups(project, view, &groups);
         Ok(json!({
             "revision": self.revision(),
             "matching_group_report": {

@@ -120,7 +120,9 @@ pub struct StaleWaiver {
 
 impl Kind {
     /// Whether a finding of this kind can be accepted. Findings that say a check could not be
-    /// done, or that the board has no usable outline, hide other findings and cannot.
+    /// done, or that the board has no usable outline, hide other findings and cannot. Matching
+    /// group findings cannot either: their objects change as the route is tuned, so they are
+    /// settled by the routes or the group's own tolerance.
     pub fn can_be_waived(self) -> bool {
         match self {
             Self::ZoneDisconnected
@@ -161,7 +163,10 @@ impl Kind {
             | Self::SilkscreenUnavailable
             | Self::MaskSliverUnavailable
             | Self::ParallelRunUnavailable
-            | Self::DecouplingUnavailable => false,
+            | Self::DecouplingUnavailable
+            | Self::MatchingGroupLength
+            | Self::MatchingGroupPairSkew
+            | Self::MatchingGroupUnchecked => false,
         }
     }
 
@@ -203,6 +208,7 @@ impl Kind {
                 | Self::MaskSliverUnavailable
                 | Self::ParallelRunUnavailable
                 | Self::DecouplingUnavailable
+                | Self::MatchingGroupUnchecked
         )
     }
 }

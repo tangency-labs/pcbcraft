@@ -55,6 +55,8 @@ and save again. The board then uses the format required by its remaining feature
 
 - Findings that say part of the check could not be done, such as `zone_fill_unavailable` or
   `decoupling_unavailable`.
+- [Matching group](../formats/matching-groups.md#design-check-findings) findings. Tune the route
+  or change the group's tolerance instead.
 - A missing or ambiguous board outline, conflicting net-class rules and unresolved zone or via nets.
 - Zone fill that cannot be written to Gerber.
 - Spacing of zone copper under stricter rules than it was filled with. It has no measured value;

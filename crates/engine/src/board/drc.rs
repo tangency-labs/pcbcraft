@@ -10,7 +10,7 @@
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
 //! Silkscreen clearance and solder-mask bridge checks use the plotted same-side solder-mask
 //! openings, and the optional minimum solder mask sliver measures the strips of mask left between
-//! those openings.
+//! those openings. Matching groups are checked as `pcb.matching_group_report` evaluates them.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     drawing::Drawing,
@@ -308,6 +308,15 @@ pub enum Kind {
     /// A decoupling tie names a part or pin that is gone, or no pads that share a net, or pads
     /// whose distance cannot be measured.
     DecouplingUnavailable,
+    /// A matching group member's routed length is further from the group's target than its
+    /// tolerance allows, as `pcb.matching_group_report` evaluates it.
+    MatchingGroupLength,
+    /// A differential pair member of a matching group has more skew between its sides than the
+    /// group's `max_pair_skew_nm`.
+    MatchingGroupPairSkew,
+    /// A matching group member could not be measured, or the group has no settled target, so
+    /// its lengths were not checked; the message gives the reason.
+    MatchingGroupUnchecked,
     RuleArea,
     /// One internal wire-jumper group (or connected set of overlapping jumper groups) of a placed
     /// footprint has pads on distinct intended nets, so the part itself joins those nets.
@@ -316,7 +325,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 42] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -354,6 +363,9 @@ impl Kind {
         Self::ParallelRunUnavailable,
         Self::DecouplingDistance,
         Self::DecouplingUnavailable,
+        Self::MatchingGroupLength,
+        Self::MatchingGroupPairSkew,
+        Self::MatchingGroupUnchecked,
         Self::RuleArea,
         Self::JumperNets,
     ];
@@ -1077,6 +1089,7 @@ impl BoardView<'_> {
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
+        self.matching_group_violations().into_iter().for_each(|finding| found.push(finding));
 
         (found.finish(self, effective, class_rules), connectivity)
     }

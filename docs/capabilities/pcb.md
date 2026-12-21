@@ -208,6 +208,7 @@
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
   the distance from [decoupling capacitors](../pcb/decoupling.md) to the pins they are tied to,
+  [matching group](../formats/matching-groups.md#design-check-findings) lengths and pair skew,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
   A reviewed finding can be [waived](../pcb/waivers.md) with a reason.
 - `pcb.census` counts footprints, pads, tracks, vias, drawings and zones without editing the board.
@@ -622,7 +623,8 @@ a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a p
 limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
-named. DRC and the router do not use them yet.
+named. DRC reports the same verdicts as
+[findings](../formats/matching-groups.md#design-check-findings); the router does not use them yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
