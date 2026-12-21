@@ -703,7 +703,8 @@ fn corrupt_prior_provenance_refuses_replacement() {
     }
 }
 
-/// Exercise both engine generations: older records omitted the census even for drill jobs.
+/// Exercise both engine generations: older records omitted the census even for drill jobs, and
+/// newer ones may list blind and buried via files with their layers.
 #[cfg(target_os = "linux")]
 #[test]
 fn drill_census_is_optional_but_strict_when_present() {
@@ -735,6 +736,17 @@ fn drill_census_is_optional_but_strict_when_present() {
         record["drill_census"] = if drill { census.clone() } else { json!(null) };
         fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
         publish_package_folder(&destination, &old, PackageMode::Replace).unwrap();
+        if drill {
+            // A blind or buried via file's entries name the copper layers it joins.
+            let mut spans = census.clone();
+            let mut entry = census["entries"][0].clone();
+            entry["layers"] = json!([1, 2]);
+            spans["entries"].as_array_mut().unwrap().push(entry);
+            (spans["board_plated_total"], spans["file_plated_total"]) = (json!(2), json!(2));
+            record["drill_census"] = spans;
+            fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+            publish_package_folder(&destination, &old, PackageMode::Replace).unwrap();
+        }
         let mut legacy = serde_json::to_value(old.record()).unwrap();
         legacy.as_object_mut().unwrap().remove("drill_census");
         fs::write(destination.join(MANIFEST), serde_json::to_vec(&legacy).unwrap()).unwrap();
