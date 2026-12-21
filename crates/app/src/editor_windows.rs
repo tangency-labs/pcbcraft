@@ -330,7 +330,7 @@ impl PcbApp {
         if self.home
             || self.project_action_pending()
             || !matches!(self.dialog, Dialog::None)
-            || (IN_BROWSER
+            || (!self.supports_native_windows()
                 && matches!(
                     action,
                     ViewAction::NewWindow

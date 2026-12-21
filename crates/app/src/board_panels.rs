@@ -47,6 +47,18 @@ impl Drawn {
 }
 
 impl PcbApp {
+    /// Let the guest show the ordinary numeric outline properties when a closed outline is selected.
+    pub(super) fn embedded_outline_selected(&self) -> bool {
+        let state = &self.views.active.board;
+        let Some(id) = state.drawing.selected.as_deref() else { return false };
+        let Some(board) = self.session.project().and_then(|project| state.target.and_then(|target| project.board_view(target))) else { return false };
+        board.drawings().iter().any(|drawing| {
+            drawing.id.to_string() == id
+                && drawing.closed
+                && board.layers().iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline)
+        })
+    }
+
     /// Render the same board tree at either end of a dock, preserving its identity and selection.
     pub(super) fn board_browser(&mut self, ui: &Ui, area: Rect, browser_area: Rect) -> Rect {
         let Some(project) = self.session.snapshot() else { return Rect::NOTHING };
@@ -108,6 +120,7 @@ impl PcbApp {
     /// Dock slots keep Layers, Properties, Router Settings, Net Inspector, Comments, Pour Inspector
     /// and Selection filters separate on either edge, so opening one never replaces another.
     pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect, defer_browser: bool) -> Drawn {
+        let embedded = self.embedded_canvas_only();
         self.views.active.board.editing_property = false;
         let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
         let Some(project) = self.session.snapshot() else {
@@ -142,14 +155,15 @@ impl PcbApp {
         } else {
             reserve
         };
+        let show_layers = !embedded && !state.layers_panel_hidden;
         let slots = crate::workspace_panels::areas(
             area,
             if defer_browser { area } else { browser },
             &slot_panels,
             [
-                !state.layers_panel_hidden,
+                show_layers,
                 !state.properties_panel_hidden,
-                self.views.active.filters_open,
+                !embedded && self.views.active.filters_open,
                 state.router_settings_open,
                 self.net_inspector.open,
                 self.comments.open,
@@ -170,7 +184,7 @@ impl PcbApp {
         let width = workspace::panels::card_width(area, false);
         let panel = &mut self.views.active.panels[crate::workspace_panels::LAYERS];
         let toolbar_height = pcbcraft_chrome::board_setup::layer_actions_height(ui.ctx(), width, panel.position());
-        let (layers, collapse, close) = if state.layers_panel_hidden {
+        let (layers, collapse, close) = if !show_layers {
             (Rect::NOTHING, false, false)
         } else {
             panel.show_with_toolbar(

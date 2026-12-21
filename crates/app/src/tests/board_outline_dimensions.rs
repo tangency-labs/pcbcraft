@@ -653,3 +653,33 @@ fn a_rounded_board_keeps_its_size_controls() {
     assert_eq!(drawing(&h), before);
     assert!(h.state().message.as_deref().is_some_and(|message| message.contains("to fit the corners")), "{:?}", h.state().message);
 }
+
+/// The embedded canvas borrows Properties only while the outline is selected. Other dock cards
+/// stay hidden without changing the standalone layout or leaving an unfinished property edit.
+#[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+#[test]
+fn embedded_outline_keeps_only_its_numeric_properties() {
+    let (mut h, id) = selected_outline(&[(0, 0), (40, 0), (40, 30), (0, 30)]);
+    h.state_mut().embedded_example = true;
+    h.state_mut().use_embedded_canvas();
+    h.state_mut().views.active.filters_open = true;
+    h.run();
+    assert_eq!(h.get_by_label("Outline width").value().as_deref(), Some("40 mm"));
+    assert!(h.query_by_label("Move Layers").is_none());
+    assert!(h.query_by_label("Move Selection filters").is_none());
+
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::EDIT_OUTLINE_CORNERS, &json!({"drawing": id, "style": "round", "size_nm": 2 * MM, "expected_revision": revision}));
+    h.run();
+    enter(&mut h, "Outline height", "35");
+    assert_eq!(h.get_by_label("Outline height").value().as_deref(), Some("35 mm"));
+
+    h.state_mut().views.active.board.editing_property = true;
+    h.state_mut().views.active.board.drawing.select(None);
+    h.run();
+    assert!(h.query_by_label("Move Properties").is_none());
+    assert!(!h.state().views.active.board.editing_property);
+    assert!(!h.state().views.active.board.layers_panel_hidden);
+    assert!(h.state().views.active.filters_open);
+}

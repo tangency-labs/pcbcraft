@@ -157,7 +157,7 @@ impl PcbApp {
         let id = match placement {
             Placement::Here => Some(source),
             Placement::Beside => self.views.open_beside(source),
-            Placement::Window if !crate::IN_BROWSER => {
+            Placement::Window if self.supports_native_windows() => {
                 self.views.open_window(source).and_then(|host| self.views.hosts.get(&host).map(|host| host.focused))
             }
             Placement::Window => None,
