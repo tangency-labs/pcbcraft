@@ -514,6 +514,75 @@ impl Project {
         Ok(())
     }
 
+    /// Refuse a turned or mirrored candidate in which a wire that follows a moved pin now lies
+    /// along a wire of another net, or runs over a pin of another net partway along its route.
+    /// Connectivity comes from wire ends, so such an overlap looks joined without being joined,
+    /// and healing would later merge the collinear runs and short the nets. Wires listed in
+    /// `moved` move on purpose with a selection and are left to the user, as are new wires,
+    /// wires whose route did not change and contacts the old route already had. Nets are those of
+    /// `before`, so a bare pin, on no net, never refuses. Only wires whose box reaches a changed
+    /// route are routed.
+    pub(crate) fn check_followed_crossings(&self, before: &Project, moved: &BTreeSet<String>) -> Result<(), CommandError> {
+        let nets = before.connectivity();
+        let ends = MovedEnds::between(before, self);
+        let earlier = |ordinal: u64| before.wires.binary_search_by_key(&ordinal, |wire| wire.ordinal()).ok().map(|index| &before.wires[index]);
+        let overlaps = |path: &[Point], route: &[Point]| path.windows(2).any(|leg| route.windows(2).any(|run| heal::overlap(leg, run).is_some()));
+        let mut pins: Option<Vec<(usize, Terminal, Point)>> = None;
+        for wire in self.wires.iter().filter(|wire| !moved.contains(&wire.id())) {
+            let Some(was) = earlier(wire.ordinal()) else { continue };
+            if !ends.may_reroute(Some(was), wire) {
+                continue;
+            }
+            let path = self.wire_path(wire);
+            let old = before.wire_path(was);
+            let (Some(&start), Some(&end), Some(reach)) = (path.first(), path.last(), bounds(path.iter().copied())) else { continue };
+            if path == old {
+                continue;
+            }
+            let Some(net) = wire.endpoints().into_iter().find_map(|end| nets.net_index_for_endpoint(end)) else { continue };
+            let pins = pins.get_or_insert_with(|| {
+                self.symbols
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, symbol)| symbol.terminals().into_iter().zip(symbol.pins()).map(move |(pin, at)| (index, pin, at)))
+                    .collect()
+            });
+            let crossed = pins.iter().find(|&&(_, pin, at)| {
+                at != start
+                    && at != end
+                    && boxes_meet((at, at), reach)
+                    && path_contains_point(&path, at)
+                    && nets.net_index_for(pin).is_some_and(|other| other != net)
+                    && !(path_contains_point(&old, at) && before.terminal_position(pin) == Some(at))
+            });
+            if let Some(&(index, pin, _)) = crossed {
+                return Err(CommandError::InvalidParams(format!(
+                    "A wire that follows the moved pins would run over pin {} of {}, which is on another net. Reroute the wire first.",
+                    pin.number(),
+                    self.reference(&self.symbols[index])
+                )));
+            }
+            for other in self.wires.iter().filter(|other| other.ordinal() != wire.ordinal()) {
+                let [Some(from), Some(to)] = other.endpoints().map(|end| self.endpoint_position(end)) else { continue };
+                if !boxes_meet(route_bounds(other, from, to), reach) {
+                    continue;
+                }
+                let Some(other_net) = other.endpoints().into_iter().find_map(|end| nets.net_index_for_endpoint(end)) else { continue };
+                if other_net == net {
+                    continue;
+                }
+                let route = wire_path(other, from, to);
+                if overlaps(&path, &route) && !earlier(other.ordinal()).is_some_and(|was| overlaps(&old, &before.wire_path(was))) {
+                    return Err(CommandError::InvalidParams(format!(
+                        "A wire that follows the moved pins would lie along a wire of {}, which is on another net. Reroute the wire first.",
+                        nets.net_name(other_net)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The name of the first contact net label of `net` (by `nets` of `before`) that the old
     /// route of the followed wire `ordinal` passed and its new `path` misses while the label
     /// stayed where it was. A label that another wire or a pin of the same net still touches

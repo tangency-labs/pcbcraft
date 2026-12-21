@@ -897,7 +897,10 @@ The center is snapped so pins and wire corners stay on the grid; symbols
 mirror as above, wires and net labels are reflected, and wires to unselected
 parts stay on their pins. A move, rotation or mirror that would run such a
 following wire through a net label or power symbol of another net is refused
-with a message instead of joining the two nets; reroute that wire first. With a
+with a message instead of joining the two nets; reroute that wire first. A
+rotation or mirror that would lay a following wire along a wire of another net,
+or across a pin of another net, is refused the same way, since healing would
+later join the overlapping wires. With a
 symbol selected, **E** opens its expanded properties and **Delete** removes it.
 Each attached wire stays and ends where the symbol's pin was, still connected at
 its other end, so a replacement can be placed without redrawing the wiring.

@@ -107,11 +107,13 @@ fn odd_sized_groups_keep_their_bounds() {
 }
 
 /// A selection of one symbol gives exactly the documents of Mirror Symbol, attached wires included.
+/// The second resistor is mirrored: both pins of the first are wired along its axis, so swapping
+/// them would lay each wire over the other's pin and is refused.
 #[test]
 fn a_single_symbol_selection_matches_mirror_symbol() {
     for axis in ["horizontal", "vertical"] {
         let mut session = fixture();
-        let symbol = session.project().unwrap().symbols()[0].id();
+        let symbol = session.project().unwrap().symbols()[1].id();
         apply(&mut session, MIRROR_SYMBOL, json!({"symbol":symbol,"axis":axis}));
         let single = encode_documents(session.snapshot().unwrap()).unwrap();
         session.apply("edit.undo", &Value::Null).unwrap();

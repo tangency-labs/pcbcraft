@@ -92,48 +92,65 @@ fn both_axes_compose_with_every_turn_and_restore_on_repeat() {
 }
 
 /// Attached wires follow the reflected terminal positions through the ordinary identity-preserving
-/// edit path for both axes at every supported rotation.
+/// edit path for both axes at every supported rotation. Each wire leaves its pin outward along the
+/// part's axis. With one pin wired, a mirror that swaps the pins draws that wire across the bare
+/// pin and commits. With both pins wired the two routes would lie on top of each other, so a mirror
+/// that moves the pins is refused and changes nothing.
 #[test]
 fn attached_wires_follow_mirrored_pins_without_changing_identities() {
     for turn in 0..4 {
         for axis in [MirrorAxis::Horizontal, MirrorAxis::Vertical] {
-            let mut session = Session::default();
-            session.apply("project.new", &json!({"name": "Mirror wires"})).unwrap();
-            let symbol = resistor(&mut session);
-            let placed = session.snapshot().unwrap();
-            let symbol_view = &placed.symbols()[0];
-            let routes = symbol_view
-                .terminals()
-                .iter()
-                .zip(symbol_view.pins())
-                .enumerate()
-                .map(|(index, (terminal, anchor))| {
-                    let to = Point { x_nm: anchor.x_nm + (index as i64 * 2 - 1) * 12 * GRID_NM, y_nm: anchor.y_nm };
-                    (terminal.inspect(), to)
-                })
-                .collect::<Vec<_>>();
-            for (from, to) in routes {
-                apply(&mut session, DRAW_WIRE, json!({"from":from,"to":to,"bends":[]}));
-            }
-            if turn > 0 {
-                apply(&mut session, MOVE_SYMBOL, json!({"symbol":symbol,"x_nm":0,"y_nm":0,"rotation":turn as u16 * 90}));
-            }
-            let before = session.snapshot().unwrap();
-            apply(&mut session, MIRROR_SYMBOL, json!({"symbol":symbol,"axis":axis.as_str()}));
-            let after = session.snapshot().unwrap();
-            assert!(before.same_connectivity(&after), "{axis:?} at {turn} turns");
-            assert_eq!(
-                before.wires().iter().map(|wire| wire.endpoints()).collect::<Vec<_>>(),
-                after.wires().iter().map(|wire| wire.endpoints()).collect::<Vec<_>>()
-            );
-            let pins = after.symbols()[0].pins();
-            for wire in after.wires() {
-                let path = after.wire_path(wire);
-                for (endpoint, at) in wire.endpoints().into_iter().zip([path.first().copied(), path.last().copied()]) {
-                    if let schematic::WireEndpoint::Terminal(pin) = endpoint {
-                        assert_eq!(at, after.terminal_position(pin), "{axis:?} at {turn} turns");
-                        let index = after.symbols()[0].unit_definition().pin_index(pin.number()).unwrap();
-                        assert_eq!(at, Some(pins[index]), "wire reaches the mirrored pin anchor");
+            for wired in [1, 2] {
+                let mut session = Session::default();
+                session.apply("project.new", &json!({"name": "Mirror wires"})).unwrap();
+                let symbol = resistor(&mut session);
+                if turn > 0 {
+                    apply(&mut session, MOVE_SYMBOL, json!({"symbol":symbol,"x_nm":0,"y_nm":0,"rotation":turn as u16 * 90}));
+                }
+                let placed = session.snapshot().unwrap();
+                let symbol_view = &placed.symbols()[0];
+                // The part sits at the origin, so four times a pin's offset lies 12 grid steps beyond it.
+                let routes = symbol_view
+                    .terminals()
+                    .iter()
+                    .zip(symbol_view.pins())
+                    .take(wired)
+                    .map(|(terminal, anchor)| (terminal.inspect(), Point { x_nm: anchor.x_nm * 4, y_nm: anchor.y_nm * 4 }))
+                    .collect::<Vec<_>>();
+                for (from, to) in routes {
+                    apply(&mut session, DRAW_WIRE, json!({"from":from,"to":to,"bends":[]}));
+                }
+                let before = session.snapshot().unwrap();
+                // Pins lie on the X axis at even turns; a mirror across that axis leaves them in place.
+                let swaps = (axis == MirrorAxis::Horizontal) == (turn % 2 == 0);
+                if swaps && wired == 2 {
+                    let revision = session.revision();
+                    let result = session.apply(MIRROR_SYMBOL, &json!({"symbol":symbol,"axis":axis.as_str(),"expected_revision":revision}));
+                    assert!(
+                        matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains("another net")),
+                        "{axis:?} at {turn} turns: {result:?}"
+                    );
+                    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+                    assert_eq!(session.revision(), revision);
+                    continue;
+                }
+                apply(&mut session, MIRROR_SYMBOL, json!({"symbol":symbol,"axis":axis.as_str()}));
+                let after = session.snapshot().unwrap();
+                assert_eq!(after.symbols()[0].pins() != before.symbols()[0].pins(), swaps, "{axis:?} at {turn} turns");
+                assert!(before.same_connectivity(&after), "{axis:?} at {turn} turns");
+                assert_eq!(
+                    before.wires().iter().map(|wire| wire.endpoints()).collect::<Vec<_>>(),
+                    after.wires().iter().map(|wire| wire.endpoints()).collect::<Vec<_>>()
+                );
+                let pins = after.symbols()[0].pins();
+                for wire in after.wires() {
+                    let path = after.wire_path(wire);
+                    for (endpoint, at) in wire.endpoints().into_iter().zip([path.first().copied(), path.last().copied()]) {
+                        if let schematic::WireEndpoint::Terminal(pin) = endpoint {
+                            assert_eq!(at, after.terminal_position(pin), "{axis:?} at {turn} turns");
+                            let index = after.symbols()[0].unit_definition().pin_index(pin.number()).unwrap();
+                            assert_eq!(at, Some(pins[index]), "wire reaches the mirrored pin anchor");
+                        }
                     }
                 }
             }
@@ -539,4 +556,31 @@ fn turning_an_example_led_keeps_its_anode_label() {
     assert!(nets.net_index_for_endpoint(label_end).is_some());
     assert_eq!(nets.net_index_for_endpoint(label_end), nets.net_index_for_endpoint(anode));
     assert_eq!(before.inspect_schematic()["netlist"], after.inspect_schematic()["netlist"]);
+}
+
+/// The reported case in the bundled two-LED example: mirroring D1 top to bottom swaps its pins
+/// along the wires from R1 and to the COL_A junction. The anode wire would then run over the
+/// cathode, and the two nets' wires would lie on top of each other until healing joined them, so
+/// the mirror is refused, also as a group mirror, and leaves revision, snapshot and history.
+#[test]
+fn mirroring_an_example_led_across_its_wires_is_refused() {
+    for command in [MIRROR_SYMBOL, MIRROR_ITEMS] {
+        let mut session = Session::default();
+        session.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../examples/dual-led.pc")).unwrap().project);
+        let before = session.snapshot().unwrap();
+        let led = before.symbols().iter().find(|symbol| before.reference(symbol) == "D1").unwrap().id();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let mut params = if command == MIRROR_SYMBOL { json!({"symbol":led}) } else { json!({"items":{"symbols":[led],"wires":[]}}) };
+        params["axis"] = json!("vertical");
+        params["expected_revision"] = json!(revision);
+        let result = session.apply(command, &params);
+        assert!(
+            matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains("another net") && message.contains("Reroute the wire first")),
+            "{command}: {result:?}"
+        );
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()), "{command}");
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+    }
 }
