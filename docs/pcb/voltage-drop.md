@@ -13,7 +13,9 @@ never presented as authored intent.
 
 Enter **Source (V)** in Layout or pass `"source_voltage": {"value":"5","unit":"V"}`
 for a signed DC supply. Leave it blank to use the addressed net's authored DC
-working voltage, relative to its authored reference. A peak AC value or a class
+working voltage, relative to its authored reference. If the declaration needs
+review (for example, the net split or its reference was removed), the trial
+reports drops only unless you enter a supply. A peak AC value or a class
 requirement is not a DC supply. The report's `source_voltage.provenance` is
 `request` for an override or `net_intent` for the fallback. With neither, the
 report omits both `source_voltage` and the pin voltages.

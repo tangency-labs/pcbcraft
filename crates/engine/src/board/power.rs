@@ -491,10 +491,7 @@ impl Session {
         let supply = if params.get("source_voltage").is_some() {
             Some((quantity_value(params, "source_voltage", Quantity::Voltage)?, "request"))
         } else {
-            persistent
-                .and_then(|id| project.net_registry.record(id))
-                .and_then(|record| record.authored_intent.dc_volts())
-                .map(|volts| (volts, "net_intent"))
+            persistent.and_then(|id| project.net_dc_volts(id)).map(|volts| (volts, "net_intent"))
         };
         let rise_k = quantity_value(params, "temperature_rise", Quantity::Temperature)?;
         if rise_k <= 0. {
