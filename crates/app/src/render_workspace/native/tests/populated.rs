@@ -971,3 +971,25 @@ fn check_embedded_colors(id: &str) {
         assert!(mesh.scene.palette.entries().contains(&[r, g, b, 255]));
     }
 }
+
+/// With components hidden, an SCL pad on Sensor Node resolves the same board net as Net Inspector.
+#[test]
+fn exposed_sensor_pad_probes_scl() {
+    let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
+    let board = project.boards().next().unwrap();
+    let pad = board
+        .footprints()
+        .filter(|fp| !fp.bottom)
+        .flat_map(|fp| fp.pads)
+        .find(|pad| !pad.through_hole && pad.net_membership.and_then(|id| board.net_membership_name(id)).as_deref() == Some("SCL"))
+        .expect("Sensor Node has a top-side pad on SCL");
+    let net = pad.net_membership.unwrap();
+    let stock = Bounds { min: Vec3::new(-100., -100., -0.8), max: Vec3::new(100., 100., 0.8) };
+    let origin = Vec3::new(pad.center.x_nm as f64 * 1e-6, -(pad.center.y_nm as f64) * 1e-6, 50.);
+    let ids = board.footprint_ids().collect();
+    for pass in [pick::CopperPass::Raster, pick::CopperPass::Traced] {
+        let faces = pick::pad_faces(board, &stock, pass, u128::MAX, Visibility::ALL, &Default::default(), &ids);
+        let hit = pick::nearest(origin, -Vec3::Z, None, &faces, Some(&stock), &Default::default());
+        assert_eq!(hit.and_then(|(_, membership)| membership), Some(net));
+    }
+}
