@@ -452,8 +452,8 @@ fn a_placement_without_a_definition_is_listed() {
 /// refused even when it is the only Board Outline drawing and nothing else can meet it.
 #[test]
 fn a_self_crossing_outline_is_refused() {
-    let bow_tie = [(0, 0), (40, 30), (40, 0), (0, 20)];
-    let lopsided_bow_tie = [(0, 0), (40, 30), (40, 0), (0, 30)];
+    let lopsided_bow_tie = [(0, 0), (40, 30), (40, 0), (0, 20)];
+    let bow_tie = [(0, 0), (40, 30), (40, 0), (0, 30)];
     let corner_on_an_edge = [(0, 0), (40, 0), (40, 30), (20, 0), (0, 30)];
     for corners in [&bow_tie[..], &lopsided_bow_tie[..], &corner_on_an_edge[..]] {
         let mut s = Session::default();
@@ -482,4 +482,78 @@ fn a_curved_self_crossing_outline_is_refused() {
     apply(&mut s, ADD_DRAWING, json!({"layer":layer,"points":points,"arcs":arcs,"closed":true}));
     let error = s.execute(EXPORT_IDF, &json!({})).unwrap_err();
     assert!(error.to_string().contains("curved"), "{error}");
+}
+
+/// The findings of one kind in an export report.
+fn findings_of<'a>(report: &'a Value, kind: &str) -> Vec<&'a Value> {
+    report["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == kind).collect()
+}
+
+/// An IDF drilled hole goes through the whole board, so a blind or buried via is left out and
+/// counted in a finding, while a through via is still written.
+#[test]
+fn a_blind_via_is_listed_not_written_as_a_through_hole() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    finished_thickness(&mut s);
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let outline = json!([{"x_nm":0,"y_nm":0},{"x_nm":20*MM,"y_nm":0},{"x_nm":20*MM,"y_nm":20*MM},{"x_nm":0,"y_nm":20*MM}]);
+    apply(&mut s, ADD_DRAWING, json!({"layer":layer,"points":outline,"closed":true}));
+    let stack = crate::board::track::copper_stack(s.project().unwrap());
+    apply(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":5*MM,"y_nm":5*MM}}));
+    apply(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":10*MM,"y_nm":5*MM},"span":{"start":stack[0],"end":stack[1]}}));
+    let report = export(&mut s);
+    let emn = file(&report, ".emn");
+    let holes = section(&emn, ".DRILLED_HOLES");
+    assert_eq!(holes.iter().filter(|line| line.ends_with("PTH BOARD VIA ECAD")).count(), 1, "{holes:#?}");
+    assert!(holes.iter().any(|line| line.contains(" 5.0 -5.0 PTH BOARD VIA")), "{holes:#?}");
+    assert_eq!(report["counts"]["holes"], json!(1));
+    let listed = findings_of(&report, "partial_via");
+    assert_eq!(listed.len(), 1, "{report:#}");
+    assert_eq!(listed[0]["count"], json!(1));
+}
+
+/// A counterbore or countersink has no IDF record: the pilot hole is still written and the
+/// recess is counted in a finding.
+#[test]
+fn hole_machining_is_reported_and_the_pilot_hole_is_kept() {
+    let mut s = board();
+    let mut recessed = definition("recessed", None, true);
+    recessed.non_plated_holes[0].machining = vec![crate::board::post_machining::Operation::Counterbore {
+        side: crate::board::user_artwork::LocalSide::Mounting,
+        diameter_nm: 2 * MM,
+        depth_nm: MM / 2,
+    }];
+    recessed.validate().unwrap();
+    add_part(&mut s, &recessed, (30, 35, 0, false));
+    let report = export(&mut s);
+    let part = view(&s).footprints().last().unwrap();
+    let emn = file(&report, ".emn");
+    let holes = section(&emn, ".DRILLED_HOLES");
+    assert!(holes.contains(&format!("1.0 30.0 -38.0 NPTH {} MTG ECAD", part.reference).as_str()), "{holes:#?}");
+    let listed = findings_of(&report, "hole_machining");
+    assert_eq!(listed.len(), 1, "{report:#}");
+    assert_eq!(listed[0]["count"], json!(1));
+}
+
+/// An IDF keepout has no net exception: the route and via keepouts of an area that lets a pad's
+/// net through are still written for every net, and the lost exception is counted in a finding.
+#[test]
+fn a_pad_net_exception_of_a_keepout_is_reported() {
+    let mut s = board();
+    assert!(findings_of(&export(&mut s), "keepout_net_exception").is_empty());
+    let mut excepted = definition("excepted", None, true);
+    excepted.rule_areas[0].allow_pad_nets = vec!["1".into()];
+    excepted.format = crate::board::definition::PAD_NET_AREA_FORMAT.into();
+    excepted.validate().unwrap();
+    add_part(&mut s, &excepted, (30, 35, 0, false));
+    let report = export(&mut s);
+    let emn = file(&report, ".emn");
+    assert_eq!(sections(&emn, ".ROUTE_KEEPOUT").len(), 2, "{emn}");
+    assert_eq!(sections(&emn, ".VIA_KEEPOUT").len(), 2, "{emn}");
+    let listed = findings_of(&report, "keepout_net_exception");
+    assert_eq!(listed.len(), 1, "{report:#}");
+    // One for the route keepout and one for the via keepout; the placement keepout has no net.
+    assert_eq!(listed[0]["count"], json!(2));
 }

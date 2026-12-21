@@ -248,6 +248,10 @@ impl Exception {
         matches!(nets, [net] if self.nets.contains(net))
     }
 
+    /// Whether the area names pads whose nets may enter.
+    pub fn names_pads(&self) -> bool {
+        self.text.is_some()
+    }
     /// The memberships that may enter.
     pub fn nets(&self) -> &BTreeSet<usize> {
         &self.nets

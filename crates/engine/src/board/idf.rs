@@ -275,11 +275,18 @@ impl BoardView<'_> {
             let at = frame.to_output(at);
             let _ = writeln!(holes, "{} {} {} {plating} {owner} {kind} ECAD", mm(diameter), mm(at.x_nm), mm(at.y_nm));
         };
-        let mut hole_count = self.vias().len();
+        // An IDF drilled hole goes through the whole board: a via with a span is not one.
+        let (mut hole_count, mut partial_vias) = (0, 0);
         for via in self.vias() {
-            hole(via.drill_nm, via.at, "PTH", "BOARD", "VIA");
+            if via.span.is_some() {
+                partial_vias += 1;
+            } else {
+                hole(via.drill_nm, via.at, "PTH", "BOARD", "VIA");
+                hole_count += 1;
+            }
         }
-        let mut slots = 0;
+        left_out(&mut findings, "partial_via", partial_vias, "blind or buried vias, which IDF drilled holes cannot describe");
+        let (mut slots, mut machining) = (0, 0);
         for footprint in &footprints {
             let owner = refdes(&footprint.reference);
             for pad in &footprint.pads {
@@ -292,17 +299,21 @@ impl BoardView<'_> {
             for npth in &footprint.non_plated_holes {
                 hole(npth.diameter_nm, npth.center, "NPTH", &owner, "MTG");
                 hole_count += 1;
+                machining += npth.machining.len();
             }
+            // Placed pads do not carry their machining; the definition does.
+            machining += self.footprint_definition(&footprint.id).map_or(0, |definition| definition.pads.iter().map(|pad| pad.machining.len()).sum());
             slots += footprint.mechanical_slots.len();
         }
         left_out(&mut findings, "slot", slots, "plated or mechanical slots, which IDF drilled holes cannot describe");
+        left_out(&mut findings, "hole_machining", machining, "counterbores or countersinks; their pilot holes are written");
         let _ = write!(emn, ".DRILLED_HOLES\n{holes}.END_DRILLED_HOLES\n");
 
         let order = super::padstack::copper_order(setup);
         let (top, bottom) = (order.first().copied(), order.last().copied());
         let wanted = [Restriction::Tracks, Restriction::Vias, Restriction::Footprints];
         let areas = super::footprint_rule_area::placed(self, |area| area.disallow.iter().any(|rule| wanted.contains(rule)))?;
-        let (mut keepouts, mut with_openings, mut unsided) = (0, 0, 0);
+        let (mut keepouts, mut with_openings, mut unsided, mut net_exceptions) = (0, 0, 0, 0);
         for placed in &areas {
             let area = &placed.area;
             if !area.holes.is_empty() {
@@ -353,10 +364,18 @@ impl BoardView<'_> {
                 write_loop(&mut emn, 0, &ring, true);
                 let _ = writeln!(emn, ".END_{section}");
                 keepouts += 1;
+                // A footprint restriction has no net; a route or via keepout loses the exception.
+                net_exceptions += usize::from(*rule != Restriction::Footprints && placed.exception.names_pads());
             }
         }
         left_out(&mut findings, "keepout_opening", with_openings, "footprint rule areas with openings");
         left_out(&mut findings, "keepout_layers", unsided, "keepouts on copper layers IDF cannot name");
+        left_out(
+            &mut findings,
+            "keepout_net_exception",
+            net_exceptions,
+            "route or via keepouts whose pad-net exception IDF cannot carry; they are written for every net",
+        );
         let unsupported = footprints
             .iter()
             .filter_map(|footprint| self.footprint_definition(&footprint.id))
