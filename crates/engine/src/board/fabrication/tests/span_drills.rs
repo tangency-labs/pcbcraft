@@ -117,6 +117,20 @@ fn via_protection_reads_a_layer_pair_file_only_under_its_own_name() {
     assert!(error.contains("Via protection schedule references a via absent"), "{error}");
 }
 
+/// A default package always holds the through drill file, so a blind or buried via file does not
+/// stand in for a missing one in the package review.
+#[test]
+fn a_layer_pair_file_does_not_stand_in_for_the_through_drill_file() {
+    let s = span_board();
+    let files = s.export_fabrication(&json!({})).unwrap();
+    let complete = review::Package::read(&zip(&files).unwrap()).unwrap();
+    assert!(!complete.findings.contains(&review::Finding::MissingPlatedDrill), "{:#?}", complete.findings);
+    let without: Vec<_> = files.into_iter().filter(|file| !file.name.ends_with("-PTH.drl")).collect();
+    let package = review::Package::read(&zip(&without).unwrap()).unwrap();
+    assert!(package.layers.iter().any(|layer| layer.drilled.is_some()));
+    assert!(package.findings.contains(&review::Finding::MissingPlatedDrill), "{:#?}", package.findings);
+}
+
 /// IPC-2581 writes one drill layer through the board, so it still stops at a blind or buried via.
 #[test]
 fn ipc_2581_still_refuses_blind_and_buried_vias() {

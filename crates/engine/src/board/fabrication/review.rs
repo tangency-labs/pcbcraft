@@ -409,6 +409,8 @@ fn read_via_protection(text: &str, budget: &mut usize) -> Result<BTreeSet<(i64, 
 }
 
 /// Check the presence of essential layers and closure of exported outline centerlines.
+/// The plated drill layer must be the through file: a blind or buried via file does not stand
+/// in for it, since a default package always holds one.
 /// Coincident strokes contribute only one edge, independent of plot direction.
 fn preflight(layers: &[Layer], selected_outputs: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -417,7 +419,7 @@ fn preflight(layers: &[Layer], selected_outputs: bool) -> Vec<Finding> {
         (LayerRole::BottomCopper, Finding::MissingBottomCopper),
         (LayerRole::PlatedDrill, Finding::MissingPlatedDrill),
     ] {
-        if !selected_outputs && !layers.iter().any(|layer| layer.role == role) {
+        if !selected_outputs && !layers.iter().any(|layer| layer.role == role && layer.drilled.is_none()) {
             findings.push(finding);
         }
     }
