@@ -576,6 +576,14 @@ export interface CommandSignatures {
     "dry_run"?: boolean;
     "expected_revision": number;
     "intent": {
+      "allowed_temperature_rise"?: ({
+        "unit": "K";
+        "value": string;
+      } | null);
+      "maximum_continuous_current"?: ({
+        "unit": "A";
+        "value": string;
+      } | null);
       "working_voltage"?: ({
         "basis": ("dc" | "peak_ac");
         "magnitude": {
@@ -5711,6 +5719,7 @@ export interface CommandSignatures {
     "resolve"?: {
       "board": string;
       "kind": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
+      "layer"?: string;
       "mode": ("live" | "full");
       "net"?: string;
     };
