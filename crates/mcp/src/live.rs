@@ -1760,7 +1760,7 @@ mod reply_size_tests {
     fn test_point_plot_reply_limit_includes_the_envelope() {
         use pcbcraft_engine::{
             ASSIGN_FOOTPRINT, EXPORT_TEST_POINT_PLOT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_TEST_POINT,
-            board::{definition::basic_components, update::INITIALIZE_BASELINE},
+            board::update::INITIALIZE_BASELINE,
         };
 
         let mut editor = TestEditor(Session::default());
@@ -1778,15 +1778,21 @@ mod reply_size_tests {
             (format!("component-{}", symbol.component_id()), project.terminal_position(symbol.terminals()[0]).unwrap())
         };
         apply(&mut editor.0, pcbcraft_engine::net_labels::ADD, json!({"name":"TP1","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
-        let definition = basic_components("resistor-0402").unwrap();
+        let package = editor.0.inspect()["footprint_catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|package| package["id"] == "resistor-0402")
+            .unwrap()
+            .clone();
         apply(
             &mut editor.0,
             ASSIGN_FOOTPRINT,
             json!({
                 "component":component,
-                "library":definition.library,
-                "definition":definition.id,
-                "definition_revision":definition.revision,
+                "library":package["library"],
+                "definition":package["id"],
+                "definition_revision":package["revision"],
                 "mapping":{"1":"2","2":"1"}
             }),
         );
