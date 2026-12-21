@@ -424,7 +424,17 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::CopyLayout(_)),
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout, set_outline]).collect();
+        let decoupling = RibbonTool {
+            icon: ToolIcon::Align,
+            label: "Decoupling…",
+            description: "Tie selected capacitors to the supply pins they serve and set how near they must be",
+            shortcut: "",
+            enabled: enabled && !editing && self.can_tie_capacitors(),
+            active: matches!(self.dialog, Dialog::Decoupling(_)),
+            menu_check: None,
+        };
+        let menu: Vec<_> =
+            [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout, set_outline, decoupling]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -438,6 +448,7 @@ impl PcbApp {
             Some(index) if index == 8 + ALIGNMENTS.len() => self.tidy_reference_text(),
             Some(index) if index == 9 + ALIGNMENTS.len() => self.begin_copy_layout(),
             Some(index) if index == 10 + ALIGNMENTS.len() => self.set_outline_from_selection(),
+            Some(index) if index == 11 + ALIGNMENTS.len() => self.begin_decoupling(),
             _ => {}
         }
     }
@@ -629,7 +640,7 @@ impl PcbApp {
         let state = &mut view.board;
         let panel = &mut view.panels[crate::workspace_panels::ROUTER];
         let width = workspace::panels::card_width(area, false);
-        if panel.position() == Position::Floating && panel.saved_state().at.is_none() {
+        if !panel.is_dragging() && panel.position() == Position::Floating && panel.saved_state().at.is_none() {
             panel.set_position(Position::Floating, Some([(area.width() - width) / 2.0, 20.0]));
         }
         let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
@@ -637,83 +648,88 @@ impl PcbApp {
         let (mut mode, mut merge) = (original, original_merge);
         let mut drag_mode = state.tracks.drag_policy;
         let mut close = false;
-        let (rect, toggle) = panel.show(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
-            ui.add_enabled_ui(enabled && !state.tracks.committing(), |ui| {
-                let toggle = settings::checkbox(ui, "Follow circles with Alt", "Follow circles with Alt", &mut state.tracks.auto_follow_circle);
-                pcbcraft_chrome::automation::publish(ui, &toggle, "router:auto_follow_circle");
-            });
-            if state.tracks.radius.active {
-                ui.add_enabled_ui(enabled && !state.tracks.committing(), |ui| state.tracks.radius.controls(ui, unit));
-                if controls::named_button(ui, true, "Close", if state.tracks.radius.guided { "router:guide:close" } else { "router:radius:close" })
+        let (rect, toggle, header_close) =
+            panel.show_dismissible(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
+                ui.add_enabled_ui(enabled && !state.tracks.committing(), |ui| {
+                    let toggle = settings::checkbox(ui, "Follow circles with Alt", "Follow circles with Alt", &mut state.tracks.auto_follow_circle);
+                    pcbcraft_chrome::automation::publish(ui, &toggle, "router:auto_follow_circle");
+                });
+                if state.tracks.radius.active {
+                    ui.add_enabled_ui(enabled && !state.tracks.committing(), |ui| state.tracks.radius.controls(ui, unit));
+                    if controls::named_button(
+                        ui,
+                        true,
+                        "Close",
+                        if state.tracks.radius.guided { "router:guide:close" } else { "router:radius:close" },
+                    )
                     .clicked()
-                {
-                    close = true;
-                }
-                return;
-            }
-            ui.add_enabled_ui(enabled && !state.editing_footprint() && !state.tracks.committing(), |ui| {
-                let label = "Track corners";
-                ui.label(label);
-                menu::named_choice(
-                    ui,
-                    label,
-                    &mut state.tracks.corners,
-                    &[(Posture::Diagonal, "diagonal", "45°"), (Posture::Orthogonal, "orthogonal", "90°")],
-                    "router:corners",
-                );
-            });
-            ui.add_enabled_ui(available, |ui| {
-                let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
-                let routing_label = "Routing new tracks";
-                ui.label(routing_label);
-                if menu::named_choice(
-                    ui,
-                    routing_label,
-                    &mut policy,
-                    &[
-                        (Mode::Walkaround, "walkaround", "Walkaround"),
-                        (Mode::Shove, "shove", "Shove"),
-                        (Mode::Highlight, "highlight", "Highlight collisions"),
-                    ],
-                    "router:new_track_policy",
-                ) {
-                    mode = policy;
-                }
-                if policy == Mode::Shove {
-                    let mut vias = mode == Mode::ShoveVias;
-                    let via_toggle = settings::checkbox(ui, "Shove through vias", "Shove through vias", &mut vias);
-                    pcbcraft_chrome::automation::publish(ui, &via_toggle, "router:new_tracks:shove_through_vias");
-                    if via_toggle.changed() {
-                        mode = if vias { Mode::ShoveVias } else { Mode::Shove };
+                    {
+                        close = true;
                     }
-                    let merge_toggle = settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
-                    pcbcraft_chrome::automation::publish(ui, &merge_toggle, "router:new_tracks:merge_same_net");
+                    return;
                 }
-                ui.separator();
-                let drag_label = "Dragging existing tracks";
-                ui.label(drag_label);
-                menu::named_choice(
-                    ui,
-                    drag_label,
-                    &mut drag_mode,
-                    &[
-                        (DragPolicy::Route(Mode::Highlight), "highlight", "Highlight collisions"),
-                        (DragPolicy::Free, "free", "Free drag"),
-                        (DragPolicy::Stop, "stop_at_clearance", "Stop at clearance"),
-                        (DragPolicy::Route(Mode::Shove), "shove", "Shove"),
-                        (DragPolicy::Route(Mode::ShoveVias), "shove_vias", "Shove through vias"),
-                        (DragPolicy::Route(Mode::Walkaround), "walkaround", "Walkaround"),
-                    ],
-                    "router:track_drag_policy",
-                );
-            })
-            .response
-            .on_disabled_hover_text("Finish or cancel the current edit to change router policy.");
-            let dismiss = controls::button(ui, "Close");
-            dismiss.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Close Router Settings"));
-            pcbcraft_chrome::automation::publish(ui, &dismiss, "router:close");
-            close = dismiss.clicked();
-        });
+                ui.add_enabled_ui(enabled && !state.editing_footprint() && !state.tracks.committing(), |ui| {
+                    let label = "Track corners";
+                    ui.label(label);
+                    menu::named_choice(
+                        ui,
+                        label,
+                        &mut state.tracks.corners,
+                        &[(Posture::Diagonal, "diagonal", "45°"), (Posture::Orthogonal, "orthogonal", "90°")],
+                        "router:corners",
+                    );
+                });
+                ui.add_enabled_ui(available, |ui| {
+                    let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
+                    let routing_label = "Routing new tracks";
+                    ui.label(routing_label);
+                    if menu::named_choice(
+                        ui,
+                        routing_label,
+                        &mut policy,
+                        &[
+                            (Mode::Walkaround, "walkaround", "Walkaround"),
+                            (Mode::Shove, "shove", "Shove"),
+                            (Mode::Highlight, "highlight", "Highlight collisions"),
+                        ],
+                        "router:new_track_policy",
+                    ) {
+                        mode = policy;
+                    }
+                    if policy == Mode::Shove {
+                        let mut vias = mode == Mode::ShoveVias;
+                        let via_toggle = settings::checkbox(ui, "Shove through vias", "Shove through vias", &mut vias);
+                        pcbcraft_chrome::automation::publish(ui, &via_toggle, "router:new_tracks:shove_through_vias");
+                        if via_toggle.changed() {
+                            mode = if vias { Mode::ShoveVias } else { Mode::Shove };
+                        }
+                        let merge_toggle = settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
+                        pcbcraft_chrome::automation::publish(ui, &merge_toggle, "router:new_tracks:merge_same_net");
+                    }
+                    ui.separator();
+                    let drag_label = "Dragging existing tracks";
+                    ui.label(drag_label);
+                    menu::named_choice(
+                        ui,
+                        drag_label,
+                        &mut drag_mode,
+                        &[
+                            (DragPolicy::Route(Mode::Highlight), "highlight", "Highlight collisions"),
+                            (DragPolicy::Free, "free", "Free drag"),
+                            (DragPolicy::Stop, "stop_at_clearance", "Stop at clearance"),
+                            (DragPolicy::Route(Mode::Shove), "shove", "Shove"),
+                            (DragPolicy::Route(Mode::ShoveVias), "shove_vias", "Shove through vias"),
+                            (DragPolicy::Route(Mode::Walkaround), "walkaround", "Walkaround"),
+                        ],
+                        "router:track_drag_policy",
+                    );
+                })
+                .response
+                .on_disabled_hover_text("Finish or cancel the current edit to change router policy.");
+                let dismiss = controls::button(ui, "Close");
+                pcbcraft_chrome::automation::publish(ui, &dismiss, "router:close");
+                close = dismiss.clicked();
+            });
         if available {
             if mode != original {
                 state.tracks.select_mode(mode);
@@ -724,7 +740,7 @@ impl PcbApp {
             state.tracks.drag_policy = drag_mode;
         }
         state.router_settings_collapsed ^= toggle;
-        if close {
+        if close || header_close {
             state.router_settings_open = false;
             panel.cancel_drag();
         }
@@ -1575,6 +1591,10 @@ impl PcbApp {
                 Dialog::TestPoints(edit) if edit.view == id => Some(edit),
                 _ => None,
             },
+            fanout: match &self.dialog {
+                Dialog::Fanout(edit) if source == Some(edit.source) && edit.current(&self.session) => Some(edit),
+                _ => None,
+            },
             straighten: match &self.dialog {
                 // A proposal made from an earlier project snapshot is not drawn.
                 Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {
@@ -1615,6 +1635,7 @@ impl PcbApp {
                         &self.keymap,
                         Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
                         outline_preview.as_ref(),
+                        self.preferences.hatch_unconfirmed_previews,
                     )
                 })
             })
@@ -1641,7 +1662,8 @@ impl PcbApp {
         {
             self.message = None;
         }
-        if (pick.properties.is_some()
+        if (pick.fanout.is_some()
+            || pick.properties.is_some()
             || pick.library_footprint.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()
@@ -1659,7 +1681,8 @@ impl PcbApp {
             || pick.placement.is_some())
             && (enabled
                 || owner_enabled
-                    && (pick.properties.is_some()
+                    && (pick.fanout.is_some()
+                        || pick.properties.is_some()
                         || pick.library_footprint.is_some()
                         || pick.clipboard.is_some()
                         || pick.track_edit.is_some()
@@ -1674,6 +1697,10 @@ impl PcbApp {
             }
             if let Some(request) = pick.outline_corners {
                 self.begin_outline_corners(request);
+                self.repaint_editors(ui.ctx());
+            }
+            if let Some(params) = pick.fanout {
+                self.begin_fanout(params);
                 self.repaint_editors(ui.ctx());
             }
             if let Some(target) = pick.properties {

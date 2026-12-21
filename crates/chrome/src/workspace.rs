@@ -12,6 +12,7 @@ use crate::{Tokens, fonts, menu::CheckKind};
 pub mod catalog;
 mod fitting;
 pub mod panels;
+mod placement;
 
 pub use fitting::MORE_TARGET as RIBBON_MORE_TARGET;
 
@@ -1456,9 +1457,9 @@ pub(crate) fn paint_menu_glyph(p: &egui::Painter, icon: ToolIcon, center: Pos2, 
 /// Browser rectangle is not finite. The sheet count sits at the right, as in PCBcraft Next.
 /// Paint after the canvas so the text overlays it without reserving space or taking input.
 /// `backing` is the canvas colour the text sits on; see [`canvas_heading`].
-pub fn sheet_heading(p: &egui::Painter, canvas: Rect, browser: Rect, title: &str, count: &str, backing: Color32) {
+pub fn sheet_heading(p: &egui::Painter, canvas: Rect, left: Rect, right: Rect, title: &str, count: &str, backing: Color32) {
     let t = Tokens::get();
-    canvas_heading(p, canvas, browser, Rect::NOTHING, title, count, [t.text, t.text_dim], Some(backing));
+    canvas_heading(p, canvas, left, right, title, count, [t.text, t.text_dim], Some(backing));
 }
 
 /// A full-width notice strip above an editor canvas, saying what the open document is and
@@ -1499,11 +1500,11 @@ pub fn canvas_heading(
     backing: Option<Color32>,
 ) {
     let t = Tokens::get();
-    let left = if left_panel.is_finite() { left_panel.right() + FLOATING_GAP } else { canvas.left() + FLOATING_GAP };
-    let right = if right_panel.is_finite() { right_panel.left() - FLOATING_GAP } else { canvas.right() - FLOATING_GAP };
     // Centre on the Browser header, which sits at the edge gap of the current Panel style.
     let inset = if PanelStyle::compact(p.ctx()) { f32::from(COMPACT_MARGIN.top) } else { FLOATING_MARGIN };
     let y = canvas.top() + edge_gap(p.ctx()) + FLOATING_HEADER / 2.0 + inset;
+    let left = if left_panel.y_range().contains(y) { left_panel.right() + FLOATING_GAP } else { canvas.left() + FLOATING_GAP };
+    let right = if right_panel.y_range().contains(y) { right_panel.left() - FLOATING_GAP } else { canvas.right() - FLOATING_GAP };
     let count_galley = p.layout_no_wrap(count.to_owned(), FontId::proportional(t.font_body), ink[1]);
     let count_width = count_galley.size().x;
     let width = (right - count_width - t.space_24 - left).max(0.0);
@@ -1567,17 +1568,17 @@ fn docked_card(ui: &mut Ui, panel: Panel, title: &str, bottom_clearance: f32, cl
 /// canvas and below popups, so it takes its own clicks and wheel input. Returns the card's
 /// rectangle and whether the header was clicked, which should toggle `collapsed`. Inherits
 /// the host's enabled state, including when a project dialog lives in another native window.
-pub fn named_floating_card(ui: &Ui, id: egui::Id, title: &str, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
+pub fn named_floating_card(
+    ui: &Ui,
+    id: egui::Id,
+    title: &str,
+    area: Rect,
+    collapsed: bool,
+    header: &str,
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, bool, bool) {
     let width = (area.width() * 0.4).min(260.0);
-    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), false, add)
-}
-
-/// Float the project Browser like [`named_floating_card`], with the shared panel header: the
-/// toolkit grip and a semibold title, and the toolkit disclosure at the right, which alone folds
-/// the card and is published as `header`. The card stays anchored; the grip marks the title.
-pub fn browser_card(ui: &Ui, id: egui::Id, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
-    let width = (area.width() * 0.4).min(260.0);
-    floating_card_body(ui, id, "Browser", area, collapsed, false, width, Some(header), true, add)
+    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), None, add)
 }
 
 /// Render a floating card with an explicit host identity, allowing independent native windows.
@@ -1628,7 +1629,8 @@ pub fn floating_card_width(
     width: f32,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
-    floating_card_body(ui, id, title, area, collapsed, right, width, None, false, add)
+    let (rect, toggle, _) = floating_card_body(ui, id, title, area, collapsed, right, width, None, None, add);
+    (rect, toggle)
 }
 
 /// Anchor a sized workspace card with a named collapse/expand action in either orientation.
@@ -1643,12 +1645,26 @@ pub fn named_floating_card_width(
     width: f32,
     header: &str,
     add: impl FnOnce(&mut Ui),
-) -> (Rect, bool) {
-    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), false, add)
+) -> (Rect, bool, bool) {
+    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), None, add)
 }
 
-/// Share the layout and collapse response between ordinary and named floating cards. A
-/// `panel_header` card uses [`panel_card_header`] instead of the clickable title bar.
+/// Right-anchored card with a separate options trigger beside the fold control.
+pub(crate) fn floating_card_menu(
+    ui: &Ui,
+    id: egui::Id,
+    title: &str,
+    area: Rect,
+    collapsed: bool,
+    mut menu: impl FnMut(&mut Ui),
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, bool) {
+    let width = (area.width() * 0.4).min(260.);
+    let (rect, toggle, _) = floating_card_body(ui, id, title, area, collapsed, true, width, None, Some(&mut menu), add);
+    (rect, toggle)
+}
+
+/// Share the layout and collapse response between ordinary and named floating cards.
 #[allow(clippy::too_many_arguments)]
 fn floating_card_body(
     ui: &Ui,
@@ -1659,15 +1675,15 @@ fn floating_card_body(
     right: bool,
     width: f32,
     header: Option<&str>,
-    panel_header: bool,
+    menu: Option<&mut dyn FnMut(&mut Ui)>,
     add: impl FnOnce(&mut Ui),
-) -> (Rect, bool) {
+) -> (Rect, bool, bool) {
     let t = Tokens::get();
     let compact = PanelStyle::compact(ui.ctx());
     let gap = edge_gap(ui.ctx());
     let width = width.min((area.width() - 2.0 * gap).max(1.0));
     if area.height() < panel_min_height(compact) {
-        return (Rect::NOTHING, false);
+        return (Rect::NOTHING, false, false);
     }
     let height = area.height() - 2.0 * gap;
     // These cards are always anchored to an edge, so they follow the published Panel style.
@@ -1686,7 +1702,23 @@ fn floating_card_body(
             let card = frame.show(ui, |ui| {
                 ui.set_width(width - margins.x);
                 ui.spacing_mut().item_spacing.y = t.space_2;
-                let response = if panel_header { panel_card_header(ui, title, collapsed) } else { card_header(ui, title, collapsed) };
+                let (id, mut rect) = ui.allocate_space(vec2(ui.available_width(), FLOATING_HEADER));
+                let close = if header.is_some() {
+                    let button = Rect::from_min_max(pos2((rect.right() - FLOATING_HEADER).max(rect.left()), rect.top()), rect.max);
+                    rect.max.x = button.left();
+                    panel_close(ui, title, button)
+                } else {
+                    false
+                };
+                if let Some(menu) = menu {
+                    let button = Rect::from_min_max(pos2((rect.right() - FLOATING_HEADER).max(rect.left()), rect.top()), rect.max);
+                    rect.max.x = button.left();
+                    let label = format!("{title} options");
+                    let more = solidcraft_ui_kit::quiet_icon_button_at(ui, button, "dots", &label).on_hover_text(&label);
+                    crate::automation::publish(ui, &more, format!("button:{label}"));
+                    egui::Popup::menu(&more).frame(crate::menu::frame()).align(egui::RectAlign::BOTTOM_END).show(menu);
+                }
+                let response = card_header(ui, id, rect, title, collapsed);
                 if let Some(header) = header {
                     crate::automation::publish(ui, &response, header);
                 }
@@ -1694,14 +1726,22 @@ fn floating_card_body(
                     ui.separator();
                     ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, add);
                 }
-                response.clicked()
+                (response.clicked(), close)
             });
             if compact {
                 paint_dividers(ui.painter(), card.response.rect, Dividers::edge_card(card.response.rect, area, right));
             }
             card.inner
         });
-    (shown.response.rect, shown.inner)
+    (shown.response.rect, shown.inner.0, shown.inner.1)
+}
+
+/// A separate target keeps dismissal independent of folding and dragging the title.
+fn panel_close(ui: &mut Ui, title: &str, rect: Rect) -> bool {
+    let label = format!("Close {title}");
+    let response = solidcraft_ui_kit::icon_button_at(ui, rect, "close", &label).on_hover_text(label);
+    crate::automation::publish(ui, &response, format!("panel:{title}:close"));
+    response.clicked()
 }
 
 /// The shared six-dot grip marks the title region that can move a floating or docked card.
@@ -1714,9 +1754,8 @@ pub(super) fn drag_grip(ui: &mut Ui, header: Rect) {
 
 /// A floating card's header: its title on the left and a chevron on the right, one button that
 /// collapses or expands the card and is labelled for that.
-fn card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
+fn card_header(ui: &mut Ui, id: egui::Id, rect: Rect, title: &str, collapsed: bool) -> Response {
     let t = Tokens::get();
-    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), FLOATING_HEADER));
     let response = panel_header_control(ui, id, rect, title, false);
     let action = if collapsed { "Expand" } else { "Collapse" };
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), format!("{action} {title}")));
@@ -1728,27 +1767,6 @@ fn card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
         solidcraft_ui_kit::icons::paint_ink_flipped(ui.painter(), icon, "chevron", t.text_dim);
     }
     response.on_hover_text(format!("{action} {title}"))
-}
-
-/// An anchored card's header in the shared panel style: the toolkit grip and a semibold title,
-/// which take no input, and the toolkit disclosure at the right. Returns the disclosure, labelled
-/// "Expand …" or "Collapse …", whose click folds the card.
-fn panel_card_header(ui: &mut Ui, title: &str, collapsed: bool) -> Response {
-    let t = Tokens::get();
-    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), FLOATING_HEADER));
-    let disclosure = Rect::from_min_max(pos2((rect.right() - 22.0).max(rect.left()), rect.top()), rect.max);
-    let heading = Rect::from_min_max(rect.min, pos2(disclosure.left(), rect.bottom()));
-    drag_grip(ui, heading);
-    let label = Rect::from_min_max(pos2((heading.left() + 18.0).min(heading.right()), rect.top()), heading.max);
-    ui.painter().with_clip_rect(ui.clip_rect().intersect(label)).text(
-        label.left_center(),
-        Align2::LEFT_CENTER,
-        title,
-        fonts::interface_heading(ui, t.font_body),
-        if ui.is_enabled() { t.text } else { t.text_dim },
-    );
-    let action = if collapsed { "Expand" } else { "Collapse" };
-    solidcraft_ui_kit::panel_host_disclosure(ui, id, disclosure, &format!("{action} {title}"), ui.is_enabled(), collapsed, true)
 }
 
 /// Plain panel titles have no hover fill or tooltip of their own. The caller supplies one
@@ -1824,8 +1842,8 @@ fn card(ctx: &egui::Context, inset: f32) -> Frame {
 
 /// Draw a workspace's icon, `size` points square, in the theme's icon colour roles. Planned
 /// workspaces (`available` false) keep their colours at about a third of their strength, as
-/// PCBcraft Next fades them. Geometry follows the 64-unit artwork: SolidCraft's schematic
-/// sheet and render sphere, and PCBcraft Next's original board and simulation glyphs.
+/// PCBcraft Next fades them. Layout and Library use registered toolkit masters. The other
+/// workspace glyphs use the same 64-unit coordinate system.
 pub(crate) fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, center: Pos2, size: f32, t: Tokens, available: bool) {
     let fade = |color: Color32| if available { color } else { color.gamma_multiply(0.35) };
     let [ink, face_1, face_2, face_3, active_1, active_2, active_3] =
@@ -1836,8 +1854,9 @@ pub(crate) fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, cent
     let stroke = |width: f32, color| Stroke::new(width * scale, color);
     let line = |points: &[(f32, f32)], stroke: Stroke| p.add(Shape::line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
     match icon {
-        WorkspaceIcon::Library => {
-            solidcraft_ui_kit::icons::paint_icon(p, Rect::from_center_size(center, vec2(size, size)), "library", if available { 1.0 } else { 0.35 });
+        WorkspaceIcon::Library | WorkspaceIcon::Layout => {
+            let name = if matches!(icon, WorkspaceIcon::Layout) { "ws_electronics" } else { "library" };
+            solidcraft_ui_kit::icons::paint_icon(p, Rect::from_center_size(center, vec2(size, size)), name, if available { 1.0 } else { 0.35 });
         }
         WorkspaceIcon::Schematic => {
             let outline = stroke(2.55, ink);
@@ -1849,16 +1868,6 @@ pub(crate) fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, cent
             line(&[(17.0, 35.0), (17.0, 41.0)], accent);
             line(&[(36.0, 35.0), (36.0, 41.0)], accent);
             line(&[(44.0, 14.0), (44.0, 30.0)], accent);
-        }
-        WorkspaceIcon::Layout => {
-            p.rect(rect(8.0, 9.0, 56.0, 55.0), 3, active_3, stroke(2.5, ink), egui::StrokeKind::Middle);
-            let trace = stroke(2.5, active_1);
-            line(&[(16.0, 23.0), (27.0, 23.0), (27.0, 39.0), (48.0, 39.0)], trace);
-            line(&[(16.0, 44.0), (23.0, 44.0), (23.0, 17.0), (48.0, 17.0)], trace);
-            p.rect(rect(31.0, 24.0, 44.0, 37.0), 1, ink, stroke(2.0, face_3), egui::StrokeKind::Middle);
-            for (x, y) in [(16.0, 23.0), (48.0, 39.0), (16.0, 44.0), (48.0, 17.0)] {
-                p.circle(at(x, y), 3.0 * scale, face_1, stroke(1.5, ink));
-            }
         }
         WorkspaceIcon::Factory => paint_factory(p, center, size, ink, active_2),
         WorkspaceIcon::Render => {
@@ -1976,8 +1985,10 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         | ToolIcon::Annotate
         | ToolIcon::Bom
         | ToolIcon::Sync => {}
-        // Generic commands draw their shared master above.
+        // The toolkit paints these registered masters above.
         ToolIcon::Shared(_)
+        | ToolIcon::Track
+        | ToolIcon::Via
         | ToolIcon::Select
         | ToolIcon::Line
         | ToolIcon::Rectangle
@@ -2029,15 +2040,6 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
                 line(&[(offset, 8.0), (offset, 16.0)], stroke(3.5, accent));
                 line(&[(offset, 48.0), (offset, 56.0)], stroke(3.5, accent));
             }
-        }
-        ToolIcon::Track => {
-            line(&[(8.0, 48.0), (26.0, 48.0), (46.0, 28.0), (56.0, 28.0)], stroke(6.0, ink));
-            p.circle_filled(at(8.0, 48.0), 5.0 * size / 64.0, accent);
-            p.circle_filled(at(56.0, 28.0), 5.0 * size / 64.0, accent);
-        }
-        ToolIcon::Via => {
-            p.circle_filled(at(32.0, 32.0), 20.0 * size / 64.0, accent);
-            p.circle(at(32.0, 32.0), 9.0 * size / 64.0, t.panel, stroke(3.0, ink));
         }
         ToolIcon::Zone => {
             line(&[(10.0, 14.0), (44.0, 14.0), (54.0, 26.0), (54.0, 52.0), (10.0, 52.0), (10.0, 14.0)], stroke(4.0, ink));

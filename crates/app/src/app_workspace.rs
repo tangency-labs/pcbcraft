@@ -56,7 +56,6 @@ impl PcbApp {
         match key {
             "library" => self.place_library_workspace(ctx, placement)?,
             "manufacturing" => self.place_manufacturing(ctx, placement)?,
-            #[cfg(not(target_arch = "wasm32"))]
             "render" => self.place_render(ctx, placement)?,
             #[cfg(not(target_arch = "wasm32"))]
             "simulate" => self.place_simulation(ctx, placement)?,

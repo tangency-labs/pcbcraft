@@ -12,11 +12,11 @@ pub(crate) use commands::{
     clearances_schema, max_via_count_schema, parse_clearances, parse_max_via_count, parse_set, parse_thermal, rules_schema, set_schema,
     thermal_schema,
 };
-pub(crate) use resolve::pair_clearance;
 pub use resolve::{
     ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution,
     ThermalSetting, ViaCountContribution, ViaCountResolution,
 };
+pub(crate) use resolve::{pair_clearance, relationships};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -53,6 +53,10 @@ pub enum Property {
     MaxViaDiameterNm,
     MinViaDrillNm,
     MaxViaDrillNm,
+    MinPlatedDrillNm,
+    MaxPlatedDrillNm,
+    MinPlatedSlotWidthNm,
+    MaxPlatedSlotWidthNm,
     PreferredTrackWidthNm,
     PreferredViaDiameterNm,
     PreferredViaDrillNm,
@@ -60,7 +64,7 @@ pub enum Property {
 
 impl Property {
     /// Stable vocabulary order, independent of file order and class display names.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::ClearanceNm,
         Self::MinTrackWidthNm,
         Self::EdgeClearanceNm,
@@ -69,6 +73,10 @@ impl Property {
         Self::MaxViaDiameterNm,
         Self::MinViaDrillNm,
         Self::MaxViaDrillNm,
+        Self::MinPlatedDrillNm,
+        Self::MaxPlatedDrillNm,
+        Self::MinPlatedSlotWidthNm,
+        Self::MaxPlatedSlotWidthNm,
         Self::PreferredTrackWidthNm,
         Self::PreferredViaDiameterNm,
         Self::PreferredViaDrillNm,
@@ -85,6 +93,10 @@ impl Property {
             Self::MaxViaDiameterNm => "max_via_diameter_nm",
             Self::MinViaDrillNm => "min_via_drill_nm",
             Self::MaxViaDrillNm => "max_via_drill_nm",
+            Self::MinPlatedDrillNm => "min_plated_drill_nm",
+            Self::MaxPlatedDrillNm => "max_plated_drill_nm",
+            Self::MinPlatedSlotWidthNm => "min_plated_slot_width_nm",
+            Self::MaxPlatedSlotWidthNm => "max_plated_slot_width_nm",
             Self::PreferredTrackWidthNm => "preferred_track_width_nm",
             Self::PreferredViaDiameterNm => "preferred_via_diameter_nm",
             Self::PreferredViaDrillNm => "preferred_via_drill_nm",
@@ -103,6 +115,10 @@ impl Property {
             | Self::MaxViaDiameterNm
             | Self::MinViaDrillNm
             | Self::MaxViaDrillNm
+            | Self::MinPlatedDrillNm
+            | Self::MaxPlatedDrillNm
+            | Self::MinPlatedSlotWidthNm
+            | Self::MaxPlatedSlotWidthNm
             | Self::PreferredTrackWidthNm
             | Self::PreferredViaDiameterNm
             | Self::PreferredViaDrillNm => true,
@@ -116,7 +132,7 @@ impl Property {
 
     /// Hard maximums intersect by taking the smallest applicable value; other limits take the largest.
     pub fn is_maximum(self) -> bool {
-        matches!(self, Self::MaxViaDiameterNm | Self::MaxViaDrillNm)
+        matches!(self, Self::MaxViaDiameterNm | Self::MaxViaDrillNm | Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm)
     }
 
     /// Supported geometry range, before relationships between dimensions are evaluated.
@@ -128,6 +144,8 @@ impl Property {
                 (track::MIN_VIA_DRILL_NM + 1, track::MAX_VIA_DIAMETER_NM)
             }
             Self::MinViaDrillNm | Self::MaxViaDrillNm | Self::PreferredViaDrillNm => (track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
+            Self::MinPlatedDrillNm | Self::MinPlatedSlotWidthNm => (0, crate::board::rules::MAX_HOLE_DRILL_NM),
+            Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm => (1, crate::board::rules::MAX_HOLE_DRILL_NM),
             _ => (0, crate::schematic::MAX_CENTER_NM),
         }
     }
@@ -143,9 +161,35 @@ impl Property {
             Self::MaxViaDiameterNm => values.max_via_diameter_nm,
             Self::MinViaDrillNm => values.min_via_drill_nm,
             Self::MaxViaDrillNm => values.max_via_drill_nm,
+            Self::MinPlatedDrillNm => values.min_plated_drill_nm,
+            Self::MaxPlatedDrillNm => values.max_plated_drill_nm,
+            Self::MinPlatedSlotWidthNm => values.min_plated_slot_width_nm,
+            Self::MaxPlatedSlotWidthNm => values.max_plated_slot_width_nm,
             Self::PreferredTrackWidthNm => values.preferred_track_width_nm,
             Self::PreferredViaDiameterNm => values.preferred_via_diameter_nm,
             Self::PreferredViaDrillNm => values.preferred_via_drill_nm,
+        }
+    }
+
+    /// Map this net-class property to its corresponding board-default field.
+    pub fn board_field(self) -> crate::board::rules::Field {
+        use crate::board::rules::Field;
+        match self {
+            Self::ClearanceNm => Field::ClearanceNm,
+            Self::MinTrackWidthNm => Field::MinTrackWidthNm,
+            Self::EdgeClearanceNm => Field::EdgeClearanceNm,
+            Self::MinAnnularRingNm => Field::MinAnnularRingNm,
+            Self::MinViaDiameterNm => Field::MinViaDiameterNm,
+            Self::MaxViaDiameterNm => Field::MaxViaDiameterNm,
+            Self::MinViaDrillNm => Field::MinViaDrillNm,
+            Self::MaxViaDrillNm => Field::MaxViaDrillNm,
+            Self::MinPlatedDrillNm => Field::MinPlatedDrillNm,
+            Self::MaxPlatedDrillNm => Field::MaxPlatedDrillNm,
+            Self::MinPlatedSlotWidthNm => Field::MinPlatedSlotWidthNm,
+            Self::MaxPlatedSlotWidthNm => Field::MaxPlatedSlotWidthNm,
+            Self::PreferredTrackWidthNm => Field::PreferredTrackWidthNm,
+            Self::PreferredViaDiameterNm => Field::PreferredViaDiameterNm,
+            Self::PreferredViaDrillNm => Field::PreferredViaDrillNm,
         }
     }
 }
@@ -153,15 +197,24 @@ impl Property {
 /// Sparse authored intent. Omission means no opinion; zero is an explicit supported value.
 pub type Rules = BTreeMap<Property, i64>;
 
+/// Even an explicit zero minimum needs a reader that recognizes the property.
+pub(crate) fn has_hole_limits(rules: &Rules) -> bool {
+    rules.keys().any(|property| {
+        matches!(property, Property::MinPlatedDrillNm | Property::MaxPlatedDrillNm | Property::MinPlatedSlotWidthNm | Property::MaxPlatedSlotWidthNm)
+    })
+}
+
 /// Catalog format written when no class carries thermal settings or class-to-class clearances.
 pub const FORMAT: &str = "pcbcraft-net-classes/1";
 /// Catalog format for thermal settings without class-to-class clearances. It is
 /// [`FORMAT`] plus the optional `thermal` object on a definition, so builds that know only
 /// format 1 refuse the settings by version instead of dropping them.
 pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
+/// Plated drill and slot overrides, optionally alongside thermal settings.
+pub const HOLE_FORMAT: &str = "pcbcraft-net-classes/7";
 /// Catalog format written only when at least one class sets a maximum via count. It is
-/// [`PAIR_FORMAT`] plus the optional `max_via_count` field on a definition, so earlier
-/// builds refuse the limit by version instead of dropping it.
+/// [`HOLE_FORMAT`] with its drill and slot overrides optional, plus the optional `max_via_count`
+/// field on a definition, so earlier builds refuse the limit by version instead of dropping it.
 pub const VIA_COUNT_FORMAT: &str = "pcbcraft-net-classes/8";
 
 /// Sparse class thermal intent for pads that join a zone of a net in the class. It mirrors the
@@ -222,7 +275,7 @@ pub struct Definition {
     /// of objects keeps at least the larger of their own clearances.
     #[serde(default, skip_serializing_if = "Clearances::is_empty", deserialize_with = "unique_clearances")]
     pub clearance_to: Clearances,
-    /// Zone connection intent for pads of this class's nets; stored in [`THERMAL_FORMAT`], [`PAIR_FORMAT`] or [`VIA_COUNT_FORMAT`].
+    /// Zone connection intent for pads of this class's nets; stored from [`THERMAL_FORMAT`] onward.
     #[serde(default, skip_serializing_if = "Thermal::is_empty")]
     pub thermal: Thermal,
     /// Optional maximum number of vias allowed on each net in this class; stored only in [`VIA_COUNT_FORMAT`].
@@ -266,12 +319,12 @@ where
 }
 
 /// Reject repeated dimensional keys before JSON decoding can silently replace authored intent.
-fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
+pub(crate) fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
     unique_map(deserializer, "distinct supported dimensional properties", "Duplicate class property.")
 }
 
 /// Reject a repeated other-class key in a class-to-class clearance map.
-fn unique_clearances<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Clearances, D::Error> {
+pub(crate) fn unique_clearances<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Clearances, D::Error> {
     unique_map(deserializer, "distinct other-class UUIDs", "Duplicate class-to-class clearance.")
 }
 
@@ -299,6 +352,15 @@ pub(crate) fn validate_rules(rules: &Rules) -> Result<(), String> {
     }
     if !resolve::relationships(rules).is_empty() {
         return Err("Class dimensions contain contradictory bounds or preferences.".into());
+    }
+    Ok(())
+}
+
+/// Refuse class-to-class clearances outside the supported clearance range.
+pub(crate) fn validate_clearance_lengths(clearances: &Clearances) -> Result<(), String> {
+    let (min, max) = Property::ClearanceNm.range();
+    if clearances.values().any(|value| !(min..=max).contains(value)) {
+        return Err(format!("Class-to-class clearance must be integer nanometres from {min} to {max}."));
     }
     Ok(())
 }
@@ -343,13 +405,19 @@ impl Catalog {
         self.definitions.iter().any(|class| class.max_via_count.is_some())
     }
 
-    /// The oldest catalog format that expresses the content: [`VIA_COUNT_FORMAT`] when any class
-    /// carries a maximum via count, else [`PAIR_FORMAT`] when any carries class-to-class
-    /// entries, else [`THERMAL_FORMAT`] when any carries thermal settings, otherwise [`FORMAT`],
-    /// so catalogs without newer settings keep their bytes.
+    /// Whether any class overrides a plated drill or slot width limit.
+    pub(crate) fn has_hole_limits(&self) -> bool {
+        self.definitions.iter().any(|class| has_hole_limits(&class.rules))
+    }
+
+    /// Select the oldest format supporting all saved properties, including mixed catalogs:
+    /// [`VIA_COUNT_FORMAT`] when any class carries a maximum via count, else [`HOLE_FORMAT`] for a
+    /// drill or slot override, else [`PAIR_FORMAT`], [`THERMAL_FORMAT`] or [`FORMAT`].
     pub fn content_format(&self) -> &'static str {
         if self.has_max_via_count() {
             VIA_COUNT_FORMAT
+        } else if self.has_hole_limits() {
+            HOLE_FORMAT
         } else if self.definitions.iter().any(|class| !class.clearance_to.is_empty()) {
             PAIR_FORMAT
         } else if self.has_thermal() {
@@ -367,8 +435,11 @@ impl Catalog {
     /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite records.
     /// Class-to-class entries must name another existing class with a supported clearance.
     pub fn validate(&self) -> Result<(), String> {
-        if matches!(self.format.as_str(), FORMAT | THERMAL_FORMAT | PAIR_FORMAT) && self.has_max_via_count() {
+        if self.format != VIA_COUNT_FORMAT && self.has_max_via_count() {
             return Err(format!("Class maximum via count requires {VIA_COUNT_FORMAT}."));
+        }
+        if !matches!(self.format.as_str(), HOLE_FORMAT | VIA_COUNT_FORMAT) && self.has_hole_limits() {
+            return Err(format!("Class drill and slot limits require {HOLE_FORMAT}."));
         }
         if self.format == FORMAT && self.has_thermal() {
             return Err(format!("Class thermal settings require {}.", self.content_format()));
@@ -381,19 +452,14 @@ impl Catalog {
         }
         crate::named_catalog::validate(&self.format, self.required_format(), "net-class", "class", &self.definitions)?;
         let ids: BTreeSet<Uuid> = self.definitions.iter().map(|class| class.id).collect();
-        let (min, max) = Property::ClearanceNm.range();
         for class in &self.definitions {
             validate_rules(&class.rules)?;
             validate_thermal(&class.thermal)?;
             validate_max_via_count(class.max_via_count)?;
-            for (&other, &value) in &class.clearance_to {
-                if other == class.id || !ids.contains(&other) {
-                    return Err("Class-to-class clearances must name a different existing class.".into());
-                }
-                if !(min..=max).contains(&value) {
-                    return Err(format!("Class-to-class clearance must be integer nanometres from {min} to {max}."));
-                }
+            if class.clearance_to.keys().any(|other| *other == class.id || !ids.contains(other)) {
+                return Err("Class-to-class clearances must name a different existing class.".into());
             }
+            validate_clearance_lengths(&class.clearance_to)?;
         }
         Ok(())
     }

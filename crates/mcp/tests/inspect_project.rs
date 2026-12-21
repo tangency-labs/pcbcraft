@@ -23,7 +23,7 @@ fn fixture(headers: i64) -> Session {
                 PLACE_SYMBOL,
                 &json!({
                     "definition":"header-8", "x_nm":index % 50 * 12_700_000, "y_nm":index / 50 * 12_700_000,
-                    "expected_revision":session.revision(),
+                    "connect_pins":false, "expected_revision":session.revision(),
                 }),
             )
             .unwrap();

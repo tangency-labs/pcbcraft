@@ -368,6 +368,19 @@ impl Coverage {
                     assert_eq!(headless, live);
                     (headless, None)
                 }
+                Payload(payload @ "test_points") => {
+                    // Each session has its own opening identity. Compare everything else,
+                    // including the JSON file text that repeats the header.
+                    let (headless, live) = pair.replies("engine.execute", &request);
+                    let canonical = |reply: Value| -> Value {
+                        let opening = reply[payload]["header"]["opening"].as_str().expect("test-point report opening").to_owned();
+                        assert_eq!(opening.len(), 64, "{id} opening");
+                        serde_json::from_str(&reply.to_string().replace(&opening, "<opening>")).unwrap()
+                    };
+                    let headless = canonical(headless);
+                    assert_eq!(headless, canonical(live), "{id} reply");
+                    (headless, None)
+                }
                 PreparedClipboard { board } => {
                     let (mut headless, mut live) = pair.replies("engine.execute", &request);
                     prepared_clipboard(&mut headless, fixture, board);
@@ -582,6 +595,8 @@ fn schematic_cases(coverage: &mut Coverage) {
     let buses = seed(&mut s, "schematic.place_bus_entry", json!({"x_nm":2_540_000,"y_nm":-25_400_000,"direction":"down_right"}));
     let bus = buses["project"]["schematic"]["buses"][0]["id"].clone();
     let entry = buses["project"]["schematic"]["bus_entries"][0]["id"].clone();
+    let erc = s.execute("schematic.run_erc", &json!({})).unwrap();
+    let open_pin = json!({"key":erc["erc_report"]["rules"][0]["result"]["no_connect_check"]["findings"][0]["key"]});
     let project = s.project().unwrap();
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
@@ -683,6 +698,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.set_net_label", Edit, json!({"id":label,"name":"RESET","style":"local","x_nm":0,"y_nm":10_160_000,"expected_revision":null})),
             ("schematic.set_symbol_fields", Edit, json!({"symbol":a,"reference":"R10","value":"2k2","expected_revision":null})),
             ("schematic.set_no_connect", Edit, json!({"target":unused_pin,"marked":true,"expected_revision":null})),
+            ("schematic.waive_erc_finding", Edit, json!({"finding":open_pin,"reason":"Not used","expected_revision":null})),
             ("schematic.set_wires_locked", Edit, json!({"items":{"symbols":[],"wires":[wire]},"locked":true,"expected_revision":null})),
             ("sheet.rename", Edit, json!({"sheet":sheet,"name":"Control","expected_revision":null})),
             ("sheet.set_page", Edit, json!({"sheet":sheet,"paper":"a3","orientation":"portrait","expected_revision":null})),
@@ -694,6 +710,10 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("comment.set_resolved", EditReport("comment"), json!({"comment":comment,"resolved":true,"expected_revision":null})),
         ],
     );
+    let mut waived = Session::default();
+    waived.open_snapshot(s.snapshot().unwrap());
+    seed(&mut waived, "schematic.waive_erc_finding", json!({"finding":open_pin,"reason":"Not used"}));
+    coverage.run(&waived, &[("schematic.remove_erc_waiver", Edit, json!({"finding":open_pin,"expected_revision":null}))]);
     // Run history commands against history created by the adapters, not the fixture session.
     let mut pair = Pair::open(&s);
     let initial = pair.inspect();
@@ -728,6 +748,42 @@ fn design_rule_cases(coverage: &mut Coverage) {
             ("rules.kinds", Payload("kinds"), json!({})),
             ("rules.update", Edit, json!({"rule":rule,"definition":definition,"expected_revision":null})),
             ("rules.remove", Edit, json!({"rule":rule,"expected_revision":null})),
+        ],
+    );
+}
+
+/// Export a rule set, preview a changed copy of it and import that copy through both adapters.
+/// The fixture has saved board rules, a class and a scoped rule, so the import allocates no ID.
+fn rule_set_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let state = seed(&mut s, "net_classes.create", json!({"name":"Power","rules":{"clearance_nm":300_000}}));
+    let class = state["project"]["net_classes"]["definitions"][0]["id"].clone();
+    let definition = json!({
+        "name":"Power width", "kind":"min_track_width_nm", "scope":{"net_classes":[class]}, "priority":0,
+        "value_nm":400_000, "enabled":{"live":true,"full":true}
+    });
+    seed(&mut s, "rules.create", json!({"definition":definition}));
+    let values = s.inspect()["project"]["boards"][0]["rules"]["effective"]["values"].clone();
+    seed(&mut s, "pcb.set_rules", json!({"board":board,"rules":values}));
+    let mut document = s.execute("rules.export_set", &json!({"board":board})).unwrap()["rule_set"].clone();
+    document["board"]["values"]["clearance_nm"] = json!(values["clearance_nm"].as_i64().unwrap() + 50_000);
+    document["net_classes"][0]["name"] = json!("Main power");
+    let request = json!({"board":board,"document":document});
+    // The acceptance code belongs to one opening of the snapshot; every pair opens it the same way.
+    let mut reviewer = Session::default();
+    reviewer.open_snapshot(s.snapshot().unwrap());
+    let review = reviewer.execute("rules.preview_set_import", &request).unwrap();
+    let mut import = request.clone();
+    import["acceptance"] = review["acceptance"].clone();
+    import["expected_revision"] = Value::Null;
+    coverage.run(
+        &s,
+        &[
+            ("rules.export_set", Payload("rule_set"), json!({"board":board})),
+            ("rules.preview_set_import", Payload("rows"), request),
+            ("rules.import_set", Edit, import),
         ],
     );
 }
@@ -861,6 +917,7 @@ fn board_cases(coverage: &mut Coverage) {
         &[
             ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
+            ("pcb.export_test_points", Payload("test_points"), json!({"board":board,"purpose":"assembly"})),
             ("pcb.inspect_layer_groups", Read, json!({"board":board})),
             ("pcb.inspect_zone_fill", Read, json!({"board":board})),
             (
@@ -990,6 +1047,7 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
+            ("pcb.preroute_check", Payload("preroute_check"), json!({"board":board})),
             ("pcb.find_matching_objects", Payload("matching_objects"), json!({"object":track,"properties":["layer","width"]})),
             (
                 "pcb.route_radius", Payload("radius_route"),
@@ -1208,6 +1266,7 @@ fn assembly_cases(coverage: &mut Coverage) {
             ),
             ("project.delete_variant", VariantEdit, json!({"variant":variant,"expected_revision":null})),
             ("project.inspect_variants", Payload("variants"), json!({})),
+            ("project.export_variant_matrix", Payload("file"), json!({})),
             ("project.set_model_storage", Revision, json!({"default":"embed","expected_revision":null})),
             ("project.bom", Payload("rows"), json!({"variant":variant})),
             ("project.export_bom", Payload("file"), json!({"variant":variant,"format":"csv"})),
@@ -1438,6 +1497,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &[
             "library.compare_parts",
             "library.load_source",
+            "library.part_pin_map",
             "library.prepare_model_import",
             "library.prepare_part_publication",
             "library.prepare_publication",
@@ -1483,11 +1543,12 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("requires each adapter's own reviewed annotation plan", &["annotate.apply"]),
     ("no paired pin-table input and diagnostic expectations", &["library.preview_pin_table"]),
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
+    ("no paired board fixture with suffix-named differential pair candidates", &["nets.propose_pairs"]),
     ("no paired multi-component field update with per-component readback", &["part.set_fields"]),
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
     (
         "headless-only commands: omitted from live discovery and refused by live editors",
-        &["library.check", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
+        &["library.check", "project.import_altium_schematic", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
     ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (
@@ -1548,12 +1609,14 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.delete_text",
             "schematic.erc_report",
             "schematic.inspect_bus_members",
+            "schematic.inspect_rating_rules",
             "schematic.join_wires",
             "schematic.place_text",
             "schematic.preview_split_sheet",
             "schematic.preview_wire_cleanup",
             "schematic.route_wire",
             "schematic.run_erc",
+            "schematic.set_rating_rules",
             "schematic.set_text",
             "schematic.split_sheet",
         ],
@@ -1577,6 +1640,7 @@ fn command_parity_catalog_and_successful_cases() {
     assert!(uncovered.iter().all(|id| !is_window_command(id)), "window command in the project catalog");
     let mut coverage = Coverage::default();
     design_rule_cases(&mut coverage);
+    rule_set_cases(&mut coverage);
     schematic_cases(&mut coverage);
     junction_cases(&mut coverage);
     project_library_case(&mut coverage);

@@ -73,6 +73,7 @@ pub mod placement_report;
 pub mod plane_zone;
 pub mod post_machining;
 pub mod power;
+pub mod preroute;
 pub mod projection;
 pub mod query;
 pub mod ratsnest;
@@ -98,6 +99,7 @@ pub mod specctra;
 pub mod statistics;
 pub mod stitch;
 pub mod teardrop;
+pub mod test_point_report;
 pub mod test_points;
 pub mod track;
 pub(crate) mod transform;
@@ -928,3 +930,4 @@ pub(crate) fn parse_mapping(value: &Value) -> Option<BTreeMap<String, crate::lib
 pub mod via_nets;
 /// Authored via protection (open, tented, plugged or filled) and its board default.
 pub mod via_protection;
+pub mod via_span;

@@ -343,7 +343,25 @@ impl PartsBrowser {
     pub(crate) fn rect(&self) -> Rect {
         if self.open && self.mode == Mode::Compact { self.rect } else { Rect::NOTHING }
     }
-    /// Keep a left-docked compact catalog beneath Browser without resizing the canvas.
+    /// Finish a catalog header drop against this view's visible cards.
+    pub(super) fn settle_drop(&mut self, canvas: Rect, cards: impl Iterator<Item = Rect>) {
+        self.panel.settle_drop(canvas, self.rect(), cards);
+    }
+
+    /// Only the compact dock reserves a column. The expanded chooser and floating catalog overlay it.
+    pub(super) fn dock_side(&self) -> Option<pcbcraft_chrome::workspace::panels::Position> {
+        use pcbcraft_chrome::workspace::panels::Position;
+        if !self.open || self.mode != Mode::Compact {
+            return None;
+        }
+        match self.panel.position() {
+            catalog::Position::Left => Some(Position::Left),
+            catalog::Position::Right => Some(Position::Right),
+            catalog::Position::Floating => None,
+        }
+    }
+
+    /// Keep a docked compact catalog beneath Browser without resizing the canvas.
     pub(crate) fn browser_area(&self, canvas: Rect) -> Rect {
         if self.open && self.mode == Mode::Compact { self.panel.browser_area(canvas) } else { canvas }
     }
@@ -415,7 +433,7 @@ impl PartsBrowser {
         &mut self,
         ui: &Ui,
         canvas: Rect,
-        browser: Rect,
+        docks: [Rect; 2],
         source: ViewInput,
         libraries: &library::sources::Catalog,
         project: Option<&pcbcraft_engine::Project>,
@@ -518,7 +536,7 @@ impl PartsBrowser {
             let picks = self.compare.picks.len();
             let mut action = chrome::FormAction::default();
             let mut panel = std::mem::take(&mut self.panel);
-            let (rect, header) = panel.show(ui, canvas, browser, |ui, short| {
+            let (rect, header) = panel.show(ui, canvas, docks, |ui, short| {
                 self.search(ui);
                 self.library_selector(ui, sources);
                 self.category_selector(ui, &catalog_results, &categories);
