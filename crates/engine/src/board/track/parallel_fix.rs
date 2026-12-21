@@ -171,10 +171,8 @@ fn resolve_request(
                     "arc track {id} is in the parallel-run stretch; only straight tracks are supported for automatic spacing"
                 )));
             }
-            let index = view
-                .tracks()
-                .binary_search_by_key(id, |track| track.id)
-                .map_err(|_| CommandError::NotFound(format!("unknown track {id}")))?;
+            let index =
+                view.tracks().binary_search_by_key(id, |track| track.id).map_err(|_| CommandError::NotFound(format!("unknown track {id}")))?;
             let track = &view.tracks()[index];
             found_layers.insert(track.layer);
             let name = id.to_string();

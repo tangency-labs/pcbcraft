@@ -990,8 +990,8 @@ fn resolve_request_tracks_uses_direct_lookup_and_honors_cancellation() {
     assert!(track_ids.len() >= 2);
 
     let uncanceled = AtomicBool::new(false);
-    let resolved = resolve_request(&source.snapshot, view, &query, &json!({"tracks": track_ids}), &uncanceled)
-        .expect("tracks resolve_request should succeed");
+    let resolved =
+        resolve_request(&source.snapshot, view, &query, &json!({"tracks": track_ids}), &uncanceled).expect("tracks resolve_request should succeed");
     assert_ne!(resolved.nets[0], resolved.nets[1]);
     assert_eq!(resolved.track_layers, BTreeSet::from([front]));
 
