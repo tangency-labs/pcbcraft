@@ -119,6 +119,8 @@ pub(crate) fn valid_start_indices(value: &Value) -> bool {
 /// One resolved joint: where the lane meets the copper and the net that copper is on.
 struct Resolved {
     at: Point,
+    /// The bounds of a pad's copper, which a track can run past before it turns; none for a via or track.
+    land: Option<[f64; 4]>,
     membership: usize,
     /// The net's name, or a description of the copper for a net without one.
     label: String,
@@ -170,7 +172,8 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
     match object.intended_nets.as_slice() {
         [membership] => {
             let label = view.net_membership_name(*membership).unwrap_or(what);
-            Ok(Resolved { at, membership: *membership, label })
+            let land = (kind == clearance::ObjectKind::Pad).then(|| object.contour.bounds());
+            Ok(Resolved { at, land, membership: *membership, label })
         }
         [] => Err(CommandError::InvalidParams(format!("{key}: {what} is on no net"))),
         _ => Err(CommandError::InvalidParams(format!("{key}: {what} joins several nets; fix that contact first"))),
@@ -241,6 +244,60 @@ impl Planned {
         }
         points
     }
+}
+
+/// How far the tracks run straight out of the pads before their 45° legs, at the start and at the end.
+type Stubs = [i64; 2];
+
+/// The members with their starts and ends moved along the centerline's first and last direction by
+/// `stubs`, to plan the fans from there.
+fn past_pads(members: &[Member], centerline: &[Point], stubs: Stubs) -> Vec<Member> {
+    let last = centerline.len() - 1;
+    let onward = geometry::direction(centerline[0], centerline[1]);
+    let back = geometry::direction(centerline[last], centerline[last - 1]);
+    members
+        .iter()
+        .map(|member| Member {
+            start: geometry::along(member.start, onward, stubs[0]),
+            end: member.end.map(|end| geometry::along(end, back, stubs[1])),
+            width_nm: member.width_nm,
+        })
+        .collect()
+}
+
+/// Start and end `tracks`, planned from [`past_pads`], at the pads of `members` again, and check
+/// the whole tracks against each other with the clearance `between` gives. The plan checked the
+/// tracks from where the stubs end; staggered pads can bring two stubs closer side by side than
+/// those ends. Without stubs the tracks are left as planned and not checked again.
+fn restore_stubs(members: &[Member], tracks: &mut [Planned], stubs: Stubs, between: impl Fn(usize, usize) -> i64) -> Result<(), Refusal> {
+    if stubs == [0, 0] {
+        return Ok(());
+    }
+    for (track, member) in tracks.iter_mut().zip(members) {
+        if stubs[0] > 0 {
+            track.fan_in.insert(0, member.start);
+        }
+        if stubs[1] > 0 {
+            track.fan_out.extend(member.end);
+        }
+    }
+    conflict(members, tracks, false, between).map_or(Ok(()), Err)
+}
+
+/// The stubs that take every track past the longest pad it starts or ends on.
+fn pad_reach(lanes: &[Lane], centerline: &[Point]) -> Stubs {
+    let last = centerline.len() - 1;
+    let reach = |joint: &Resolved, (dx, dy): Vector| {
+        joint.land.map_or(0., |[left, top, right, bottom]| {
+            let far = |low: f64, high: f64, at: i64, toward: f64| if toward > 0. { (high - at as f64) * toward } else { (low - at as f64) * toward };
+            far(left, right, joint.at.x_nm, dx) + far(top, bottom, joint.at.y_nm, dy)
+        })
+    };
+    let longest = |joints: &mut dyn Iterator<Item = &Resolved>, way: Vector| joints.map(|joint| reach(joint, way)).fold(0., f64::max).ceil() as i64;
+    [
+        longest(&mut lanes.iter().map(|lane| &lane.start), geometry::direction(centerline[0], centerline[1])),
+        longest(&mut lanes.iter().filter_map(|lane| lane.end.as_ref()), geometry::direction(centerline[last], centerline[last - 1])),
+    ]
 }
 
 /// Why members cannot run side by side along a centerline. Members are named by their index.
@@ -729,9 +786,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let centerline = geometry::beside(&course.points, spacing.gaps.middle_shift(&across));
     // A shift that creates fan room can put copper against an obstacle. Validate both
     // layouts against the same query before refusing a previously routable centerline.
-    let checked = |shift, round_fans| {
-        let tracks = plan_course(&members, &centerline, &course.numbers, (&spacing, widen_nm), between, shift)
+    let checked = |stubs: Stubs, shift, round_fans| {
+        let mut tracks = plan_course(&past_pads(&members, &centerline, stubs), &centerline, &course.numbers, (&spacing, widen_nm), between, shift)
             .map_err(|refusal| explain(refusal, &spacing, &lanes))?;
+        restore_stubs(&members, &mut tracks, stubs, between).map_err(|refusal| explain(refusal, &spacing, &lanes))?;
         let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
         let rounded = match corner_radius_nm {
             Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, &spacing, round_fans), between)?,
@@ -763,13 +821,32 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
 
         Ok((tracks, points, rounded))
     };
-    let try_layout = |shift| match checked(shift, true) {
-        Err(first @ CommandError::InvalidParams(_)) if corner_radius_nm.is_some() => checked(shift, false).map_err(|_| first),
+    let try_layout = |stubs, shift| match checked(stubs, shift, true) {
+        Err(first @ CommandError::InvalidParams(_)) if corner_radius_nm.is_some() => checked(stubs, shift, false).map_err(|_| first),
         result => result,
     };
-    let (tracks, points, rounded) = match try_layout(true) {
-        Err(first @ CommandError::InvalidParams(_)) => try_layout(false).map_err(|_| first)?,
-        result => result?,
+    // A 45° leg that starts in the middle of a long pad can cross the pad beside it. Where the usual
+    // fans are refused, the tracks run straight past the pads first, on as few sides as it takes.
+    let [out, into] = pad_reach(&lanes, &centerline);
+    let past = [[0, into], [out, 0], [out, into]].into_iter().enumerate().filter(|(side, _)| match side {
+        0 => into > 0,
+        1 => out > 0,
+        _ => out > 0 && into > 0,
+    });
+    let layouts = [([0, 0], true), ([0, 0], false)].into_iter().chain(past.map(|(_, stubs)| (stubs, true)));
+    let mut refusal = None;
+    let mut laid = None;
+    for (stubs, shift) in layouts {
+        match try_layout(stubs, shift) {
+            Err(error @ CommandError::InvalidParams(_)) => refusal = refusal.or(Some(error)),
+            result => {
+                laid = Some(result?);
+                break;
+            }
+        }
+    }
+    let Some((tracks, points, rounded)) = laid else {
+        return Err(refusal.unwrap_or_else(|| CommandError::InvalidParams("the tracks have no room".into())));
     };
 
     // The candidate: the tracks appended in path order, one net after the other, then the arcs.
