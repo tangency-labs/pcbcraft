@@ -280,3 +280,24 @@ fn parallel_drc_agrees_with_resumable_job() {
     let resumable = json!(job.take_report().unwrap());
     assert_eq!(serde_json::to_string(&parallel).unwrap(), serde_json::to_string(&resumable).unwrap());
 }
+
+/// Parallel synchronous DRC must honor board waivers identically to single-thread DRC.
+#[test]
+fn parallel_drc_respects_board_waivers() {
+    let mut session = parallel_fixture();
+    let board = session.project().unwrap().board_target().unwrap();
+    let params = json!({"board": board.board});
+    let before = session.check_design_with_workers(&params, 1).unwrap();
+    let finding = before["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "clearance")
+        .expect("parallel fixture has at least one clearance finding")
+        .clone();
+    apply(&mut session, super::waivers::WAIVE_FINDING, json!({"board": board.board, "finding": finding, "reason": "reviewed"}));
+    let serial = session.check_design_with_workers(&params, 1).unwrap();
+    let parallel = session.check_design_with_workers(&params, 8).unwrap();
+    assert_eq!(serial["waived"].as_array().unwrap().len(), 1);
+    assert_eq!(serde_json::to_string(&parallel).unwrap(), serde_json::to_string(&serial).unwrap());
+}

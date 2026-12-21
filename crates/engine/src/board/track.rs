@@ -927,7 +927,6 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
 
 /// Union-find over lands, then tracks, then vias. Returns islands plus each island's member
 /// node indices, numbered in that order.
-#[cfg(test)]
 pub(super) fn islands(lands: &[Land], tracks: &[Track], vias: &[Via]) -> (Copper, Vec<Vec<usize>>) {
     islands_with_workers(lands, tracks, vias, super::parallel::default_worker_count())
 }
