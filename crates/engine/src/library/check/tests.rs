@@ -3776,6 +3776,61 @@ fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
         }
     }
 
+    // Translated fabrication arc in a 60-degree rectangle courtyard (single and multi-shape):
+    // local center x = 500_000 + endpoint half-radius 500_000 = 1_000_000.
+    let translated_arc = |start_degrees, sweep_degrees| Primitive::Artwork {
+        artwork: Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Fabrication,
+            graphic: Graphic {
+                geometry: Geometry::Arc { center: Point { x_nm: 1_000_000, y_nm: 0 }, radius_nm: 1_000_000, start_degrees, sweep_degrees },
+                stroke_nm: 100_000,
+                fill: Fill::None,
+            },
+        },
+    };
+    for (start_degrees, sweep_degrees) in [(0, 30), (30, -30)] {
+        fab_item.objects.insert(3, translated_arc(start_degrees, sweep_degrees));
+        for multi_shape in [false, true] {
+            if multi_shape {
+                fab_item.objects.insert(4, rect_courtyard(1_000_000, 1_000_000, 0));
+            } else {
+                fab_item.objects.remove(&4);
+            }
+            fab_item.objects.insert(2, rect_courtyard(2_000_000, 6_000_000, 60));
+            assert!(check(&Capture::from_item(&fab_item).unwrap()).is_clean());
+            fab_item.objects.insert(2, rect_courtyard(1_999_998, 6_000_000, 60));
+            let report = check(&Capture::from_item(&fab_item).unwrap());
+            assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+            assert_eq!(report.findings()[0].measured.value, -1);
+        }
+    }
+    fab_item.objects.remove(&4);
+
+    // Circular silkscreen tangent to an exposed rectangular pad corner at exact distance 1_040_000:
+    // radius 1_000_000 + half-stroke 40_000 is clean; stroke 80_002 reports -1 nm overlap.
+    let mut corner_silk_item = Item::new(Kind::Footprint).unwrap();
+    corner_silk_item.objects.clear();
+    corner_silk_item.objects.insert(2, rect_courtyard(4_000_000, 4_000_000, 0));
+    let mut corner_pad = land("1", 1_160_000, (400_000, 400_000), PadShape::Rectangle, None);
+    corner_pad.center = Point { x_nm: 1_160_000, y_nm: 600_000 };
+    corner_silk_item.objects.insert(1, Primitive::Pad { pad: corner_pad });
+    let silk_circle = |stroke_nm| Primitive::Artwork {
+        artwork: Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Silkscreen,
+            graphic: Graphic { geometry: Geometry::Circle { center, radius_nm: 1_000_000 }, stroke_nm, fill: Fill::None },
+        },
+    };
+    corner_silk_item.objects.insert(3, silk_circle(80_000));
+    assert!(check(&Capture::from_item(&corner_silk_item).unwrap()).is_clean());
+    corner_silk_item.objects.insert(3, silk_circle(80_002));
+    let report = check(&Capture::from_item(&corner_silk_item).unwrap());
+    assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+    assert_eq!(report.findings()[0].measured.value, -1);
+
     // Silkscreen arc touching an exposed square land at its 60-degree endpoint (x = 500_000).
     let mut silk_item = Item::new(Kind::Footprint).unwrap();
     silk_item.objects.clear();

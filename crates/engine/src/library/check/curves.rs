@@ -37,6 +37,32 @@ fn arc_cos_sin_deg(degrees: u16) -> (f64, f64) {
     }
 }
 
+fn unrotate_deg(x: f64, y: f64, degrees: u16) -> Pt {
+    let (cos, sin) = arc_cos_sin_deg(degrees);
+    (x * cos - y * sin, x * sin + y * cos)
+}
+
+fn convex_winding(vertices: &[Pt]) -> Option<f64> {
+    let n = vertices.len();
+    if n < 3 {
+        return None;
+    }
+    let mut winding = 0.0_f64;
+    for i in 0..n {
+        let (a, b, c) = (vertices[i], vertices[(i + 1) % n], vertices[(i + 2) % n]);
+        let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+        if cross == 0. {
+            continue;
+        }
+        if winding == 0. {
+            winding = cross.signum();
+        } else if cross.signum() != winding {
+            return None;
+        }
+    }
+    (winding != 0.).then_some(winding)
+}
+
 fn cos_sin_rad(angle: f64) -> (f64, f64) {
     let quarter = (angle / FRAC_PI_2).round();
     if quarter.is_finite() && quarter.abs() <= 1e9 && angle == quarter * FRAC_PI_2 {
@@ -108,7 +134,7 @@ impl CircularPath {
         if let ClosedRegion::Rect { center, half_w, half_h, rotation } = shape
             && let Some(deg) = self.deg_at(angle)
         {
-            let local_center = unrotate_f64(self.center.0 - center.0, self.center.1 - center.1, *rotation);
+            let local_center = unrotate_deg(self.center.0 - center.0, self.center.1 - center.1, *rotation);
             return self.rect_endpoint_margin(local_center, *half_w, *half_h, *rotation, deg);
         }
         shape.signed_margin(self.at(angle))
@@ -172,6 +198,61 @@ impl CircularPath {
         Ok(())
     }
 
+    fn radial_corner_cuts(self, pad: &MeasuredLand, work: &mut Budget) -> Result<Vec<(f64, f64)>, CheckError> {
+        let mut cuts = Vec::new();
+        match pad {
+            MeasuredLand::RoundedRect { center, width_nm, height_nm, rotation, radius_nm } => {
+                work.charge(4)?;
+                let iw = *width_nm as f64 / 2. - *radius_nm;
+                let ih = *height_nm as f64 / 2. - *radius_nm;
+                let (cx, cy) = (center.x_nm as f64, center.y_nm as f64);
+                let (lx, ly) = unrotate_f64(self.center.0 - cx, self.center.1 - cy, *rotation);
+                for (sx, sy) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+                    let (rx, ry) = rotate_f64(sx * iw, sy * ih, *rotation);
+                    let corner = (rx + cx, ry + cy);
+                    let d = (corner.0 - self.center.0).hypot(corner.1 - self.center.1);
+                    let angle = self.direction(corner);
+                    let near_toward = d == self.radius
+                        || (d > self.radius && sx * lx >= iw && sy * ly >= ih)
+                        || (d < self.radius && d > 0. && sx * lx <= iw && sy * ly <= ih);
+                    if near_toward {
+                        cuts.push((angle, (d - self.radius).abs() - *radius_nm));
+                    }
+                    if d > 0. && sx * lx >= iw && sy * ly >= ih {
+                        cuts.push((angle + PI, d + self.radius - *radius_nm));
+                    }
+                }
+            }
+            MeasuredLand::Polygon { vertices, radius_nm } => {
+                work.charge(vertices.len())?;
+                if let Some(winding) = convex_winding(vertices) {
+                    let n = vertices.len();
+                    for k in 0..n {
+                        let (prev, v, next) = (vertices[(k + n - 1) % n], vertices[k], vertices[(k + 1) % n]);
+                        let cross = (v.0 - prev.0) * (next.1 - v.1) - (v.1 - prev.1) * (next.0 - v.0);
+                        if cross * winding <= 0. {
+                            continue;
+                        }
+                        let (vx, vy) = (self.center.0 - v.0, self.center.1 - v.1);
+                        let d = vx.hypot(vy);
+                        let dot_prev = vx * (prev.0 - v.0) + vy * (prev.1 - v.1);
+                        let dot_next = vx * (next.0 - v.0) + vy * (next.1 - v.1);
+                        let angle = self.direction(v);
+                        let near_toward = d == self.radius || (d > 0. && (d - self.radius) * dot_prev <= 0. && (d - self.radius) * dot_next <= 0.);
+                        if near_toward {
+                            cuts.push((angle, (d - self.radius).abs() - *radius_nm));
+                        }
+                        if d > 0. && dot_prev <= 0. && dot_next <= 0. {
+                            cuts.push((angle + PI, d + self.radius - *radius_nm));
+                        }
+                    }
+                }
+            }
+            MeasuredLand::Analytic { .. } => {}
+        }
+        Ok(cuts)
+    }
+
     pub(super) fn silk(self, pad: &MeasuredLand, work: &mut Budget) -> Result<f64, CheckError> {
         // A circular land has a single radial minimum. Avoid a trig round trip at tangency.
         if let MeasuredLand::RoundedRect { center, radius_nm, width_nm, height_nm, .. } = pad
@@ -189,14 +270,46 @@ impl CircularPath {
             work.charge(8)?;
             self.cuts(edge, &mut angles);
         }
-        self.order(&mut angles, work)?;
+        let exact_corners = self.radial_corner_cuts(pad, work)?;
+        let (lo, hi) = self.bounds();
+        let mut samples: Vec<(f64, Option<f64>)> = Vec::with_capacity(angles.len() + exact_corners.len() + 2);
+        for a in angles {
+            let norm = lo + (a - lo).rem_euclid(TAU);
+            if norm > lo && norm < hi {
+                samples.push((norm, None));
+            }
+        }
+        for (a, dist) in exact_corners {
+            let norm = lo + (a - lo).rem_euclid(TAU);
+            if norm >= lo && norm <= hi {
+                samples.push((norm, Some(dist)));
+            }
+        }
+        samples.extend([(lo, None), (hi, None)]);
+        work.charge(sort_units(samples.len()))?;
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, Option<f64>)> = Vec::with_capacity(samples.len());
+        for (angle, exact) in samples {
+            if let Some(last) = merged.last_mut()
+                && last.0 == angle
+            {
+                last.1 = match (last.1, exact) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+            } else {
+                merged.push((angle, exact));
+            }
+        }
         let mut best = f64::INFINITY;
-        for (i, &angle) in angles.iter().enumerate() {
+        for (i, &(angle, exact)) in merged.iter().enumerate() {
             work.charge(2 * pad.work_units())?;
-            best = best.min(signed_dist_point_to_pad(self.at(angle), pad));
+            let dist = exact.unwrap_or_else(|| signed_dist_point_to_pad(self.at(angle), pad));
+            best = best.min(dist);
             if i > 0 {
                 // Also sample inside spans, where the nearest boundary can change.
-                best = best.min(signed_dist_point_to_pad(self.at((angles[i - 1] + angle) / 2.), pad));
+                best = best.min(signed_dist_point_to_pad(self.at((merged[i - 1].0 + angle) / 2.), pad));
             }
         }
         Ok(best)
@@ -209,7 +322,7 @@ impl CircularPath {
         let ends = self.endpoints();
         if let [ClosedRegion::Rect { center, half_w, half_h, rotation }] = shapes {
             let axis = -f64::from(*rotation).to_radians();
-            let (x, y) = unrotate_f64(self.center.0 - center.0, self.center.1 - center.1, *rotation);
+            let (x, y) = unrotate_deg(self.center.0 - center.0, self.center.1 - center.1, *rotation);
             let (mut best, mut count) = (f64::INFINITY, 0);
             for (angle, margin) in [(axis, half_w - x), (axis + FRAC_PI_2, half_h - y), (axis + PI, half_w + x), (axis + PI + FRAC_PI_2, half_h + y)]
             {
