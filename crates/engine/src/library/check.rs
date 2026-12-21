@@ -9,6 +9,8 @@
 //! their limit comes from. It writes no file, changes no project and records no history step.
 mod assignments;
 mod budget;
+mod curves;
+use curves::CircularPath;
 mod listing;
 
 use super::{
@@ -2013,29 +2015,6 @@ impl ClosedRegion {
             Self::Polygon(vertices) => polygon_edges(vertices),
         }
     }
-
-    /// Signed margin of a measurable land inside this single closed region.
-    fn pad_margin(&self, pad: &MeasuredLand, work: &mut Budget) -> Result<f64, CheckError> {
-        match self {
-            Self::Rect { center, half_w, half_h, rotation } => Ok(Self::rect_pad_margin(*center, *half_w, *half_h, *rotation, pad)),
-            Self::Circle { center, radius } => Ok(Self::circle_pad_margin(*center, *radius, pad)),
-            Self::Polygon(vertices) => {
-                let mut edge_min = f64::INFINITY;
-                for (a, b) in polygon_edges(vertices) {
-                    edge_min = edge_min.min(signed_dist_segment_to_pad(a, b, pad, work)?);
-                }
-                let anchor_min = pad.anchor_points().into_iter().map(|pt| polygon_signed_margin(vertices, pt)).fold(f64::INFINITY, f64::min);
-                if anchor_min > 0. && edge_min >= 0. {
-                    Ok(edge_min)
-                } else {
-                    let samples = pad_boundary_points(pad);
-                    work.charge(vertices.len().saturating_mul(samples.len()))?;
-                    let sample_min = samples.into_iter().map(|pt| polygon_signed_margin(vertices, pt)).fold(f64::INFINITY, f64::min);
-                    Ok(edge_min.min(anchor_min).min(sample_min))
-                }
-            }
-        }
-    }
 }
 
 /// Directed boundary edges of a closed polygon vertex ring.
@@ -2460,9 +2439,13 @@ fn signed_dist_arc_to_pad(center: (f64, f64), radius: f64, theta0: f64, theta1: 
 /// every exposed boundary segment and circular arc of the union against the land.
 fn union_pad_margin(shapes: &[ClosedRegion], exposed: &[ExposedBoundary], pad: &MeasuredLand, work: &mut Budget) -> Result<f64, CheckError> {
     let pad_units = pad.work_units();
-    if let [single] = shapes {
-        work.charge(single.scan_units().saturating_mul(20).saturating_mul(pad_units))?;
-        return single.pad_margin(pad, work);
+    work.charge(20 * pad_units)?;
+    match shapes {
+        [ClosedRegion::Rect { center, half_w, half_h, rotation }] => {
+            return Ok(ClosedRegion::rect_pad_margin(*center, *half_w, *half_h, *rotation, pad));
+        }
+        [ClosedRegion::Circle { center, radius }] => return Ok(ClosedRegion::circle_pad_margin(*center, *radius, pad)),
+        _ => {}
     }
     let mut edge_min = f64::INFINITY;
     for boundary in exposed {
@@ -2487,7 +2470,10 @@ fn union_pad_margin(shapes: &[ClosedRegion], exposed: &[ExposedBoundary], pad: &
         let samples = pad_boundary_points(pad);
         work.charge(union_units.saturating_mul(samples.len()))?;
         let sample_min = samples.into_iter().map(|pt| union_courtyard_margin(shapes, pt)).fold(f64::INFINITY, f64::min);
-        Ok(edge_min.min(anchor_min).min(sample_min))
+        // A courtyard edge may cut deeply into a pad even across a narrow gap.
+        // Use its depth only as fallback evidence of a hidden interior slit.
+        let exterior = curves::exterior_margin(shapes, exposed, pad, anchor_min.min(sample_min), work)?;
+        Ok(if exterior < 0. { exterior } else { edge_min.min(exterior) })
     }
 }
 
@@ -2546,14 +2532,24 @@ impl OutsideMarginTerm {
         }
     }
 
-    /// Coordinate magnitude of this term, used to bound IEEE-754 ULP rounding noise when a
-    /// concave handoff narrows to adjacent `f64` parameters.
-    fn coord_scale(self) -> f64 {
-        match self {
-            Self::Rect { center, half_w, half_h, .. } => center.0.abs().max(center.1.abs()).max(half_w).max(half_h),
-            Self::Circle { center, radius } => center.0.abs().max(center.1.abs()).max(radius),
-            Self::Edge((c, d)) => c.0.abs().max(c.1.abs()).max(d.0.abs()).max(d.1.abs()),
-        }
+    // Integer upper bound on distance to an edge, certified by squared distances.
+    // Coordinates <= 10^9 keep even the squared cross product within i128.
+    fn distance_bound(self, p: (f64, f64)) -> Option<i128> {
+        let Self::Edge((a, b)) = self else { return None };
+        let integer = |v: f64| (v.abs() <= 1e9 && v.fract() == 0.).then_some(v as i128);
+        let (x, y) = (integer(p.0)? - integer(a.0)?, integer(p.1)? - integer(a.1)?);
+        let (dx, dy) = (integer(b.0)? - integer(a.0)?, integer(b.1)? - integer(a.1)?);
+        let len = dx * dx + dy * dy;
+        let dot = x * dx + y * dy;
+        let (num, den) = if dot <= 0 {
+            (x * x + y * y, 1)
+        } else if dot >= len {
+            ((x - dx).pow(2) + (y - dy).pow(2), 1)
+        } else {
+            ((x * dy - y * dx).pow(2), len)
+        };
+        let floor = (num / den).isqrt();
+        Some(floor + i128::from(floor * floor * den < num))
     }
 }
 
@@ -2666,13 +2662,19 @@ fn min_outside_margin_on_piece(
         if !(t_split > item.u && t_split < item.v) {
             t_split = (item.u + item.v) / 2.;
             if !(t_split > item.u && t_split < item.v) {
-                let (pu, pv) = (at(item.u), at(item.v));
-                let coord = pu.0.abs().max(pu.1.abs()).max(pv.0.abs()).max(pv.1.abs());
-                let term = terms[item.iu].coord_scale().max(terms[item.iv].coord_scale());
-                let scale = best.abs().max(coord).max(term).max(1.);
-                let step = (pv.0 - pu.0).hypot(pv.1 - pu.1);
-                let adj_tol = 32. * f64::EPSILON * scale + step;
-                if limit.broken_by(best) && adj_tol <= 1e-3 && best - item.lb <= adj_tol {
+                // Distance to a segment is convex. Interpolate integer upper bounds
+                // from the original endpoints; require coverage at depth d from the
+                // left and right to meet (cross-multiply the two parameters).
+                let [left, right] = [terms[item.iu], terms[item.iv]];
+                let d = (-best.floor()) as i128;
+                if best < 0.
+                    && d <= 3_000_000_000
+                    && let (Some(a), Some(b), Some(c), Some(e)) =
+                        (left.distance_bound(at(0.)), left.distance_bound(at(1.)), right.distance_bound(at(0.)), right.distance_bound(at(1.)))
+                    && a <= d
+                    && e <= d
+                    && (b <= d || c <= d || (d - a) * (c - e) >= (c - d) * (b - a))
+                {
                     continue;
                 }
                 return Err(CheckError::TooLarge { what: "Courtyard subdivision precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize });
@@ -2833,6 +2835,10 @@ fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: 
     for (index, artwork) in footprint.artwork.iter().enumerate() {
         if artwork.purpose == GraphicPurpose::Fabrication {
             work.charge(graphic_work(&artwork.graphic.geometry))?;
+            if let Some(curve) = CircularPath::artwork(&artwork.graphic.geometry) {
+                record(FabricationRef::Artwork { index }, curve.courtyard(&shapes, work)?);
+                continue;
+            }
             let closed = matches!(artwork.graphic.geometry, Geometry::Rectangle { .. } | Geometry::Polyline { closed: true, .. });
             for path in artwork.graphic.paths() {
                 if let [only] = path.as_slice() {
@@ -3112,6 +3118,7 @@ fn exposed_mounting_land(pad: &RectPad, footprint_process: Option<Process>, work
 fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut Listing<'_>) -> Result<(), CheckError> {
     let default_half = DEFAULT_SILK_STROKE_NM as f64 / 2.;
     let mut segments: Vec<SilkSegment> = Vec::new();
+    let mut arcs = Vec::new();
     let mut filled_regions = Vec::new();
     for path in &footprint.silkscreen {
         work.charge(path.points.len())?;
@@ -3134,8 +3141,12 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
             work.charge(graphic_work(&artwork.graphic.geometry))?;
             let half = artwork.graphic.stroke_nm.max(0) as f64 / 2.;
             let closed = matches!(artwork.graphic.geometry, Geometry::Rectangle { .. } | Geometry::Polyline { closed: true, .. });
-            for path in artwork.graphic.paths() {
-                push_polyline_segments(&path, closed, half, &mut segments);
+            if let Some(curve) = CircularPath::artwork(&artwork.graphic.geometry) {
+                arcs.push((curve, half));
+            } else {
+                for path in artwork.graphic.paths() {
+                    push_polyline_segments(&path, closed, half, &mut segments);
+                }
             }
             if artwork.graphic.fill != Fill::None
                 && let Some(region) = ClosedRegion::from_geometry(&artwork.graphic.geometry)
@@ -3146,7 +3157,7 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
             }
         }
     }
-    if segments.is_empty() && filled_regions.is_empty() {
+    if segments.is_empty() && arcs.is_empty() && filled_regions.is_empty() {
         return Ok(());
     }
     for occurrence in &footprint.pads {
@@ -3154,6 +3165,10 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
         let Some(land) = exposed_mounting_land(&occurrence.pad, footprint.process, work)? else { continue };
         let pad_units = land.work_units();
         let mut worst: Option<f64> = None;
+        for &(curve, half) in &arcs {
+            let clearance = curve.silk(&land, work)? - half;
+            worst = Some(worst.map_or(clearance, |current| current.min(clearance)));
+        }
         for segment in &segments {
             work.charge(16usize.saturating_mul(pad_units))?;
             let clearance = signed_dist_segment_to_pad(segment.a, segment.b, &land, work)? - segment.half_stroke_nm;
@@ -3209,6 +3224,53 @@ fn point_bounds(points: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64, f
 }
 
 type MarkBounds = (f64, f64, f64, f64);
+
+#[derive(Clone, Copy)]
+struct DiagonalStroke {
+    line: (i128, i128, i128),
+    left: Point,
+    right: Point,
+}
+
+// Use an exact primitive direction and line intercept before losing the slope in a box.
+fn diagonal_stroke(points: &[Point]) -> Option<DiagonalStroke> {
+    let left = *points.iter().min_by_key(|p| p.x_nm)?;
+    let right = *points.iter().max_by_key(|p| p.x_nm)?;
+    let dx = i128::from(right.x_nm) - i128::from(left.x_nm);
+    let dy = i128::from(right.y_nm) - i128::from(left.y_nm);
+    if dx == 0 || dy == 0 {
+        return None;
+    }
+    let (mut gcd, mut rem) = (dx, dy.abs());
+    while rem != 0 {
+        (gcd, rem) = (rem, gcd % rem);
+    }
+    let (x, y) = (dx / gcd, dy / gcd);
+    let intercept = |p: &Point| x * i128::from(p.y_nm) - y * i128::from(p.x_nm);
+    let c = intercept(&left);
+    points.iter().all(|p| intercept(p) == c).then_some(DiagonalStroke { line: (x, y, c), left, right })
+}
+
+fn merge_diagonal_strokes(
+    mut strokes: Vec<(GraphicPurpose, i64, DiagonalStroke)>,
+    bounds: &mut Vec<MarkBounds>,
+    work: &mut Budget,
+) -> Result<(), CheckError> {
+    work.charge(sort_units(strokes.len()))?;
+    strokes.sort_unstable_by_key(|(purpose, width, s)| (*purpose == GraphicPurpose::Fabrication, *width, s.line, s.left.x_nm));
+    let mut iter = strokes.into_iter().peekable();
+    while let Some((purpose, width, mut s)) = iter.next() {
+        work.charge(1)?;
+        while let Some((_, _, next)) = iter.next_if(|(p, w, t)| *p == purpose && *w == width && t.line == s.line && t.left.x_nm <= s.right.x_nm) {
+            work.charge(1)?;
+            if next.right.x_nm > s.right.x_nm {
+                s.right = next.right;
+            }
+        }
+        bounds.push((s.left.x_nm as f64, s.right.x_nm as f64, s.left.y_nm.min(s.right.y_nm) as f64, s.left.y_nm.max(s.right.y_nm) as f64));
+    }
+    Ok(())
+}
 
 /// Deduplicate candidate mark bounding boxes and merge contiguous axis-aligned centerlines so
 /// duplicate or segmented ticks count as one orientation mark. Propagates `CheckError` when
@@ -3346,9 +3408,12 @@ fn pin1_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut 
         footprint.pads.iter().map(|p| p.pad.center.y_nm as f64).sum::<f64>() / count,
     );
     let mut candidate_bounds = Vec::new();
+    let mut strokes = Vec::new();
     for path in &footprint.silkscreen {
         work.charge(path.points.len())?;
-        if let Some(bounds) = point_bounds(path.points.iter().map(|p| (p.x_nm as f64, p.y_nm as f64))) {
+        if let Some(stroke) = diagonal_stroke(&path.points) {
+            strokes.push((GraphicPurpose::Silkscreen, DEFAULT_SILK_STROKE_NM, stroke));
+        } else if let Some(bounds) = point_bounds(path.points.iter().map(|p| (p.x_nm as f64, p.y_nm as f64))) {
             candidate_bounds.push(bounds);
         }
     }
@@ -3365,11 +3430,18 @@ fn pin1_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut 
     for artwork in &footprint.artwork {
         if matches!(artwork.purpose, GraphicPurpose::Silkscreen | GraphicPurpose::Fabrication) {
             work.charge(graphic_work(&artwork.graphic.geometry))?;
-            if let Some(bounds) = point_bounds(artwork.graphic.paths().iter().flatten().map(|p| (p.x_nm as f64, p.y_nm as f64))) {
+            let paths = artwork.graphic.paths();
+            if matches!(artwork.graphic.geometry, Geometry::Line { .. } | Geometry::Polyline { .. })
+                && let [path] = paths.as_slice()
+                && let Some(stroke) = diagonal_stroke(path)
+            {
+                strokes.push((artwork.purpose, artwork.graphic.stroke_nm, stroke));
+            } else if let Some(bounds) = point_bounds(paths.iter().flatten().map(|p| (p.x_nm as f64, p.y_nm as f64))) {
                 candidate_bounds.push(bounds);
             }
         }
     }
+    merge_diagonal_strokes(strokes, &mut candidate_bounds, work)?;
     // Authored duplicate marks (including a reversed stroke) are not extra evidence. Merge
     // contiguous axis-aligned centerlines so splitting a simple tick does not change the vote.
     let candidate_bounds = normalize_mark_bounds(candidate_bounds, work)?;

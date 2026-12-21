@@ -3318,6 +3318,23 @@ fn pin_one_marker_requires_distinct_land_or_unambiguous_mark_on_multi_pad_footpr
     }
     assert_eq!(rules(&check(&Capture::from_item(&symmetric.snapshot()).unwrap())), [RuleId::FootprintPin1Missing]);
 
+    // A diagonal tick has the same vote when split into reversed contiguous paths.
+    for split in [false, true] {
+        let mut ticks = unmarked_three_pad();
+        let mut tick = |x0, y0, x1, y1| {
+            let path = SilkPath { points: vec![Point { x_nm: x0, y_nm: y0 }, Point { x_nm: x1, y_nm: y1 }], closed: false };
+            ticks.execute(ticks.revision(), Action::Insert { primitive: Primitive::Silkscreen { path } }).unwrap();
+        };
+        tick(1_100_000, -200_000, 1_300_000, 200_000);
+        if split {
+            tick(-1_100_000, -200_000, -1_200_000, 0);
+            tick(-1_300_000, 200_000, -1_200_000, 0);
+        } else {
+            tick(-1_100_000, -200_000, -1_300_000, 200_000);
+        }
+        assert_eq!(rules(&check(&Capture::from_item(&ticks.snapshot()).unwrap())), [RuleId::FootprintPin1Missing]);
+    }
+
     // Adding a silkscreen artwork dot near pad 1 breaks the symmetry and clears the finding.
     let dot = Artwork {
         height_min_nm: None,
@@ -3551,6 +3568,52 @@ fn courtyard_refines_many_circle_handoffs_or_returns_a_budget_error() {
     assert_eq!(refine(&mut work), Err(CheckError::Cancelled));
 }
 
+#[test]
+fn curved_artwork_keeps_between_vertex_protrusions_and_silk_overlap() {
+    let center = Point { x_nm: 0, y_nm: 0 };
+    let circle = Geometry::Circle { center, radius_nm: 1_000_000 };
+    let arc = |start_degrees, sweep_degrees| Geometry::Arc { center, radius_nm: 1_000_000, start_degrees, sweep_degrees };
+    let artwork = |purpose, geometry| Primitive::Artwork {
+        artwork: Artwork { height_min_nm: None, height_max_nm: None, purpose, graphic: Graphic { geometry, stroke_nm: 100_000, fill: Fill::None } },
+    };
+    let courtyard = |half| Primitive::Outline {
+        graphic: GraphicRect {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            center,
+            width_nm: 2 * half,
+            height_nm: 4_000_000,
+            rotation: 2,
+        },
+    };
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.objects.clear();
+    item.objects.insert(1, Primitive::Pad { pad: land("1", 0, (200_000, 200_000), PadShape::Circle, None) });
+    for geometry in [circle.clone(), arc(0, 240), arc(240, -240)] {
+        item.objects.insert(2, courtyard(999_700));
+        item.objects.insert(3, artwork(GraphicPurpose::Fabrication, geometry));
+        let report = check(&Capture::from_item(&item).unwrap());
+        assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+        assert_eq!(report.findings()[0].measured.value, -300);
+        assert_eq!(report.findings()[0].fabrication, [FabricationRef::Artwork { index: 0 }]);
+        item.objects.insert(2, courtyard(1_000_000));
+        assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+    }
+    item.objects.insert(2, courtyard(2_000_000));
+    let mut pad = land("1", 1_149_284, (200_000, 200_000), PadShape::Circle, None);
+    pad.center.y_nm = 37_624;
+    item.objects.insert(1, Primitive::Pad { pad });
+    for geometry in [circle, arc(0, 240), arc(240, -240)] {
+        item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, geometry));
+        let report = check(&Capture::from_item(&item).unwrap());
+        assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+        assert_eq!(report.findings()[0].measured.value, -101);
+    }
+    item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, arc(90, 180)));
+    assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+}
+
 /// Exact-integer handoffs at non-dyadic segment parameters must converge cleanly instead of
 /// failing with a precision error when the secant lower bound rounds a few ULPs below `best.floor()`.
 #[test]
@@ -3596,6 +3659,15 @@ fn non_convex_courtyard_exact_integer_non_dyadic_handoffs_do_not_abort() {
     let mut work = Budget::work(MAX_WORK);
     let margin = min_outside_margin_on_piece(&terms, at, 0., 1., -10., &mut work).unwrap();
     assert_eq!(margin.floor() as i64, -12);
+}
+
+#[test]
+fn adjacent_parameters_without_a_floor_certificate_fail_closed() {
+    let terms =
+        [OutsideMarginTerm::Circle { center: (-2., 0.), radius: 1. }, OutsideMarginTerm::Circle { center: (2. + 4. * f64::EPSILON, 0.), radius: 1. }];
+    let at = |t: f64| ((t - 0.5) * 8., 0.);
+    let result = min_outside_margin_on_piece(&terms, at, 0.5, 0.5_f64.next_up(), -1., &mut Budget::work(MAX_WORK));
+    assert!(matches!(result, Err(CheckError::TooLarge { .. })));
 }
 
 /// A representable handoff just below an integer floor must still be split and evaluated rather
@@ -3868,6 +3940,23 @@ fn multi_shape_concave_and_slanted_courtyard_protrusions_are_caught() {
     let report = check(&Capture::from_item(&gap.snapshot()).unwrap());
     assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
     assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    assert_eq!(report.findings()[0].measured.value, -50_000);
+
+    // Cover the gap at both pad edges and at its anchor, leaving only an interior slit.
+    for (bottom, top) in [(-1_000_000, 50_000), (100_000, 1_000_000)] {
+        let graphic = GraphicRect {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            center: Point { x_nm: 50_000, y_nm: (bottom + top) / 2 },
+            width_nm: 300_000,
+            height_nm: top - bottom,
+            rotation: 0,
+        };
+        gap.execute(gap.revision(), Action::Insert { primitive: Primitive::Outline { graphic } }).unwrap();
+    }
+    let report = check(&Capture::from_item(&gap.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
     assert!(report.findings()[0].measured.value < 0);
 
     // 2. Concave L-shaped closed-polyline courtyard: all four corners of pad 1 lie inside the L,
