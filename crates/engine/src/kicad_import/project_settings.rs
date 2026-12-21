@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 /// Apply supported project defaults to a converted board and report unconverted settings.
 /// An out-of-range setting leaves the imported geometry available with its native defaults.
 pub fn apply(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
+    apply_variables(imported, settings)?;
+    apply_board_defaults(imported, settings)
+}
+
+/// Apply board defaults after the schematic has already imported project variables.
+pub fn apply_board_defaults(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
     let design_rules = &settings["board"]["design_settings"]["rules"];
     let net_settings = &settings["net_settings"];
     let default_class = net_settings["classes"].as_array().and_then(|classes| classes.iter().find(|entry| entry["name"] == "Default"));
@@ -17,9 +23,6 @@ pub fn apply(imported: &mut Imported, settings: &Value) -> Result<(), CommandErr
         })
     {
         imported.report.note("KiCad named net classes and assignments left out");
-    }
-    if settings["text_variables"].as_object().is_some_and(|variables| !variables.is_empty()) {
-        imported.report.note("KiCad project text variables left out");
     }
     let Some(target) = imported.project.board_target() else {
         if !design_rules.is_null() || default_class.is_some() {
@@ -58,7 +61,7 @@ pub fn apply(imported: &mut Imported, settings: &Value) -> Result<(), CommandErr
     };
     let mut scratch = Session::default();
     scratch.open_snapshot(imported.project.clone());
-    let params = json!({"expected_revision":scratch.revision(),"board":target.board,"rules":values});
+    let params = rules::set_rules_params(target.board, scratch.revision(), Some(values));
     match scratch.apply(rules::SET_RULES, &params) {
         Ok(_) => {
             imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
@@ -67,5 +70,45 @@ pub fn apply(imported: &mut Imported, settings: &Value) -> Result<(), CommandErr
         Err(error) => return Err(error),
     }
     imported.report.note("other KiCad project rules and settings left out");
+    Ok(())
+}
+
+/// Apply project text variables before electrical names are validated or matched.
+pub(super) fn apply_variables(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
+    if let Some(variables) = settings["text_variables"].as_object() {
+        let mut names = std::collections::BTreeSet::new();
+        for name in variables.keys() {
+            if !names.insert(name.to_ascii_lowercase()) {
+                return Err(CommandError::InvalidParams("KiCad text variables differing only in case cannot share the native parameter list".into()));
+            }
+        }
+        let mut scratch = Session::default();
+        scratch.open_snapshot(imported.project.clone());
+        for (name, value) in variables {
+            // Only accept a case variant when the native text resolver maps that exact token
+            // to the same project field. The source collision check above still applies.
+            if let Some(&standard) = crate::parameters::PROJECT_STANDARD.iter().find(|standard| standard.eq_ignore_ascii_case(name))
+                && standard != name
+                && crate::parameters::variable_sheet_key(name) != Some(standard)
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "KiCad text variable {name} conflicts with a differently cased native standard parameter"
+                )));
+            }
+            let Some(value) = value.as_str() else {
+                imported.report.note(&format!("KiCad text variable {name} left out: expected a string"));
+                continue;
+            };
+            match scratch.apply(crate::parameters::SET, &json!({"scope":"project","name":name,"value":value,"expected_revision":scratch.revision()}))
+            {
+                Ok(_) => {}
+                Err(CommandError::InvalidParams(reason) | CommandError::CapExceeded(reason)) => {
+                    imported.report.note(&format!("KiCad text variable {name} left out: {reason}"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
+    }
     Ok(())
 }

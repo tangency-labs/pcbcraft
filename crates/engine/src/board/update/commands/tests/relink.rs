@@ -91,7 +91,7 @@ fn relink_recovers_every_stripped_id_without_additions_or_removals() {
     assert_eq!(report["changes"]["removed_nets"], json!([]));
     assert_eq!(report["changes"]["added_nets"], json!([]));
     assert_eq!(report["changes"]["blockers"], json!([]));
-    assert_eq!(report["removal_safety"]["unblocked_removals"], 0);
+    assert_eq!(report["removal_safety"]["parts"], json!([]));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     let revision = session.revision();
     let replaced = session.apply(APPLY_UPDATE, &json!({"plan_token":ordinary["plan_token"],"expected_revision":revision})).unwrap_err();
@@ -112,8 +112,7 @@ fn relink_recovers_every_stripped_id_without_additions_or_removals() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
-/// A regenerated display name remains a separately reported net difference,
-/// grouped with the recovered links so deferring it keeps accepted names intact.
+/// A regenerated display name can be deferred independently of either link.
 #[test]
 fn relink_preserves_review_of_regenerated_net_display_names() {
     let mut session = super::super::super::tests::fixture();
@@ -132,7 +131,32 @@ fn relink_preserves_review_of_regenerated_net_display_names() {
     assert_ne!(removed[0]["display_name"], added[0]["display_name"]);
     let choices = report["change_choices"].as_array().unwrap();
     assert_eq!(choices.len(), 4);
-    assert!(choices.iter().all(|choice| choice["id"] == choices[0]["id"]));
+    let rename = &choices[2]["id"];
+    assert_eq!(rename, &choices[3]["id"]);
+    assert_ne!(rename, &choices[0]["id"]);
+    assert_ne!(rename, &choices[1]["id"]);
+    assert_ne!(choices[0]["id"], choices[1]["id"]);
+    let physical = session.project().unwrap().board.footprints().to_vec();
+    let snapshot = session.snapshot().unwrap();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[rename]}));
+    let board = &session.project().unwrap().board;
+    assert_eq!(json!(board.baseline.as_ref().unwrap().nets[0]), removed[0]);
+    for (mut expected, id) in physical.into_iter().zip(new) {
+        expected.component = id;
+        assert_eq!(board.footprints().iter().find(|footprint| footprint.component == id), Some(&expected));
+    }
+    let residual = plan(&mut session);
+    assert_eq!(residual["changes"]["components"], json!([]));
+    assert_eq!(residual["changes"]["removed_nets"], report["changes"]["removed_nets"]);
+    assert_eq!(residual["changes"]["added_nets"], report["changes"]["added_nets"]);
+
+    session.open_snapshot(snapshot);
+    let report = recovery(&mut session);
+    let choices = &report["change_choices"];
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[choices[1]["id"],choices[2]["id"]]}));
+    let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(baseline.nets[0].terminals.iter().map(|key| key.component).collect::<Vec<_>>(), [old[1], new[0]]);
+    assert_eq!(json!(baseline.nets[0].display_name), removed[0]["display_name"]);
 }
 
 /// Explicit conflicting package intent does not establish correspondence by name.
@@ -196,7 +220,7 @@ fn relink_review_stays_one_row_per_part_on_a_populated_board() {
     assert_eq!(rows.len(), 80);
     assert!(rows.iter().all(|row| row["kind"] == "relinked"));
     assert_eq!(report["change_choices"].as_array().unwrap().len(), rows.len());
-    assert_eq!(report["removal_safety"]["unblocked_removals"], 0);
+    assert_eq!(report["removal_safety"]["parts"], json!([]));
 }
 
 /// A partial Apply gives the accepted unplaced relink a usable assignment, not the deferred one.
@@ -317,13 +341,14 @@ fn relink_choice_can_be_deferred_with_dependent_net_changes() {
     let residual = recovery(&mut session);
     assert_eq!(residual["changes"]["components"].as_array().unwrap().len(), 2);
 }
+
 /// Designator relink preserves locked board-only footprints and refuses non-boolean flags cleanly.
 #[test]
 fn relink_preserves_locked_board_only_footprint() {
     let mut session = initialized();
     let mut snapshot = session.project().unwrap().clone();
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
-    let board_only_id = snapshot.allocation_high_water() + 1;
+    let board_only_id = snapshot.board.footprints().iter().map(|footprint| footprint.id).max().unwrap_or(0) + 1;
     let mut board_only = crate::board::Footprint::new(board_only_id, 0, 1, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 });
     board_only.board_reference = Some("H1".into());
     board_only.library = Some(package.library.clone());
@@ -338,7 +363,7 @@ fn relink_preserves_locked_board_only_footprint() {
         board.definitions.insert(package.key(), package);
         board.append_saved(board_only).unwrap();
     }
-    snapshot.numeric_id_high_water = Some(board_only_id);
+    snapshot.numeric_id_high_water = Some(snapshot.allocation_high_water());
     let bytes = encode_documents(Arc::new(snapshot)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
 

@@ -210,7 +210,7 @@ fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
     (0..count)
         .map(|index| {
-            edit(session, PLACE_RESISTOR, json!({"x_nm":20_000_000 + index * 10_000_000,"y_nm":0}));
+            edit(session, PLACE_RESISTOR, json!({"x_nm":20_000_000 + index * 10_000_000,"y_nm":0,"connect_pins":false}));
             let id = *session.project().unwrap().components.last_key_value().unwrap().0;
             if assign {
                 edit(
@@ -223,97 +223,6 @@ fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
             id
         })
         .collect()
-}
-
-/// Build an accepted board of the requested size using only project, schematic and PCB commands.
-fn removal_fixture(accepted_parts: u64, connected: bool) -> Session {
-    let mut session = super::super::tests::fixture();
-    stage_parts(&mut session, accepted_parts - 2, true);
-    if connected {
-        let symbols = &session.project().unwrap().symbols;
-        let (first, second) = (symbols[0].id(), symbols[1].id());
-        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
-    }
-    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
-    session
-}
-
-/// Delete schematic symbols, leaving their accepted board predecessors pending review.
-fn stage_removals(session: &mut Session, count: usize) {
-    let symbols: Vec<_> = session.project().unwrap().symbols.iter().take(count).map(|symbol| symbol.id()).collect();
-    assert_eq!(symbols.len(), count);
-    for symbol in symbols {
-        edit(session, DELETE_SYMBOL, json!({"symbol":symbol}));
-    }
-}
-
-/// Removing 30% is refused through both Apply modes without confirmation, with no
-/// authored mutation. The same plan can be explicitly confirmed and undone in one step.
-#[test]
-fn removal_safety_refuses_thirty_percent_without_confirmation() {
-    let mut session = removal_fixture(40, false);
-    stage_removals(&mut session, 12);
-    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    session.open_snapshot(decode_documents(&saved).unwrap());
-    let report = plan(&mut session);
-    assert_eq!(report["removal_safety"], json!({"accepted_parts":40,"limit":10,"unblocked_removals":12}));
-    let token = &report["plan_token"];
-    let revision = session.revision();
-    let before = session.snapshot().unwrap();
-    for mut params in [json!({}), json!({"exclude_changes":[]}), json!({"confirm_removals":false})] {
-        params["plan_token"] = token.clone();
-        params["expected_revision"] = json!(revision);
-        let error = session.apply(APPLY_UPDATE, &params).unwrap_err();
-        assert!(error.to_string().contains("remove 12 of 40 accepted parts (limit 10)"), "{error}");
-        assert_eq!(session.revision(), revision);
-        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-        assert_eq!(session.board_update_report().unwrap(), report);
-    }
-    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"confirm_removals":true}));
-    assert_eq!(session.revision(), revision + 1);
-    let accepted = session.snapshot().unwrap();
-    assert_eq!(accepted.board.baseline.as_ref().unwrap().components.len(), 28);
-    assert!(accepted.board.footprints().is_empty());
-    assert!(session.cached_board_update().is_none());
-    let updated = encode_documents(accepted).unwrap();
-    assert_eq!(encode_documents(decode_documents(&updated).unwrap()).unwrap(), updated);
-    session.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
-}
-
-/// Fractional thresholds round down, and added parts do not dilute the old population.
-#[test]
-fn removal_safety_uses_accepted_population_and_inclusive_boundary() {
-    for (accepted_parts, limit) in [(43, 10), (44, 11)] {
-        let mut session = removal_fixture(accepted_parts, false);
-        stage_removals(&mut session, 11);
-        stage_parts(&mut session, 1, true);
-        let report = plan(&mut session);
-        assert_eq!(report["removal_safety"], json!({"accepted_parts":accepted_parts,"limit":limit,"unblocked_removals":11}));
-        let revision = session.revision();
-        let result = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision}));
-        assert_eq!(result.is_ok(), limit == 11, "{result:?}");
-        assert_eq!(session.revision(), revision + u64::from(limit == 11));
-    }
-}
-
-/// Count parts, not checkboxes. Deferring a shared choice omits both connected removals.
-#[test]
-fn removal_safety_counts_each_part_in_a_selected_group() {
-    let mut session = removal_fixture(20, true);
-    stage_removals(&mut session, 11);
-    let report = plan(&mut session);
-    let choices = &report["change_choices"];
-    let group = &choices[0]["id"];
-    assert_eq!(*group, choices[1]["id"]);
-    let revision = session.revision();
-    let error =
-        session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[],"expected_revision":revision})).unwrap_err();
-    assert!(error.to_string().contains("remove 11 of 20 accepted parts (limit 10)"), "{error}");
-    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[group]}));
-    let residual = plan(&mut session);
-    assert_eq!(residual["removal_safety"], json!({"accepted_parts":11,"limit":10,"unblocked_removals":2}));
-    assert_eq!(session.project().unwrap().board.footprints().len(), 2);
 }
 
 /// Apply a bounded 80-part command-built design and check that re-comparing finds
@@ -334,6 +243,7 @@ fn apply_reports_no_residual_on_bounded_connected_board() {
     let revision = session.revision();
     let applied = session.execute(APPLY_UPDATE, &json!({"plan_token":review["plan_token"],"expected_revision":revision})).unwrap();
     assert_eq!(applied["revision"], revision + 1);
+    assert_eq!(applied["board_update_result"], json!({"complete":true,"remaining_changes":0}));
     assert_eq!(
         applied["board_update_residual"],
         json!({"status":"compared","change_count":0,"changes":{"components":[],"removed_nets":[],"added_nets":[],"blockers":[]},"component_details":{}})
@@ -363,9 +273,10 @@ fn apply_report_budget_failure_preserves_committed_edit() {
         let proposal = plan(&mut session);
         let revision = session.revision();
         let mut params = json!({"plan_token":proposal["plan_token"],"expected_revision":revision});
-        let result = session.execute_board_update_with_budget(&params, false, budget).unwrap();
+        let result = session.execute_board_update_with_budget(&params, |session| json!({"revision":session.revision()}), budget).unwrap();
         assert_eq!(result["revision"], revision + 1);
         assert_eq!(session.revision(), revision + 1);
+        assert_eq!(result["board_update_result"], json!({"complete":true,"remaining_changes":0}));
         let report = &result["board_update_residual"];
         assert_eq!(report["status"], expected_status);
         if expected_status == "unavailable" {
@@ -424,6 +335,34 @@ fn selective_apply_leaves_one_of_five_pending() {
     assert_eq!(residual["can_apply"], true);
 }
 
+/// JSON Schema integer IDs can arrive as whole-number floats in both commands.
+#[test]
+fn selective_apply_accepts_integral_floats_and_applies_two_of_five() {
+    let mut session = initialized();
+    let ids = stage_parts(&mut session, 5, true);
+    let report = plan(&mut session);
+    let choice = |index: usize| report["change_choices"][index]["id"].as_f64().unwrap();
+    let params = json!({"expected_revision":session.revision(),"exclude_changes":[choice(0),choice(2)]});
+    let subset = session.execute(PREVIEW_UPDATE, &params).unwrap();
+    let token = &subset["board_update_preview"]["plan_token"];
+    let params = json!({"plan_token":token,"exclude_changes":[choice(4)],"expected_revision":session.revision()});
+    let applied = session.execute(APPLY_UPDATE, &params).unwrap();
+    let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(accepted.components.contains_key(id), matches!(index, 1 | 3));
+    }
+    let pending = plan(&mut session);
+    let expected = [0, 2, 4].map(|i| json!({"kind":"added","component":ids[i]}));
+    assert_eq!(pending["changes"]["components"], json!(expected));
+    let residual = &applied["board_update_residual"];
+    assert_eq!(residual["status"], "compared");
+    assert_eq!(residual["change_count"], 3);
+    assert_eq!(residual["changes"], pending["changes"]);
+    assert_eq!(residual["component_details"], pending["component_details"]);
+    assert!(residual.get("plan_token").is_none());
+    assert_eq!(applied["board_update_result"], json!({"complete":false,"remaining_changes":3}));
+}
+
 /// Reject invalid and replaced selections without touching history; excluding all is a no-op.
 #[test]
 fn selective_apply_validates_ids_and_preserves_noop_bytes() {
@@ -437,6 +376,10 @@ fn selective_apply_validates_ids_and_preserves_noop_bytes() {
     for (token, excluded, reason) in [
         (&old["plan_token"], json!([id]), "unknown or replaced board update preview"),
         (&report["plan_token"], json!([id, id]), "unique positive board update change IDs"),
+        (&report["plan_token"], json!([1, 1.0]), "unique positive board update change IDs"),
+        (&report["plan_token"], json!([1.5]), "unique positive board update change IDs"),
+        (&report["plan_token"], json!([0.0]), "unique positive board update change IDs"),
+        (&report["plan_token"], json!([4294967296.0]), "unique positive board update change IDs"),
         (&report["plan_token"], json!([2]), "must belong to the current board update preview"),
     ] {
         let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"exclude_changes":excluded,"expected_revision":revision})).unwrap_err();
@@ -497,6 +440,111 @@ fn selective_apply_skips_blocked_connection_group_and_keeps_pending_intent() {
     assert_eq!(applied["board_update_residual"]["changes"]["blockers"], json!([{"kind":"missing_package","component":blocked}]));
 }
 
+/// A blocked preview applies only its unblocked changes when Preview or Apply names
+/// `exclude_changes`, even as `[]`. Omitted on both calls, Apply refuses and changes nothing.
+/// Apply reports whether the board is complete and how many changes remain.
+#[test]
+fn blocked_preview_needs_exclude_changes_on_preview_or_apply_for_a_partial_update() {
+    let package = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for (on_preview, on_apply) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut session = initialized();
+        let blocked = stage_parts(&mut session, 1, false)[0];
+        let ready = stage_parts(&mut session, 2, true);
+        let revision = session.revision();
+        let mut params = json!({"expected_revision":revision});
+        if on_preview {
+            params["exclude_changes"] = json!([]);
+        }
+        let report = session.execute(PREVIEW_UPDATE, &params).unwrap()["board_update_preview"].clone();
+        assert_eq!(report["can_apply"], false);
+        assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":blocked}]));
+        let choices = report["change_choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0]["blocked_by"], blocked);
+        assert!(choices[1]["blocked_by"].is_null() && choices[2]["blocked_by"].is_null());
+
+        let mut apply = json!({"plan_token":report["plan_token"],"expected_revision":revision});
+        if on_apply {
+            apply["exclude_changes"] = json!([]);
+        }
+        if !on_preview && !on_apply {
+            let before = encode_documents(session.snapshot().unwrap()).unwrap();
+            let snapshot = session.snapshot().unwrap();
+            for inspect in [true, false] {
+                let refusal = if inspect {
+                    session.execute(APPLY_UPDATE, &apply).unwrap_err()
+                } else {
+                    session.execute_without_inspection(APPLY_UPDATE, &apply).unwrap_err()
+                };
+                assert!(matches!(refusal, CommandError::Unavailable(_)), "{refusal:?}");
+                let message = refusal.to_string();
+                assert!(message.contains("package blockers") && message.contains("exclude_changes"), "{message}");
+                assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+                assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+                assert_eq!(session.revision(), revision);
+                assert_eq!(session.board_update_report().unwrap(), report);
+            }
+            // The refusal keeps the token, so the caller can still opt in with an empty list.
+            apply["exclude_changes"] = json!([]);
+        }
+        let reply = session.execute(APPLY_UPDATE, &apply).unwrap();
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(reply["revision"], revision + 1);
+        assert_eq!(reply["board_update_result"], json!({"complete":false,"remaining_changes":1}));
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert!(!baseline.components.contains_key(&blocked));
+        assert!(ready.iter().all(|id| baseline.components.contains_key(id)));
+        let residual = plan(&mut session);
+        assert_eq!(residual["changes"]["components"], json!([{"kind":"added","component":blocked}]));
+        assert_eq!(residual["change_choices"].as_array().unwrap().len(), 1);
+
+        // Once the blocker is resolved, a token-only Apply completes the update.
+        edit(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{blocked}"),"library":package.library,
+                "definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        let ready = plan(&mut session);
+        assert_eq!(ready["can_apply"], true);
+        let params = json!({"plan_token":ready["plan_token"],"expected_revision":session.revision()});
+        let reply = session.execute_without_inspection(APPLY_UPDATE, &params).unwrap();
+        assert_eq!(reply["revision"], session.revision());
+        assert_eq!(reply["board_update_result"], json!({"complete":true,"remaining_changes":0}));
+        assert!(plan(&mut session)["change_choices"].as_array().unwrap().is_empty());
+    }
+}
+
+/// Exclusions bound to the preview token stay deferred whether Apply omits the list,
+/// passes `[]` or defers more; the reply counts every change left pending.
+#[test]
+fn blocked_preview_keeps_token_exclusions_and_reports_remaining_changes() {
+    for apply_list in [None, Some(false), Some(true)] {
+        let mut session = initialized();
+        let blocked = stage_parts(&mut session, 1, false)[0];
+        let ready = stage_parts(&mut session, 3, true);
+        let full = plan(&mut session);
+        let (deferred, more) = (full["change_choices"][1]["id"].clone(), full["change_choices"][2]["id"].clone());
+        let revision = session.revision();
+        let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[deferred]})).unwrap();
+        let mut apply = json!({"plan_token":subset["board_update_preview"]["plan_token"],"expected_revision":revision});
+        if let Some(narrow) = apply_list {
+            apply["exclude_changes"] = if narrow { json!([more]) } else { json!([]) };
+        }
+        let reply = session.execute_without_inspection(APPLY_UPDATE, &apply).unwrap();
+        let narrowed = apply_list == Some(true);
+        let remaining = if narrowed { 3 } else { 2 };
+        assert_eq!(reply["revision"], revision + 1);
+        assert_eq!(reply["board_update_result"], json!({"complete":false,"remaining_changes":remaining}));
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert!(!baseline.components.contains_key(&blocked));
+        assert!(!baseline.components.contains_key(&ready[0]));
+        assert_eq!(baseline.components.contains_key(&ready[1]), !narrowed);
+        assert!(baseline.components.contains_key(&ready[2]));
+        assert_eq!(plan(&mut session)["change_choices"].as_array().unwrap().len(), remaining);
+    }
+}
+
 /// Build a large, valid board input without incurring thousands of fixture-only edit heals.
 fn large_board(component_count: usize) -> Session {
     let mut session = super::super::tests::fixture();
@@ -515,7 +563,7 @@ fn large_board(component_count: usize) -> Session {
         let mut symbol = prototype.clone();
         symbol.ordinal = id;
         symbol.component = id;
-        symbol.position = crate::Point { x_nm: (index % 32) as i64 * 10_000_000, y_nm: (4 + index / 32) as i64 * 10_000_000 };
+        symbol.position = crate::Point { x_nm: (index % 64) as i64 * 10_000_000, y_nm: (4 + index / 64) as i64 * 10_000_000 };
         Arc::make_mut(&mut project.sheet_mut().symbols).push(symbol);
         let mut assignment = package.clone();
         assignment.component = id;
@@ -560,6 +608,90 @@ fn selective_apply_encodes_large_baseline_once() {
     assert_eq!(session.cached_board_update().unwrap().changes.added_nets, [pending]);
 }
 
+/// Deferring a removal while accepting a new part at the baseline component cap refuses
+/// atomically in both subset preview and direct Apply; accepting both (or removing first) succeeds.
+#[test]
+fn selective_apply_refuses_baseline_over_component_limit() {
+    let mut session = large_board(crate::MAX_SYMBOLS);
+    assert_eq!(session.project().unwrap().board.baseline.as_ref().unwrap().components.len(), crate::MAX_SYMBOLS);
+    let removed_symbol = session.project().unwrap().symbols[2].id();
+    let removed = session.project().unwrap().symbols[2].component;
+    assert!(!session.project().unwrap().board.by_component.contains_key(&removed));
+    edit(&mut session, DELETE_SYMBOL, json!({"symbol":removed_symbol}));
+    let added = stage_parts(&mut session, 1, true)[0];
+    assert_eq!(session.project().unwrap().components.len(), crate::MAX_SYMBOLS);
+
+    let report = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    assert!(preview.changes.blockers.is_empty());
+    assert_eq!(preview.changes.components.len(), 2);
+    let add_row = preview.changes.components.iter().position(|change| *change == ComponentChange::Added { component: added }).unwrap();
+    let remove_row = preview.changes.components.iter().position(|change| *change == ComponentChange::Removed { component: removed }).unwrap();
+    let add_choice = preview.change_choices[add_row].id;
+    let remove_choice = preview.change_choices[remove_row].id;
+    assert_ne!(add_choice, remove_choice);
+
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let before = encode_documents(snapshot.clone()).unwrap();
+
+    let preview_error = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[remove_choice]})).unwrap_err();
+    assert!(matches!(preview_error, CommandError::InvalidParams(_)), "{preview_error:?}");
+    let expected_message = preview_error.to_string();
+    assert!(expected_message.contains("4097 parts") && expected_message.contains("4096 limit"), "{expected_message}");
+    assert!(expected_message.contains("pending part removal") && expected_message.contains("part addition"), "{expected_message}");
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.board_update_report().unwrap(), report);
+
+    let apply_error = session
+        .apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[remove_choice],"expected_revision":revision}))
+        .unwrap_err();
+    assert!(matches!(apply_error, CommandError::InvalidParams(_)), "{apply_error:?}");
+    assert_eq!(apply_error.to_string(), expected_message);
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.board_update_report().unwrap(), report);
+
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    assert_eq!(session.revision(), revision + 1);
+    let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(accepted.components.len(), crate::MAX_SYMBOLS);
+    assert!(accepted.components.contains_key(&added));
+    assert!(!accepted.components.contains_key(&removed));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.baseline.as_ref().unwrap().components.len(), crate::MAX_SYMBOLS);
+    let _ = plan(&mut session);
+    assert!(session.cached_board_update().unwrap().changes.is_noop());
+
+    // Deferring only the addition stays within the limit, and applying the addition afterward succeeds.
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    let refreshed = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let add_row = preview.changes.components.iter().position(|change| *change == ComponentChange::Added { component: added }).unwrap();
+    let add_choice = preview.change_choices[add_row].id;
+    let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"exclude_changes":[add_choice]})).unwrap();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset["board_update_preview"]["plan_token"]}));
+    let reduced = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(reduced.components.len(), crate::MAX_SYMBOLS - 1);
+    assert!(!reduced.components.contains_key(&removed));
+    assert!(!reduced.components.contains_key(&added));
+    let remaining = plan(&mut session);
+    assert_eq!(remaining["changes"]["components"], json!([{"kind":"added","component":added}]));
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":remaining["plan_token"]}));
+    let final_baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(final_baseline.components.len(), crate::MAX_SYMBOLS);
+    assert!(final_baseline.components.contains_key(&added));
+    assert!(!final_baseline.components.contains_key(&removed));
+    assert_ne!(refreshed["plan_token"], remaining["plan_token"]);
+    let _ = plan(&mut session);
+    assert!(session.cached_board_update().unwrap().changes.is_noop());
+}
+
 /// A checked locked removal refuses the whole selective Apply by name; excluding it lets
 /// unrelated unblocked changes apply and leaves the locked placement pending removal.
 #[test]
@@ -579,11 +711,14 @@ fn selective_apply_protects_locked_footprint_and_accepts_independent_change() {
     let report = plan(&mut session);
     assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":missing}]));
     let revision = session.revision();
-    let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
-    assert!(refusal.to_string().contains("package blockers"));
-    assert_eq!(session.revision(), revision);
-    assert_eq!(report["removal_safety"]["unblocked_removals"], 1, "the locked removal is checked, not blocked");
     let before = session.snapshot().unwrap();
+    // Without exclude_changes on either call, the missing package keeps the update all-or-nothing.
+    let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
+    assert!(matches!(refusal, CommandError::Unavailable(_)), "{refusal:?}");
+    let message = refusal.to_string();
+    assert!(message.contains("package blockers") && message.contains("exclude_changes"), "{message}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
     let params = json!({"plan_token":report["plan_token"],"expected_revision":revision,"exclude_changes":[]});
     let refusal = session.apply(APPLY_UPDATE, &params).unwrap_err();
     assert!(matches!(&refusal, CommandError::InvalidParams(message) if message.contains(&format!("footprint-{id}"))), "{refusal}");
@@ -630,7 +765,7 @@ fn selective_apply_preserves_locked_board_only_footprint() {
     let mut session = initialized();
     let mut snapshot = session.project().unwrap().clone();
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
-    let board_only_id = snapshot.allocation_high_water() + 1;
+    let board_only_id = snapshot.board.footprints().iter().map(|footprint| footprint.id).max().unwrap_or(0) + 1;
     let mut board_only = crate::board::Footprint::new(board_only_id, 0, 1, crate::board::Point { x_nm: 15_000_000, y_nm: 15_000_000 });
     board_only.board_reference = Some("H1".into());
     board_only.library = Some(package.library.clone());
@@ -645,7 +780,7 @@ fn selective_apply_preserves_locked_board_only_footprint() {
         board.definitions.insert(package.key(), package);
         board.append_saved(board_only).unwrap();
     }
-    snapshot.numeric_id_high_water = Some(board_only_id);
+    snapshot.numeric_id_high_water = Some(snapshot.allocation_high_water());
     let bytes = encode_documents(Arc::new(snapshot)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
 
@@ -665,21 +800,21 @@ fn selective_apply_preserves_locked_board_only_footprint() {
     assert!(roundtrip.board.footprints().iter().any(|footprint| footprint.id == board_only_id && footprint.board_reference.as_deref() == Some("H1")));
 }
 
-/// A package replacement with incompatible pad overrides is blocked in preview, refused by full Apply,
-/// and skipped by selective Apply so independent changes still apply.
+/// Incompatible placed-pad overrides block only the affected package replacement.
 #[test]
 fn selective_apply_respects_pad_overrides_on_package_replacement() {
     let mut session = initialized();
     let mut snapshot = session.project().unwrap().clone();
-    let (target_component, target_id) = {
+    let (target_component, target_id, pad_number) = {
         let board = Arc::make_mut(&mut snapshot.board);
         let footprint = &mut board.footprints[0];
         let def = board.definitions[&footprint.key().unwrap()].clone();
         let mut pad = def.pads[0].clone();
         pad.width_nm += 100_000;
-        footprint.pad_overrides.insert(pad.number.clone(), pad);
+        let pad_number = pad.number.clone();
+        footprint.pad_overrides.insert(pad_number.clone(), pad);
         board.pad_override_format = true;
-        (footprint.component, footprint.id)
+        (footprint.component, footprint.id, pad_number)
     };
     let bytes = encode_documents(Arc::new(snapshot)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
@@ -693,49 +828,260 @@ fn selective_apply_respects_pad_overrides_on_package_replacement() {
     );
     let added = stage_parts(&mut session, 1, true)[0];
     let report = plan(&mut session);
-    assert_eq!(
-        report["changes"]["blockers"],
-        json!([{"kind":"pad_override_conflict","component":target_component,"footprint":target_id,"pads":["1"]}])
-    );
+    let expected_blockers = json!([{"kind":"pad_override_conflict","component":target_component,"footprint":target_id,"pads":[pad_number]}]);
+    assert_eq!(report["can_apply"], false);
+    assert_eq!(report["changes"]["blockers"], expected_blockers);
     let components = report["changes"]["components"].as_array().unwrap();
     let replacement = components.iter().position(|change| change == &json!({"kind":"package","component":target_component})).unwrap();
-    assert_eq!(report["change_choices"][replacement]["blocked_by"], json!(target_component));
+    assert_eq!(report["change_choices"][replacement]["blocked_by"], target_component);
 
     let revision = session.revision();
-    let before = session.snapshot().unwrap();
+    let footprint = format!("footprint-{target_id}");
+    let pad = format!("pad {pad_number}");
+    // A token-only Apply of a blocked preview keeps the existing all-or-nothing refusal.
+    let unchanged = session.snapshot().unwrap();
     let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
-    assert!(
-        matches!(&refusal, CommandError::Unavailable(message) if message.contains(&format!("footprint-{target_id}")) && message.contains("pad 1")),
-        "{refusal}"
-    );
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert!(matches!(refusal, CommandError::Unavailable(_)), "{refusal:?}");
+    let message = refusal.to_string();
+    assert!(message.contains(&footprint) && message.contains(&pad) && message.contains("exclude_changes"), "{message}");
+    assert!(Arc::ptr_eq(&unchanged, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
-
+    assert_eq!(session.board_update_report().unwrap(), report);
+    // An explicit empty list opts in to the unblocked addition with the same token.
     edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[]}));
+    assert_eq!(session.revision(), revision + 1);
 
     let project = session.project().unwrap();
     let kept = project.board.footprints().iter().find(|footprint| footprint.id == target_id).unwrap();
     assert!(!kept.pad_overrides.is_empty());
     assert!(project.board.baseline.as_ref().unwrap().components.contains_key(&added));
-    assert_eq!(plan(&mut session)["changes"]["components"], json!([{"kind":"package","component":target_component}]));
+    let remaining = plan(&mut session);
+    assert_eq!(remaining["changes"]["components"], json!([{"kind":"package","component":target_component}]));
+    assert_eq!(remaining["changes"]["blockers"], expected_blockers);
+    let before = session.snapshot().unwrap();
+    let params = json!({"plan_token":remaining["plan_token"],"expected_revision":session.revision(),"exclude_changes":[]});
+    let refusal = session.apply(APPLY_UPDATE, &params).unwrap_err();
+    assert!(matches!(&refusal, CommandError::Unavailable(message) if message.contains(&footprint) && message.contains(&pad)), "{refusal}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision + 1);
 }
 
-/// Adding a net by partial Apply on a pre-display-name baseline is refused cleanly until a full Apply upgrades it.
-#[test]
-fn selective_apply_refuses_adding_net_to_legacy_baseline_until_full_apply() {
+/// Reopen one or two accepted connections without their generated display names.
+fn legacy_connections(two: bool) -> Session {
     let mut session = initialized();
-    let symbols = &session.project().unwrap().symbols;
-    let (first, second) = (symbols[0].id(), symbols[1].id());
-    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    if two {
+        stage_parts(&mut session, 2, true);
+    }
+    for pair in 0..if two { 2 } else { 1 } {
+        let symbols = &session.project().unwrap().symbols;
+        let (first, second) = (symbols[pair * 2].id(), symbols[pair * 2 + 1].id());
+        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    }
     let report = plan(&mut session);
     edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
     let mut legacy = session.project().unwrap().clone();
     let baseline = Arc::make_mut(Arc::make_mut(&mut legacy.board).baseline.as_mut().unwrap());
     baseline.format = super::super::FORMAT.into();
-    baseline.nets[0].display_name = None;
+    for net in &mut baseline.nets {
+        net.display_name = None;
+    }
     let bytes = encode_documents(Arc::new(legacy)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
+    session
+}
 
+/// An explicit empty selection filter accepts the same promotion as an omitted filter.
+#[test]
+fn promotion_only_can_be_deferred_then_accepted() {
+    for explicit in [false, true] {
+        let mut session = legacy_connections(false);
+        let revision = session.revision();
+        let report = plan(&mut session);
+        assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 1);
+        assert_eq!(report["change_choices"].as_array().unwrap().len(), 1);
+        let id = &report["change_choices"][0]["id"];
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[id]}));
+        assert_eq!(session.revision(), revision);
+        assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets[0].display_name.is_none());
+        let mut params = json!({"expected_revision":revision});
+        if explicit {
+            params["exclude_changes"] = json!([]);
+        }
+        let next = session.execute(PREVIEW_UPDATE, &params).unwrap();
+        let preview = &next["board_update_preview"];
+        assert_eq!(preview["change_choices"], report["change_choices"]);
+        params["plan_token"] = preview["plan_token"].clone();
+        edit(&mut session, APPLY_UPDATE, params);
+        assert_eq!(session.revision(), revision + 1);
+        assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets[0].display_name.is_some());
+        assert_eq!(plan(&mut session)["change_choices"], json!([]));
+    }
+}
+
+/// A package change cannot implicitly change a deferred legacy name through its reference.
+#[test]
+fn deferred_promotion_keeps_historical_reference_across_package_change() {
+    for preplan in [false, true] {
+        let mut session = legacy_connections(false);
+        let project = session.project().unwrap();
+        let symbol = project.symbols[0].id();
+        let component = project.board.footprints()[0].component;
+        edit(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R9","value":"22k"}));
+        let package = crate::board::definition::basic_components("resistor-0603").unwrap();
+        edit(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":package.library,
+                "definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        let report = plan(&mut session);
+        assert_eq!(report["changes"]["promoted_nets"][0]["from"], "R1.1");
+        let skip = &report["change_choices"][1]["id"];
+        if preplan {
+            let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"exclude_changes":[skip]})).unwrap();
+            edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset["board_update_preview"]["plan_token"]}));
+        } else {
+            edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[skip]}));
+        }
+        let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(decode_documents(&bytes).unwrap());
+        let project = session.project().unwrap();
+        assert_eq!(project.components[&component].reference, "R9");
+        assert_eq!(project.board.footprints()[0].definition, package.id);
+        let baseline = project.board.baseline.as_ref().unwrap();
+        assert!(baseline.nets[0].display_name.is_none());
+        assert_eq!(baseline.net_name(0).as_deref(), Some("R1.1"));
+        let next = plan(&mut session);
+        assert_eq!(next["changes"]["components"], json!([]));
+        assert_eq!(next["changes"]["promoted_nets"], report["changes"]["promoted_nets"]);
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":next["plan_token"]}));
+        assert_eq!(plan(&mut session)["change_choices"], json!([]));
+    }
+}
+
+/// `exclude_changes` on Preview or Apply accepts the rename but leaves an unrelated missing
+/// package pending; omitted on both calls, the blocked update is refused and nothing changes.
+#[test]
+fn promotion_with_independent_blocker_uses_checked_rows_by_default() {
+    for (on_preview, on_apply) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut session = legacy_connections(false);
+        let missing = stage_parts(&mut session, 1, false)[0];
+        let revision = session.revision();
+        let mut params = json!({"expected_revision":revision});
+        if on_preview {
+            params["exclude_changes"] = json!([]);
+        }
+        let preview = session.execute(PREVIEW_UPDATE, &params).unwrap();
+        let report = &preview["board_update_preview"];
+        assert_eq!(report["change_choices"][0]["blocked_by"], missing);
+        assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 1);
+        let mut params = json!({"plan_token":report["plan_token"]});
+        if on_apply {
+            params["exclude_changes"] = json!([]);
+        }
+        if !on_preview && !on_apply {
+            let before = session.snapshot().unwrap();
+            let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
+            assert!(matches!(&refusal, CommandError::Unavailable(message) if message.contains("exclude_changes")), "{refusal}");
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!(session.revision(), revision);
+            assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets[0].display_name.is_none());
+            params["exclude_changes"] = json!([]);
+        }
+        edit(&mut session, APPLY_UPDATE, params);
+        assert_eq!(session.revision(), revision + 1);
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert!(baseline.nets[0].display_name.is_some());
+        assert!(!baseline.components.contains_key(&missing));
+        let next = plan(&mut session);
+        assert_eq!(next["change_choices"].as_array().unwrap().len(), 1);
+        assert_eq!(next["change_choices"][0]["blocked_by"], missing);
+    }
+}
+
+/// Independent part changes can go ahead of a rename or wait until after it.
+#[test]
+fn promotion_and_part_can_be_selected_independently() {
+    for (defer_promotion, filter) in [(false, None), (true, None), (true, Some(false)), (true, Some(true))] {
+        let mut session = legacy_connections(false);
+        let part = stage_parts(&mut session, 1, true)[0];
+        let report = plan(&mut session);
+        let choices = report["change_choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        let skip = &choices[usize::from(defer_promotion)]["id"];
+        let revision = session.revision();
+        let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[skip]})).unwrap();
+        let mut params = json!({"plan_token":subset["board_update_preview"]["plan_token"]});
+        if let Some(repeat) = filter {
+            params["exclude_changes"] = if repeat { json!([skip]) } else { json!([]) };
+        }
+        edit(&mut session, APPLY_UPDATE, params);
+        assert_eq!(session.revision(), revision + 1);
+        let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(decode_documents(&bytes).unwrap());
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert_eq!(baseline.components.contains_key(&part), defer_promotion);
+        assert_eq!(baseline.nets[0].display_name.is_none(), defer_promotion);
+        let remaining = plan(&mut session);
+        assert_eq!(remaining["change_choices"].as_array().unwrap().len(), 1);
+        assert_eq!(remaining["changes"]["promoted_nets"].is_array(), defer_promotion);
+    }
+}
+
+/// Further exclusions cannot restore a deferred rename, even on an empty preview target.
+#[test]
+fn apply_only_narrows_the_preview_selection() {
+    for defer_both in [false, true] {
+        let mut session = legacy_connections(false);
+        let part = stage_parts(&mut session, 1, true)[0];
+        let report = plan(&mut session);
+        let addition = &report["change_choices"][0]["id"];
+        let rename = &report["change_choices"][1]["id"];
+        let excluded = if defer_both { json!([rename, addition]) } else { json!([rename]) };
+        let revision = session.revision();
+        let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":excluded})).unwrap();
+        let token = &subset["board_update_preview"]["plan_token"];
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"exclude_changes":[addition]}));
+        assert_eq!(session.revision(), revision);
+        assert!(session.cached_board_update().is_none());
+        let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(decode_documents(&bytes).unwrap());
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert!(!baseline.components.contains_key(&part));
+        assert!(baseline.nets[0].display_name.is_none());
+        let remaining = plan(&mut session);
+        assert_eq!(remaining["change_choices"], report["change_choices"]);
+        assert_eq!(remaining["changes"]["promoted_nets"], report["changes"]["promoted_nets"]);
+    }
+}
+
+/// A split legacy upgrade is refused by both preview and direct Apply without publication.
+#[test]
+fn split_promotions_are_atomic() {
+    let mut session = legacy_connections(true);
+    let report = plan(&mut session);
+    assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 2);
+    let choices = report["change_choices"].as_array().unwrap();
+    assert_ne!(choices[0]["id"], choices[1]["id"]);
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    for choice in choices {
+        let mut params = json!({"expected_revision":revision,"exclude_changes":[choice["id"]]});
+        let error = session.execute(PREVIEW_UPDATE, &params).unwrap_err();
+        assert!(error.to_string().contains("legacy net renames"), "{error}");
+        params["plan_token"] = report["plan_token"].clone();
+        let error = session.apply(APPLY_UPDATE, &params).unwrap_err();
+        assert!(error.to_string().contains("legacy net renames"), "{error}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert_eq!(session.board_update_report().unwrap(), report);
+    }
+}
+
+/// Adding a net by partial Apply on a pre-display-name baseline is refused cleanly until a full Apply upgrades it.
+#[test]
+fn selective_apply_refuses_adding_net_to_legacy_baseline_until_full_apply() {
+    let mut session = legacy_connections(false);
     stage_parts(&mut session, 2, true);
     let symbols = &session.project().unwrap().symbols;
     let (third, fourth) = (symbols[2].id(), symbols[3].id());
@@ -745,13 +1091,15 @@ fn selective_apply_refuses_adding_net_to_legacy_baseline_until_full_apply() {
     let revision = session.revision();
     let before = encode_documents(snapshot.clone()).unwrap();
     let report = plan(&mut session);
-    let legacy_net_index = report["changes"]["components"].as_array().unwrap().len();
-    let excluded = &report["change_choices"][legacy_net_index]["id"];
+    assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 1);
+    let excluded = &report["change_choices"].as_array().unwrap().last().unwrap()["id"];
+    let error = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[excluded]})).unwrap_err();
+    assert!(error.to_string().contains("legacy net renames"), "{error}");
     let error = session
         .apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[excluded],"expected_revision":revision}))
         .unwrap_err();
     assert!(
-        error.to_string().contains("Resolve blocked changes and apply the whole update once to record net names, then select changes"),
+        error.to_string().contains("Choose all legacy net renames and replacements with new nets, or defer those rows together. Resolve blocked changes before upgrading net names."),
         "{error}"
     );
     assert_eq!(session.revision(), revision);
@@ -801,7 +1149,7 @@ fn selective_apply_refuses_adding_net_to_legacy_baseline_with_blocker() {
     let error =
         session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[],"expected_revision":revision})).unwrap_err();
     assert!(
-        error.to_string().contains("Resolve blocked changes and apply the whole update once to record net names, then select changes"),
+        error.to_string().contains("Choose all legacy net renames and replacements with new nets, or defer those rows together. Resolve blocked changes before upgrading net names."),
         "{error}"
     );
     assert_eq!(session.revision(), revision);
@@ -847,18 +1195,17 @@ fn selective_apply_explains_mixed_legacy_singleton_origins() {
     let report = plan(&mut session);
     let preview = session.cached_board_update().unwrap();
     assert_eq!(preview.changes.components.len(), 1);
-    assert_eq!(preview.changes.removed_nets.len(), 1);
-    assert_eq!(preview.changes.added_nets.len(), 2);
+    assert!(preview.changes.removed_nets.is_empty());
+    assert_eq!(preview.changes.added_nets.len(), 1);
     assert!(preview.changes.blockers.is_empty());
-    let retained = &preview.changes.removed_nets[0];
-    assert_eq!(retained.terminals[0].component, old);
-    assert!(retained.display_name.is_some() && retained.origin.is_none());
-    assert!(preview.changes.added_nets.iter().all(|net| net.needs_origin() && net.origin.is_some() && net.display_name.is_some()));
-    let removal_row = preview.changes.components.len();
-    let addition_start = removal_row + preview.changes.removed_nets.len();
-    let new_row = preview.changes.added_nets.iter().position(|net| net.terminals[0].component == new).unwrap() + addition_start;
-    let excluded = preview.change_choices[removal_row].id;
-    assert_ne!(excluded, preview.change_choices[new_row].id);
+    assert_eq!(preview.changes.promoted_nets.len(), 1);
+    assert_eq!(preview.changes.promoted_nets[0].terminals[0].component, old);
+    assert!(preview.changes.promoted_nets[0].records_origin.is_some());
+    let added = &preview.changes.added_nets[0];
+    assert_eq!(added.terminals[0].component, new);
+    assert!(added.needs_origin() && added.origin.is_some() && added.display_name.is_some());
+    let excluded = preview.change_choices[2].id;
+    assert_ne!(excluded, preview.change_choices[1].id);
 
     let snapshot = session.snapshot().unwrap();
     let revision = session.revision();
@@ -880,6 +1227,219 @@ fn selective_apply_explains_mixed_legacy_singleton_origins() {
     assert!(upgraded.nets.iter().all(|net| net.origin.is_some()));
     assert!(upgraded.components.contains_key(&new));
     assert!(plan(&mut session)["change_choices"].as_array().unwrap().is_empty());
+}
+
+/// Moving pin 2 does not invalidate pin 1's pad-only net on either side of a wire edit.
+#[test]
+fn unrelated_mapping_and_multiland_net_replacement_are_independent() {
+    for (initially_wired, defer_wire, staged) in [(false, true, false), (false, false, true), (true, false, false), (true, true, true)] {
+        let mut session = initialized();
+        let project = session.project().unwrap();
+        let first = project.symbols[0].id();
+        let second = project.symbols[1].id();
+        let r1 = format!("component-{}", project.board.footprints()[0].component);
+        let r2 = format!("component-{}", project.board.footprints()[1].component);
+        let header = crate::board::definition::basic_components("header-1x04-254").unwrap();
+        let assign = |session: &mut Session, pad: &str, unused: &str| {
+            edit(
+                session,
+                ASSIGN_FOOTPRINT,
+                json!({"component":r1,"library":header.library,"definition":header.id,"definition_revision":header.revision,
+                    "mapping":{"1":["1","2"],"2":pad},"unconnected_pads":[unused]}),
+            );
+        };
+        let connect = |session: &mut Session| {
+            edit(session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+        };
+        assign(&mut session, "3", "4");
+        if initially_wired {
+            connect(&mut session);
+        }
+        let initial = plan(&mut session);
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":initial["plan_token"]}));
+        assign(&mut session, "4", "3");
+        if initially_wired {
+            let wires: Vec<_> = session.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+            for wire in wires {
+                edit(&mut session, crate::DELETE_WIRE, json!({"wire":wire}));
+            }
+        } else {
+            connect(&mut session);
+        }
+        let report = plan(&mut session);
+        let choices = report["change_choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 3);
+        assert_ne!(choices[0]["id"], choices[1]["id"]);
+        assert_eq!(choices[1]["id"], choices[2]["id"]);
+        let skip = &choices[usize::from(defer_wire)]["id"];
+        let revision = session.revision();
+        if staged {
+            let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[skip]})).unwrap();
+            edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset["board_update_preview"]["plan_token"]}));
+        } else {
+            edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[skip]}));
+        }
+        assert_eq!(session.revision(), revision + 1);
+        let check = |project: &crate::Project, wired: bool, remapped: bool| {
+            let board = project.boards().next().unwrap();
+            let fp1 = board.footprints().find(|fp| fp.component == r1).unwrap();
+            let fp2 = board.footprints().find(|fp| fp.component == r2).unwrap();
+            let pad = |fp: &crate::board::view::FootprintView<'_>, n: &str| fp.pads.iter().find(|p| p.number == n).unwrap().net_membership;
+            let shared = pad(&fp1, "1").unwrap();
+            assert_eq!(pad(&fp1, "2"), Some(shared));
+            assert_eq!(pad(&fp2, "1"), wired.then_some(shared));
+            let footprint = &project.board.footprints()[0];
+            assert_eq!(footprint.unconnected_pads, [if remapped { "3" } else { "4" }]);
+        };
+        check(session.project().unwrap(), initially_wired == defer_wire, defer_wire);
+        let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(decode_documents(&bytes).unwrap());
+        check(session.project().unwrap(), initially_wired == defer_wire, defer_wire);
+        let remaining = plan(&mut session);
+        let changes = &session.cached_board_update().unwrap().changes;
+        assert_eq!(changes.components.len(), usize::from(!defer_wire));
+        assert_eq!(changes.removed_nets.len(), usize::from(defer_wire));
+        assert_eq!(changes.added_nets.len(), usize::from(defer_wire));
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":remaining["plan_token"]}));
+        check(session.project().unwrap(), !initially_wired, true);
+        let _ = plan(&mut session);
+        assert!(session.cached_board_update().unwrap().changes.is_noop());
+    }
+}
+
+/// Multi-land package replacements stay coupled with a net change whenever separating
+/// them would leave a multi-land terminal without any accepted net.
+#[test]
+fn selective_apply_couples_multiland_package_and_net_changes_in_both_directions() {
+    let mut session = initialized();
+    let ids: Vec<_> = session.project().unwrap().components.keys().copied().collect();
+    let (r1, r2) = (ids[0], ids[1]);
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    let header = crate::board::definition::basic_components("header-1x03-254").unwrap();
+    let resistor = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let r1_addr = format!("component-{r1}");
+    let r2_addr = format!("component-{r2}");
+    let pad_nets = |project: &crate::Project| {
+        let board = project.boards().next().unwrap();
+        let fp1 = board.footprints().find(|fp| fp.component == r1_addr).unwrap();
+        let fp2 = board.footprints().find(|fp| fp.component == r2_addr).unwrap();
+        let pad = |fp: &crate::board::view::FootprintView<'_>, n: &str| fp.pads.iter().find(|p| p.number == n).unwrap().net_membership;
+        (pad(&fp1, "1"), pad(&fp1, "2"), pad(&fp2, "1"))
+    };
+
+    // Forward case: R1 switches 1-land -> 2-land while connecting R1.1 to R2.1.
+    edit(
+        &mut session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r1_addr,"library":header.library,"definition":header.id,"definition_revision":header.revision,
+            "mapping":{"1":["1","2"],"2":"3"}}),
+    );
+    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    let r3 = stage_parts(&mut session, 1, true)[0];
+
+    let _ = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let r1_row = preview.changes.components.iter().position(|change| change.component() == r1).unwrap();
+    let r3_row = preview.changes.components.iter().position(|change| change.component() == r3).unwrap();
+    let net_row = preview.changes.components.len() + preview.changes.removed_nets.len();
+    assert_eq!(preview.changes.added_nets.len(), 1);
+    let coupled = preview.change_choices[r1_row].id;
+    let independent = preview.change_choices[r3_row].id;
+    assert_eq!(preview.change_choices[net_row].id, coupled);
+    assert_ne!(coupled, independent);
+
+    // Subset preview followed by Apply excluding the coupled choice leaves R1 untouched and applies R3.
+    let subset_preview = session
+        .execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"exclude_changes":[coupled]}))
+        .unwrap()["board_update_preview"]
+        .clone();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset_preview["plan_token"],"exclude_changes":[coupled]}));
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().components.contains_key(&r3));
+    assert_eq!(session.project().unwrap().board.footprints()[0].definition, "resistor-0402");
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets.is_empty());
+
+    // Direct exclusion on Apply: defer a new part R4 while applying the coupled multi-land + net group.
+    let r4 = stage_parts(&mut session, 1, true)[0];
+    let report = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let r1_row = preview.changes.components.iter().position(|change| change.component() == r1).unwrap();
+    let r4_row = preview.changes.components.iter().position(|change| change.component() == r4).unwrap();
+    let net_row = preview.changes.components.len() + preview.changes.removed_nets.len();
+    assert_eq!(preview.change_choices[r1_row].id, preview.change_choices[net_row].id);
+    let exclude_r4 = preview.change_choices[r4_row].id;
+    assert_ne!(preview.change_choices[r1_row].id, exclude_r4);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[exclude_r4]}));
+
+    let (p1, p2, r2_p1) = pad_nets(session.project().unwrap());
+    assert!(p1.is_some());
+    assert_eq!(p1, p2);
+    assert_eq!(p1, r2_p1);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(pad_nets(&reopened), (p1, p2, r2_p1));
+    session.open_snapshot(reopened);
+
+    // Inverse case: remove the wire while replacing R1 back to a single-land package.
+    edit(
+        &mut session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r1_addr,"library":resistor.library,"definition":resistor.id,"definition_revision":resistor.revision,
+            "mapping":{"1":"1","2":"2"}}),
+    );
+    let wire_ids: Vec<_> = session.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+    assert!(!wire_ids.is_empty());
+    for wire in wire_ids {
+        edit(&mut session, crate::DELETE_WIRE, json!({"wire":wire}));
+    }
+
+    let report = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let r1_row = preview.changes.components.iter().position(|change| change.component() == r1).unwrap();
+    let r4_row = preview.changes.components.iter().position(|change| change.component() == r4).unwrap();
+    let removed_net_row = preview.changes.components.len();
+    assert_eq!(preview.changes.removed_nets.len(), 1);
+    assert!(preview.changes.added_nets.is_empty());
+    let coupled = preview.change_choices[r1_row].id;
+    assert_eq!(preview.change_choices[removed_net_row].id, coupled);
+    assert_ne!(preview.change_choices[r4_row].id, coupled);
+
+    // Direct exclusion on Apply: defer the coupled replacement + net removal while accepting R4.
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[coupled]}));
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().components.contains_key(&r4));
+    let (p1, p2, r2_p1) = pad_nets(session.project().unwrap());
+    assert!(p1.is_some());
+    assert_eq!(p1, p2);
+    assert_eq!(p1, r2_p1);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(pad_nets(&reopened), (p1, p2, r2_p1));
+    session.open_snapshot(reopened);
+
+    // Subset preview followed by Apply: defer the coupled group again while accepting R5.
+    let r5 = stage_parts(&mut session, 1, true)[0];
+    let _ = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let r1_row = preview.changes.components.iter().position(|change| change.component() == r1).unwrap();
+    let removed_net_row = preview.changes.components.len();
+    let coupled = preview.change_choices[r1_row].id;
+    assert_eq!(preview.change_choices[removed_net_row].id, coupled);
+    let subset_preview = session
+        .execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"exclude_changes":[coupled]}))
+        .unwrap()["board_update_preview"]
+        .clone();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset_preview["plan_token"],"exclude_changes":[coupled]}));
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().components.contains_key(&r5));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(pad_nets(&reopened), (p1, p2, r2_p1));
+    session.open_snapshot(reopened);
+
+    // Applying the remaining coupled group completes cleanly.
+    let remaining = plan(&mut session);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":remaining["plan_token"]}));
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets.is_empty());
+    let _ = plan(&mut session);
+    assert!(session.cached_board_update().unwrap().changes.is_noop());
 }
 
 /// Capability authority is distinct from source incarnation and numeric revision.
@@ -1107,10 +1667,10 @@ fn failed_candidate_validation_is_atomic_and_uninitialized_legacy_is_explicit() 
     let revision = session.revision();
     let Some(ReviewSlot::Eco(plan)) = session.update_plan.as_mut() else { panic!("missing native ECO preview") };
     assert!(matches!(plan.payload, Payload::LegacyLazy));
-    plan.compared.proposed.components.values_mut().next().unwrap().package.as_mut().unwrap().mapping.insert("1".into(), "INVALID".into());
+    plan.proposed.components.values_mut().next().unwrap().package.as_mut().unwrap().mapping.insert("1".into(), "INVALID".into());
     assert!(session.checked_eco_candidate().is_none());
     let Some(ReviewSlot::Eco(plan)) = &session.update_plan else { panic!("missing captured inputs") };
-    let native = apply_candidate(&snapshot, &plan.compared.accepted, &plan.compared.proposed).unwrap_err();
+    let native = apply_candidate(&snapshot, &plan.accepted, &plan.proposed).unwrap_err();
     let before = encode_documents(snapshot.clone()).unwrap();
     let history = (session.undo.len(), session.redo.len());
     use crate::board::relations::{
@@ -1139,5 +1699,208 @@ fn complete_report_limit_is_enforced_without_retaining_payload() {
     assert_eq!(writer.bytes, MAX_PREVIEW_BYTES);
 }
 
+mod annotation;
 mod eligibility;
 mod relink;
+
+/// Build an accepted board of the requested size using only project, schematic and PCB commands.
+fn removal_fixture(accepted_parts: u64, connected: bool) -> Session {
+    let mut session = super::super::tests::fixture();
+    stage_parts(&mut session, accepted_parts - 2, true);
+    if connected {
+        let symbols = &session.project().unwrap().symbols;
+        let (first, second) = (symbols[0].id(), symbols[1].id());
+        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    }
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    session
+}
+
+/// Delete schematic symbols, leaving their accepted board predecessors pending review.
+fn stage_removals(session: &mut Session, count: usize) {
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().take(count).map(|symbol| symbol.id()).collect();
+    assert_eq!(symbols.len(), count);
+    for symbol in symbols {
+        edit(session, DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+}
+
+/// Removing 30% is refused through both Apply modes without confirmation, with no
+/// authored mutation. The same plan can be explicitly confirmed and undone in one step.
+#[test]
+fn removal_safety_refuses_thirty_percent_without_confirmation() {
+    let mut session = removal_fixture(40, false);
+    stage_removals(&mut session, 12);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    let report = plan(&mut session);
+    let parts = report["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(report["removal_safety"]["limit"], 10);
+    let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
+    let removed: Vec<_> = accepted
+        .components
+        .iter()
+        .filter(|(id, _)| !session.project().unwrap().components.contains_key(id))
+        .map(|(id, part)| (format!("component-{id}"), part.reference.clone()))
+        .collect();
+    assert_eq!(removed.len(), 12);
+    assert_eq!(parts.len(), removed.len());
+    for (part, (id, reference)) in parts.iter().zip(removed) {
+        assert_eq!(part["part_id"], id);
+        assert_eq!(part["reference"], reference);
+    }
+    let token = &report["plan_token"];
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    for mut params in [json!({}), json!({"exclude_changes":[]}), json!({"confirm_removals":false})] {
+        params["plan_token"] = token.clone();
+        params["expected_revision"] = json!(revision);
+        let error = session.apply(APPLY_UPDATE, &params).unwrap_err();
+        assert!(error.to_string().contains("remove 12 of 40 accepted parts (limit 10)"), "{error}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.board_update_report().unwrap(), report);
+    }
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"confirm_removals":true}));
+    assert_eq!(session.revision(), revision + 1);
+    let accepted = session.snapshot().unwrap();
+    assert_eq!(accepted.board.baseline.as_ref().unwrap().components.len(), 28);
+    assert!(accepted.board.footprints().is_empty());
+    assert!(session.cached_board_update().is_none());
+    let updated = encode_documents(accepted).unwrap();
+    assert_eq!(encode_documents(decode_documents(&updated).unwrap()).unwrap(), updated);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// The fixed limit survives reopening, while undo and reset recover the original bytes.
+#[test]
+fn removal_limit_round_trip_and_inclusive_boundary() {
+    let mut session = removal_fixture(44, false);
+    stage_removals(&mut session, 11);
+    let original = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(plan(&mut session)["removal_safety"]["limit"], 10);
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":11}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_ne!(original, saved);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    let report = plan(&mut session);
+    assert_eq!(report["removal_safety"]["limit"], 11);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    session.apply("edit.undo", &json!({})).unwrap();
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":10}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+}
+
+/// Preview and Apply exclusions compose, and the reported list is precisely the reviewed subset.
+#[test]
+fn removal_safety_applies_only_the_retained_parts() {
+    let mut session = removal_fixture(6, false);
+    stage_removals(&mut session, 4);
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":2}));
+    let full = plan(&mut session);
+    let parts = full["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 4);
+    edit(&mut session, PREVIEW_UPDATE, json!({"exclude_changes":[parts[0]["choice"]]}));
+    let report = session.board_update_report().unwrap();
+    assert_eq!(report["removal_safety"]["parts"], json!(&parts[1..]));
+    let token = &report["plan_token"];
+    let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("remove 3 of 6"), "{error}");
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"exclude_changes":[parts[1]["choice"]]}));
+    let residual = plan(&mut session);
+    let pending = residual["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(pending.len(), 2);
+    for (remaining, deferred) in pending.iter().zip(parts) {
+        assert_eq!(remaining["part_id"], deferred["part_id"]);
+    }
+}
+
+/// Count parts, not checkboxes. Deferring a shared choice omits both connected removals.
+#[test]
+fn removal_safety_counts_each_part_in_a_selected_group() {
+    let mut session = removal_fixture(20, true);
+    stage_removals(&mut session, 11);
+    let report = plan(&mut session);
+    let choices = &report["change_choices"];
+    let group = &choices[0]["id"];
+    assert_eq!(*group, choices[1]["id"]);
+    let revision = session.revision();
+    let error =
+        session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[],"expected_revision":revision})).unwrap_err();
+    assert!(error.to_string().contains("remove 11 of 20 accepted parts (limit 10)"), "{error}");
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[group]}));
+    let residual = plan(&mut session);
+    assert_eq!(residual["removal_safety"]["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(session.project().unwrap().board.footprints().len(), 2);
+}
+
+/// Editing the removal limit changes no copper, so boards with arcs or teardrops accept it,
+/// preserve that geometry across save/reopen, and undo cleanly back to the original bytes.
+#[test]
+fn removal_limit_can_be_edited_on_boards_with_arcs_and_teardrops() {
+    use crate::board::{arc, setup, teardrop};
+    use crate::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, schematic::Point};
+
+    for arc in [true, false] {
+        let mut s = initialized();
+        edit(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let layer = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+        if arc {
+            let track = arc::ArcTrack {
+                id: Uuid::from_u128(0xa11c),
+                layer,
+                width_nm: 250_000,
+                center: Point { x_nm: 0, y_nm: 0 },
+                start: Point { x_nm: 5_000_000, y_nm: 0 },
+                end: Point { x_nm: 0, y_nm: 5_000_000 },
+                direction: arc::Direction::Clockwise,
+            };
+            edit(&mut s, arc::SET_ARCS, json!({"board":board,"arcs":[track]}));
+            assert_eq!(s.project().unwrap().board.arcs.len(), 1);
+        } else {
+            let outline = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == setup::LayerPurpose::Outline).unwrap().id;
+            let raw = [(-5_000_000, -5_000_000), (5_000_000, -5_000_000), (5_000_000, 5_000_000), (-5_000_000, 5_000_000)];
+            let corners = raw.map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+            edit(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":corners,"closed":true,"stroke_nm":10_000}));
+            let via_at = Point { x_nm: 0, y_nm: 0 };
+            let end = Point { x_nm: 600_000, y_nm: 0 };
+            edit(&mut s, ADD_VIA, json!({"board":board,"at":via_at,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+            edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":layer,"width_nm":100_000,"points":[via_at,end]}));
+            let physical = s.project().unwrap().boards().next().unwrap();
+            let record = teardrop::Record {
+                id: Uuid::from_u128(0xd20f),
+                via: physical.vias()[0].id,
+                track: physical.tracks()[0].id,
+                parameters: teardrop::Parameters { length: teardrop::Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+            };
+            edit(&mut s, teardrop::EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[record],"remove":[]}}));
+            assert_eq!(s.project().unwrap().board.teardrops, vec![record]);
+        }
+
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        edit(&mut s, crate::SET_REMOVAL_LIMIT, json!({"board":board,"limit":4}));
+        assert_eq!(s.project().unwrap().board.removal_limit, Some(4), "arc {arc}");
+        if arc {
+            assert_eq!(s.project().unwrap().board.arcs.len(), 1);
+        } else {
+            assert_eq!(s.project().unwrap().board.teardrops.len(), 1);
+        }
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(reopened.board.removal_limit, Some(4), "arc {arc}");
+        if arc {
+            assert_eq!(reopened.board.arcs.len(), 1);
+        } else {
+            assert_eq!(reopened.board.teardrops.len(), 1);
+        }
+        assert_eq!(encode_documents(reopened).unwrap(), saved, "arc {arc}");
+
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before, "arc {arc}");
+    }
+}

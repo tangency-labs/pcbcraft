@@ -1,0 +1,244 @@
+use super::*;
+use crate::board::geometry::segment_distance;
+
+/// A 20 mm horizontal segment, 0.2 mm track and spacing, bumps of at most 1.5 mm.
+fn spec(add_nm: i64) -> Spec {
+    Spec {
+        start: Point { x_nm: 0, y_nm: 0 },
+        end: Point { x_nm: 20_000_000, y_nm: 0 },
+        width_nm: 200_000,
+        spacing_nm: 200_000,
+        chamfer_nm: None,
+        amplitude_min_nm: None,
+        amplitude_max_nm: 1_500_000,
+        from_nm: None,
+        to_nm: None,
+        side: Side::Left,
+        layout: Layout::Spread,
+        add_nm,
+        max_points: crate::board::track::MAX_PATH_POINTS,
+    }
+}
+
+/// Every pair of segments more than two apart along the path keeps at least `pitch` between
+/// centerlines, less `slack` for rounding to the nanometre grid.
+fn assert_self_spacing(points: &[Point], pitch: i64, slack: f64) {
+    for i in 0..points.len() - 1 {
+        for j in i + 3..points.len() - 1 {
+            let gap = segment_distance(points[i], points[i + 1], points[j], points[j + 1]);
+            assert!(gap >= pitch as f64 - slack, "segments {i} and {j} are {gap} nm apart, below the {pitch} nm pitch: {points:?}");
+        }
+    }
+}
+
+/// On a horizontal segment the added length is within 1 nm of the request for one bump, an
+/// uneven split across several, and the largest the segment holds; the path keeps its ends.
+#[test]
+fn reaches_the_requested_length_within_a_nanometre() {
+    for add in [1_000_000, 2_345_679, 7_777_777, 15_000_001] {
+        let meander = plan(&spec(add)).unwrap();
+        assert!((meander.added_nm - add as f64).abs() <= 1., "{add}: added {}", meander.added_nm);
+        assert_eq!((meander.points[0], *meander.points.last().unwrap()), (spec(add).start, spec(add).end));
+        let length = polyline_length(&meander.points);
+        assert!((length - 20_000_000. - add as f64).abs() <= 1.);
+        assert!(meander.amplitude_nm.1 - meander.amplitude_nm.0 <= 1);
+        assert!(meander.amplitude_nm.1 <= 1_500_000);
+    }
+}
+
+/// A segment at an arbitrary angle still reaches the request within 1 µm after its vertices
+/// are rounded to the board grid, on either side and alternating.
+#[test]
+fn reaches_the_length_within_a_micrometre_at_any_angle() {
+    for side in [Side::Left, Side::Right, Side::Both] {
+        let mut at_angle = spec(9_000_000);
+        at_angle.end = Point { x_nm: 17_320_508, y_nm: -10_000_000 };
+        at_angle.side = side;
+        let meander = plan(&at_angle).unwrap();
+        assert!((meander.added_nm - 9_000_000.).abs() < 1_000., "{side:?}: added {}", meander.added_nm);
+        assert_self_spacing(&meander.points, 400_000, 2.);
+    }
+}
+
+/// Every interior vertex turns by exactly 45 degrees on a horizontal or vertical segment.
+#[test]
+fn every_corner_turns_by_45_degrees() {
+    for (end, side) in [(Point { x_nm: 20_000_000, y_nm: 0 }, Side::Left), (Point { x_nm: 0, y_nm: -20_000_000 }, Side::Both)] {
+        let mut vertical = spec(6_000_000);
+        vertical.end = end;
+        vertical.side = side;
+        let points = plan(&vertical).unwrap().points;
+        for turn in points.windows(3) {
+            let (ax, ay) = ((turn[1].x_nm - turn[0].x_nm) as i128, (turn[1].y_nm - turn[0].y_nm) as i128);
+            let (bx, by) = ((turn[2].x_nm - turn[1].x_nm) as i128, (turn[2].y_nm - turn[1].y_nm) as i128);
+            let (dot, cross) = (ax * bx + ay * by, ax * by - ay * bx);
+            assert!(dot > 0 && dot == cross.abs(), "a corner of {turn:?} is not 45 degrees");
+        }
+    }
+}
+
+/// No part of the meander comes within the pitch of a part more than two segments away, for
+/// one-sided and alternating bumps, the smallest allowed amplitude and an explicit corner cut.
+#[test]
+fn never_runs_closer_to_itself_than_the_spacing() {
+    for side in [Side::Left, Side::Right, Side::Both] {
+        for (chamfer, add) in [(None, 12_000_000), (Some(50_000), 3_000_000), (Some(200_000), 800_000)] {
+            let mut tight = spec(add);
+            tight.side = side;
+            tight.chamfer_nm = chamfer;
+            let meander = plan(&tight).unwrap();
+            assert_self_spacing(&meander.points, 400_000, 0.);
+            assert!(meander.points.windows(2).all(|pair| pair[0] != pair[1]));
+        }
+    }
+    // The smallest amplitude the floor allows still keeps the spacing.
+    let mut floor = spec(1);
+    floor.amplitude_max_nm = 600_000;
+    floor.add_nm = bump_gain(600_000., 200_000.).floor() as i64;
+    let meander = plan(&floor).unwrap();
+    assert_eq!(meander.amplitude_nm, (600_000, 600_000));
+    assert_self_spacing(&meander.points, 400_000, 0.);
+}
+
+/// Bumps rise on the requested side: left of travel is toward negative y for a segment going
+/// toward positive x, since y grows down the screen.
+#[test]
+fn bumps_rise_on_the_requested_side() {
+    let left = plan(&spec(2_000_000)).unwrap();
+    assert!(left.points.iter().all(|p| p.y_nm <= 0) && left.points.iter().any(|p| p.y_nm < 0));
+    let mut right = spec(2_000_000);
+    right.side = Side::Right;
+    assert!(plan(&right).unwrap().points.iter().all(|p| p.y_nm >= 0));
+    let mut both = spec(6_000_000);
+    both.side = Side::Both;
+    let points = plan(&both).unwrap().points;
+    assert!(points.iter().any(|p| p.y_nm < 0) && points.iter().any(|p| p.y_nm > 0));
+}
+
+/// The side is taken looking from the segment's start point to its end point as drawn on screen,
+/// with y growing down: the documented example (0, 0) to (10 mm, 0) has left above the line
+/// (negative y). The same holds for the other three axis directions, and reversing a segment
+/// swaps the sides.
+#[test]
+fn side_is_relative_to_the_direction_from_start_to_end_on_screen() {
+    let far = 20_000_000;
+    // End point, then the screen direction (dx, dy) in which left bumps must rise.
+    let cases = [
+        (Point { x_nm: far, y_nm: 0 }, (0, -1)),  // rightward: left is up the screen
+        (Point { x_nm: -far, y_nm: 0 }, (0, 1)),  // leftward: left is down the screen
+        (Point { x_nm: 0, y_nm: far }, (1, 0)),   // downward: left is toward +x
+        (Point { x_nm: 0, y_nm: -far }, (-1, 0)), // upward: left is toward -x
+    ];
+    for (end, (lx, ly)) in cases {
+        for (side, sign) in [(Side::Left, 1), (Side::Right, -1)] {
+            let mut spec = spec(2_000_000);
+            (spec.end, spec.side) = (end, side);
+            let points = plan(&spec).unwrap().points;
+            let offsets: Vec<i64> = points.iter().map(|p| sign * (p.x_nm * lx + p.y_nm * ly)).collect();
+            assert!(offsets.iter().all(|&o| o >= 0) && offsets.iter().any(|&o| o > 0), "{side:?} toward {end:?}: {points:?}");
+        }
+    }
+}
+
+/// `from_nm` and `to_nm` keep every bump inside the range along the segment; the one-pitch
+/// lead-in still applies at the segment's ends, and the length is still reached.
+#[test]
+fn bumps_stay_within_the_requested_range() {
+    for layout in [Layout::Spread, Layout::Packed] {
+        let mut ranged = spec(2_000_000);
+        (ranged.from_nm, ranged.to_nm, ranged.layout) = (Some(2_000_000), Some(9_000_000), layout);
+        let meander = plan(&ranged).unwrap();
+        assert!((meander.added_nm - 2_000_000.).abs() <= 1., "{layout:?}");
+        let off_line: Vec<i64> = meander.points.iter().filter(|p| p.y_nm != 0).map(|p| p.x_nm).collect();
+        assert!(off_line.iter().all(|x| (2_000_000..=9_000_000).contains(x)), "{layout:?}: {off_line:?}");
+        let bases: Vec<i64> = meander.points[1..meander.points.len() - 1].iter().map(|p| p.x_nm).collect();
+        assert!(bases.iter().all(|x| (2_000_000..=9_000_000).contains(x)), "{layout:?}: the bump bases stay in range too");
+    }
+    // A range reaching the segment's ends keeps the lead-in of one pitch (400000 nm).
+    let mut whole = spec(2_000_000);
+    (whole.from_nm, whole.to_nm) = (Some(0), Some(20_000_000));
+    let points = plan(&whole).unwrap().points;
+    assert!(points[1..points.len() - 1].iter().all(|p| (400_000..=19_600_000).contains(&p.x_nm)));
+    assert_eq!(points, plan(&spec(2_000_000)).unwrap().points, "the full range is the default");
+}
+
+/// A negative, empty, inverted or overlong range is refused, and one too short for a bump or
+/// too short for the length names the range.
+#[test]
+fn refuses_a_bad_or_too_small_range() {
+    for (from, to) in [(Some(-1), None), (Some(5_000_000), Some(5_000_000)), (Some(6_000_000), Some(5_000_000)), (None, Some(20_000_001))] {
+        let mut bad = spec(1_000_000);
+        (bad.from_nm, bad.to_nm) = (from, to);
+        assert!(plan(&bad).unwrap_err().contains("0 <= from_nm < to_nm"), "{from:?} {to:?}");
+    }
+    let mut tight = spec(1_000_000);
+    (tight.from_nm, tight.to_nm) = (Some(5_000_000), Some(6_000_000));
+    let error = plan(&tight).unwrap_err();
+    assert!(error.contains("leaves 1000000 nm for bumps"), "{error}");
+    let mut full = spec(20_000_000);
+    (full.from_nm, full.to_nm) = (Some(5_000_000), Some(10_000_000));
+    let error = plan(&full).unwrap_err();
+    assert!(error.contains("the range holds at most"), "{error}");
+}
+
+/// A segment too short for one bump, an addition beyond the segment's capacity, one smaller
+/// than a minimum bump, and limits outside their ranges are refused with the limit named.
+#[test]
+fn refuses_what_the_segment_cannot_hold() {
+    let mut short = spec(1_000_000);
+    short.end.x_nm = 1_500_000;
+    assert!(plan(&short).unwrap_err().contains("one bump needs at least"));
+    let error = plan(&spec(200_000_000)).unwrap_err();
+    assert!(error.contains("holds at most") && error.contains("amplitude_max_nm"), "{error}");
+    assert!(plan(&spec(100)).unwrap_err().contains("less than one bump"));
+    let mut points = spec(15_000_000);
+    points.max_points = 10;
+    assert!(plan(&points).unwrap_err().contains("holds at most 1 bumps"));
+    let mut chamfer = spec(1_000_000);
+    chamfer.chamfer_nm = Some(250_000);
+    assert!(plan(&chamfer).unwrap_err().contains("chamfer_nm"));
+    let mut low = spec(1_000_000);
+    low.amplitude_min_nm = Some(500_000);
+    assert!(plan(&low).unwrap_err().contains("at least 600000 nm"));
+    let mut inverted = spec(1_000_000);
+    inverted.amplitude_max_nm = 599_999;
+    assert!(plan(&inverted).unwrap_err().contains("below the minimum"));
+    assert!(plan(&spec(0)).unwrap_err().contains("positive"));
+    let mut between = spec(3_500_000);
+    between.amplitude_min_nm = Some(1_000_000);
+    between.amplitude_max_nm = 1_000_000;
+    assert!(plan(&between).unwrap_err().contains("falls between"));
+}
+
+/// The default spread layout uses the most bumps whose amplitude still reaches the minimum, so
+/// the meander stays as low as the length allows, and spaces them along the whole segment;
+/// the packed layout uses the fewest bumps at up to the maximum amplitude in the middle.
+#[test]
+fn spread_bumps_stay_low_and_cover_the_segment() {
+    let spread = plan(&spec(2_000_000)).unwrap();
+    assert_eq!(spread.bumps, 2, "three bumps would fall below the 600000 nm minimum");
+    assert!(spread.amplitude_nm.0 >= 600_000 && spread.amplitude_nm.1 < 800_000, "{:?}", spread.amplitude_nm);
+    assert!((spread.added_nm - 2_000_000.).abs() <= 1.);
+    let off_line: Vec<i64> = spread.points.iter().filter(|p| p.y_nm != 0).map(|p| p.x_nm).collect();
+    let (first, last) = (*off_line.first().unwrap(), *off_line.last().unwrap());
+    assert!(first < 6_000_000 && last > 14_000_000, "spread from {first} to {last}");
+    assert!(first >= 400_000 && last <= 19_600_000, "one pitch of lead-in at each end");
+    assert!((first - (20_000_000 - last)).abs() <= 400_000, "spread symmetrically");
+
+    let mut packed = spec(2_000_000);
+    packed.layout = Layout::Packed;
+    let packed = plan(&packed).unwrap();
+    assert_eq!(packed.bumps, 1);
+    assert!(packed.amplitude_nm.0 > spread.amplitude_nm.1, "packing needs higher bumps");
+    assert!((packed.added_nm - 2_000_000.).abs() <= 1.);
+    // The spread layout keeps the self-spacing at every bump count the segment holds.
+    for add in [1_000_000, 5_000_000, 9_000_000, 20_000_000, 30_000_000] {
+        for side in [Side::Left, Side::Both] {
+            let mut many = spec(add);
+            many.side = side;
+            let meander = plan(&many).unwrap();
+            assert_self_spacing(&meander.points, 400_000, 0.);
+            assert!((meander.added_nm - add as f64).abs() <= 1., "{add}");
+        }
+    }
+}

@@ -1,5 +1,5 @@
 use super::*;
-use pcbcraft_engine::{PLACE_SYMBOL, schematic::WireEndpoint};
+use pcbcraft_engine::{BREAK_WIRE, PLACE_SYMBOL, schematic::WireEndpoint};
 use std::sync::Arc;
 
 /// Retracing the active W draft must shorten its painted route before commit, including
@@ -27,7 +27,7 @@ fn new_wire_preview_retracts_self_overlap_before_commit() {
     let expected = vec![grid(-8, 0), grid(-6, 0), grid(-6, 5), grid(-2, 5), grid(-2, 9)];
     let points: Vec<_> = expected.iter().map(|&point| screen(&h, point)).collect();
     assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,
-        egui::Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(pcbcraft_chrome::Tokens::get().accent) && path.points == points)),
+        egui::Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(pcbcraft_chrome::Tokens::drawing().accent) && path.points == points)),
         "the active preview should remove the doubled-back vertical spur");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     h.key_press(egui::Key::Enter);
@@ -169,7 +169,7 @@ fn auto_heal_preferences_control_same_wire_shortcuts_and_persist() {
         if !automatic {
             click(&mut h, "Preferences");
             click(&mut h, "Schematic");
-            h.get_by_role(egui::accesskit::Role::CheckBox).click();
+            h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
             h.run();
             click(&mut h, "OK");
             assert!(!h.state().preferences.auto_heal_wires);
@@ -234,8 +234,9 @@ fn modify_menu_wire_edits_preserve_selected_leg_commands() {
         click(&mut h, "Undo");
         crate::tests::assert_same_content(&before, &h.state().session.snapshot().unwrap());
     }
-    // Draw a free endpoint at an already placed pin, explicitly as coordinates to reproduce
-    // a pre-existing touching connection. Heal targets exactly the selected wire.
+    // A wire end touching a pin without attaching to it, as legacy edits left one, is what
+    // Heal repairs. Drawing onto the pin now attaches it, so break the drawn leg away from
+    // the pin, which keeps its geometry. Heal targets exactly the selected wire.
     let mut h = harness();
     let revision = h.state().session.revision();
     h.state_mut()
@@ -245,8 +246,18 @@ fn modify_menu_wire_edits_preserve_selected_leg_commands() {
     let pin = h.state().session.project().unwrap().symbols()[0].terminals()[0];
     let revision = h.state().session.revision();
     h.state_mut().session.apply(DRAW_WIRE, &json!({"from":grid(10,15),"to":grid(10,10),"bends":[],"expected_revision":revision})).unwrap();
-    h.run();
     let wire = h.state().session.project().unwrap().wires().last().unwrap().id();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(BREAK_WIRE, &json!({"wire":wire,"at":grid(10,12),"expected_revision":revision})).unwrap();
+    h.run();
+    let project = h.state().session.project().unwrap();
+    let unattached = project
+        .wires()
+        .iter()
+        .find(|w| project.wire_path(w) == vec![grid(10, 15), grid(10, 10)])
+        .expect("the broken leg keeps its geometry on the pin");
+    assert!(!unattached.endpoints().contains(&WireEndpoint::Terminal(pin)), "the fixture leaves the touching end unattached");
+    let wire = unattached.id();
     h.state_mut().select(pcbcraft_engine::selection::Selection::one_wire(wire.clone()));
     h.run();
     let before = h.state().session.snapshot().unwrap();

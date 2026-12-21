@@ -67,7 +67,7 @@ pub(crate) fn face_land(pad: &RectPad, side: super::user_artwork::LocalSide) -> 
             LayerFeature::Shape { land } => land.place(pad.center, &|p| p),
         },
         None => {
-            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_ref()).flatten();
+            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_deref()).flatten();
             Some(legacy.cloned().unwrap_or_else(|| pad.land()).place(pad.center, &|p| p))
         }
     }
@@ -103,25 +103,34 @@ pub(super) struct JumperSet<'a> {
     group_count: usize,
 }
 
-/// Resolve overlapping groups together so a shared pad cannot propagate conflicting nets.
-pub(super) fn jumper_sets<'a>(groups: &'a [Group], net_of: impl Fn(&str) -> Option<usize>) -> Vec<JumperSet<'a>> {
+/// One connected component of overlapping internal jumper groups on a footprint definition.
+pub(super) struct JumperComponent<'a> {
+    /// Sorted group IDs belonging to this connected component.
+    pub(super) groups: Vec<&'a str>,
+    /// All pad numbers belonging to this connected component, in canonical sorted order.
+    pub(super) pads: BTreeSet<&'a str>,
+}
+
+/// Partition overlapping jumper groups into connected components so shared pads are evaluated
+/// across every group they belong to.
+pub(super) fn jumper_components<'a>(groups: &'a [Group]) -> Vec<JumperComponent<'a>> {
     let mut by_pad = BTreeMap::<&str, Vec<usize>>::new();
     for (index, group) in groups.iter().enumerate() {
         for pad in &group.pads {
-            by_pad.entry(pad).or_default().push(index);
+            by_pad.entry(pad.as_str()).or_default().push(index);
         }
     }
     let mut visited = vec![false; groups.len()];
-    let mut resolved = Vec::new();
+    let mut components = Vec::new();
     for first in 0..groups.len() {
         if std::mem::replace(&mut visited[first], true) {
             continue;
         }
         let mut pending = vec![first];
-        let mut group_count = 0;
+        let mut group_ids = Vec::new();
         let mut pads = BTreeSet::new();
         while let Some(index) = pending.pop() {
-            group_count += 1;
+            group_ids.push(groups[index].id.as_str());
             for pad in &groups[index].pads {
                 if pads.insert(pad.as_str()) {
                     for &neighbor in by_pad.get(pad.as_str()).into_iter().flatten() {
@@ -132,14 +141,23 @@ pub(super) fn jumper_sets<'a>(groups: &'a [Group], net_of: impl Fn(&str) -> Opti
                 }
             }
         }
-        let mut nets = pads.iter().filter_map(|pad| net_of(pad));
-        if let Some(net) = nets.next()
-            && nets.all(|member| member == net)
-        {
-            resolved.push(JumperSet { net, pads, group_count });
-        }
+        group_ids.sort_unstable();
+        components.push(JumperComponent { groups: group_ids, pads });
     }
-    resolved
+    components
+}
+
+/// Resolve overlapping groups together so a shared pad cannot propagate conflicting nets.
+pub(super) fn jumper_sets<'a>(groups: &'a [Group], net_of: impl Fn(&str) -> Option<usize>) -> Vec<JumperSet<'a>> {
+    jumper_components(groups)
+        .into_iter()
+        .filter_map(|component| {
+            let group_count = component.groups.len();
+            let mut nets = component.pads.iter().filter_map(|pad| net_of(pad));
+            let net = nets.next()?;
+            nets.all(|member| member == net).then_some(JumperSet { net, pads: component.pads, group_count })
+        })
+        .collect()
 }
 
 /// Project only jumper-bearing footprints on the board addressed by the accepted baseline.
@@ -344,22 +362,25 @@ fn check_placed_tie(
         return Err(format!("Net tie {:?} on {} touches another footprint.", group.id, placed.reference));
     }
 
-    let touches = |layer: Option<uuid::Uuid>, route: &Contour| {
+    let touches = |layers: Option<&[uuid::Uuid]>, route: &Contour| {
         conductors
             .iter()
             .flatten()
-            .any(|(copper_layer, contour)| layer.is_none_or(|layer| *copper_layer == layer) && connectivity::touching(contour, route))
+            .any(|(copper_layer, contour)| layers.is_none_or(|layers| layers.contains(copper_layer)) && connectivity::touching(contour, route))
     };
     let track_contacts = view
         .tracks()
         .iter()
-        .filter(|track| touches(Some(track.layer), &Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.0)))
+        .filter(|track| touches(Some(&[track.layer]), &Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.0)))
         .map(|track| track.id);
-    let via_contacts =
-        view.vias().iter().filter(|via| touches(None, &Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.0))).map(|via| via.id);
+    let via_contacts = view
+        .vias()
+        .iter()
+        .filter(|via| touches(via.span_layers().as_deref(), &Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.0)))
+        .map(|via| via.id);
     let mut contacts: Vec<_> = track_contacts.chain(via_contacts).collect();
     for arc in view.arc_tracks() {
-        if touches(Some(arc.layer), &Contour::circular(arc).map_err(|error| error.to_string())?) {
+        if touches(Some(&[arc.layer]), &Contour::circular(arc).map_err(|error| error.to_string())?) {
             contacts.push(arc.id);
         }
     }
@@ -407,10 +428,24 @@ impl BoardView<'_> {
             let Some(definition) = board.definition_for(footprint).filter(|definition| has_connections(definition)) else { continue };
             let id = format!("footprint-{}", footprint.id);
             let placed = placements.iter().find(|placed| placed.id == id).ok_or("The copper footprint is unavailable.")?;
-            if !definition.jumper_groups.is_empty() && !self.has_accepted_connectivity() {
-                return Err(format!("Accept the PCB connectivity baseline before exporting internal jumper pads on footprint {}.", footprint.id));
+            if let Err(reason) = check_jumpers(footprint.id, &definition.jumper_groups, &verified_jumpers) {
+                let groups = &definition.jumper_groups;
+                let pads: BTreeSet<_> = groups.iter().flat_map(|group| &group.pads).collect();
+                let details = placed
+                    .pads
+                    .iter()
+                    .filter(|pad| pads.contains(&pad.number))
+                    .map(|pad| format!("{id}:{} ({})", pad.number, pad.net.as_deref().unwrap_or("unassigned")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !self.has_accepted_connectivity() {
+                    return Err(format!(
+                        "Accept the PCB connectivity baseline before exporting internal jumper pads on footprint {}: {details}.",
+                        footprint.id
+                    ));
+                }
+                return Err(format!("{reason} {details}"));
             }
-            check_jumpers(footprint.id, &definition.jumper_groups, &verified_jumpers)?;
             if let Some(error) = &placed.pad_copper_error {
                 return Err(error.clone());
             }
@@ -430,13 +465,13 @@ impl BoardView<'_> {
     }
 
     /// Require complete placed pad material and check the geometry of declared ties.
-    pub(super) fn require_pad_group_drc_support(self) -> Result<(), String> {
+    /// Internal jumper net conflicts are emitted as structured DRC findings rather than aborting.
+    pub(super) fn require_pad_group_geometry_support(self) -> Result<(), String> {
         use super::setup::LayerPurpose;
         let board = &self.project().board;
-        if !board.definitions.values().any(|definition| has_connections(definition)) {
+        if !board.definitions.values().any(|definition| !definition.net_ties.is_empty() || has_pad_copper(definition)) {
             return Ok(());
         }
-        let verified_jumpers = accepted_jumpers(self);
         let layers: Vec<_> = self.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         let ids: BTreeSet<_> = board
             .footprints()
@@ -448,19 +483,33 @@ impl BoardView<'_> {
             .collect();
         let placed: BTreeMap<_, _> = self.footprints_for_ids(&ids).map(|view| (view.id.clone(), view)).collect();
         for footprint in board.footprints() {
-            let Some(definition) = board.definition_for(footprint).filter(|definition| has_connections(definition)) else { continue };
-            check_jumpers(footprint.id, &definition.jumper_groups, &verified_jumpers)?;
-            if !definition.net_ties.is_empty() || has_pad_copper(definition) {
-                let placed = placed.get(&format!("footprint-{}", footprint.id)).ok_or("The copper footprint is unavailable.")?;
-                if let Some(error) = placed.pad_copper_error.as_ref() {
-                    return Err(error.clone());
-                }
-                for group in &definition.net_ties {
-                    connectivity::check_tie(placed, group, &layers)?;
-                }
+            let Some(definition) = board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty() || has_pad_copper(definition))
+            else {
+                continue;
+            };
+            let placed = placed.get(&format!("footprint-{}", footprint.id)).ok_or("The copper footprint is unavailable.")?;
+            if let Some(error) = placed.pad_copper_error.as_ref() {
+                return Err(error.clone());
+            }
+            for group in &definition.net_ties {
+                connectivity::check_tie(placed, group, &layers)?;
             }
         }
         Ok(())
+    }
+
+    /// Require complete placed pad material, single-net jumper proof, and declared tie geometry.
+    pub(super) fn require_pad_group_drc_support(self) -> Result<(), String> {
+        let board = &self.project().board;
+        if !board.definitions.values().any(|definition| has_connections(definition)) {
+            return Ok(());
+        }
+        let verified_jumpers = accepted_jumpers(self);
+        for footprint in board.footprints() {
+            let Some(definition) = board.definition_for(footprint).filter(|definition| !definition.jumper_groups.is_empty()) else { continue };
+            check_jumpers(footprint.id, &definition.jumper_groups, &verified_jumpers)?;
+        }
+        self.require_pad_group_geometry_support()
     }
 
     /// Require complete geometry and prove every placed tie's electrical contacts.
@@ -517,7 +566,17 @@ mod tests {
             let intrinsic = via_nets::node_membership(&project, &lands, &[], &[], &Default::default());
             assert_eq!(intrinsic[pad], expected);
             assert_eq!(view.require_pad_group_drc_support().is_err(), conflicting);
-            if !conflicting {
+            if conflicting {
+                let report = view.check_design(super::super::drc::Rules::default());
+                assert!(!report.violations.iter().any(|violation| violation.kind == super::super::drc::Kind::UnsupportedGeometry));
+                let jumpers: Vec<_> = report.violations.iter().filter(|violation| violation.kind == super::super::drc::Kind::JumperNets).collect();
+                let finding = jumpers
+                    .iter()
+                    .find(|violation| violation.items.first().is_some_and(|item| item.starts_with(&format!("{id}:"))))
+                    .unwrap_or_else(|| panic!("missing jumper finding for {id}: {jumpers:#?}"));
+                assert_eq!(finding.items, [format!("{id}:1"), format!("{id}:2"), format!("{id}:3")]);
+                assert_eq!(finding.nets.len(), 2);
+            } else {
                 let remote = view
                     .footprints()
                     .filter(|footprint| footprint.id != id)
@@ -585,6 +644,9 @@ mod tests {
             logical.sort_unstable();
             resumable.sort_unstable();
             assert_eq!(resumable, logical);
+            let (mut compared, _) = super::super::track::comparison_islands(&lands, tracks, &[], &ties);
+            compared.sort_unstable();
+            assert_eq!(compared, logical);
         }
     }
 

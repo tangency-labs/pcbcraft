@@ -109,6 +109,31 @@ fn chooses_typed_function_without_changing_connectivity() {
     assert!(ink(session.project().unwrap()).contains(&"ADC_IN".to_owned()));
 }
 
+/// The conflict table sees the same selected name and type as the netlist.
+#[test]
+fn pin_conflicts_follow_the_selected_function() {
+    use crate::erc::{ConflictSeverity, ConflictTable, ConnectionKind::Pin, pin_conflict::Endpoint};
+
+    let mut session = fixture(false);
+    session.apply(crate::PLACE_SYMBOL, &json!({"definition":"op-amp","x_nm":50_800_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbols = session.project().unwrap().symbols();
+    let from = symbols[0].terminals()[0];
+    let to = symbols[1].terminals().into_iter().find(|p| p.number() == "OUT").unwrap();
+    session.apply(crate::CONNECT_PINS, &json!({"from":from.inspect(),"to":to.inspect(),"expected_revision":session.revision()})).unwrap();
+    let mut table = ConflictTable::defaults();
+    assert_eq!(table.get(Pin(ElectricalType::Output), Pin(ElectricalType::Bidirectional)), ConflictSeverity::Ok);
+    table.set(Pin(ElectricalType::Output), Pin(ElectricalType::Input), ConflictSeverity::Error);
+    let report = |s: &Session| s.project().unwrap().check_pin_conflicts_with_table(s.revision(), &table);
+    assert_eq!(report(&session).total_findings, 0);
+    session.apply(SET, &params(&session, json!("ADC_IN"))).unwrap();
+    let selected = report(&session);
+    assert_eq!(selected.total_findings, 1);
+    assert_eq!(selected.findings[0].cell, "input:output");
+    assert!(selected.findings[0].members.iter().any(|m| matches!(&m.endpoint, Endpoint::Pin { name: Some(name), .. } if name == "ADC_IN")));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(report(&session).total_findings, 0);
+}
+
 /// Extend the fixture with independent, uniquely placed parts without replaying thousands of edits.
 fn extend_fixture(project: &mut Project, count: usize) {
     let part = project.components().next().unwrap().clone();
@@ -182,7 +207,7 @@ fn pin_function_preview_and_apply_refuse_native_project_overflow() {
 
     let mut session = fixture(false);
     let mut project = session.project().unwrap().clone();
-    extend_fixture(&mut project, 140);
+    extend_fixture(&mut project, MAX_DOCUMENT_BYTES.div_ceil(64 * 2048));
     for part in Arc::make_mut(&mut project.components).values_mut() {
         for index in 1..=64 {
             part.metadata.fields.insert(uuid::Uuid::from_u128(index).to_string(), Field { name: format!("Padding {index}"), value: String::new() });
@@ -493,6 +518,7 @@ fn pin_function_storage_preserves_differential_pairs() {
         assert_eq!(encode_documents(reopened).unwrap(), docs);
         session.apply(SET, &params(&session, Value::Null)).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 
@@ -519,6 +545,7 @@ fn pin_function_storage_with_designator_lock_keeps_the_current_header() {
         assert!(reopened.components().next().unwrap().designator_locked());
         assert_eq!(encode_documents(reopened).unwrap(), docs);
         assert_eq!(encode_documents(decode_packed(&encode_packed(saved).unwrap()).unwrap().project).unwrap(), docs);
+        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 

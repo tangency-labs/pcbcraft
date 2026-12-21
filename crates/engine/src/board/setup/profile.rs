@@ -66,6 +66,14 @@ impl SetupProfile {
                 _ => return Err("The layer_groups field requires setup profile version 5 or 6.".into()),
             }
         }
+        if raw["silkscreen"].get("text_readability").is_some() {
+            if profile.format != CURRENT_FORMAT {
+                return Err(format!("Silkscreen text_readability requires setup profile format {CURRENT_FORMAT}."));
+            }
+            if profile.silkscreen.text_readability.is_default() {
+                return Err("Setup profile text_readability must be omitted when off.".into());
+            }
+        }
         profile.validate()?;
         Ok(profile)
     }
@@ -84,13 +92,19 @@ impl SetupProfile {
         Ok(bytes)
     }
     /// Validate typed setup and silkscreen for every profile. Historical headers also enforce their
-    /// released requirements for stack fields, reports and named groups.
+    /// released requirements for stack fields, reports and named groups, and refuse solder mask entries.
     fn validate(&self) -> Result<(), String> {
         if !matches!(self.format.as_str(), FORMAT | STACK_FORMAT | REPORT_FORMAT | GROUP_FORMAT | CURRENT_FORMAT)
             || self.id.is_nil()
             || self.revision == 0
         {
             return Err("Unsupported or invalid setup profile identity/version.".into());
+        }
+        if self.format != CURRENT_FORMAT && self.setup.has_solder_mask() {
+            return Err(format!("Solder mask stackup entries require setup profile format {CURRENT_FORMAT}."));
+        }
+        if self.format != CURRENT_FORMAT && !self.silkscreen.text_readability.is_default() {
+            return Err(format!("Silkscreen text_readability requires setup profile format {CURRENT_FORMAT}."));
         }
         if self.format != CURRENT_FORMAT && self.format != historical_format_for(&self.setup) {
             return Err(if self.setup.requires_group_format() || self.format == GROUP_FORMAT {
@@ -115,7 +129,8 @@ impl BoardSetup {
     /// layer IDs. Extra target technical layers survive, preserving their graphic ownership.
     /// Existing material pins cannot be rewritten; ambiguity/name collisions fail through ordinary
     /// setup validation. Copper-count changes use the ordinary authored-stratum/removal checks.
-    /// The profile's declared finished board thickness, tolerance and minimum replace the board's.
+    /// The profile's declared finished board thickness, tolerance, minimum and solder mask entries
+    /// replace the board's, so a profile without a mask clears it.
     /// The profile replaces the target group's list with its own (even if empty) and rebases member IDs.
     pub fn with_profile(&self, profile: &SetupProfile) -> Result<Self, CommandError> {
         profile.validate().map_err(CommandError::InvalidParams)?;
@@ -199,7 +214,7 @@ mod tests {
     fn portable_profile_is_strict_and_self_contained() {
         let s = session();
         let setup = s.project().unwrap().board_setup().unwrap().with_starting_stackup(StackupPreset::Fr4OneOz).unwrap();
-        let style = Settings { text_height_nm: 1_000_001, stroke_width_nm: 150_001, pad_clearance_nm: 250_001 };
+        let style = Settings { text_height_nm: 1_000_001, stroke_width_nm: 150_001, pad_clearance_nm: 250_001, ..Settings::default() };
         let profile = SetupProfile::new("Starter board".into(), setup, style).unwrap();
         let bytes = profile.encode().unwrap();
         assert_eq!(SetupProfile::decode(&bytes).unwrap(), profile);

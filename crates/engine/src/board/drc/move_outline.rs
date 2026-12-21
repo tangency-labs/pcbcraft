@@ -3,7 +3,7 @@
 //! The profile is the one authoring checks: on a board whose footprints own outline paths, the
 //! authored drawings are resolved with those cutouts and segments before the edges are walked.
 //! Every part of that resolution is stepped, so a move never resolves the profile in one call.
-use super::{BoardView, CommandError, Contour, Outline, OutlineEdge, Uuid, courtyard};
+use super::{ArcEdge, BoardView, CommandError, Contour, ContourEdge, Outline, OutlineContour, OutlineEdge, Point, Uuid, contour_edges_meet};
 use crate::board::{
     cutouts::ProfileSteps,
     drawing::Drawing,
@@ -128,7 +128,11 @@ impl MoveOutline {
                 self.parent.push(self.parent.len());
                 self.size.push(1);
                 self.roots.push(None);
-                self.outline.polygons.push(Vec::with_capacity(drawing.points.len()));
+                self.outline.polygons.push(OutlineContour {
+                    edges: Vec::with_capacity(drawing.points.len()),
+                    bounds: [i64::MAX, i64::MAX, i64::MIN, i64::MIN],
+                    curved: !drawing.arcs.is_empty(),
+                });
                 self.outline.drawings.push(drawing.id);
             }
             let Some(&start) = drawing.points.get(self.point) else {
@@ -137,14 +141,28 @@ impl MoveOutline {
                 continue;
             };
             let end = drawing.points[(self.point + 1) % drawing.points.len()];
+            let arc = drawing.arcs.binary_search_by_key(&self.point, |arc| arc.edge).ok().map(|idx| ArcEdge {
+                center: drawing.arcs[idx].center,
+                start,
+                end,
+                direction: drawing.arcs[idx].direction,
+            });
             if !drawing.closed {
                 if self.point + 1 < drawing.points.len() {
-                    self.outline.edges.push(OutlineEdge { drawing: drawing.id, closed: false, start, end });
+                    self.outline.edges.push(OutlineEdge { drawing: drawing.id, closed: false, start, end, arc });
                 }
                 self.point += 1;
                 continue;
             }
-            let shape = Contour::capsule(start, end, 0.);
+            let contour_edge = match arc {
+                Some(arc) => ContourEdge::Arc(arc),
+                None => ContourEdge::Line(start, end),
+            };
+            let eb = contour_edge.bounds();
+            let shape = match arc {
+                Some(_) => Contour::capsule(Point { x_nm: eb[0], y_nm: eb[1] }, Point { x_nm: eb[2], y_nm: eb[3] }, 0.),
+                None => Contour::capsule(start, end, 0.),
+            };
             let Some(search) = &mut self.search else {
                 self.search = Some(Search::new(&self.index, &shape, Uuid::nil(), 0.));
                 continue;
@@ -155,16 +173,22 @@ impl MoveOutline {
                 Hit::Candidate(i) => {
                     let (edge, other) = self.indexed[i];
                     let edge = &self.outline.edges[edge];
-                    if other != polygon && courtyard::segments_meet(start, end, edge.start, edge.end) {
+                    let other_edge = match edge.arc {
+                        Some(arc) => ContourEdge::Arc(arc),
+                        None => ContourEdge::Line(edge.start, edge.end),
+                    };
+                    if other != polygon && contour_edges_meet(contour_edge, other_edge) {
                         self.join(polygon, other);
                     }
                 }
                 Hit::Done => {
                     self.search = None;
-                    self.outline.polygons[polygon].push(start);
+                    let poly = &mut self.outline.polygons[polygon];
+                    poly.bounds = [poly.bounds[0].min(eb[0]), poly.bounds[1].min(eb[1]), poly.bounds[2].max(eb[2]), poly.bounds[3].max(eb[3])];
+                    poly.edges.push(contour_edge);
                     self.index.insert(&shape, &[Uuid::nil()], self.indexed.len());
                     self.indexed.push((self.outline.edges.len(), polygon));
-                    self.outline.edges.push(OutlineEdge { drawing: drawing.id, closed: true, start, end });
+                    self.outline.edges.push(OutlineEdge { drawing: drawing.id, closed: true, start, end, arc });
                     self.point += 1;
                 }
             }

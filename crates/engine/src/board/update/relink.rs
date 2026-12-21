@@ -2,7 +2,35 @@
 
 use super::{Baseline, Package};
 use crate::Project;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::sync::Arc;
+
+/// Move only selected ownership addresses in a detached predecessor. The usual
+/// candidate checks then see retained placements, not a removal and an addition.
+pub(super) fn candidate(project: &Project, selected: &Baseline, pairs: &BTreeMap<u64, u64>, check_locks: bool) -> Result<Project, String> {
+    let mut accepted = project.board.baseline.clone().ok_or("relink requires an accepted board baseline")?;
+    let included = pairs.iter().filter(|(_, new)| selected.components.contains_key(*new)).map(|(&old, &new)| (old, new)).collect();
+    remap(Arc::make_mut(&mut accepted), &included);
+    let mut input = project.clone();
+    let board = Arc::make_mut(&mut input.board);
+    for footprint in &mut board.footprints {
+        if let Some(owner) = footprint.schematic_owner()
+            && let Some(&component) = included.get(&owner)
+        {
+            footprint.component = component;
+        }
+    }
+    board.reindex_footprints();
+    for &id in included.values() {
+        if let Entry::Vacant(entry) = board.assignments.entry(id)
+            && let Some(assignment) = selected.components.get(&id).and_then(|part| part.package.as_ref()).and_then(|package| package.assignment(id))
+        {
+            entry.insert(assignment);
+        }
+    }
+    board.baseline = Some(accepted.clone());
+    super::build_selected_candidate(&input, &accepted, selected, check_locks)
+}
 
 /// Index exact, annotated references; a duplicate poisons the key on that side.
 pub(super) fn unique_designators<'a>(parts: impl IntoIterator<Item = (u64, &'a str)>) -> BTreeMap<&'a str, Option<u64>> {

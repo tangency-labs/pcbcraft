@@ -5,8 +5,8 @@ use crate::{Dialog, PcbApp, ViewInput, editor_view::DocumentTarget};
 use pcbcraft_chrome::{automation, controls, properties, rule_form as form, shell, units};
 use pcbcraft_engine::{
     Project,
-    board::view::BoardTarget,
-    net_classes::{self, ContributionStatus, Definition, Property, Resolution, Rules, Source},
+    board::{view::BoardTarget, zones},
+    net_classes::{self, ContributionStatus, Definition, Property, Resolution, Rules, Source, Thermal, ThermalSetting},
     nets::{Anchor, ClassBinding, ClassTarget, intent},
 };
 use serde_json::{Value, json};
@@ -30,6 +30,18 @@ struct Field {
     text: String,
 }
 
+/// One sparse class thermal row. A disabled row has no class opinion, so each zone's own
+/// setting applies; a length keeps its original integer like a dimensional field.
+#[derive(Debug)]
+struct ThermalField {
+    setting: ThermalSetting,
+    enabled: bool,
+    connection: zones::Connection,
+    original: i64,
+    initial: String,
+    text: String,
+}
+
 /// A disposable sparse definition never manufactures an identity before the create command.
 #[derive(Debug)]
 struct ClassDraft {
@@ -38,6 +50,49 @@ struct ClassDraft {
     original_name: String,
     original_rules: Rules,
     fields: Vec<Field>,
+    original_thermal: Thermal,
+    thermal: Vec<ThermalField>,
+}
+
+/// Designer-facing names for class thermal settings, matching the zone Properties fields.
+fn thermal_label(setting: ThermalSetting) -> &'static str {
+    match setting {
+        ThermalSetting::Connection => "Pad connection",
+        ThermalSetting::ThermalGapNm => "Thermal relief gap",
+        ThermalSetting::SpokeWidthNm => "Thermal spoke width",
+    }
+}
+
+/// The zone vocabulary's connection names, shown and published the same way as zone Properties.
+fn connection_name(connection: zones::Connection) -> (&'static str, &'static str) {
+    match connection {
+        zones::Connection::Thermal => ("thermal", "Thermal"),
+        zones::Connection::Solid => ("solid", "Solid"),
+        zones::Connection::None => ("none", "None"),
+    }
+}
+
+/// Format one resolved class value, or `None` when the class set has no agreed value.
+fn thermal_value(thermal: &Thermal, setting: ThermalSetting, unit: units::Unit) -> Option<String> {
+    match setting {
+        ThermalSetting::Connection => thermal.connection.map(|connection| connection_name(connection).1.to_owned()),
+        ThermalSetting::ThermalGapNm => thermal.thermal_gap_nm.map(|value| units::label(value, unit)),
+        ThermalSetting::SpokeWidthNm => thermal.spoke_width_nm.map(|value| units::label(value, unit)),
+    }
+}
+
+impl ThermalField {
+    /// Disabled rows show the zone default they would start from once enabled.
+    fn new(setting: ThermalSetting, thermal: &Thermal, unit: units::Unit) -> Self {
+        let defaults = zones::Options::default();
+        let (enabled, original) = match setting {
+            ThermalSetting::Connection => (thermal.connection.is_some(), 0),
+            ThermalSetting::ThermalGapNm => (thermal.thermal_gap_nm.is_some(), thermal.thermal_gap_nm.unwrap_or(defaults.thermal_gap_nm)),
+            ThermalSetting::SpokeWidthNm => (thermal.spoke_width_nm.is_some(), thermal.spoke_width_nm.unwrap_or(defaults.spoke_width_nm)),
+        };
+        let initial = units::edit_label(original, unit);
+        Self { setting, enabled, connection: thermal.connection.unwrap_or(defaults.connection), original, initial: initial.clone(), text: initial }
+    }
 }
 
 /// One current chooser row has an exact typed target, independent of its editable display name.
@@ -123,7 +178,30 @@ impl ClassDraft {
                 Field { property, enabled: rules.contains_key(&property), original, initial: initial.clone(), text: initial }
             })
             .collect();
-        Self { id: class.map(|class| class.id), name: name.clone(), original_name: name, original_rules: rules, fields }
+        let original_thermal = class.map(|class| class.thermal).unwrap_or_default();
+        let thermal = ThermalSetting::ALL.into_iter().map(|setting| ThermalField::new(setting, &original_thermal, unit)).collect();
+        Self { id: class.map(|class| class.id), name: name.clone(), original_name: name, original_rules: rules, fields, original_thermal, thermal }
+    }
+    /// Parse enabled thermal rows, keeping untouched lengths exact, and check them with the
+    /// engine's validator. Disabled rows have no class opinion.
+    fn thermal(&self, unit: units::Unit) -> Result<Thermal, String> {
+        let mut result = Thermal::default();
+        for field in self.thermal.iter().filter(|field| field.enabled) {
+            let length = || {
+                if field.initial == field.text {
+                    Ok(field.original)
+                } else {
+                    units::parse_length(&field.text, unit).map_err(|error| format!("{}: {error}", thermal_label(field.setting)))
+                }
+            };
+            match field.setting {
+                ThermalSetting::Connection => result.connection = Some(field.connection),
+                ThermalSetting::ThermalGapNm => result.thermal_gap_nm = Some(length()?),
+                ThermalSetting::SpokeWidthNm => result.spoke_width_nm = Some(length()?),
+            }
+        }
+        net_classes::validate_thermal(&result)?;
+        Ok(result)
     }
     /// Parse only changed text and ask the shared engine validator to check sparse relationships.
     fn rules(&self, unit: units::Unit) -> Result<Rules, String> {
@@ -145,7 +223,14 @@ impl ClassDraft {
     }
     /// Changed drafts cannot be replaced by a different page or definition without Apply/Cancel.
     fn changed(&self, unit: units::Unit) -> bool {
-        self.id.is_none() || self.name != self.original_name || self.rules(unit).as_ref() != Ok(&self.original_rules)
+        self.id.is_none()
+            || self.name != self.original_name
+            || self.rules(unit).as_ref() != Ok(&self.original_rules)
+            || self.thermal(unit).as_ref() != Ok(&self.original_thermal)
+    }
+    /// Both the dimensional rules and the thermal settings parse and validate.
+    fn valid(&self, unit: units::Unit) -> Result<(Rules, Thermal), String> {
+        Ok((self.rules(unit)?, self.thermal(unit)?))
     }
 }
 
@@ -423,6 +508,103 @@ fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft, scope: &str) {
             );
         }
     }
+    thermal_fields(ui, &mut draft.thermal, scope);
+}
+
+/// Sparse zone connection rows. Each is published as `{scope}:thermal:{setting}:enabled` and
+/// `{scope}:thermal:{setting}:value`; connection choices add `:{thermal|solid|none}`.
+fn thermal_fields(ui: &mut egui::Ui, fields: &mut [ThermalField], scope: &str) {
+    form::rows(ui, "class_thermal", "Zone connections", ["Class value", "Contribution"], fields, |ui, field, cell| {
+        let handle = format!("{scope}:thermal:{}", field.setting.as_str());
+        match cell {
+            form::Cell::Diagram => {}
+            form::Cell::Rule => {
+                let enabled = controls::checkbox(ui, &mut field.enabled, thermal_label(field.setting));
+                automation::publish(ui, &enabled, format!("{handle}:enabled"));
+            }
+            form::Cell::Value if field.setting == ThermalSetting::Connection => {
+                ui.add_enabled_ui(field.enabled, |ui| {
+                    let shown = if field.enabled { connection_name(field.connection).1 } else { "Not specified" };
+                    let trigger = controls::Choice::from_id_salt("thermal_connection")
+                        .width(ui.available_width())
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for option in [zones::Connection::Thermal, zones::Connection::Solid, zones::Connection::None] {
+                                let (key, label) = connection_name(option);
+                                let choice = ui.selectable_value(&mut field.connection, option, label);
+                                automation::publish(ui, &choice, format!("{handle}:value:{key}"));
+                            }
+                        })
+                        .response
+                        .accessible_name(format!("{} value", thermal_label(field.setting)));
+                    automation::publish(ui, &trigger, format!("{handle}:value"));
+                });
+            }
+            form::Cell::Value => {
+                let mut inherited = "Not specified".to_owned();
+                let text = if field.enabled { &mut field.text } else { &mut inherited };
+                let value = form::length_field(ui, text, field.enabled, format!("{} value", thermal_label(field.setting)));
+                automation::publish(ui, &value, format!("{handle}:value"));
+            }
+            form::Cell::Source => {
+                ui.label(shell::dim(if field.enabled { "Replaces zone setting" } else { "None" }));
+            }
+        }
+    });
+}
+
+/// Effective class thermal settings for the selected net. Agreed values replace each zone's own
+/// setting for the net's pads; a disagreement leaves the zone's setting in force and is shown.
+fn thermal_resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, unit: units::Unit, preview: bool) {
+    let thermal = &result.thermal;
+    if thermal.is_empty() {
+        return;
+    }
+    if !thermal.conflicts.is_empty() {
+        form::conflict(ui, |ui| {
+            ui.strong("Zone connection conflicts");
+            for setting in &thermal.conflicts {
+                ui.label(format!("{}: classes disagree, so each zone's own setting applies.", thermal_label(*setting)));
+            }
+        });
+    }
+    let mut settings = ThermalSetting::ALL;
+    form::rows(
+        ui,
+        "effective_thermal",
+        "Zone connections",
+        if preview { ["Preview value", "Preview source"] } else { ["Effective value", "Active source"] },
+        &mut settings,
+        |ui, setting, cell| match cell {
+            form::Cell::Diagram => {}
+            form::Cell::Rule => {
+                ui.label(thermal_label(*setting));
+            }
+            form::Cell::Value => {
+                if let Some(value) = thermal_value(&thermal.values, *setting, unit) {
+                    ui.label(value);
+                } else if thermal.conflicts.contains(setting) {
+                    ui.label(shell::error("Classes disagree"));
+                } else {
+                    ui.label(shell::dim("Zone setting"));
+                }
+            }
+            form::Cell::Source => {
+                let names: Vec<_> = thermal
+                    .sources(*setting)
+                    .map(|contribution| {
+                        project.net_classes().get(contribution.rule).map_or_else(|| "Class".into(), |class| class_label(project, class))
+                    })
+                    .collect();
+                let text = if names.is_empty() { "Each zone".to_owned() } else { names.join(", ") };
+                ui.add(egui::Label::new(&text).truncate()).accessible_name(format!(
+                    "{} {}: {text}",
+                    if preview { "Preview source" } else { "Active source" },
+                    thermal_label(*setting)
+                ));
+            }
+        },
+    );
 }
 
 /// Use human names in the main form; precise UUIDs/revisions remain in the source disclosure.
@@ -529,6 +711,7 @@ fn resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, unit: u
             );
         }
     }
+    thermal_resolution(ui, project, result, unit, preview);
     form::section(ui, "Details", |ui| {
         controls::collapsing(ui, "rule_sources", "Contributions and identities", false, None, |ui| {
             for property in Property::ALL {
@@ -762,7 +945,7 @@ impl Edit {
     /// Validate only this editor's staged fields; other setup pages retain independent drafts.
     pub(super) fn can_apply(&self) -> bool {
         match self.page {
-            Page::Classes => self.draft.as_ref().is_some_and(|d| d.rules(self.unit).is_ok()) && self.changed(),
+            Page::Classes => self.draft.as_ref().is_some_and(|d| d.valid(self.unit).is_ok()) && self.changed(),
             Page::Net => self.target.is_some() && self.changed(),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
                 let confirm = draft.fields.declared && split_review(&draft.report);
@@ -782,7 +965,7 @@ impl Edit {
         let page = edit.page;
         let scope = format!("net_classes:{}", edit.source.view().0);
         let dirty = edit.changed();
-        let rules = edit.draft.as_ref().map(|draft| draft.rules(edit.unit));
+        let rules = edit.draft.as_ref().map(|draft| draft.valid(edit.unit));
         let mut pick_class = edit.selected_class;
         let mut pick_net = edit.net_index;
         let mut pick_owner = edit.voltage.as_ref().map(|draft| draft.owner);
@@ -983,11 +1166,19 @@ impl PcbApp {
         let valid = edit.can_apply();
         let mut actions = None;
         let mut pairs = false;
+        let mut matching = false;
+        let has_board = edit.project.board_target().is_some();
         let action =
             pcbcraft_chrome::catalog::settings_form_width(ctx, crate::dialog_target!("rules"), "Rules", 800., primary, current && valid, |ui| {
-                let pairs_button = ui.add_enabled_ui(current && !edit.changed(), |ui| controls::button(ui, "Differential pairs…")).inner;
-                automation::publish(ui, &pairs_button, format!("net_classes:{}:pairs", edit.source.view().0));
-                pairs = pairs_button.clicked();
+                ui.horizontal(|ui| {
+                    let pairs_button = ui.add_enabled_ui(current && !edit.changed(), |ui| controls::button(ui, "Differential pairs…")).inner;
+                    automation::publish(ui, &pairs_button, format!("net_classes:{}:pairs", edit.source.view().0));
+                    pairs = pairs_button.clicked();
+                    let matching_button =
+                        ui.add_enabled_ui(current && has_board && !edit.changed(), |ui| controls::button(ui, "Matching groups…")).inner;
+                    automation::publish(ui, &matching_button, format!("net_classes:{}:matching_groups", edit.source.view().0));
+                    matching = matching_button.clicked();
+                });
                 form::body(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("class_rule_body").auto_shrink([false, false]).show(ui, |ui| {
                         pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
@@ -1000,6 +1191,12 @@ impl PcbApp {
         }
         if pairs && current && !edit.changed() {
             match self.begin_pairs_from(edit.source) {
+                Ok(()) => return,
+                Err(error) => edit.error = Some(error),
+            }
+        }
+        if matching && current && !edit.changed() {
+            match self.begin_matching_groups_from(edit.source) {
                 Ok(()) => return,
                 Err(error) => edit.error = Some(error),
             }
@@ -1072,9 +1269,9 @@ impl PcbApp {
             match edit.page {
                 Page::Classes => {
                     if let Some(draft) = &edit.draft {
-                        match draft.rules(edit.unit) {
-                            Ok(rules) => {
-                                let mut params = json!({"name":draft.name,"rules":rules,"expected_revision":edit.source.revision});
+                        match draft.valid(edit.unit) {
+                            Ok((rules, thermal)) => {
+                                let mut params = json!({"name":draft.name,"rules":rules,"thermal":thermal,"expected_revision":edit.source.revision});
                                 if let Some(id) = draft.id {
                                     params["class"] = json!(id);
                                 }

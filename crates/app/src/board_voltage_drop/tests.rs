@@ -277,14 +277,200 @@ fn object_contributions_and_optional_budget_are_not_pass_claims() {
     let rows = object_rows(vec![edge(id, 0.01, 0.02), edge(id, 0.02, 0.04)], false).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].total, Some(Range { low: 0.03, high: 0.06 }));
+    // Summing sorted edge endpoints would invent a 3–12 V interval.
+    let rows = object_rows(vec![edge(id, 8., 2.), edge(id, 1., 4.)], false).unwrap();
+    assert_eq!(rows[0].total, Some(Range { low: 6., high: 9. }));
     let rows = object_rows(vec![edge(id, 0.01, 0.02)], true).unwrap();
     assert_eq!(rows[0].total, None);
     let range = Range { low: 0.019, high: 0.021 };
-    assert_eq!(range.assessment(None), "");
-    assert_eq!(range.assessment(Some(0.020)), "Straddles limit");
-    assert_eq!(range.assessment(Some(0.021)), "Within trial limit");
-    assert_eq!(range.assessment(Some(0.018)), "Above limit");
+    assert_eq!(range.assessment(None, false), "");
+    assert_eq!(range.assessment(Some(0.020), false), "Straddles limit");
+    assert_eq!(range.assessment(Some(0.021), false), "Within trial limit");
+    assert_eq!(range.assessment(Some(0.018), false), "Above limit");
+    for limit in [0.018, 0.020, 0.021] {
+        assert!(range.assessment(Some(limit), true).contains("no budget verdict"));
+    }
+    assert_eq!(range.assessment(None, true), "");
     assert_eq!(input(Quantity::Current, "500 mA", "Current", false).unwrap(), json!({"value":"0.5","unit":"A"}));
     assert!(input(Quantity::Current, "-1 mA", "Current", false).is_err());
     assert!(input(Quantity::Temperature, "0 K", "Trial rise", true).is_err());
+}
+
+/// Via rows parse cleanly, reject invalid bounds, and toggle ordering between
+/// utilization-first and current-first when drill sizes differ.
+#[test]
+fn via_table_parses_and_sorts_by_utilization_and_current() {
+    for sort in [ViaSort::Utilization, ViaSort::Current] {
+        assert!(sort.label(1).starts_with("Sort listed vias:"));
+        assert!(sort.label(0).starts_with("Sort:"));
+    }
+    let small_id = Uuid::from_u128(1);
+    let large_id = Uuid::from_u128(2);
+    let wire = |object, drill_nm, cur: &str, cap_low: &str, cap_high: &str, util_low: f64, util_high: f64, status| ViaWire {
+        object,
+        drill_nm,
+        parallel_vias: 2,
+        optimistic_transition: None,
+        current_a: CurrentBounds {
+            optimistic: Amps { value: cur.into(), unit: "A".into() },
+            pessimistic: Amps { value: cur.into(), unit: "A".into() },
+        },
+        share: Some(FloatBounds { optimistic: 0.5, pessimistic: 0.5 }),
+        capacity_a: CapacityBounds {
+            pessimistic: Amps { value: cap_low.into(), unit: "A".into() },
+            optimistic: Amps { value: cap_high.into(), unit: "A".into() },
+        },
+        utilization: FloatBounds { optimistic: util_low, pessimistic: util_high },
+        status,
+    };
+    let mut switched = wire(small_id, 300_000, "1.6", "1.452", "2.094", 0.76, 1.10, ViaStatus::Straddles);
+    switched.optimistic_transition = Some(PeakTransition { parallel_vias: 4 });
+    switched.share = Some(FloatBounds { pessimistic: 0.5, optimistic: 0.25 });
+    assert_eq!(ViaRow::parse(switched).unwrap().share_label, " · thin 50% of 2 · thick 25% of 4");
+    // Small drill carries less current (1.6 A) but higher utilization (110%) than
+    // large drill (2.4 A, 78%).
+    let rows = vec![
+        ViaRow::parse(wire(large_id, 800_000, "2.4", "3.053", "4.516", 0.53, 0.78, ViaStatus::Within)).unwrap(),
+        ViaRow::parse(wire(small_id, 300_000, "1.6", "1.452", "2.094", 0.76, 1.10, ViaStatus::Straddles)).unwrap(),
+    ];
+    let by_util = sorted_vias(&rows, ViaSort::Utilization);
+    assert_eq!(by_util[0].object, small_id);
+    assert_eq!(by_util[1].object, large_id);
+    let by_current = sorted_vias(&rows, ViaSort::Current);
+    assert_eq!(by_current[0].object, large_id);
+    assert_eq!(by_current[1].object, small_id);
+    // The optimistic run can have higher utilization. Only the display orders the ratios.
+    let row = ViaRow::parse(wire(small_id, 300_000, "1.6", "1.452", "2.094", 1.2, 0.8, ViaStatus::Straddles)).unwrap();
+    assert_eq!((row.util_low, row.util_high), (0.8, 1.2));
+    assert!(ViaRow::parse(wire(small_id, 300_000, "1.6", "1.452", "2.094", 1.2, -0.8, ViaStatus::Straddles)).is_err());
+}
+
+/// The Voltage Drop card renders the Via current table for a parallel via array,
+/// flags over-limit vias, and toggles sort order between Utilization and Current
+/// without editing the board.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn named_layout_voltage_drop_shows_via_current_table_and_sorts() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1550., 1000.));
+    h.state_mut().browser.open = false;
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &params);
+        assert!(h.state().message.is_none(), "{id}: {:?}", h.state().message);
+    };
+    let mut symbols = Vec::new();
+    for x in [0, 12_000_000] {
+        edit(&mut h, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":0}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        edit(&mut h, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x,"y_nm":0}));
+        symbols.push(symbol);
+    }
+    edit(&mut h, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    edit(&mut h, INITIALIZE_BASELINE, json!({}));
+    edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let (target, mut setup) = {
+        let project = h.state().session.project().unwrap();
+        (project.board_target().unwrap(), serde_json::to_value(project.board_setup().unwrap()).unwrap())
+    };
+    for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+        if stratum["kind"] == "copper" {
+            stratum["thickness_nm"] = json!(35000);
+            stratum["thickness_basis"] = json!("nominal");
+        } else {
+            stratum["thickness_nm"] = json!(1_550_000);
+        }
+    }
+    if setup["stackup"].get("layer_groups").is_none() {
+        setup["stackup"]["layer_groups"] = json!([]);
+    }
+    edit(&mut h, SET_BOARD_SETUP, json!({"board":target.board,"setup":setup}));
+    let (front, back, second_fp_id, second_fp_pos, second_fp_rot) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(target).unwrap();
+        let front = board.layers().iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let back = board.layers().iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+        let fp = board.footprints().nth(1).unwrap();
+        (front, back, fp.id, fp.position, fp.rotation)
+    };
+    edit(
+        &mut h,
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        json!({
+            "board": target.board,
+            "footprint": second_fp_id,
+            "x_nm": second_fp_pos.x_nm,
+            "y_nm": second_fp_pos.y_nm,
+            "rotation": second_fp_rot,
+            "side": "back"
+        }),
+    );
+    let (from, to, first, second) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(target).unwrap();
+        let wire = board.ratsnest().unwrap().lines[0].clone();
+        let address = |pad: Value| serde_json::from_value::<PadAddress>(pad).unwrap();
+        (wire.from.position, wire.to.position, address(wire.from.pad.inspect()), address(wire.to.pad.inspect()))
+    };
+    let hub = pcbcraft_engine::schematic::Point { x_nm: from.x_nm.midpoint(to.x_nm), y_nm: -4_000_000 };
+    let v1 = pcbcraft_engine::schematic::Point { x_nm: hub.x_nm - 1_500_000, y_nm: hub.y_nm };
+    let v2 = pcbcraft_engine::schematic::Point { x_nm: hub.x_nm + 1_500_000, y_nm: hub.y_nm };
+    edit(&mut h, pcbcraft_engine::ADD_VIA, json!({"board":target.board,"at":v1,"via_diameter_nm":700_000,"via_drill_nm":300_000}));
+    edit(&mut h, pcbcraft_engine::ADD_VIA, json!({"board":target.board,"at":v2,"via_diameter_nm":1_200_000,"via_drill_nm":800_000}));
+    edit(&mut h, ADD_TRACKS, json!({"board":target.board,"layer":front,"width_nm":400_000,"points":[from,hub]}));
+    edit(&mut h, ADD_TRACKS, json!({"board":target.board,"layer":back,"width_nm":400_000,"points":[hub,to]}));
+    for at in [v1, v2] {
+        edit(&mut h, ADD_TRACKS, json!({"board":target.board,"layer":front,"width_nm":400_000,"points":[hub,at]}));
+        edit(&mut h, ADD_TRACKS, json!({"board":target.board,"layer":back,"width_nm":400_000,"points":[hub,at]}));
+    }
+    let track = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .tracks()
+        .iter()
+        .find(|t| (t.start == from && t.end == hub) || (t.start == hub && t.end == from))
+        .unwrap()
+        .clone();
+    h.run();
+    crate::tests::click(&mut h, "Choose workspace");
+    crate::tests::click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    let midpoint = pcbcraft_engine::schematic::Point { x_nm: from.x_nm.midpoint(hub.x_nm), y_nm: from.y_nm.midpoint(hub.y_nm) };
+    let screen = h.state().views.active.camera.screen(midpoint, h.get_by_label("PCB canvas").rect());
+    crate::tests::click_canvas_at(&mut h, screen);
+    assert_eq!(h.state().views.active.board.tracks.selected, [track.id].into());
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    crate::tests::click_tab(&mut h, "Analyze");
+    let revision = h.state().session.revision();
+    let scope = format!("voltage_drop:{}", h.state().views.active.id().0);
+    click(&mut h, "toolbar:Checks:Voltage Drop");
+    click(&mut h, &format!("{scope}:source"));
+    click(&mut h, &format!("{scope}:pick:source:{}", first.key()));
+    click(&mut h, &format!("{scope}:add_load"));
+    click(&mut h, &format!("{scope}:pick:load:{}", second.key()));
+    click(&mut h, &format!("{scope}:load:{}:current", second.key()));
+    interact(&mut h, "ui.text", json!({"window":0,"text":"10 A"}));
+    click(&mut h, &format!("{scope}:run"));
+
+    let card = &h.state().views.active.board.voltage_drop;
+    let report = card.report.as_ref().unwrap_or_else(|| panic!("{:?}", card.notice));
+    assert_eq!(report.status, Status::Calculated);
+    assert!(report.uniform_plating_scenarios_only);
+    assert_eq!(report.vias.len(), 2);
+    assert!(report.vias.iter().all(|v| v.status == ViaStatus::OverBothScenarios));
+    assert_eq!(card.via_sort, ViaSort::Utilization);
+    let sort_handle = format!("{scope}:vias:sort");
+    click(&mut h, &sort_handle);
+    assert_eq!(h.state().views.active.board.voltage_drop.via_sort, ViaSort::Current);
+    assert_eq!(h.state().session.revision(), revision, "via table inspection and sort must be read-only");
 }

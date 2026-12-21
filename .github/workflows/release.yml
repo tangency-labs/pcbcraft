@@ -162,9 +162,16 @@ jobs:
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.tar.gz" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.deb" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.rpm" \
+            "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64-cli.tar.gz" \
             "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64.zip" \
+            "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64-cli.zip" \
             "packages/pcbcraft-release-macos-aarch64/pcbcraft-$RELEASE_VERSION-macos-aarch64.dmg" \
             release/
+          # Only signed, notarized Mac builds produce this optional ZIP.
+          mac_cli="packages/pcbcraft-release-macos-aarch64/pcbcraft-$RELEASE_VERSION-macos-aarch64-cli.zip"
+          if [[ -f "$mac_cli" ]]; then
+            cp -- "$mac_cli" release/
+          fi
           # Unversioned copies keep the README's releases/latest/download links current.
           for asset in release/pcbcraft-"$RELEASE_VERSION"-*; do
             cp -- "$asset" "release/pcbcraft-${asset#release/pcbcraft-"$RELEASE_VERSION"-}"

@@ -4,7 +4,7 @@ use cavalier_contours::polyline::{PlineSelfIntersectOptions, PlineSource, PlineS
 use solidcore_record::Seg2;
 use std::f64::consts::{PI, TAU};
 
-const MAX_LOOP_SEGMENTS: usize = 1_024;
+pub(super) const MAX_LOOP_SEGMENTS: usize = 2_048;
 const INPUT_JOIN_MM: f64 = TOLERANCE_MM * 0.01;
 
 pub(super) fn to_polyline(lp: &Loop2) -> Option<Polyline> {

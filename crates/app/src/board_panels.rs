@@ -4,130 +4,271 @@ use crate::{
     editor_view::{BoardState, ViewId},
 };
 use egui::{Id, Rect, Ui};
-use pcbcraft_chrome::{board, units, workspace};
+use pcbcraft_chrome::{board, board_setup::layer_controls, units, workspace};
 use pcbcraft_engine::board::{
     correspondence::Source,
     setup::{Layer, LayerPurpose, Stratum},
 };
+pub(crate) mod pour_inspector;
 pub(super) mod properties;
 use properties::{copper_properties, footprint_transform};
 
+/// One transient flag per host, consumed at the end of its Properties pass.
+fn property_edit_key(ui: &Ui) -> Id {
+    Id::unique(("board_property_edit", ui.ctx().viewport_id()))
+}
+
+/// Immediate Properties drafts expire after a hidden pass. Collect only this host's
+/// focused numeric edits and unapplied form changes while painting the panel.
+pub(super) fn mark_property_edit(ui: &Ui) {
+    let key = property_edit_key(ui);
+    ui.data_mut(|data| data.insert_temp(key, true));
+}
+
+/// What the board's side cards drew this frame.
+pub(super) struct Drawn {
+    /// Browser, Layers, Properties, Router Settings, Net Inspector and Comments, for hit exclusion.
+    pub(super) covered: [Rect; 6],
+    /// Each card's dock slot before Compact stacking, indexed like the view's panels.
+    pub(super) slots: [Rect; crate::workspace_panels::PANEL_COUNT],
+    /// Each card's shown rectangle, indexed like the view's panels. Pour Inspector and Selection
+    /// filters are drawn later by the workspace, so theirs are empty here.
+    pub(super) cards: [Rect; crate::workspace_panels::PANEL_COUNT],
+}
+
+impl Drawn {
+    fn nothing() -> Self {
+        Self {
+            covered: [Rect::NOTHING; 6],
+            slots: [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT],
+            cards: [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT],
+        }
+    }
+}
+
 impl PcbApp {
-    /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
-    /// Browsing explicitly selects and centers a placement; layer and collapse changes are local.
-    /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
-    /// Dock slots keep Layers, Properties, Router Settings and Selection filters separate on either edge.
-    pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect) -> ([Rect; 4], Rect) {
-        let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
-        let Some(project) = self.session.snapshot() else {
-            return ([Rect::NOTHING; 4], Rect::NOTHING);
-        };
+    /// Render the same board tree at either end of a dock, preserving its identity and selection.
+    pub(super) fn board_browser(&mut self, ui: &Ui, area: Rect, browser_area: Rect) -> Rect {
+        let Some(project) = self.session.snapshot() else { return Rect::NOTHING };
+        let Some(target) = self.views.active.board.target else { return Rect::NOTHING };
         let view_id = self.views.active.id();
-        let input = self.views.active.input(&self.session);
-        let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
+        let host = Id::unique(("board_panels", self.views.host));
         let can_close_project = self.can_close_document();
+        let can_renumber = crate::board_renumber::source_available(&self.views.active);
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
-        let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
-            return ([Rect::NOTHING; 4], Rect::NOTHING);
-        };
-        let host = Id::unique(("board_panels", self.views.host));
-        let mut browser_area = area;
-        browser_area.max.y = board::browser_bottom(area);
-        let mut color_pick = None;
-        let mut net_color_pick = None;
-        let mut setup_open = false;
-        let (mut show_all, mut isolate) = (false, false);
+        let previous_hover = state.zones.browser_hover.take();
         let mut pick = None;
-        let (browser, collapse) = if self.browser.open {
-            workspace::named_floating_card(
+        let (browser, collapse, close) = if self.browser.open {
+            self.views.active.panels[crate::workspace_panels::BROWSER].show_browser(
                 ui,
                 host.with("browser"),
-                "Browser",
+                view_id.0,
+                area,
                 browser_area,
                 state.browser_collapsed,
-                &format!("browser:{}:collapse", view_id.0),
                 |ui| {
                     pick = self.browser.tree(
                         ui,
-                        project.clone(),
+                        project,
                         view_id,
-                        crate::editor_view::DocumentTarget::Board(target.target),
+                        crate::editor_view::DocumentTarget::Board(target),
                         &self.views.active.schematic.selection,
                         &browser_selection,
                         self.views.active.filters,
                         &self.views.active.inspection,
                         &state.hidden_layers,
+                        Some(&mut state.zones),
                         can_close_project,
+                        can_renumber,
                     );
                 },
             )
         } else {
-            (Rect::NOTHING, false)
+            (Rect::NOTHING, false, false)
         };
+        if previous_hover != state.zones.browser_hover {
+            ui.ctx().request_repaint();
+        }
+        if close {
+            self.browser.open = false;
+        }
         if collapse {
             state.browser_collapsed = !state.browser_collapsed;
         }
+        if let Some(action) = pick {
+            self.queue_view_action(ui.ctx(), view_id, crate::editor_windows::ViewAction::Browse(action));
+        }
+        browser
+    }
+
+    /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
+    /// Browsing explicitly selects and centers a placement; layer and collapse changes are local.
+    /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
+    /// Dock slots keep Layers, Properties, Router Settings, Net Inspector, Comments, Pour Inspector
+    /// and Selection filters separate on either edge, so opening one never replaces another.
+    pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect, defer_browser: bool) -> Drawn {
+        self.views.active.board.editing_property = false;
+        let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
+        let Some(project) = self.session.snapshot() else {
+            return Drawn::nothing();
+        };
+        let view_id = self.views.active.id();
+        let input = self.views.active.input(&self.session);
+        let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
+        let comments_enabled = self.comments_enabled();
+        let mut browser_area = area;
+        browser_area.max.y = board::browser_bottom(area);
+        let browser = if defer_browser { Rect::NOTHING } else { self.board_browser(ui, area, browser_area) };
+        let state = &mut self.views.active.board;
+        let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
+            return Drawn::nothing();
+        };
+        let host = Id::unique(("board_panels", self.views.host));
+        let mut color_pick = None;
+        let mut net_color_pick = None;
+        let mut setup_open = false;
+        let mut preset_action = None;
+        let filters = self.views.active.filters;
+        let preset_layers = ordered_layers(target);
+        let (mut show_all, mut isolate) = (false, false);
+        let slot_panels = self.views.active.panels.clone();
+        // DRC, Reference Copper and Compare Boards share the space below the right dock.
+        let reserve = if state.drc.open { (area.height() / 3.).min(280.) } else { 0. };
+        // Reference Copper has layer and net selectors above its scrollable findings.
+        #[cfg(not(target_arch = "wasm32"))]
+        let reserve = if (state.reference_check.open || state.compare.open) && area.width() < crate::workspace_panels::WIDE_VERIFICATION {
+            (area.height() / 2.).min(520.)
+        } else {
+            reserve
+        };
         let slots = crate::workspace_panels::areas(
             area,
-            browser,
-            &self.views.active.panels,
-            [true, true, self.views.active.filters_open, state.router_settings_open],
+            if defer_browser { area } else { browser },
+            &slot_panels,
+            [
+                !state.layers_panel_hidden,
+                !state.properties_panel_hidden,
+                self.views.active.filters_open,
+                state.router_settings_open,
+                self.net_inspector.open,
+                self.comments.open,
+                state.pour_inspector.open,
+            ],
             false,
+            reserve,
+            None,
         );
+        let mut cards = [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT];
         let compact = self.preferences.panel_style == workspace::PanelStyle::Compact;
         let can_isolate = state.active_layer.is_some();
         let mut ratsnest_visible = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
         let mut net_colors_visible = state.net_colors_visible();
         let mut net_names_visible = !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY);
-        let (layers, collapse) = self.views.active.panels[crate::workspace_panels::LAYERS].show_with_toolbar(
-            ui,
-            host.with("layers"),
-            "Layers",
-            area,
-            slots[crate::workspace_panels::LAYERS],
-            state.layers_collapsed,
-            workspace::panels::card_width(area, false),
-            pcbcraft_chrome::board_setup::layer_actions_height(),
-            |ui| {
-                ui.horizontal(|ui| {
-                    let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
-                    pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
-                    setup_open = setup.clicked();
-                    pcbcraft_chrome::controls::named_checkbox(
+        let mut dim_inactive = state.dim_inactive_layers();
+        let current_preset = state.view_preset.as_ref().and_then(|preset| preset.current(state, filters)).map(str::to_owned);
+        let width = workspace::panels::card_width(area, false);
+        let panel = &mut self.views.active.panels[crate::workspace_panels::LAYERS];
+        let toolbar_height = pcbcraft_chrome::board_setup::layer_actions_height(ui.ctx(), width, panel.position());
+        let (layers, collapse, close) = if state.layers_panel_hidden {
+            (Rect::NOTHING, false, false)
+        } else {
+            panel.show_with_toolbar(
+                ui,
+                host.with("layers"),
+                "Layers",
+                area,
+                slots[crate::workspace_panels::LAYERS],
+                state.layers_collapsed,
+                width,
+                toolbar_height,
+                |ui| {
+                    layer_controls(
                         ui,
-                        &mut net_names_visible,
-                        "Net names",
-                        format!("board_layers:{}:net_names", view_id.0),
+                        |ui| {
+                            let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
+                            pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
+                            setup_open = setup.clicked();
+                        },
+                        |ui| {
+                            preset_action = crate::board_view_presets::menu_button(
+                                ui,
+                                view_id,
+                                &self.view_presets,
+                                current_preset.as_deref(),
+                                &preset_layers,
+                                &self.keymap,
+                            );
+                        },
                     );
-                    pcbcraft_chrome::controls::named_checkbox(
+                    layer_controls(
                         ui,
-                        &mut net_colors_visible,
-                        "Net colors",
-                        format!("board_layers:{}:net_colors", view_id.0),
+                        |ui| {
+                            let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
+                            pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
+                            show_all = show.clicked();
+                        },
+                        |ui| {
+                            let isolate_layer =
+                                ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
+                            pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
+                            isolate = isolate_layer.clicked();
+                        },
                     );
-                });
-                ui.horizontal(|ui| {
-                    let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
-                    let isolate_layer = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
-                    pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
-                    pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
-                    show_all = show.clicked();
-                    isolate = isolate_layer.clicked();
-                    if target.has_accepted_connectivity() {
-                        let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
-                        pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
-                    }
-                });
-            },
-            |ui| layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick),
-        );
+                },
+                |ui| {
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            pcbcraft_chrome::controls::named_checkbox(
+                                ui,
+                                &mut net_names_visible,
+                                "Net names",
+                                format!("board_layers:{}:net_names", view_id.0),
+                            );
+                        },
+                        |ui| {
+                            pcbcraft_chrome::controls::named_checkbox(
+                                ui,
+                                &mut net_colors_visible,
+                                "Net colors",
+                                format!("board_layers:{}:net_colors", view_id.0),
+                            );
+                        },
+                    );
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            pcbcraft_chrome::controls::named_checkbox(
+                                ui,
+                                &mut dim_inactive,
+                                "Dim inactive layers",
+                                format!("board_layers:{}:dim_inactive", view_id.0),
+                            );
+                        },
+                        |ui| {
+                            if target.has_accepted_connectivity() {
+                                let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
+                                pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
+                            }
+                        },
+                    );
+                    ui.separator();
+                    layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
+                },
+            )
+        };
+        if close {
+            state.layers_panel_hidden = true;
+        }
         if collapse {
             state.layers_collapsed = !state.layers_collapsed;
         }
+        cards[crate::workspace_panels::LAYERS] = layers;
         state.set_ratsnest_visibility(ratsnest_visible);
         state.set_net_names_visibility(net_names_visible);
         state.set_net_colors_visible(net_colors_visible);
+        state.set_dim_inactive_layers(dim_inactive);
         if show_all || isolate {
             state.set_layer_visibility(target.layers().iter().map(|layer| layer.id.to_string()), isolate);
         }
@@ -135,25 +276,39 @@ impl PcbApp {
             [Source::Pad(pad)] if pad.board == target.target => Some(pad.pad),
             _ => None,
         };
-        let with_net_ids =
-            self.board_appearance.net_palette(target.target, net_colors_visible).is_some() || !state.tracks.selected.is_empty() || pad.is_some();
+        let with_net_ids = self.board_appearance.net_palette(target.target, net_colors_visible).is_some()
+            || !state.tracks.selected.is_empty()
+            || pad.is_some()
+            || self.net_inspector.open;
+        let dock = |index: usize, cards: &[Rect; crate::workspace_panels::PANEL_COUNT]| {
+            crate::workspace_panels::follow(slots[index], crate::workspace_panels::above(&slot_panels, index, cards), compact)
+        };
+        let properties_dock = dock(crate::workspace_panels::PROPERTIES, &cards);
+        let unit = self.preferences.units;
         let net_presentation = state.copper_connectivity(target, input, with_net_ids);
         let net_presentation = match net_presentation {
             Ok(value) => value,
             Err(error) => {
                 ui.label(error);
-                if let Some(action) = pick {
-                    self.queue_view_action(ui.ctx(), view_id, crate::editor_windows::ViewAction::Browse(action));
-                }
                 if let Some(layer) = color_pick {
                     self.begin_layer_color(view_id, layer);
                     self.repaint_editors(ui.ctx());
                 }
+                if let Some(action) = preset_action {
+                    self.view_preset_action(view_id, action);
+                }
                 if setup_open {
                     self.begin_board_setup(view_id);
                 }
-                let router = self.router_settings_panel(ui, area, slots[crate::workspace_panels::ROUTER]);
-                return ([browser, layers, Rect::NOTHING, router], Rect::NOTHING);
+                // Comments need no connectivity.
+                use crate::workspace_panels::{COMMENTS, ROUTER};
+                let comments_dock = dock(COMMENTS, &cards);
+                let author = &mut self.preferences.comment_author;
+                self.comments.show(ui, view_id, &mut self.views.active.panels[COMMENTS], area, comments_dock, author, unit, comments_enabled);
+                cards[COMMENTS] = self.comments.rect;
+                let router_dock = dock(ROUTER, &cards);
+                cards[ROUTER] = self.router_settings_panel(ui, area, router_dock);
+                return Drawn { covered: [browser, layers, Rect::NOTHING, cards[ROUTER], Rect::NOTHING, cards[COMMENTS]], slots, cards };
             }
         };
         let names_pending = net_presentation.names_pending;
@@ -165,205 +320,356 @@ impl PcbApp {
         } else {
             None
         };
-        let unit = self.preferences.units;
         let revision = self.session.revision();
         if target.vias().iter().any(|v| state.tracks.selected.contains(&v.id)) {
             state.tracks.refresh_net_choices(target, revision);
         }
         // The ratsnest for this revision, through the same per-input cache the canvas reads.
-        let unrouted = state.ratsnest(target, input).map(|ratsnest| ratsnest.lines.len());
+        let ratsnest = state.ratsnest(target, input);
+        let unrouted = ratsnest.as_ref().map(|ratsnest| ratsnest.lines.len());
         let mut copper_edit: Option<(&'static str, serde_json::Value)> = None;
+        let mut search = None;
         let mut reference_action = None;
         let mut reference_pick = None;
         let mut net_rules = false;
         let mut via_net_pick = None;
-        let (properties, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
-            ui,
-            host.with("properties"),
-            "Properties",
-            area,
-            {
-                use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
-                let side = self.views.active.panels[PROPERTIES].position();
-                follow(slots[PROPERTIES], [on_side(&self.views.active.panels, LAYERS, side, layers)], compact)
-            },
-            state.properties_collapsed,
-            workspace::panels::card_width(area, false),
-            |ui| {
-                if let Some(footprint) = state.reference.selected.as_ref().and_then(|id| target.footprint(id))
-                    && let Some(input) = input
-                {
-                    let enabled = settings_enabled && !state.editing_footprint();
-                    reference_action =
-                        state.reference.show(ui, &footprint, input, unit, enabled, pcbcraft_chrome::properties::form_body_height(area));
-                    return;
-                }
-                if let Some(pad) = pad {
-                    let address = pad.inspect();
-                    if let (Some(footprint), Some(number)) = (address["footprint"].as_str(), address["pad"].as_str())
-                        && target.pad_properties(footprint, number).is_some()
+        let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
+        let mut decoupling_edit: Option<serde_json::Value> = None;
+        let (properties, collapse, close) = if !state.properties_panel_hidden {
+            self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
+                ui,
+                host.with("properties"),
+                "Properties",
+                area,
+                properties_dock,
+                state.properties_collapsed,
+                workspace::panels::card_width(area, false),
+                |ui| {
+                    if let Some(footprint) = state.reference.selected.as_ref().and_then(|id| target.footprint(id))
+                        && let Some(input) = input
                     {
-                        if let Some(params) =
-                            crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, revision, settings_enabled)
-                        {
-                            copper_edit = Some((pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES, params));
-                        }
+                        let enabled = settings_enabled && !state.editing_footprint();
+                        reference_action =
+                            state.reference.show(ui, &footprint, input, unit, enabled, pcbcraft_chrome::properties::form_body_height(area));
                         return;
                     }
-                }
-                if let Some(id) = state.drawing.selected.as_deref().and_then(|id| id.parse().ok())
-                    && let Some(drawing) = target.drawings_for_ids(&std::collections::BTreeSet::from([id])).pop()
-                    && let Some(mut text) = drawing.text
-                {
-                    ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
-                        let key = ui.scope_id().with(("board_text", id, revision));
-                        let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
-                        let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
-                        ui.data_mut(|data| data.insert_temp(key, draft.clone()));
-                        if submit && draft != text.content {
-                            text.content = draft;
-                            copper_edit = Some((
-                                pcbcraft_engine::SET_DRAWING,
-                                serde_json::json!({
-                                    "drawing":id, "points":drawing.points, "closed":false, "text":text
-                                }),
-                            ));
+                    if let Some(pad) = pad {
+                        let address = pad.inspect();
+                        if let (Some(footprint), Some(number)) = (address["footprint"].as_str(), address["pad"].as_str())
+                            && target.pad_properties(footprint, number).is_some()
+                        {
+                            copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, settings_enabled);
+                            return;
                         }
-                    });
-                    return;
-                }
-                if state.zones.selected.is_some() {
-                    copper_edit = egui::ScrollArea::vertical()
-                        .id_salt(("zone_properties", view_id))
-                        .max_height(pcbcraft_chrome::properties::form_body_height(area))
-                        .show(ui, |ui| {
+                    }
+                    if let Some(id) = state.drawing.selected.as_deref().and_then(|id| id.parse().ok())
+                        && let Some(drawing) = target.drawings_for_ids(&std::collections::BTreeSet::from([id])).pop()
+                    {
+                        if let Some(mut text) = drawing.text {
                             ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
-                                if let Some(zone) = target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()))
-                                    && ui
-                                        .add_enabled_ui(target.zone_net_state(zone.net) == "active", |ui| {
-                                            pcbcraft_chrome::controls::button(ui, "Net color…")
-                                        })
-                                        .inner
-                                        .clicked()
-                                {
-                                    net_color_pick = Some((zone.net, Some(zone.layer)));
+                                let key = ui.scope_id().with(("board_text", id, revision));
+                                let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
+                                let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
+                                ui.data_mut(|data| data.insert_temp(key, draft.clone()));
+                                if draft != text.content {
+                                    mark_property_edit(ui);
                                 }
-                                crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
+                                if submit && draft != text.content {
+                                    text.content = draft;
+                                    copper_edit = Some((
+                                        pcbcraft_engine::SET_DRAWING,
+                                        serde_json::json!({
+                                            "drawing":id, "points":drawing.points, "closed":false, "text":text
+                                        }),
+                                    ));
+                                }
+                            });
+                            return;
+                        }
+                        if let Some(code) = &drawing.code {
+                            ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
+                                copper_edit = crate::board_code::properties_form(ui, target, &drawing, code, unit, revision);
+                            });
+                            return;
+                        }
+                        let layer_name = target
+                            .layers()
+                            .into_iter()
+                            .find(|layer| layer.id == drawing.layer)
+                            .map_or_else(|| "Drawing".to_owned(), |layer| layer.name);
+                        let can_open = settings_enabled && !state.editing_footprint() && input.is_some();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("drawing_properties", view_id))
+                            .max_height(pcbcraft_chrome::properties::form_body_height(area))
+                            .show(ui, |ui| {
+                                egui::Grid::new("board_drawing_properties").num_columns(2).show(ui, |ui| {
+                                    property(ui, "Layer", &layer_name);
+                                    property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
+                                    property(ui, "Vertices", &drawing.points.len().to_string());
+                                    if !can_open {
+                                        ui.disable();
+                                    }
+                                    copper_edit = properties::line_width(ui, &drawing, unit, view_id, revision, state.tracks.width_nm);
+                                    if drawing.closed {
+                                        copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision).or(copper_edit.take());
+                                    }
+                                });
+                            });
+                        if pcbcraft_engine::board::drawing::corners::eligible_corners(&drawing).is_empty() {
+                            return;
+                        }
+                        ui.add_space(6.0);
+                        use pcbcraft_engine::board::drawing::CornerStyle;
+                        ui.horizontal_wrapped(|ui| {
+                            for (style, label, key) in
+                                [(CornerStyle::Chamfer, "Chamfer corners…", "open"), (CornerStyle::Round, "Round corners…", "round")]
+                            {
+                                if style == CornerStyle::Round && !crate::board_outline_corners::can_round(target, &drawing) {
+                                    continue;
+                                }
+                                if pcbcraft_chrome::controls::named_button(ui, can_open, label, format!("outline_corners:{}:{key}", view_id.0))
+                                    .clicked()
+                                    && let Some(source) = input
+                                {
+                                    outline_corners_pick =
+                                        Some(crate::board_outline_corners::OpenRequest { style, source, drawing: id, corners: None });
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    if state.zones.selected.is_some() {
+                        copper_edit = egui::ScrollArea::vertical()
+                            .id_salt(("zone_properties", view_id))
+                            .max_height(pcbcraft_chrome::properties::form_body_height(area))
+                            .show(ui, |ui| {
+                                ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
+                                    if let Some(zone) =
+                                        target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()))
+                                        && ui
+                                            .add_enabled_ui(target.zone_net_state(zone.net) == "active", |ui| {
+                                                pcbcraft_chrome::controls::button(ui, "Net color…")
+                                            })
+                                            .inner
+                                            .clicked()
+                                    {
+                                        net_color_pick = Some((zone.net, zone.layers.first().copied()));
+                                    }
+                                    crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
+                                })
+                                .inner
                             })
-                            .inner
-                        })
-                        .inner;
-                    return;
-                }
-                let selected: Vec<_> = target.footprints_for_ids(&state.selection).collect();
-                egui::Grid::new("board_properties").num_columns(2).show(ui, |ui| match selected.as_slice() {
-                    [footprint] => {
-                        property(ui, "Reference", &footprint.reference);
-                        property(ui, "Value", &footprint.value);
-                        property(ui, "Board", target.name());
-                        property(ui, "Footprint", &footprint.definition);
-                        ui.label("Silkscreen");
-                        let silkscreen = ui.button("Edit silkscreen text");
-                        pcbcraft_chrome::automation::publish(
-                            ui,
-                            &silkscreen,
-                            format!("footprint_transform:{}:{}:silkscreen", view_id.0, footprint.id),
-                        );
-                        if silkscreen.clicked() {
-                            reference_pick = Some(footprint.id.clone());
-                        }
-                        ui.end_row();
-                        let nets = footprint.pads.iter().filter_map(|pad| pad.net.as_deref()).collect::<std::collections::BTreeSet<_>>();
-                        if !nets.is_empty() {
-                            property(ui, "Nets", &nets.into_iter().collect::<Vec<_>>().join(", "));
-                        }
-                        copper_edit = footprint_transform(ui, footprint, unit, view_id, revision);
-                        property(
-                            ui,
-                            if footprint.pads.iter().any(|pad| pad.copper.is_some()) { "Pads" } else { "Pad centers" },
-                            &footprint.pads.len().to_string(),
-                        );
+                            .inner;
+                        return;
                     }
-                    [] if !state.tracks.selected.is_empty() => {
-                        if state.tracks.committing() {
-                            ui.disable();
-                        }
-                        let nets =
-                            state.tracks.selected.iter().filter_map(|id| net_presentation.nets.get(id)).collect::<std::collections::BTreeSet<_>>();
-                        if !nets.is_empty() {
-                            property(ui, "Nets", &nets.into_iter().map(String::as_str).collect::<Vec<_>>().join(", "));
-                        }
-                        let action = copper_properties(
-                            ui,
-                            target,
-                            &state.tracks.selected,
-                            unit,
-                            view_id,
-                            revision,
-                            state.tracks.via_choices.as_ref().map(|(_, _, choices)| choices.as_slice()).unwrap_or_default(),
-                        );
-                        match action {
-                            Some(properties::CopperAction::Command(command, params)) => copper_edit = Some((command, params)),
-                            Some(properties::CopperAction::ChooseViaNet(ids)) => via_net_pick = Some((ids, state.tracks.selected.clone())),
-                            None => {}
-                        }
-                    }
-                    [] if !inspection_labels.is_empty() => {
-                        if let [label] = inspection_labels.as_slice() {
-                            ui.label(label);
-                        } else {
-                            ui.label(format!("{} pads selected", inspection_labels.len()));
-                        }
-                        ui.end_row();
-                    }
-                    [] => {
-                        property(ui, "Board", target.name());
-                        match target.outline_bounds() {
-                            Some((min, max)) => property(
+                    search = crate::precision::search(ui, view_id);
+                    let selected: Vec<_> = target.footprints_for_ids(&state.selection).collect();
+                    egui::Grid::new("board_properties").num_columns(2).show(ui, |ui| match selected.as_slice() {
+                        [footprint] => {
+                            property(ui, "Reference", &footprint.reference);
+                            property(ui, "Value", &footprint.value);
+                            property(ui, "Board", target.name());
+                            property(ui, "Footprint", &footprint.definition);
+                            ui.label("Silkscreen");
+                            let silkscreen = ui.button("Edit silkscreen text");
+                            pcbcraft_chrome::automation::publish(
                                 ui,
-                                "Size",
-                                &format!("{} × {}", units::label(max.x_nm - min.x_nm, unit), units::label(max.y_nm - min.y_nm, unit)),
-                            ),
-                            None => property(ui, "Size", "No outline"),
-                        }
-                        if let Some(setup) = target.setup() {
+                                &silkscreen,
+                                format!("footprint_transform:{}:{}:silkscreen", view_id.0, footprint.id),
+                            );
+                            if silkscreen.clicked() {
+                                reference_pick = Some(footprint.id.clone());
+                            }
+                            ui.end_row();
+                            let nets = footprint.pads.iter().filter_map(|pad| pad.net.as_deref()).collect::<std::collections::BTreeSet<_>>();
+                            if !nets.is_empty() {
+                                property(ui, "Nets", &nets.into_iter().collect::<Vec<_>>().join(", "));
+                            }
+                            copper_edit = footprint_transform(ui, footprint, unit, view_id, revision);
+                            if settings_enabled
+                                && !state.editing_footprint()
+                                && input.is_some()
+                                && copper_edit.is_none()
+                                && crate::board_clipboard::single_footprint(state).is_some()
+                            {
+                                let stamp = (self.session.history_root_revision(), revision);
+                                copper_edit = crate::precision::polar(ui, target, footprint, unit, view_id, stamp);
+                            }
                             property(
                                 ui,
-                                "Copper layers",
-                                &setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).count().to_string(),
+                                if footprint.pads.iter().any(|pad| pad.copper.is_some()) { "Pads" } else { "Pad centers" },
+                                &footprint.pads.len().to_string(),
                             );
                         }
-                        property(ui, "Footprints", &target.footprint_ids().len().to_string());
-                        property(ui, "Tracks", &target.tracks().len().to_string());
-                        property(ui, "Vias", &target.vias().len().to_string());
-                        if let Some(lines) = unrouted {
-                            property(ui, "Unrouted", &lines.to_string());
+                        [] if !state.tracks.selected.is_empty() => {
+                            if state.tracks.committing() {
+                                ui.disable();
+                            }
+                            let nets = state
+                                .tracks
+                                .selected
+                                .iter()
+                                .filter_map(|id| net_presentation.nets.get(id))
+                                .collect::<std::collections::BTreeSet<_>>();
+                            if !nets.is_empty() {
+                                property(ui, "Nets", &nets.into_iter().map(String::as_str).collect::<Vec<_>>().join(", "));
+                            }
+                            let action = copper_properties(
+                                ui,
+                                target,
+                                &state.tracks.selected,
+                                unit,
+                                view_id,
+                                revision,
+                                state.tracks.via_choices.as_ref().map(|(_, _, choices)| choices.as_slice()).unwrap_or_default(),
+                            );
+                            match action {
+                                Some(properties::CopperAction::Command(command, params)) => copper_edit = Some((command, params)),
+                                Some(properties::CopperAction::ChooseViaNet(ids)) => via_net_pick = Some((ids, state.tracks.selected.clone())),
+                                None => {}
+                            }
                         }
+                        [] if !inspection_labels.is_empty() => {
+                            if let [label] = inspection_labels.as_slice() {
+                                ui.label(label);
+                            } else {
+                                ui.label(format!("{} pads selected", inspection_labels.len()));
+                            }
+                            ui.end_row();
+                        }
+                        [] => {
+                            property(ui, "Board", target.name());
+                            match target.outline_bounds() {
+                                Some((min, max)) => property(
+                                    ui,
+                                    "Size",
+                                    &format!("{} × {}", units::label(max.x_nm - min.x_nm, unit), units::label(max.y_nm - min.y_nm, unit)),
+                                ),
+                                None => property(ui, "Size", "No outline"),
+                            }
+                            if let Some(setup) = target.setup() {
+                                property(
+                                    ui,
+                                    "Copper layers",
+                                    &setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).count().to_string(),
+                                );
+                            }
+                            property(ui, "Footprints", &target.footprint_ids().len().to_string());
+                            property(ui, "Tracks", &target.tracks().len().to_string());
+                            property(ui, "Vias", &target.vias().len().to_string());
+                            if let Some(lines) = unrouted {
+                                property(ui, "Unrouted", &lines.to_string());
+                            }
+                        }
+                        items => property(ui, "Selected footprints", &items.len().to_string()),
+                    });
+                    if let [footprint] = selected.as_slice() {
+                        let enabled = settings_enabled && !state.editing_footprint();
+                        let source = (unit, view_id, revision);
+                        let outcome =
+                            crate::decoupling_ties::placement_constraints(ui, &project, &footprint.component, Some(target), source, enabled);
+                        if outcome.editing {
+                            mark_property_edit(ui);
+                        }
+                        decoupling_edit = outcome.edit;
                     }
-                    items => property(ui, "Selected footprints", &items.len().to_string()),
-                });
-                if names_pending {
-                    property(ui, "Net names", "Schematic update pending");
-                }
-                if state.selection.is_empty()
-                    && let Some(net) = selected_net
-                    && ui
-                        .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| pcbcraft_chrome::controls::button(ui, "Net color…"))
-                        .inner
-                        .clicked()
-                {
-                    net_color_pick = Some((net, None));
-                }
-                if !state.tracks.selected.is_empty() {
-                    net_rules = ui
-                        .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…"))
-                        .inner
-                        .clicked();
-                }
-            },
-        );
+                    if selected.is_empty()
+                        && let Some(via) = properties::sole_via(target, &state.tracks.selected)
+                    {
+                        let enabled = settings_enabled && !state.tracks.committing();
+                        let object = crate::board_test_points::marks::Object::Via(via);
+                        let field = |ui: &mut Ui| crate::board_test_points::marks::field(ui, view_id, &object, target, &[]);
+                        let mark = ui.add_enabled_ui(enabled, field).inner.map(|params| (pcbcraft_engine::SET_TEST_POINT, params));
+                        // A size committed earlier in this frame is published first.
+                        copper_edit = copper_edit.take().or(mark);
+                    }
+                    if names_pending {
+                        property(ui, "Net names", "Schematic update pending");
+                    }
+                    if state.selection.is_empty()
+                        && let Some(net) = selected_net
+                        && ui
+                            .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| pcbcraft_chrome::controls::button(ui, "Net color…"))
+                            .inner
+                            .clicked()
+                    {
+                        net_color_pick = Some((net, None));
+                    }
+                    if !state.tracks.selected.is_empty() {
+                        net_rules = ui
+                            .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…"))
+                            .inner
+                            .clicked();
+                    }
+                },
+            )
+        } else {
+            (Rect::NOTHING, false, false)
+        };
+        if close {
+            state.properties_panel_hidden = true;
+        }
+        let key = property_edit_key(ui);
+        state.editing_property = ui.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or_default();
         if collapse {
             state.properties_collapsed = !state.properties_collapsed;
+        }
+        cards[crate::workspace_panels::PROPERTIES] = properties;
+        // Net Inspector and Comments stack in their own slots, beside Properties rather than in its place.
+        let inspector_action = {
+            use crate::workspace_panels::NETS;
+            let nets_dock = dock(NETS, &cards);
+            let action = self.net_inspector.show_board(
+                ui,
+                view_id,
+                target,
+                &net_presentation,
+                ratsnest.as_ref().filter(|_| target.has_accepted_connectivity()),
+                &state.ratsnest_nets,
+                &state.ratsnest_classes,
+                &mut self.views.active.panels[NETS],
+                area,
+                nets_dock,
+            );
+            cards[NETS] = self.net_inspector.rect;
+            action
+        };
+        {
+            use crate::workspace_panels::COMMENTS;
+            let comments_dock = dock(COMMENTS, &cards);
+            let author = &mut self.preferences.comment_author;
+            self.comments.show(ui, view_id, &mut self.views.active.panels[COMMENTS], area, comments_dock, author, unit, comments_enabled);
+            cards[COMMENTS] = self.comments.rect;
+        }
+        match inspector_action {
+            Some(crate::net_inspector::BoardAction::Ratsnest(change)) => {
+                // The same view-local handler as the board context menu and `view.set_ratsnest_net`.
+                // Success clears an earlier filter error, such as the cap that Show all resolves.
+                let show_all = matches!(change, crate::editor_view::RatsnestChange::All);
+                self.message = state.ratsnest_nets.apply(change).err();
+                if self.message.is_none() && show_all {
+                    state.ratsnest_classes.show_all();
+                }
+                self.repaint_editors(ui.ctx());
+            }
+            Some(crate::net_inspector::BoardAction::RatsnestClass(change)) => {
+                self.message = state.ratsnest_classes.apply_live(change, target.net_classes()).err();
+                self.repaint_editors(ui.ctx());
+            }
+            Some(crate::net_inspector::BoardAction::RatsnestClassColor(class)) => {
+                self.begin_ratsnest_class_color(view_id, class);
+                self.repaint_editors(ui.ctx());
+            }
+            Some(crate::net_inspector::BoardAction::Highlight(membership)) => {
+                let source = Some(crate::net_highlight::Source::Board(membership));
+                self.message = self.views.set_net_probe(view_id, &self.session, source, self.preferences.selection_follow).err();
+                self.repaint_editors(ui.ctx());
+            }
+            None => {}
+        }
+        if let Some(query) = search {
+            self.message = self.go_to_part_or_pin(view_id, &query).err();
+            self.repaint_editors(ui.ctx());
         }
         if let Some(action) = reference_action {
             self.apply_reference_action(action);
@@ -371,6 +677,15 @@ impl PcbApp {
         }
         if let Some(footprint) = reference_pick {
             self.views.select_board_reference(footprint, &self.session, self.preferences.selection_follow);
+            self.repaint_editors(ui.ctx());
+        }
+        if let Some(request) = outline_corners_pick {
+            self.begin_outline_corners(request);
+        }
+        // Placement constraints edit through the Decoupling form's command, one undo step each.
+        if let Some(mut params) = decoupling_edit {
+            params["expected_revision"] = serde_json::json!(revision);
+            self.run(pcbcraft_engine::decoupling::EDIT, &params);
             self.repaint_editors(ui.ctx());
         }
         if let Some((ids, selection)) = via_net_pick
@@ -393,9 +708,6 @@ impl PcbApp {
             }
             self.repaint_editors(ui.ctx());
         }
-        if let Some(action) = pick {
-            self.queue_view_action(ui.ctx(), view_id, crate::editor_windows::ViewAction::Browse(action));
-        }
         if let Some(layer) = color_pick {
             self.begin_layer_color(view_id, layer);
             self.repaint_editors(ui.ctx());
@@ -407,24 +719,16 @@ impl PcbApp {
         if net_rules {
             self.begin_net_rules();
         }
+        if let Some(action) = preset_action {
+            self.view_preset_action(view_id, action);
+        }
         if setup_open {
             self.begin_board_setup(view_id);
         }
-        use crate::workspace_panels::{FILTERS, LAYERS, PROPERTIES, ROUTER, follow, on_side};
-        let router_dock = {
-            let (panels, side) = (&self.views.active.panels, self.views.active.panels[ROUTER].position());
-            follow(slots[ROUTER], [on_side(panels, LAYERS, side, layers), on_side(panels, PROPERTIES, side, properties)], compact)
-        };
-        let router = self.router_settings_panel(ui, area, router_dock);
-        let filters = {
-            let (panels, side) = (&self.views.active.panels, self.views.active.panels[FILTERS].position());
-            follow(
-                slots[FILTERS],
-                [on_side(panels, LAYERS, side, layers), on_side(panels, PROPERTIES, side, properties), on_side(panels, ROUTER, side, router)],
-                compact,
-            )
-        };
-        ([browser, layers, properties, router], filters)
+        use crate::workspace_panels::{COMMENTS, NETS, ROUTER};
+        let router_dock = dock(ROUTER, &cards);
+        cards[ROUTER] = self.router_settings_panel(ui, area, router_dock);
+        Drawn { covered: [browser, layers, properties, cards[ROUTER], cards[NETS], cards[COMMENTS]], slots, cards }
     }
 }
 
@@ -529,9 +833,55 @@ fn layer_groups(
                     if row.icon_clicked {
                         *pick = Some(layer.id.to_string());
                     }
+                    side_offer_row(ui, layer, &layers, state, view);
                 }
             },
         );
+    }
+}
+
+/// Under the copper row that raised it, show the pending offer to hide the rest of that side
+/// or to show back what an earlier offer hid. Accepting applies exactly the offered set;
+/// dismissing leaves every layer as it is. Nothing is shown for other rows or when there is
+/// no offer. A newly raised offer scrolls its buttons into view once, so a short Layers card
+/// doesn't clip them. Both buttons publish stable live targets.
+fn side_offer_row(ui: &mut Ui, layer: &Layer, layers: &[Layer], state: &mut BoardState, view: ViewId) {
+    let id = layer.id.to_string();
+    let Some(offer) = state.side_offer.as_ref().filter(|offer| offer.copper == id) else { return };
+    let side = match offer.side {
+        pcbcraft_engine::board::setup::Side::Front => "front",
+        pcbcraft_engine::board::setup::Side::Back => "back",
+    };
+    let count = offer.layers.len();
+    let name = layer_name(layer, layers);
+    let (message, accept) = if offer.hide {
+        (format!("{name} hidden. Also hide the other {side} layers ({count})?"), format!("Hide {count}"))
+    } else {
+        (format!("{name} shown. Also show the {side} layers hidden with it ({count})?"), format!("Show {count}"))
+    };
+    let reveal = offer.reveal;
+    let (mut accepted, mut dismissed) = (false, false);
+    ui.push_id((&id, "side_offer"), |ui| {
+        ui.label(message);
+        ui.horizontal(|ui| {
+            let yes = pcbcraft_chrome::controls::small_button(ui, accept);
+            let no = pcbcraft_chrome::controls::small_button(ui, "Keep as is");
+            pcbcraft_chrome::automation::publish(ui, &yes, format!("board_layer:{}:{id}:side_offer:accept", view.0));
+            pcbcraft_chrome::automation::publish(ui, &no, format!("board_layer:{}:{id}:side_offer:dismiss", view.0));
+            if reveal {
+                yes.union(no.clone()).scroll_to_me(None);
+            }
+            accepted = yes.clicked();
+            dismissed = no.clicked();
+        });
+    });
+    if let Some(offer) = state.side_offer.as_mut() {
+        offer.reveal = false;
+    }
+    if accepted {
+        state.accept_side_offer();
+    } else if dismissed {
+        state.side_offer = None;
     }
 }
 
@@ -556,6 +906,7 @@ fn layer_row(
                 pcbcraft_chrome::automation::publish(ui, &visibility, format!("board_layer:{}:{id}:visibility", view.0));
                 if visibility.clicked() {
                     state.set_layer(&id, false, Some(!visible));
+                    state.offer_side(layer, layers);
                 }
                 let active = state.active_layer.as_ref() == Some(&id);
                 let row = workspace::tree_row(

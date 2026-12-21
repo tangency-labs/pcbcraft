@@ -50,6 +50,16 @@ pub struct Recess {
     pub profile: RecessProfile,
 }
 
+/// A round hole between two depths below the top face, such as the drill of a blind or buried via.
+/// A hole from the top face has `top_nm` 0, one to the bottom face has `bottom_nm` equal to the
+/// thickness, and a hole between neither is closed inside the stock.
+#[derive(Clone, Copy, Debug)]
+pub struct DepthDrill {
+    pub drill: RoundDrill,
+    pub top_nm: i64,
+    pub bottom_nm: i64,
+}
+
 /// A derived triangle mesh, in board coordinates rounded to whole nanometres.
 #[derive(Debug)]
 pub struct BoardMesh {
@@ -83,6 +93,21 @@ pub fn build_with_recesses(
     recesses: &[Recess],
     thickness_nm: i64,
 ) -> Result<Body> {
+    build_with_depth_drills(paths, drills, slots, recesses, &[], thickness_nm)
+}
+
+/// Build the substrate as [`build_with_recesses`] does, and cut holes that stop inside the stock.
+/// A depth drill must lie in the geometry range, have a positive diameter and run downwards
+/// within the thickness without going through it; otherwise the build is refused.
+pub fn build_with_depth_drills(
+    paths: &[OutlinePath],
+    drills: &[RoundDrill],
+    slots: &[SlotDrill],
+    recesses: &[Recess],
+    depth_drills: &[DepthDrill],
+    thickness_nm: i64,
+) -> Result<Body> {
+    check_depth_drills(depth_drills, thickness_nm)?;
     let (regions, drills) = inputs(paths, drills, thickness_nm)?;
     for recess in recesses {
         if !drills.contains(&recess.pilot)
@@ -108,11 +133,13 @@ pub fn build_with_recesses(
     }
     let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
     let solid = if recesses.is_empty() { solid } else { kernel::cut_recesses(solid, recesses, thickness_nm)? };
-    Ok(Body { name: "Board substrate".into(), solid })
+    let solid = if depth_drills.is_empty() { solid } else { kernel::cut_depth_drills(solid, depth_drills, thickness_nm)? };
+    Ok(Body { name: "Board substrate".into(), solid, block: None })
 }
 
 /// Mesh the board with Z = 0 at the top. Use direct profile triangulation for separated
-/// holes and fall back to the solid kernel when a drill crosses a boundary or another drill.
+/// holes and slots, and fall back to the solid kernel when an opening crosses or comes near
+/// a boundary or another opening.
 pub fn display_board(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64, chord_nm: i64) -> Result<BoardMesh> {
     display_board_with_slots(paths, drills, &[], thickness_nm, chord_nm)
 }
@@ -129,9 +156,7 @@ pub fn display_board_with_slots(
         return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
     }
     let (regions, drills) = inputs(paths, drills, thickness_nm)?;
-    if slots.is_empty()
-        && let Some(mesh) = preview::mesh(&regions, &drills, thickness_nm, chord_nm)
-    {
+    if let Some(mesh) = preview::mesh(&regions, &drills, slots, &[], thickness_nm, chord_nm) {
         return Ok(mesh);
     }
     let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
@@ -142,6 +167,55 @@ pub fn display_board_with_slots(
     Ok(mesh)
 }
 
+/// Mesh the substrate as [`display_board_with_slots`] does, with holes that stop inside the board.
+/// Separated holes are triangulated directly, like through drills; others are cut by the solid
+/// kernel. The depth drills are checked as [`build_with_depth_drills`] checks them.
+pub fn display_board_with_depth_drills(
+    paths: &[OutlinePath],
+    drills: &[RoundDrill],
+    slots: &[SlotDrill],
+    depth_drills: &[DepthDrill],
+    thickness_nm: i64,
+    chord_nm: i64,
+) -> Result<BoardMesh> {
+    if depth_drills.is_empty() {
+        return display_board_with_slots(paths, drills, slots, thickness_nm, chord_nm);
+    }
+    if !(1..=MAX_LENGTH_NM).contains(&chord_nm) {
+        return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
+    }
+    check_depth_drills(depth_drills, thickness_nm)?;
+    let (regions, drills) = inputs(paths, drills, thickness_nm)?;
+    if let Some(mesh) = preview::mesh(&regions, &drills, slots, depth_drills, thickness_nm, chord_nm) {
+        return Ok(mesh);
+    }
+    let solid = kernel::cut_depth_drills(kernel::substrate(&regions, drills, slots, thickness_nm)?, depth_drills, thickness_nm)?;
+    let mut mesh = kernel::substrate_mesh(&solid, chord_nm)?;
+    for point in &mut mesh.positions_nm {
+        point[2] -= thickness_nm;
+    }
+    Ok(mesh)
+}
+
+/// Refuse a depth drill outside the geometry range, without a positive diameter, or that does not
+/// run downwards between two depths within the thickness without going through the board.
+fn check_depth_drills(depth_drills: &[DepthDrill], thickness_nm: i64) -> Result<()> {
+    for hole in depth_drills {
+        let [x, y] = hole.drill.center.0.map(i128::from);
+        let reach = x.abs().max(y.abs()) * 2 + i128::from(hole.drill.diameter_nm);
+        if !(1..=MAX_LENGTH_NM).contains(&hole.drill.diameter_nm)
+            || reach > i128::from(MAX_LENGTH_NM) * 2
+            || hole.top_nm < 0
+            || hole.bottom_nm > thickness_nm
+            || hole.top_nm >= hole.bottom_nm
+            || (hole.top_nm == 0 && hole.bottom_nm == thickness_nm)
+        {
+            return Err(invalid("a depth drill must fit in the geometry range and run between two depths within the board"));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the board's planar stock before drilling, preserving cutouts and nested islands.
 pub fn planar_outline(paths: &[OutlinePath]) -> Result<crate::planar::Regions> {
     crate::planar::Regions::from_outline(outline_regions(closed_loops(paths)?)?)
@@ -150,28 +224,37 @@ pub fn planar_outline(paths: &[OutlinePath]) -> Result<crate::planar::Regions> {
 impl SlotDrill {
     /// Build the exact round-ended cutter profile in the substrate plane.
     pub fn profile(self) -> Result<crate::planar::Regions> {
-        if !(1..=MAX_LENGTH_NM).contains(&self.width_nm)
-            || self
-                .ends
-                .iter()
-                .any(|&end| !bounded(end) || end.0.iter().map(|p| p.abs()).max().unwrap_or_default() * 2 + self.width_nm > MAX_LENGTH_NM * 2)
-        {
+        if !self.in_range() {
             return Err(invalid("through slot must be positive and lie within the geometry range"));
         }
         crate::planar::Regions::rounded_core(&self.ends.map(|end| end.0), self.width_nm as f64 / 2.)
+    }
+
+    /// Whether the width is positive and the whole slot lies within the geometry range.
+    pub(crate) fn in_range(self) -> bool {
+        (1..=MAX_LENGTH_NM).contains(&self.width_nm)
+            && self
+                .ends
+                .iter()
+                .all(|&end| bounded(end) && end.0.iter().map(|p| p.abs()).max().unwrap_or_default() * 2 + self.width_nm <= MAX_LENGTH_NM * 2)
     }
 }
 
 /// Assemble and validate outline centerlines, returning each exterior and cutout as a
 /// closed contour without a repeated endpoint. Contours must be closed and must not touch.
 pub fn outline_contours(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
-    let regions = outline_regions(closed_loops(paths)?)?;
-    Ok(regions.into_iter().flat_map(|region| std::iter::once(region.outer).chain(region.holes)).collect())
+    Ok(outline_pieces(paths)?.into_iter().flat_map(|region| std::iter::once(region.outer).chain(region.holes)).collect())
+}
+
+/// Assemble and validate outline centerlines like [`outline_contours`], keeping each piece of
+/// material with its own cutouts.
+pub fn outline_pieces(paths: &[OutlinePath]) -> Result<Vec<Region>> {
+    outline_regions(closed_loops(paths)?)
 }
 
 /// Assemble the validated material exteriors without returning holes.
 pub fn outline_exteriors(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
-    Ok(outline_regions(closed_loops(paths)?)?.into_iter().map(|region| region.outer).collect())
+    Ok(outline_pieces(paths)?.into_iter().map(|region| region.outer).collect())
 }
 
 /// Check that every added cutout is a distinct void and leaves the existing exteriors intact.
@@ -326,16 +409,36 @@ pub fn tessellate(body: &Body, chord_nm: i64) -> Result<BoardMesh> {
     kernel::substrate_mesh(&body.solid, chord_nm)
 }
 
-/// Simple contours with explicitly classified exterior/interior loops for the kernel adapter.
-#[derive(Debug)]
+/// Display mesh with opaque STEP surface colors. Unstyled faces use the viewer default.
+pub struct ColoredMesh {
+    /// Triangle indices and positions in nanometres.
+    pub mesh: BoardMesh,
+    /// One optional RGBA per triangle, empty for entirely unstyled geometry.
+    pub colors: Vec<Option<[u8; 4]>>,
+}
+
+/// Tessellate an imported model while retaining direct STEP body and face colors.
+///
+/// # Errors
+/// Returns the same tolerance and meshing errors as [`tessellate`].
+pub fn tessellate_colored(body: &Body, chord_nm: i64) -> Result<ColoredMesh> {
+    if !(1..=MAX_LENGTH_NM).contains(&chord_nm) {
+        return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
+    }
+    kernel::colored_mesh(&body.solid, chord_nm)
+}
+
+/// One piece of board material: its exterior and the cutouts inside it, as simple contours
+/// without a repeated endpoint.
+#[derive(Clone, Debug)]
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "wasm-kernel")), allow(dead_code))]
-pub(super) struct Region {
+pub struct Region {
     pub outer: Vec<BoardPoint>,
     pub holes: Vec<Vec<BoardPoint>>,
 }
 
 /// Match the authored Board Outline's existing total vertex limit; keep the exact pair checks bounded.
-const MAX_OUTLINE_POINTS: usize = 4096;
+pub const MAX_OUTLINE_POINTS: usize = 4096;
 
 /// Turn paths into degree-two cycles in board coordinates, without snapping or reversing the
 /// authored document. Consuming each path at most once also bounds malformed input.
