@@ -307,7 +307,7 @@ is `incomplete` when any reason is listed:
 | `unreadable_package` | The Manufacturing reader refused the ZIP; the message gives its reason. |
 | `missing_file` | A copper layer of the board setup, the board profile, or a plated or non-plated drill file the board's holes need is absent. |
 | `out_of_sync` | The schematic has changes the board has not accepted, a component on a net has no placed footprint, a terminal on a net maps to no pad, a reference names more than one footprint, a pad is expected on two nets, the board has no accepted baseline, or the package plots copper layers or names references the board does not have. |
-| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape. |
+| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape, such as one connected piece of copper whose outline is too large for it. Copper that does not touch is evaluated piece by piece, so the size of the whole layer does not matter. |
 
 A missing or unreadable file, or unsupported geometry, stops the check before
 copper is compared, because the opens it would report come from the missing
