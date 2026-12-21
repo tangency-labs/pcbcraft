@@ -1189,7 +1189,8 @@ fn browser_snapshot_request_enforces_worker_size_bound() {
 #[test]
 fn incremental_fill_and_diagnostics_enforce_curved_and_open_outline_clearance() {
     use crate::board::{
-        drawing::{Direction, DrawingArc},
+        arc::Direction,
+        drawing::DrawingArc,
         fill::{ProblemKind, compute_incremental},
     };
     for curved in [false, true] {
