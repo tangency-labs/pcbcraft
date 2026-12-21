@@ -42,6 +42,11 @@ fn open_via(session: &mut Session, at: Point) -> uuid::Uuid {
     via
 }
 
+/// A budget of `steps` comparisons.
+fn work(steps: u64) -> Work {
+    Work(Cell::new(steps))
+}
+
 /// The center and net name of the first pad on a net with several pads.
 fn shared_pad(session: &Session) -> (Point, String) {
     let names = covered(view(session), &json!({})).unwrap();
@@ -211,13 +216,13 @@ fn a_blocked_net_moves_the_pick_in_its_way() {
     let net = |points: &[i64]| Net { candidates: points.iter().map(|x| candidate(*x)).collect(), ..Net::default() };
     let survey = Survey { nets: BTreeMap::from([(1, net(&[0, 100])), (2, net(&[5, 6]))]), occupied: vec![] };
     let request = Request { purpose: Purpose::Assembly, side: Side::Front, per_net: 1, spacing_nm: 10, land_nm: 0, part_nm: 0, edge_nm: 0 };
-    let picks = survey.pick(&[1, 2], &request);
+    let picks = survey.pick(&[1, 2], &request, &work(MAX_WORK)).unwrap();
     let chosen: BTreeSet<(usize, i64)> = picks.iter().map(|pick| (pick.net, survey.candidate(*pick).unwrap().at.x_nm)).collect();
     assert_eq!(chosen, BTreeSet::from([(1, 100), (2, 5)]));
 
     // With nowhere to move to, the first net keeps its point and the second goes without.
     let survey = Survey { nets: BTreeMap::from([(1, net(&[0])), (2, net(&[5]))]), occupied: vec![] };
-    assert_eq!(survey.pick(&[1, 2], &request).len(), 1);
+    assert_eq!(survey.pick(&[1, 2], &request, &work(MAX_WORK)).unwrap().len(), 1);
 }
 
 /// A pick that moves can free a place for a net that had to go without, so that net is tried
@@ -239,13 +244,13 @@ fn a_moved_pick_makes_room_for_a_net_that_went_without() {
     let nets = || BTreeMap::from([(1, net(&[(10, 10), (20, 0), (0, 0)])), (2, net(&[(11, 10), (40, 10), (0, 20)]))]);
     let request = Request { purpose: Purpose::Assembly, side: Side::Front, per_net: 2, spacing_nm: 20, land_nm: 0, part_nm: 0, edge_nm: 0 };
     let survey = Survey { nets: nets(), occupied: vec![] };
-    let picks = survey.pick(&[1, 2], &request);
+    let picks = survey.pick(&[1, 2], &request, &work(MAX_WORK)).unwrap();
     let places: Vec<Point> = picks.iter().map(|pick| survey.candidate(*pick).unwrap().at).collect();
     assert_eq!(picks.iter().filter(|pick| pick.net == 1).count(), 2, "{places:?}");
     assert_eq!(picks.len(), 4);
     assert!(places.iter().enumerate().all(|(index, at)| places[..index].iter().all(|other| !too_close(*at, *other, 20))));
     let marked = Survey { nets: nets(), occupied: places };
-    assert!(marked.pick(&[1, 2], &request).is_empty());
+    assert!(marked.pick(&[1, 2], &request, &work(MAX_WORK)).unwrap().is_empty());
 }
 
 /// A connector can have more nets than a fan-out filter takes, and the form names all of them.
@@ -266,6 +271,39 @@ fn a_report_that_is_too_long_is_refused() {
     assert!(check_size(&report, size).is_ok());
     let error = check_size(&report, size - 1).unwrap_err();
     assert!(matches!(&error, CommandError::CapExceeded(_)) && error.to_string().contains("fewer nets"), "{error}");
+}
+
+/// The pick loop counts its comparisons as it goes: the exact number passes, and one fewer stops
+/// the choice inside the loop with the advice to name fewer nets.
+#[test]
+fn the_pick_loop_stops_when_the_work_runs_out() {
+    let candidate =
+        |x_nm| Candidate { target: Target::Via(uuid::Uuid::from_u128(x_nm as u128 + 1)), at: Point { x_nm, y_nm: 0 }, rank: Rank::Via, land_nm: 1 };
+    let net = |points: &[i64]| Net { candidates: points.iter().map(|x| candidate(*x)).collect(), ..Net::default() };
+    let survey = Survey { nets: BTreeMap::from([(1, net(&[0, 100])), (2, net(&[5, 6]))]), occupied: vec![] };
+    let request = Request { purpose: Purpose::Assembly, side: Side::Front, per_net: 1, spacing_nm: 10, land_nm: 0, part_nm: 0, edge_nm: 0 };
+    let budget = work(MAX_WORK);
+    let picks = survey.pick(&[1, 2], &request, &budget).unwrap();
+    let needed = MAX_WORK - budget.0.get();
+    assert!(picks.len() == 2 && needed > 0, "{needed}");
+    assert_eq!(survey.pick(&[1, 2], &request, &work(needed)).unwrap().len(), 2);
+    let error = survey.pick(&[1, 2], &request, &work(needed - 1)).err().unwrap();
+    assert!(matches!(&error, CommandError::CapExceeded(_)) && error.to_string().contains("fewer nets"), "{error}");
+}
+
+/// A request over the work bound is refused while the board is surveyed, before anything is
+/// marked: the board, its revision and its history stay as they were.
+#[test]
+fn a_choice_over_the_work_bound_is_refused_before_anything_is_marked() {
+    let mut session = routed_fixture();
+    let before = session.revision();
+    let params = request(&session, "fabrication", "top", json!({}));
+    let error = session.choose_test_points_within(&params, 0).unwrap_err();
+    assert!(matches!(&error, CommandError::CapExceeded(_)) && error.to_string().contains("fewer nets"), "{error}");
+    assert!(marks(&session).is_empty());
+    assert_eq!(session.revision(), before);
+    assert!(session.choose_test_points_within(&params, MAX_WORK).is_ok());
+    assert!(!marks(&session).is_empty());
 }
 
 /// Unknown nets, missing limits and stale revisions are refused before anything changes.

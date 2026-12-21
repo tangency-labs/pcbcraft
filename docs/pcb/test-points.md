@@ -128,5 +128,12 @@ request again adds nothing.
 A request whose report would be longer than 8 MiB is refused and marks nothing; name
 fewer nets in `nets`.
 
+The work of a request grows with the pads and vias of its nets times the points
+it chooses. The command counts each comparison of a pad or via with a part, a
+mark or a chosen point while it surveys the board and picks. A request that
+needs more than 30 million of them is refused with `cap_exceeded` at that
+moment and marks nothing; name fewer nets in `nets` or ask for fewer points with
+`per_net`.
+
 Like other `pcb.*` edits, the command is refused on boards with stored circular
 tracks or via teardrops.
