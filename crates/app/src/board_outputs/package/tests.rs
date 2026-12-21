@@ -743,8 +743,10 @@ fn drill_census_is_optional_but_strict_when_present() {
             entry["layers"] = json!([1, 2]);
             spans["entries"].as_array_mut().unwrap().push(entry);
             (spans["board_plated_total"], spans["file_plated_total"]) = (json!(2), json!(2));
-            record["drill_census"] = spans;
-            fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+            // The folder now holds the old run's package, so its own record carries the census.
+            let mut spanned = serde_json::to_value(old.record()).unwrap();
+            spanned["drill_census"] = spans;
+            fs::write(destination.join(MANIFEST), serde_json::to_vec(&spanned).unwrap()).unwrap();
             publish_package_folder(&destination, &old, PackageMode::Replace).unwrap();
         }
         let mut legacy = serde_json::to_value(old.record()).unwrap();
