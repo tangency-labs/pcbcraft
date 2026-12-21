@@ -944,7 +944,7 @@ fn force_vectors_hide_all_affected_net_parts_during_single_footprint_drag() {
         (
             [fps[0].id.clone(), fps[1].id.clone(), fps[2].id.clone(), fps[3].id.clone(), fps[4].id.clone()],
             [fps[0].position, fps[1].position, fps[2].position, fps[3].position, fps[4].position],
-            [fps[0].pads.iter().find(|p| p.number == "1").unwrap().center, fps[1].pads.iter().find(|p| p.number == "1").unwrap().center],
+            [fps[0].pads.iter().find(|p| p.number == "2").unwrap().center, fps[1].pads.iter().find(|p| p.number == "2").unwrap().center],
             top,
         )
     };
@@ -1008,9 +1008,10 @@ fn force_vectors_hide_all_affected_net_parts_during_single_footprint_drag() {
     // accepted airwire on net 0, yet dragging R1 still hides both R2 and R3.
     h.state_mut().run_window_command(&ctx, "view.set_ratsnest_visibility", &json!({"view":view,"visible":true})).unwrap();
     let revision = h.state().session.revision();
+    let corner = Point { x_nm: r1_r2_pads[0].x_nm, y_nm: r1_r2_pads[1].y_nm };
     h.state_mut().run(
         pcbcraft_engine::ADD_TRACKS,
-        &json!({"layer":top_copper,"width_nm":250_000,"points":[r1_r2_pads[0], r1_r2_pads[1]],"expected_revision":revision}),
+        &json!({"layer":top_copper,"width_nm":250_000,"points":[r1_r2_pads[0], corner, r1_r2_pads[1]],"expected_revision":revision}),
     );
     assert_eq!(h.state().message, None);
     h.run();
