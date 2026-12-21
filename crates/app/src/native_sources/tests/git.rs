@@ -40,6 +40,10 @@ fn git(root: &Path, args: &[&str], input: &str) -> String {
 
 fn revision(root: &Path, parent: Option<&str>) -> String {
     git(root, &["add", "native"], "");
+    commit_index(root, parent)
+}
+
+fn commit_index(root: &Path, parent: Option<&str>) -> String {
     let tree = git(root, &["write-tree"], "");
     let parent = parent.map(|id| format!("parent {id}\n")).unwrap_or_default();
     let fixture = "Fixture <fixture@example.invalid> 1700000000 +0000";
@@ -70,11 +74,6 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        fs::write(remote.join("native").join(std::ffi::OsStr::from_bytes(b"notes-\xff.txt")), "ignored").unwrap();
-    }
     let assessment = remote.join("native/lifecycle-assertions/assessment.json");
     fs::create_dir_all(assessment.parent().unwrap()).unwrap();
     let mut assertion = json!({
@@ -84,7 +83,12 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
         "state":"draft","reason":"Awaiting review","provenance":{"publisher":"Demo"}
     });
     fs::write(&assessment, assertion.to_string()).unwrap();
-    let one = revision(&remote, None);
+    // macOS refuses this filename on disk. Git's quoted index format stores the raw
+    // byte in the remote tree, so the reader still has to ignore the non-UTF-8 note.
+    git(&remote, &["add", "native"], "");
+    let note = git(&remote, &["hash-object", "-w", "--stdin"], "ignored");
+    git(&remote, &["update-index", "--index-info"], &format!("100644 {note}\t\"native/notes-\\377.txt\"\n"));
+    let one = commit_index(&remote, None);
     git(&remote, &["update-ref", "refs/tags/release", &one], "");
     let selection = Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
     let tag = Selection { reference: "refs/tags/release".into(), ..selection.clone() };
