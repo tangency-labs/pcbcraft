@@ -775,7 +775,8 @@ fn panel_recipe_format_and_standard_column_reset() {
     set(&mut session, ID, &content).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
     content["placement_columns"][0]["title"] = json!("Custom");
-    assert!(set(&mut session, ID, &content).unwrap_err().to_string().contains("custom placement columns"));
+    assert!(matches!(set(&mut session, ID, &content), Err(CommandError::InvalidParams(_))));
+    assert!(parse(&content).is_err_and(|message| message.contains("custom placement columns")));
     content.as_object_mut().unwrap().remove("panel");
     content["name"] = json!("Single");
     set(&mut session, Uuid::from_u128(1), &content).unwrap();
