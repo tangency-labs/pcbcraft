@@ -32,12 +32,10 @@ const ROUNDING_NM: f64 = 2.0;
 /// The widest angle one chord may span, so even an arc with a tiny radius keeps several chords.
 const MAX_CHORD_ANGLE: f64 = std::f64::consts::FRAC_PI_4;
 
-/// Board material with every curved edge flattened to chords, and the voids enclosed by it.
+/// Board material with every curved edge flattened to chords.
 pub(in crate::board) struct FlatMaterial {
     /// Material of the board, resolved by the same even-odd nesting as DRC.
     pub(in crate::board) board: Regions,
-    /// Enclosed voids, such as cut-outs, flattened in the same way.
-    pub(in crate::board) voids: Regions,
     /// The largest distance between a flattened edge and the authored outline: zero when every
     /// closed contour is straight, otherwise [`OUTLINE_CHORD_ERROR_NM`]. Flattened material can
     /// lie this far on either side of the true edge, so a clearance measured from the flattened
@@ -123,19 +121,19 @@ impl Outline {
         Ok(true)
     }
 
-    /// Resolve the board material and its enclosed voids like [`Outline::closed_material`], also
-    /// when closed contours, including cut-outs, have circular-arc edges. Straight outlines give
-    /// exactly the result of [`Outline::closed_material`] and a chord error of zero. With any
-    /// curved contour, each arc is flattened by [`arc_chords`] and the contours are nested by
-    /// their true arcs, so a cut-out is a void and a contour inside it is board again.
+    /// Resolve the board material like [`Outline::closed_material`], also when closed contours,
+    /// including cut-outs, have circular-arc edges. Straight outlines give exactly the board
+    /// material of [`Outline::closed_material`] and a chord error of zero. With any curved
+    /// contour, each arc is flattened by [`arc_chords`] and the contours are nested by their true
+    /// arcs, so a cut-out is removed and a contour inside it is board again.
     ///
     /// # Errors
     /// Refuses an outline whose footprint cut-outs do not fit it, an outline that needs more than
     /// [`MAX_OUTLINE_POINTS`] flattened points, and contours the planar kernel cannot build.
     pub(in crate::board) fn flattened_material(&self, clearance_nm: i64) -> Result<FlatMaterial, String> {
         if !self.has_curved_contours() {
-            let (board, voids) = self.closed_material()?;
-            return Ok(FlatMaterial { board, voids, chord_error_nm: 0 });
+            let (board, _) = self.closed_material()?;
+            return Ok(FlatMaterial { board, chord_error_nm: 0 });
         }
         self.check_cutouts()?;
         // Spend the point budget before building anything, so a refusal costs no kernel work.
@@ -155,14 +153,11 @@ impl Outline {
             .zip(self.component_depths())
             .map(|(parts, depth)| Ok((depth, Regions::union_all(parts).map_err(|error| error.to_string())?)))
             .collect::<Result<Vec<_>, String>>()?;
-        let (mut board, mut voids) = even_odd(nested)?;
+        let mut board = even_odd(nested)?;
         if guard > 0 {
             board = board.offset_line_arc(-guard).map_err(|error| error.to_string())?;
-            if !voids.is_empty() {
-                voids = voids.offset_line_arc(guard).map_err(|error| error.to_string())?;
-            }
         }
-        Ok(FlatMaterial { board, voids, chord_error_nm: OUTLINE_CHORD_ERROR_NM })
+        Ok(FlatMaterial { board, chord_error_nm: OUTLINE_CHORD_ERROR_NM })
     }
 
     /// The number of other boundary-meeting components around each component, decided with the
@@ -219,15 +214,14 @@ fn interior_witness(island: &Regions) -> Result<Point, String> {
 
 /// Combine component material by even-odd nesting, as [`Outline::closed_material`] does: a
 /// component at even depth adds board inside the ones around it and one at odd depth removes it,
-/// shallowest first. Voids are the material of every component that is not board.
+/// shallowest first.
 ///
 /// # Errors
 /// Returns the planar kernel's message when a union or difference fails.
-fn even_odd(mut nested: Vec<(usize, Regions)>) -> Result<(Regions, Regions), String> {
-    let all: Vec<_> = nested.iter().map(|(_, material)| material.clone()).collect();
-    let union = Regions::union_all(&all).map_err(|error| error.to_string())?;
+fn even_odd(mut nested: Vec<(usize, Regions)>) -> Result<Regions, String> {
     if nested.iter().all(|(depth, _)| depth.is_multiple_of(2)) {
-        return Ok((union, Regions::default()));
+        let all: Vec<_> = nested.into_iter().map(|(_, material)| material).collect();
+        return Regions::union_all(&all).map_err(|error| error.to_string());
     }
     nested.sort_by_key(|(depth, _)| *depth);
     let mut board = Regions::union_all(&[]).map_err(|error| error.to_string())?;
@@ -235,8 +229,7 @@ fn even_odd(mut nested: Vec<(usize, Regions)>) -> Result<(Regions, Regions), Str
         let operation = if depth.is_multiple_of(2) { Operation::Union } else { Operation::Difference };
         board = board.boolean(material, operation).map_err(|error| error.to_string())?;
     }
-    let voids = union.boolean(&board, Operation::Difference).map_err(|error| error.to_string())?;
-    Ok((board, voids))
+    Ok(board)
 }
 
 /// The material inside one flattened contour. Contours of up to 256 points, the most a planar

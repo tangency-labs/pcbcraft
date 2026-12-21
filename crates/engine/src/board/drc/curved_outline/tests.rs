@@ -124,11 +124,11 @@ fn straight_outlines_keep_their_exact_material() {
     let squares = outline(vec![square(0, 0, 20_000_000), square(5_000_000, 5_000_000, 5_000_000)]);
     let flat = squares.flattened_material(0).unwrap();
     assert_eq!(flat.chord_error_nm, 0);
-    assert_eq!((flat.board, flat.voids), squares.closed_material().unwrap());
+    assert_eq!(flat.board, squares.closed_material().unwrap().0);
 }
 
 /// A circle inside the board is a void. Farther than the chord error from the circle, board
-/// and void are exactly where the true circle puts them.
+/// material is exactly where the true circle puts it.
 #[test]
 fn a_circular_cut_out_is_a_flattened_void_of_the_board() {
     let center = p(10_000_000, 10_000_000);
@@ -136,12 +136,10 @@ fn a_circular_cut_out_is_a_flattened_void_of_the_board() {
     assert_eq!(material.chord_error_nm, OUTLINE_CHORD_ERROR_NM);
     let beside = |dx: i64, dy: i64| [center.x_nm + dx, center.y_nm + dy];
     assert_eq!(material.board.contains(beside(0, 0)).unwrap(), Some(false));
-    assert_eq!(material.voids.contains(beside(0, 0)).unwrap(), Some(true));
     // On the diagonal, midway between chord ends: the most a chord can cut off the circle.
     let diagonal = |distance: i64| (distance as f64 / std::f64::consts::SQRT_2).round() as i64;
     let inside = diagonal(2_000_000 - OUTLINE_CHORD_ERROR_NM - 10);
     let outside = diagonal(2_000_000 + 10);
-    assert_eq!(material.voids.contains(beside(inside, -inside)).unwrap(), Some(true));
     assert_eq!(material.board.contains(beside(inside, -inside)).unwrap(), Some(false));
     assert_eq!(material.board.contains(beside(outside, -outside)).unwrap(), Some(true));
     assert_eq!(material.board.contains([1_000_000, 1_000_000]).unwrap(), Some(true));
@@ -155,7 +153,6 @@ fn a_contour_inside_a_curved_cut_out_is_board_again() {
         .unwrap();
     assert_eq!(material.board.contains([20_000_000, 20_000_000]).unwrap(), Some(true));
     assert_eq!(material.board.contains([20_000_000, 15_000_000]).unwrap(), Some(false));
-    assert_eq!(material.voids.contains([20_000_000, 15_000_000]).unwrap(), Some(true));
     assert_eq!(material.board.contains([2_000_000, 2_000_000]).unwrap(), Some(true));
 }
 
@@ -168,7 +165,6 @@ fn a_notch_tangent_to_the_board_sides_flattens_to_valid_material() {
     let board = contour(vec![ContourEdge::Arc(notch), ContourEdge::Line(b, c), ContourEdge::Line(c, d), ContourEdge::Line(d, a)]);
     let shape = outline(vec![board]);
     let material = shape.flattened_material(1_000).unwrap();
-    assert!(material.voids.is_empty());
     assert_eq!(material.board.contains([15_000_000, 10_000_000]).unwrap(), Some(false));
     assert_eq!(material.board.contains([15_000_000, 20_000_000]).unwrap(), Some(true));
     assert_eq!(material.board.contains([1_000_000, 30_000_000]).unwrap(), Some(true));
@@ -188,7 +184,6 @@ fn submicron_rules_keep_the_true_circular_void_empty() {
     for rule in [0, 500] {
         let stock = shape.flattened_material(rule).unwrap();
         assert!(stock.board.boolean(&disc, Operation::Intersection).unwrap().is_empty());
-        assert!(disc.boolean(&stock.voids, Operation::Difference).unwrap().is_empty());
         assert_eq!(stock.board.contains([11_002_000, 10_000_000]).unwrap(), Some(true));
     }
 }
