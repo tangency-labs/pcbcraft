@@ -278,11 +278,13 @@ fn net_scoped_rule_set_refuses_missing_or_inactive_net_then_applies_after_correc
     // Board's stricter saved clearance (250_000) was kept over the file's looser 180_000.
     assert_eq!(destination.project().unwrap().board.rules.as_ref().unwrap().values.clearance_nm, 250_000);
 
-    // Repeating the corrected import changes nothing and adds no Undo step.
+    // Repeating the corrected import reports only the kept stricter board clearance and adds no Undo step.
     let applied = destination.snapshot().unwrap();
     let applied_revision = destination.revision();
     let repeat = destination.execute(PREVIEW, &json!({"document":corrected})).unwrap();
-    assert_eq!(repeat["rows"], json!([]));
+    let repeat_rows = repeat["rows"].as_array().unwrap();
+    assert_eq!(repeat_rows.len(), 1, "{repeat}");
+    assert_eq!((&repeat_rows[0]["change"], &repeat_rows[0]["field"]), (&json!("kept"), &json!("clearance_nm")));
     apply(&mut destination, IMPORT, json!({"document":corrected,"acceptance":repeat["acceptance"]}));
     assert_eq!(destination.revision(), applied_revision);
     assert!(Arc::ptr_eq(&applied, &destination.snapshot().unwrap()));
