@@ -270,7 +270,7 @@ impl Body {
         let [_, _, bottom] = point_mm([0, 0, bottom_nm])?;
         let [_, _, top] = point_mm([0, 0, top_nm])?;
         let solid = kernel::extrude(regions, bottom, top)?;
-        Ok(Body { name, solid })
+        Ok(Body { name, solid, block: None })
     }
 
     /// The body's name: the STEP solid's own name, else its product's; empty when it has none.
