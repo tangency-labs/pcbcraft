@@ -8,6 +8,8 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+mod bulk;
+
 /// Author a definition without assigning any current net.
 fn class(session: &mut Session, name: &str, rules: Value) -> Uuid {
     apply(session, net_classes::CREATE, json!({"name":name,"rules":rules}));

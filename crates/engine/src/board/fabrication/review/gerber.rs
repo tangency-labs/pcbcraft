@@ -117,7 +117,7 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     if lines.next().is_some() || plot.region.is_some() || plot.pour.is_some() || !plot.ready() || plot.polarity != Some(!is_mask) {
         return Err("Incomplete or unsupported PCBcraft Gerber plot".into());
     }
-    Ok((Layer { name: String::new(), role, copper: plot.copper, marks: plot.marks, tools: Vec::new(), pads: plot.pads }, frame))
+    Ok((Layer { name: String::new(), role, copper: plot.copper, drilled: None, marks: plot.marks, tools: Vec::new(), pads: plot.pads }, frame))
 }
 
 impl Plot {
