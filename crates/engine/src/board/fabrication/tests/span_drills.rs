@@ -85,3 +85,25 @@ fn ipc_2581_still_refuses_blind_and_buried_vias() {
     let error = s.execute(crate::board::fabrication::ipc2581::EXPORT_IPC2581, &json!({})).unwrap_err().to_string();
     assert!(error.contains("blind or buried"), "{error}");
 }
+
+/// A package with a drill file for every pair of copper layers of a 12-layer board opens again:
+/// the reader's member limit counts the layer-pair files a board can have.
+#[test]
+fn a_package_with_many_layer_pair_files_opens() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 12, "expected_revision": s.revision()})).unwrap();
+    outline(&mut s);
+    let stack = crate::board::track::copper_stack(s.project().unwrap());
+    let pairs: Vec<[usize; 2]> = (0..12).flat_map(|first| (first + 1..12).map(move |last| [first, last])).filter(|pair| *pair != [0, 11]).collect();
+    for (index, [first, last]) in pairs.iter().enumerate() {
+        let at = Point { x_nm: (index as i64 % 10) * 2 * MM, y_nm: (index as i64 / 10) * 2 * MM };
+        let span = json!({"start": stack[*first], "end": stack[*last]});
+        s.apply(crate::ADD_VIA, &json!({"at": at, "span": span, "expected_revision": s.revision()})).unwrap();
+    }
+    let files = s.export_fabrication(&json!({})).unwrap();
+    assert!(files.len() > 80, "{}", files.len());
+    let package = review::Package::read(&zip(&files).unwrap()).unwrap();
+    let plated = package.layers.iter().filter(|layer| layer.role == review::LayerRole::PlatedDrill).count();
+    assert_eq!(plated, pairs.len() + 1);
+}

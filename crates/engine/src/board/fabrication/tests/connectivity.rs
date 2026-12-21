@@ -366,3 +366,22 @@ fn a_board_without_a_baseline_keeps_its_placed_references() {
     assert!(!placed.is_empty());
     assert_eq!(expected.references, placed);
 }
+
+/// A blind via goes back through Manufacturing. An ACCEPTED via from Top to Inner 1 stands over the
+/// other net's Bottom track: its drill joins the Top and Inner 1 copper it reaches, not that track,
+/// so the export still matches the schematic nets.
+#[test]
+fn a_blind_via_over_another_nets_bottom_track_is_not_a_short() {
+    let mut s = four_layer_board();
+    let (accepted, other) = nets(&s);
+    let target = view(&s).net_class_target_for_copper(&format!("{}:{}", accepted[0].footprint, accepted[0].number)).unwrap().unwrap();
+    let stack = crate::board::track::copper_stack(s.project().unwrap());
+    let over = at((other[0].center.x_nm + other[1].center.x_nm) / 2, other[0].center.y_nm + 2 * MM);
+    s.apply(crate::ADD_VIA, &json!({"at":over,"target":target,"span":{"start":stack[0],"end":stack[1]},"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let files = export(&s);
+    assert!(files.iter().any(|file| file.name.ends_with("-PTH-L1-L2.drl")));
+    let report = check(&s, &files);
+    assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
+    assert_eq!(report.checked.plated_holes, 6);
+}
