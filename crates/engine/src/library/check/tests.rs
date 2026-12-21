@@ -3516,7 +3516,7 @@ fn non_convex_courtyard_fabrication_segment_reports_true_minimum_margin() {
 fn courtyard_refines_many_circle_handoffs_or_returns_a_budget_error() {
     let mut item = Item::new(Kind::Footprint).unwrap();
     item.objects.clear();
-    let mut pad = land("1", 0, (200_000, 200_000), PadShape::Rectangle, None);
+    let mut pad = land("1", 0, (400_000, 400_000), PadShape::Circle, None);
     pad.center.y_nm = 1_000_000;
     item.objects.insert(1, Primitive::Pad { pad });
     let mut terms = Vec::new();
