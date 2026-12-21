@@ -470,13 +470,14 @@ in the Symbol Editor's Library menu or Library ribbon tab, or run
 in headless or live MCP. Closing the draft without applying it changes nothing.
 
 The copy records the exact source library, symbol ID and revision in the
-`forked_symbol` field of the draft. Preview and Apply refuse that draft if any
-selected instance now uses another symbol, and the draft stays open. Start a new
-copy from the symbol now placed. Saving a standalone draft with **Save Library
-Copy…** or **Download Library Item…** omits `forked_symbol` so saved
-`.pcitem.json` drafts stay readable by older editors under their existing
+`forked_symbol` field of the draft. Preview and Apply require `forked_symbol` to
+match the symbol pinned on every selected instance and refuse detached drafts or
+stale drafts whose instances now use another symbol, leaving the draft open.
+Start a new copy from the symbol now placed. Saving a standalone draft with
+**Save Library Copy…** or **Download Library Item…** omits `forked_symbol` so
+saved `.pcitem.json` drafts stay readable by older editors under their existing
 `pcbcraft-library-item/*` formats; reopening a saved file never recreates a
-project apply target.
+project apply target, and direct MCP Preview/Apply refuse that detached copy.
 
 Apply pins a fresh immutable symbol under `project-<project-uuid>` at revision
 `1` in saved symbol format 13, with the origin's library, ID and revision recorded
@@ -485,19 +486,29 @@ editable draft metadata; legacy symbols without a recorded licence can still be
 customized in-project (retaining their pinned attribution and inferred simulation
 model), while standalone exports still require a recorded licence. For older
 shipped symbols whose simulation model was inferred from their library address,
-the copy saves that binding explicitly so later edits still simulate offline.
-Apply updates the selected instances and their placed units in one project undo
-step, and returns to the schematic. A symbol-only instance with a footprint keeps
-its terminal map, which must still cover the copy. For native part instances, an
-orderable manufacturer part selection names the original part and must be cleared
-first; an edit that renames a terminal in a way that breaks an existing assembly
-variant substitution is also refused until that substitution is cleared or
-updated. Apply then derives one Project-only generic part revision per original
-part that keeps the category, fixed parameters, package footprints and terminal
-mappings while pointing the part's symbol reference to the local symbol. Both
-records appear under **Project-only** in the Library browser, survive offline
-folder and archive round trips, and cannot be published back to external
-`project-*` destinations. Any refusal leaves the project unchanged.
+the copy saves that binding explicitly so later edits still simulate offline;
+Preview and Apply refuse drafts that add, remove or change the pinned symbol's
+effective simulation model. Apply updates the selected instances and their placed
+units in one project undo step, and returns to the schematic. A symbol-only
+instance with a footprint keeps its terminal map, which must still cover the
+copy. For native part instances, an orderable manufacturer part selection names
+the original part and must be cleared first; an edit that renames a terminal in a
+way that breaks an existing assembly variant substitution is also refused until
+that substitution is cleared or updated. Apply then derives one Project-only
+generic part revision per original part that keeps the category, fixed
+parameters, package footprints and terminal mappings while pointing the part's
+symbol reference to the local symbol. Both records appear under **Project-only**
+in the Library browser, survive offline folder and archive round trips, and
+cannot be published back to external `project-*` destinations. Any refusal leaves
+the project unchanged.
+
+**Format compatibility:** Saving a project after applying a Project-only symbol
+variant writes `pcbcraft-symbol/13` for the pinned variant, so builds that stop
+at symbol format 12 refuse to open the saved project (including unaffected sheets
+and instances) rather than discarding provenance. There is no downgrade path for
+a saved format-13 project: if an older build must take over later, keep a
+pre-edit project copy before saving (restoring that copy will not include later
+edits) or open the project with a build that supports symbol format 13.
 
 ## Adopt compatible revisions
 

@@ -15,10 +15,12 @@ use std::{
 
 /// Validate and optionally apply one Project-only symbol variant to every selected part instance.
 ///
-/// Every selected instance must pin the symbol the draft was forked from. The copy keeps every
-/// connection, as [`SymbolDefinition::connection_change`] decides, and gets a fresh identity in
-/// the project's reserved library with the original address, revision and licence recorded as
-/// provenance. A symbol-only instance pins the copy directly. A native part instance gets a
+/// Every selected instance must pin the symbol recorded in the draft's `forked_symbol` origin;
+/// detached drafts without a fork origin are refused. The copy keeps every connection, as
+/// [`SymbolDefinition::connection_change`] decides, preserves the effective simulation model, and
+/// gets a fresh identity in the project's reserved library with the original address, revision and
+/// licence recorded as provenance. A symbol-only instance pins the copy directly. A native part
+/// instance gets a
 /// derived Project-only part that keeps its category, requirements, packages and terminal maps,
 /// one derived part per distinct original part. An orderable manufacturer selection names the
 /// original part and is refused until it is cleared. An edit that breaks an existing assembly
@@ -54,12 +56,18 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         )));
     }
     let origin = Reference { library: pinned.library.clone(), id: pinned.id.clone(), revision: pinned.revision() };
-    if let Some(forked) = &item.forked_symbol
-        && *forked != origin
-    {
-        return Err(CommandError::InvalidParams(
-            "This symbol draft is stale because the part instances now use another symbol; edit the current symbol again.".into(),
-        ));
+    match &item.forked_symbol {
+        None => {
+            return Err(CommandError::InvalidParams(
+                "This symbol draft has no fork origin; start a new copy from the placed symbol before applying a Project-only symbol variant.".into(),
+            ));
+        }
+        Some(forked) if *forked != origin => {
+            return Err(CommandError::InvalidParams(
+                "This symbol draft is stale because the part instances now use another symbol; edit the current symbol again.".into(),
+            ));
+        }
+        Some(_) => {}
     }
 
     let mut native = item.export_project_symbol().map_err(CommandError::InvalidParams)?;
@@ -83,8 +91,10 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         }
         Ok(copy)
     };
-    let derived = if item.simulation.is_none()
-        && let Some(binding) = crate::library::simulation_binding(&pinned)
+    let expected_simulation = crate::library::simulation_binding(&pinned);
+    let derived = if pinned.format_version < 10
+        && item.simulation.is_none()
+        && let Some(binding) = &expected_simulation
     {
         check_connections(native.clone())?;
         native["simulation"] = json!(binding);
@@ -92,6 +102,9 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     } else {
         check_connections(native)?
     };
+    if derived.simulation != expected_simulation {
+        return Err(CommandError::InvalidParams("Project-only symbol variants cannot change the symbol's simulation model.".into()));
+    }
     let local_symbol = Reference { library: derived.library.clone(), id: derived.id.clone(), revision: derived.revision() };
 
     let effective_assignments = project.effective_package_assignments();

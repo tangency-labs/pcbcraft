@@ -900,12 +900,130 @@ fn encoded_library_copy_omits_forked_symbol_while_live_draft_keeps_it() {
     assert_eq!(reopened.symbol().unwrap().pins.iter().find(|pin| pin.number == "1").unwrap().name.as_deref(), Some("IN"));
     assert_eq!(reopened.encode().unwrap(), encoded);
 
+    // Direct MCP Preview/Apply refuse the detached standalone copy (no `forked_symbol`) both
+    // against the original symbol and after the instance moves to a successor symbol.
+    let before = session.snapshot().unwrap();
+    let rev = session.revision();
+    for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+        let err = session.execute(command, &json!({"instances": [first], "item": &reopened, "expected_revision": rev})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("no fork origin")), "{command}: {err:?}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+
     // Saving a standalone copy never strips the live draft's fork origin: replacing the placed
-    // symbol still makes the earlier live draft stale.
+    // symbol still makes the earlier live draft stale, and the detached copy remains refused.
     let mut replacement = forked_edited_symbol(&session, &first);
     replacement.name = "Replacement".into();
     session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": replacement, "expected_revision": session.revision()})).unwrap();
-    let err =
-        session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": draft, "expected_revision": session.revision()})).unwrap_err();
+    let after_replacement = session.snapshot().unwrap();
+    let rev_after = session.revision();
+    let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": draft, "expected_revision": rev_after})).unwrap_err();
     assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("draft is stale")), "{err:?}");
+    for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+        let err = session.execute(command, &json!({"instances": [first], "item": &reopened, "expected_revision": rev_after})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("no fork origin")), "{command}: {err:?}");
+        assert!(Arc::ptr_eq(&after_replacement, &session.snapshot().unwrap()));
+    }
+}
+
+/// Preview and Apply preserve the pinned symbol's effective simulation model: direct MCP payloads
+/// cannot replace an inferred legacy model, alter or drop an explicit format-10+ simulation
+/// binding, or attach a simulation binding to a symbol that had none.
+#[test]
+fn simulation_model_changes_are_refused() {
+    use crate::library::{SimulationBinding, SimulationModel};
+
+    // 1. Legacy pre-format-10 resistor has inferred Resistor model; replacing it with Capacitor is refused.
+    let (mut session, _, first, _) = two_native_parts(false);
+    let before = session.snapshot().unwrap();
+    let rev = session.revision();
+    let mut replaced = forked_edited_symbol(&session, &first);
+    replaced.format = "pcbcraft-library-item/14".into();
+    replaced.simulation =
+        Some(SimulationBinding { model: SimulationModel::Capacitor, terminals: vec!["1".into(), "2".into()], parameters: Default::default() });
+    for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+        let err = session.execute(command, &json!({"instances": [first], "item": &replaced, "expected_revision": rev})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("simulation model")), "{command}: {err:?}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+
+    // 2. Format-11 NPN has an explicit simulation binding; clearing or altering it is refused.
+    let mut npn_session = Session::default();
+    npn_session.apply("project.new", &json!({"create_board": false})).unwrap();
+    let npn = npn_session.libraries().latest_symbol("simulation", "npn").unwrap();
+    let npn_digest = crate::library::sources::symbol_digest(&npn).unwrap();
+    npn_session
+        .apply(
+            "schematic.place_symbol",
+            &json!({
+                "library": "simulation",
+                "definition": "npn",
+                "definition_revision": npn.revision(),
+                "definition_digest": npn_digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": npn_session.revision(),
+            }),
+        )
+        .unwrap();
+    let npn_id = npn_session.project().unwrap().components().next().unwrap().id();
+    let npn_before = npn_session.snapshot().unwrap();
+    let npn_rev = npn_session.revision();
+    let npn_pinned = &npn_before.components[&part_instance_key(&npn_id).unwrap()].definition;
+
+    let mut cleared = Draft::from_symbol(npn_pinned).unwrap();
+    cleared.simulation = None;
+    let mut altered = Draft::from_symbol(npn_pinned).unwrap();
+    altered.simulation.as_mut().unwrap().parameters.insert("BF".into(), "250".into());
+    for candidate in [&cleared, &altered] {
+        for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+            let err = npn_session.execute(command, &json!({"instances": [npn_id], "item": candidate, "expected_revision": npn_rev})).unwrap_err();
+            assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("simulation model")), "{command}: {err:?}");
+            assert!(Arc::ptr_eq(&npn_before, &npn_session.snapshot().unwrap()));
+        }
+    }
+
+    // 3. A symbol with no simulation model refuses an added binding.
+    let mut plain_json: Value = serde_json::from_str(include_str!("../../../../../../libraries/basic-components/symbols/resistor.json")).unwrap();
+    plain_json["format"] = json!(crate::library::SYMBOL_FORMAT_V10);
+    plain_json["id"] = json!("plain-two-pin");
+    plain_json["revision"] = json!(1);
+    plain_json.as_object_mut().unwrap().remove("simulation");
+    let source_docs = Documents::from([
+        ("library.json".into(), new_library("plain-lib", "Plain Lib", LICENSE).unwrap()),
+        ("symbols/plain-two-pin.json".into(), serde_json::to_string_pretty(&plain_json).unwrap()),
+    ]);
+    let mut plain_session = Session::default();
+    plain_session.apply("project.new", &json!({"create_board": false})).unwrap();
+    plain_session.execute(LOAD, &json!({"source": "plain-lib", "documents": source_docs})).unwrap();
+    let plain_sym = plain_session.libraries().latest_symbol("plain-lib", "plain-two-pin").unwrap();
+    let plain_digest = crate::library::sources::symbol_digest(&plain_sym).unwrap();
+    plain_session
+        .apply(
+            "schematic.place_symbol",
+            &json!({
+                "library": "plain-lib",
+                "definition": "plain-two-pin",
+                "definition_revision": 1,
+                "definition_digest": plain_digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": plain_session.revision(),
+            }),
+        )
+        .unwrap();
+    let plain_id = plain_session.project().unwrap().components().next().unwrap().id();
+    let plain_before = plain_session.snapshot().unwrap();
+    let plain_rev = plain_session.revision();
+    let plain_pinned = &plain_before.components[&part_instance_key(&plain_id).unwrap()].definition;
+    assert!(plain_pinned.simulation.is_none());
+
+    let mut added = Draft::from_symbol(plain_pinned).unwrap();
+    added.simulation =
+        Some(SimulationBinding { model: SimulationModel::Resistor, terminals: vec!["1".into(), "2".into()], parameters: Default::default() });
+    for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+        let err = plain_session.execute(command, &json!({"instances": [plain_id], "item": &added, "expected_revision": plain_rev})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("simulation model")), "{command}: {err:?}");
+        assert!(Arc::ptr_eq(&plain_before, &plain_session.snapshot().unwrap()));
+    }
 }

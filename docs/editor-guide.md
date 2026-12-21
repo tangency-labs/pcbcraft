@@ -874,7 +874,10 @@ or **Edit symbol in this project**. That opens a copy of the pinned symbol in th
 Symbol Editor; the placed symbol changes only when you choose **Apply to part
 instance** there, which pins a
 [Project-only symbol variant](libraries/native-library-sources.md#project-only-symbol-variants)
-for this part. Replacing a placed symbol with another symbol is not implemented.
+for this part. Saving a project with a Project-only symbol variant writes
+`pcbcraft-symbol/13` and requires a build that supports format 13 to reopen;
+keep a pre-edit project copy if an older build must open the project later.
+Replacing a placed symbol with another symbol is not implemented.
 Apply or cancel pending field changes before using these actions.
 
 Power symbols use these same properties and independent fields. Value supplies
