@@ -1457,9 +1457,7 @@ fn self_loop_converter_does_not_mask_larger_power_cycle() {
             tree.unresolved
         );
         assert!(
-            tree.unresolved
-                .iter()
-                .any(|item| item.kind == UnresolvedKind::PowerCycle && item.reference.as_deref() == Some(self_loop_ref)),
+            tree.unresolved.iter().any(|item| item.kind == UnresolvedKind::PowerCycle && item.reference.as_deref() == Some(self_loop_ref)),
             "larger cycle A -> {bridge_ref} -> B -> {self_loop_ref} -> A must be reported for ordering ({self_loop_ref}, {bridge_ref}): {:?}",
             tree.unresolved
         );
