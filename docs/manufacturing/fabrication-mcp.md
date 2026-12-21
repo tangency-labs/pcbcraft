@@ -278,9 +278,9 @@ nothing and runs in `--read-only` sessions and the live editor.
 
 Pass the package as `package`, the ZIP as base64 (at most 8 MiB decoded), or as
 `files`, the `{name, contents}` list `pcb.export_fabrication` returns, which the
-command packs with a fresh manifest. `files` holds at most 79 members, leaving
-room in the reader's 80-entry limit for the manifest, with names of at most
-1024 bytes. Give exactly one. `board` addresses the
+command packs with a fresh manifest. `files` holds at most 2096 members, leaving
+room in the reader's limit for the manifest: 82 entries, plus one for each pair of
+copper layers a blind or buried via file can join. Names are at most 1024 bytes. Give exactly one. `board` addresses the
 board, as for export. The ZIP must be one the Manufacturing reader opens: its
 manifest must match every member, so a file changed after export needs a new
 manifest (passing `files` provides one).
@@ -302,7 +302,8 @@ The found connections come from the package alone:
   Loops that cross or touch each other, and a loop that encloses no area, are
   unsupported.
 - A plated hole or slot joins every piece of copper its barrel shares area with,
-  on every layer. A barrel that only touches a piece at its edge, within 1 nm,
+  on every layer it is drilled through: every layer for a through file, and from the
+  first to the last layer its header names for a blind or buried via file. A barrel that only touches a piece at its edge, within 1 nm,
   does not join it.
 - A Gerber X2 `.P` attribute on copper says which marks are which pad; `.P`
   attributes on other plots, such as assembly drawings, are not used. It
@@ -360,9 +361,11 @@ The check covers the file set PCBcraft writes. It does not verify the board mode
 ([#937](https://github.com/tangency-labs/pcbcraft/issues/937) tracks profile-clipped
 pad-to-via connectivity there), package provenance or check freshness
 ([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
-inner layers carry no `.P` attribute and are reported as missing. A board with
-blind or buried vias is refused before any file is written, and back-drilling is not modelled:
-every plated hole is a through hole.
+inner layers carry no `.P` attribute and are reported as missing. A blind or buried via's
+drill joins only the copper layers its [drill file](drill-files.md#blind-and-buried-vias)
+names. The check is `incomplete` when a drill file the board needs is missing, through or
+for a pair of layers, and `out_of_sync` when a drill file spans layers the board does not
+have. Back-drilling is not modelled. IPC-2581 export still refuses blind and buried vias.
 
 In the Manufacturing workspace, **Review → Package → Check connectivity**
 (`toolbar:Package:Check connectivity`) runs the same checker on the package open in

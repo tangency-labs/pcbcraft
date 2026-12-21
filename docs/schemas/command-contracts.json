@@ -11981,7 +11981,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 79,
+            "maxItems": 2096,
             "minItems": 1,
             "type": "array"
           },
