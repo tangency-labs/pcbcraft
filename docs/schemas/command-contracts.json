@@ -32707,7 +32707,8 @@
                   "mask_sliver",
                   "parallel_run",
                   "decoupling_distance",
-                  "rule_area"
+                  "rule_area",
+                  "jumper_nets"
                 ]
               },
               "measure": {
@@ -44574,6 +44575,46 @@
           "view",
           "card",
           "collapsed"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_render_opacity": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "filter": {
+            "enum": [
+              "substrate",
+              "tracks",
+              "pours",
+              "smd",
+              "through_hole",
+              "vias",
+              "plating",
+              "components"
+            ],
+            "type": "string"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "percent": {
+            "maximum": 100,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "percent"
         ],
         "type": "object"
       },

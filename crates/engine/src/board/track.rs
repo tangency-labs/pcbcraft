@@ -595,25 +595,26 @@ impl<'a> BoardView<'a> {
     /// including circular arcs. When IDs are omitted, no additional registry reconciliation is
     /// performed. Teardrops return an error before any partial geometry is resolved.
     pub fn copper_presentation(self, include_ids: bool) -> Result<CopperPresentation, String> {
-        self.presentation(include_ids, self.filled_zones().and_then(Result::ok).as_deref())
+        self.copper_presentation_with_fill(include_ids, self.filled_zones().and_then(Result::ok).as_deref())
     }
 
     /// [`Self::copper_presentation`] without IDs, with islands from `fill` instead of the live
     /// one, for a captured run. `None` takes them from routed copper and pads.
     pub(crate) fn copper_presentation_from(self, fill: Option<&super::fill::Fill>) -> Result<CopperPresentation, String> {
-        self.presentation(false, fill)
+        self.copper_presentation_with_fill(false, fill)
     }
 
     /// Resolve islands and nets from routed copper and pads alone, ignoring any
     /// filled zone, so the result does not depend on fill state. Display names
     /// only; teardrops return an error.
     pub(crate) fn routed_copper_presentation(self) -> Result<CopperPresentation, String> {
-        self.presentation(false, None)
+        self.copper_presentation_with_fill(false, None)
     }
 
     /// Shared presentation pass; takes islands from `fill`, or from routed copper and pads
     /// without one.
-    fn presentation(self, include_ids: bool, fill: Option<&super::fill::Fill>) -> Result<CopperPresentation, String> {
+    /// Returns an error for unsupported copper just like [`Self::copper_presentation`].
+    pub fn copper_presentation_with_fill(self, include_ids: bool, fill: Option<&super::fill::Fill>) -> Result<CopperPresentation, String> {
         self.require_no_teardrops()?;
         let (lands, pad_memberships) = lands_and_pad_memberships(self, include_ids);
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());

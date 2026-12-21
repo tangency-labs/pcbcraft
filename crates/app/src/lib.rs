@@ -170,6 +170,7 @@ mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
+mod status_text;
 mod theme_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
@@ -633,6 +634,8 @@ pub struct PcbApp {
     /// Brief non-blocking status notice from interactive loop removal (`kept_narrower`, `kept_locked`,
     /// live `Shift+D` toggle, or post-placement shortcut hint).
     pub(crate) loop_notice: Option<String>,
+    /// The refusal last shown in the status bar, in the display units.
+    status_text: status_text::Cache,
     duplicate_notice: annotation_review::DuplicateNotice,
     preferences: Preferences,
     keymap: keymap::Keymap,
@@ -2513,6 +2516,11 @@ impl PcbApp {
         };
         let mut grid_changed = false;
         let mut unit = self.preferences.units;
+        // The refusal in the display units, kept as written where a net's name reads like a length.
+        let session = &self.session;
+        let shown_message = message.as_deref().map(|message| {
+            self.status_text.get(message, unit, session.revision(), || session.project().map(status_text::net_names).unwrap_or_default()).to_owned()
+        });
         let pointer = self.pointer.filter(|_| grid_view.is_some());
         let units_shortcut = self.keymap.display_or_empty(keymap::VIEW_SWITCH_UNITS);
         let mut board_status =
@@ -2607,7 +2615,7 @@ impl PcbApp {
                     if self.views.active.board.dimension.offered(&message) {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
-                    ui.label(shell::error(message.as_str()));
+                    ui.label(shell::error(shown_message.as_deref().unwrap_or(message.as_str())));
                     if let Some(notice) = &self.file_notice {
                         ui.label(dim(notice.as_str()));
                     }
