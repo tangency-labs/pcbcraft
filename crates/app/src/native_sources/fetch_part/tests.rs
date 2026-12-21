@@ -377,33 +377,23 @@ fn placement_rejects_conflicting_catalog_symbol_category() {
     manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
     register(manager, root, "parts", false, true);
 
-    let mut symbol: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/resistor.json")).unwrap();
+    let mut symbol: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/resistor.json")).unwrap();
     symbol["category"]["definition"]["id"] = json!("drawing");
-    let mut drawing: serde_json::Value = serde_json::from_str(
-        &include_str!("../../../../../examples/native-parts/categories/resistor.json").replace("resistor", "drawing"),
-    )
-    .unwrap();
+    let mut drawing: serde_json::Value =
+        serde_json::from_str(&include_str!("../../../../../examples/native-parts/categories/resistor.json").replace("resistor", "drawing")).unwrap();
     drawing["fields"]["parts-demo:drawing-note"] = json!({"name": "Drawing note", "value_type": {"type": "text"}});
+    let drawing_text = drawing.to_string();
 
-    for (id, path, text) in [
-        ("symbols", "symbols/resistor.json", symbol.to_string()),
-        ("categories", "categories/drawing.json", drawing.to_string()),
-    ] {
+    for (id, path, text) in [("symbols", "symbols/resistor.json", symbol.to_string()), ("categories", "categories/drawing.json", drawing_text)] {
         let repo = root.join(id);
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "--quiet", "--template="], "");
         let file = repo.join("native").join(path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(repo.join("native/library.json"), include_str!("../../../../../examples/native-parts/library.json"))
-            .unwrap();
+        fs::write(repo.join("native/library.json"), include_str!("../../../../../examples/native-parts/library.json")).unwrap();
         fs::write(file, text).unwrap();
         revision(&repo, None);
-        let selection = Selection {
-            origin: repo.to_str().unwrap().into(),
-            reference: "refs/heads/stable".into(),
-            folder: "native".into(),
-        };
+        let selection = Selection { origin: repo.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
         let (_, pin) = fetch(&root.join("cache"), selection, None, &AtomicBool::new(false), |_| {}).unwrap();
         let path = format!("git-snapshot:{}", serde_json::to_string(&pin).unwrap());
         manager.registered.push(Registration { source: id.into(), path, name: id.into(), writable: false });
@@ -434,12 +424,7 @@ fn placement_rejects_conflicting_catalog_symbol_category() {
 
     let cases = [
         ("conflict-category", "categories/drawing.json", conflicting_drawing, "Conflicting Category parts-demo/drawing r1"),
-        (
-            "conflict-field",
-            "categories/other.json",
-            other_cat,
-            "Conflicting type definitions for category field parts-demo:drawing-note",
-        ),
+        ("conflict-field", "categories/other.json", other_cat, "Conflicting type definitions for category field parts-demo:drawing-note"),
     ];
     let params = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
     for (source_id, rel_path, record, expected_err) in cases {
@@ -448,8 +433,8 @@ fn placement_rejects_conflicting_catalog_symbol_category() {
         run_fetch(manager, &s, false);
         manager.accept_part(&mut s).unwrap();
         let conflict_source = NativeSource::load(&std::collections::BTreeMap::from([
-            ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").as_bytes().to_vec()),
-            (rel_path.into(), record.to_string().into_bytes()),
+            ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").into()),
+            (rel_path.into(), record.to_string()),
         ]))
         .unwrap();
         s.install_library_source(source_id, Arc::new(conflict_source)).unwrap();
