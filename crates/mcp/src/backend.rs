@@ -1027,12 +1027,20 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Previews, read commands and the commands listed below answer with their own report, such as
 /// [`pcbcraft_engine::STRAIGHTEN_TRACKS`]'s per-net change, so `inspect: false` keeps that report.
 fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
-    let removal_preview = matches!(id, pcbcraft_engine::net_classes::REMOVE | pcbcraft_engine::part_groups::REMOVE)
-        && params["params"]["dry_run"].as_bool() == Some(true);
+    // Removal and assignment previews carry command data even when inspection is disabled.
+    let command_preview = matches!(
+        id,
+        pcbcraft_engine::net_classes::REMOVE
+            | pcbcraft_engine::part_groups::REMOVE
+            | pcbcraft_engine::nets::SET_CLASSES
+            | pcbcraft_engine::nets::SET_CLASSES_BULK
+            | pcbcraft_engine::part_groups::SET_GROUPS
+            | pcbcraft_engine::part_groups::SET_GROUPS_BULK
+    ) && params["params"]["dry_run"].as_bool() == Some(true);
     let pair_preview = matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
         && params["params"]["dry_run"].as_bool() == Some(true);
     params["inspect"].as_bool() == Some(false)
-        && !removal_preview
+        && !command_preview
         && !pair_preview
         && !pcbcraft_engine::is_document_preview(id, &params["params"])
         && !(id == pcbcraft_engine::clipboard::blocks::INSERT && params["params"]["dry_run"].as_bool() == Some(true))

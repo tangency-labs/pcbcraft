@@ -835,6 +835,7 @@ fn classification_cases(coverage: &mut Coverage) {
             ("net_classes.update", Edit, json!({"class":class,"name":"Signal","rules":{"clearance_nm":450_000},"expected_revision":null})),
             ("nets.inspect_classes", Payload("net_assignments"), json!({"target":target})),
             ("nets.set_classes", Edit, json!({"target":target,"classes":[class],"expected_revision":null})),
+            ("nets.set_classes_bulk", Edit, json!({"targets":[{"target":target,"classes":[class]}],"expected_revision":null})),
             ("part_groups.remove", Edit, json!({"group":group,"expected_revision":null})),
             ("part_groups.update", Edit, json!({"group":group,"name":"Inputs","expected_revision":null})),
         ],
@@ -866,6 +867,24 @@ fn classification_cases(coverage: &mut Coverage) {
     assert_eq!(undone["can_undo"], false);
     assert_eq!(memberships(&mut pair), memberships_before);
     assert!(coverage.0.insert("part_instances.set_groups"));
+
+    // The bulk form takes complete group sets per part instance and is one Undo step as well.
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let revision = before["revision"].as_u64().unwrap();
+    let edited = pair.same_reply(
+        "engine.execute",
+        json!({"command":"part_instances.set_groups_bulk","params":{"part_instances":[{"part_instance":part,"groups":[group]}],"expected_revision":revision}}),
+    );
+    assert_eq!(edited, pair.inspect());
+    assert_eq!(edited["revision"], revision + 1);
+    assert_eq!(edited["can_undo"], true);
+    assert_eq!(memberships(&mut pair), json!([{"part_instance":part,"groups":[group]}]));
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone["project"], before["project"]);
+    assert_eq!(undone["can_undo"], false);
+    assert_eq!(memberships(&mut pair), memberships_before);
+    assert!(coverage.0.insert("part_instances.set_groups_bulk"));
 }
 
 /// Compare hierarchy edits against an existing child and its authored interface.

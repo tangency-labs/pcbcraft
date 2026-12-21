@@ -1456,6 +1456,7 @@ export interface CommandSignatures {
   }): unknown;
   "nets.set_classes"(options: {
     "classes": Array<string>;
+    "dry_run"?: boolean;
     "expected_revision": number;
     "target": ({
       "anchor"?: never;
@@ -1483,6 +1484,39 @@ export interface CommandSignatures {
       "project"?: never;
       "scope"?: never;
     });
+  }): unknown;
+  "nets.set_classes_bulk"(options: {
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "targets": Array<{
+      "classes": Array<string>;
+      "target": ({
+        "anchor"?: never;
+        "kind": "persistent";
+        "net": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("schematic" | "board");
+        };
+      } | {
+        "anchor": {
+          "kind": ("label" | "port" | "terminal");
+          "object": number;
+          "occurrence": string;
+          "project": string;
+          "scope": {
+            "id": string;
+            "kind": ("board" | "schematic");
+          };
+          "terminal": string;
+        };
+        "kind": "derived";
+        "net"?: never;
+        "project"?: never;
+        "scope"?: never;
+      });
+    }>;
   }): unknown;
   "nets.set_properties"(options: {
     "changes": {
@@ -1647,9 +1681,18 @@ export interface CommandSignatures {
     "part_instance"?: string;
   }): unknown;
   "part_instances.set_groups"(options: {
+    "dry_run"?: boolean;
     "expected_revision": number;
     "groups": Array<string>;
     "part_instance": string;
+  }): unknown;
+  "part_instances.set_groups_bulk"(options: {
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "part_instances": Array<{
+      "groups": Array<string>;
+      "part_instance": string;
+    }>;
   }): unknown;
   "part_instances.set_pin_function"(options: {
     "dry_run"?: boolean;
