@@ -161,7 +161,7 @@ impl Project {
     /// Board selectors outrank project cells, then priority wins; equal-priority ties tighten to
     /// the largest clearance, and lowest rule identity breaks ties only among equal clearances.
     pub(crate) fn matrix_cells(&self, left: &[Uuid], right: &[Uuid], board: Option<Uuid>) -> Result<Vec<Cell>, CommandError> {
-        let mut cells: BTreeMap<[Uuid; 2], (&Arc<Rule>, i64, Option<&Arc<RuleSet>>)> = BTreeMap::new();
+        let mut cells = BTreeMap::new();
         let rank = |rule: &Rule, value_nm: i64| (rule.scope.boards.is_some(), rule.priority, value_nm, Reverse(rule.id));
         for rule in self.design_rules() {
             let Some(pair @ [a, b]) = rule.scope.class_pair else { continue };
