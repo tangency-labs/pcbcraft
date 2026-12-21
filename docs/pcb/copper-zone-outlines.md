@@ -7,6 +7,19 @@ thermal or solid pad connections, priority and minimum island area. Short diagon
 boundary hatching continues to identify the authored outline. [Fabrication output #233](https://github.com/tangency-labs/pcbcraft/issues/233)
 writes the poured copper into each copper layer's Gerber file.
 
+## Finding a zone
+
+In PCB Layout, expand **Browser → Boards → your board → Zones**. Each outline
+appears once with its net and copper layers, including zones that have no fill.
+Hover over a row to see its boundary on visible layers and its priority and
+fill status in the tooltip.
+
+Click a row to select the zone and see its settings in **Properties**.
+Double-click it or choose **Zoom to Selection** from its context menu to
+frame the outline. Selecting a zone on the canvas also marks its Browser row.
+To select a zone, show at least one of its layers and enable **Zones** in
+**Selection filters**.
+
 ## Drawing and editing
 
 In PCB Layout, activate a visible copper layer and choose **Layout → Place → Zone**.

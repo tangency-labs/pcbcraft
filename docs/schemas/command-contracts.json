@@ -11892,7 +11892,8 @@
                 "parallel_run_unavailable",
                 "decoupling_distance",
                 "decoupling_unavailable",
-                "rule_area"
+                "rule_area",
+                "jumper_nets"
               ],
               "type": "string"
             },
@@ -32768,7 +32769,8 @@
                   "mask_sliver",
                   "parallel_run",
                   "decoupling_distance",
-                  "rule_area"
+                  "rule_area",
+                  "jumper_nets"
                 ]
               },
               "measure": {
