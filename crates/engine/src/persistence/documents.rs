@@ -1503,7 +1503,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         has_columns = true;
     }
-    if project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT && !has_columns {
+    if incoming_format == PLACEMENT_COLUMNS_PROJECT_FORMAT && !has_columns {
         return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
     }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
