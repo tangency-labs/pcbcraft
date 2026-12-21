@@ -15,7 +15,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct DrillCensusEntry {
     /// Whether these holes are plated (PTH) or non-plated (NPTH).
     pub plating: DrillPlating,
-    /// Tool number within this plating's file, as in the drill chart.
+    /// For a blind or buried via file, the 1-based copper layers its holes run between, as in the
+    /// drill chart; absent for the files that cross the whole board.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layers: Option<[usize; 2]>,
+    /// Tool number within this file, as in the drill chart.
     pub tool: usize,
     /// Finished diameter rounded to the 0.001 mm drill output unit, in nanometers.
     pub diameter_nm: i64,
@@ -39,8 +43,8 @@ pub struct DrillCensus {
     pub matched: bool,
     /// Total plated openings expected from the board snapshot (vias, plated pad drills and plated slots).
     pub board_plated_total: usize,
-    /// Total plated drill hits and routed slots parsed from the written plated drill file, or
-    /// `None` when that file could not be read back.
+    /// Total plated drill hits and routed slots parsed from the written plated drill files, blind
+    /// and buried via files included, or `None` when one of them could not be read back.
     pub file_plated_total: Option<usize>,
     /// Total non-plated openings expected from the board snapshot (circular holes and non-plated slots).
     pub board_non_plated_total: usize,
@@ -59,58 +63,68 @@ pub struct DrillCensus {
 }
 
 impl DrillCensus {
-    /// Read back the written plated and optional non-plated drill files and compare their hole
-    /// counts against the board census captured before either drill file was written.
-    pub(super) fn verify(chart: &DrillChart, pth_text: &str, npth_text: Option<&str>) -> Self {
-        let board_plated = board_counts(chart, DrillPlating::Plated);
-        let board_non_plated = board_counts(chart, DrillPlating::NonPlated);
+    /// Read back the written plated, blind and buried via (`spans`, each with its 1-based copper
+    /// layers) and optional non-plated drill files and compare their hole counts against the board
+    /// census captured before any drill file was written.
+    pub(super) fn verify(chart: &DrillChart, pth_text: &str, spans: &[([usize; 2], String)], npth_text: Option<&str>) -> Self {
         let mut parse_errors = Vec::new();
         // An unreadable file has no counts (`None`), so its tools are neither matched nor missing.
-        let mut read_back = |text: &str, plating, label: &str| match parse_drill_file_counts(text, plating) {
+        let mut read_back = |text: &str, plating, layers: Option<[usize; 2]>, label: &str| match parse_drill_file_counts(text, plating, layers) {
             Ok(counts) => Some(counts),
             Err(error) => {
                 parse_errors.push(format!("{label} drill file: {error}"));
                 None
             }
         };
-        let file_plated = read_back(pth_text, DrillPlating::Plated, "plated");
-        let file_non_plated = match npth_text {
-            Some(text) => read_back(text, DrillPlating::NonPlated, "non-plated"),
+        // One row per written file: its plating, layers, board counts and read-back counts.
+        let mut files = vec![(DrillPlating::Plated, None, read_back(pth_text, DrillPlating::Plated, None, "plated"))];
+        for (layers @ [first, last], text) in spans {
+            let label = format!("plated L{first}-L{last}");
+            files.push((DrillPlating::Plated, Some(*layers), read_back(text, DrillPlating::Plated, Some(*layers), &label)));
+        }
+        let non_plated = match npth_text {
+            Some(text) => read_back(text, DrillPlating::NonPlated, None, "non-plated"),
             None => Some(Counts::new()),
         };
+        files.push((DrillPlating::NonPlated, None, non_plated));
 
         let mut entries = Vec::new();
-        for (plating, board_map, file_map) in
-            [(DrillPlating::Plated, &board_plated, file_plated.as_ref()), (DrillPlating::NonPlated, &board_non_plated, file_non_plated.as_ref())]
-        {
-            let tools: BTreeSet<_> = board_map.keys().chain(file_map.into_iter().flat_map(BTreeMap::keys)).copied().collect();
+        let mut totals = [(0, Some(0)); 2];
+        for (plating, layers, file_map) in &files {
+            let board_map = board_counts(chart, *plating, *layers);
+            let total = &mut totals[usize::from(*plating == DrillPlating::NonPlated)];
+            total.0 += board_map.values().sum::<usize>();
+            total.1 = total.1.zip(file_map.as_ref()).map(|(sum, counts)| sum + counts.values().sum::<usize>());
+            let tools: BTreeSet<_> = board_map.keys().chain(file_map.iter().flat_map(BTreeMap::keys)).copied().collect();
             for key @ (tool, diameter_nm) in tools {
                 let board_count = board_map.get(&key).copied().unwrap_or(0);
-                let file_count = file_map.map(|counts| counts.get(&key).copied().unwrap_or(0));
-                entries.push(DrillCensusEntry { plating, tool, diameter_nm, diameter_mm: mm(diameter_nm, DRILL_DECIMALS), board_count, file_count });
+                let file_count = file_map.as_ref().map(|counts| counts.get(&key).copied().unwrap_or(0));
+                let (plating, layers) = (*plating, *layers);
+                entries.push(DrillCensusEntry {
+                    plating,
+                    layers,
+                    tool,
+                    diameter_nm,
+                    diameter_mm: mm(diameter_nm, DRILL_DECIMALS),
+                    board_count,
+                    file_count,
+                });
             }
         }
         let mismatches: Vec<DrillCensusEntry> =
             entries.iter().filter(|entry| entry.file_count.is_some_and(|count| count != entry.board_count)).cloned().collect();
         let matched = mismatches.is_empty() && parse_errors.is_empty();
-        Self {
-            matched,
-            board_plated_total: board_plated.values().sum(),
-            file_plated_total: file_plated.map(|counts| counts.values().sum()),
-            board_non_plated_total: board_non_plated.values().sum(),
-            file_non_plated_total: file_non_plated.map(|counts| counts.values().sum()),
-            entries,
-            mismatches,
-            parse_errors,
-        }
+        let [(board_plated_total, file_plated_total), (board_non_plated_total, file_non_plated_total)] = totals;
+        Self { matched, board_plated_total, file_plated_total, board_non_plated_total, file_non_plated_total, entries, mismatches, parse_errors }
     }
 }
 
 /// Different tolerances and press-fit requirements can share a diameter but not a tool.
 type Counts = BTreeMap<(usize, i64), usize>;
 
-fn board_counts(chart: &DrillChart, plating: DrillPlating) -> Counts {
-    chart.rows.iter().filter(|row| row.plating == plating).map(|row| ((row.tool, row.diameter_nm), row.count)).collect()
+/// The chart's counts for the one drill file with this plating and these layers.
+fn board_counts(chart: &DrillChart, plating: DrillPlating, layers: Option<[usize; 2]>) -> Counts {
+    chart.rows.iter().filter(|row| row.plating == plating && row.layers == layers).map(|row| ((row.tool, row.diameter_nm), row.count)).collect()
 }
 
 /// Parse a strictly positive decimal millimeter diameter (e.g. `0.300`, `3.2`, `1`) into
@@ -166,8 +180,9 @@ fn parse_xnc_xy(text: &str) -> Option<(f64, f64)> {
 /// Parse one written Excellon/XNC drill file and count drill hits and routed linear slots per
 /// finished diameter/width (rounded to the 0.001 mm drill unit). Requires exactly one header
 /// `TF.FileFunction` X2 standard comment matching `expected_plating` (`Plated`/`PTH` or
-/// `NonPlated`/`NPTH`).
-fn parse_drill_file_counts(text: &str, expected_plating: DrillPlating) -> Result<Counts, String> {
+/// `NonPlated`/`NPTH`). With `layers`, the comment must instead name a blind or buried plated file
+/// between exactly those copper layers.
+fn parse_drill_file_counts(text: &str, expected_plating: DrillPlating, layers: Option<[usize; 2]>) -> Result<Counts, String> {
     let mut lines = text.lines();
     if lines.next() != Some("M48") {
         return Err("the first line must be M48".into());
@@ -201,8 +216,20 @@ fn parse_drill_file_counts(text: &str, expected_plating: DrillPlating) -> Result
                 let mut fields = attribute.split(',');
                 let kind = fields.next().unwrap_or_default();
                 let plating_token = fields.next_back().unwrap_or_default();
-                if kind != expected_function || plating_token != expected_token {
-                    return Err(format!("expected FileFunction {expected_function},...,{expected_token}, got {attribute}"));
+                let fits = match layers {
+                    None => kind == expected_function && plating_token == expected_token,
+                    Some([first, last]) => {
+                        let span: Vec<_> = fields.collect();
+                        let (first, last) = (first.to_string(), last.to_string());
+                        kind == expected_function && matches!(plating_token, "Blind" | "Buried") && span == [first.as_str(), last.as_str()]
+                    }
+                };
+                if !fits {
+                    let expected = match layers {
+                        Some([first, last]) => format!("{expected_function},{first},{last},Blind or Buried"),
+                        None => format!("{expected_function},...,{expected_token}"),
+                    };
+                    return Err(format!("expected FileFunction {expected}, got {attribute}"));
                 }
             }
             continue;
