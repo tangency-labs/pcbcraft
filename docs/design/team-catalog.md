@@ -112,7 +112,8 @@ project** action.
   lets users preview a loaded symbol or generic-part revision and apply the
   reviewed changes to selected instances in one undoable edit. A redrawn plain
   symbol is accepted when its connections, pin names and other metadata stay the
-  same; symbols of generic parts are not. Broader
+  same; a generic part may adopt a redrawn revision of its own symbol under the
+  same rule. Broader
   compatible revision adoption remains tracked in
   [#312](https://github.com/tangency-labs/pcbcraft/issues/312).
 

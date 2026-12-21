@@ -18,6 +18,7 @@ use std::{
 use uuid::Uuid;
 
 pub(super) mod index;
+pub(super) use index::Tree as BoundsIndex;
 mod overlay;
 mod routing;
 #[cfg(test)]
@@ -1311,7 +1312,7 @@ impl BoardGeometry {
                 name: via.id.to_string(),
                 kind: ObjectKind::Via,
                 contour: Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.),
-                layers: layers.clone(),
+                layers: via.span_layers().unwrap_or_else(|| layers.clone()),
                 island,
                 intended_nets: node_nets[lands.len() + view.tracks().len() + index].clone(),
                 net: names[island].clone(),
