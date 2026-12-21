@@ -122,6 +122,7 @@ mod net_appearance;
 mod net_class_editor;
 mod net_highlight;
 mod net_inspector;
+mod net_join;
 mod net_labels;
 mod no_connect;
 #[cfg(not(target_arch = "wasm32"))]
@@ -170,6 +171,7 @@ mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
+mod status_text;
 mod theme_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
@@ -443,6 +445,8 @@ enum Dialog {
     MergeSheet(Box<sheet_split::MergeEdit>),
     /// A captured before/after review of rerouting the selected schematic wires.
     WireCleanup(Box<wire_cleanup::Edit>),
+    /// The nets that a refused placement or move would join, before it is accepted.
+    NetJoin(Box<net_join::Review>),
     /// A search through schematic text with the changes it would make, before they are applied.
     ReplaceText(Box<replace_text::Edit>),
     /// Labels for the pins of one symbol, reviewed before they are added.
@@ -629,6 +633,8 @@ pub struct PcbApp {
     remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
+    /// The refusal last shown in the status bar, in the display units.
+    status_text: status_text::Cache,
     duplicate_notice: annotation_review::DuplicateNotice,
     preferences: Preferences,
     keymap: keymap::Keymap,
@@ -1052,8 +1058,11 @@ impl PcbApp {
     /// deletes likewise take the keep-wires preference unless `keep_wires` is given. On the
     /// desktop, a command that changes the session and ran for a long time requests a recovery
     /// snapshot on the next frame.
+    /// A schematic edit refused because it joins nets opens the review that can accept it.
     fn run(&mut self, id: &str, params: &Value) {
-        self.run_project_command(id, params, None);
+        if let Some(error) = self.run_project_command(id, params, None) {
+            self.review_net_joins(id, params, &error);
+        }
     }
 
     /// Share command errors, recovery and view synchronization with immediate canvas nudges.
@@ -2379,6 +2388,7 @@ impl PcbApp {
                     project.symbols().iter().any(|symbol| symbol.id() == pick.id)
                 }
             }),
+            Action::Zone { board, id, .. } => project.board_view(*board).is_some_and(|view| view.zones().iter().any(|z| z.id == *id)),
             Action::Footprint { board, id, .. } => {
                 project.board_view(*board).is_some_and(|board| board.footprint_ids().any(|footprint| footprint == *id))
             }
@@ -2420,6 +2430,26 @@ impl PcbApp {
                 self.repaint_editors(ctx);
             }
             Action::Inspection { source, modifiers } => self.pick_browser_inspection(source, modifiers),
+            Action::Zone { board, id, zoom } => {
+                let active = &self.views.active;
+                if let Some(zone) = project.board_view(board).and_then(|view| view.zones().iter().find(|zone| zone.id == id))
+                    && active.filters.zones
+                    && !board_clipboard::busy(&active.board)
+                    && zone.layers.iter().any(|layer| !active.board.hidden_layers.contains(&layer.to_string()))
+                {
+                    let center = pcbcraft_engine::board::fill::pour_center(zone, None).or_else(|| zone.points.first().copied());
+                    self.select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+                        zones: std::collections::BTreeSet::from([id]),
+                        ..Default::default()
+                    });
+                    if zoom {
+                        self.frame_browser_pick(ctx);
+                    } else if let Some(center) = center {
+                        self.views.active.camera.request_center(center);
+                    }
+                    self.repaint_editors(ctx);
+                }
+            }
             Action::Footprint { id, at, zoom, .. } => {
                 self.views.select_board(std::collections::BTreeSet::from([id.clone()]), &self.session, self.preferences.selection_follow);
                 self.views.active.camera.request_center(at);
@@ -2502,6 +2532,11 @@ impl PcbApp {
         };
         let mut grid_changed = false;
         let mut unit = self.preferences.units;
+        // The refusal in the display units, kept as written where a net's name reads like a length.
+        let session = &self.session;
+        let shown_message = message.as_deref().map(|message| {
+            self.status_text.get(message, unit, session.revision(), || session.project().map(status_text::net_names).unwrap_or_default()).to_owned()
+        });
         let pointer = self.pointer.filter(|_| grid_view.is_some());
         let units_shortcut = self.keymap.display_or_empty(keymap::VIEW_SWITCH_UNITS);
         let mut board_status =
@@ -2596,7 +2631,7 @@ impl PcbApp {
                     if self.views.active.board.dimension.offered(&message) {
                         add_reference = pcbcraft_chrome::controls::small_button(ui, "Add as reference").clicked();
                     }
-                    ui.label(shell::error(message.as_str()));
+                    ui.label(shell::error(shown_message.as_deref().unwrap_or(message.as_str())));
                     if let Some(notice) = &self.file_notice {
                         ui.label(dim(notice.as_str()));
                     }
@@ -4100,6 +4135,7 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
+            Dialog::NetJoin(review) => self.net_join_dialog(ctx, review),
             Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),

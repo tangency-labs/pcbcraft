@@ -1195,6 +1195,8 @@ impl BoardView<'_> {
         self.plotted_fabrication_with_drill_hook(Selection::default(), None, None, drill_hook)
     }
 
+    /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
+    /// with blind or buried vias, or with machining the files cannot describe, before writing any.
     fn plotted_fabrication_with_drill_hook(
         self,
         selection: Selection<'_>,
@@ -1204,6 +1206,8 @@ impl BoardView<'_> {
     ) -> Result<Fabrication, String> {
         let recording = plots.is_some();
         self.require_post_machining_support()?;
+        // One plated drill file cannot say how deep a hole goes.
+        self.require_through_vias("Fabrication export")?;
         let layers = self.layers();
         Self::validate_selection(selection, &layers)?;
         let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
