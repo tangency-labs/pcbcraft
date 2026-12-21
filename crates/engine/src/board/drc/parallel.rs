@@ -522,6 +522,7 @@ impl PairAnalysisStepper {
         self.step_observed(view, geometry, context, rules, budget, &mut NoopObserver)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_piece(
         &mut self,
         geometry: &BoardGeometry,

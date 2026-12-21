@@ -779,8 +779,8 @@ impl SideCursor {
 /// In-flight verification of one candidate `replace_track_path` edit, stepped within `budget`.
 enum ActiveVerifyPhase {
     Contacts {
-        candidate: Option<Project>,
-        contacts: replace_path::ContactCheck,
+        candidate: Option<Box<Project>>,
+        contacts: Box<replace_path::ContactCheck>,
     },
     CandidateQuery {
         candidate: Arc<Project>,
@@ -789,14 +789,14 @@ enum ActiveVerifyPhase {
     AnalyzePair {
         candidate: Arc<Project>,
         cand_query: Arc<ClearanceQuery>,
-        stepper: PairAnalysisStepper,
+        stepper: Box<PairAnalysisStepper>,
     },
     CheckThirdNets {
         candidate: Arc<Project>,
         cand_query: Arc<ClearanceQuery>,
         after_length_nm: f64,
         after_gap_nm: Option<f64>,
-        stepper: NetViolationsStepper,
+        stepper: Box<NetViolationsStepper>,
     },
 }
 
@@ -902,7 +902,7 @@ impl SearchState {
 
 enum PlannerState {
     ResolveRequest,
-    AnalyzeSourcePair { req: ResolvedRequest, stepper: PairAnalysisStepper },
+    AnalyzeSourcePair { req: ResolvedRequest, stepper: Box<PairAnalysisStepper> },
     PrepareSides(Box<SideSetupState>),
     Search(Box<SearchState>),
     Done,
@@ -941,7 +941,7 @@ impl Planner {
                 let req = resolve_request(&self.source.snapshot, view, &self.query, &self.params, canceled)?;
                 let nets = req.nets;
                 self.completed = self.completed.saturating_add(1);
-                self.state = PlannerState::AnalyzeSourcePair { req, stepper: PairAnalysisStepper::new(nets) };
+                self.state = PlannerState::AnalyzeSourcePair { req, stepper: Box::new(PairAnalysisStepper::new(nets)) };
                 Ok(None)
             }
             PlannerState::AnalyzeSourcePair { req, stepper } => {
@@ -1128,7 +1128,7 @@ impl Planner {
                 Ok(true) => {
                     *env.completed = env.completed.saturating_add(1);
                     let candidate =
-                        Arc::new(candidate.take().ok_or_else(|| CommandError::Unavailable("spacing candidate produced no board".into()))?);
+                        Arc::new(*candidate.take().ok_or_else(|| CommandError::Unavailable("spacing candidate produced no board".into()))?);
                     let mut cand_source = env.source.clone();
                     cand_source.snapshot = candidate.clone();
                     let prep = Box::new(clearance::preparation::Preparation::new(cand_source));
@@ -1150,7 +1150,8 @@ impl Planner {
                 Ok(Some(cand_query)) => {
                     *env.completed = env.completed.saturating_add(1);
                     let candidate = candidate.clone();
-                    active.phase = ActiveVerifyPhase::AnalyzePair { candidate, cand_query, stepper: PairAnalysisStepper::new(search.req.nets) };
+                    active.phase =
+                        ActiveVerifyPhase::AnalyzePair { candidate, cand_query, stepper: Box::new(PairAnalysisStepper::new(search.req.nets)) };
                     Ok(VerifyStep::Pending)
                 }
                 Err(error) => {
@@ -1229,7 +1230,7 @@ impl Planner {
                     cand_query,
                     after_length_nm,
                     after_gap_nm,
-                    stepper: NetViolationsStepper::new(side.mover_net, side.other_net),
+                    stepper: Box::new(NetViolationsStepper::new(side.mover_net, side.other_net)),
                 };
                 Ok(VerifyStep::Pending)
             }
@@ -1417,7 +1418,7 @@ impl Planner {
                 active.last_move_len = move_len;
             }
             let phase = match edit.contact_check {
-                Some(contacts) => ActiveVerifyPhase::Contacts { candidate: Some(candidate), contacts },
+                Some(contacts) => ActiveVerifyPhase::Contacts { candidate: Some(Box::new(candidate)), contacts: Box::new(contacts) },
                 None => {
                     let candidate = Arc::new(candidate);
                     let mut cand_source = env.source.clone();
