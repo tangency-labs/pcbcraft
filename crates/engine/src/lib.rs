@@ -7041,17 +7041,23 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::route_length::MEASURE_ROUTES,
         title: "Measure Routes",
-        summary: "Measure a net's routed length without editing. Includes total and per-layer length, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected.",
+        summary: "Measure a net's routed length without editing. Includes total and per-layer length, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected. With a saved differential pair, also the pair's skew (positive minus negative) and each bend both conductors take together, with its inner and outer length and the skew it adds; bends that cannot be paired in order are unmatched with a reason.",
         params: &[
             BOARD,
             Param {
                 name: "target",
-                required: true,
-                summary: "A scoped net target of this board, persistent or derived",
+                required: false,
+                summary: "A scoped net target of this board, persistent or derived; required unless pair is given, which defaults it to the pair's positive net",
                 kind: ParamKind::ClassTarget,
             },
             Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
             Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
+            Param {
+                name: "pair",
+                required: false,
+                summary: "UUID of a saved differential pair from net inspection; adds the skew its bends add",
+                kind: ParamKind::PairId,
+            },
         ],
     },
     Command {

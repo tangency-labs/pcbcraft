@@ -1513,3 +1513,63 @@ fn diagonal_run_classifies_convergence_relative_to_its_heading() {
     let path = fan_for("start", (p(0, 0), Some("pair")), p(MM, 700_000), (d, d), |_| Ok(true)).unwrap();
     assert_eq!(path[1], p(700_000, 700_000));
 }
+
+/// `pcb.measure_routes` with the pair reports the skew each bend of a routed pair adds. A bump of
+/// four 90° bends turns right, left, left and right, so the positive track is outside the first
+/// and last and inside the middle two: each bend adds `2 × pitch` when sharp and `(π/2) × pitch`
+/// when rounded into concentric arcs, alternately to each side, and the four cancel. The steps at
+/// the pads couple with nothing and are counted as uncoupled. Without a target the report
+/// measures the pair's positive net, and the query changes nothing.
+#[test]
+fn measure_routes_reports_the_skew_each_bend_of_a_pair_adds() {
+    let pitch = 400_000.;
+    for (radius, per_bend, kind) in [(None, 2. * pitch, "corner"), (Some(MM), std::f64::consts::FRAC_PI_2 * pitch, "arc")] {
+        let mut f = fixture();
+        let centerline = [p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), p(10 * MM, 10 * MM), p(20 * MM, 10 * MM), p(20 * MM, 6 * MM), p(23 * MM, 6 * MM)];
+        let mut params = request(&f, &centerline);
+        params["end_positive"] = f.end[0].clone();
+        params["end_negative"] = f.end[1].clone();
+        if let Some(radius) = radius {
+            params["corner_radius_nm"] = json!(radius);
+        }
+        route(&mut f.s, params).unwrap_or_else(|error| panic!("{radius:?}: {error}"));
+        let positive_net = f.s.project().unwrap().differential_pairs()[0].positive;
+        let revision = f.s.revision();
+        let reply = f.s.execute(route_length::MEASURE_ROUTES, &json!({"pair": f.pair})).unwrap();
+        assert_eq!(f.s.revision(), revision, "the measurement is read-only");
+        let report = &reply["route_length"];
+        assert_eq!(report["net"]["target"]["net"], json!(positive_net), "{radius:?}: the target defaults to the positive net");
+        let pair = &report["pair"];
+        assert_eq!(pair["status"], "measured", "{radius:?}: {pair}");
+        assert_eq!(pair["pair"], json!(f.pair));
+        let bends = pair["bends"].as_array().unwrap();
+        assert_eq!(bends.len(), 4, "{radius:?}: {pair}");
+        assert_eq!(pair["bend_total"], 4);
+        for (bend, (sign, inner)) in bends.iter().zip([(1., "negative"), (-1., "positive"), (-1., "positive"), (1., "negative")]) {
+            assert_eq!(bend["kind"], kind, "{radius:?}: {bend}");
+            assert_eq!(bend["inner"], inner, "{radius:?}: {bend}");
+            assert!((bend["angle_deg"].as_f64().unwrap() - 90.).abs() < 0.01, "{radius:?}: {bend}");
+            assert!((bend["pitch_nm"].as_f64().unwrap() - pitch).abs() <= 20., "{radius:?}: {bend}");
+            let skew = bend["skew_nm"].as_f64().unwrap();
+            assert!((skew - sign * per_bend).abs() <= 30., "{radius:?}: {skew} nm is not {} nm", sign * per_bend);
+            let (inner_nm, outer_nm) = (bend["inner_length_nm"].as_f64().unwrap(), bend["outer_length_nm"].as_f64().unwrap());
+            assert!((outer_nm - inner_nm - per_bend).abs() <= 30., "{radius:?}: {bend}");
+        }
+        let nm = |value: &Value| value.as_i64().unwrap_or_else(|| panic!("{radius:?}: not a length: {value}"));
+        assert!(nm(&pair["bend_skew_nm"]).abs() <= 5, "{radius:?}: mirrored bends cancel: {pair}");
+        assert_eq!(nm(&pair["skew_nm"]), nm(&pair["positive"]["length_nm"]) - nm(&pair["negative"]["length_nm"]));
+        assert!(nm(&pair["skew_nm"]).abs() <= 10, "{radius:?}: {pair}");
+        assert!((nm(&pair["other_skew_nm"]) - (nm(&pair["skew_nm"]) - nm(&pair["bend_skew_nm"]))).abs() <= 1, "{pair}");
+        for side in ["positive", "negative"] {
+            let uncoupled = nm(&pair[side]["uncoupled_bends"]);
+            assert!(uncoupled > 0, "{radius:?}: the steps at the pads: {pair}");
+            assert_eq!(nm(&pair[side]["bends"]), 4 + uncoupled, "{radius:?}: {pair}");
+        }
+    }
+
+    let mut f = fixture();
+    let unknown = f.s.execute(route_length::MEASURE_ROUTES, &json!({"pair": new_pair_id().unwrap()}));
+    assert!(matches!(unknown, Err(CommandError::NotFound(_))), "{unknown:?}");
+    let neither = f.s.execute(route_length::MEASURE_ROUTES, &json!({}));
+    assert!(matches!(neither, Err(CommandError::InvalidParams(_))), "{neither:?}");
+}

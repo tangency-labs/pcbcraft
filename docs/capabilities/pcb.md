@@ -295,7 +295,8 @@
 - `pcb.measure_routes` reports one addressed net's routed length per copper layer with via barrels
   per layer pair, and the routed path between two of its pads with stubs listed separately.
   Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
-  carries `length_nm`. See [Route length](../pcb/route-length.md).
+  carries `length_nm`. With a differential `pair` it reports the skew each bend of the pair adds,
+  and bends it cannot pair are `unmatched`. See [Route length](../pcb/route-length.md).
 - `pcb.measure_signal_path` measures one path from a pad to a pad across nets through two-pad
   series parts: each segment, each part's pad-centre span and the total. Two candidate chains of any length,
   a branching `through` list or a part with more than two pads are statuses with reasons. See

@@ -683,8 +683,9 @@ impl Session {
     /// `target` is one scoped net target of the explicit or only board. With
     /// `from` and `to` pads — both or neither — the report adds the routed path
     /// between them; a pad off the net is a `NotFound` error and a lone `from` or
-    /// `to` is refused. The result remains available when MCP suppresses
-    /// ordinary project inspection.
+    /// `to` is refused. With `pair` the report adds the pair's bend skew, and
+    /// `target` may be omitted; see [`measure_routes`]. The result remains
+    /// available when MCP suppresses ordinary project inspection.
     pub(crate) fn measure_routes_query(&self, params: &Value) -> Result<Value, CommandError> {
         Ok(json!({"revision": self.revision(), "route_length": measure_routes(self.open_project()?, params)?}))
     }
@@ -692,10 +693,33 @@ impl Session {
 
 /// The `route_length` report of [`Session::measure_routes_query`] for one project snapshot,
 /// so a background job can measure the snapshot it captured; errors are the same.
+///
+/// With `pair`, the UUID of a saved differential pair, the report adds a `pair` section with the
+/// skew the pair's bends add ([`pair_bends::pair_report`]), and `target` may be omitted: it then
+/// addresses the pair's positive net. An unknown pair is a `NotFound` error, and a request with
+/// neither `target` nor `pair` is refused.
 pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value, CommandError> {
     let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
     let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
+    let pair = match params.get("pair").filter(|value| !value.is_null()) {
+        None => None,
+        Some(value) => {
+            let id: Uuid = value
+                .as_str()
+                .and_then(|text| text.parse().ok())
+                .ok_or_else(|| CommandError::InvalidParams("pair must be the UUID of a saved differential pair.".into()))?;
+            let pair = crate::board::matching_groups::find_pair(&project.net_registry, id)
+                .ok_or_else(|| CommandError::NotFound(format!("No differential pair {id} is saved in this project.")))?;
+            Some(pair)
+        }
+    };
+    let target_value = match (params.get("target"), pair) {
+        (Some(target), _) => target.clone(),
+        (None, Some(pair)) => serde_json::to_value(ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: pair.positive })
+            .map_err(|error| CommandError::Unavailable(error.to_string()))?,
+        (None, None) => return Err(CommandError::InvalidParams("A scoped net target or a differential pair is required.".into())),
+    };
+    let target = ClassTarget::parse(&target_value)?;
     let ends = match (params.get("from"), params.get("to")) {
         (None, None) => None,
         (Some(_), Some(_)) => Some((pad_name(params, "from")?, pad_name(params, "to")?)),
@@ -715,16 +739,24 @@ pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value,
         }
         None => Value::Null,
     };
-    Ok(json!({
+    let mut report = json!({
         "version": REPORT_VERSION,
         "board": board,
-        "net": {"target": params["target"], "name": name},
+        "net": {"target": target_value, "name": name},
         "totals": net,
         "path": path,
         "conventions": conventions()
-    }))
+    });
+    if let Some(pair) = pair {
+        report["pair"] = pair_bends::pair_report(project, view, pair);
+        report["conventions"]["pair_bends"] = json!(
+            "each side is measured between its net's two pads; a bend's skew is the outer conductor's length through it minus the inner one's, signed positive minus negative; a corner is measured between the cross-sections through the inner corner, an arc by its swept length; bends that run beside no bend of the other conductor are uncoupled and their skew is in other_skew_nm"
+        );
+    }
+    Ok(report)
 }
 
+mod pair_bends;
 pub(crate) mod signal_path;
 
 pub use signal_path::MEASURE_SIGNAL_PATH;
