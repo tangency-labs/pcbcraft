@@ -620,6 +620,11 @@ fn force_vectors_suppress_moving_footprints_in_group_move_and_keep_stationary() 
         );
     }
     let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+        &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}),
+    );
+    let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     h.run();
