@@ -462,7 +462,11 @@ fn truncates_findings_at_max_findings_with_exact_total() {
     let changed_past_cap_key = format!("{BOUNDARY_DIRECTION_CONFLICT}/{}/label-{}/child/{}/1", child.id(), label_ids[9], expected_parts[28]);
     let waivers_list = [
         unrelated_stale,
-        waivers::Waiver { finding: waivers::FindingId { key: first_key.clone(), sheet: None }, circuit: first_circuit, reason: "Accepted first".into() },
+        waivers::Waiver {
+            finding: waivers::FindingId { key: first_key.clone(), sheet: None },
+            circuit: first_circuit,
+            reason: "Accepted first".into(),
+        },
         waivers::Waiver {
             finding: waivers::FindingId { key: past_cap_key.clone(), sheet: None },
             circuit: past_cap_circuit,
@@ -496,8 +500,11 @@ fn truncates_findings_at_max_findings_with_exact_total() {
     assert!(stale_out.iter().any(|w| w.waiver.finding.key == changed_past_cap_key && w.status == waivers::Stale::Changed));
 
     // End-to-end WAIVE command also works for a finding past the 256 detail cap.
-    s.apply(erc::waivers::WAIVE, &json!({"finding": {"key": past_cap_key}, "reason": "Waived past 256 via command", "expected_revision": s.revision()}))
-        .unwrap();
+    s.apply(
+        erc::waivers::WAIVE,
+        &json!({"finding": {"key": past_cap_key}, "reason": "Waived past 256 via command", "expected_revision": s.revision()}),
+    )
+    .unwrap();
     let after_cmd = erc::run(s.project().unwrap(), s.revision());
     let bd = after_cmd.boundary_direction().unwrap();
     assert_eq!(bd.total_findings, label_count * driver_count - 1);
