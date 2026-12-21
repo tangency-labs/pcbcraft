@@ -1084,3 +1084,77 @@ fn diff_refuses_invalid_documents() {
     let err_ver = session.execute(DIFF, &json!({"before":valid,"after":wrong_version})).unwrap_err();
     assert!(matches!(err_ver, CommandError::InvalidParams(ref msg) if msg.starts_with("after:")), "{err_ver}");
 }
+
+/// A class paired by name has another ID in each document. A reference in one document to the ID
+/// the class has only in the other names no class there, so it is a difference in either direction,
+/// alone or next to a reference to the class itself.
+#[test]
+fn diff_keeps_unlisted_class_references_apart_from_classes_paired_by_name() {
+    let [power, high_before, high_after] = [0xa001, 0xb002, 0xa002].map(|id| Uuid::from_u128(id).to_string());
+    let rule_id = Uuid::from_u128(0xc001).to_string();
+    // A document whose "High voltage" class has the ID `high`. The clearances of "Power", one
+    // parallel run limit for each of `runs`, and one rule scope refer to classes.
+    let document = |high: &str, clearances: Value, runs: &[&str], scope: &[&str]| {
+        let runs: Vec<Value> =
+            runs.iter().map(|class| json!({"classes":[class,null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000})).collect();
+        json!({
+            "format":FORMAT, "name":"Shared rules", "source_board":Uuid::from_u128(0xd001),
+            "board":{"values":Values::default(),"parallel_runs":runs},
+            "net_classes":[
+                {"id":power,"name":"Power","rules":{},"clearance_to":clearances},
+                {"id":high,"name":"High voltage","rules":{}}
+            ],
+            "scoped_rules":[{"id":rule_id,"name":"Spacing","kind":"clearance_nm","scope":{"net_classes":scope},
+                "value_nm":250_000,"priority":2,"enabled":{"live":true,"full":true}}]
+        })
+    };
+    // The changed fields, as `(section, field, before, after)`, after checking that the opposite
+    // comparison finds the same number of them.
+    let compare = |before: &Value, after: &Value| {
+        let mut session = Session::default();
+        let mut fields = |before: &Value, after: &Value| {
+            let reply = session.execute(DIFF, &json!({"before":before,"after":after})).unwrap();
+            let paired = reply["mapping"]["net_classes"].as_array().unwrap().iter().any(|entry| entry["by"] == "name");
+            assert!(paired, "{reply}");
+            let mut listed = Vec::new();
+            for entry in reply["entries"].as_array().unwrap() {
+                assert_eq!(entry["change"], "changed", "{reply}");
+                for field in entry["fields"].as_array().unwrap() {
+                    let section = entry["section"].as_str().unwrap().to_owned();
+                    listed.push((section, field["field"].as_str().unwrap().to_owned(), field["before"].clone(), field["after"].clone()));
+                }
+            }
+            listed
+        };
+        let found = fields(before, after);
+        assert_eq!(found.len(), fields(after, before).len(), "{found:?}");
+        found
+    };
+    let (old, new) = (high_before.as_str(), high_after.as_str());
+    let before = document(old, json!({old:400_000}), &[old], &[old]);
+    let field = format!("clearance_to.{old}");
+    let clearance = |from: Value, to: Value| ("net_classes".to_owned(), field.clone(), from, to);
+
+    // References that follow the class to its other ID are no difference.
+    let followed = compare(&before, &document(new, json!({new:400_000}), &[new], &[new]));
+    assert!(followed.is_empty(), "{followed:?}");
+
+    // Only the other document's ID: the reference to the class is gone, and an unlisted one is new.
+    let stale = document(new, json!({old:400_000}), &[new], &[new]);
+    assert_eq!(compare(&before, &stale), [clearance(json!(400_000), Value::Null), clearance(Value::Null, json!(400_000))]);
+    let found = compare(&before, &document(new, json!({new:400_000}), &[old], &[new]));
+    let run = &before["board"]["parallel_runs"][0];
+    let row = |from: &Value, to: &Value| ("board".to_owned(), "parallel_runs".to_owned(), from.clone(), to.clone());
+    assert_eq!(found, [row(run, &Value::Null), row(&Value::Null, run)]);
+    let scope = |ids: &[&str]| ("scoped_rules".to_owned(), "scope".to_owned(), json!({"net_classes":[old]}), json!({"net_classes":ids}));
+    assert_eq!(compare(&before, &document(new, json!({new:400_000}), &[new], &[old])), [scope(&[old])]);
+
+    // Both IDs: each reference is compared on its own, so a lower clearance is not hidden.
+    let both = document(new, json!({new:300_000,old:500_000}), &[new], &[new]);
+    assert_eq!(compare(&before, &both), [clearance(json!(400_000), json!(300_000)), clearance(Value::Null, json!(500_000))]);
+    let both = document(new, json!({new:400_000,old:200_000}), &[new], &[new]);
+    assert_eq!(compare(&before, &both), [clearance(Value::Null, json!(200_000))]);
+    let found = compare(&before, &document(new, json!({new:400_000}), &[new, old], &[new]));
+    assert_eq!(found, [row(&Value::Null, run)]);
+    assert_eq!(compare(&before, &document(new, json!({new:400_000}), &[new], &[new, old])), [scope(&[new, old])]);
+}

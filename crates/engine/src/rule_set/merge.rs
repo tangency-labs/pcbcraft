@@ -157,7 +157,7 @@ pub(super) fn board(mut record: Recorder, current: Option<&Settings>, file: &Boa
 }
 
 /// Whether both limits compare the same two classes, in either order, on the same layers.
-pub(super) fn same_pair(left: &ParallelRun, right: &ParallelRun) -> bool {
+fn same_pair(left: &ParallelRun, right: &ParallelRun) -> bool {
     let [first, second] = right.classes;
     left.layers == right.layers && (left.classes == right.classes || left.classes == [second, first])
 }

@@ -6,10 +6,7 @@
 //! name across both documents so exporting a board's rules, importing them into another board and
 //! exporting again produces an empty diff.
 
-use super::{
-    ClassRules, RuleSet, ScopedRule,
-    merge::{Section, same_pair},
-};
+use super::{ClassRules, RuleSet, ScopedRule, merge::Section};
 use crate::{
     board::rules::{Field, HOLE_FIELDS, MASK_FIELDS, ParallelRun},
     design_rules::Scope,
@@ -170,19 +167,64 @@ pub fn diff(before: &RuleSet, after: &RuleSet) -> RuleSetDiff {
     RuleSetDiff { mapping, entries, summary }
 }
 
+/// Canonical net-class reference: distinguishes a class paired across the two documents from any
+/// other ID. A class paired by name has a different ID in each document; the ID it has in one does
+/// not name it in the other.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ClassRef {
+    /// A paired class, by its ID in `before`.
+    Matched(Uuid),
+    /// An ID that is not a paired class in the document that uses it.
+    Unmatched(Uuid),
+}
+
+impl ClassRef {
+    /// The ID to show for this reference.
+    fn id(self) -> Uuid {
+        match self {
+            Self::Matched(id) | Self::Unmatched(id) => id,
+        }
+    }
+}
+
+/// The paired net classes. Within one document, different IDs always give different references.
+#[derive(Default)]
+struct ClassMap {
+    /// The `before` ID of each paired class, by its ID in `after`. No two share a `before` ID.
+    before_by_after: BTreeMap<Uuid, Uuid>,
+    /// The `before` IDs of the paired classes.
+    paired_before: BTreeSet<Uuid>,
+}
+
+impl ClassMap {
+    /// Pair two classes.
+    fn pair(&mut self, before: Uuid, after: Uuid) {
+        self.before_by_after.insert(after, before);
+        self.paired_before.insert(before);
+    }
+
+    /// The class that `id` names in `before`.
+    fn before_ref(&self, id: Uuid) -> ClassRef {
+        if self.paired_before.contains(&id) { ClassRef::Matched(id) } else { ClassRef::Unmatched(id) }
+    }
+
+    /// The class that `id` names in `after`.
+    fn after_ref(&self, id: Uuid) -> ClassRef {
+        self.before_by_after.get(&id).map_or(ClassRef::Unmatched(id), |&before| ClassRef::Matched(before))
+    }
+}
+
 /// Pair net classes by ID first, then by name when both documents have a unique unmatched class
-/// with that name. Returns the mapping entries and an injective `after_id -> before_id` map.
-fn match_classes(before: &[ClassRules], after: &[ClassRules]) -> (Vec<DiffMappingEntry>, BTreeMap<Uuid, Uuid>) {
+/// with that name. Returns the mapping entries and the paired classes.
+fn match_classes(before: &[ClassRules], after: &[ClassRules]) -> (Vec<DiffMappingEntry>, ClassMap) {
     let known: BTreeSet<Uuid> = before.iter().map(|class| class.id).collect();
     let by_id: BTreeSet<Uuid> = after.iter().map(|class| class.id).filter(|id| known.contains(id)).collect();
     let mut entries = Vec::with_capacity(after.len() + before.len());
-    let mut map = BTreeMap::new();
-    let mut matched_before = BTreeSet::new();
+    let mut map = ClassMap::default();
 
     for class in after {
         if by_id.contains(&class.id) {
-            map.insert(class.id, class.id);
-            matched_before.insert(class.id);
+            map.pair(class.id, class.id);
             entries.push(DiffMappingEntry { name: Some(class.name.clone()), before: Some(class.id), after: Some(class.id), by: DiffMappedBy::Id });
             continue;
         }
@@ -191,8 +233,7 @@ fn match_classes(before: &[ClassRules], after: &[ClassRules]) -> (Vec<DiffMappin
         let in_after = after.iter().filter(|other| other.name == class.name).count();
         match in_before.as_slice() {
             [only] if free == 1 && in_after == 1 => {
-                map.insert(class.id, only.id);
-                matched_before.insert(only.id);
+                map.pair(only.id, class.id);
                 entries.push(DiffMappingEntry {
                     name: Some(class.name.clone()),
                     before: Some(only.id),
@@ -207,7 +248,7 @@ fn match_classes(before: &[ClassRules], after: &[ClassRules]) -> (Vec<DiffMappin
     }
 
     for class in before {
-        if !matched_before.contains(&class.id) {
+        if !map.paired_before.contains(&class.id) {
             entries.push(DiffMappingEntry { name: Some(class.name.clone()), before: Some(class.id), after: None, by: DiffMappedBy::Removed });
         }
     }
@@ -235,11 +276,6 @@ fn match_rules(before: &[ScopedRule], after: &[ScopedRule]) -> Vec<DiffMappingEn
     entries
 }
 
-/// Map an `after` class ID into `before`'s ID space when paired, leaving unmatched IDs as-is.
-fn translate_class(class_map: &BTreeMap<Uuid, Uuid>, id: Uuid) -> Uuid {
-    class_map.get(&id).copied().unwrap_or(id)
-}
-
 /// Build a [`FieldDiff`] for an optional scalar field if the two sides differ.
 fn diff_optional<T: PartialEq + Serialize>(field: &str, before: Option<T>, after: Option<T>) -> Option<FieldDiff> {
     match (before, after) {
@@ -254,7 +290,7 @@ fn diff_optional<T: PartialEq + Serialize>(field: &str, before: Option<T>, after
 }
 
 /// Compare the optional `board` sections of the two documents.
-fn diff_board(before: &RuleSet, after: &RuleSet, class_map: &BTreeMap<Uuid, Uuid>) -> Option<DiffEntry> {
+fn diff_board(before: &RuleSet, after: &RuleSet, class_map: &ClassMap) -> Option<DiffEntry> {
     match (&before.board, &after.board) {
         (None, None) => None,
         (None, Some(after_board)) => Some(DiffEntry {
@@ -315,15 +351,23 @@ fn diff_board(before: &RuleSet, after: &RuleSet, class_map: &BTreeMap<Uuid, Uuid
 
 /// Compare parallel run limits, matching exact repeats first regardless of order and then pairing
 /// modified limits that address the same class pair and layers.
-fn diff_parallel_runs(before: &[ParallelRun], after: &[ParallelRun], class_map: &BTreeMap<Uuid, Uuid>, fields: &mut Vec<FieldDiff>) {
-    let translated_after: Vec<ParallelRun> =
-        after.iter().map(|run| ParallelRun { classes: run.classes.map(|class| class.map(|id| translate_class(class_map, id))), ..*run }).collect();
+fn diff_parallel_runs(before: &[ParallelRun], after: &[ParallelRun], class_map: &ClassMap, fields: &mut Vec<FieldDiff>) {
+    // The two classes of each limit, in an order that does not depend on how the document lists them.
+    let pair = |run: &ParallelRun, class_ref: &dyn Fn(Uuid) -> ClassRef| {
+        let mut classes = run.classes.map(|class| class.map(class_ref));
+        classes.sort_unstable();
+        classes
+    };
+    let before_pairs: Vec<_> = before.iter().map(|run| pair(run, &|id| class_map.before_ref(id))).collect();
+    let after_pairs: Vec<_> = after.iter().map(|run| pair(run, &|id| class_map.after_ref(id))).collect();
+    let same_pair = |bi: usize, ai: usize| before[bi].layers == after[ai].layers && before_pairs[bi] == after_pairs[ai];
+    let same_limit = |bi: usize, ai: usize| same_pair(bi, ai) && ParallelRun { classes: before[bi].classes, ..after[ai] } == before[bi];
     let mut used_before = vec![false; before.len()];
     let mut used_after = vec![false; after.len()];
 
-    for (bi, b_run) in before.iter().enumerate() {
-        if let Some((ai, _)) = translated_after.iter().enumerate().find(|(ai, a_run)| !used_after[*ai] && a_run.repeats(b_run)) {
-            used_before[bi] = true;
+    for (bi, used) in used_before.iter_mut().enumerate() {
+        if let Some(ai) = (0..after.len()).find(|&ai| !used_after[ai] && same_limit(bi, ai)) {
+            *used = true;
             used_after[ai] = true;
         }
     }
@@ -331,7 +375,7 @@ fn diff_parallel_runs(before: &[ParallelRun], after: &[ParallelRun], class_map: 
         if used_before[bi] {
             continue;
         }
-        if let Some((ai, _)) = translated_after.iter().enumerate().find(|(ai, a_run)| !used_after[*ai] && same_pair(b_run, a_run)) {
+        if let Some(ai) = (0..after.len()).find(|&ai| !used_after[ai] && same_pair(bi, ai)) {
             used_before[bi] = true;
             used_after[ai] = true;
             fields.push(FieldDiff { field: "parallel_runs".to_owned(), change: DiffChange::Changed, before: json!(b_run), after: json!(after[ai]) });
@@ -351,14 +395,11 @@ fn diff_parallel_runs(before: &[ParallelRun], after: &[ParallelRun], class_map: 
 
 /// Compare all net classes across the two documents, emitting at most one entry per class in
 /// ascending canonical ID order.
-fn diff_classes(before: &[ClassRules], after: &[ClassRules], class_map: &BTreeMap<Uuid, Uuid>) -> Vec<DiffEntry> {
-    let mut after_by_canonical: BTreeMap<Uuid, &ClassRules> = BTreeMap::new();
-    for class in after {
-        after_by_canonical.insert(translate_class(class_map, class.id), class);
-    }
+fn diff_classes(before: &[ClassRules], after: &[ClassRules], class_map: &ClassMap) -> Vec<DiffEntry> {
+    let mut after_by_ref: BTreeMap<ClassRef, &ClassRules> = after.iter().map(|class| (class_map.after_ref(class.id), class)).collect();
     let mut entries = Vec::new();
     for b_class in before {
-        match after_by_canonical.remove(&b_class.id) {
+        match after_by_ref.remove(&class_map.before_ref(b_class.id)) {
             Some(a_class) => {
                 if let Some(entry) = diff_class(b_class, a_class, class_map) {
                     entries.push(entry);
@@ -375,7 +416,7 @@ fn diff_classes(before: &[ClassRules], after: &[ClassRules], class_map: &BTreeMa
             }),
         }
     }
-    for a_class in after_by_canonical.into_values() {
+    for a_class in after_by_ref.into_values() {
         entries.push(DiffEntry {
             section: Section::NetClasses,
             name: Some(a_class.name.clone()),
@@ -391,7 +432,7 @@ fn diff_classes(before: &[ClassRules], after: &[ClassRules], class_map: &BTreeMa
 }
 
 /// Compare two matched net classes field by field.
-fn diff_class(before: &ClassRules, after: &ClassRules, class_map: &BTreeMap<Uuid, Uuid>) -> Option<DiffEntry> {
+fn diff_class(before: &ClassRules, after: &ClassRules, class_map: &ClassMap) -> Option<DiffEntry> {
     let mut fields = Vec::new();
     if before.name != after.name {
         fields.push(FieldDiff { field: "name".to_owned(), change: DiffChange::Changed, before: json!(before.name), after: json!(after.name) });
@@ -402,16 +443,12 @@ fn diff_class(before: &ClassRules, after: &ClassRules, class_map: &BTreeMap<Uuid
             fields.push(diff);
         }
     }
-    let mut after_clearances: BTreeMap<Uuid, i64> = BTreeMap::new();
-    for (&other, &value) in &after.clearance_to {
-        let canonical = translate_class(class_map, other);
-        let entry = after_clearances.entry(canonical).or_insert(value);
-        *entry = value.max(*entry);
-    }
-    let others: BTreeSet<Uuid> = before.clearance_to.keys().chain(after_clearances.keys()).copied().collect();
+    let before_clearances: BTreeMap<ClassRef, i64> = before.clearance_to.iter().map(|(&id, &value)| (class_map.before_ref(id), value)).collect();
+    let after_clearances: BTreeMap<ClassRef, i64> = after.clearance_to.iter().map(|(&id, &value)| (class_map.after_ref(id), value)).collect();
+    let others: BTreeSet<ClassRef> = before_clearances.keys().chain(after_clearances.keys()).copied().collect();
     for other in others {
-        let (b, a) = (before.clearance_to.get(&other).copied(), after_clearances.get(&other).copied());
-        if let Some(diff) = diff_optional(&format!("clearance_to.{other}"), b, a) {
+        let (b, a) = (before_clearances.get(&other).copied(), after_clearances.get(&other).copied());
+        if let Some(diff) = diff_optional(&format!("clearance_to.{}", other.id()), b, a) {
             fields.push(diff);
         }
     }
@@ -440,13 +477,7 @@ fn diff_class(before: &ClassRules, after: &ClassRules, class_map: &BTreeMap<Uuid
 
 /// Compare all scoped design rules across the two documents, emitting at most one entry per rule
 /// in ascending ID order.
-fn diff_scoped_rules(
-    before: &[ScopedRule],
-    after: &[ScopedRule],
-    before_board: Uuid,
-    after_board: Uuid,
-    class_map: &BTreeMap<Uuid, Uuid>,
-) -> Vec<DiffEntry> {
+fn diff_scoped_rules(before: &[ScopedRule], after: &[ScopedRule], before_board: Uuid, after_board: Uuid, class_map: &ClassMap) -> Vec<DiffEntry> {
     let mut after_by_id: BTreeMap<Uuid, &ScopedRule> = after.iter().map(|rule| (rule.id, rule)).collect();
     let mut entries = Vec::new();
     for b_rule in before {
@@ -495,21 +526,15 @@ fn canonical_boards(boards: Option<&[Uuid]>, source_board: Uuid) -> Option<BTree
     boards.map(|ids| ids.iter().map(|&id| if id == source_board { BoardRef::Source } else { BoardRef::Other(id) }).collect())
 }
 
-fn same_scope(before: &Scope, after: &Scope, before_board: Uuid, after_board: Uuid, class_map: &BTreeMap<Uuid, Uuid>) -> bool {
+fn same_scope(before: &Scope, after: &Scope, before_board: Uuid, after_board: Uuid, class_map: &ClassMap) -> bool {
     let boards_match = canonical_boards(before.boards.as_deref(), before_board) == canonical_boards(after.boards.as_deref(), after_board);
-    let before_classes = before.net_classes.as_deref().map(|ids| ids.iter().copied().collect::<BTreeSet<_>>());
-    let after_classes = after.net_classes.as_deref().map(|ids| ids.iter().map(|&id| translate_class(class_map, id)).collect::<BTreeSet<_>>());
+    let before_classes = before.net_classes.as_deref().map(|ids| ids.iter().map(|&id| class_map.before_ref(id)).collect::<BTreeSet<_>>());
+    let after_classes = after.net_classes.as_deref().map(|ids| ids.iter().map(|&id| class_map.after_ref(id)).collect::<BTreeSet<_>>());
     boards_match && before_classes == after_classes && before.nets == after.nets
 }
 
 /// Compare two matched scoped design rules field by field.
-fn diff_scoped_rule(
-    before: &ScopedRule,
-    after: &ScopedRule,
-    before_board: Uuid,
-    after_board: Uuid,
-    class_map: &BTreeMap<Uuid, Uuid>,
-) -> Option<DiffEntry> {
+fn diff_scoped_rule(before: &ScopedRule, after: &ScopedRule, before_board: Uuid, after_board: Uuid, class_map: &ClassMap) -> Option<DiffEntry> {
     let mut fields = Vec::new();
     if before.name != after.name {
         fields.push(FieldDiff { field: "name".to_owned(), change: DiffChange::Changed, before: json!(before.name), after: json!(after.name) });
