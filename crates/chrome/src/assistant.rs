@@ -38,7 +38,8 @@ pub enum Status {
     Ready,
     /// A task is running, for this long so far.
     Working(std::time::Duration),
-    Waiting,
+    /// An approval is outstanding; a task still running behind it has run for this long.
+    Waiting(Option<std::time::Duration>),
     Stopping,
     SignIn,
     Failed,
@@ -48,16 +49,20 @@ impl Status {
     /// Use the same label and tone in expanded and minimized views.
     fn badge(self, ui: &mut Ui) {
         use solidcraft_ui_kit::AssistantTone as Tone;
-        let working;
+        let timed;
         let (label, tone) = match self {
             Self::Disconnected => ("Not connected", Tone::Neutral),
             Self::Connecting => ("Connecting…", Tone::Working),
             Self::Ready => ("Ready", Tone::Success),
             Self::Working(elapsed) => {
-                working = format!("Working… {}", elapsed_label(elapsed));
-                (working.as_str(), Tone::Working)
+                timed = format!("Working… {}", elapsed_label(elapsed));
+                (timed.as_str(), Tone::Working)
             }
-            Self::Waiting => ("Needs approval", Tone::Warning),
+            Self::Waiting(Some(elapsed)) => {
+                timed = format!("Needs approval · {}", elapsed_label(elapsed));
+                (timed.as_str(), Tone::Warning)
+            }
+            Self::Waiting(None) => ("Needs approval", Tone::Warning),
             Self::Stopping => ("Stopping…", Tone::Neutral),
             Self::SignIn => ("Sign-in required", Tone::Warning),
             Self::Failed => ("Connection failed", Tone::Error),
@@ -91,8 +96,12 @@ pub fn toolbar(ui: &mut Ui, active: bool, status: Status, shortcut: &str) -> boo
         Status::Working(_) | Status::Connecting => {
             egui::Spinner::new().color(t.accent).paint_at(ui, Rect::from_center_size(mark, vec2(t.space_12, t.space_12)));
         }
-        Status::Ready | Status::Waiting => {
-            ui.painter().circle_filled(mark, t.space_3, if status == Status::Waiting { solidcraft_theme::Tokens::get().warning } else { t.accent });
+        Status::Ready | Status::Waiting(_) => {
+            ui.painter().circle_filled(
+                mark,
+                t.space_3,
+                if matches!(status, Status::Waiting(_)) { solidcraft_theme::Tokens::get().warning } else { t.accent },
+            );
         }
         _ => {}
     }

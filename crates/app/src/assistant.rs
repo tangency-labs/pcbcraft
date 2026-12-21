@@ -716,10 +716,11 @@ impl Assistant {
         }
     }
 
-    /// Show outstanding approvals and pending cancellation ahead of ordinary activity.
+    /// Show outstanding approvals and pending cancellation ahead of ordinary activity. An approval
+    /// keeps the time of the task still running behind it.
     fn connection_status(&self) -> chrome::Status {
         if !self.chat.approvals.is_empty() {
-            return chrome::Status::Waiting;
+            return chrome::Status::Waiting(self.chat.elapsed());
         }
         match self.chat.state {
             State::Disconnected => chrome::Status::Disconnected,
@@ -1511,6 +1512,31 @@ mod chat_tests {
         click(&mut h, "Expand Assistant");
         h.get_by_label_contains("Working… 1m ");
         assert!(h.state().assistant.chat.elapsed().is_some_and(|elapsed| elapsed >= Duration::from_secs(75)));
+        Ok(())
+    }
+
+    /// An approval asked for mid-task keeps the task's time on the minimized strip; once the
+    /// task has ended, a remaining approval shows no time.
+    #[test]
+    fn a_waiting_approval_keeps_the_running_task_time() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        h.state_mut().assistant.chat.task_started = Instant::now().checked_sub(Duration::from_secs(75));
+        click(&mut h, "Minimize Assistant");
+        push(
+            &script,
+            Event::Permission {
+                key: 9,
+                title: "Read agent notes".to_owned(),
+                kind: Some("read".to_owned()),
+                options: vec![option("yes", "allow_once"), option("no", "reject_once")],
+            },
+        );
+        h.run_steps(4);
+        h.get_by_label_contains("Needs approval · 1m ");
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        h.run_steps(4);
+        h.get_by_label("Needs approval");
         Ok(())
     }
 

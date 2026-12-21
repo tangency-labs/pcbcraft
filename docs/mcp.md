@@ -81,7 +81,8 @@ Open **Assistant** from the chat icon next to Preferences or press
 drag the inside edge to resize, or use **Pop out Assistant** to move the chat
 into its own window. **Dock Assistant** returns it to the workspace. The minimized strip shows
 when the agent is working or waiting for your approval.
-While a task runs, the status counts its time in the panel and on the minimized strip. When the
+While a task runs, the status counts its time in the panel and on the minimized strip, also while
+it waits for your approval. When the
 task completes, is stopped or fails, the conversation keeps how long it ran.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
