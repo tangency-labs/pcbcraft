@@ -1,5 +1,5 @@
 //! Numeric dimension edits for closed outline drawings: an edge length, the shape's width or
-//! height, or one corner position.
+//! height, or one corner position. A drawing with arcs takes only a width or height, see `stretch`.
 //!
 //! Each edit keeps the vertex count and order, so edge and corner indices stay stable. It
 //! validates the whole candidate before changing anything, returns the exact geometry under
@@ -7,7 +7,7 @@
 //! themselves are not stored: the accepted vertices are the saved result.
 
 use super::{
-    Drawing, Drawings,
+    Drawing, DrawingArc, Drawings,
     corners::{collect_other_outlines, offset_along_edge, point_in_polygon, resolve_candidate_profile, segments_intersect, to_outline_path},
 };
 use crate::{
@@ -136,6 +136,9 @@ pub struct OutlineDimensionPlan {
     pub before: Vec<Point>,
     /// Vertices after the edit; same count and order as `before`.
     pub after: Vec<Point>,
+    /// The arc edges after the edit, each with its radius unchanged. Empty for straight outlines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arcs: Vec<DrawingArc>,
 }
 
 impl BoardView<'_> {
@@ -343,9 +346,29 @@ pub(crate) fn plan_outline_dimension(
         return Err(CommandError::InvalidParams(format!("Text drawing {drawing_id} has no outline dimensions.")));
     }
     if !drawing.arcs.is_empty() {
-        return Err(CommandError::InvalidParams(format!(
-            "Outline drawing {drawing_id} has arc edges; outline dimensions support only straight edges."
-        )));
+        let (axis, size_nm, anchor) = match edit {
+            DimensionEdit::Width { size_nm, anchor } => (0, size_nm, anchor),
+            DimensionEdit::Height { size_nm, anchor } => (1, size_nm, anchor),
+            DimensionEdit::EdgeLength { .. } | DimensionEdit::Corner { .. } => {
+                return Err(CommandError::InvalidParams(format!(
+                    "Outline drawing {drawing_id} has arc edges; only its width and height can be set."
+                )));
+            }
+        };
+        let next = view.preview_outline_size(drawing_id, axis, size_nm, anchor)?;
+        let moved = (0..next.points.len()).filter(|&i| drawing.points[i] != next.points[i]).collect();
+        let plan = OutlineDimensionPlan {
+            drawing: drawing_id,
+            dimension: edit.kind(),
+            value_nm: Some(size_nm),
+            moved,
+            before: drawing.points.clone(),
+            after: next.points.clone(),
+            arcs: next.arcs.clone(),
+        };
+        data.items[index] = next;
+        data.validate(project).map_err(CommandError::InvalidParams)?;
+        return Ok((plan, data));
     }
     if !drawing.closed || drawing.points.len() < 3 {
         return Err(CommandError::InvalidParams(format!(
@@ -355,7 +378,7 @@ pub(crate) fn plan_outline_dimension(
     let before = drawing.points.clone();
     let (after, value_nm) = compute(&before, edit)?;
     let moved: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
-    let plan = OutlineDimensionPlan { drawing: drawing_id, dimension: edit.kind(), value_nm, moved, before, after };
+    let plan = OutlineDimensionPlan { drawing: drawing_id, dimension: edit.kind(), value_nm, moved, before, after, arcs: Vec::new() };
     if plan.moved.is_empty() {
         return Ok((plan, data));
     }
@@ -481,7 +504,7 @@ impl Session {
             board.drawings = Some(data);
             self.change(next)?;
         }
-        Ok(json!({
+        let mut result = json!({
             "revision": self.revision,
             "outline_dimension": {
                 "drawing": plan.drawing,
@@ -493,7 +516,11 @@ impl Session {
                 "before": plan.before,
                 "after": plan.after
             }
-        }))
+        });
+        if !plan.arcs.is_empty() {
+            result["outline_dimension"]["arcs"] = json!(plan.arcs);
+        }
+        Ok(result)
     }
 }
 

@@ -120,6 +120,7 @@ pub(super) fn import<'a>(
                         drill_nm: *drill_nm,
                         net_assignment: None,
                         protection: None,
+                        span: None,
                         test_points: Default::default(),
                         stitch_group: None,
                     };

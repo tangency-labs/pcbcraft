@@ -104,6 +104,26 @@ fn a_looser_limit_needs_the_option() {
     }
 }
 
+/// When the file switches one check of a design rule off and the other on, both are on afterwards,
+/// and the preview says so on both lines.
+#[test]
+fn a_kept_check_is_shown_with_the_one_the_file_adds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = project(None);
+    let definition = json!({"name":"Gap","kind":"clearance_nm","scope":{},"value_nm":300_000,"priority":1,"enabled":{"live":false,"full":true}});
+    session.apply("rules.create", &json!({"definition":definition,"expected_revision":session.revision()})).unwrap();
+    save(&session, &dir.path().join("target.pc"));
+    assert!(run(dir.path(), &["rules", "export", "target.pc", "rules.json"]).status.success());
+    let mut set: Value = serde_json::from_slice(&fs::read(dir.path().join("rules.json")).unwrap()).unwrap();
+    set["scoped_rules"][0]["enabled"] = json!({"live":true,"full":false});
+    fs::write(dir.path().join("rules.json"), set.to_string()).unwrap();
+    let preview = run(dir.path(), &["rules", "preview", "target.pc", "rules.json"]);
+    assert!(preview.status.success(), "{}", text(&preview.stderr));
+    let change = r#"design rule "Gap", enabled: {"full":true,"live":false} -> {"full":true,"live":true}"#;
+    let expected = format!("changed: {change}\nkept: {change} (The file switches off a check of this rule.)\n");
+    assert_eq!(text(&preview.stdout), expected);
+}
+
 /// A board on the built-in defaults takes the file's limits, and the looser ones are called out.
 #[test]
 fn limits_looser_than_the_defaults_are_listed() {
