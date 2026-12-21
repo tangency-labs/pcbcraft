@@ -514,6 +514,22 @@ pub(super) fn refuse_duplicate_references_with<'a>(
     )))
 }
 
+/// The parts of `project` that `keep` accepts, in natural reference order (the BOM's order), with
+/// the component ordinal breaking ties between equal references.
+pub(super) fn board_parts<'a>(project: &'a Project, keep: impl Fn(&PartInstance) -> bool) -> Vec<&'a PartInstance> {
+    let mut parts: Vec<_> = project.components.values().filter(|part| keep(part)).collect();
+    parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+    parts
+}
+
+/// Whether an assembly output can list `part`: it is on the board ([`Tables`] lists it) and it
+/// belongs in the BOM or in the placement file. A variant's population choice changes nothing
+/// for any other part, so power symbols, which start excluded from all three, are left out.
+pub(super) fn in_assembly_outputs(part: &PartInstance) -> bool {
+    let attributes = &part.metadata.attributes;
+    !attributes.exclude_from_board && (!attributes.exclude_from_bom || !attributes.exclude_from_position_files)
+}
+
 /// One BOM part: its row cells after the reference, and how it is populated.
 struct Part<'s> {
     part: &'s PartInstance,
@@ -583,8 +599,7 @@ impl<'a> Tables<'a> {
     /// the table budget.
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let duplicated = duplicated_references(project);
-        let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
-        parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+        let parts = board_parts(project, |part| !part.metadata.attributes.exclude_from_board);
         let parts = parts
             .into_iter()
             .map(|part| variant.map_or(Ok(Cow::Borrowed(part)), |variant| variant.effective(part)))
