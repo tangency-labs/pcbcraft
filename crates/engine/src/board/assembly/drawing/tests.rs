@@ -1013,18 +1013,92 @@ fn the_drawing_prints_the_origin_it_records() {
     assert_eq!(bytes, at_board_zero.bytes);
 }
 
-/// An origin outside the board is still on the page: the fit includes it.
+/// A distant origin never shrinks the board: nearby same-side references stay legibly separated,
+/// and each page marks the off-page datum with an outward direction arrow on the drawing boundary
+/// plus its exact coordinates, mirrored on the bottom page.
 #[test]
 fn a_far_origin_stays_on_the_page() {
-    let (s, _) = fixture();
-    let far = OriginRecord::new(crate::board::origin::OriginKind::PlacementOrigin, Point { x_nm: 200_000_000, y_nm: -100_000_000 });
-    let drawing = view(&s).assembly_drawing_with_origin(None, None, far).unwrap();
-    let objects = objects(&drawing.bytes);
-    for page in kids(&objects) {
-        let (cross, _) = pdf_paths(&objects, page).pop().unwrap();
-        let centre = cross[2];
-        assert!((MARGIN - 1e-6..=PAPER[0] - MARGIN + 1e-6).contains(&centre[0]), "{centre:?}");
-        assert!((MARGIN - 1e-6..=PAPER[1] - MARGIN - TITLE_BAND + 1e-6).contains(&centre[1]), "{centre:?}");
+    let (mut s, _) = bare_board();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::BoardOutline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm": x, "y_nm": y});
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer": outline_layer, "points": [p(0, 0), p(10_000_000, 0), p(10_000_000, 10_000_000), p(0, 10_000_000)], "closed": true, "stroke_nm": 150_000}),
+    );
+    add_resistor(&mut s, 0, Point { x_nm: 4_000_000, y_nm: 5_000_000 }, "front");
+    add_resistor(&mut s, 10_000_000, Point { x_nm: 6_000_000, y_nm: 5_000_000 }, "front");
+    add_resistor(&mut s, 20_000_000, Point { x_nm: 5_000_000, y_nm: 5_000_000 }, "back");
+
+    let near = view(&s).assembly_drawing_with_origin(None, None, OriginRecord::board_origin()).unwrap();
+    let far = OriginRecord::new(crate::board::origin::OriginKind::PlacementOrigin, Point { x_nm: 0, y_nm: 980_000_000 });
+    let remote = view(&s).assembly_drawing_with_origin(None, None, far).unwrap();
+    assert_eq!(remote.origin, far.with_bottom(BottomSide::ViewedFromBottom));
+    assert_eq!(remote.bytes, view(&s).assembly_drawing_with_origin(None, None, far).unwrap().bytes, "deterministic bytes");
+
+    let near_objects = objects(&near.bytes);
+    let remote_objects = objects(&remote.bytes);
+    let near_pages = kids(&near_objects);
+    let remote_pages = kids(&remote_objects);
+    assert_eq!(remote_pages.len(), 2);
+
+    let outline_size = |objs: &[&str], page: usize| {
+        let (path, closed) = &pdf_paths(objs, page)[0];
+        assert!(*closed);
+        let width = path.iter().map(|p| p[0]).fold(f64::MIN, f64::max) - path.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
+        let height = path.iter().map(|p| p[1]).fold(f64::MIN, f64::max) - path.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+        [width, height]
+    };
+    let near_size = outline_size(&near_objects, near_pages[0]);
+    let remote_size = outline_size(&remote_objects, remote_pages[0]);
+    assert!(
+        (remote_size[0] - near_size[0]).abs() < 1e-3 && (remote_size[1] - near_size[1]).abs() < 1e-3,
+        "remote origin must not shrink the board: near={near_size:?}, remote={remote_size:?}"
+    );
+
+    let find_text = |objs: &[&str], page: usize, label: &str| {
+        text_runs(objs, page).into_iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("{label} missing")).1
+    };
+    let near_r1 = find_text(&near_objects, near_pages[0], "R1");
+    let near_r2 = find_text(&near_objects, near_pages[0], "R2");
+    let remote_r1 = find_text(&remote_objects, remote_pages[0], "R1");
+    let remote_r2 = find_text(&remote_objects, remote_pages[0], "R2");
+    let near_gap = (near_r2[4] - near_r1[4]).abs();
+    let remote_gap = (remote_r2[4] - remote_r1[4]).abs();
+    assert!((remote_gap - near_gap).abs() < 1e-3, "reference spacing must match on-page fit: near={near_gap}, remote={remote_gap}");
+    assert!(remote_gap > 40., "2 mm same-baseline references must stay legibly separated, got {remote_gap} pt");
+
+    let legend = "Origin: placement_origin (0.000000 mm, 980.000000 mm)";
+    let callout = "Origin off-page: placement_origin (0.000000 mm, 980.000000 mm)";
+    let mut horiz_dirs = Vec::new();
+    for page in remote_pages {
+        let texts: Vec<_> = text_runs(&remote_objects, page).into_iter().map(|(text, _)| text).collect();
+        assert!(texts.iter().any(|text| text == legend), "{legend} in {texts:?}");
+        assert!(texts.iter().any(|text| text == callout), "{callout} in {texts:?}");
+        let (arrow, closed) = pdf_paths(&remote_objects, page).pop().unwrap();
+        assert!(!closed && arrow.len() == 5, "off-page datum arrow: {arrow:?}");
+        let [edge, tip] = [arrow[0], arrow[1]];
+        assert!((MARGIN - 1e-6..=PAPER[0] - MARGIN + 1e-6).contains(&edge[0]), "edge x: {edge:?}");
+        assert!((MARGIN - 1e-6..=PAPER[1] - MARGIN - TITLE_BAND + 1e-6).contains(&edge[1]), "edge y: {edge:?}");
+        assert!((0.0..=PAPER[0]).contains(&tip[0]) && (0.0..=PAPER[1]).contains(&tip[1]), "tip inside page: {tip:?}");
+        assert!(tip[1] < edge[1], "origin at Y=980 mm lies below the 0..10 mm board: {arrow:?}");
+        horiz_dirs.push(tip[0] - edge[0]);
+    }
+    assert!(horiz_dirs[0] < 0. && horiz_dirs[1] > 0., "bottom page mirrors horizontal datum direction: {horiz_dirs:?}");
+
+    // Also verify a top/side off-page datum (board far from origin in upper-right/upper-left).
+    let (s_fix, _) = fixture();
+    let upper = OriginRecord::new(crate::board::origin::OriginKind::PlacementOrigin, Point { x_nm: 200_000_000, y_nm: -100_000_000 });
+    let upper_drawing = view(&s_fix).assembly_drawing_with_origin(None, None, upper).unwrap();
+    let upper_objects = objects(&upper_drawing.bytes);
+    for page in kids(&upper_objects) {
+        let texts: Vec<_> = text_runs(&upper_objects, page).into_iter().map(|(text, _)| text).collect();
+        assert!(texts.iter().any(|text| text == "Origin off-page: placement_origin (200.000000 mm, -100.000000 mm)"), "{texts:?}");
+        let (arrow, closed) = pdf_paths(&upper_objects, page).pop().unwrap();
+        assert!(!closed && arrow.len() == 5);
+        for pt in arrow {
+            assert!((0.0..=PAPER[0]).contains(&pt[0]) && (0.0..=PAPER[1] - MARGIN - TITLE_LINE - TITLE / 2.).contains(&pt[1]), "clear of title: {pt:?}");
+        }
     }
 }
 

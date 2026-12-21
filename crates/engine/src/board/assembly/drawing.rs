@@ -74,8 +74,14 @@ const MIN_TEXT: f64 = 4.;
 /// Half the arm length of the printed origin datum cross, in points.
 const DATUM: f64 = 6.;
 const DATUM_WIDTH: f64 = 0.75;
+/// Length, arrowhead depth and arrowhead half-width of an off-page datum direction arrow, in points.
+const DATUM_ARROW: f64 = 8.;
+const DATUM_HEAD: f64 = 3.5;
+const DATUM_WING: f64 = 2.5;
 /// Text height of the origin legend in the title band.
 const LEGEND: f64 = 8.;
+/// Text height of an off-page datum coordinate callout in the page margin.
+const OFF_PAGE_TEXT: f64 = 7.;
 
 /// One generated assembly drawing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,7 +90,7 @@ pub struct AssemblyDrawing {
     pub name: String,
     /// The sides drawn, one page each, in page order.
     pub sides: Vec<Side>,
-    /// The coordinate origin the drawing prints (datum cross and legend) and records.
+    /// The coordinate origin the drawing prints (datum cross or off-page marker, and legend) and records.
     pub origin: OriginRecord,
     /// The PDF document.
     pub bytes: Vec<u8>,
@@ -320,10 +326,11 @@ impl BoardView<'_> {
         self.assembly_drawing_with_origin(notes_layer, variant, origin)
     }
 
-    /// Draw this board's assembly drawing as one PDF made from `origin`: every page prints a datum
-    /// cross at its point and a legend naming its kind and board coordinates, and the page fit
-    /// includes the point. Only the kind and point are inputs; the renderer supplies the PDF's
-    /// metric, Y-up and bottom-view conventions.
+    /// Draw this board's assembly drawing as one PDF made from `origin`: the page fits the board,
+    /// notes, parts and labels first, then prints a datum cross at `origin.at` when it falls inside
+    /// the drawing area or an off-page direction arrow and coordinate callout on the drawing boundary
+    /// when it lies outside, plus a legend naming its kind and board coordinates. Only the kind and
+    /// point are inputs; the renderer supplies the PDF's metric, Y-up and bottom-view conventions.
     pub fn assembly_drawing_with_origin(
         self,
         notes_layer: Option<Uuid>,
@@ -369,7 +376,6 @@ impl BoardView<'_> {
             .chain(parts.iter().flat_map(|part| part.outlines.iter().map(|(points, _)| points)))
             .flatten()
             .copied()
-            .chain([origin.at])
             .collect();
         // A cross can reach past its part's outlines, so the page fits it too.
         fixed.extend(parts.iter().filter_map(Part::cross).flat_map(|lines| lines.into_iter().flatten()));
@@ -438,11 +444,7 @@ impl BoardView<'_> {
                     page.text(at, height, angle, TextAlign::Middle, &label.text).map_err(pdf)?;
                 }
             }
-            // The datum cross as one stroke through its centre: left to right, back to the
-            // centre, then up and down.
-            let [x, y] = frame.map(origin.at, mirrored);
-            let cross = [[x - DATUM, y], [x + DATUM, y], [x, y], [x, y + DATUM], [x, y - DATUM]];
-            page.path(cross, DATUM_WIDTH, false, Fill::None);
+            draw_datum(&mut page, &frame, origin, mirrored).map_err(pdf)?;
             document.add_page(page);
             sides.push(side);
             titles.push(title);
@@ -452,6 +454,75 @@ impl BoardView<'_> {
         let build = variant.map_or_else(String::new, |variant| format!("-{}", file_part(&variant.name)));
         Ok(AssemblyDrawing { name: format!("{}-Assembly_Drawing{build}.pdf", file_part(name)), sides, origin, bytes })
     }
+}
+
+/// Draw the origin datum: a cross at its mapped point when it falls inside the drawing area, or
+/// an outward direction arrow on the drawing boundary with the origin's exact coordinates when
+/// it lies off-page so a remote datum never shrinks the board.
+fn draw_datum(page: &mut Page, frame: &Frame, origin: OriginRecord, mirrored: bool) -> Result<(), PdfError> {
+    let [left, right] = [MARGIN, PAPER[0] - MARGIN];
+    let [bottom, top] = [MARGIN, PAPER[1] - MARGIN - TITLE_BAND];
+    let datum = frame.map(origin.at, mirrored);
+    let eps = 1e-6;
+    if (left - eps..=right + eps).contains(&datum[0]) && (bottom - eps..=top + eps).contains(&datum[1]) {
+        // The datum cross as one stroke through its centre: left to right, back to the
+        // centre, then up and down.
+        let [x, y] = datum;
+        let cross = [[x - DATUM, y], [x + DATUM, y], [x, y], [x, y + DATUM], [x, y - DATUM]];
+        page.path(cross, DATUM_WIDTH, false, Fill::None);
+        return Ok(());
+    }
+    let center = [(left + right) / 2., (bottom + top) / 2.];
+    let [dx, dy] = [datum[0] - center[0], datum[1] - center[1]];
+    let [half_w, half_h] = [(right - left) / 2., (top - bottom) / 2.];
+    let tx = if dx.abs() > 1e-9 { half_w / dx.abs() } else { f64::INFINITY };
+    let ty = if dy.abs() > 1e-9 { half_h / dy.abs() } else { f64::INFINITY };
+    let t = tx.min(ty);
+    let edge = [center[0] + dx * t, center[1] + dy * t];
+    let len = dx.hypot(dy);
+    let [ux, uy] = [dx / len, dy / len];
+    let [px, py] = [-uy, ux];
+    let tip = [edge[0] + ux * DATUM_ARROW, edge[1] + uy * DATUM_ARROW];
+    let base = [tip[0] - ux * DATUM_HEAD, tip[1] - uy * DATUM_HEAD];
+    let arrow = [edge, tip, [base[0] + px * DATUM_WING, base[1] + py * DATUM_WING], tip, [base[0] - px * DATUM_WING, base[1] - py * DATUM_WING]];
+    page.path(arrow, DATUM_WIDTH, false, Fill::None);
+
+    let callout = format!("Origin off-page: {}", origin.describe());
+    let mut size = OFF_PAGE_TEXT;
+    let width = page.text_width(size, &callout)?;
+    if ty <= tx {
+        let span = right - left;
+        if dy < 0. {
+            if width > span {
+                size *= span / width;
+            }
+            let half = (page.text_width(size, &callout)? / 2.).min(span / 2.);
+            let x = edge[0].clamp(left + half, right - half);
+            page.text([x, 14.], size, 0., TextAlign::Middle, &callout)?;
+        } else {
+            let (at_x, align, room) = if edge[0] <= center[0] {
+                let start = edge[0].max(tip[0]) + 6.;
+                (start, TextAlign::Start, (right - start).max(1.))
+            } else {
+                let end = edge[0].min(tip[0]) - 6.;
+                (end, TextAlign::End, (end - left).max(1.))
+            };
+            if width > room {
+                size *= room / width;
+            }
+            page.text([at_x, top + 4.5], size, 0., align, &callout)?;
+        }
+    } else {
+        let span = top - bottom;
+        if width > span {
+            size *= span / width;
+        }
+        let half = (page.text_width(size, &callout)? / 2.).min(span / 2.);
+        let y = edge[1].clamp(bottom + half, top - half);
+        let x = if dx < 0. { 14. } else { PAPER[0] - 14. };
+        page.text([x, y], size, std::f64::consts::FRAC_PI_2, TextAlign::Middle, &callout)?;
+    }
+    Ok(())
 }
 
 impl Session {

@@ -43,8 +43,10 @@ without parts has no page. Each page has a bookmark and carries:
   rotation and size. A placement without a pinned footprint definition prints it
   at the footprint origin along the part's rotation, 1 mm high. Text is never printed smaller than 4 pt;
 - with `notes_layer`, every drawing on that User layer, as assembly notes;
-- the coordinate origin: a datum cross centred on its point and, at the right of
-  the title line, a legend with its kind and board coordinates, such as
+- the coordinate origin: a datum cross centred on its point when it lies inside the
+  drawing area, or an outward direction arrow on the drawing boundary with an
+  `Origin off-page: ...` coordinate callout when it lies outside, plus a legend at
+  the right of the title line with its kind and board coordinates, such as
   `Origin: placement_origin (-5.000000 mm, 35.000000 mm)`. Drawings made from
   different origins therefore differ, and the origin `pcb.check_output_origins`
   compares is the one printed.
@@ -54,9 +56,9 @@ without parts has no page. Each page has a bookmark and carries:
 
 The bottom page is the view from below: it is mirrored left to right, and its title
 says **Bottom side, viewed from below (mirrored)**. Reference designators on it still
-read normally. Both pages use the same scale, fitted to the paper with every
-reference designator and the origin on it, so an origin far from the board makes
-the board print smaller.
+read normally. Both pages use the same scale, fitted to the board, notes, parts and
+reference designators first, so a distant origin marks its direction and exact
+coordinates at the margin without shrinking the board.
 
 Ink is black on white with fixed line weights. The editor theme, layer visibility,
 selection and view do not change the document, and the same board gives the same bytes.

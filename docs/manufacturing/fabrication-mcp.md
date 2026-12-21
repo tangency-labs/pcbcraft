@@ -384,8 +384,8 @@ of that point is necessary: `units` (`mm`, `in` or `ten_thousandth_inch`) descri
 `at`. Normalize distances to nm (1 mm = 1,000,000 nm; 1 in = 25,400,000 nm).
 `x_right_y_up` is the top view; `x_right_y_down` reverses local Y. `viewed_from_top`
 leaves bottom positions unchanged; `viewed_from_bottom` reverses local X and
-rotation about the printed datum. On a PDF this is relative to the datum cross,
-not the paper edge. These changes of basis leave the physical datum fixed.
+rotation about the printed datum. On a PDF this is relative to the datum point
+(cross or off-page direction marker), not the paper edge. These changes of basis leave the physical datum fixed.
 
 `origin_check.outputs` lists the inputs. `status` is `aligned`, `warning`, or
 `unverified` (missing record, point, kind, units, axes or bottom convention; see
