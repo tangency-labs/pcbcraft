@@ -17,7 +17,8 @@ checked snapshot. A net index is local to that snapshot, not a persistent net ID
 ## Which rule applied?
 
 For a `rule_source` of `sources`, look up `design_check.sources[rule_id]`:
-`builtin`, `board` (with its `rule` UUID), or `request`. The corresponding values
+`builtin`, `board` (with its `rule` UUID), `request`, or `fabrication_profile`
+(with its `profile` UUID, `revision`, and `entry`). The corresponding values
 live in `rules`, `hole_spacing` or `solder_mask`. A request can have the same
 value as the board. Use the source, not value equality, to distinguish those two.
 

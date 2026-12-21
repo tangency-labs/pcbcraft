@@ -314,6 +314,7 @@ fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
                        "holes":{"min_via_land_diameter_nm":600_000,"min_annular_ring_nm":120_000}}});
     let mut params = json!({"board":board,"fabrication_profile":profile});
     let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
+    super::finding_tests::validate_report(report);
     assert_eq!(report["counts"]["clearance"], 1);
     let gap = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "clearance").unwrap();
     assert!(gap["message"].as_str().unwrap().contains("0.120 mm"), "{gap}");
@@ -342,6 +343,7 @@ fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
     let stronger = Rules { clearance_nm: 200_000, ..rules };
     s.apply(crate::SET_RULES, &json!({"board":board,"rules":stronger,"expected_revision":s.revision()})).unwrap();
     let report = s.check_design(&json!({"board":board,"fabrication_profile":profile})).unwrap();
+    super::finding_tests::validate_report(&report);
     assert_eq!(report["rules"]["clearance_nm"], 200_000);
     assert_eq!(report["sources"]["clearance_nm"]["kind"], "board");
     assert_eq!(report["counts"]["clearance"], 2);
@@ -373,6 +375,7 @@ fn fabrication_profile_revalidates_combined_hard_limits_for_authored_boards() {
     let wide_trace = profile_with(json!({"min_trace_width_nm": 12_000_000}), json!({}));
     let wide_trace_params = json!({"board": board, "fabrication_profile": wide_trace});
     let default_wide = &s.execute(CHECK_DESIGN, &wide_trace_params).unwrap()["design_check"];
+    super::finding_tests::validate_report(default_wide);
     assert_eq!(default_wide["rules"]["min_track_width_nm"], 12_000_000);
     assert_eq!(
         default_wide["sources"]["min_track_width_nm"],
@@ -387,6 +390,7 @@ fn fabrication_profile_revalidates_combined_hard_limits_for_authored_boards() {
     let too_wide_land = profile_with(json!({}), json!({"min_via_land_diameter_nm": 700_000}));
     let diagnostic = json!({"board": board, "max_via_diameter_nm": 600_000, "fabrication_profile": too_wide_land});
     let report = &s.execute(CHECK_DESIGN, &diagnostic).unwrap()["design_check"];
+    super::finding_tests::validate_report(report);
     assert_eq!(report["rules"]["min_via_diameter_nm"], 700_000);
     assert_eq!(report["rules"]["max_via_diameter_nm"], 600_000);
     assert!(s.design_check_job(&diagnostic).is_ok());
@@ -408,6 +412,7 @@ fn fabrication_profile_revalidates_combined_hard_limits_for_authored_boards() {
     s.apply(crate::SET_RULES, &json!({"board": board, "rules": authored, "expected_revision": s.revision()})).unwrap();
 
     let authored_wide = &s.execute(CHECK_DESIGN, &wide_trace_params).unwrap()["design_check"];
+    super::finding_tests::validate_report(authored_wide);
     assert_eq!(authored_wide["rules"]["min_track_width_nm"], 12_000_000);
     assert_eq!(authored_wide["sources"]["min_track_width_nm"], default_wide["sources"]["min_track_width_nm"]);
     assert_eq!(authored_wide["counts"]["track_width"], default_wide["counts"]["track_width"]);
@@ -430,6 +435,7 @@ fn fabrication_profile_revalidates_combined_hard_limits_for_authored_boards() {
         profile_with(json!({"min_trace_width_nm": 250_000}), json!({"min_via_land_diameter_nm": 550_000, "min_annular_ring_nm": 120_000}));
     let ok_params = json!({"board": board, "fabrication_profile": past_preferences});
     let report = &s.execute(CHECK_DESIGN, &ok_params).unwrap()["design_check"];
+    super::finding_tests::validate_report(report);
     assert_eq!(report["rules"]["min_track_width_nm"], 250_000);
     assert_eq!(report["rules"]["min_via_diameter_nm"], 550_000);
     assert_eq!(report["rules"]["min_annular_ring_nm"], 120_000);
