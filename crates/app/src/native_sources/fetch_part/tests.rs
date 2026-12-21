@@ -663,7 +663,8 @@ fn fast_forward_refresh(split: bool) {
             let footprint = include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json");
             write("footprints/resistor-0603.json", footprint);
             write("footprints/alternate.json", &footprint.replace("resistor-0603", "alternate"));
-            let mut record: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/parts/resistor.json")).unwrap();
+            let mut record: serde_json::Value =
+                serde_json::from_str(include_str!("../../../../../examples/native-parts/parts/resistor.json")).unwrap();
             let mut second = record["packages"]["0603"].clone();
             second["name"] = json!("Alternate");
             second["footprint"]["id"] = json!("alternate");
@@ -724,8 +725,7 @@ fn fast_forward_refresh(split: bool) {
     };
     let new_commit = revision(&root.join(target_id), Some(&old_commit));
     assert_ne!(new_commit, old_commit);
-    let (refreshed_source, refreshed_pin) =
-        fetch(&cache, old_pin.selection.clone(), Some(&old_pin), &AtomicBool::new(false), |_| {}).unwrap();
+    let (refreshed_source, refreshed_pin) = fetch(&cache, old_pin.selection.clone(), Some(&old_pin), &AtomicBool::new(false), |_| {}).unwrap();
     assert_eq!(refreshed_pin.commit, new_commit);
     session.install_library_source(target_id, Arc::new(refreshed_source)).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), placed_saved);
@@ -786,11 +786,8 @@ fn fast_forward_refresh(split: bool) {
     let fresh_saved = encode_documents(fresh.snapshot().unwrap()).unwrap();
     let fresh_local: serde_json::Value = serde_json::from_slice(&fresh_saved["library/project-items.json"]).unwrap();
     for pin in fresh_local["git_pins"].as_array().unwrap() {
-        let expected = if split {
-            if pin["key"]["kind"] == "symbol" { new_commit.as_str() } else { parts_commit.as_str() }
-        } else {
-            new_commit.as_str()
-        };
+        let expected =
+            if split { if pin["key"]["kind"] == "symbol" { new_commit.as_str() } else { parts_commit.as_str() } } else { new_commit.as_str() };
         assert_eq!(pin["repository"]["commit"].as_str(), Some(expected));
     }
 }

@@ -12,10 +12,8 @@ pub(super) struct ReviewedRecord {
 
 /// Fingerprint the complete reviewed closure so placement tokens bind every dependency and commit.
 pub(super) fn closure_digest(reviewed: &BTreeMap<Key, ReviewedRecord>) -> String {
-    let entries: Vec<_> = reviewed
-        .iter()
-        .map(|(key, record)| json!([key, &record.source_id, &record.git, &record.file, format!("{:x}", record.digest)]))
-        .collect();
+    let entries: Vec<_> =
+        reviewed.iter().map(|(key, record)| json!([key, &record.source_id, &record.git, &record.file, format!("{:x}", record.digest)])).collect();
     format!("{:x}", Sha256::digest(Value::Array(entries).to_string().as_bytes()))
 }
 
