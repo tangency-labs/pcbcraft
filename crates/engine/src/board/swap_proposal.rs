@@ -143,6 +143,7 @@ fn cut<T>(mut rows: Vec<T>, limit: usize) -> Ranked<T> {
 /// Exact Euclidean minimum spanning tree length over `points`, each edge rounded to the nearest
 /// nanometre as [`airwire_length_nm`] rounds an airwire. Every minimum spanning tree has the
 /// same edge lengths, so the total does not depend on how equal edges are chosen.
+#[cfg(test)]
 pub(super) fn spanning_length_nm(points: &[Point]) -> i64 {
     let items: Vec<(Point, Option<(u64, usize)>)> = points.iter().map(|&point| (point, None)).collect();
     spanning_length_islands_nm(&items)

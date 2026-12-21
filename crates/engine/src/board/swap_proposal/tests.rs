@@ -642,7 +642,7 @@ fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
 
     let tied_view = project.board_view(target).unwrap();
     assert!(tied_view.filled_zones().is_none());
-    assert!(routed_pads(tied_view).unwrap().is_empty());
+    assert!(routed_pads(tied_view, &accepted_jumpers(tied_view)).unwrap().is_empty());
     let tied = tied_view.propose_swaps(None, false, DEFAULT_LIMIT).unwrap();
     assert_eq!(tied.proposals.rows.len(), 1);
     assert!(!tied.proposals.rows[0].routed);
@@ -650,7 +650,7 @@ fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
     let board = std::sync::Arc::make_mut(&mut project.board);
     std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).net_ties.clear();
     let untied_view = project.board_view(target).unwrap();
-    assert!(routed_pads(untied_view).unwrap().contains(&(fixture.footprint.clone(), "1".into())));
+    assert!(routed_pads(untied_view, &accepted_jumpers(untied_view)).unwrap().contains(&(fixture.footprint.clone(), "1".into())));
     let untied = untied_view.propose_swaps(None, false, DEFAULT_LIMIT).unwrap();
     assert!(untied.proposals.rows.is_empty());
     assert_eq!(untied.skipped.rows[0].reason, SkipReason::Routed);
