@@ -193,7 +193,10 @@ impl BoardAssembly {
         if let Some(id) = bindings.keys().find(|id| !placed.iter().any(|(footprint, ..)| footprint == *id)) {
             return Err(AssemblyError::UnknownFootprint(id.clone()).into());
         }
-        let names = occurrence_names(placed.iter().map(|(footprint, reference, ..)| (footprint.as_str(), reference.as_str())));
+        let names = occurrence_names(
+            placed.iter().map(|(footprint, reference, ..)| (footprint.as_str(), reference.as_str())),
+            fixed.iter().map(|part| part.name),
+        );
         let components: Vec<_> = placed
             .into_iter()
             .zip(names)
@@ -235,23 +238,23 @@ pub fn exportable_thickness(board: BoardView<'_>) -> Result<i64, AssemblyError> 
 }
 
 /// The occurrence name of each `(footprint ID, reference designator)`, in the order given: the
-/// reference designator itself. A reference that is empty, or that another given footprint
-/// also has, cannot name one part alone, so it is followed by the footprint ID in parentheses
-/// (`R? (footprint-12)`); an empty one is the footprint ID. Reserve ordinary references
-/// first, then suffix generated labels that would collide with them or an earlier label.
-pub fn occurrence_names<'a>(footprints: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+/// reference designator itself unless shared or reserved for [`BOARD_NAME`] or a fixed part.
+/// Those references get the footprint ID in parentheses (`R? (footprint-12)`); an empty one
+/// becomes the footprint ID. Generated labels skip reserved names, references and earlier labels.
+pub fn occurrence_names<'a, 'b>(footprints: impl IntoIterator<Item = (&'a str, &'a str)>, fixed: impl IntoIterator<Item = &'b str>) -> Vec<String> {
     let footprints: Vec<_> = footprints.into_iter().collect();
     let mut uses = BTreeMap::<&str, usize>::new();
     for (_, reference) in &footprints {
         *uses.entry(reference.trim()).or_default() += 1;
     }
-    let mut taken: std::collections::BTreeSet<_> = uses.keys().map(|name| (*name).to_owned()).collect();
+    let reserved: std::collections::BTreeSet<_> = std::iter::once(BOARD_NAME).chain(fixed).collect();
+    let mut taken: std::collections::BTreeSet<_> = uses.keys().chain(&reserved).map(|name| (*name).to_owned()).collect();
     footprints
         .iter()
         .map(|(footprint, reference)| {
             let base = match reference.trim() {
                 "" => (*footprint).to_owned(),
-                name if uses[name] > 1 => format!("{name} ({footprint})"),
+                name if uses[name] > 1 || reserved.contains(name) => format!("{name} ({footprint})"),
                 name => return name.to_owned(),
             };
             let mut candidate = base.clone();

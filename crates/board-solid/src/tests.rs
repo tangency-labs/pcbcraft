@@ -692,23 +692,23 @@ fn component_occurrences_are_named_by_reference_designator() {
 /// A reference two footprints share, or none, still names one part alone.
 #[test]
 fn shared_or_empty_references_are_told_apart_by_footprint() {
-    let names = crate::assembly::occurrence_names([
-        ("footprint-1", "R1"),
-        ("footprint-2", "R?"),
-        ("footprint-3", "R?"),
-        ("footprint-4", ""),
-        ("footprint-5", " C1 "),
-    ]);
+    let names = crate::assembly::occurrence_names(
+        [("footprint-1", "R1"), ("footprint-2", "R?"), ("footprint-3", "R?"), ("footprint-4", ""), ("footprint-5", " C1 ")],
+        [],
+    );
     assert_eq!(names, ["R1", "R? (footprint-2)", "R? (footprint-3)", "footprint-4", "C1"]);
-    let names = crate::assembly::occurrence_names([
-        ("footprint-1", ""),
-        ("footprint-2", "footprint-1"),
-        ("footprint-3", "footprint-1 (2)"),
-        ("a", "R?"),
-        ("b", "R?"),
-        ("c", "R? (a)"),
-    ]);
+    let names = crate::assembly::occurrence_names(
+        [("footprint-1", ""), ("footprint-2", "footprint-1"), ("footprint-3", "footprint-1 (2)"), ("a", "R?"), ("b", "R?"), ("c", "R? (a)")],
+        [],
+    );
     assert_eq!(names, ["footprint-1 (3)", "footprint-1", "footprint-1 (2)", "R? (a) (2)", "R? (b)", "R? (a)"]);
+}
+
+/// Reserve board and fixed names even for unique references and generated fallback labels.
+#[test]
+fn occurrence_names_reserve_board_and_fixed_parts() {
+    let names = crate::assembly::occurrence_names([("a", " board "), ("b", "top"), ("c", "board (a)"), ("d", "")], ["top", "top (b)", "d"]);
+    assert_eq!(names, ["board (a) (2)", "top (b) (2)", "board (a)", "d (2)"]);
 }
 
 /// A board with no Board Outline is refused with a message that says what to draw, before

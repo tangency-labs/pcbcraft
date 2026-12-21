@@ -409,28 +409,32 @@ fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
     Ok(reply)
 }
 
+/// Only a session without a split project can export without a directory guard.
+/// A failed binding is distinct from an archive or a new project.
+type StepFolder = Result<Option<pcbcraft_storage::SessionFolder>, String>;
+
 /// Headless MCP backend that augments `Headless` with read-only picture and
 /// mechanical inspection commands and the STEP assembly export (`pcb.export_step`),
 /// keeping live `ui.screenshot` semantics untouched.
 struct CliHeadless {
     inner: Headless,
     /// Directory identity from the split reader, used to check STEP destinations.
-    protected: Option<pcbcraft_storage::SessionFolder>,
+    protected: StepFolder,
 }
 
 impl CliHeadless {
     fn new(inner: Headless) -> Self {
-        Self { inner, protected: None }
+        Self { inner, protected: Ok(None) }
     }
 
     /// Move the reader's output guard into the backend before handing the save baseline to `headless`.
     fn from_opened(scope: SessionScope, path: Option<&Path>, mut project: Option<Opened>) -> Self {
-        let folder = project.as_mut().and_then(|opened| opened.folder.take());
+        let folder = project.as_mut().map_or(Ok(None), |opened| std::mem::replace(&mut opened.folder, Ok(None)));
         Self::new(headless(scope, path, project)).with_protected_folder(folder)
     }
 
     /// Refuse `pcb.export_step` destinations inside `folder`, the opened project's own folder.
-    fn with_protected_folder(mut self, folder: Option<pcbcraft_storage::SessionFolder>) -> Self {
+    fn with_protected_folder(mut self, folder: StepFolder) -> Self {
         self.protected = folder;
         self
     }
@@ -463,6 +467,10 @@ impl CliHeadless {
         if self.scope() != Some(SessionScope::Edit) {
             return Err(pcbcraft_engine::CommandError::OutOfScope { command: EXPORT_STEP_COMMAND }.into());
         }
+        let protected = self
+            .protected
+            .as_ref()
+            .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("Cannot verify the project folder for STEP export: {error}")))?;
         let params =
             picture_params(EXPORT_STEP_COMMAND, request, &["path", "board", "include_components", "include_copper", "exclude_dnp", "origin_nm"])?;
         let path = params
@@ -493,7 +501,7 @@ impl CliHeadless {
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err(invalid(format!("{} already exists; existing files are never replaced. Choose an unused destination.", path.display())));
         }
-        let folder = self.protected.as_ref().map(pcbcraft_storage::SessionFolder::for_export).transpose().map_err(|e| invalid(e.to_string()))?;
+        let folder = protected.as_ref().map(pcbcraft_storage::SessionFolder::for_export).transpose().map_err(|e| invalid(e.to_string()))?;
         let destination = NewOutput::bind(&path, folder.as_ref(), "STEP output").map_err(invalid)?;
         let written_path =
             destination.destination().into_os_string().into_string().map_err(|_| invalid("resolved output path is not UTF-8".into()))?;
@@ -750,10 +758,10 @@ impl Backend for CliHeadless {
     }
 
     /// The picture and inspection commands run in every scope; `pcb.export_step` writes a file,
-    /// so only an edit-scope session admits it, the same check `execute_export_step` applies.
+    /// so it requires edit scope and a successful folder check for a split project.
     fn admits_command(&self, id: &str) -> bool {
         match id {
-            EXPORT_STEP_COMMAND => self.scope() == Some(SessionScope::Edit),
+            EXPORT_STEP_COMMAND => self.scope() == Some(SessionScope::Edit) && self.protected.is_ok(),
             RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | inspection::MEASURE | inspection::SECTION => true,
             _ => self.inner.admits_command(id),
         }
@@ -929,7 +937,7 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
 /// A project opened for a headless session: the snapshot it serves and, in edit scope, that
 /// same snapshot with the storage baseline that `file.save` writes back against.
 struct Opened {
-    folder: Option<pcbcraft_storage::SessionFolder>,
+    folder: StepFolder,
     project: Arc<Project>,
     saved: Option<(Arc<Project>, Baseline)>,
 }
@@ -943,7 +951,7 @@ struct Opened {
 /// warrant a warning, but a failed stderr write must not prevent MCP startup.
 fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     let opened = match scope {
-        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None, folder: None }),
+        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None, folder: Ok(None) }),
         SessionScope::Edit => open_for_edit(path),
     }
     .map_err(|error| format!("could not open {}: {error}", path.display()))?;
@@ -967,7 +975,19 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 /// then it is written with the upgrade. The baseline's disk check still uses the bytes read.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let (read, baseline, folder) = pcbcraft_storage::in_place::open_for_export(&path)?;
+    finish_edit_open(&path, pcbcraft_storage::in_place::open_for_export(&path))
+}
+
+/// If export-specific checks fail, take both the snapshot and its save baseline from the
+/// ordinary reader. Do not try to acquire export authority from the pathname afterwards.
+fn finish_edit_open(path: &Path, bound: Result<(Arc<Project>, Baseline, Option<pcbcraft_storage::SessionFolder>), String>) -> Result<Opened, String> {
+    let (read, baseline, folder) = match bound {
+        Ok((read, baseline, folder)) => (read, baseline, Ok(folder)),
+        Err(error) => {
+            let (read, baseline) = pcbcraft_storage::in_place::open(path)?;
+            (read, baseline, Err(error))
+        }
+    };
     let project = prepare_opened(read)?;
     Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)), folder })
 }

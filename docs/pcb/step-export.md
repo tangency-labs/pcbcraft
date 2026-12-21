@@ -15,10 +15,10 @@ never change the project.
   [geometry kernel](../design/geometry-kernel.md#board-assembly). Its occurrence
   is named `board`.
 - **One occurrence per placed footprint with a readable, redistributable model**, named by its
-  reference designator (`R1`, `U3`). A reference that another written
-  placement also has is followed by the placement ID, as in
-  `R? (footprint-12)`, and an empty reference is replaced by the placement ID,
-  so each name still means one part. Each model is
+  reference designator (`R1`, `U3`). A reference shared with another written
+  placement, the board or a copper layer gets the placement ID in parentheses,
+  as in `R? (footprint-12)`. An empty reference becomes the placement ID.
+  Generated names get a numeric suffix if they still conflict. Each model is
   written once however often it is placed at the same scale, and is posed as
   the [3D board view](board-3d-view.md#component-models) shows it: the record's
   source frame, the binding's scale, alignment and KiCad angle convention,
@@ -106,7 +106,9 @@ redistribution decisions.
   or populated file there, and a move during final confirmation can go
   undetected. In the editor the system Save dialog asks before replacing a file.
 - `pcb.export_step` runs only in edit-scope sessions; a `--read-only` session
-  refuses it with `out_of_scope`.
+  refuses it with `out_of_scope`. If the session cannot verify the split project
+  directory at startup, editing and saving remain available but STEP export
+  returns `unavailable`.
 
 ## Deterministic output
 
