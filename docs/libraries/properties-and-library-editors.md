@@ -22,7 +22,7 @@ icons, artwork, library assets or example project files informed the implementat
 | Reference | Documented feature | PCBcraft direction |
 | --- | --- | --- |
 | [KiCad 10 Schematic Editor](https://docs.kicad.org/10.0/en/eeschema/eeschema.html), Editing symbol properties / Properties Manager | A selection inspector complements a detailed properties dialog; compatible properties can be edited across a selection. | Keep the compact inspector and expanded form on the same command path. Add bulk editing only for explicitly supported common properties. |
-| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin tables can be previewed and validated, and a table that fits the [symbol generation limits](../capabilities/libraries.md) generates one symbol unit per table unit. |
+| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin tables can be previewed and validated, and a table that fits the [symbol generation limits](../capabilities/libraries.md) generates one symbol unit per table unit. Re-importing a changed table previews the differences against the current symbol by terminal number. |
 | [KiCad 10 PCB Editor](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html), Footprint editor / Footprint pads | Footprint authoring has its own canvas; pads have explicit numbers, geometry and technology. Repeated placement, pad tables, arrays and defaults assist larger packages. | Start with original SMD and plated-hole geometry supported by the native schema. Keep pad numbers distinct from positions and preserve mappings. Provide arrays with automatic unused numbers; leave bulk pad tables for a subsequent slice. |
 | Same manual, Checking footprints | Checks cover courtyard problems, holes/annuli, incompatible layers and copper or silkscreen collisions. | Report the checks actually implemented. A definition passing schema validation must not be presented as manufacturing-qualified or as passing full DRC. |
 | [Altium: Creating a Schematic Symbol](https://www.altium.com/documentation/altium-designer/components-libraries/creating-schematic-symbol) | Graphics and electrically active pin ends are separate; symbol-level and primitive-level properties are contextual. | Keep the selected primitive's inspector separate from definition metadata. Show connection points clearly while editing. |
@@ -85,7 +85,8 @@ history shared by its views. Selection, camera, panel visibility, ribbon tab and
 pending fields belong to individual panes. Closing a pane or non-last window
 retains the document and its unapplied fields; Review edits can recover fields
 from a closed pane. The last window and explicit Quit protect unsaved definitions
-before the ordinary project-close decision. Closing the original native window
+before the ordinary project-close decision. The item an editor creates when you
+first open it has nothing to save until you edit it. Closing the original native window
 preserves the remaining window's identity and services.
 
 Definition pane placements currently last for the application session. While

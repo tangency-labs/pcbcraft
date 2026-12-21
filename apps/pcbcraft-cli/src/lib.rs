@@ -20,6 +20,10 @@ use pcbcraft_engine::{
     board::view::BoardTarget,
     command_api::{self, COMMAND_API_VERSION},
     error_codes::ErrorCode,
+    netlist::{
+        Netlist,
+        compare::{Detail, Input, MAX_INPUTS, MAX_TEXT_BYTES, MIN_INPUTS, TwinPin, compare_inputs, compare_twins},
+    },
     persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, prepare_opened},
     schematic::Point,
 };
@@ -40,6 +44,7 @@ mod inspection;
 mod merge;
 mod new_output;
 mod recovery;
+mod rules;
 
 use new_output::NewOutput;
 
@@ -57,6 +62,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
                         --connection-file reads the port and credential from a desktop startup file.
+       pcbcraft-cli preroute-check --project FILE_OR_FOLDER [--board UUID] [--grid-nm NM]
+                        Run read-only pre-route checks on a saved project; exits 0 when clean
+                        and 1 when findings are reported.
        pcbcraft-cli recovery list [PROJECT_UUID]
        pcbcraft-cli recovery accept ENTRY_ID
                         Open an unsaved recovery copy and serve MCP on stdin and stdout.
@@ -71,11 +79,15 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
+       pcbcraft-cli import-altium SCHEMATIC DESTINATION
+                        Import one self-contained Altium ASCII .SchDoc into a new .pc package or folder.
        pcbcraft-cli import-kicad SOURCE DESTINATION
                         Import a KiCad project, root schematic or standalone board as a new project at
                         DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli import-kicad --models FOLDER [--models FOLDER]... [--board BOARD] SOURCE DESTINATION
+                        Link 3D models from these folders first, then from KiCad's configured ones.
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
                         left, right, iso or isometric. The project is read without a lock and never changed.
@@ -98,8 +110,33 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         package OURS to replace it. When both copies changed the same thing, the
                         conflicts are listed, nothing is written and the exit status is 3; --ours or
                         --theirs takes that side's version instead.
+       pcbcraft-cli rules export PROJECT OUTPUT.json
+                        Write the board rules, net classes and design rules of a project to a new
+                        file. The project is never changed.
+       pcbcraft-cli rules preview PROJECT RULES.json [--remove-missing] [--looser]
+                        List what importing the rules would change. Exits with 3 when the import
+                        would be refused, after listing why. The project is never changed.
+       pcbcraft-cli rules import PROJECT RULES.json OUTPUT [--remove-missing] [--looser]
+                        Write a copy of the project with the rules to OUTPUT, a new folder or .pc
+                        package, and list what changed. A refused import writes nothing and exits
+                        with 3. --remove-missing also removes net classes and design rules the file
+                        does not have. --looser applies limits looser than the project's, which are
+                        kept otherwise, and lets --remove-missing remove design rules that limit
+                        something.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
+       pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
+                        Compare 2 to 8 netlist files or saved projects with the first and print
+                        the report as JSON. A folder, a .pc file or a project.json file is a
+                        saved project. --full, anywhere in the list, lists each net and the
+                        terminals on it. Exits 0 when every input is identical to the first, 1 when
+                        any differs, even only in a note such as a renamed net, 2 when an input
+                        is refused.
+       pcbcraft-cli compare --pin-map MAP REFERENCE TWIN
+                        Compare mapped pins in two netlist files by net name. MAP is a JSON
+                        array of reference/twin terminal pairs. Exits 0 when every mapped
+                        pair agrees, even if the files differ elsewhere, 1 when a mapped
+                        pair differs, 2 for a refused input.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -114,6 +151,9 @@ fn usage() -> String {
 /// Dispatch the CLI and report file or server errors on stderr.
 pub fn run(args: Vec<OsString>) -> ExitCode {
     let result = match args.as_slice() {
+        [command, options @ ..] if command == "preroute-check" => {
+            return run_preroute_check_cli(options);
+        }
         [command, source, destination] if command == "convert" => {
             let destination = Path::new(destination);
             let encoding = pcbcraft_storage::conversion::encoding_for(destination);
@@ -121,9 +161,11 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 println!("Converted project written to {}", destination.display());
             })
         }
-        [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination)),
+        [command, source, destination] if command == "import-altium" => import_altium(Path::new(source), Path::new(destination)),
+        [command, rest @ ..] if command == "import-kicad" && rest.first().is_some_and(|flag| flag == "--models") => import_kicad_with_models(rest),
+        [command, source, destination] if command == "import-kicad" => import_kicad(Path::new(source), None, Path::new(destination), Vec::new()),
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
-            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
+            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination), Vec::new())
         }
         [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
             Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
@@ -149,6 +191,12 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        [command, rest @ ..] if command == "rules" => match rules::run(rest) {
+            Some(Ok(true)) => Ok(()),
+            Some(Ok(false)) => return ExitCode::from(checks::FINDINGS_EXIT),
+            Some(Err(error)) => Err(error),
+            None => return usage_error(),
+        },
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
@@ -165,6 +213,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         [command, project, id, destination] if command == "project.restore_history" || command == "project.export_history" => {
             materialize_history(command, project, id, Path::new(destination))
         }
+        [command, inputs @ ..] if command == "compare" => return compare(inputs),
         [command, flag, target, options @ ..] if command == "mcp" && (flag == "--connect" || flag == "--connection-file") => {
             let explicit_port = flag == "--connect";
             match connect_options(options, explicit_port) {
@@ -615,11 +664,65 @@ impl Backend for CliHeadless {
     }
 }
 
+/// Read `--models FOLDER` options, in search order, before the usual import arguments. Folders
+/// must exist, so a mistyped path isn't mistaken for models KiCad doesn't have.
+fn import_kicad_with_models(arguments: &[std::ffi::OsString]) -> Result<(), String> {
+    let mut directories = Vec::new();
+    let mut rest = arguments;
+    while let [flag, folder, after @ ..] = rest
+        && flag == "--models"
+    {
+        let directory = std::fs::canonicalize(folder).map_err(|error| format!("{}: {error}", Path::new(folder).display()))?;
+        if !directory.is_dir() {
+            return Err(format!("{}: --models needs a folder", Path::new(folder).display()));
+        }
+        directories.push(directory);
+        rest = after;
+    }
+    if directories.len() > pcbcraft_storage::kicad::MAX_DIRECTORIES {
+        return Err(format!("import-kicad takes at most {} model folders", pcbcraft_storage::kicad::MAX_DIRECTORIES));
+    }
+    match rest {
+        [source, destination] => import_kicad(Path::new(source), None, Path::new(destination), directories),
+        [flag, board, source, destination] if flag == "--board" => {
+            import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination), directories)
+        }
+        _ => Err("import-kicad --models FOLDER needs SOURCE and DESTINATION".into()),
+    }
+}
+
+/// Validate the one-file conversion before asking native storage to create a new destination.
+fn import_altium(source: &Path, destination: &Path) -> Result<(), String> {
+    use pcbcraft_engine::altium_import::{MAX_TEXT_BYTES, import};
+    use std::io::Read;
+
+    if !source.is_file() {
+        return Err("the source must be a regular ASCII schematic file".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(source)
+        .and_then(|file| file.take(MAX_TEXT_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err("An Altium schematic may be at most 8 MiB.".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "the Altium schematic is not UTF-8 text")?;
+    let name = source.file_stem().and_then(|stem| stem.to_str()).filter(|name| !name.is_empty()).unwrap_or("Imported");
+    let imported = import(text, name).map_err(|error| error.to_string())?;
+    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
+    println!("Imported project written to {}", destination.display());
+    for (note, count) in imported.report.notes() {
+        println!("  left out or changed: {note} ({count}×)");
+    }
+    Ok(())
+}
+
 /// Import a KiCad schematic file through the shared engine command and write the result as a
 /// new project; what the import left out is printed. Nothing is written when the file is
 /// refused, too large or the destination is taken.
-fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Result<(), String> {
-    let imported = pcbcraft_storage::kicad::import_project(source, board)?;
+fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path, directories: Vec<std::path::PathBuf>) -> Result<(), String> {
+    let models = pcbcraft_storage::kicad::ModelOptions { embed: false, directories };
+    let imported = pcbcraft_storage::kicad::import_with_models(source, board, None, Some(&models))?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
     println!("Imported project written to {}", destination.display());
     for (note, count) in imported.report.notes() {
@@ -747,6 +850,109 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
     Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)) })
 }
 
+/// One `compare` input as read: a netlist file, or the position of a saved project.
+enum Loaded {
+    Netlist(Box<Netlist>),
+    Project(usize),
+}
+
+/// Read one comparison input. A folder, a `.pc` package or a file named `project.json` is a
+/// saved project, opened read-only into `projects`; any other file is a netlist export, read
+/// up to one byte past the size limit and refused before parsing if it exceeds that limit.
+fn load_input(path: &Path, projects: &mut Vec<(Arc<Project>, String)>) -> Result<Loaded, String> {
+    // Unix already checks each component during lookup. Canonicalizing a relative
+    // path there can require access above the process's working directory.
+    #[cfg(windows)]
+    check_parent_traversals(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    let saved = path.is_dir()
+        || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
+        || path.file_name().is_some_and(|name| name == "project.json");
+    if saved {
+        let refused = |error: String| format!("could not open {}: {error}", path.display());
+        // A folder may be named without a file name, such as `.` or `..`, which `preview`
+        // cannot place. Resolve folders first; errors still name the path as given.
+        let resolved = if path.is_dir() { std::fs::canonicalize(path).map_err(|error| refused(error.to_string()))? } else { path.to_path_buf() };
+        let project = pcbcraft_storage::preview(&resolved).map_err(refused)?;
+        projects.push((project, path.display().to_string()));
+        return Ok(Loaded::Project(projects.len() - 1));
+    }
+    read_netlist(path).map(|netlist| Loaded::Netlist(Box::new(netlist)))
+}
+
+fn read_limited(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|source| source.take(MAX_TEXT_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err(format!("{} is larger than the 8 MiB netlist limit", path.display()));
+    }
+    String::from_utf8(bytes).map_err(|error| format!("could not read {}: {error}", path.display()))
+}
+
+fn read_netlist(path: &Path) -> Result<Netlist, String> {
+    Netlist::parse(&read_limited(path)?).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Validate all three file paths before Windows can normalize a missing directory away.
+fn twin_report(map: &Path, reference: &Path, twin: &Path) -> Result<Value, String> {
+    #[cfg(windows)]
+    for path in [map, reference, twin] {
+        check_parent_traversals(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    }
+    let pins: Vec<TwinPin> = serde_json::from_str(&read_limited(map)?).map_err(|error| format!("{}: {error}", map.display()))?;
+    compare_twins(&read_netlist(reference)?, &read_netlist(twin)?, &pins).map_err(|error| error.to_string())
+}
+
+/// Compare the netlist files or saved projects in `args` with the first and print the report on
+/// stdout. `--full` may appear anywhere in `args`. Returns 0 when every input is identical to
+/// the first, 1 on any difference (even just a note), and 2 when an input is refused (reason on stderr).
+fn compare(args: &[OsString]) -> ExitCode {
+    if let [flag, map, reference, twin] = args
+        && flag == "--pin-map"
+    {
+        return print_comparison(twin_report(Path::new(map), Path::new(reference), Path::new(twin)), "matches");
+    }
+    if args.iter().any(|arg| arg == "--pin-map") {
+        return usage_error();
+    }
+    let detail = if args.iter().any(|arg| arg == "--full") { Detail::Full } else { Detail::Summary };
+    let paths: Vec<&OsString> = args.iter().filter(|arg| *arg != "--full").collect();
+    if !(MIN_INPUTS..=MAX_INPUTS).contains(&paths.len()) {
+        let _ = writeln!(io::stderr(), "pcbcraft-cli: a comparison reads {MIN_INPUTS} to {MAX_INPUTS} inputs, not {}", paths.len());
+        return ExitCode::from(2);
+    }
+    let mut projects = Vec::new();
+    let report = paths.iter().map(|path| load_input(Path::new(path), &mut projects)).collect::<Result<Vec<_>, _>>().and_then(|loaded| {
+        let inputs = loaded
+            .into_iter()
+            .map(|input| match input {
+                Loaded::Netlist(netlist) => Ok(Input::Document(netlist)),
+                Loaded::Project(index) => {
+                    let (project, name) = projects.get(index).ok_or("a saved project was not kept")?;
+                    Ok(Input::Project { project, name })
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        compare_inputs(inputs, detail).map_err(|error| error.to_string())
+    });
+    print_comparison(report, "identical")
+}
+
+fn print_comparison(report: Result<Value, String>, success: &str) -> ExitCode {
+    match report {
+        Ok(report) => {
+            let _ = writeln!(io::stdout(), "{report}");
+            if report[success] == true { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "pcbcraft-cli: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
 /// whose `file.save` writes back to the opened project through [`save_in_place`]. `file.versions`
 /// and `file.restore_version` read the repository of the opened project, and `file.compare_board`
@@ -872,22 +1078,26 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     path.ancestors().skip(1).find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok()).and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
 }
 
+/// Windows can collapse `..` before the filesystem checks the preceding directory.
+/// Verify each traversal against the original path before classifying or resolving it.
+fn check_parent_traversals(path: &Path) -> io::Result<()> {
+    for ancestor in path.ancestors() {
+        if ancestor.components().next_back() == Some(std::path::Component::ParentDir) {
+            let parent = ancestor.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            if !std::fs::canonicalize(parent)?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve `path` by canonicalizing its closest existing prefix (itself or an ancestor) and
 /// appending any remaining normal components. A `..` after a component that does not exist (or
 /// cannot be canonicalized, such as a broken symlink or unreadable parent) returns `None`
 /// instead of folding lexically across unverified filesystem links.
 fn resolve_path(path: &Path) -> Option<PathBuf> {
-    // Windows can collapse parent components before the filesystem checks the directory.
-    // Verify each parent traversal against the caller's path before any normalization.
-    for ancestor in path.ancestors() {
-        if ancestor.components().next_back() == Some(std::path::Component::ParentDir) {
-            let parent = ancestor.parent()?;
-            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-            if !std::fs::canonicalize(parent).ok()?.is_dir() {
-                return None;
-            }
-        }
-    }
+    check_parent_traversals(path).ok()?;
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
     let (existing, mut resolved) =
         absolute.ancestors().find_map(|ancestor| std::fs::canonicalize(ancestor).ok().map(|canonical| (ancestor, canonical)))?;
@@ -1034,6 +1244,84 @@ fn timing_summary(path: &Path) -> Result<(), String> {
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
     let timing = TimingSink::from_env()?;
     Server::new(backend).with_optional_timing(timing).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
+}
+
+/// Parsed options for `pcbcraft-cli preroute-check`.
+struct PrerouteOptions<'a> {
+    project: &'a Path,
+    board: Option<&'a str>,
+    grid_nm: Option<i64>,
+}
+
+/// Parse `preroute-check` CLI flags (`--project` required, optional `--board` and `--grid-nm`).
+fn preroute_options(mut options: &[OsString]) -> Option<PrerouteOptions<'_>> {
+    let (mut project, mut board, mut grid_nm) = (None, None, None);
+    while let Some((flag, rest)) = options.split_first() {
+        match (flag, rest) {
+            (flag, [value, tail @ ..]) if flag == "--project" && project.is_none() => {
+                project = Some(Path::new(value));
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--board" && board.is_none() => {
+                board = Some(value.to_str()?);
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--grid-nm" && grid_nm.is_none() => {
+                let parsed: i64 = value.to_str()?.trim().parse().ok()?;
+                if !(1..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&parsed) {
+                    return None;
+                }
+                grid_nm = Some(parsed);
+                options = tail;
+            }
+            _ => return None,
+        }
+    }
+    Some(PrerouteOptions { project: project?, board, grid_nm })
+}
+
+/// Execute `pcbcraft-cli preroute-check` read-only and return exit code 0 (clean), 1 (findings)
+/// or 2 (usage/load error).
+fn execute_preroute_check(options: &[OsString]) -> (ExitCode, Result<String, String>) {
+    let Some(parsed) = preroute_options(options) else {
+        return (ExitCode::from(2), Err(usage()));
+    };
+    let opened = match load_project(parsed.project, SessionScope::ReadOnly) {
+        Ok(opened) => opened,
+        Err(error) => return (ExitCode::from(2), Err(error)),
+    };
+    let mut session = pcbcraft_engine::Session::with_scope(SessionScope::ReadOnly);
+    session.open_snapshot(opened.project);
+    let report = match session.preroute_check(parsed.board, None, parsed.grid_nm) {
+        Ok(report) => report,
+        Err(error) => return (ExitCode::from(2), Err(error.to_string())),
+    };
+    let code = if report.is_clean() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    match report.to_json_pretty() {
+        Ok(text) => (code, Ok(text)),
+        Err(error) => (ExitCode::from(2), Err(error.to_string())),
+    }
+}
+
+/// Print the `preroute-check` JSON report or error and return its process exit code.
+fn run_preroute_check_cli(options: &[OsString]) -> ExitCode {
+    let (code, output) = execute_preroute_check(options);
+    write_preroute_output(code, output, io::stdout().lock(), io::stderr().lock())
+}
+
+/// Return the verdict `code` after writing and flushing the report to stdout.
+/// A check, write or flush error returns 2 and is reported to stderr on a
+/// best-effort basis. An output failure can leave a partial report on stdout.
+fn write_preroute_output(code: ExitCode, output: Result<String, String>, mut stdout: impl Write, mut stderr: impl Write) -> ExitCode {
+    let error = match output {
+        Ok(text) => match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+            Ok(()) => return code,
+            Err(error) => format!("failed to write pre-route report: {error}"),
+        },
+        Err(error) => error,
+    };
+    let _ = writeln!(stderr, "pcbcraft-cli: {error}");
+    ExitCode::from(2)
 }
 
 #[cfg(test)]
@@ -1749,6 +2037,87 @@ mod tests {
         for flags in [["--token-file", "another.token"], ["--connection-file", "another.json"], ["--connect", "12345"]] {
             assert_eq!(connect_options(&options(&flags), false), None);
         }
+    }
+
+    #[test]
+    fn preroute_output_preserves_verdict_or_returns_io_error() {
+        for code in [ExitCode::SUCCESS, ExitCode::FAILURE] {
+            let mut bytes = Vec::new();
+            assert_eq!(write_preroute_output(code, Ok("{}".into()), &mut bytes, io::sink()), code);
+            assert_eq!(bytes, b"{}\n");
+            assert_eq!(write_preroute_output(code, Ok("{}".into()), &mut [][..], &mut [][..]), ExitCode::from(2));
+        }
+        assert_eq!(write_preroute_output(ExitCode::from(2), Err("error".into()), io::sink(), &mut [][..]), ExitCode::from(2));
+    }
+
+    #[test]
+    fn preroute_grid_matches_command_limits() {
+        let max = pcbcraft_engine::schematic::MAX_CENTER_NM;
+        for grid in [-1, 0, 1, max, max + 1] {
+            let args = options(&["--project", "project", "--grid-nm", &grid.to_string()]);
+            assert_eq!(preroute_options(&args).is_some(), (1..=max).contains(&grid));
+        }
+    }
+
+    /// Clean boards exit 0 with zero findings through `pcbcraft-cli preroute-check`, while a
+    /// board missing an outline exits 1 with its error count reported.
+    #[test]
+    fn precheck_clean_board_zero_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_outline_path = dir.path().join("no-outline.pc");
+        let clean_path = dir.path().join("clean.pc");
+
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &r#"{"name":"CLI Precheck","create_board":true}"#.parse().unwrap()).unwrap();
+        let rev = session.revision();
+        session
+            .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &format!(r#"{{"copper_layers":2,"expected_revision":{rev}}}"#).parse().unwrap())
+            .unwrap();
+
+        // Save board without outline -> CLI must exit 1 with 1 error finding.
+        let bytes_no_outline = pcbcraft_engine::persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+        std::fs::write(&missing_outline_path, bytes_no_outline).unwrap();
+        let (fail_code, fail_out) = execute_preroute_check(&options(&["--project", missing_outline_path.to_str().unwrap()]));
+        assert_eq!(fail_code, ExitCode::FAILURE);
+        let fail_text = fail_out.unwrap();
+        assert!(fail_text.contains("\"error\": 1"), "{fail_text}");
+        assert!(fail_text.contains("\"warning\": 0"), "{fail_text}");
+        assert!(fail_text.contains("\"info\": 0"), "{fail_text}");
+        assert!(fail_text.contains("\"total\": 1"), "{fail_text}");
+        assert!(fail_text.contains("\"rule_id\": \"board.no_outline\""), "{fail_text}");
+
+        // Add closed board outline via shared command -> CLI must exit 0 with 0 findings.
+        let project = session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let outline = project
+            .board_view(target)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let rev = session.revision();
+        let draw_params = format!(
+            concat!(
+                r#"{{"board":"{board}","layer":"{outline}","closed":true,"expected_revision":{rev},"#,
+                r#""points":[{{"x_nm":-10000000,"y_nm":-10000000}},{{"x_nm":10000000,"y_nm":-10000000}},"#,
+                r#"{{"x_nm":10000000,"y_nm":10000000}},{{"x_nm":-10000000,"y_nm":10000000}}]}}"#,
+            ),
+            board = target.board,
+            outline = outline,
+            rev = rev,
+        );
+        session.apply(pcbcraft_engine::ADD_DRAWING, &draw_params.parse().unwrap()).unwrap();
+        let bytes_clean = pcbcraft_engine::persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+        std::fs::write(&clean_path, bytes_clean).unwrap();
+        let (ok_code, ok_out) = execute_preroute_check(&options(&["--project", clean_path.to_str().unwrap()]));
+        assert_eq!(ok_code, ExitCode::SUCCESS);
+        let ok_text = ok_out.unwrap();
+        assert!(ok_text.contains("\"error\": 0"), "{ok_text}");
+        assert!(ok_text.contains("\"warning\": 0"), "{ok_text}");
+        assert!(ok_text.contains("\"info\": 0"), "{ok_text}");
+        assert!(ok_text.contains("\"total\": 0"), "{ok_text}");
     }
 
     /// Headless CLI opens a project containing duplicate displayed references (in both read-only

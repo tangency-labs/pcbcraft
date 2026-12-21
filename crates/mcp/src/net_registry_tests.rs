@@ -513,9 +513,16 @@ fn live_assignment_commands_complete_bounded_batches_on_a_large_saved_project() 
 /// revisions and the editor's ordinary Undo history.
 #[test]
 fn matching_group_commands_share_live_and_headless_behavior() {
+    for board in [true, false] {
+        check_matching_group_commands(board);
+    }
+}
+
+/// Run the group commands live and headless, on a board or in a schematic-only project.
+fn check_matching_group_commands(board: bool) {
     use pcbcraft_engine::board::matching_groups as groups;
     let mut setup = Session::default();
-    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, "project.new", json!({"create_board":board}));
     for (index, name) in ["RXD0", "RX_CLK"].into_iter().enumerate() {
         apply(&mut setup, pcbcraft_engine::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index as i64 * 2_540_000,"y_nm":0}));
     }
@@ -578,7 +585,13 @@ fn matching_group_commands_share_live_and_headless_behavior() {
     assert_eq!(stale.code(), "stale_revision");
     let listed =
         call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":groups::INSPECT,"inspect":false,"params":{}}})).unwrap();
+    assert_eq!(listed["board"].is_null(), !board);
     assert_eq!(listed["matching_groups"][0]["id"], id);
+    let owner = |editor: &OpenEditor| {
+        let project = editor.session.inspect()["project"].clone();
+        if board { project["boards"][0].clone() } else { project }
+    };
+    assert_eq!(owner(&editor)["matching_groups"], listed["matching_groups"]);
     assert_eq!(listed["matching_groups"][0]["members"].as_array().unwrap().len(), 2);
     let mut reader = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, editor.session.snapshot());
     let read = reader.call("engine.execute", json!({"command":groups::INSPECT,"inspect":false,"params":{"group":id}})).unwrap();
@@ -587,7 +600,7 @@ fn matching_group_commands_share_live_and_headless_behavior() {
         reader.call("engine.execute", json!({"command":groups::REMOVE,"params":{"expected_revision":revision + 1,"group":id}})).unwrap_err();
     assert_eq!(refused.code(), "out_of_scope");
     call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":"edit.undo","params":{}}})).unwrap();
-    assert!(editor.session.inspect()["project"]["boards"][0].get("matching_groups").is_none());
+    assert!(owner(&editor).get("matching_groups").is_none());
 }
 
 /// Model the real live adapter's ownership/refusal boundary without opening an OS window.
@@ -1572,6 +1585,53 @@ fn electrical_intent_wire_refuses_repeated_members() {
     assert_ne!(cleared["result"]["isError"], true, "{cleared}");
     assert_eq!(body(&cleared)["revision"], json!(revision + 1), "the refusals published nothing");
     assert_eq!(body(&reply(&mut server, &inspect))["intent"]["working_voltage"], Value::Null);
+}
+
+/// `nets.propose_pairs` appears in live and headless catalogs, returns the exact same review list
+/// with `inspect: false` or `true` in edit and read-only sessions, respects modal refusal, and
+/// leaves revision and snapshot untouched.
+#[test]
+fn pair_proposal_shares_live_headless_and_read_only_mcp_behavior() {
+    use pcbcraft_engine::{SessionScope, net_labels};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({}));
+    for (index, name) in ["CLK_P", "CLK_N", "SOLO_P"].into_iter().enumerate() {
+        apply(&mut setup, net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0}));
+        let id = setup.project().unwrap().net_labels().last().unwrap().object_id();
+        apply(&mut setup, nets::PROMOTE, json!({"anchor":{"net_label":id}}));
+    }
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut read_only = Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()));
+    let mut live_session = Session::default();
+    live_session.open_snapshot(snapshot.clone());
+    let revision = live_session.revision();
+    let mut editor = OpenEditor { session: live_session, blocked: false };
+
+    let live_commands = call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap();
+    assert!(live_commands.as_array().unwrap().iter().any(|c| c["id"] == nets::PROPOSE_PAIRS));
+    let headless_commands = headless.call("engine.commands", json!({})).unwrap();
+    assert!(headless_commands.as_array().unwrap().iter().any(|c| c["id"] == nets::PROPOSE_PAIRS));
+
+    for inspect in [false, true] {
+        let params = json!({"command":nets::PROPOSE_PAIRS,"inspect":inspect,"params":{"expected_revision":revision}});
+        let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap();
+        let edit = headless.call("engine.execute", params.clone()).unwrap();
+        let ro = read_only.call("engine.execute", params).unwrap();
+        assert_eq!(live, edit);
+        assert_eq!(live, ro);
+        assert_eq!(live["revision"], revision);
+        assert_eq!(live["pair_proposal"]["pairs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(live["pair_proposal"]["pairs"][0]["name"], "CLK");
+        assert_eq!(live["pair_proposal"]["skipped"].as_array().map(Vec::len), Some(1));
+        assert_eq!(live["pair_proposal"]["skipped"][0]["reason"], "missing_partner");
+    }
+
+    editor.blocked = true;
+    let params = json!({"command":nets::PROPOSE_PAIRS,"inspect":false,"params":{"expected_revision":revision}});
+    assert_eq!(call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap_err().code(), "unavailable");
+    assert_eq!(editor.session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 
 /// Track capacity reports the same per-segment result through live and headless
