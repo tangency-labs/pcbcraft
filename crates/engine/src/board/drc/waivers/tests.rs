@@ -66,11 +66,13 @@ fn a_waived_finding_leaves_the_count_and_survives_reopen() {
     assert!(before.get("waived").is_none() && before.get("stale_waivers").is_none());
     let ring = finding(&before, "annular_ring", &a);
     assert_eq!(ring["measure"], json!({"value":75_000,"limit":100_000}));
+    assert_eq!(ring["rule_id"], "min_annular_ring_nm");
 
     let id = waive(&mut s, &ring, "  Agreed with the fabricator ").unwrap();
     let after = report(&s);
     assert_eq!((rings(&after), after["total"].as_u64()), (2, before["total"].as_u64().map(|total| total - 1)));
     assert_eq!(after["waived"], json!([{"waiver":id,"reason":"Agreed with the fabricator","finding":ring}]));
+    crate::board::drc::finding_tests::validate_report(&after);
     assert!(after.get("stale_waivers").is_none());
 
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -81,6 +83,7 @@ fn a_waived_finding_leaves_the_count_and_survives_reopen() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
     for (from, to, refused) in [
         ("pcbcraft-board/97", "pcbcraft-board/88", "waivers require board format pcbcraft-board/97"),
+        ("pcbcraft-board/97", "pcbcraft-board/100", "jumper waivers require board format pcbcraft-board/100"),
         ("Agreed with the fabricator", " ", "a waiver needs a reason"),
         ("\"kind\":\"annular_ring\"", "\"kind\":\"no_outline\"", "this finding cannot be waived"),
     ] {
@@ -88,6 +91,14 @@ fn a_waived_finding_leaves_the_count_and_survives_reopen() {
         let mut edited = saved.clone();
         edited.insert(crate::persistence::test_board_path(&saved), text.replacen(from, to, 1).into_bytes());
         assert!(decode_documents(&edited).unwrap_err().contains(refused), "{to}");
+    }
+    // A digest on an ordinary waiver is not part of the format 97 vocabulary, even as null.
+    for digest in [json!(vec![0; 32]), Value::Null] {
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value["waivers"][0]["jumper_conflict"] = digest;
+        let mut edited = saved.clone();
+        edited.insert(crate::persistence::test_board_path(&saved), serde_json::to_vec(&value).unwrap());
+        assert!(decode_documents(&edited).is_err());
     }
     // An empty list is refused under the waiver format and under every other one.
     for format in ["pcbcraft-board/97", "pcbcraft-board/88"] {
@@ -151,6 +162,7 @@ fn a_waiver_stops_applying_when_the_finding_changes() {
 #[test]
 fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
     let violation = |kind, x_nm, measure| Violation {
+        origin: Default::default(),
         kind,
         message: String::new(),
         at: Point { x_nm, y_nm: 0 },
@@ -163,6 +175,7 @@ fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
         id: Uuid::from_u128(1),
         kind,
         items: vec!["footprint-1".into(), "footprint-2".into()],
+        jumper_conflict: None,
         measure,
         at: Point { x_nm: 0, y_nm: 0 },
         reason: "Accepted".into(),
@@ -243,11 +256,13 @@ fn the_tightest_covering_waiver_is_used() {
         id: Uuid::from_u128(id),
         kind: Kind::AnnularRing,
         items: items.clone(),
+        jumper_conflict: None,
         measure: measure(value),
         at,
         reason: "Accepted".into(),
     };
     let finding = |value| Violation {
+        origin: Default::default(),
         kind: Kind::AnnularRing,
         message: String::new(),
         at,
@@ -270,11 +285,26 @@ fn hole_waivers_distinguish_minimum_from_maximum_before_tolerance() {
         let at = Point { x_nm: 0, y_nm: 0 };
         let items = vec!["footprint-1:2".to_owned()];
         let measure = |value| Some(Measure { value, limit: 400_000, gap_limit: None, layer: None, crosses: false });
-        let finding =
-            |value| Violation { kind, message: String::new(), at, items: items.clone(), clearance: None, nets: Vec::new(), measure: measure(value) };
+        let finding = |value| Violation {
+            origin: Default::default(),
+            kind,
+            message: String::new(),
+            at,
+            items: items.clone(),
+            clearance: None,
+            nets: Vec::new(),
+            measure: measure(value),
+        };
         for sign in [-1, 1] {
-            let waiver =
-                Waiver { id: Uuid::from_u128(1), kind, items: items.clone(), measure: measure(400_000 + sign * 50), at, reason: "Accepted".into() };
+            let waiver = Waiver {
+                id: Uuid::from_u128(1),
+                kind,
+                items: items.clone(),
+                measure: measure(400_000 + sign * 50),
+                jumper_conflict: None,
+                at,
+                reason: "Accepted".into(),
+            };
             assert_eq!(waiver.covers(&finding(400_000 + sign)), Ok(()));
             assert_eq!(waiver.covers(&finding(400_000 - sign)), Err(Stale::LimitChanged));
         }
@@ -288,9 +318,17 @@ fn a_parallel_run_waiver_follows_its_gap_limit() {
     let at = Point { x_nm: 0, y_nm: 0 };
     let measure = |gap| Some(Measure { value: 10 * MM, limit: 5 * MM, gap_limit: Some(gap), layer: None, crosses: false });
     let items = vec!["a".to_owned(), "b".to_owned()];
-    let waiver =
-        Waiver { id: Uuid::from_u128(1), kind: Kind::ParallelRun, items: items.clone(), measure: measure(300_000), at, reason: "Accepted".into() };
+    let waiver = Waiver {
+        id: Uuid::from_u128(1),
+        kind: Kind::ParallelRun,
+        items: items.clone(),
+        measure: measure(300_000),
+        jumper_conflict: None,
+        at,
+        reason: "Accepted".into(),
+    };
     let finding = |gap| Violation {
+        origin: Default::default(),
         kind: Kind::ParallelRun,
         message: String::new(),
         at,
@@ -315,10 +353,12 @@ fn an_edge_contact_waiver_does_not_cover_a_crossing() {
         kind: Kind::EdgeClearance,
         items: items.clone(),
         measure: measure(crosses),
+        jumper_conflict: None,
         at,
         reason: "Accepted".into(),
     };
     let finding = |crosses| Violation {
+        origin: Default::default(),
         kind: Kind::EdgeClearance,
         message: String::new(),
         at,
@@ -341,9 +381,17 @@ fn a_thermal_waiver_keeps_to_its_layer() {
     let [inner, outer] = [Uuid::from_u128(10), Uuid::from_u128(11)];
     let measure = |layer| Some(Measure { value: 1, limit: 2, gap_limit: None, layer: Some(layer), crosses: false });
     let items = vec!["footprint-1:1".to_owned(), Uuid::from_u128(20).to_string()];
-    let waiver =
-        Waiver { id: Uuid::from_u128(1), kind: Kind::ThermalSpokes, items: sorted(&items), measure: measure(inner), at, reason: "Accepted".into() };
+    let waiver = Waiver {
+        id: Uuid::from_u128(1),
+        kind: Kind::ThermalSpokes,
+        items: sorted(&items),
+        measure: measure(inner),
+        jumper_conflict: None,
+        at,
+        reason: "Accepted".into(),
+    };
     let finding = |layer| Violation {
+        origin: Default::default(),
         kind: Kind::ThermalSpokes,
         message: String::new(),
         at,

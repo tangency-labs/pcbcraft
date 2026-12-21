@@ -46,6 +46,11 @@ Press `0` for the isometric view and `2` to inspect the two parts underneath.
 [![Six resistors on the top face of a routed board](../book/images/board-3d-components.png)](../book/images/board-3d-components.png)
 [![R7 and R8 on the underside of the same board](../book/images/board-3d-components-bottom.png)](../book/images/board-3d-components-bottom.png)
 
+To check how quickly a large populated board appears and rotates, see the
+[3D board view diagnostics](../testing/performance-testing.md#3d-board-view-diagnostics).
+The offscreen probe times the first complete frame and camera orbit. A separate
+CPU report breaks down the work before upload.
+
 Unbound parts and packages marked as having no body leave the board visible.
 Use `pcb.inspect_model_states` to check missing records, unavailable files,
 hash mismatches or STEP reader failures. To bound memory, the viewer limits
@@ -260,8 +265,11 @@ command below. Both accept an optional `board` UUID and use board/1 coordinates
   external libraries. Missing or unbound models may be absent; `skipped_models`
   counts attempted placements skipped by the renderer, not all missing bindings.
 
-The read-only `pcbcraft_board_solid` library exposes `round_drills` for via,
-circular pad and non-plated hole centres before tessellation. Use the returned
+The read-only `pcbcraft_board_solid` library exposes `round_drills` for through via,
+circular pad and non-plated hole centres before tessellation. `depth_drills` lists
+the holes of blind and buried vias with the depths they run between, and
+`copper_depths_nm` the depth of each copper layer below the top face, which the 3D
+view and the exported board share. Use the returned
 board/1 XY coordinates with Z = 0 for the top face. `measure::Distance` reports
 the length between two points in nanometres or formatted millimetres (for
 example `20.000000 mm`). `measure::Path` reports individual legs and the total.

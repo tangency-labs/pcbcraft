@@ -72,16 +72,25 @@ On placement, the project records
 each definition's origin, exact commit, folder, file and fingerprints. **Refresh**
 fetches a new offer, not a project edit. Review project updates separately. The
 last snapshot reopens from the personal OS cache without contacting the remote.
-Cached sources that do not load on their own are
-first tried together, without any that would break a part that already resolves.
-Sources that fail beside the others are taken out together with every source that
-disputes one of them, and the rest is tried once more, so neither of two disputing
-sources is chosen. Each one still left is then tried alone and loads when no other cached source that
-also loads alone disputes it. Two such sources that dispute each other both stay
-unavailable; neither is chosen. This repeats while sources load, so a provider lets
-its dependents load. Sources that need each other stay unavailable while another
-cached source fails only because a third one failed; remove or refresh the failing
-source. A source that stays unavailable keeps its cache and shows why. A conflict names the
+
+Offline startup tries saved sources in registration order. Already loaded libraries
+keep priority. Deferred snapshots are tried together, then individually to find
+usable sources without an independently usable rival. If neither step loads
+anything, restore walks the deferred source IDs in ascending text order, skipping
+any snapshot that disputes one already picked. It tries those picks together.
+If none load, it tries the same rule in descending order. For example, two usable
+rivals left in the queue favor the earlier ID. If that choice leaves a missing
+footprint and nothing loads, the reverse order can restore a mutually dependent
+pair instead. Only validated batches load; this does not find every possible set.
+
+For **D** deferred snapshots, at most **D** passes run: another pass requires a
+successful load. Each pass tries at most four batches (all, uncontested individual
+picks, ascending, descending), each with at most one retry after dropping failures
+and their rivals, plus one individual probe per snapshot. That means at most
+**9 × D²** staging attempts and as many snapshot validations per restore call.
+No choices or changes to project pins are saved.
+
+A source that stays unavailable keeps its cache and shows why. A conflict names the
 record. It also names the other source when the restore can tell which one holds it,
 but not when the source would break a record that already resolves. Refresh or disconnect it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
 revision fingerprints, including records omitted by later commits. A full history
@@ -445,6 +454,61 @@ so ordinary external publishing stays separate. Locked placements, footprints wi
 pad test-point marks or board-local pad overrides, and placements whose pinned package or terminal map disagrees
 with the current assignment or accepted baseline must be unlocked, cleared, or
 reconciled before previewing or applying a local variant.
+
+## Project-only symbol variants
+
+To customize the schematic symbol of some part instances without changing any
+external library or the other instances, right-click a placed symbol on the
+schematic and choose **Edit Symbol in This Project…** (also in the symbol's
+Properties). It opens a copy in the Symbol Editor, targeted at that part instance,
+or at every selected part instance when all of them share the same symbol. Edit
+the drawing, pin names and pin appearance; electrical types, connection points
+and the terminals of each unit cannot change. Choose **Apply to part instance**
+in the Symbol Editor's Library menu or Library ribbon tab, or run
+`app.library_apply_local_symbol` in live MCP. `library.preview_local_symbol` and
+`library.apply_local_symbol` take the same `instances` set and authoring `item`
+in headless or live MCP. Closing the draft without applying it changes nothing.
+
+The copy records the exact source library, symbol ID and revision in the
+`forked_symbol` field of the draft. Preview and Apply require `forked_symbol` to
+match the symbol pinned on every selected instance and refuse detached drafts or
+stale drafts whose instances now use another symbol, leaving the draft open.
+Start a new copy from the symbol now placed. Saving a standalone draft with
+**Save Library Copy…** or **Download Library Item…** omits `forked_symbol` so
+saved `.pcitem.json` drafts stay readable by older editors under their existing
+`pcbcraft-library-item/*` formats; reopening a saved file never recreates a
+project apply target, and direct MCP Preview/Apply refuse that detached copy.
+
+Apply pins a fresh immutable symbol under `project-<project-uuid>` at revision
+`1` in saved symbol format 13, with the origin's library, ID and revision recorded
+in `provenance.origin`. The origin licence comes from the pinned symbol, not
+editable draft metadata; legacy symbols without a recorded licence can still be
+customized in-project (retaining their pinned attribution and inferred simulation
+model), while standalone exports still require a recorded licence. For older
+shipped symbols whose simulation model was inferred from their library address,
+the copy saves that binding explicitly so later edits still simulate offline;
+Preview and Apply refuse drafts that add, remove or change the pinned symbol's
+effective simulation model. Apply updates the selected instances and their placed
+units in one project undo step, and returns to the schematic. A symbol-only
+instance with a footprint keeps its terminal map, which must still cover the
+copy. For native part instances, an orderable manufacturer part selection names
+the original part and must be cleared first; an edit that renames a terminal in a
+way that breaks an existing assembly variant substitution is also refused until
+that substitution is cleared or updated. Apply then derives one Project-only
+generic part revision per original part that keeps the category, fixed
+parameters, package footprints and terminal mappings while pointing the part's
+symbol reference to the local symbol. Both records appear under **Project-only**
+in the Library browser, survive offline folder and archive round trips, and
+cannot be published back to external `project-*` destinations. Any refusal leaves
+the project unchanged.
+
+**Format compatibility:** Saving a project after applying a Project-only symbol
+variant writes `pcbcraft-symbol/13` for the pinned variant, so builds that stop
+at symbol format 12 refuse to open the saved project (including unaffected sheets
+and instances) rather than discarding provenance. There is no downgrade path for
+a saved format-13 project: if an older build must take over later, keep a
+pre-edit project copy before saving (restoring that copy will not include later
+edits) or open the project with a build that supports symbol format 13.
 
 ## Adopt compatible revisions
 
@@ -965,7 +1029,11 @@ It takes the destination `documents` (including `library.json`, as for
   accuracy can [still be refused](../design/geometry-kernel.md#known-limits-and-open-work).
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
-  revision, or `allow_older`. Content identical to the latest revision is refused
+  revision, or `allow_older`. Without either, the import is refused with an
+  error that names the latest revision, the `base_revision` to pass and the
+  revision the import would become; `app.library_import_model` refuses it
+  before starting its worker, against the loaded catalog, so the call itself
+  fails. Content identical to the latest revision is refused
   as already published; older revisions are not compared.
 - **Result.** `address`, the record in `documents` under its generated path
   (`models/<stem>-r<N>.json`; a later revision keeps the existing record's

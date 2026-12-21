@@ -80,7 +80,7 @@ fn unconnected_findings_name_their_net() {
             .collect();
         terminals.sort();
         terminals.dedup();
-        assert_eq!(finding.nets, vec![ShortNet { net: line.net, name: name.clone(), terminals }]);
+        assert_eq!(finding.nets, vec![ShortNet { net: line.net, name: name.clone(), terminals, pads: Vec::new(), network: None }]);
         let shown = &json!(finding)["nets"][0];
         assert_eq!((shown["net"].as_u64(), shown["name"].as_str()), (Some(line.net as u64), Some(name.as_str())));
     }
@@ -357,6 +357,8 @@ fn copper_at_a_cut_out_edge_keeps_the_edge_findings() {
     let across = outline_findings(&report, &across);
     assert_eq!(across.len(), 1, "{report:#?}");
     assert_eq!((across[0].kind, across[0].message.as_str()), (Kind::EdgeClearance, "Copper crosses the Board Outline"));
+    assert_eq!(json!(across[0])["measure"]["crosses"], true);
+    super::finding_tests::validate_report(&json!(report));
     assert!(outline_findings(&report, &near).is_empty(), "1 mm from the cut-out clears the 0.3 mm rule: {report:#?}");
     let strict = view(&s).check_design(Rules { edge_clearance_nm: 1_000_000, ..Rules::default() });
     let near = outline_findings(&strict, &near);
@@ -545,7 +547,7 @@ fn ambiguous_meeting_outlines_report_ambiguity_with_drawing_ids() {
 }
 /// Build a validated library footprint holding plated circular drills, a plated slot, an SMD pad,
 /// non-plated circular holes and non-plated mechanical slots, and place it on a board.
-fn mixed_holes_board(setup_layers: bool) -> Session {
+pub(super) fn mixed_holes_board(setup_layers: bool) -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     if setup_layers {

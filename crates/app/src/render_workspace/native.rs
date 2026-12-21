@@ -29,6 +29,9 @@ use uuid::Uuid;
 #[cfg(not(target_arch = "wasm32"))]
 use {egui::emath::GuiRounding, pcbcraft_engine::board::view::BoardView, std::time::Instant};
 
+#[cfg(all(feature = "performance-harness", not(target_arch = "wasm32")))]
+pub(crate) mod bench;
+
 /// A job may publish only to the original view, board and immutable project revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
@@ -3312,7 +3315,9 @@ mod tests {
         )
         .unwrap();
         assert!(depths.iter().any(|&z| (z - copper::RASTER_OFFSET_MM).abs() < 1e-8));
-        assert!(depths.iter().any(|&z| (z + 1.6 / 3.).abs() < 1e-8));
+        let inner_nm = pcbcraft_board_solid::copper_depths_nm(board, 1_600_000).into_iter().find(|(id, _)| *id == inner.0).map(|(_, nm)| nm).unwrap();
+        assert!(inner_nm > 0 && inner_nm < 1_600_000, "inner copper lies inside the board");
+        assert!(depths.iter().any(|&z| (z + inner_nm as f64 * 1e-6).abs() < 1e-8), "inner copper follows the stackup depth");
     }
 
     /// Check the left Browser's board choices independently of the current single-board engine.

@@ -93,7 +93,7 @@ before treating an older plan as implemented behavior.
 | Import SVG or DXF artwork or a board outline | [Artwork import](pcb/artwork-import.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |
 | Board rules and materials | [Board rules](pcb/board-rules.md) · [Scoped design rules](pcb/design-rules.md) · [Reuse rules on another project](formats/rule-sets.md) · [Decoupling distance](pcb/decoupling.md) · [Materials and dielectric construction](pcb/board-materials.md) |
-| Waived design check findings | [Waive a finding, stale waivers and commands](pcb/waivers.md) |
+| Board design check findings | [Read rule IDs, sources and measurements](pcb/drc-findings.md) · [Waive a finding, stale waivers and commands](pcb/waivers.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](pcb/net-class-editor.md) |
 | Parts, sources and definition editing | [Native library sources](libraries/native-library-sources.md) · [Parts Library workspace](libraries/library-workspace.md) · [Properties and library editors](libraries/properties-and-library-editors.md) |
 | Included and example definitions | [Bundled symbol libraries](libraries/builtin-symbol-libraries.md) · [Symbol libraries](libraries/symbol-library.md) · [Starter footprints](libraries/footprint-library.md) · [Native-parts example](../examples/native-parts/README.md) · [Simulation library](../libraries/simulation/README.md) |
