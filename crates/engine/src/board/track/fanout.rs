@@ -631,7 +631,7 @@ impl<'q> Planner<'q> {
         }
         for (contour, layers) in via.map(|v| (v, &self.copper[..])).into_iter().chain([(stub, std::slice::from_ref(&layer))]) {
             if let Some(drills) = &self.drills
-                && let Some(block) = drills.check_copper(self.query, pad, contour, at)
+                && let Some(block) = drills.check_copper(self.query, pad, contour, layers, at)
             {
                 return Ok(Some(block));
             }

@@ -1,5 +1,6 @@
-//! Optional manufacturing checks for signal escapes. A drill crosses every layer;
-//! ordinary layer-local copper clearance does not imply either spacing rule.
+//! Optional manufacturing checks for signal escapes. A drill crosses every layer it passes, all
+//! of them for a pad or a through via and only its own for a blind or buried via; ordinary
+//! layer-local copper clearance does not imply either spacing rule.
 use super::*;
 use crate::board::{
     clearance::index::Tree,
@@ -51,12 +52,18 @@ impl Drills {
         self.tree.candidates(contour.bounds(), limit as f64).into_iter().map(|i| &self.source[i]).chain(&self.staged)
     }
 
-    /// Existing and previously accepted drills against a track, via land or reserved continuation.
-    pub(crate) fn check_copper(&self, query: &ClearanceQuery, pad: usize, copper: &Contour, at: Point) -> Option<Block> {
+    /// Existing and previously accepted drills against a track, via land or reserved continuation
+    /// on `layers`. The hole of a blind or buried via is skipped where it does not reach any of
+    /// those layers; any other hole goes through the whole board.
+    pub(crate) fn check_copper(&self, query: &ClearanceQuery, pad: usize, copper: &Contour, layers: &[Uuid], at: Point) -> Option<Block> {
         let limit = self.rules.hole_to_copper_nm?;
         let objects = query.objects();
         self.near(copper, limit).find_map(|hole| {
             if hole.owners.iter().any(|&owner| same_drill_net(&objects[owner], &objects[pad])) {
+                return None;
+            }
+            let via_only = !hole.owners.is_empty() && hole.owners.iter().all(|&owner| objects[owner].kind == ObjectKind::Via);
+            if via_only && !hole.owners.iter().any(|&owner| objects[owner].layers.iter().any(|layer| layers.contains(layer))) {
                 return None;
             }
             copper_block(&hole.contour, copper, limit, &hole.name, at)
