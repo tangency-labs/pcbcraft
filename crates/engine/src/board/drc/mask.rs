@@ -189,6 +189,7 @@ impl SliverCheck {
         let (_, sliver) = self.slivers.pop_first()?;
         let side = if self.face == 0 { "Front" } else { "Back" };
         Some(Violation {
+            origin: super::Origin::Standard,
             kind: Kind::MaskSliver,
             message: {
                 let (gap, rule) = crate::board::gap_text::gap_and_rule_mm(sliver.gap, limit);
@@ -206,6 +207,7 @@ impl SliverCheck {
 /// A finding that the sliver rule could not check part of the mask, with the reason.
 fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
     Violation {
+        origin: super::Origin::Standard,
         kind: Kind::MaskSliverUnavailable,
         message: format!("Solder mask sliver could not be checked: {reason}"),
         at,
