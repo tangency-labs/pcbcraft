@@ -84,12 +84,17 @@ violations and repeats waived findings separately. To continue, pass `next` as
 `after` with the same rules and `fingerprint`.
 
 Compare each page's `revision` with the first page, and restart from page one
-if `revision` changes, if `stale` is true, or if you reconnect to a different
-build. Resetting authored board rules whose values equal the built-in defaults
-advances `revision` and changes `sources` from `board` to `builtin` without
-changing the findings, so `fingerprint` can match, `stale` can stay `false`,
-and both pages can validate while a combined report attributes findings to the
-wrong source. Likewise, an older build can return the same `fingerprint` and
-`stale: false` while omitting `rule_id` and `rule_source`. Validate each page,
-including the first, against the output schema you expect before adding it to
-the report.
+if `revision` changes, if `stale` is true, or after any session change
+(including reconnecting to the same build or a different build). Within a
+session, resetting authored board rules whose values equal the built-in
+defaults advances `revision` and changes `sources` from `board` to `builtin`
+without changing the findings, so `fingerprint` can match, `stale` can stay
+`false`, and both pages can validate while a combined report attributes
+findings to the wrong source. Across sessions, even on the same build, a newly
+opened session can reuse the previous session's `revision` after saved rules
+change between explicitly authored defaults and built-in defaults, leaving
+`fingerprint` unchanged, `stale` `false`, and schema validation passing while
+`sources` differs. Likewise, reconnecting to an older build can return the same
+`fingerprint` and `stale: false` while omitting `rule_id` and `rule_source`.
+Validate each page, including the first, against the output schema you expect
+before adding it to the report.
