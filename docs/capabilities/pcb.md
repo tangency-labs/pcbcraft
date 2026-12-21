@@ -203,7 +203,7 @@
   paths containing an internal old via; teardrops on removed copper are reported in
   `removed_teardrops`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
-  clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
+  internal footprint jumper net conflicts, clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,

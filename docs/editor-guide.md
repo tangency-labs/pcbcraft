@@ -284,6 +284,8 @@ In desktop builds, the left end of the status bar names the open project and, fo
 project, its folder or archive path; hovering the name shows the full path. Two copies of the
 same project in different folders are therefore distinguishable without leaving the editor.
 An untitled project shows only its name, and the browser build always shows only its name.
+When an action is refused, the reason beside it shows lengths and positions in the display units.
+Commands report the same reason in nanometres.
 
 The right end of the bottom status bar shows the grid point under the pointer (**X**, **Y**,
 with Y increasing down), the **Grid** button and the display unit. Click the unit, or press
