@@ -935,4 +935,53 @@ fn jumper_cursor_resumes_equal_anchor_order_and_marks_stale_on_shift() {
     let mut plain = fixture(&two_pad_footprint("plain-only", 5_000_000, false), &[["GND_A", "GND_B"]], true, false);
     let plain_report = plain.execute(CHECK_DESIGN, &json!({"after": cursor, "limit": 1})).unwrap()["design_check"].clone();
     assert_eq!(plain_report["stale"], json!(true));
+
+    // Filtered jumper paging emits the compact jumper cursor, continues across equal-anchor rows
+    // in both sync and resumable checks, and fails closed on ordinal shift while preserving
+    // overall board totals and failing status.
+    let filter_params = json!({"kinds": ["jumper_nets"], "nets": ["LOCAL_A"], "limit": 1});
+    let filtered_first = base.execute(CHECK_DESIGN, &filter_params).unwrap()["design_check"].clone();
+    assert_eq!(filtered_first["violations"], json!([pair[0]]));
+    assert_eq!(filtered_first["total"], json!(2));
+    assert_eq!(filtered_first["overall"], full["overall"]);
+    assert_eq!(filtered_first["overall"]["passed"], json!(false));
+    let filtered_cursor = filtered_first["next"].as_str().expect("filtered jumper page must return next cursor").to_owned();
+    let parsed_filtered = Cursor::parse(&filtered_cursor).unwrap();
+    assert!(!parsed_filtered.compact(), "jumper_nets must use specialized compact tag, not oversized @finding replay");
+    assert_eq!(parsed_filtered.0.3.len(), 1);
+
+    let filtered_next_params = json!({
+        "kinds": ["jumper_nets"],
+        "nets": ["LOCAL_A"],
+        "after": filtered_cursor,
+        "limit": 1,
+        "fingerprint": filtered_first["fingerprint"]
+    });
+    let filtered_second = base.execute(CHECK_DESIGN, &filtered_next_params).unwrap()["design_check"].clone();
+    assert_eq!(filtered_second["violations"], json!([pair[1]]));
+    assert_eq!(filtered_second["offset"], json!(1));
+    assert_eq!(filtered_second["total"], json!(2));
+    assert_eq!(filtered_second["overall"], full["overall"]);
+    assert_eq!(filtered_second["stale"], json!(false));
+    assert!(filtered_second["next"].is_null());
+
+    let mut filtered_job = base.design_check_job(&filtered_next_params).unwrap();
+    assert!((0..1_000).any(|_| filtered_job.step(1)));
+    assert_eq!(json!(filtered_job.take_report().unwrap()), filtered_second);
+
+    let shifted_filtered = shifted
+        .execute(CHECK_DESIGN, &json!({"kinds": ["jumper_nets"], "nets": ["LOCAL_A"], "after": filtered_cursor, "limit": 1}))
+        .unwrap()["design_check"]
+        .clone();
+    assert_eq!(shifted_filtered["fingerprint"], filtered_first["fingerprint"]);
+    assert_eq!(shifted_filtered["stale"], json!(true));
+    assert_eq!(shifted_filtered["overall"], full["overall"]);
+    assert_eq!(shifted_filtered["overall"]["passed"], json!(false));
+
+    let empty_filtered =
+        base.execute(CHECK_DESIGN, &json!({"kinds": ["jumper_nets"], "nets": ["NO_SUCH_NET"], "limit": 1})).unwrap()["design_check"].clone();
+    assert_eq!(empty_filtered["violations"], json!([]));
+    assert_eq!(empty_filtered["total"], json!(0));
+    assert_eq!(empty_filtered["overall"], full["overall"]);
+    assert_eq!(empty_filtered["overall"]["passed"], json!(false));
 }
