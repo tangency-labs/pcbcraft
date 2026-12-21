@@ -111,6 +111,28 @@ fn zone_browser_selects_one_multilayer_outline() {
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// Switching panes before the next Browser frame drops only the old preview, keeping selection.
+#[test]
+fn zone_browser_hover_expires_on_pane_switch() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let zone = zones(&h)[0].id;
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.split_editors(&ctx, true);
+    let owner = app.views.active.id();
+    let next = app.views.other_mut().id();
+    app.views.active.board.zones.select(Some(zone.to_string()));
+    app.views.active.board.zones.browser_hover = Some(zone);
+    app.activate_editor(&ctx, owner);
+    assert_eq!(app.views.active.board.zones.browser_hover, Some(zone));
+    app.activate_editor(&ctx, next);
+    assert_eq!(app.views.active.id(), next);
+    let previous = &app.views.view(owner).unwrap().board.zones;
+    assert_eq!(previous.browser_hover, None);
+    assert_eq!(previous.selection(), std::collections::BTreeSet::from([zone]));
+}
+
 /// Both shipped shapes create one transaction with promotion, preserve no-fill copper, and undo exactly.
 #[test]
 fn real_zone_rectangle_and_polygon_are_single_edits() {
