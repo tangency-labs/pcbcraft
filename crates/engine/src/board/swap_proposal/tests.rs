@@ -860,7 +860,7 @@ fn aux_pad_fixture(links: &[(&str, &str, Point)]) -> Fixture {
         .apply(
             ASSIGN_FOOTPRINT,
             &json!({"component":format!("component-{quad}"),"library":SOURCE,"definition":"quad-aux","definition_revision":1,
-            "mapping":mapping,"expected_revision":session.revision()}),
+            "mapping":mapping,"unconnected_pads":["1aux","2aux"],"expected_revision":session.revision()}),
         )
         .unwrap();
     session
@@ -887,8 +887,9 @@ fn auxiliary_jumper_pad_track_marks_terminal_routed() {
     let mut snapshot = fixture.session.snapshot().unwrap();
     let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
     let key = board.footprints()[board.by_component[&fixture.quad]].key().unwrap();
-    std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).jumper_groups =
-        vec![super::super::pad_groups::Group { id: "j1".into(), pads: vec!["1".into(), "1aux".into()] }];
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = super::super::definition::USER_ARTWORK_FORMAT.into();
+    definition.jumper_groups = vec![super::super::pad_groups::Group { id: "j1".into(), pads: vec!["1".into(), "1aux".into()] }];
     fixture.session.open_snapshot(snapshot);
 
     // Route a track touching only unmapped pad 1aux at (0, -2 mm), away from pad 1 at (0, 0).
@@ -921,8 +922,9 @@ fn auxiliary_jumper_pad_track_marks_terminal_routed() {
     let mut snapshot = single_unwired.session.snapshot().unwrap();
     let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
     let key = board.footprints()[board.by_component[&single_unwired.quad]].key().unwrap();
-    std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).jumper_groups =
-        vec![super::super::pad_groups::Group { id: "j2".into(), pads: vec!["2".into(), "2aux".into()] }];
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = super::super::definition::USER_ARTWORK_FORMAT.into();
+    definition.jumper_groups = vec![super::super::pad_groups::Group { id: "j2".into(), pads: vec!["2".into(), "2aux".into()] }];
     single_unwired.session.open_snapshot(snapshot);
     let report = single_unwired.propose(json!({}));
     assert_eq!(report["proposals"], json!({"rows":[],"omitted":0}));
@@ -945,7 +947,8 @@ fn cross_terminal_jumper_group_prevents_internal_short_swap() {
             "expected_revision":fixture.session.revision()}),
         )
         .unwrap();
-    let preview = fixture.session.execute(super::super::update::PREVIEW_UPDATE, &json!({})).unwrap();
+    let preview =
+        fixture.session.execute(super::super::update::PREVIEW_UPDATE, &json!({"expected_revision":fixture.session.revision()})).unwrap();
     let token = preview["board_update_preview"]["plan_token"].clone();
     fixture
         .session
@@ -955,8 +958,9 @@ fn cross_terminal_jumper_group_prevents_internal_short_swap() {
     let mut snapshot = fixture.session.snapshot().unwrap();
     let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
     let key = board.footprints()[board.by_component[&fixture.quad]].key().unwrap();
-    std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).jumper_groups =
-        vec![super::super::pad_groups::Group { id: "short-guard".into(), pads: vec!["1".into(), "2".into()] }];
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = super::super::definition::USER_ARTWORK_FORMAT.into();
+    definition.jumper_groups = vec![super::super::pad_groups::Group { id: "short-guard".into(), pads: vec!["1".into(), "2".into()] }];
     fixture.session.open_snapshot(snapshot);
 
     for include_routed in [false, true] {
@@ -982,8 +986,9 @@ fn jumpered_multiland_terminal_matches_placement_report_and_zero_inter_land_leng
         let mut snapshot = fixture.session.snapshot().unwrap();
         let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
         let key = board.footprints()[board.by_component[&fixture.quad]].key().unwrap();
-        std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).jumper_groups =
-            vec![super::super::pad_groups::Group { id: "j2".into(), pads: vec!["2".into(), "2b".into()] }];
+        let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = super::super::definition::USER_ARTWORK_FORMAT.into();
+        definition.jumper_groups = vec![super::super::pad_groups::Group { id: "j2".into(), pads: vec!["2".into(), "2b".into()] }];
         fixture.session.open_snapshot(snapshot);
     };
 
