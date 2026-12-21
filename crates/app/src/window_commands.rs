@@ -3084,6 +3084,9 @@ mod live {
                     if let Some(mode) = crate::nav_mode::toggle_mode(id)
                         && let Some(view) = self.views.view_mut(view)
                     {
+                        if view.library.is_some() && matches!(mode, crate::nav_mode::NavMode::Pan | crate::nav_mode::NavMode::Zoom) {
+                            return Err("Pan Mode and Zoom Mode are not available in the Parts Library browser.".into());
+                        }
                         let on = params.get("on").and_then(Value::as_bool);
                         view.nav_toggle.apply_command(mode, on, None);
                     }

@@ -7311,6 +7311,16 @@ export interface CommandSignatures {
     "view": number;
   }): unknown;
   /** Window command. */
+  "view.orbit_mode"(options: {
+    "on"?: boolean;
+    "view": number;
+  }): unknown;
+  /** Window command. */
+  "view.pan_mode"(options: {
+    "on"?: boolean;
+    "view": number;
+  }): unknown;
+  /** Window command. */
   "view.rename_preset"(options: {
     "name": string;
     "preset": string;
@@ -7528,6 +7538,11 @@ export interface CommandSignatures {
   "view.zoom"(options: {
     "view": number;
     "zoom_percent": number;
+  }): unknown;
+  /** Window command. */
+  "view.zoom_mode"(options: {
+    "on"?: boolean;
+    "view": number;
   }): unknown;
   /** Window command. */
   "view.zoom_to_selection"(options: {

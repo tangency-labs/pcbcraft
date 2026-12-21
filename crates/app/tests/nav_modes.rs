@@ -679,5 +679,71 @@ fn nav_mode_window_commands_and_ctrl_k_command_search() -> TestResult {
     h.key_press(Key::Enter);
     h.run();
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan));
+    press_key(&mut h, Key::Escape);
+    assert_eq!(h.state().active_nav_mode(), None);
+    Ok(())
+}
+
+/// Verify that Pan Mode and Zoom Mode are refused on the Parts Library browser (both via the
+/// window dispatcher and via Command Search, with Escape closing the search cleanly), while
+/// activating them from Command Search and exiting with Escape continues to work on every
+/// editable canvas (Schematic, PCB Layout, Symbol Editor, and Footprint Editor).
+#[test]
+fn nav_mode_refuses_parts_library_browser_and_allows_editable_canvases() -> TestResult {
+    // Parts Library browser refuses Pan Mode and Zoom Mode via window command and Command Search.
+    let mut h = new_harness(app_with_nav_keys()?);
+    enter_new_schematic(&mut h);
+    switch_workspace(&mut h, "Parts Library");
+    let ctx = h.ctx.clone();
+    let view = h.state().active_view_id();
+
+    for id in [keymap::VIEW_PAN_MODE, keymap::VIEW_ZOOM_MODE] {
+        let toggle = h.state_mut().run_window_command(&ctx, id, &json!({"view": view}));
+        assert!(toggle.is_err(), "{id} toggle should be refused on Parts Library browser");
+        let set = h.state_mut().run_window_command(&ctx, id, &json!({"view": view, "on": true}));
+        assert!(set.is_err(), "{id} on=true should be refused on Parts Library browser");
+        assert_eq!(h.state().active_nav_mode(), None);
+    }
+
+    for title in ["Pan Mode", "Zoom Mode"] {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+        h.run();
+        h.event(Event::Text(title.to_owned()));
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+        assert!(h.ctx.text_edit_focused(), "{title} refusal should keep Command Search open on Parts Library");
+        assert_eq!(h.state().active_nav_mode(), None);
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(!h.ctx.text_edit_focused(), "Escape should close Command Search on Parts Library");
+        assert_eq!(h.state().active_nav_mode(), None);
+    }
+
+    // Editable canvases accept Pan Mode and Zoom Mode from Command Search and exit on Escape.
+    for canvas in ["Schematic", "PCB Layout", "Symbol Editor", "Footprint Editor"] {
+        let mut h = new_harness(app_with_nav_keys()?);
+        match canvas {
+            "Schematic" => enter_new_schematic(&mut h),
+            "PCB Layout" => enter_new_board(&mut h),
+            editor => {
+                enter_new_schematic(&mut h);
+                switch_workspace(&mut h, editor);
+                h.get_by_label("Library canvas");
+            }
+        }
+        for (title, expected) in [("Pan Mode", NavMode::Pan), ("Zoom Mode", NavMode::Zoom)] {
+            h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+            h.run();
+            h.event(Event::Text(title.to_owned()));
+            h.run();
+            h.key_press(Key::Enter);
+            h.run();
+            assert!(!h.ctx.text_edit_focused(), "{canvas}: Command Search should close after running {title}");
+            assert_eq!(h.state().active_nav_mode(), Some(expected), "{canvas}: {title} should activate from Command Search");
+            press_key(&mut h, Key::Escape);
+            assert_eq!(h.state().active_nav_mode(), None, "{canvas}: Escape should exit {title}");
+        }
+    }
     Ok(())
 }
