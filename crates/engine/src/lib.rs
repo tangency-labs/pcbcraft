@@ -5957,11 +5957,16 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: TUNE_TRACK_LENGTH,
         title: "Tune Track Length",
-        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, or brings a matching-group member to its group's target, in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
+        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, or brings a matching-group member to its group's target (a signal path member's longest unshared segment by default), in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
-            Param { name: "track", required: true, summary: "UUID of the straight track segment to tune", kind: ParamKind::TrackId },
+            Param {
+                name: "track",
+                required: false,
+                summary: "UUID of the straight track segment to tune; required unless group and member name a signal path member, whose default segment (the longest straight track that only it uses, named in pcb.matching_group_report) is then tuned",
+                kind: ParamKind::TrackId,
+            },
             Param {
                 name: "add_length_nm",
                 required: false,
@@ -5986,7 +5991,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "member",
                 required: false,
-                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path. A pair member is refused; tune it with pcb.tune_pair_length",
+                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path, and a path member's default segment is tuned when track is omitted. A pair member is refused; tune it with pcb.tune_pair_length",
                 kind: ParamKind::MatchingMember,
             },
             Param {
@@ -6575,7 +6580,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "hole_spacing",
                 required: false,
-                summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
+                summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unset, and drills that overlap or touch are reported either way. Omit the parameter to keep the saved ones",
                 kind: ParamKind::HoleSpacing,
             },
             Param {
@@ -7474,7 +7479,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "hole_to_hole_nm",
                 required: false,
-                summary: "Request-local minimum drill edge to drill edge distance; unchecked unless given here or saved, and cannot weaken a saved value",
+                summary: "Request-local minimum drill edge to drill edge distance; when not given here or saved, only drills that overlap or touch are reported. Cannot weaken a saved value",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -7707,7 +7712,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_VARIANT_MATRIX,
         title: "Export Assembly Variant Matrix",
-        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
+        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part the BOM or placement file can list (no power symbols or parts excluded from the board), in natural reference order, and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
         params: &[],
     },
     board::assembly::bom::check::COMMAND,
@@ -8529,7 +8534,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::matching_groups::report::REPORT,
         title: "Matching Group Report",
-        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member's routed length (a net between its two pads, a path through series parts, a differential pair as the mean of its sides with its skew), the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason.",
+        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member's routed length (a net between its two pads, a path through series parts, a differential pair as the mean of its sides with its skew), the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason. A path member also lists each segment's routed length, the length it still needs and the track pcb.tune_track_length would meander by default.",
         params: &[
             BOARD,
             Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to evaluate every group" },

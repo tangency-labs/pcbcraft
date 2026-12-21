@@ -47,6 +47,11 @@ uses that default when the package has neither its own model nor an explicit
 **No body** setting. A linked default requires its library and exact revision
 to remain available.
 
+Rotation turns the model about X, then Y, then Z. The preview matches the
+board for compound turns, such as a connector stood up and then turned. For
+the stored angles and the order of each axis, see
+[imported footprint bodies](../design/3d-model-records.md#imported-footprint-bodies).
+
 ### How to import a 3D model
 
 1. Open **Parts Library** and make sure a writable folder library is listed

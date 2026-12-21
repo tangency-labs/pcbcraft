@@ -11981,7 +11981,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 79,
+            "maxItems": 2096,
             "minItems": 1,
             "type": "array"
           },
@@ -32538,7 +32538,6 @@
         },
         "required": [
           "expected_revision",
-          "track",
           "amplitude_max_nm"
         ],
         "type": "object"
