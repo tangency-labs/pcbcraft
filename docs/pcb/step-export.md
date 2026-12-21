@@ -70,7 +70,10 @@ reader refused one of its solids. `linked STEP body unavailable` and
 redistribution decisions.
 
 - **MCP (`pcb.export_step`)** returns structured lists of `components` (each
-  written part's reference and placement ID), `excluded` (parts left out by
+  written part's generated occurrence name in `reference` — following the naming
+  rule in [What the file holds](#what-the-file-holds), such as
+  `board (footprint-N)` or `R? (footprint-N)`, rather than the project
+  reference — and placement ID in `footprint`), `excluded` (parts left out by
   redistribution policy, `do_not_populate` or `pending_removal` when `exclude_dnp`
   is on, or `components_disabled` for board-only export), and
   `unbound` (each placed footprint that got no body, with `reason`), together
@@ -128,10 +131,12 @@ pcbcraft-cli export-step board.pc board-with-copper.step --copper --exclude-dnp
 {"command":"pcb.export_step","params":{"path":"/absolute/path/board.step","exclude_dnp":true}}
 ```
 
-The MCP result lists `components`, `excluded` and `unbound` (each with
-`reference`, `footprint` and, where it applies, `reason`), `copper_layers`,
-`origin_nm`, `thickness_nm`, `bytes` and the written `path`. For a split
-project, `path` uses the resolved output directory, not a directory alias.
+The MCP result lists `components` (each with the generated occurrence name in
+`reference` and the placement ID in `footprint`), `excluded` and `unbound`
+(each with the footprint's trimmed `reference`, or placement ID when empty,
+`footprint` and `reason`), `copper_layers`, `origin_nm`, `thickness_nm`,
+`bytes` and the written `path`. For a split project, `path` uses the resolved
+output directory, not a directory alias.
 
 ## Not covered yet
 
