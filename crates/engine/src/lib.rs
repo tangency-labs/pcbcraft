@@ -8246,7 +8246,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::intent::SET,
         title: "Set Authored Electrical Intent",
-        summary: "Set net or class electrical intent. Replace voltage, continuous current and rise together or validate without saving.",
+        summary: "Set net or class electrical intent. Replace voltage and, if either sizing key is present, current and rise. Use dry_run to validate without saving.",
         params: &[
             INTENT_VERSION,
             EXPECTED_REVISION,
@@ -8255,7 +8255,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "intent",
                 kind: ParamKind::AuthoredIntent,
                 required: true,
-                summary: "Complete replacement; omitted or null fields are unset",
+                summary: "Omitted or null working_voltage clears voltage. Omit both maximum_continuous_current and allowed_temperature_rise to preserve existing sizing and its pending split review. Supplying either key, even null, replaces the pair; omitted or null members are cleared. Historical owners require a complete clear.",
             },
             Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Validate the same edit without publishing it" },
         ],
