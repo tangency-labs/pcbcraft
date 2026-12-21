@@ -37,6 +37,8 @@ const ROWS_PER_PAGE: usize = 25;
 const DIFF_PREVIEW_LIMIT: usize = 12;
 /// Maximum BSDL findings displayed inline per package before summarizing the remainder.
 const BSDL_FINDING_PREVIEW_LIMIT: usize = 8;
+/// Number of BSDL package terminal-to-pad assignments displayed per page when expanded.
+const BSDL_MAP_ROWS_PER_PAGE: usize = 25;
 /// Width of each BSDL package footprint dropdown.
 const BSDL_FOOTPRINT_WIDTH: f32 = 340.0;
 /// Dialog width in logical points, giving all seven preview columns room without horizontal cramping.
@@ -93,12 +95,25 @@ struct BsdlState {
     catalog_generation: u64,
     /// Unavailable-footprint or preview error, if any.
     error: Option<String>,
+    /// Packages whose full terminal-to-pad assignment table is expanded.
+    expanded_packages: std::collections::BTreeSet<String>,
+    /// Current 0-based page index for each expanded package's assignment table.
+    package_pages: BTreeMap<String, usize>,
 }
 
 impl BsdlState {
     fn new(parsed: Arc<Bsdl>, source_text: String, libraries: &Catalog) -> Result<Self, String> {
         let preview = parsed.preview(&BTreeMap::new())?;
-        Ok(Self { parsed, source_text, footprints: BTreeMap::new(), preview, catalog_generation: libraries.generation(), error: None })
+        Ok(Self {
+            parsed,
+            source_text,
+            footprints: BTreeMap::new(),
+            preview,
+            catalog_generation: libraries.generation(),
+            error: None,
+            expanded_packages: std::collections::BTreeSet::new(),
+            package_pages: BTreeMap::new(),
+        })
     }
 
     fn recompute(&mut self, libraries: &Catalog) {
@@ -431,12 +446,17 @@ fn loaded_footprint_options(libraries: &Catalog) -> Vec<FootprintOption> {
         .collect()
 }
 
+/// Format a package terminal's pad list: a single pad directly, or a parenthesized comma list for
+/// a scalar port mapped to multiple pads.
+fn format_bsdl_pads(pads: &[String]) -> String {
+    if pads.len() == 1 { pads[0].clone() } else { format!("({})", pads.join(", ")) }
+}
+
 /// Summarize one BSDL package's port-to-pad assignments in pin declaration order so distinct
 /// package maps (including reversed pad assignments on identical ports) stay visibly distinct.
 fn bsdl_pad_map_summary(pins: &[BsdlPin], package: &PackagePreview) -> String {
     let format_entry = |pin: &BsdlPin| -> Option<String> {
-        let pads = package.mapping.get(&pin.number)?;
-        let pads = if pads.len() == 1 { pads[0].clone() } else { format!("({})", pads.join(", ")) };
+        let pads = format_bsdl_pads(package.mapping.get(&pin.number)?);
         Some(format!("{}→{pads}", pin.name))
     };
     let head: Vec<String> = pins.iter().filter_map(format_entry).take(5).collect();
@@ -448,6 +468,42 @@ fn bsdl_pad_map_summary(pins: &[BsdlPin], package: &PackagePreview) -> String {
         let tail = pins.iter().rev().find_map(format_entry).unwrap_or_default();
         format!("Pad map: {}, …, {} ({} assigned)", head[..4].join(", "), tail, package.mapped_terminal_count)
     }
+}
+
+/// Collect every terminal-to-pad assignment in `package.mapping`, ordered by declared pin position
+/// (with any remaining mapped terminals appended in key order), returning `(terminal, pin_name,
+/// assignment_pads, plain_pads)`.
+fn bsdl_package_assignments(pins: &[BsdlPin], package: &PackagePreview) -> Vec<(String, String, String, String)> {
+    let mut rows = Vec::with_capacity(package.mapping.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for pin in pins {
+        if let Some(pads) = package.mapping.get(&pin.number) {
+            seen.insert(pin.number.as_str());
+            rows.push((pin.number.clone(), pin.name.clone(), format_bsdl_pads(pads), pads.join(", ")));
+        }
+    }
+    for (terminal, pads) in &package.mapping {
+        if !seen.contains(terminal.as_str()) {
+            rows.push((terminal.clone(), "—".to_owned(), format_bsdl_pads(pads), pads.join(", ")));
+        }
+    }
+    rows
+}
+
+/// Build one page of table entries for an expanded BSDL package map. Assignment occupies column 0
+/// (the widest flex column) so each row unambiguously pairs pin name, terminal and pads.
+fn bsdl_package_table_entries(package_name: &str, rows: &[(String, String, String, String)], page: usize) -> Vec<TableEntry> {
+    rows.iter()
+        .skip(page.saturating_mul(BSDL_MAP_ROWS_PER_PAGE))
+        .take(BSDL_MAP_ROWS_PER_PAGE)
+        .map(|(terminal, pin_name, formatted_pads, plain_pads)| TableEntry {
+            key: format!("bsdl-{package_name}-{terminal}"),
+            selected: false,
+            branch: None,
+            nested: false,
+            cells: vec![format!("{pin_name} (#{terminal}) → {formatted_pads}"), terminal.clone(), pin_name.clone(), plain_pads.clone()],
+        })
+        .collect()
 }
 
 /// The example rows shown while the source field is empty: one power pin and one I/O pin.
@@ -954,6 +1010,67 @@ impl PcbApp {
                                 }
                             });
                         pcbcraft_chrome::automation::publish(ui, &choice_response.response, handle);
+
+                        if !package.mapping.is_empty() {
+                            let expanded = bsdl_state.expanded_packages.contains(&package.name);
+                            let toggle_label = if expanded {
+                                format!("Hide {} pad map", package.name)
+                            } else {
+                                format!("Show {} pad map ({})", package.name, package.mapping.len())
+                            };
+                            if controls::form_button(ui, true, &toggle_label, format!("{scope}:bsdl:package:{}:toggle_map", package.name)).clicked() {
+                                if expanded {
+                                    bsdl_state.expanded_packages.remove(&package.name);
+                                } else {
+                                    bsdl_state.expanded_packages.insert(package.name.clone());
+                                }
+                            }
+                            if bsdl_state.expanded_packages.contains(&package.name) {
+                                let assignments = bsdl_package_assignments(&bsdl_state.preview.pins, package);
+                                let total_assignments = assignments.len();
+                                let pages = total_assignments.div_ceil(BSDL_MAP_ROWS_PER_PAGE).max(1);
+                                let page = bsdl_state.package_pages.entry(package.name.clone()).or_insert(0);
+                                *page = (*page).min(pages.saturating_sub(1));
+                                ui.horizontal_wrapped(|ui| {
+                                    if controls::form_button(
+                                        ui,
+                                        *page > 0,
+                                        &format!("Previous {} page", package.name),
+                                        format!("{scope}:bsdl:package:{}:previous", package.name),
+                                    )
+                                    .clicked()
+                                    {
+                                        *page = page.saturating_sub(1);
+                                    }
+                                    ui.label(shell::dim(format!(
+                                        "{} map: Page {} of {} · {} {}",
+                                        package.name,
+                                        *page + 1,
+                                        pages,
+                                        total_assignments,
+                                        plural(total_assignments, "assignment", "assignments"),
+                                    )));
+                                    if controls::form_button(
+                                        ui,
+                                        *page + 1 < pages,
+                                        &format!("Next {} page", package.name),
+                                        format!("{scope}:bsdl:package:{}:next", package.name),
+                                    )
+                                    .clicked()
+                                    {
+                                        *page = page.saturating_add(1);
+                                    }
+                                });
+                                let current_page = *page;
+                                let map_rows = bsdl_package_table_entries(&package.name, &assignments, current_page);
+                                let table_height = ((map_rows.len() as f32) * 32.0 + 44.0).min(220.0);
+                                ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
+                                    ui.push_id(("bsdl_package_map", &package.name, current_page), |ui| {
+                                        library_workspace::table(ui, &["Assignment", "Terminal", "Pin name", "Pads"], &map_rows, |_| {});
+                                    });
+                                });
+                            }
+                        }
 
                         if !package.findings.is_empty() {
                             for finding in package.findings.iter().take(BSDL_FINDING_PREVIEW_LIMIT) {
@@ -2559,8 +2676,9 @@ mod tests {
         assert!(h.query_by_label("Pad map: TDI→1, TDO→2, VCC→3").is_none());
     }
 
-    /// Build a 100-pin two-package BSDL fixture (TQFP100 + FBGA100) for GUI package-mapping tests.
-    fn synthetic_two_package_bsdl() -> String {
+    /// Build a 100-pin two-package BSDL fixture (TQFP100 + FBGA100) for GUI package-mapping tests,
+    /// optionally swapping only terminals 50 and 51 (0-based indices 49 and 50) in both packages.
+    fn synthetic_two_package_bsdl_with_swap(swap_50_51: bool) -> String {
         const PORTS: [(&str, usize, bool); 13] = [
             ("TCK", 1, false),
             ("TMS", 1, false),
@@ -2576,11 +2694,16 @@ mod tests {
             ("GND", 6, true),
             ("NC", 1, false),
         ];
+        let map_index = |n: usize| match (swap_50_51, n) {
+            (true, 49) => 50,
+            (true, 50) => 49,
+            _ => n,
+        };
         let build_map = |pad: fn(usize) -> String| {
             let mut next = 0;
             let mut parts = Vec::new();
             for (port, width, vector) in PORTS {
-                let pads: Vec<String> = (next..next + width).map(pad).collect();
+                let pads: Vec<String> = (next..next + width).map(|n| pad(map_index(n))).collect();
                 next += width;
                 parts.push(if vector { format!("\"{port}:({})", pads.join(", ")) } else { format!("\"{port}:{}", pads[0]) });
             }
@@ -2721,6 +2844,119 @@ end SYNTH100;
         assert!(draft_of(&h).bsdl.is_none());
         assert!(h.query_by_label("BSDL packages").is_none());
         assert!(h.query_by_label("Not mapped: FBGA100").is_none());
+    }
+
+    /// Build the default unswapped 100-pin two-package BSDL fixture.
+    fn synthetic_two_package_bsdl() -> String {
+        synthetic_two_package_bsdl_with_swap(false)
+    }
+
+    /// Expanding a BSDL package's paginated assignment view surfaces every terminal, pin name and
+    /// pad list (for both mapped and unselected packages): swapping only terminals 50 and 51 keeps
+    /// the compact summary and TSV identical while visibly changing their displayed assignments.
+    #[test]
+    fn loaded_bsdl_package_map_view_distinguishes_swapped_middle_terminals() {
+        let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 960.0));
+        let pads: Vec<Value> = (1..=100)
+            .enumerate()
+            .map(|(index, number)| {
+                json!({
+                    "number": number.to_string(),
+                    "center": {"x_nm": (index % 25) as i64 * 600_000, "y_nm": (index / 25) as i64 * 2_000_000},
+                    "width_nm": 300_000,
+                    "height_nm": 1_500_000,
+                    "rotation": 0,
+                    "shape": "rectangle",
+                    "copper": "component_side"
+                })
+            })
+            .collect();
+        let footprint_doc = json!({
+            "format": "pcbcraft-footprint/1",
+            "library": "bsdl-fixture",
+            "id": "tqfp-100",
+            "revision": 1,
+            "name": "TQFP-100 fixture",
+            "license": "MIT OR Apache-2.0",
+            "source": {"kind": "original", "reference": "test fixture", "locator": "pin_table tests"},
+            "pads": pads,
+            "graphics": []
+        });
+        let documents = BTreeMap::from([
+            (
+                "library.json".to_owned(),
+                json!({"format":"pcbcraft-library/1","id":"bsdl-fixture","name":"BSDL fixture","license":"MIT OR Apache-2.0"}).to_string(),
+            ),
+            ("footprints/tqfp-100.json".to_owned(), footprint_doc.to_string()),
+        ]);
+        h.state_mut().session.execute(sources::LOAD, &json!({"source":"bsdl-gui-test","documents":documents})).unwrap();
+
+        let original = load_pin_table_text("synth100.bsdl".into(), synthetic_two_package_bsdl_with_swap(false)).unwrap();
+        let original_tsv = original.text.clone();
+        let sender = begin_slow_file_load(&mut h);
+        sender.send(Ok(Some(original))).unwrap();
+        h.run();
+
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Footprint for TQFP100").click();
+        h.run();
+        click(&mut h, "bsdl-fixture/tqfp-100 rev 1 (100 pads)");
+
+        const TQFP_SUMMARY: &str = "Pad map: TCK→1, TMS→2, TDI→3, TRST_N→4, …, NC→100 (100 assigned)";
+        const FBGA_SUMMARY: &str = "Pad map: TCK→A1, TMS→A2, TDI→A3, TRST_N→A4, …, NC→K10 (100 assigned)";
+        h.get_by_label(TQFP_SUMMARY);
+        h.get_by_label(FBGA_SUMMARY);
+
+        // Expand mapped TQFP100 and page through middle terminals 50 (page 2) and 51 (page 3).
+        click(&mut h, "Show TQFP100 pad map (100)");
+        h.get_by_label("TQFP100 map: Page 1 of 4 · 100 assignments");
+        click(&mut h, "Next TQFP100 page");
+        h.get_by_label("TQFP100 map: Page 2 of 4 · 100 assignments");
+        h.get_by_label("PB[19] (#50) → 50");
+        click(&mut h, "Next TQFP100 page");
+        h.get_by_label("TQFP100 map: Page 3 of 4 · 100 assignments");
+        h.get_by_label("PB[18] (#51) → 51");
+        click(&mut h, "Hide TQFP100 pad map");
+
+        // Expand unselected FBGA100 and verify terminals 50 and 51 are also inspectable.
+        click(&mut h, "Show FBGA100 pad map (100)");
+        h.get_by_label("FBGA100 map: Page 1 of 4 · 100 assignments");
+        click(&mut h, "Next FBGA100 page");
+        h.get_by_label("PB[19] (#50) → E10");
+        click(&mut h, "Next FBGA100 page");
+        h.get_by_label("PB[18] (#51) → F1");
+        click(&mut h, "Hide FBGA100 pad map");
+
+        // Load a second BSDL file that swaps only terminals 50 and 51 in both packages.
+        let swapped = load_pin_table_text("synth100-swapped.bsdl".into(), synthetic_two_package_bsdl_with_swap(true)).unwrap();
+        assert_eq!(swapped.text, original_tsv);
+        let sender = begin_slow_file_load(&mut h);
+        sender.send(Ok(Some(swapped))).unwrap();
+        h.run();
+
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Footprint for TQFP100").click();
+        h.run();
+        click(&mut h, "bsdl-fixture/tqfp-100 rev 1 (100 pads)");
+
+        // Compact summaries remain identical while the per-package views show the swapped pads.
+        h.get_by_label(TQFP_SUMMARY);
+        h.get_by_label(FBGA_SUMMARY);
+
+        click(&mut h, "Show TQFP100 pad map (100)");
+        click(&mut h, "Next TQFP100 page");
+        h.get_by_label("PB[19] (#50) → 51");
+        assert!(h.query_by_label("PB[19] (#50) → 50").is_none());
+        click(&mut h, "Next TQFP100 page");
+        h.get_by_label("PB[18] (#51) → 50");
+        assert!(h.query_by_label("PB[18] (#51) → 51").is_none());
+        click(&mut h, "Hide TQFP100 pad map");
+
+        click(&mut h, "Show FBGA100 pad map (100)");
+        click(&mut h, "Next FBGA100 page");
+        h.get_by_label("PB[19] (#50) → F1");
+        assert!(h.query_by_label("PB[19] (#50) → E10").is_none());
+        click(&mut h, "Next FBGA100 page");
+        h.get_by_label("PB[18] (#51) → E10");
+        assert!(h.query_by_label("PB[18] (#51) → F1").is_none());
     }
 
     /// Snapshot state: short host viewport (960x420) scrolled to the dialog footer.
