@@ -11,6 +11,8 @@ pub(super) struct CircularPath {
     start: f64,
     end: f64,
     sweep: f64,
+    lo_deg: Option<u16>,
+    hi_deg: Option<u16>,
     lo_point: Option<Pt>,
     hi_point: Option<Pt>,
 }
@@ -55,11 +57,14 @@ impl CircularPath {
         let center = (center.x_nm as f64, center.y_nm as f64);
         let radius = radius_nm as f64;
         let end_deg = start_deg + sweep_deg;
-        let point_at_deg = |deg: i32| {
-            let (cos, sin) = arc_cos_sin_deg(deg.rem_euclid(360) as u16);
+        let start_norm = start_deg.rem_euclid(360) as u16;
+        let end_norm = end_deg.rem_euclid(360) as u16;
+        let point_at_deg = |deg: u16| {
+            let (cos, sin) = arc_cos_sin_deg(deg);
             (center.0 + radius * cos, center.1 + radius * sin)
         };
-        let (start_pt, end_pt) = (point_at_deg(start_deg), point_at_deg(end_deg));
+        let (start_pt, end_pt) = (point_at_deg(start_norm), point_at_deg(end_norm));
+        let (lo_deg, hi_deg) = if sweep_deg >= 0 { (Some(start_norm), Some(end_norm)) } else { (Some(end_norm), Some(start_norm)) };
         let (lo_point, hi_point) = if sweep_deg >= 0 { (Some(start_pt), Some(end_pt)) } else { (Some(end_pt), Some(start_pt)) };
         Some(Self {
             center,
@@ -67,6 +72,8 @@ impl CircularPath {
             start: f64::from(start_deg).to_radians(),
             end: f64::from(end_deg).to_radians(),
             sweep: f64::from(sweep_deg).to_radians(),
+            lo_deg,
+            hi_deg,
             lo_point,
             hi_point,
         })
@@ -78,6 +85,33 @@ impl CircularPath {
 
     fn endpoints(self) -> [Pt; 2] {
         [self.at(self.start), self.at(self.end)]
+    }
+
+    fn deg_at(self, angle: f64) -> Option<u16> {
+        let (lo, hi) = self.bounds();
+        if angle == lo {
+            return self.lo_deg;
+        }
+        if angle == hi {
+            return self.hi_deg;
+        }
+        None
+    }
+
+    fn rect_endpoint_margin(self, local_center: Pt, half_w: f64, half_h: f64, rotation: u16, deg: u16) -> f64 {
+        let (cos, sin) = arc_cos_sin_deg((deg + rotation % 360) % 360);
+        let (lx, ly) = (local_center.0 + self.radius * cos, local_center.1 + self.radius * sin);
+        (half_w - lx.abs()).min(half_h - ly.abs())
+    }
+
+    fn shape_margin(self, shape: &ClosedRegion, angle: f64) -> f64 {
+        if let ClosedRegion::Rect { center, half_w, half_h, rotation } = shape
+            && let Some(deg) = self.deg_at(angle)
+        {
+            let local_center = unrotate_f64(self.center.0 - center.0, self.center.1 - center.1, *rotation);
+            return self.rect_endpoint_margin(local_center, *half_w, *half_h, *rotation, deg);
+        }
+        shape.signed_margin(self.at(angle))
     }
 
     fn at(self, angle: f64) -> Pt {
@@ -185,8 +219,14 @@ impl CircularPath {
                 }
             }
             if count < 4 {
-                for p in ends {
-                    best = best.min(shapes[0].signed_margin(p));
+                if let (Some(lo_deg), Some(hi_deg)) = (self.lo_deg, self.hi_deg) {
+                    for deg in [lo_deg, hi_deg] {
+                        best = best.min(self.rect_endpoint_margin((x, y), *half_w, *half_h, *rotation, deg));
+                    }
+                } else {
+                    for p in ends {
+                        best = best.min(shapes[0].signed_margin(p));
+                    }
                 }
             }
             return Ok(best);
@@ -221,7 +261,8 @@ impl CircularPath {
         let mut best = f64::INFINITY;
         for &angle in &angles {
             work.charge(units)?;
-            best = best.min(union_courtyard_margin(shapes, self.at(angle)));
+            let margin = shapes.iter().map(|shape| self.shape_margin(shape, angle)).fold(f64::NEG_INFINITY, f64::max);
+            best = best.min(margin);
         }
         // On each span a rectangle's four side margins and a circle's radial margin
         // attain their minima at endpoints. For a polygon outside span, each negative
@@ -240,7 +281,7 @@ impl CircularPath {
                         .into_iter()
                         .map(|(c, d)| -point_to_segment_dist(a, c, d).max(point_to_segment_dist(b, c, d)))
                         .fold(f64::NEG_INFINITY, f64::max),
-                    _ => shape.signed_margin(a).min(shape.signed_margin(b)),
+                    _ => self.shape_margin(shape, lo).min(self.shape_margin(shape, hi)),
                 };
                 lower = lower.max(bound);
             }
@@ -302,10 +343,18 @@ pub(super) fn exterior_margin(
     for edge in land_edges(pad, work)? {
         let margin = match edge {
             LandBoundaryEdge::Line(a, b) => segment_courtyard_margin(shapes, exposed, a, b, work)?,
-            LandBoundaryEdge::Arc { center, radius, start_angle, sweep } => {
-                CircularPath { center, radius, start: start_angle, end: start_angle + sweep, sweep, lo_point: None, hi_point: None }
-                    .courtyard(shapes, work)?
+            LandBoundaryEdge::Arc { center, radius, start_angle, sweep } => CircularPath {
+                center,
+                radius,
+                start: start_angle,
+                end: start_angle + sweep,
+                sweep,
+                lo_deg: None,
+                hi_deg: None,
+                lo_point: None,
+                hi_point: None,
             }
+            .courtyard(shapes, work)?,
         };
         best = best.min(margin);
     }

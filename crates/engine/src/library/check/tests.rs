@@ -3719,7 +3719,7 @@ fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
             },
         },
     };
-    let rect_courtyard = |width_nm, height_nm| Primitive::Outline {
+    let rect_courtyard = |width_nm, height_nm, rotation| Primitive::Outline {
         graphic: GraphicRect {
             height_min_nm: None,
             height_max_nm: None,
@@ -3727,7 +3727,7 @@ fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
             center,
             width_nm,
             height_nm,
-            rotation: 0,
+            rotation,
         },
     };
     let poly_courtyard = |right| Primitive::Artwork {
@@ -3760,7 +3760,7 @@ fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
     for (start_degrees, sweep_degrees) in arcs {
         fab_item.objects.insert(3, artwork(GraphicPurpose::Fabrication, start_degrees, sweep_degrees));
         let courtyards =
-            [(rect_courtyard(1_000_000, 4_000_000), rect_courtyard(999_998, 4_000_000)), (poly_courtyard(500_000), poly_courtyard(499_999))];
+            [(rect_courtyard(1_000_000, 4_000_000, 0), rect_courtyard(999_998, 4_000_000, 0)), (poly_courtyard(500_000), poly_courtyard(499_999))];
         for (clean, overlap) in courtyards {
             fab_item.objects.insert(2, clean);
             assert!(check(&Capture::from_item(&fab_item).unwrap()).is_clean());
@@ -3771,10 +3771,23 @@ fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
         }
     }
 
+    // Rotated rectangle courtyards whose combined angle (endpoint + rotation) hits 60 degrees.
+    for (rotation, sweeps) in [(60, [(0, 30), (30, -30)]), (45, [(15, 30), (45, -30)])] {
+        for (start_degrees, sweep_degrees) in sweeps {
+            fab_item.objects.insert(3, artwork(GraphicPurpose::Fabrication, start_degrees, sweep_degrees));
+            fab_item.objects.insert(2, rect_courtyard(1_000_000, 4_000_000, rotation));
+            assert!(check(&Capture::from_item(&fab_item).unwrap()).is_clean());
+            fab_item.objects.insert(2, rect_courtyard(999_998, 4_000_000, rotation));
+            let report = check(&Capture::from_item(&fab_item).unwrap());
+            assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+            assert_eq!(report.findings()[0].measured.value, -1);
+        }
+    }
+
     // Silkscreen arc touching an exposed square land at its 60-degree endpoint (x = 500_000).
     let mut silk_item = Item::new(Kind::Footprint).unwrap();
     silk_item.objects.clear();
-    silk_item.objects.insert(2, rect_courtyard(4_000_000, 4_000_000));
+    silk_item.objects.insert(2, rect_courtyard(4_000_000, 4_000_000, 0));
     let mut silk_pad = land("1", 650_000, (200_000, 200_000), PadShape::Rectangle, None);
     silk_pad.pad_stack = Some(Box::new(crate::board::padstack::PadStack { mounting_paste: Some(LayerFeature::Omitted), ..Default::default() }));
     for (start_degrees, sweep_degrees) in arcs {
