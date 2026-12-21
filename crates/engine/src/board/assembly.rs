@@ -601,11 +601,8 @@ impl<'a> Tables<'a> {
     /// the table budget.
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let duplicated = duplicated_references(project);
-        let mut parts: Vec<_> = project
-            .components
-            .values()
-            .filter(|part| !part.metadata.attributes.exclude_from_board || !part.bom_parts.is_empty())
-            .collect();
+        let mut parts: Vec<_> =
+            project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board || !part.bom_parts.is_empty()).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
         let parts = parts
             .into_iter()
@@ -618,9 +615,8 @@ impl<'a> Tables<'a> {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(CommandError::Unavailable)?;
-        let substituted = variant.is_some_and(|variant| {
-            parts.iter().any(|part| Self::lists_component(part) && variant.substitutions.contains_key(&part.ordinal))
-        });
+        let substituted =
+            variant.is_some_and(|variant| parts.iter().any(|part| Self::lists_component(part) && variant.substitutions.contains_key(&part.ordinal)));
         let mut custom = BTreeMap::new();
         let mut bom_rows = 0usize;
         for part in &parts {

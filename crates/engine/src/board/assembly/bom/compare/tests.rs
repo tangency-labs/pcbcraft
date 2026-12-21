@@ -174,11 +174,8 @@ fn custom_marker_with_literal_comma_and_backslash_references() {
         assert_eq!(side.parts[1].reference, "\\J1,A");
         assert!(compare(side, side_of(read(&legacy).unwrap()).unwrap()).unwrap().changes.is_empty());
     }
-    let legacy_backslash = concat!(
-        "References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n",
-        "\\J1,Conn,,,,,1\n",
-        "\\\\J1,Bracket,,,,Yes,1\n",
-    );
+    let legacy_backslash =
+        concat!("References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n", "\\J1,Conn,,,,,1\n", "\\\\J1,Bracket,,,,Yes,1\n",);
     let backslash_side = side_of(read(legacy_backslash).unwrap()).unwrap();
     assert!(backslash_side.parts.iter().all(|part| !part.bom_only));
     assert_eq!(backslash_side.parts[1].reference, "\\\\J1");
