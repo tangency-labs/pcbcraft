@@ -230,13 +230,13 @@ pub(crate) fn net_target_anchor(project: &Project, target: &ClassTarget) -> Resu
             if !matches!(record.state, State::Active {}) {
                 return Err(CommandError::Unavailable("This net identity is retired or awaiting an explicit identity resolution.".into()));
             }
-            (record.primary.clone(), Some(*net))
+            Ok((record.primary.clone(), Some(*net)))
         }
         ClassTarget::Derived { anchor } => {
             if anchor.project != project.id || anchor.scope != project.net_scope() {
                 return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
             }
-            (anchor.clone(), None)
+            Ok((anchor.clone(), None))
         }
     }
 }
