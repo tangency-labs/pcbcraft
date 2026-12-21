@@ -2493,7 +2493,8 @@ fn git_provenance_document_limit_refusal_keeps_publisher_note() {
     }
 
     let current_len = serde_json::to_vec(&local).unwrap().len();
-    let linked_count = (MAX_DOCUMENT_BYTES - 120 - current_len) / 76;
+    // Adding `,"linked_sizes":{...}` costs 16 bytes of wrapper plus 69 bytes per `"<64hex>":1` entry.
+    let linked_count = (MAX_DOCUMENT_BYTES - 136 - current_len) / 69;
     {
         let linked = local.as_object_mut().unwrap().entry("linked_sizes").or_insert_with(|| json!({})).as_object_mut().unwrap();
         for idx in 1..=linked_count {
