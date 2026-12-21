@@ -1,12 +1,18 @@
 use super::*;
 
+/// A UUID no other call in these tests returns.
+fn fresh_id() -> Uuid {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    Uuid::from_u128(u128::from(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+}
+
 fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
 /// A straight track on `layer` from `start` to `end`, 0.2 mm wide.
 fn track(layer: Uuid, start: Point, end: Point) -> Track {
-    Track { id: Uuid::new_v4(), locked: false, layer, width_nm: 200_000, start, end }
+    Track { id: fresh_id(), locked: false, layer, width_nm: 200_000, start, end }
 }
 
 /// The pointer's height above the track rounds down to whole 10 µm steps, on either side, and
@@ -40,10 +46,10 @@ fn the_pointer_side_follows_the_planner_convention() {
 /// the negative track runs.
 #[test]
 fn a_pair_measures_from_its_centerline() {
-    let layer = Uuid::new_v4();
+    let layer = fresh_id();
     let positive = track(layer, p(0, 0), p(10_000_000, 0));
     let negative = track(layer, p(10_000_000, 400_000), p(0, 400_000));
-    let pair = Copper::Pair { pair: Uuid::new_v4(), positive, negative };
+    let pair = Copper::Pair { pair: fresh_id(), positive, negative };
     // The centerline is at y = 0.2 mm; 1.2 mm above it is y = -1 mm.
     assert!((pair.offset_nm(p(5_000_000, -1_000_000)) - 1_200_000.).abs() < 1e-6);
     assert!(pair.offset_nm(p(5_000_000, 200_000)).abs() < 1e-6);
@@ -53,7 +59,7 @@ fn a_pair_measures_from_its_centerline() {
 /// runs beside it; crossing, distant-but-not-overlapping, narrower or other-layer tracks are not.
 #[test]
 fn the_pair_partner_is_the_nearest_parallel_track_beside_it() {
-    let layer = Uuid::new_v4();
+    let layer = fresh_id();
     let own = track(layer, p(0, 0), p(10_000_000, 0));
     let near = track(layer, p(9_000_000, 400_000), p(1_000_000, 400_000));
     let far = track(layer, p(0, 900_000), p(10_000_000, 900_000));
@@ -61,7 +67,7 @@ fn the_pair_partner_is_the_nearest_parallel_track_beside_it() {
     let beyond = track(layer, p(11_000_000, 300_000), p(20_000_000, 300_000));
     let mut narrow = track(layer, p(0, 200_000), p(10_000_000, 200_000));
     narrow.width_nm = 100_000;
-    let other_layer = track(Uuid::new_v4(), p(0, 300_000), p(10_000_000, 300_000));
+    let other_layer = track(fresh_id(), p(0, 300_000), p(10_000_000, 300_000));
     let candidates = [far.clone(), crossing, beyond.clone(), narrow, other_layer, near.clone()];
     assert_eq!(partner_track(&own, &candidates).map(|t| t.id), Some(near.id));
     assert_eq!(partner_track(&own, [&far, &beyond]).map(|t| t.id), Some(far.id));
@@ -71,12 +77,12 @@ fn the_pair_partner_is_the_nearest_parallel_track_beside_it() {
 /// The groups listing a member, in order, and the choice that G steps wraps around them.
 #[test]
 fn groups_hold_the_member_and_g_cycles_through_them() {
-    let net = Uuid::new_v4();
-    let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let net = fresh_id();
+    let (a, b, c) = (fresh_id(), fresh_id(), fresh_id());
     let member = Member::Net { net };
     let inspected = [
-        json!({"id": a, "name": "RX", "members": [json!(member), {"kind": "net", "net": Uuid::new_v4()}]}),
-        json!({"id": b, "name": "Other", "members": [{"kind": "net", "net": Uuid::new_v4()}]}),
+        json!({"id": a, "name": "RX", "members": [json!(member), {"kind": "net", "net": fresh_id()}]}),
+        json!({"id": b, "name": "Other", "members": [{"kind": "net", "net": fresh_id()}]}),
         json!({"id": c, "name": "All", "members": [json!(member)]}),
     ];
     let groups = groups_of(&inspected, member);
@@ -90,8 +96,8 @@ fn groups_hold_the_member_and_g_cycles_through_them() {
     let mut tool = TuneTool::default();
     tool.next_group();
     assert_eq!(tool.choice, 0, "nothing to step without a target");
-    let layer = Uuid::new_v4();
-    let source = ViewInput::picture(BoardTarget { project: Uuid::new_v4(), board: Uuid::new_v4() });
+    let layer = fresh_id();
+    let source = ViewInput::picture(BoardTarget { project: fresh_id(), board: fresh_id() });
     tool.target = Some(Target {
         source,
         copper: Copper::Track(track(layer, p(0, 0), p(1, 0))),
@@ -110,8 +116,8 @@ fn groups_hold_the_member_and_g_cycles_through_them() {
 /// carries `dry_run`.
 #[test]
 fn the_request_follows_the_group_and_the_options() {
-    let (board, group, track) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let member = json!({"kind": "net", "net": Uuid::new_v4()});
+    let (board, group, track) = (fresh_id(), fresh_id(), fresh_id());
+    let member = json!({"kind": "net", "net": fresh_id()});
     let copper = json!({"track": track});
     let grouped = request(&copper, Some(&member), -1_234_567., (Some(300_000), false), Some(group), (board, 7), true).unwrap();
     assert_eq!(
