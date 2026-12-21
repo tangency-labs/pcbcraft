@@ -118,10 +118,10 @@ fn a_new_comment_attaches_to_the_selection_or_the_clicked_spot() {
     h.run();
     assert!(h.state().comments.subject.as_ref().is_some_and(|subject| subject.object.is_none() && subject.at == Some(spot)));
 
-    // A click while another card covers the form, or while the form is collapsed, leaves the spot.
+    // A click while the form is closed, or while it is collapsed, leaves the spot.
     let ctx = h.ctx.clone();
     let elsewhere = empty - egui::vec2(60., 0.);
-    h.state_mut().set_panel(&ctx, crate::window_commands::Panel::Nets, true).unwrap();
+    h.state_mut().set_panel(&ctx, crate::window_commands::Panel::Comments, false).unwrap();
     h.run();
     same_frame_click(&mut h, elsewhere);
     h.run();
@@ -252,14 +252,21 @@ fn an_arrangement_remembers_the_card() {
     assert!(json.get("comments").is_none(), "a closed card leaves the saved form unchanged");
 }
 
-/// The Net Inspector and Comments share one place, so opening one closes the other.
+/// Comments, the Net Inspector and Properties each have their own panel, so they stay open
+/// together and stack without overlapping.
 #[test]
-fn the_card_takes_turns_with_the_net_inspector() {
+fn the_card_stays_open_beside_the_net_inspector() {
     use crate::window_commands::Panel;
     let mut h = commented();
     let ctx = h.ctx.clone();
-    h.state_mut().set_panel(&ctx, Panel::Nets, true).unwrap();
-    assert!(h.state().net_inspector.open && !h.state().comments.open);
     h.state_mut().set_panel(&ctx, Panel::Comments, true).unwrap();
-    assert!(!h.state().net_inspector.open && h.state().comments.open);
+    h.state_mut().set_panel(&ctx, Panel::Nets, true).unwrap();
+    h.run();
+    assert!(h.state().net_inspector.open && h.state().comments.open);
+    let (nets, comments) = (h.state().net_inspector.rect, h.state().comments.rect);
+    assert!(nets.is_positive() && comments.is_positive());
+    assert!(!nets.intersects(comments), "{nets:?} {comments:?}");
+    h.get_by_label("Move Properties");
+    h.state_mut().set_panel(&ctx, Panel::Nets, false).unwrap();
+    assert!(h.state().comments.open);
 }

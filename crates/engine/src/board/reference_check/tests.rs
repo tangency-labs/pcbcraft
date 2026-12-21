@@ -1054,7 +1054,7 @@ fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
     duplicate.id = Uuid::from_u128(0x239a);
     vias.push(duplicate);
     let reason = return_via::transitions(&vias, board_view.tracks(), signal).unwrap_err();
-    assert!(reason.contains("More than one through via"));
+    assert!(reason.contains("More than one via"));
 
     // Retire the destination layer's saved reference net -> unavailable.
     let vcc = nets[1];

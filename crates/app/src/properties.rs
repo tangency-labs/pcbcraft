@@ -13,10 +13,11 @@ use pcbcraft_engine::{
 use serde_json::json;
 use std::sync::Arc;
 pub(crate) mod fields;
+pub(crate) mod supply_snapshot;
 
 #[derive(Debug)]
 pub(super) struct State {
-    draft: Option<Edit>,
+    pub(super) draft: Option<Edit>,
     /// The active label, note or drawing inspector compares its fields with the model each pass.
     pub(super) changed_inspector: Option<(ViewInput, Selection)>,
     pub(super) collapsed: bool,
@@ -345,7 +346,7 @@ impl PcbApp {
             let properties = &mut self.views.active.schematic.properties;
             let bulk = properties.wire_appearance.as_ref().is_some_and(crate::net_appearance::Inspector::is_bulk);
             let mut parameter_change = None;
-            let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+            let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
                 ui,
                 egui::Id::unique(("selection_properties", self.views.host)),
                 "Properties",
@@ -378,6 +379,9 @@ impl PcbApp {
                     }
                 },
             );
+            if close {
+                self.properties_open = false;
+            }
             if collapse {
                 self.views.active.schematic.properties.collapsed = !self.views.active.schematic.properties.collapsed;
             }
@@ -416,6 +420,10 @@ impl PcbApp {
         let enabled = matches!(self.dialog, Dialog::None);
         let units = self.preferences.units;
         let footprint = self.package_label(&current.component);
+        let project = self.session.snapshot();
+        let view = self.views.active.id();
+        let ties_enabled = enabled && !self.files.busy() && !self.project_action_pending();
+        let mut constraints = crate::decoupling_ties::Outcome::default();
         let native_part = self
             .session
             .project()
@@ -451,7 +459,7 @@ impl PcbApp {
         let mut choose = false;
         let can_choose = !edit.changed();
         edit.set_units(units);
-        let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
             ui,
             egui::Id::unique(("selection_properties", self.views.host)),
             "Properties",
@@ -512,21 +520,45 @@ impl PcbApp {
                         place_unit = Some(unit.clone());
                     }
                 }
+                // Like the footprint, a tie waits until the draft above is applied or reset.
+                if let Some(project) = project.as_deref() {
+                    let source = (units, view, edit.source.revision);
+                    let enabled = ties_enabled && !edit.changed();
+                    constraints = crate::decoupling_ties::placement_constraints(ui, project, &edit.component, None, source, enabled);
+                }
                 more = pcbcraft_chrome::controls::named_button(ui, true, "More properties ↗", format!("{scope}:more")).clicked();
             },
         );
+        if close {
+            self.properties_open = false;
+        }
         if collapse {
             self.views.active.schematic.properties.collapsed = !self.views.active.schematic.properties.collapsed;
         }
         if apply {
             match self.apply_property_edit(&edit) {
-                Ok(()) => {
+                Ok(false) => {}
+                Ok(true) => {
                     if let Some(current) = self.read_property_edit() {
                         edit = current;
                     }
                 }
                 Err(error) => edit.error = Some(error),
             }
+        }
+        if constraints.editing {
+            self.views.active.schematic.properties.changed_inspector = Some((edit.source, self.views.active.schematic.selection.clone()));
+        }
+        // Placement constraints edit through the Decoupling form's command, one undo step each.
+        if let Some(mut params) = constraints.edit {
+            params["expected_revision"] = json!(edit.source.revision);
+            self.run(pcbcraft_engine::decoupling::EDIT, &params);
+            if self.message.is_none()
+                && let Some(current) = self.read_property_edit()
+            {
+                edit = current;
+            }
+            self.repaint_editors(ui.ctx());
         }
         if more {
             self.dialog = Dialog::EditFields(Box::new(edit.clone()));
@@ -564,7 +596,8 @@ impl PcbApp {
     }
 
     /// Commit supported properties in one command and undo step. A stale view cannot redirect the edit.
-    fn apply_property_edit(&mut self, edit: &Edit) -> Result<(), String> {
+    /// Returns whether it was made: an edit that would join nets opens their review instead.
+    fn apply_property_edit(&mut self, edit: &Edit) -> Result<bool, String> {
         if !self.views.active.accepts(edit.source, &self.session) {
             return Err("View or project changed; reopen properties to continue.".into());
         }
@@ -585,11 +618,14 @@ impl PcbApp {
         if let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = self.views.active.target() {
             params["sheet"] = json!(sheet.id());
         }
-        self.session.apply(SET_SYMBOL_FIELDS, &params).map_err(|e| e.to_string())?;
+        if let Err(error) = self.session.apply(SET_SYMBOL_FIELDS, &params) {
+            self.review_net_joins(SET_SYMBOL_FIELDS, &params, &error);
+            return if matches!(self.dialog, Dialog::NetJoin(_)) { Ok(false) } else { Err(error.to_string()) };
+        }
         self.views.active.schematic.properties.draft = None;
         self.views.sync(&self.session);
         self.message = None;
-        Ok(())
+        Ok(true)
     }
 
     /// Present component, placement and library actions using the shared Preferences form
@@ -663,6 +699,15 @@ impl PcbApp {
                     }
                 }
                 Tab::Library => {
+                    if self.views.active.accepts(edit.source, &self.session)
+                        && let Some(selection) = project
+                            .as_deref()
+                            .and_then(|project| project.component(project.symbol(&edit.symbol)?))
+                            .and_then(|component| component.part.as_ref())
+                    {
+                        let orderable = selection.manufacturer.as_ref().map(|part| part.reference());
+                        supply_snapshot::show(ui, &self.session, orderable.as_ref());
+                    }
                     chrome::group(ui, "Pinned symbol", |ui| {
                         chrome::field(ui, "Library", |ui| {
                             ui.label(&edit.definition.library);
@@ -746,6 +791,8 @@ impl PcbApp {
             if let Err(error) = self.apply_property_edit(&edit) {
                 edit.refuse(error);
                 self.dialog = Dialog::EditFields(Box::new(edit));
+            } else if let Dialog::NetJoin(review) = &mut self.dialog {
+                review.then(crate::net_join::Then::EditFields(Box::new(edit)));
             }
         } else if choose {
             self.begin_footprint_assignment(Some(edit.component));

@@ -367,6 +367,10 @@ pub(crate) struct PairTool {
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
+    /// Last validated click, not the newer pointer request.
+    fixed_ink: Option<Shown>,
+    /// Undo can stop inside a multi-vertex click; validate the shortened course before comparing ink.
+    refresh_fixed: bool,
     /// Leave each vertex on a 45° diagonal, or with 90° corners vertically, first. Toggled with
     /// `/` once the join is fixed.
     diagonal_first: bool,
@@ -420,6 +424,8 @@ impl PairTool {
         self.off_route = None;
         self.requested = None;
         self.shown = None;
+        self.fixed_ink = None;
+        self.refresh_fixed = false;
         self.radius.forget_steps();
         self.note = Note::default();
         self.converge = None;
@@ -689,6 +695,11 @@ impl PairTool {
             .map(|shown| [shown.positive.as_slice(), shown.negative.as_slice()])
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixed_tracks(&self) -> Option<[&[Point]; 2]> {
+        self.fixed_ink.as_ref().map(|shown| [shown.positive.as_slice(), shown.negative.as_slice()])
+    }
+
     /// The latest dry-run request's parameters.
     #[cfg(test)]
     pub(crate) fn requested(&self) -> Option<&Value> {
@@ -739,7 +750,7 @@ fn converges_at_pads(track: &[Point]) -> bool {
 /// The gap a pair starts with where no choice was made: the copper clearance, or
 /// [`FALLBACK_GAP_NM`] where the rules allow zero, a gap `pcb.route_pair` refuses. The clearance
 /// itself, zero included, still sets the halo and the checks.
-fn default_gap(clearance_nm: i64) -> i64 {
+pub(super) fn default_gap(clearance_nm: i64) -> i64 {
     if clearance_nm > 0 { clearance_nm } else { FALLBACK_GAP_NM }
 }
 
@@ -944,12 +955,12 @@ fn target_at(
 /// The pointer's free centerline point: the grid point (see [`grid_from`]) moved onto the middle of
 /// a pair of end pads, or onto the horizontal or vertical line through one or through the middle of
 /// the start pads, when the pointer is within [`SNAP_PX`] of it on screen, so the pair leaves its
-/// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) the exact
+/// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) or snapping off in the pane the exact
 /// pointer position is used.
 fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> (Point, (bool, bool)) {
     let start = draft.start.midpoint();
     let at = grid_from(pointer, camera, rect, start, snap_to_grid);
-    if !snap_to_grid {
+    if !snap_to_grid || !camera.snap_enabled() {
         return (at, (false, false));
     }
     let (aligned, axes) = to_middles(pointer, camera, rect, at, (&draft.middles, &[start]));
@@ -961,7 +972,7 @@ fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to
 /// keeping its other coordinate; unchanged when none is that near. A point of `lines` is never
 /// snapped onto, only lined up with. Distances are measured on screen from the pointer, so a
 /// rotated or mirrored view aligns the same way.
-fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> (Point, (bool, bool)) {
+pub(super) fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> (Point, (bool, bool)) {
     let near = |point: Point| camera.screen(point, rect).distance(pointer);
     if let Some(middle) = middles.iter().copied().filter(|middle| near(*middle) <= SNAP_PX).min_by(|a, b| near(*a).total_cmp(&near(*b))) {
         return (middle, (true, true));
@@ -1229,6 +1240,8 @@ pub(super) fn interact(
         if draft.back_vertex() {
             out.switch_layer = Some(draft.current_layer().to_owned());
         }
+        state.pair.fixed_ink = None;
+        state.pair.refresh_fixed = draft.points.len() > 1;
         if draft.points.is_empty() {
             state.pair.drop_draft();
         }
@@ -1381,15 +1394,15 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         out.error = Some(reason.to_owned());
         return;
     }
-    if state.preparation.ready_report().is_none() {
-        return;
-    }
+    let Some(report) = state.preparation.ready_report() else { return };
     pair.pending = None;
     let (points, steps) = centerline(draft, &target, style);
     if points.len() > MAX_CENTERLINE_POINTS {
         out.error = Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
         return;
     }
+    pair.fixed_ink = Shown::from_report(request, &report["route_pair"]);
+    pair.refresh_fixed = false;
     draft.points = draft.points.first().copied().into_iter().chain(points).collect();
     // The checked steps count from the join; the draft's count from the start pads' midpoint.
     draft.steps = shifted(&steps, 1);
@@ -1423,8 +1436,10 @@ fn settle_via(state: &mut State, board: Uuid, out: &mut Interaction) {
     if let Some(reason) = state.preparation.refusal() {
         pair.pending_via = None;
         out.error = Some(reason.to_owned());
-    } else if state.preparation.ready_report().is_some() {
+    } else if let Some(report) = state.preparation.ready_report() {
         out.switch_layer = Some(proposed.current_layer().to_owned());
+        pair.fixed_ink = Shown::from_report(request, &report["route_pair"]);
+        pair.refresh_fixed = false;
         pair.draft = pair.pending_via.take();
         pair.target = None;
         pair.off_route = None;
@@ -1435,7 +1450,7 @@ fn settle_via(state: &mut State, board: Uuid, out: &mut Interaction) {
 /// its validated tracks once they answer the latest request. A pointer outside the canvas keeps
 /// the last target. Nothing is requested while a commit is pending or before a second
 /// centerline point exists; a refusal stays in the worker's status for the status bar.
-pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
+pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>, hatch: bool) {
     let rect = response.rect;
     let Some(draft) = &state.pair.draft else { return };
     if state.preparation.committing() || Some(draft.current_layer()) != active {
@@ -1455,7 +1470,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         };
     }
     let pair = &state.pair;
+    let refresh = hatch && pair.refresh_fixed && pair.pending_via.is_none() && pair.pending.is_none();
     let request = match &pair.pending_via {
+        None if refresh => via_preview(pair, draft, state.corners, view.target.board),
         Some(proposed) => via_preview(pair, proposed, state.corners, view.target.board),
         None => pair.target.as_ref().and_then(|target| {
             params(draft, target, (pair.style(state.corners), pair.converge), (pair.width_nm, pair.gap_nm), view.target.board, true)
@@ -1472,6 +1489,15 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     let shown = state.preparation.ready_report().and_then(|report| Shown::from_report(params.clone(), &report["route_pair"]));
     let pair = &mut state.pair;
+    if refresh {
+        pair.requested = None;
+        if state.preparation.ready() || state.preparation.refusal().is_some() {
+            pair.fixed_ink = shown;
+            pair.refresh_fixed = false;
+            response.ctx.request_repaint();
+        }
+        return;
+    }
     pair.requested = Some(params);
     if shown.is_some() {
         pair.shown = shown;
@@ -1484,7 +1510,15 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 /// crosshair at the target. Before a route starts, only the crosshair follows the pointer. A corner
 /// radius that was just stepped shows beside the pointer for a moment, and so does the reason why the
 /// pad there cannot end the route, for as long as the pointer is on it.
-pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
+pub(super) fn paint(
+    painter: &egui::Painter,
+    response: &Response,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &State,
+    appearance: &Appearance,
+    hatch: bool,
+) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
     let pointer = anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
@@ -1502,12 +1536,23 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             let clearance = width_px(camera, rect, draft.clearance_nm);
             for clearance in [Some(clearance), None] {
                 for (layer, track) in &shown.sections {
-                    let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
-                    pcbcraft_chrome::board::routing_path(p, path, width, clearance, layer_color(view, appearance, layer));
+                    if hatch && current && clearance.is_none() && state.preparation.committing_params().is_none() {
+                        let fixed = pair
+                            .fixed_ink
+                            .as_ref()
+                            .and_then(|old| {
+                                old.sections.iter().find(|(old_layer, old_track)| old_layer == layer && old_track.first() == track.first())
+                            })
+                            .map_or(&[][..], |(_, points)| points.as_slice());
+                        super::paint_member(p, track, fixed, |pt| camera.screen(pt, rect), width, layer_color(view, appearance, layer));
+                    } else {
+                        let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
+                        pcbcraft_chrome::board::routing_path(p, path, width, clearance, layer_color(view, appearance, layer));
+                    }
                 }
             }
             for at in &shown.vias {
-                pcbcraft_chrome::board::via(
+                pcbcraft_chrome::board::via_with_state(
                     p,
                     camera.screen(*at, rect),
                     width_px(camera, rect, shown.via_diameter_nm) / 2.,
@@ -1515,6 +1560,12 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
                     false,
                     true,
                     None,
+                    pcbcraft_chrome::board::PreviewState::commit(
+                        hatch
+                            && current
+                            && state.preparation.committing_params().is_none()
+                            && !pair.fixed_ink.as_ref().is_some_and(|old| old.vias.contains(at)),
+                    ),
                 );
             }
         }
@@ -1555,8 +1606,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             for middle in draft.middles.iter().chain([&start]).filter(|middle| {
                 *middle != aim && ((middle.x_nm == at.x_nm && aim.x_nm == at.x_nm) || (middle.y_nm == at.y_nm && aim.y_nm == at.y_nm))
             }) {
-                pcbcraft_chrome::board::airwire(painter, camera.screen(*aim, rect), camera.screen(*middle, rect));
-                pcbcraft_chrome::board::drawing_target(painter, camera.screen(*middle, rect));
+                pcbcraft_chrome::board::drawing_alignment(painter, [camera.screen(*middle, rect), camera.screen(*aim, rect)]);
             }
         }
         for pad in [&draft.start.positive, &draft.start.negative].into_iter().chain(end.into_iter().flat_map(|end| [&end.positive, &end.negative])) {
@@ -1596,7 +1646,7 @@ mod tests {
     fn a_route_to_pads_lines_up_square_to_them_before_it_splits() {
         const MM: i64 = 1_000_000;
         let p = |x_nm, y_nm| Point { x_nm, y_nm };
-        let pad = |number: &str, center| Pad { footprint: "C".into(), number: number.into(), center };
+        let pad = |number: &str, center| Pad { footprint: "C".into(), number: number.into(), center, repeated: false, middle: center, clicked: None };
         let ends = |a, b| Ends { positive: pad("1", a), negative: pad("2", b) };
         let pitch = 400_000;
         // Stacked 4 mm apart, reached from the upper left: 1.8 mm outside the pitch, plus 0.8 mm.
