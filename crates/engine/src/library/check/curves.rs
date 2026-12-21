@@ -15,10 +15,30 @@ pub(super) struct CircularPath {
     hi_point: Option<Pt>,
 }
 
+fn arc_cos_sin_deg(degrees: u16) -> (f64, f64) {
+    let deg = degrees % 360;
+    let rad = f64::from(deg).to_radians();
+    match deg {
+        0 => (1., 0.),
+        30 => (rad.cos(), 0.5),
+        60 => (0.5, rad.sin()),
+        90 => (0., 1.),
+        120 => (-0.5, rad.sin()),
+        150 => (rad.cos(), 0.5),
+        180 => (-1., 0.),
+        210 => (rad.cos(), -0.5),
+        240 => (-0.5, rad.sin()),
+        270 => (0., -1.),
+        300 => (0.5, rad.sin()),
+        330 => (rad.cos(), -0.5),
+        _ => (rad.cos(), rad.sin()),
+    }
+}
+
 fn cos_sin_rad(angle: f64) -> (f64, f64) {
     let quarter = (angle / FRAC_PI_2).round();
     if quarter.is_finite() && quarter.abs() <= 1e9 && angle == quarter * FRAC_PI_2 {
-        return cos_sin_deg((quarter as i64).rem_euclid(4) as u16 * 90);
+        return arc_cos_sin_deg((quarter as i64).rem_euclid(4) as u16 * 90);
     }
     (angle.cos(), angle.sin())
 }
@@ -36,7 +56,7 @@ impl CircularPath {
         let radius = radius_nm as f64;
         let end_deg = start_deg + sweep_deg;
         let point_at_deg = |deg: i32| {
-            let (cos, sin) = cos_sin_deg(deg.rem_euclid(360) as u16);
+            let (cos, sin) = arc_cos_sin_deg(deg.rem_euclid(360) as u16);
             (center.0 + radius * cos, center.1 + radius * sin)
         };
         let (start_pt, end_pt) = (point_at_deg(start_deg), point_at_deg(end_deg));

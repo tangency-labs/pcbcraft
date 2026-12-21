@@ -3704,6 +3704,94 @@ fn cardinal_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
     }
 }
 
+#[test]
+fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
+    let center = Point { x_nm: 0, y_nm: 0 };
+    let artwork = |purpose, start_degrees, sweep_degrees| Primitive::Artwork {
+        artwork: Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose,
+            graphic: Graphic {
+                geometry: Geometry::Arc { center, radius_nm: 1_000_000, start_degrees, sweep_degrees },
+                stroke_nm: 100_000,
+                fill: Fill::None,
+            },
+        },
+    };
+    let rect_courtyard = |width_nm, height_nm| Primitive::Outline {
+        graphic: GraphicRect {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            center,
+            width_nm,
+            height_nm,
+            rotation: 0,
+        },
+    };
+    let poly_courtyard = |right| Primitive::Artwork {
+        artwork: Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            graphic: Graphic {
+                geometry: Geometry::Polyline {
+                    points: vec![
+                        Point { x_nm: -500_000, y_nm: -2_000_000 },
+                        Point { x_nm: right, y_nm: -2_000_000 },
+                        Point { x_nm: right, y_nm: 2_000_000 },
+                        Point { x_nm: -500_000, y_nm: 2_000_000 },
+                    ],
+                    closed: true,
+                },
+                stroke_nm: 10_000,
+                fill: Fill::None,
+            },
+        },
+    };
+    let arcs = [(60, 30), (-300, 30), (90, -30), (450, -30)];
+
+    // Fabrication arc touching a courtyard face at its 60-degree endpoint (x = 500_000).
+    let mut fab_item = Item::new(Kind::Footprint).unwrap();
+    fab_item.objects.clear();
+    let fab_pad = land("1", 0, (400_000, 400_000), PadShape::Rectangle, None);
+    fab_item.objects.insert(1, Primitive::Pad { pad: fab_pad });
+    for (start_degrees, sweep_degrees) in arcs {
+        fab_item.objects.insert(3, artwork(GraphicPurpose::Fabrication, start_degrees, sweep_degrees));
+        let courtyards = [
+            (rect_courtyard(1_000_000, 4_000_000), rect_courtyard(999_998, 4_000_000)),
+            (poly_courtyard(500_000), poly_courtyard(499_999)),
+        ];
+        for (clean, overlap) in courtyards {
+            fab_item.objects.insert(2, clean);
+            assert!(check(&Capture::from_item(&fab_item).unwrap()).is_clean());
+            fab_item.objects.insert(2, overlap);
+            let report = check(&Capture::from_item(&fab_item).unwrap());
+            assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+            assert_eq!(report.findings()[0].measured.value, -1);
+        }
+    }
+
+    // Silkscreen arc touching an exposed square land at its 60-degree endpoint (x = 500_000).
+    let mut silk_item = Item::new(Kind::Footprint).unwrap();
+    silk_item.objects.clear();
+    silk_item.objects.insert(2, rect_courtyard(4_000_000, 4_000_000));
+    let mut silk_pad = land("1", 650_000, (200_000, 200_000), PadShape::Rectangle, None);
+    silk_pad.pad_stack = Some(Box::new(crate::board::padstack::PadStack { mounting_paste: Some(LayerFeature::Omitted), ..Default::default() }));
+    for (start_degrees, sweep_degrees) in arcs {
+        silk_item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, start_degrees, sweep_degrees));
+        silk_pad.center = Point { x_nm: 650_000, y_nm: 866_025 };
+        silk_item.objects.insert(1, Primitive::Pad { pad: silk_pad.clone() });
+        assert!(check(&Capture::from_item(&silk_item).unwrap()).is_clean());
+        silk_pad.center = Point { x_nm: 649_999, y_nm: 866_025 };
+        silk_item.objects.insert(1, Primitive::Pad { pad: silk_pad.clone() });
+        let report = check(&Capture::from_item(&silk_item).unwrap());
+        assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+        assert_eq!(report.findings()[0].measured.value, -1);
+    }
+}
+
 /// Exact-integer handoffs at non-dyadic segment parameters must converge cleanly instead of
 /// failing with a precision error when the secant lower bound rounds a few ULPs below `best.floor()`.
 #[test]
