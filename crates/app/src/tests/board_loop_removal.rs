@@ -2819,11 +2819,7 @@ fn starting_route_from_top_only_pad_while_bottom_is_active_previews_and_commits_
         .expect("hovering the destination pad must preview cleanup of the old Top detour");
     assert_eq!(preview.removed_tracks, detour_ids, "preview must target the full old Top detour");
     assert!(!preview.removed_segments.is_empty(), "preview must highlight old Top segments for removal");
-    assert!(
-        preview.removed_segments.iter().all(|seg| seg.layer == top_id),
-        "all previewed removals must be on Top: {:?}",
-        preview.removed_segments
-    );
+    assert!(preview.removed_segments.iter().all(|seg| seg.layer == top_id), "all previewed removals must be on Top: {:?}", preview.removed_segments);
 
     // Finish on a2: replaces the old detour on Top in one Undo step.
     click_route(&mut h, a2);
