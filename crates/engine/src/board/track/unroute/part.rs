@@ -625,19 +625,7 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
         let junction = via(node);
         let center = pad.map(|land| land.center).or_else(|| junction.map(|via| via.at));
         let here = if pad.is_some() {
-            let mut pad_layers = Vec::new();
-            for other in contacts.pad_nodes(node) {
-                yield_unit().await;
-                if let Some(land) = lands.get(other) {
-                    for &layer in &land.layers {
-                        if !pad_layers.contains(&layer) {
-                            pad_layers.push(layer);
-                        }
-                    }
-                }
-            }
-            pad_layers.sort_unstable();
-            Some(pad_layers)
+            Some(pad_junction_layers(contacts, lands, node, None).await)
         } else if let Some(track) = trunk {
             Some(vec![track.layer])
         } else if let Some(via) = junction {
@@ -665,6 +653,9 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
                 return false;
             }
             site = Some(at);
+            if lands.get(hit).is_some() {
+                boundary_layers.insert(Some(pad_junction_layers(contacts, lands, hit, Some(at)).await));
+            }
         }
     }
     if site.is_none() || boundary_layers.is_empty() {
@@ -688,6 +679,24 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
         }
     }
     visited.into_iter().all(|seen| seen)
+}
+
+async fn pad_junction_layers(contacts: &Contacts, lands: &[Land], node: usize, at: Option<Point>) -> Vec<Uuid> {
+    let mut pad_layers = Vec::new();
+    for other in contacts.pad_nodes(node) {
+        yield_unit().await;
+        if let Some(land) = lands.get(other)
+            && at.is_none_or(|site| land.center == site || land.round_drill.is_some_and(|(drill, _)| drill == site))
+        {
+            for &layer in &land.layers {
+                if !pad_layers.contains(&layer) {
+                    pad_layers.push(layer);
+                }
+            }
+        }
+    }
+    pad_layers.sort_unstable();
+    pad_layers
 }
 
 fn shares_junction_layer(a: Option<&[Uuid]>, b: Option<&[Uuid]>) -> bool {

@@ -2551,3 +2551,173 @@ fn unroute_part_keeps_two_site_bypass_between_selected_pads_on_retained_trunk() 
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     assert_eq!(session.revision(), rev);
 }
+
+#[test]
+fn unroute_part_removes_unlocked_continuation_past_dual_layer_locked_tht_pad() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (net 1 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+            (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U1")
+            (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined"))
+            (pad "2" smd circle (at 10 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 0) (end 10 0) (width 0.25) (layer "B.Cu") (net 1))
+        (segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1)))"#;
+    let mut session = import_standalone_session(source);
+    let board = view(&session);
+    let target = board.target.board;
+    let r1 = board.footprints().find(|part| part.reference == "R1").unwrap().id;
+    let u1 = board.footprints().find(|part| part.reference == "U1").unwrap().id;
+    let mut locked_tracks: Vec<_> = board.tracks().iter().filter(|t| t.start.x_nm == 0).map(|t| t.id).collect();
+    locked_tracks.sort_unstable();
+    assert_eq!(locked_tracks.len(), 2);
+    let unlocked_track = board.tracks().iter().find(|t| t.start.x_nm == 10_000_000).unwrap().id;
+    let net = board.project().board.local_nets.copper(unlocked_track).unwrap();
+    let lock = json!({"board": target, "tracks": locked_tracks, "locked": true, "expected_revision": session.revision()});
+    session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let rev = session.revision();
+    let mut args = json!({"board": target, "footprint": u1, "expected_revision": rev, "dry_run": true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.revision(), rev);
+    assert_eq!(preview["removed_by_net"], json!([{"net": net, "name": "joined", "tracks": [unlocked_track], "vias": []}]));
+    assert_eq!(preview["kept_by_net"], json!([{"net": net, "name": "joined", "tracks": locked_tracks, "vias": []}]));
+    assert_eq!(
+        preview["lock_blocked"],
+        json!([{
+            "net": net,
+            "name": "joined",
+            "pads": ["1"],
+            "locked_tracks": locked_tracks,
+            "locked_vias": [],
+            "connected_pads": [{"footprint": r1, "pad": "1"}],
+        }])
+    );
+
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
+    let mut remaining: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+    remaining.sort_unstable();
+    assert_eq!(remaining, locked_tracks);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
+fn unroute_part_removes_unlocked_arm_from_selected_tht_pad_on_dual_layer_trunks() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (net 1 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+            (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 20 0) (property "Reference" "R2")
+            (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U1")
+            (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined"))
+            (pad "2" smd circle (at 0 8) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (segment (start 0 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 0) (end 20 0) (width 0.25) (layer "B.Cu") (net 1))
+        (segment (start 10 0) (end 10 8) (width 0.25) (layer "F.Cu") (net 1)))"#;
+    let mut session = import_standalone_session(source);
+    let board = view(&session);
+    let target = board.target.board;
+    let u1 = board.footprints().find(|part| part.reference == "U1").unwrap().id;
+    let mut trunks: Vec<_> = board.tracks().iter().filter(|t| t.start.x_nm == 0).map(|t| t.id).collect();
+    trunks.sort_unstable();
+    assert_eq!(trunks.len(), 2);
+    let arm = board.tracks().iter().find(|t| !trunks.contains(&t.id)).unwrap().id;
+    let net = board.project().board.local_nets.copper(arm).unwrap();
+
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let rev = session.revision();
+    let mut args = json!({"board": target, "footprint": u1, "expected_revision": rev, "dry_run": true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.revision(), rev);
+    assert_eq!(preview["removed_by_net"], json!([{"net": net, "name": "joined", "tracks": [arm], "vias": []}]));
+    assert_eq!(preview["kept_by_net"], json!([{"net": net, "name": "joined", "tracks": trunks, "vias": []}]));
+    assert_eq!(preview["lock_blocked"], json!([]));
+
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], json!([]));
+    let mut remaining: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+    remaining.sort_unstable();
+    assert_eq!(remaining, trunks);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
+fn unroute_part_keeps_four_layer_bypass_at_selected_smd_pad() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (net 1 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+            (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 0) (end 10 0) (width 0.25) (layer "B.Cu") (net 1))
+        (segment (start 10 0) (end 10 6) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 10 6) (end 10 0) (width 0.25) (layer "B.Cu") (net 1)))"#;
+    let mut session = import_standalone_session(source);
+    let board = view(&session);
+    let target = board.target.board;
+    let r1 = board.footprints().find(|part| part.reference == "R1").unwrap().id;
+    let u1 = board.footprints().find(|part| part.reference == "U1").unwrap().id;
+    let mut locked_tracks: Vec<_> = board.tracks().iter().filter(|t| t.start.x_nm == 0).map(|t| t.id).collect();
+    locked_tracks.sort_unstable();
+    assert_eq!(locked_tracks.len(), 2);
+    let mut all_tracks: Vec<_> = board.tracks().iter().map(|t| t.id).collect();
+    all_tracks.sort_unstable();
+    assert_eq!(all_tracks.len(), 4);
+    let net = board.project().board.local_nets.copper(all_tracks[0]).unwrap();
+    let via_at = board.tracks().iter().find(|t| t.start.x_nm == 10_000_000 && t.end.y_nm != 0).unwrap().end;
+    let add_via = json!({
+        "board": target,
+        "at": via_at,
+        "via_diameter_nm": 600_000,
+        "via_drill_nm": 300_000,
+        "expected_revision": session.revision(),
+    });
+    session.apply(ADD_VIA, &add_via).unwrap();
+    let bypass_via = view(&session).vias()[0].id;
+    let lock = json!({"board": target, "tracks": locked_tracks, "locked": true, "expected_revision": session.revision()});
+    session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let rev = session.revision();
+    let mut args = json!({"board": target, "footprint": u1, "expected_revision": rev, "dry_run": true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.revision(), rev);
+    assert_eq!(preview["removed_by_net"], json!([]));
+    assert_eq!(preview["kept_by_net"], json!([{"net": net, "name": "joined", "tracks": all_tracks, "vias": [bypass_via]}]));
+    assert_eq!(
+        preview["lock_blocked"],
+        json!([{
+            "net": net,
+            "name": "joined",
+            "pads": ["1"],
+            "locked_tracks": locked_tracks,
+            "locked_vias": [],
+            "connected_pads": [{"footprint": r1, "pad": "1"}],
+        }])
+    );
+
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], json!([]));
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.revision(), rev);
+}
