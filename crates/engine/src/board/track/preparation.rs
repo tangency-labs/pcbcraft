@@ -714,8 +714,9 @@ impl CopperEditJob {
     /// `budget`, then continue as its path replacement.
     fn advance_parallel_fix(&mut self, budget: usize) -> Result<bool, CommandError> {
         if self.parallel_fix.is_none() {
+            let step_budget = budget.min(crate::board::drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH);
             let query = match self.context.replacement_source.try_lock() {
-                Ok(mut pending) => pending.step(budget)?,
+                Ok(mut pending) => pending.step(step_budget)?,
                 Err(TryLockError::WouldBlock) => return Ok(false),
                 Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Parallel-run obstacle preparation failed.".into())),
             };

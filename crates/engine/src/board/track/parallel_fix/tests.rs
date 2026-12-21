@@ -1127,3 +1127,180 @@ fn copper_edit_job_steps_parallel_fix_within_budget_and_cancels_between_steps() 
     assert_eq!(report["propose_parallel_run_fix"]["proposal"]["after"]["passes"], json!(true));
     assert!(parallel_findings(&s).is_empty(), "expected DRC to pass after budgeted apply");
 }
+
+/// Repeated `CopperEditJob::step(1)` must converge cleanly on the three-net fixture without
+/// stalling on third-net candidate admission (regression test for budget=1 progress).
+#[test]
+fn step_one_converges_on_three_net_fixture() {
+    let mut s = fixture(3);
+    route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    route(&mut s, 25, &[(8 * MM, 15_150_000), (48 * MM, 15_150_000)]);
+    route(&mut s, 45, &[(8 * MM, 14_350_000), (48 * MM, 14_350_000)]);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+    assert_eq!(parallel_findings(&s).len(), 1);
+
+    let params = json!({"nets": [net_target(&s, 0), net_target(&s, 1)], "dry_run": false, "expected_revision": s.revision()});
+    let mut job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
+    let mut steps = 0usize;
+    while !job.step(1) {
+        steps += 1;
+        assert!(steps < 50_000, "budget=1 stepping stalled on three-net fixture");
+    }
+    let prepared = job.take_result().unwrap().expect("expected prepared parallel-run edit");
+    let (_, report) = s.commit_copper_edit_with_report(prepared).unwrap();
+    let report = report.expect("expected parallel-run proposal report");
+    assert_eq!(report["propose_parallel_run_fix"]["proposal"]["after"]["passes"], json!(true));
+    assert!(parallel_findings(&s).is_empty(), "expected DRC to pass after budget=1 apply");
+}
+
+/// Production `CopperEditJob::step(usize::MAX)` must still enforce `PAIR_ANALYSIS_CANCEL_BATCH`
+/// per step so a host can cancel during track collection on a dense board without scanning all
+/// tracks first.
+#[test]
+fn production_job_step_unbounded_budget_cancels_within_batch() {
+    let mut s = fixture(2);
+    let front = copper_layers(&s)[0];
+    let pad = left_pad(&s, 5);
+    let mut prev = Point { x_nm: 8 * MM, y_nm: 5 * MM };
+    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [pad, prev]}));
+    let total_segments = (drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH * 3 + 100) as i64;
+    let mut i = 1_i64;
+    while i <= total_segments {
+        let end = (i + 199).min(total_segments);
+        let mut pts = vec![prev];
+        for step in i..=end {
+            pts.push(Point { x_nm: (8 + step) * MM, y_nm: 5 * MM });
+        }
+        prev = *pts.last().unwrap();
+        apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": pts}));
+        i = end + 1;
+    }
+    route(&mut s, 25, &[(8 * MM, 15 * MM), (20 * MM, 15 * MM)]);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 10)]);
+
+    let rev_before = s.revision();
+    let params = json!({"nets": [net_target(&s, 0), net_target(&s, 1)], "dry_run": false, "expected_revision": rev_before});
+    let mut job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
+    // Advance until source clearance query finishes and planner begins scanning tracks.
+    let mut steps = 0usize;
+    let mut saw_bounded_yield = false;
+    while steps < 20 {
+        let done = job.step(usize::MAX);
+        steps += 1;
+        assert!(!done, "dense board with >3x cancel batch should yield before completing");
+        if steps >= 3 {
+            saw_bounded_yield = true;
+            break;
+        }
+    }
+    assert!(saw_bounded_yield);
+    job.cancellation().store(true, Ordering::Release);
+    assert!(job.step(usize::MAX), "canceled job must stop immediately on next step");
+    assert!(job.take_result().unwrap().is_none());
+    assert_eq!(s.revision(), rev_before);
+}
+
+/// On a dense single-layer board, `NetViolationsStepper` must charge spatial index building
+/// incrementally so no single `step(budget)` call exceeds `budget` units of index or scan work.
+#[test]
+fn dense_single_layer_index_work_bounded_per_step() {
+    let mut s = fixture(2);
+    let front = copper_layers(&s)[0];
+    let pad = left_pad(&s, 5);
+    let mut prev = Point { x_nm: 8 * MM, y_nm: 5 * MM };
+    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [pad, prev]}));
+    let total_segments = 600_i64;
+    let mut i = 1_i64;
+    while i <= total_segments {
+        let end = (i + 199).min(total_segments);
+        let mut pts = vec![prev];
+        for step in i..=end {
+            pts.push(Point { x_nm: (8 + step) * MM, y_nm: 5 * MM });
+        }
+        prev = *pts.last().unwrap();
+        apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": pts}));
+        i = end + 1;
+    }
+    route(&mut s, 25, &[(8 * MM, 15 * MM), (20 * MM, 15 * MM)]);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 10)]);
+
+    let target = s.project().unwrap().board_target().unwrap();
+    let prep = s.copper_preparation(target).unwrap();
+    let source = prep.source();
+    let view = source.snapshot.board_view(source.target).unwrap();
+    let query = ClearanceQuery::for_source(source).unwrap();
+    let uncanceled = AtomicBool::new(false);
+    let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": [net_target(&s, 0), net_target(&s, 1)]}), &uncanceled).unwrap();
+
+    let budget = 7usize;
+    let mut stepper = drc::parallel::NetViolationsStepper::new(req.nets[0], req.nets[1]);
+    let mut total_index_work = 0usize;
+    let mut calls = 0usize;
+    loop {
+        let (done, stats) = stepper.step_with_stats(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, budget);
+        calls += 1;
+        assert!(stats.piece_scans <= budget, "piece_scans {} exceeded budget {budget}", stats.piece_scans);
+        assert!(stats.index_work <= budget, "index_work {} exceeded budget {budget}", stats.index_work);
+        assert!(stats.piece_scans + stats.index_work <= budget, "combined scan+index work exceeded budget {budget}");
+        total_index_work += stats.index_work;
+        if done.is_some() {
+            break;
+        }
+        assert!(calls < 50_000, "dense single-layer stepper did not converge");
+    }
+    assert!(total_index_work >= 600, "expected incremental BVH index work across 600+ pieces, got {total_index_work}");
+}
+
+/// When side A exhausts the narrower gap band while side B still has a passing candidate at that
+/// narrower band, the planner must finish the narrower band across all movers before advancing A
+/// to a wider band.
+#[test]
+fn global_band_order_prefers_narrower_band_on_second_mover() {
+    let mut s = fixture(3);
+    let front = copper_layers(&s)[0];
+    let back = copper_layers(&s)[1];
+    // Net 0: one 40 mm straight track along y = 14.80 mm (top copper edge 14.70 mm).
+    route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    // Net 1: two unequal-width collinear segments along y = 15.15 mm (0.15 mm gap from net 0):
+    // B1 (21 mm, x = 8..29 mm, tried first) is blocked on its outward side (+y),
+    // B2 (19 mm, x = 29..48 mm, tried second) is free on its outward side at the 200 um band.
+    let pad1 = left_pad(&s, 25);
+    apply(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer": front, "width_nm": WIDTH, "points": [pad1, Point { x_nm: 8 * MM, y_nm: 25 * MM }, Point { x_nm: 8 * MM, y_nm: 15_150_000 }, Point { x_nm: 29 * MM, y_nm: 15_150_000 }]}),
+    );
+    apply(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer": front, "width_nm": WIDTH + 2_000, "points": [Point { x_nm: 29 * MM, y_nm: 15_150_000 }, Point { x_nm: 48 * MM, y_nm: 15_150_000 }]}),
+    );
+    // Net 2: front blocker along B1's outward side (y = 15.40 mm, x = 10..26 mm) so B1 fails at 200 um,
+    // plus two small vias at y = 14.55 mm (x = 20 mm and 36 mm, diameter 100 um -> y = 14.50..14.60 mm)
+    // fed on the back layer: net 0 is clear at y = 14.80 mm (gap 100 um), blocked at 200 um (y = 14.75 mm,
+    // gap 50 um), and clears at 700 um (y = 14.25 mm, gap 150 um).
+    let pad2 = left_pad(&s, 45);
+    let via_pad = Point { x_nm: 10 * MM, y_nm: 45 * MM };
+    let via_a = Point { x_nm: 20 * MM, y_nm: 14_550_000 };
+    let via_b = Point { x_nm: 36 * MM, y_nm: 14_550_000 };
+    apply(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer": front, "width_nm": 50_000, "points": [pad2, via_pad, Point { x_nm: 10 * MM, y_nm: 15_400_000 }, Point { x_nm: 26 * MM, y_nm: 15_400_000 }]}),
+    );
+    apply(&mut s, ADD_VIA, json!({"at": via_pad, "via_diameter_nm": 400_000, "via_drill_nm": 200_000}));
+    apply(&mut s, ADD_TRACKS, json!({"layer": back, "width_nm": 100_000, "points": [via_pad, Point { x_nm: 20 * MM, y_nm: 45 * MM }, via_a, via_b]}));
+    apply(&mut s, ADD_VIA, json!({"at": via_a, "via_diameter_nm": 100_000, "via_drill_nm": 50_000}));
+    apply(&mut s, ADD_VIA, json!({"at": via_b, "via_diameter_nm": 100_000, "via_drill_nm": 50_000}));
+
+    // Two applicable bands: 200 um (limit 25 mm -> violated by 40 mm run) and 700 um (limit 50 mm -> passes).
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 25), limit([None, None], "same", 700, 50)]);
+    assert_eq!(parallel_findings(&s).len(), 1);
+
+    let out = propose(&mut s, json!({"nets": [net_target(&s, 0), net_target(&s, 1)], "dry_run": false}))
+        .expect("expected narrower band proposal on second mover");
+    let proposal = &out["propose_parallel_run_fix"]["proposal"];
+    assert_eq!(proposal["target_gap_nm"], json!(200_000), "must choose narrower 200 um band on net 1 before net 0's 700 um band: {proposal:#}");
+    assert_eq!(proposal["after"]["passes"], json!(true));
+    assert!(parallel_findings(&s).is_empty());
+}
