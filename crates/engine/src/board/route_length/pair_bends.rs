@@ -1,11 +1,12 @@
 //! Read-only skew that a routed differential pair's bends add.
 //!
 //! Each side of the pair is measured between its net's two pads exactly as a matching-group pair
-//! member is ([`super::measure_two_pad_net_in`]). The walked tracks and arcs of each side become
-//! one conductor in walking order, and its bends are the corners between straight pieces and the
-//! arcs. A bend of one conductor couples with a bend of the other when the two run side by side
-//! through it: equal turns, parallel legs, and either mitred corners on one bisector or
-//! concentric arcs that start on one radius. Coupled bends are paired in order along the route;
+//! member is ([`super::measure_two_pad_net_walk_in`]). The stretches of track and arc each side
+//! walks become one conductor in walking order, and its bends are the corners between straight
+//! pieces and the arcs. A bend of one conductor couples with a bend of the other when the two run
+//! side by side through it: equal turns, parallel legs, and either mitred corners on one bisector
+//! whose cross-sections land on the other conductor's legs or concentric arcs that start on one
+//! radius. Coupled bends are paired in order along the route;
 //! the skew each adds is the outer conductor's length through it minus the inner one's, signed
 //! to the positive conductor. Bends that couple with nothing, such as the steps at the pads and
 //! at via pairs, are counted, and the skew they and the straight runs add is the remainder of the
@@ -13,7 +14,7 @@
 //! own between two coupled bends on one layer, the pair is `unmatched` with a reason instead of a
 //! guess.
 
-use super::{MemberLength, measure_two_pad_net_in};
+use super::{MemberLength, WalkedEdge, measure_two_pad_net_walk_in};
 use crate::{
     Project,
     board::{
@@ -135,68 +136,66 @@ fn turn(a: Vec2, b: Vec2) -> f64 {
     cross(a, b).atan2(dot(a, b))
 }
 
-/// The pieces of the listed path objects, in path order and with each track's authored
-/// orientation: straight tracks and arcs on the board, and a break for every other object (a
-/// via). An arc whose geometry does not resolve is a break too, so no bend spans it.
-pub(super) fn path_pieces(view: BoardView<'_>, objects: &[Uuid]) -> Vec<Piece> {
-    let wanted: BTreeSet<Uuid> = objects.iter().copied().collect();
-    let mut found: BTreeMap<Uuid, Piece> = BTreeMap::new();
-    for track in view.tracks().iter().filter(|track| wanted.contains(&track.id)) {
-        let point = |p: crate::schematic::Point| (p.x_nm as f64, p.y_nm as f64);
-        found.insert(track.id, Piece::Line { start: point(track.start), end: point(track.end), layer: track.layer });
-    }
-    for arc in view.arc_tracks().iter().filter(|arc| wanted.contains(&arc.id)) {
-        if let Ok(geometry) = ArcGeometry::from_track(arc) {
-            found.insert(
-                arc.id,
-                Piece::Arc {
-                    start: geometry.start(),
-                    end: geometry.circular_end(),
-                    center: geometry.center(),
-                    radius: geometry.radius(),
-                    sweep: geometry.sweep(),
-                    clockwise: geometry.direction() == Direction::Clockwise,
-                    layer: arc.layer,
-                },
-            );
-        }
-    }
-    objects.iter().map(|object| found.get(object).cloned().unwrap_or(Piece::Break)).collect()
+/// The straight piece of a track from `start` to `end` that a step walks over `span`, fractions
+/// of the way from `start` to `end`; see [`WalkedEdge::span`].
+pub(super) fn line_piece(start: Vec2, end: Vec2, layer: Uuid, span: [f64; 2]) -> Piece {
+    let at = |t: f64| (start.0 + t * (end.0 - start.0), start.1 + t * (end.1 - start.1));
+    Piece::Line { start: at(span[0]), end: at(span[1]), layer }
 }
 
-/// Orient pieces listed in walking order: each piece starts at the end nearer the previous
-/// piece's end (across breaks), and the first piece ends at the end nearer the next piece. A lone
-/// piece keeps its authored orientation.
-pub(super) fn orient(pieces: Vec<Piece>) -> Vec<Piece> {
-    let mut oriented: Vec<Piece> = Vec::with_capacity(pieces.len());
-    let mut previous_end: Option<Vec2> = None;
-    for (index, piece) in pieces.iter().enumerate() {
-        let Some((start, end)) = piece.ends() else {
-            oriented.push(Piece::Break);
-            continue;
-        };
-        let flip = match previous_end {
-            Some(at) => distance(end, at) < distance(start, at),
-            None => match pieces[index + 1..].iter().find_map(Piece::ends) {
-                Some((next_start, next_end)) => {
-                    let near = |point: Vec2| distance(point, next_start).min(distance(point, next_end));
-                    near(start) < near(end)
-                }
-                None => false,
-            },
-        };
-        let piece = if flip { piece.reversed() } else { piece.clone() };
-        previous_end = piece.ends().map(|(_, end)| end);
-        oriented.push(piece);
+/// The piece of an arc that a step walks over `span`, swept angles from the arc's start in its
+/// own direction; see [`WalkedEdge::span`]. A span walked from the larger angle to the smaller
+/// one turns against the arc's direction.
+pub(super) fn arc_piece(geometry: &ArcGeometry, layer: Uuid, span: [f64; 2]) -> Piece {
+    let authored_clockwise = geometry.direction() == Direction::Clockwise;
+    let at = |offset: f64| geometry.point_at_angle(geometry.start_angle() + if authored_clockwise { offset } else { -offset });
+    Piece::Arc {
+        start: at(span[0]),
+        end: at(span[1]),
+        center: geometry.center(),
+        radius: geometry.radius(),
+        sweep: (span[1] - span[0]).abs(),
+        clockwise: authored_clockwise == (span[1] >= span[0]),
+        layer,
     }
-    oriented
+}
+
+/// The pieces of a measured path's steps, in walking order and each oriented the way it is
+/// walked: the walked part of each straight track and arc, and a break for every other step (a
+/// via barrel). A path that meets a track or arc partway along keeps only the part it walks, so
+/// copper beyond a junction never bends the conductor. An arc whose geometry does not resolve
+/// is a break too, so no bend spans it.
+pub(super) fn path_pieces(view: BoardView<'_>, walked: &[WalkedEdge]) -> Vec<Piece> {
+    let wanted: BTreeSet<Uuid> = walked.iter().map(|step| step.object).collect();
+    let point = |p: crate::schematic::Point| (p.x_nm as f64, p.y_nm as f64);
+    let tracks: BTreeMap<Uuid, (Vec2, Vec2, Uuid)> = view
+        .tracks()
+        .iter()
+        .filter(|track| wanted.contains(&track.id))
+        .map(|track| (track.id, (point(track.start), point(track.end), track.layer)))
+        .collect();
+    let arcs: BTreeMap<Uuid, (ArcGeometry, Uuid)> = view
+        .arc_tracks()
+        .iter()
+        .filter(|arc| wanted.contains(&arc.id))
+        .filter_map(|arc| ArcGeometry::from_track(arc).ok().map(|geometry| (arc.id, (geometry, arc.layer))))
+        .collect();
+    walked
+        .iter()
+        .map(|step| match (tracks.get(&step.object), arcs.get(&step.object)) {
+            (Some((start, end, layer)), _) => line_piece(*start, *end, *layer, step.span),
+            (None, Some((geometry, layer))) => arc_piece(geometry, *layer, step.span),
+            (None, None) => Piece::Break,
+        })
+        .collect()
 }
 
 /// What a bend is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BendKind {
-    /// A corner between two pieces at `at`.
-    Corner { at: Vec2 },
+    /// A corner between two pieces at `at`. `legs` are the lengths of the conductor's legs into
+    /// and out of it; see [`leg_length`].
+    Corner { at: Vec2, legs: (f64, f64) },
     /// An arc piece; `length` is its swept centerline length.
     Arc { center: Vec2, start: Vec2, radius: f64, length: f64 },
 }
@@ -215,14 +214,38 @@ pub(super) struct Bend {
     pub run: usize,
 }
 
+/// The length of the leg that starts at piece `index` and runs away from a corner, forwards
+/// along the walk or backwards: an arc piece is a leg of its swept length, and a straight piece
+/// continues through the following straight pieces on its layer that keep its direction within
+/// [`CORNER_MIN`], so a straight split at a junction is one leg. Zero for a break or a piece out
+/// of range.
+fn leg_length(pieces: &[Piece], index: usize, forward: bool) -> f64 {
+    let Some(first) = pieces.get(index) else { return 0. };
+    if let Piece::Arc { radius, sweep, .. } = first {
+        return radius * sweep;
+    }
+    let (Some(layer), Some((direction, _))) = (first.layer(), first.directions()) else { return 0. };
+    let mut length = 0.;
+    let mut at = index;
+    while let Some(Piece::Line { start, end, layer: on }) = pieces.get(at) {
+        if *on != layer || unit(sub(*end, *start)).is_some_and(|along| turn(direction, along).abs() > CORNER_MIN) {
+            break;
+        }
+        length += distance(*start, *end);
+        let Some(next) = (if forward { at.checked_add(1) } else { at.checked_sub(1) }) else { break };
+        at = next;
+    }
+    length
+}
+
 /// The bends of one oriented conductor in walking order: a corner wherever the walking direction
 /// changes by more than [`CORNER_MIN`] between two pieces on one layer, and every arc that turns
 /// by more than that. Breaks and layer changes start a new run, and no corner spans them.
 pub(super) fn bends(pieces: &[Piece]) -> Vec<Bend> {
     let mut found = Vec::new();
     let mut run = 0;
-    let mut previous: Option<(Vec2, Uuid)> = None;
-    for piece in pieces {
+    let mut previous: Option<(Vec2, Uuid, usize)> = None;
+    for (index, piece) in pieces.iter().enumerate() {
         let (Some(layer), Some((incoming, outgoing)), Some((start, _))) = (piece.layer(), piece.directions(), piece.ends()) else {
             if matches!(piece, Piece::Break) {
                 run += 1;
@@ -231,10 +254,11 @@ pub(super) fn bends(pieces: &[Piece]) -> Vec<Bend> {
             continue;
         };
         match previous {
-            Some((before, previous_layer)) if previous_layer == layer => {
+            Some((before, previous_layer, previous_index)) if previous_layer == layer => {
                 let angle = turn(before, incoming);
                 if angle.abs() > CORNER_MIN {
-                    found.push(Bend { kind: BendKind::Corner { at: start }, turn: angle, layer, incoming: before, outgoing: incoming, run });
+                    let legs = (leg_length(pieces, previous_index, false), leg_length(pieces, index, true));
+                    found.push(Bend { kind: BendKind::Corner { at: start, legs }, turn: angle, layer, incoming: before, outgoing: incoming, run });
                 }
             }
             Some(_) => run += 1,
@@ -247,7 +271,7 @@ pub(super) fn bends(pieces: &[Piece]) -> Vec<Bend> {
             let kind = BendKind::Arc { center: *center, start: *start, radius: *radius, length: radius * sweep };
             found.push(Bend { kind, turn: angle, layer, incoming, outgoing, run });
         }
-        previous = Some((outgoing, layer));
+        previous = Some((outgoing, layer, index));
     }
     found
 }
@@ -283,8 +307,10 @@ fn parallel(a: Vec2, b: Vec2) -> bool {
 ///
 /// Both must be on one layer with equal turns and parallel legs. Two corners couple when the
 /// pitch measured across the legs before and after them agrees, so the corners lie on one
-/// bisector; the inner conductor's length through the corner is zero and the outer one's is
-/// `2 × pitch × tan(angle / 2)`, measured between the cross-sections through the inner corner.
+/// bisector, and the cross-sections through the inner corner, square to each leg, land on the
+/// outer conductor's legs, so the conductors run beside each other there rather than merely on
+/// aligned lines. The inner conductor's length through the corner is zero and the outer one's
+/// is `2 × pitch × tan(angle / 2)`, measured between those cross-sections.
 /// Two arcs couple when they are concentric and start on one radius; each one's length through
 /// the bend is its own swept length. A corner never couples with an arc.
 pub(super) fn coupled(positive: &Bend, negative: &Bend) -> Option<Coupled> {
@@ -297,7 +323,7 @@ pub(super) fn coupled(positive: &Bend, negative: &Bend) -> Option<Coupled> {
     }
     let angle = positive.turn.abs();
     match (positive.kind, negative.kind) {
-        (BendKind::Corner { at: p }, BendKind::Corner { at: n }) => {
+        (BendKind::Corner { at: p, legs: p_legs }, BendKind::Corner { at: n, legs: n_legs }) => {
             let across = sub(n, p);
             let (before, after) = (cross(positive.incoming, across), cross(positive.outgoing, across));
             if (before - after).abs() > DISTANCE_TOLERANCE || before.abs() <= DISTANCE_TOLERANCE || before.signum() != after.signum() {
@@ -307,6 +333,14 @@ pub(super) fn coupled(positive: &Bend, negative: &Bend) -> Option<Coupled> {
             // The negative conductor is on the clockwise side when `before` is positive, and that
             // side is the inside of a clockwise turn.
             let negative_inner = (before > 0.) == (positive.turn > 0.);
+            // How far before and after its corner the outer conductor's legs must reach for the
+            // cross-sections through the inner corner to land on them.
+            let (inner, outer, outer_legs) = if negative_inner { (n, p, p_legs) } else { (p, n, n_legs) };
+            let reach = (dot(sub(outer, inner), positive.incoming), dot(sub(inner, outer), positive.outgoing));
+            let lands = |along: f64, leg: f64| (-DISTANCE_TOLERANCE..=leg + DISTANCE_TOLERANCE).contains(&along);
+            if !lands(reach.0, outer_legs.0) || !lands(reach.1, outer_legs.1) {
+                return None;
+            }
             let outer_length = 2. * pitch * (angle / 2.).tan();
             let skew = if negative_inner { outer_length } else { -outer_length };
             Some(Coupled {
@@ -368,7 +402,7 @@ impl Analysis {
 /// The `(x, y)` label of a bend's place for reasons.
 fn place(bend: &Bend) -> String {
     let at = match bend.kind {
-        BendKind::Corner { at } => at,
+        BendKind::Corner { at, .. } => at,
         BendKind::Arc { center, .. } => center,
     };
     format!("({}, {}) nm", at.0.round() as i64, at.1.round() as i64)
@@ -469,14 +503,16 @@ fn bend_row(index: usize, bend: &Coupled) -> Value {
 ///
 /// Never fails: a side that is not measured gives the pair that side's status (positive side
 /// first) with the side's reasons; a path listing too many objects to walk is `unsupported`;
-/// bends that cannot be paired are `unmatched` with the total skew kept and no bends. A pair that
-/// needs review is still measured, with the review reason listed. `bend_skew_nm` sums the
-/// unrounded bend skews before rounding, and `other_skew_nm` is the total minus it.
+/// bends that cannot be paired without guessing ([`analyse`] refuses them) are `unmatched` with
+/// the total skew kept and no bends. A bend with no partner does not unmatch the pair: it counts
+/// in its side's `uncoupled_bends`. A pair that needs review is still measured, with the review
+/// reason listed. `bend_skew_nm` sums the unrounded skews of every coupled bend, including those
+/// beyond the listed rows, before rounding, and `other_skew_nm` is the total minus that sum.
 pub(super) fn pair_report(project: &Project, view: BoardView<'_>, pair: &Pair) -> Value {
     let copper = graph::BoardCopper::prepare(view);
     let counterparts = view.net_counterparts();
-    let measure = |net| measure_two_pad_net_in(project, view, copper.as_ref(), &counterparts, net);
-    let (positive, negative) = (measure(pair.positive), measure(pair.negative));
+    let measure = |net| measure_two_pad_net_walk_in(project, view, copper.as_ref(), &counterparts, net);
+    let ((positive, positive_walk), (negative, negative_walk)) = (measure(pair.positive), measure(pair.negative));
     let mut reasons: Vec<String> = Vec::new();
     if let PairState::NeedsReview { reason } = &pair.state {
         reasons.push(format!("the pair needs review: {reason}"));
@@ -493,8 +529,7 @@ pub(super) fn pair_report(project: &Project, view: BoardView<'_>, pair: &Pair) -
         reasons.push("a side's path has more objects than a report lists, so its bends are not walked".into());
         "unsupported"
     } else {
-        let walk = |side: &MemberLength| orient(path_pieces(view, &side.objects));
-        match analyse(&walk(&positive), &walk(&negative)) {
+        match analyse(&path_pieces(view, &positive_walk), &path_pieces(view, &negative_walk)) {
             Ok(found) => {
                 analysis = Some(found);
                 "measured"

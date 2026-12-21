@@ -125,16 +125,12 @@ fn a_chamfered_bend_adds_the_chamfer_difference() {
 }
 
 /// A bump of four sharp 90° corners turns right, left, left and right: the bends add `2 × pitch`
-/// to alternate conductors, so they cancel in the total. Pieces listed in their authored
-/// orientation, some against the walk, are oriented first.
+/// to alternate conductors, so they cancel in the total.
 #[test]
 fn mirrored_bends_cancel_in_the_total() {
     let centerline = [(0., 0.), (5. * MM, 0.), (5. * MM, 5. * MM), (10. * MM, 5. * MM), (10. * MM, 0.), (15. * MM, 0.)];
     let (positive, negative) = (offset(&centerline, PITCH / 2.), offset(&centerline, -PITCH / 2.));
-    let authored = |pieces: Vec<Piece>| -> Vec<Piece> {
-        pieces.into_iter().enumerate().map(|(index, piece)| if index % 2 == 1 { piece.reversed() } else { piece }).collect()
-    };
-    let found = analyse(&orient(authored(lines(&positive))), &orient(authored(lines(&negative)))).unwrap();
+    let found = analyse(&lines(&positive), &lines(&negative)).unwrap();
     let skews: Vec<f64> = found.coupled.iter().map(|bend| bend.skew).collect();
     assert_eq!(skews.len(), 4, "{found:?}");
     for (skew, sign) in skews.iter().zip([1., -1., -1., 1.]) {
@@ -192,4 +188,62 @@ fn corners_and_arcs_of_different_shape_do_not_pair() {
     let shifted = (center.0 + MM, center.1);
     let other = vec![line((0., PITCH), (11. * MM, PITCH)), arc(shifted, (11. * MM, PITCH), (11. * MM + MM, shifted.1), true)];
     assert!(analyse(&rounded, &other).unwrap().coupled.is_empty());
+}
+
+/// Two corners whose legs lie on the same lines but which never run beside each other do not
+/// pair: in millimetres the positive conductor runs (0, 0) → (1, 0) → (1, 1) and the negative one
+/// (-10, 10) → (-9, 10) → (-9, 11). Both turn +90° and the pitch across the legs is 10 mm before
+/// and after, but the cross-sections through the inner corner miss the outer conductor's 1 mm
+/// legs, so both bends stay uncoupled and add no bend skew.
+#[test]
+fn corners_on_aligned_lines_that_never_run_beside_each_other_do_not_pair() {
+    let positive = lines(&[(0., 0.), (MM, 0.), (MM, MM)]);
+    let negative = lines(&[(-10. * MM, 10. * MM), (-9. * MM, 10. * MM), (-9. * MM, 11. * MM)]);
+    let found = analyse(&positive, &negative).unwrap();
+    assert!(found.coupled.is_empty(), "{found:?}");
+    assert_eq!(found.bends, [1, 1]);
+    assert_eq!(found.uncoupled, [1, 1]);
+    assert_eq!(found.bend_skew(), 0.);
+}
+
+/// A walked step keeps only the stretch of a track or arc it walks, in walking order: half of a
+/// track walked against its authored direction, and half of a clockwise arc walked back towards
+/// its start, which turns the other way.
+#[test]
+fn a_walked_span_keeps_only_the_walked_part_of_a_track_or_arc() {
+    assert_eq!(line_piece((10. * MM, 0.), (0., 0.), layer(), [0.5, 0.]), line((5. * MM, 0.), (10. * MM, 0.)));
+
+    let point = |x_nm: i64, y_nm: i64| crate::schematic::Point { x_nm, y_nm };
+    let ten = 10_000_000;
+    let geometry = ArcGeometry::from_stroke(point(0, 0), point(ten, 0), point(0, ten), Direction::Clockwise, 200_000).unwrap();
+    let Piece::Arc { start, end, center, radius, sweep, clockwise, .. } = arc_piece(&geometry, layer(), [FRAC_PI_2, PI / 4.]) else {
+        panic!("an arc step is an arc piece");
+    };
+    assert!(distance(start, (0., 10. * MM)) < 1e-6, "{start:?}");
+    let diagonal = 10. * MM / 2_f64.sqrt();
+    assert!(distance(end, (diagonal, diagonal)) < 1e-6, "{end:?}");
+    assert_eq!(center, (0., 0.));
+    assert!((radius - 10. * MM).abs() < 1e-6);
+    assert!((sweep - PI / 4.).abs() < 1e-12);
+    assert!(!clockwise, "walked back towards its start, the arc turns counterclockwise");
+}
+
+/// A conductor that joins a track partway along, as a path entering at a T-junction does, bends
+/// where it joins and is measured only over the part it walks. The positive conductor steps down
+/// from its pad onto the middle of a track authored from (0, 0) to (10, 0) mm and turns down at
+/// its end beside the negative conductor's corner: that corner pairs with the outer conductor
+/// adding `2 × pitch`, and the step at the junction couples with nothing.
+#[test]
+fn a_conductor_entering_a_track_partway_along_bends_where_it_joins() {
+    let track = line_piece((0., 0.), (10. * MM, 0.), layer(), [0.5, 1.]);
+    assert_eq!(track, line((5. * MM, 0.), (10. * MM, 0.)));
+    let positive = vec![line((5. * MM, -5. * MM), (5. * MM, 0.)), track, line((10. * MM, 0.), (10. * MM, 10. * MM))];
+    let negative = lines(&[(0., PITCH), (10. * MM - PITCH, PITCH), (10. * MM - PITCH, 10. * MM)]);
+    let found = analyse(&positive, &negative).unwrap();
+    assert_eq!(found.coupled.len(), 1, "{found:?}");
+    assert_eq!(found.uncoupled, [1, 0]);
+    let bend = found.coupled[0];
+    assert!(!bend.positive_inner, "{bend:?}");
+    assert!((bend.skew - 2. * PITCH).abs() < 1e-3, "{bend:?}");
+    assert_eq!(bend.at, (10. * MM - PITCH / 2., PITCH / 2.));
 }

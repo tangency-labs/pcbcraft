@@ -118,13 +118,16 @@ which bends cause the mismatch and whether later bends cancel it.
 
 Each side is measured between its net's only two pads, exactly as a
 [matching-group pair member](../formats/matching-groups.md#pair-members) is.
+Only the stretch of each track or arc that the path walks counts, so a path
+that joins a track partway along, at a T-junction, bends where it joins and
+leaves the rest of the track out.
 The section has `pair` (the UUID), `name`, `status`, `reasons`, and:
 
 | Field | Meaning |
 | --- | --- |
 | `skew_nm` | The positive side's routed path length minus the negative side's; `null` unless both are measured. |
-| `bend_skew_nm` | The skew the listed bends add together, summed before rounding. |
-| `other_skew_nm` | `skew_nm` minus the bends' share: steps at the pads and via pairs, uncoupled bends and straight runs of different length. |
+| `bend_skew_nm` | The skew all coupled bends add together, including any beyond the 1000 listed in `bends`, summed before rounding; `null` unless `measured`. |
+| `other_skew_nm` | `skew_nm` minus the unrounded `bend_skew_nm`: what uncoupled bends (such as the steps at the pads and via pairs) and straight runs of different length add; `null` unless `measured`. |
 | `positive`, `negative` | Each side's `net`, `net_name`, `status`, `length_nm`, `bends` (all its bends) and `uncoupled_bends` (bends that pair with no bend of the other side). |
 | `bends` | The bends the pair takes together, in order from the positive side's first pad, up to 1000, with `bend_total` and `bends_omitted`. |
 
@@ -140,9 +143,12 @@ positive conductor runs outside.
   conductor's length through it is its arc's swept length, so a 90° bend adds
   `(π/2) × pitch`.
 - **Corners.** Two sharp corners on one bisector, the conductors parallel
-  before and after at one pitch, are one bend. The lengths are measured between
-  the cross-sections through the inner corner: zero for the inner conductor and
-  `2 × pitch × tan(angle / 2)` for the outer one, so a 45° corner adds
+  before and after at one pitch, are one bend when the cross-sections through
+  the inner corner, square to each leg, land on the outer conductor's legs.
+  Corners on aligned lines whose conductors never run beside each other stay
+  uncoupled. The lengths are measured between those cross-sections: zero for
+  the inner conductor and `2 × pitch × tan(angle / 2)` for the outer one, so a
+  45° corner adds
   `0.83 × pitch` and a 90° corner `2 × pitch`. A 90° turn chamfered into two
   45° corners adds `1.66 × pitch`.
 - **Pairing.** A bend of one conductor pairs with a bend of the other when both
