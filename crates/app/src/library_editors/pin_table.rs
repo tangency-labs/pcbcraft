@@ -38,7 +38,7 @@ const DIFF_PREVIEW_LIMIT: usize = 12;
 /// Maximum BSDL findings displayed inline per package before summarizing the remainder.
 const BSDL_FINDING_PREVIEW_LIMIT: usize = 8;
 /// Number of BSDL package terminal-to-pad assignments displayed per page when expanded.
-const BSDL_MAP_ROWS_PER_PAGE: usize = 25;
+const BSDL_MAP_ROWS_PER_PAGE: usize = 10;
 /// Width of each BSDL package footprint dropdown.
 const BSDL_FOOTPRINT_WIDTH: f32 = 340.0;
 /// Dialog width in logical points, giving all seven preview columns room without horizontal cramping.
@@ -1063,7 +1063,7 @@ impl PcbApp {
                                 });
                                 let current_page = *page;
                                 let map_rows = bsdl_package_table_entries(&package.name, &assignments, current_page);
-                                let table_height = ((map_rows.len() as f32) * 32.0 + 44.0).min(220.0);
+                                let table_height = (map_rows.len() as f32) * 38.0 + 56.0;
                                 ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
                                     ui.push_id(("bsdl_package_map", &package.name, current_page), |ui| {
                                         library_workspace::table(ui, &["Assignment", "Terminal", "Pin name", "Pads"], &map_rows, |_| {});
@@ -2856,7 +2856,7 @@ end SYNTH100;
     /// the compact summary and TSV identical while visibly changing their displayed assignments.
     #[test]
     fn loaded_bsdl_package_map_view_distinguishes_swapped_middle_terminals() {
-        let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 960.0));
+        let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 1200.0));
         let pads: Vec<Value> = (1..=100)
             .enumerate()
             .map(|(index, number)| {
@@ -2906,21 +2906,25 @@ end SYNTH100;
         h.get_by_label(TQFP_SUMMARY);
         h.get_by_label(FBGA_SUMMARY);
 
-        // Expand mapped TQFP100 and page through middle terminals 50 (page 2) and 51 (page 3).
+        // Expand mapped TQFP100 and page through middle terminals 50 (page 5) and 51 (page 6).
         click(&mut h, "Show TQFP100 pad map (100)");
-        h.get_by_label("TQFP100 map: Page 1 of 4 · 100 assignments");
-        click(&mut h, "Next TQFP100 page");
-        h.get_by_label("TQFP100 map: Page 2 of 4 · 100 assignments");
+        h.get_by_label("TQFP100 map: Page 1 of 10 · 100 assignments");
+        for _ in 0..4 {
+            click(&mut h, "Next TQFP100 page");
+        }
+        h.get_by_label("TQFP100 map: Page 5 of 10 · 100 assignments");
         h.get_by_label("PB[19] (#50) → 50");
         click(&mut h, "Next TQFP100 page");
-        h.get_by_label("TQFP100 map: Page 3 of 4 · 100 assignments");
+        h.get_by_label("TQFP100 map: Page 6 of 10 · 100 assignments");
         h.get_by_label("PB[18] (#51) → 51");
         click(&mut h, "Hide TQFP100 pad map");
 
         // Expand unselected FBGA100 and verify terminals 50 and 51 are also inspectable.
         click(&mut h, "Show FBGA100 pad map (100)");
-        h.get_by_label("FBGA100 map: Page 1 of 4 · 100 assignments");
-        click(&mut h, "Next FBGA100 page");
+        h.get_by_label("FBGA100 map: Page 1 of 10 · 100 assignments");
+        for _ in 0..4 {
+            click(&mut h, "Next FBGA100 page");
+        }
         h.get_by_label("PB[19] (#50) → E10");
         click(&mut h, "Next FBGA100 page");
         h.get_by_label("PB[18] (#51) → F1");
@@ -2942,7 +2946,9 @@ end SYNTH100;
         h.get_by_label(FBGA_SUMMARY);
 
         click(&mut h, "Show TQFP100 pad map (100)");
-        click(&mut h, "Next TQFP100 page");
+        for _ in 0..4 {
+            click(&mut h, "Next TQFP100 page");
+        }
         h.get_by_label("PB[19] (#50) → 51");
         assert!(h.query_by_label("PB[19] (#50) → 50").is_none());
         click(&mut h, "Next TQFP100 page");
@@ -2951,7 +2957,9 @@ end SYNTH100;
         click(&mut h, "Hide TQFP100 pad map");
 
         click(&mut h, "Show FBGA100 pad map (100)");
-        click(&mut h, "Next FBGA100 page");
+        for _ in 0..4 {
+            click(&mut h, "Next FBGA100 page");
+        }
         h.get_by_label("PB[19] (#50) → F1");
         assert!(h.query_by_label("PB[19] (#50) → E10").is_none());
         click(&mut h, "Next FBGA100 page");
