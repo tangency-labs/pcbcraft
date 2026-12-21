@@ -1218,6 +1218,9 @@ fn a_eco_compat_lazy_checked_and_target() {
                     "source":{"capture_id":capture_id,"content_digest":content_digest},
                     "changes":{"components":[{"kind":"removed","component":component}],"removed_nets":[],"added_nets":[],"blockers":[]},
                     "change_choices":[{"id":1}],
+                    "removal_safety":{"accepted_parts":3,"limit":10,"parts":[{
+                        "choice":1,"reference":"R3","part_id":format!("component-{component}")
+                    }]},
                     "can_apply":true,
                     "component_details":{(format!("component-{component}")):{
                         "accepted":{"library":"basic-components","definition":"resistor","revision":3,"reference":"R3","value":"R",
@@ -2057,8 +2060,8 @@ fn a_eco_compat_exact_base_command_contracts() {
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
     // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
-    // the check command's exclusive-selection oneOf raised it again to 4.
-    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
+    // the check command's exclusive-selection oneOf raised it again to 4. Removal confirmation raises it to 5.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(5)));
     // Assembly is absent from the frozen base. Check both current output contracts directly.
     let assembly = &current["commands"][crate::EXPORT_ASSEMBLY]["params"]["properties"];
     let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
@@ -2112,6 +2115,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("exclude_changes").is_some());
             }
             update::APPLY_UPDATE => {
+                assert!(props.remove("confirm_removals").is_some());
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
                 assert!(props.remove("exclude_changes").is_some());
