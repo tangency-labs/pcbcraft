@@ -3576,7 +3576,7 @@ fn curved_artwork_keeps_between_vertex_protrusions_and_silk_overlap() {
     let artwork = |purpose, geometry| Primitive::Artwork {
         artwork: Artwork { height_min_nm: None, height_max_nm: None, purpose, graphic: Graphic { geometry, stroke_nm: 100_000, fill: Fill::None } },
     };
-    let courtyard = |half| Primitive::Outline {
+    let courtyard = |half: i64| Primitive::Outline {
         graphic: GraphicRect {
             height_min_nm: None,
             height_max_nm: None,
