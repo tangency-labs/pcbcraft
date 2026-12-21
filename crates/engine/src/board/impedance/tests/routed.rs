@@ -830,17 +830,11 @@ fn large_board_oversized_group_list_pages_within_budget_and_reuses_cache() {
     assert!(Arc::ptr_eq(&cached_after_p0, &cached_after_pages));
 
     // Limit above MAX_GROUP_LIMIT is refused as InvalidParams.
-    let too_large = f
-        .session
-        .execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "limit": MAX_GROUP_LIMIT + 1}))
-        .unwrap_err();
+    let too_large = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "limit": MAX_GROUP_LIMIT + 1})).unwrap_err();
     assert!(matches!(too_large, CommandError::InvalidParams(_)), "{too_large:?}");
 
     // Tight byte budget stops a page early while always returning at least 1 group.
-    let tight = f
-        .session
-        .solve_routed_net_query_within(&json!({"board": f.board, "target": f.net_a, "limit": 50}), 6_000)
-        .unwrap();
+    let tight = f.session.solve_routed_net_query_within(&json!({"board": f.board, "target": f.net_a, "limit": 50}), 6_000).unwrap();
     let rt = &tight["routed_impedance"];
     let returned = rt["returned_groups"].as_u64().unwrap() as usize;
     assert!((1..50).contains(&returned), "tight byte budget should stop before limit=50, got {returned}");

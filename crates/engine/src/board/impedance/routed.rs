@@ -112,11 +112,7 @@ pub(crate) fn coupling_search_schema() -> Value {
 
 /// Validate the optional `limit` group page size before dispatch.
 pub(crate) fn validate_group_limit(value: &Value) -> Result<(), &'static str> {
-    value
-        .as_u64()
-        .filter(|limit| (1..=MAX_GROUP_LIMIT as u64).contains(limit))
-        .map(|_| ())
-        .ok_or("must be an integer page size from 1 to 200")
+    value.as_u64().filter(|limit| (1..=MAX_GROUP_LIMIT as u64).contains(limit)).map(|_| ()).ok_or("must be an integer page size from 1 to 200")
 }
 
 /// Published schema for `pcb.solve_routed_net`'s `limit` parameter.
@@ -1067,10 +1063,7 @@ impl Session {
         };
         let offset = match params.get("offset") {
             Some(value) => {
-                let raw = value
-                    .as_u64()
-                    .filter(|n| *n <= u64::from(u32::MAX))
-                    .ok_or_else(|| invalid("offset must be a non-negative integer"))?;
+                let raw = value.as_u64().filter(|n| *n <= u64::from(u32::MAX)).ok_or_else(|| invalid("offset must be a non-negative integer"))?;
                 raw as usize
             }
             None => 0,

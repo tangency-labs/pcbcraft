@@ -245,13 +245,8 @@ fn routed_net_solve_matches_direct_headless_and_live() {
     let paged_call = json!({"command": SOLVE_ROUTED_NET, "params": paged_params, "inspect": false});
     assert_eq!(body(&call(&mut headless, "execute", paged_call.clone())), expected_paged);
     assert_eq!(call_editor(&mut live, &json!({"method":"engine.execute","params":paged_call})).unwrap(), expected_paged);
-    let cap_err = crate::live::call_editor_with_commit_limit(
-        &mut live,
-        &json!({"method":"engine.execute","params":paged_call}),
-        64,
-        || Ok(()),
-    )
-    .unwrap_err();
+    let cap_err =
+        crate::live::call_editor_with_commit_limit(&mut live, &json!({"method":"engine.execute","params":paged_call}), 64, || Ok(())).unwrap_err();
     assert_eq!(cap_err.code(), "cap_exceeded");
 }
 
