@@ -22,7 +22,7 @@ use crate::{
     authoring::{Item, Kind, Primitive},
     board::{
         definition::{CircularNpth, CopperBinding, FootprintDefinition, MAX_MECHANICAL_HOLES, MAX_OFFSET_NM, PadShape, RectPad},
-        fabrication::opening_area::{self, Area, Perimeter},
+        fabrication::opening_area::{self, Area},
         geometry::Contour,
         pad_process::Process,
         padstack::{LandGeometry, LayerFeature},
@@ -657,8 +657,6 @@ pub struct Limit {
     pub unit: Unit,
     pub comparator: Comparator,
 }
-
-
 
 /// Where a rule comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1342,10 +1340,7 @@ fn undersized_land_area_ratio_per_mille(geometry: &LandGeometry, stencil_thickne
     }
     match &geometry.shape {
         PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Oval | PadShape::Circle => {
-            let placed = geometry.place(Point { x_nm: 0, y_nm: 0 }, &|point| point);
-            let area = Area::of(&placed).ok()?;
-            let perimeter = Perimeter::of(&placed).ok()?;
-            opening_area::undersized_area_ratio_per_mille(area, perimeter, stencil_thickness_nm, min_per_mille).ok()?
+            opening_area::undersized_basic_area_ratio_per_mille(geometry, stencil_thickness_nm, min_per_mille)
         }
         PadShape::Polygon { points, stroke_nm } => {
             if !PadShape::valid_polygon(points, *stroke_nm) {
@@ -1500,7 +1495,8 @@ fn geometry_findings(footprint: &FootprintCapture, paste_options: &PasteOptions,
 
         let paste = RuleId::PadPasteAreaRatio;
         if let Some(value) = undersized_pad_area_ratio_per_mille(&occurrence.pad, footprint.process, paste_options) {
-            let limit = Limit { value: i64::from(paste_options.area_ratio_min_per_mille), unit: Unit::PerMille, comparator: Comparator::ExclusiveMin };
+            let limit =
+                Limit { value: i64::from(paste_options.area_ratio_min_per_mille), unit: Unit::PerMille, comparator: Comparator::ExclusiveMin };
             let basis = if paste_options.stencil_thickness_nm == DEFAULT_STENCIL_THICKNESS_NM {
                 paste.basis()
             } else {

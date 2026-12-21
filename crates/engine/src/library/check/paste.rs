@@ -38,8 +38,8 @@ pub(super) fn evaluate(
             let Some(paste) = opening_area::definition_paste(&pad.pad, footprint.process).map_err(malformed)? else {
                 continue;
             };
-            if paste.window_count > 0 {
-                work.charge(paste.window_count.saturating_mul(32))?;
+            if paste.explicit_window_count > 0 {
+                work.charge(paste.explicit_window_count.saturating_mul(32))?;
             }
             if options.exposed_pads.is_some() {
                 if selected.contains(&pad.number) {

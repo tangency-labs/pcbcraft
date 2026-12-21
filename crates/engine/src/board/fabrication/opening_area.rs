@@ -2,9 +2,10 @@
 use crate::board::{
     definition::{CopperBinding, PadShape, RectPad},
     pad_process::Process,
-    padstack::LayerFeature,
+    padstack::{LandGeometry, LayerFeature},
     view::PadLand,
 };
+use crate::schematic::Point;
 use pcbcraft_geometry::planar::{Boundary, Edge};
 
 // Fixed-point pi (3.14159265358979). A factor of four keeps half-nanometer
@@ -232,14 +233,23 @@ pub(crate) fn undersized_area_ratio_per_mille(
     Ok(Some(i64::try_from(ratio).unwrap_or(i64::MAX)))
 }
 
+/// Exact fixed-point stencil area-ratio check for a basic aperture shape (`Rectangle`,
+/// `RoundedRectangle`, `Oval`, or `Circle`) placed at the origin.
+pub(crate) fn undersized_basic_area_ratio_per_mille(geometry: &LandGeometry, stencil_thickness_nm: u32, min_per_mille: u32) -> Option<i64> {
+    let placed = geometry.place(Point { x_nm: 0, y_nm: 0 }, &|point| point);
+    let area = Area::of(&placed).ok()?;
+    let perimeter = Perimeter::of(&placed).ok()?;
+    undersized_area_ratio_per_mille(area, perimeter, stencil_thickness_nm, min_per_mille).ok()?
+}
+
 /// Resolved mounting-face copper area and total paste area for one authored definition pad.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DefinitionPaste {
     pub(crate) copper: Area,
     /// Total paste area across all resolved openings, summed at full fixed-point precision.
     pub(crate) total_paste: Area,
-    /// Number of resolved paste windows summed into `total_paste` (for work budgeting).
-    pub(crate) window_count: usize,
+    /// Number of explicit split paste windows (`mounting_paste_openings`) summed into `total_paste`.
+    pub(crate) explicit_window_count: usize,
 }
 
 /// Resolve a footprint definition pad's mounting-face copper area and paste openings using the
@@ -279,16 +289,16 @@ pub(crate) fn definition_paste(pad: &RectPad, footprint_process: Option<Process>
                 };
                 total_paste = total_paste.checked_add(Area::of(&placed)?)?;
             }
-            return Ok(Some(DefinitionPaste { copper, total_paste, window_count: authored_windows.len() }));
+            return Ok(Some(DefinitionPaste { copper, total_paste, explicit_window_count: authored_windows.len() }));
         }
         if let Some(feature) = &stack.mounting_paste {
             return match feature {
-                LayerFeature::Omitted => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, window_count: 0 })),
+                LayerFeature::Omitted => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, explicit_window_count: 0 })),
                 LayerFeature::Shape { land } => {
                     let Some(placed) = land.place(pad.center, &identity) else {
                         return Ok(None);
                     };
-                    Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, window_count: 1 }))
+                    Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, explicit_window_count: 0 }))
                 }
             };
         }
@@ -303,27 +313,23 @@ pub(crate) fn definition_paste(pad: &RectPad, footprint_process: Option<Process>
     };
     if let Some(derived) = derived {
         return match derived {
-            None => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, window_count: 0 })),
+            None => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, explicit_window_count: 0 })),
             Some(land) => {
                 let Some(placed) = land.place(pad.center, &identity) else {
                     return Ok(None);
                 };
-                Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, window_count: 1 }))
+                Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, explicit_window_count: 0 }))
             }
         };
     }
 
-    Ok(Some(DefinitionPaste { copper, total_paste: copper, window_count: 1 }))
+    Ok(Some(DefinitionPaste { copper, total_paste: copper, explicit_window_count: 0 }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::{
-        compound_pad::{Anchor, CompoundPad, Primitive},
-        padstack::LandGeometry,
-    };
-    use crate::schematic::Point;
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive};
     use std::sync::Arc;
 
     fn land(shape: PadShape, size_nm: (i64, i64), corner_radius_nm: i64) -> PadLand {

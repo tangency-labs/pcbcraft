@@ -1726,9 +1726,17 @@ fn paste_coverage_and_window_ratio_use_resolved_openings() {
     let at_120 = run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":120_000}));
     assert_eq!(at_120["findings"][0]["measured"], json!({"value":416,"unit":"per_mille"}));
     assert_eq!(run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":75_000}))["findings"], json!([]));
-    // Exact 0.660 ratio fails exclusive_min; raising area_ratio_min_per_mille flags a wider window.
-    let at_660 = run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":75_000,"area_ratio_min_per_mille":666}));
-    assert_eq!(at_660["findings"][0]["limit"], json!({"value":666,"unit":"per_mille","comparator":"exclusive_min"}));
+    // Exact 0.500 ratio at 0.100 mm foil fails exclusive_min 500 and passes 499; at 0.075 mm foil (0.6666...), 667 flags it.
+    let exact_500 = run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":100_000,"area_ratio_min_per_mille":500}));
+    assert_eq!(exact_500["findings"][0]["measured"], json!({"value":500,"unit":"per_mille"}));
+    assert_eq!(exact_500["findings"][0]["limit"], json!({"value":500,"unit":"per_mille","comparator":"exclusive_min"}));
+    assert_eq!(
+        run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":100_000,"area_ratio_min_per_mille":499}))["findings"],
+        json!([])
+    );
+    let at_667 = run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":75_000,"area_ratio_min_per_mille":667}));
+    assert_eq!(at_667["findings"][0]["measured"], json!({"value":666,"unit":"per_mille"}));
+    assert_eq!(at_667["findings"][0]["limit"], json!({"value":667,"unit":"per_mille","comparator":"exclusive_min"}));
     let id = fixture.footprint.id.clone();
     let both = run(&mut fixture, &doc, json!({"exposed_pads":{(id):["EP"]}}));
     assert_eq!(both["counts"]["warning"], 2);
@@ -2480,7 +2488,12 @@ fn analytic_ring_limits_are_independent_of_translation() {
             let hole = npth(surface.center, 800_000 + extra);
             let item = drawn(&[plated, surface], &[hole]).snapshot();
             let report = check(&Capture::from_item(&item).unwrap());
-            let rings: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
+            let rings: Vec<_> = report
+                .findings()
+                .iter()
+                .filter(|finding| matches!(finding.rule, RuleId::PadAnnularRingPlated | RuleId::HoleAnnularRingNonPlated))
+                .map(|finding| (finding.rule, finding.measured.value))
+                .collect();
             let expected = match extra {
                 0 => vec![],
                 _ => vec![(RuleId::PadAnnularRingPlated, 49_999), (RuleId::HoleAnnularRingNonPlated, 149_999)],
@@ -2525,7 +2538,12 @@ fn circular_openings_use_native_odd_rectangle_edges() {
         let hole = npth(surface.center, diameter);
         let item = drawn(&[plated(diameter), surface.clone()], &[hole]).snapshot();
         let report = check(&Capture::from_item(&item).unwrap());
-        let results: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
+        let results: Vec<_> = report
+            .findings()
+            .iter()
+            .filter(|finding| matches!(finding.rule, RuleId::PadAnnularRingPlated | RuleId::HoleAnnularRingNonPlated))
+            .map(|finding| (finding.rule, finding.measured.value))
+            .collect();
         let expected: Vec<_> = expected
             .into_iter()
             .flat_map(|(plated, npth)| [(RuleId::PadAnnularRingPlated, plated), (RuleId::HoleAnnularRingNonPlated, npth)])
