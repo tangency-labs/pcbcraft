@@ -105,7 +105,9 @@ a limit, DRC checks the net against the strictest (smallest) limit:
   disconnected copper/via islands), a shorted net, a net with a copper loop, a net
   touching a same-net copper pour (filled island or unfilled zone outline), or a net
   whose topology cannot be resolved produces a `via_count_unavailable` finding with
-  the reason instead of passing.
+  the reason instead of passing. So does a net whose terminals are not all in the
+  board's accepted connectivity, or that joins nets the board accepted separately,
+  until the board update is accepted.
 - Limits follow each net's own class bindings and never leak onto neighboring nets
   across a short.
 

@@ -692,6 +692,37 @@ fn limited_net_partly_missing_from_accepted_connectivity_is_not_measured() {
     assert_eq!(json!(job.take_report().unwrap()), report);
 }
 
+/// A limited net that joins two nets the board accepted separately is not measured: each accepted
+/// part alone is within the limit, and neither count is the count of the net as it is now.
+#[test]
+fn limited_net_joining_two_accepted_nets_is_not_measured() {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let (_, _, target, net, _) = two_pad_net(&s);
+    let class_id = create_class(&mut s, "NoVias", Some(0));
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
+
+    // Accept the net's two terminals as two nets, as if the schematic joined them afterwards.
+    let mut pending = s.snapshot().unwrap().as_ref().clone();
+    let board = std::sync::Arc::make_mut(&mut pending.board);
+    let baseline = std::sync::Arc::make_mut(board.baseline.as_mut().unwrap());
+    let mut other = baseline.nets[net].clone();
+    other.terminals = baseline.nets[net].terminals.split_off(1);
+    assert_eq!((baseline.nets[net].terminals.len(), other.terminals.len()), (1, 1));
+    baseline.nets.push(other);
+    s.open_snapshot(std::sync::Arc::new(pending));
+
+    let report = s.check_design(&json!({})).unwrap();
+    assert!(findings(&report, "via_count").is_empty(), "{report}");
+    let unavailable = findings(&report, "via_count_unavailable");
+    assert_eq!(unavailable.len(), 1, "{report}");
+    assert!(unavailable[0]["message"].as_str().unwrap().contains("accepted connectivity"), "{report}");
+
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(5) {}
+    assert_eq!(json!(job.take_report().unwrap()), report);
+}
+
 /// Via count findings on nets with many vias keep the page cursor bounded: each cursor stays
 /// within the limit and parses again, and paging one finding at a time lists every finding in
 /// the order of the full report.

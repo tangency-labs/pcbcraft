@@ -161,9 +161,18 @@ impl ViaCountCheck {
 
         let measured: BTreeSet<Uuid> = by_membership.values().flatten().copied().collect();
         let mut unaccepted = Self::unaccepted(view, without_membership.difference(&measured).copied());
+        // A net found in more than one membership joins nets that the board accepted separately:
+        // no single accepted tree gives the via count of the net as it is now.
+        let mut seen = BTreeSet::new();
+        let joined: BTreeSet<Uuid> = by_membership.values().flatten().copied().filter(|&id| !seen.insert(id)).collect();
+        let mut unmeasured = BTreeSet::new();
 
         let mut targets = Vec::new();
         for (membership, persistent_ids) in by_membership {
+            if !persistent_ids.is_disjoint(&joined) {
+                unmeasured.extend(persistent_ids);
+                continue;
+            }
             let mut classes = BTreeSet::new();
             for &id in &persistent_ids {
                 if let Some(record) = project.net_registry.record(id) {
@@ -202,6 +211,7 @@ impl ViaCountCheck {
                 limit: resolved.max_via_count,
             });
         }
+        unaccepted.extend(Self::unaccepted(view, unmeasured.into_iter()));
 
         if targets.is_empty() {
             return Self {
