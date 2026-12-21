@@ -165,7 +165,7 @@ fn long_tables_continue_on_more_pages() {
         symbol: Symbol::new(index as usize, "T"),
         name: format!("PTH T{index}"),
         size: "0.300".into(),
-        plating: DrillPlating::Plated,
+        kind: "Plated".into(),
         diameter_nm: 300_000,
         openings: vec![[Point { x_nm: 0, y_nm: 0 }, Point { x_nm: index % 2, y_nm: 0 }]],
     };
