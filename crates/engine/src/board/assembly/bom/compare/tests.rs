@@ -99,6 +99,17 @@ fn legacy_grouped_overlapping_owners_preserve_attachment_role() {
     assert_eq!(before_escaped.parts[1].quantity, 4);
     assert!(compare(before_escaped, side_of(read(new_escaped).unwrap()).unwrap()).unwrap().changes.is_empty());
 
+    // A grouped escaped single owner with multiple commas can also have quantity > 1 below the
+    // ordinary comma-split token count (e.g. 2 screws on `J1,A,B`, which splits into 3 tokens).
+    let old_escaped_below = "References,Value,Datasheet,Description,BOM Only,Quantity\n\"J1,A,B\",Conn,,,,1\n\"\\J1,A,B\",Screw,,,Yes,2\n";
+    let new_escaped_below = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A,B\",Conn,,,,1\n\"\\J1,A,B\",Screw,Yes,,,2\n";
+    let before_escaped_below = side_of(read(old_escaped_below).unwrap()).unwrap();
+    assert_eq!(before_escaped_below.parts.len(), 2);
+    assert!(!before_escaped_below.parts[0].bom_only && before_escaped_below.parts[1].bom_only);
+    assert_eq!(before_escaped_below.parts[1].reference, "J1,A,B");
+    assert_eq!(before_escaped_below.parts[1].quantity, 2);
+    assert!(compare(before_escaped_below, side_of(read(new_escaped_below).unwrap()).unwrap()).unwrap().changes.is_empty());
+
     let explicit_escaped_one =
         "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,Yes,,,1\n";
     let explicit_side = side_of(read(explicit_escaped_one).unwrap()).unwrap();

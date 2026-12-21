@@ -447,10 +447,11 @@ fn row_references(cell: &str, count: Option<usize>, grouped: bool, bom_only: boo
 
 /// Earlier drafts used a plain `BOM Only` header, also legal custom metadata. Recognize it
 /// only with unambiguous evidence of attachments in the file itself: more units than ordinary
-/// designators, or a repeated literal owner across fitted rows. Ambiguous literal references
-/// that merely resemble escaped single owners (such as `\J1,A` beside `J1,A` with quantity 1)
-/// stay ordinary custom metadata, and any marked footprint or non-marker value rules out a
-/// generated column.
+/// designators, a repeated literal owner across fitted rows, or a grouped escaped single owner
+/// matching an unmarked component whose quantity (> 1) is below the ordinary comma-split count.
+/// Ambiguous literal references that merely resemble escaped single owners (such as `\J1,A`
+/// beside `J1,A` with quantity 1) stay ordinary custom metadata, and any marked footprint or
+/// non-marker value rules out a generated column.
 fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
     let (Some(&marker), Some(&quantity)) = (index.get("bom only"), index.get("quantity")) else { return false };
     let Some(&reference) = index.get("reference").or_else(|| index.get("references")) else { return false };
@@ -482,7 +483,10 @@ fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
         let Some(cell) = row.get(reference) else { continue };
         let count = count_of(row);
         let refs = row_references(cell, count, grouped, false);
+        let escaped_owner = count.is_some_and(|units| units > 1 && units < refs.len())
+            && super::single_owner(cell, grouped, true).map(str::trim).is_some_and(|owner| !owner.is_empty() && unmarked.contains(owner));
         if count.is_some_and(|units| units > refs.len())
+            || escaped_owner
             || refs.iter().any(|owner| !owner.is_empty() && (unmarked.contains(*owner) || !marked_owners.insert(*owner)))
         {
             return true;
