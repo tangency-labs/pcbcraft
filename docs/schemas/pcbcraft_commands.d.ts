@@ -5280,6 +5280,16 @@ export interface CommandSignatures {
     "by_layer": true;
     "line"?: never;
   }))): unknown;
+  "pcb.stitch_zones"(options: {
+    "board": string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "group": string;
+    "pitch_nm": number;
+    "via_diameter_nm"?: number;
+    "via_drill_nm"?: number;
+    "zones": Array<string>;
+  }): unknown;
   "pcb.straighten_tracks"(options: ({
     "board"?: string;
     "dry_run"?: boolean;
