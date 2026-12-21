@@ -590,9 +590,7 @@ fn wasm_download(name: &str, bytes: &[u8]) -> Result<Outcome, String> {
 /// Read a user-picked bounded `.pcblock` text file through the browser file input on wasm targets.
 #[cfg(all(target_arch = "wasm32", not(test)))]
 async fn wasm_pick_block(picker: js_sys::Promise) -> Result<Outcome, String> {
-    let value = wasm_bindgen_futures::JsFuture::from(picker)
-        .await
-        .map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))?;
+    let value = wasm_bindgen_futures::JsFuture::from(picker).await.map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))?;
     if value.is_null() || value.is_undefined() {
         return Ok(Outcome::Cancelled);
     }
