@@ -326,6 +326,51 @@ fn a_track_ending_on_a_piece_inside_a_via_is_ambiguous() {
     assert!(path["reasons"][0].as_str().unwrap().contains("parallel"), "{path}");
 }
 
+/// A track passing straight through a via's land, with copper arriving on both sides and no
+/// free end inside, reaches the via at the deeper of the two ends arriving from outside,
+/// whether or not the piece inside the land is split at the via's centre. The top route
+/// enters the 0.25 mm land 0.1 mm before the centre, the inner piece ends 0.05 mm past it,
+/// and a 0.95 mm stub leaves from there: the deeper entry is the inner piece's far end, so
+/// the path counts the whole 0.15 mm piece in both drawings.
+#[test]
+fn a_track_through_a_via_land_measures_the_same_when_split() {
+    let measured = |split: bool| {
+        let mut session = routed_fixture();
+        let board = view(&session).target.board;
+        let layers = copper_layers(&session);
+        known_thickness(&mut session, board);
+        let (_, pads, target) = net_pads(&session);
+        let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+        let (a, b) = (center(&session, &from), center(&session, &to));
+        let (mid_a, mid_b) = (Point { x_nm: a.x_nm, y_nm: a.y_nm - 3_000_000 }, Point { x_nm: b.x_nm, y_nm: a.y_nm - 3_000_000 });
+        for at in [mid_a, mid_b] {
+            session
+                .apply(
+                    ADD_VIA,
+                    &json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let enter = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm + 100_000 };
+        let leave = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm - 50_000 };
+        let stub_end = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm - 1_000_000 };
+        let top: Vec<Point> = if split { vec![a, enter, mid_a, leave, stub_end] } else { vec![a, enter, leave, stub_end] };
+        route(&mut session, layers[0], &top);
+        route(&mut session, layers[1], &[mid_a, mid_b]);
+        route(&mut session, layers[0], &[mid_b, b]);
+        let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+        let path = reply["route_length"]["path"].clone();
+        assert_eq!(path["status"], "measured", "split {split}, reasons: {}", path["reasons"]);
+        assert_eq!(path["stub_total"], 1, "split {split}: {}", path["stubs"]);
+        assert_eq!(nm(&path["stubs"][0]["length_nm"]), 950_000, "split {split}");
+        (nm(&path["length_nm"]), 6_050_000 + (b.x_nm - a.x_nm))
+    };
+    let (whole, expected) = measured(false);
+    let (split, _) = measured(true);
+    assert_eq!(whole, expected, "the path reaches the via at the deeper entry");
+    assert_eq!(split, whole, "splitting the piece inside the land must not move the join");
+}
+
 /// An arc route counts its swept length, in the path, the totals and the record's own length.
 #[test]
 fn arc_counts_its_swept_length() {

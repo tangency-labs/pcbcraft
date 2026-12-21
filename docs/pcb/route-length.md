@@ -80,7 +80,10 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
   short pieces there measures the same as one track: the path reaches the land
   at the free end of those pieces. A piece inside both a pad and a via in that
   pad counts once. A track that ends on the middle of a piece inside a land
-  reaches the land along both halves of it, so that path is `ambiguous`.
+  reaches the land along both halves of it, so that path is `ambiguous`. A
+  track that passes straight through a land, with copper arriving on both sides
+  and no free end inside, reaches it at the deepest end of a track arriving
+  from outside, however the piece inside the land is split.
 - **Junctions.** Tracks split where another track meets them, so a T-junction
   counts each side once, and the branch is a stub.
 - **Arcs** count their swept centerline length (radius times sweep).

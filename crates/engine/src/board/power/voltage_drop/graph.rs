@@ -200,8 +200,12 @@ impl Builder {
     /// copper branches inside the land and reaches it at several points: every free end
     /// joins, so the branches close loops through the land and the route reads as
     /// parallel copper rather than one length. Inner copper with no entry joins at its
-    /// deepest free end. With no free end, the land joins the deepest track end inside it
-    /// that is not an entry, or the deepest junction when there is none.
+    /// deepest free end. When copper arrives from outside and no free end remains, as for
+    /// a track passing straight through the land, the land joins the deepest entry: the
+    /// entries depend only on where the drawn copper crosses into the land, so splitting
+    /// the piece inside it at another point leaves the measurement unchanged. Inner copper
+    /// with neither an entry nor a free end, a loop wholly inside the land, joins the
+    /// deepest track end inside it, or the deepest junction when there is none.
     fn resolve_land_contacts(&mut self, drawn_inside: bool) {
         let contacts = std::mem::take(&mut self.land_contacts);
         if !drawn_inside {
@@ -283,8 +287,13 @@ impl Builder {
                 }
                 let degree = |node: &usize| inner.get(node).map_or(0, Vec::len);
                 let free: Vec<usize> = component.iter().copied().filter(|node| degree(node) == 1 && !entries.contains(node)).collect();
-                if free.len() > 1 && component.iter().any(|node| entries.contains(node)) {
+                let arrivals: Vec<usize> = component.iter().copied().filter(|node| entries.contains(node)).collect();
+                if free.len() > 1 && !arrivals.is_empty() {
                     joins.extend(free);
+                } else if free.is_empty() && !arrivals.is_empty() {
+                    // Copper passes through the land: only the entries are fixed by the
+                    // drawn geometry, so a split of the inner piece cannot move the join.
+                    joins.extend(deepest(arrivals));
                 } else if let Some(node) = deepest(free)
                     .or_else(|| deepest(component.iter().copied().filter(|node| depth.contains_key(node) && !entries.contains(node)).collect()))
                     .or_else(|| deepest(component.clone()))
