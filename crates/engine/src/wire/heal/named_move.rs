@@ -168,6 +168,8 @@ impl Edit {
 impl Project {
     /// Set a current-sheet pose while preserving naming-terminal contacts. Existing explicit
     /// routes keep their endpoints and authored bends; no automatic route cleanup is performed.
+    /// A following wire that passed a fixed label or power pin keeps its old route to it, as in a
+    /// move, so turning or mirroring in place does not take the label off its net.
     /// A pin that lands on another symbol's pin is treated as `landing` says.
     /// Invalid indices, coordinates, orientations or bounded contact allocations fail atomically,
     /// as does a pose that would leave another net's label on a pin or a following wire.
@@ -183,6 +185,7 @@ impl Project {
         let posed = self.symbols().get(index).map(|symbol| symbol.ordinal).into_iter().collect();
         let next = self
             .retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?
+            .kept_anchor_routes(self)?
             .linked_where_moved(self, &posed, revision, landing)?;
         let unchanged = BTreeSet::new();
         next.check_label_contacts(self, &[index], &unchanged, landing)?;

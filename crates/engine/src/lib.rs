@@ -12420,7 +12420,8 @@ impl Session {
     }
 
     /// Turn a symbol a quarter turn counterclockwise, retaining exact naming contacts.
-    /// Explicit wire endpoints follow their pins without rewriting authored route bends.
+    /// Explicit wire endpoints follow their pins without rewriting authored route bends, except
+    /// that a wire passing a fixed label or power pin keeps its old route to it.
     fn rotate_symbol(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -12440,8 +12441,9 @@ impl Session {
 
     /// Reflect a symbol about its center across one screen axis. The transform composes with the
     /// current quarter-turn rotation and retains exact naming contacts; explicit wire endpoints
-    /// follow their terminal identities without rewriting authored route bends. Applying the same
-    /// axis twice restores the original pose.
+    /// follow their terminal identities without rewriting authored route bends, except that a
+    /// wire passing a fixed label or power pin keeps its old route to it. Applying the same axis
+    /// twice restores the original pose.
     fn mirror_symbol(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;

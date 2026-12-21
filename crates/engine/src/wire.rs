@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     CommandError, MAX_OBJECT_ID, Project, Session,
     schematic::{
-        GRID_NM, MAX_CENTER_NM, Point, Terminal, Wire, WireEndpoint,
+        Connectivity, GRID_NM, MAX_CENTER_NM, Point, Terminal, Wire, WireEndpoint,
         wiring::{MAX_WIRES, orthogonal_path, parse_id},
     },
 };
@@ -389,7 +389,15 @@ impl Project {
     /// bends the edit set itself.
     /// Only unchanged wires with an end that may have moved ([`MovedEnds`]) are routed, and
     /// nothing is routed when no fixed anchor exists, so a drag frame does not visit every wire.
+    /// A changed candidate drops its cached connectivity, which depends on the routes.
     pub(crate) fn kept_anchor_routes(&self, before: &Project) -> Result<Project, CommandError> {
+        self.kept_anchor_routes_except(before, &BTreeSet::new())
+    }
+
+    /// [`Self::kept_anchor_routes`], leaving out the wires listed by ID in `skip`. A group mirror
+    /// reflects its selected wires itself, so only the wires that follow its pins from outside the
+    /// selection keep their old route.
+    pub(crate) fn kept_anchor_routes_except(&self, before: &Project, skip: &BTreeSet<String>) -> Result<Project, CommandError> {
         let ends = MovedEnds::between(before, self);
         let candidates: Vec<(usize, &Wire)> = self
             .wires
@@ -397,7 +405,8 @@ impl Project {
             .enumerate()
             .filter_map(|(index, wire)| {
                 let old = before.wires.binary_search_by_key(&wire.ordinal(), |wire| wire.ordinal()).ok().map(|index| &before.wires[index])?;
-                (old == wire && wire.endpoints.iter().any(|&end| ends.may_move(end))).then_some((index, old))
+                (old == wire && wire.endpoints.iter().any(|&end| ends.may_move(end)) && (skip.is_empty() || !skip.contains(&wire.id())))
+                    .then_some((index, old))
             })
             .collect();
         if candidates.is_empty() {
@@ -440,7 +449,10 @@ impl Project {
             let next = next.get_or_insert_with(|| self.clone());
             Arc::make_mut(&mut next.sheet_mut().wires)[index].bends = Some(path[1..path.len() - 1].to_vec());
         }
-        Ok(next.unwrap_or_else(|| self.clone()))
+        let Some(mut next) = next else { return Ok(self.clone()) };
+        next.sheet_mut().connectivity = Arc::default();
+        next.named_graph = Arc::default();
+        Ok(next)
     }
 
     /// Refuse a candidate in which a wire that follows a moved pin now runs over a net label or
@@ -450,6 +462,9 @@ impl Project {
     /// wires whose drawn route did not change. Compare original net membership because a marker
     /// can move onto a leg shared by the old and new routes. Where `landing` accepts joined nets, a
     /// marker exactly where a moved pin of the wire's own net landed is one of those joins.
+    /// Also refuse a followed route that leaves a hierarchical label or a net label it passed
+    /// while the label stayed put, unless another wire or pin of the same net still touches the
+    /// net label; [`Self::kept_anchor_routes`] normally keeps such routes on their labels.
     pub(crate) fn check_followed_wires(&self, before: &Project, moved: &BTreeSet<String>, landing: Landing) -> Result<(), CommandError> {
         let nets = before.connectivity();
         let accepted: BTreeSet<(usize, i64, i64)> = if landing.join_nets {
@@ -483,6 +498,11 @@ impl Project {
                 return Err(CommandError::InvalidParams(format!("Moving these pins would disconnect hierarchical label {}.", port.name)));
             }
             let Some(net) = wire.endpoints().into_iter().find_map(|end| nets.net_index_for_endpoint(end)) else { continue };
+            if let Some(name) = self.left_net_label(before, nets, net, wire.ordinal(), &path, &old) {
+                return Err(CommandError::InvalidParams(format!(
+                    "Moving these pins would take the wire off label {name} and disconnect it. Reroute the wire first."
+                )));
+            }
             if let Some((_, name, _)) = markers.iter().find(|(end, _, at)| {
                 path_contains_point(&path, *at) && !accepted.contains(&(net, at.x_nm, at.y_nm)) && nets.net_index_for_endpoint(*end) != Some(net)
             }) {
@@ -492,6 +512,37 @@ impl Project {
             }
         }
         Ok(())
+    }
+
+    /// The name of the first contact net label of `net` (by `nets` of `before`) that the old
+    /// route of the followed wire `ordinal` passed and its new `path` misses while the label
+    /// stayed where it was. A label that another wire or a pin of the same net still touches
+    /// keeps its net and is not reported. Only labels on the old route are inspected.
+    fn left_net_label(&self, before: &Project, nets: &Connectivity, net: usize, ordinal: u64, path: &[Point], old: &[Point]) -> Option<&str> {
+        self.net_labels()
+            .iter()
+            .filter(|label| label.style.contact() && path_contains_point(old, label.at) && !path_contains_point(path, label.at))
+            .find(|label| {
+                before.net_labels().iter().any(|prior| prior.id == label.id && prior.at == label.at)
+                    && nets.net_index_for_endpoint(WireEndpoint::NetLabel(label.id)) == Some(net)
+                    && !self.net_touches(nets, net, ordinal, label.at)
+            })
+            .map(|label| label.name.as_str())
+    }
+
+    /// Whether a pin, or a wire other than `except`, of `net` (by `nets` of an earlier snapshot)
+    /// touches `at`. Only wires whose route box reaches the point are routed.
+    fn net_touches(&self, nets: &Connectivity, net: usize, except: u64, at: Point) -> bool {
+        let in_net = |end: WireEndpoint| nets.net_index_for_endpoint(end) == Some(net);
+        self.symbols
+            .iter()
+            .any(|symbol| symbol.terminals().into_iter().zip(symbol.pins()).any(|(pin, point)| point == at && in_net(WireEndpoint::Terminal(pin))))
+            || self.wires.iter().filter(|wire| wire.ordinal() != except).any(|wire| {
+                let [Some(from), Some(to)] = wire.endpoints().map(|end| self.endpoint_position(end)) else { return false };
+                boxes_meet(route_bounds(wire, from, to), (at, at))
+                    && wire.endpoints().into_iter().any(in_net)
+                    && path_contains_point(&wire_path(wire, from, to), at)
+            })
     }
 }
 
