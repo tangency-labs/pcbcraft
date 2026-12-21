@@ -9362,6 +9362,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.adoption_preview = None;
         self.erc = None;
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
@@ -11653,6 +11654,7 @@ impl Session {
                     prefer_compact_part_groups: false,
                 })?;
                 self.annotation_preview = None;
+                self.adoption_preview = None;
                 self.erc = None;
             }
             "project.rename" => {

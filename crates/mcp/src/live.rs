@@ -75,9 +75,11 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
     })
 }
 
-/// Measure the prepared library report before installing a review or changing the project.
-pub fn check_library_adoption_reply_size(request: &Value, report: &Value, max_bytes: usize) -> Result<(), Failure> {
-    check_execute_reply_size(request, report, max_bytes).map_err(|_| {
+/// Measure the prepared library report, including transport deprecation warnings and any extra
+/// editor warnings (such as `model_not_embedded` notices), before installing a review or changing
+/// the project.
+pub fn check_library_adoption_reply_size(request: &Value, report: &Value, extra_warnings: &[Value], max_bytes: usize) -> Result<(), Failure> {
+    check_execute_reply_size_with_warnings(request, report, extra_warnings, max_bytes).map_err(|_| {
         Failure::new(
             ErrorCode::CapExceeded,
             "Library adoption report exceeds the 16 MiB live reply limit; use fewer instances or a headless session.",
@@ -105,12 +107,16 @@ fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: 
 
 /// Count the complete command reply, including transport warnings.
 fn check_execute_reply_size(request: &Value, report: &Value, max_bytes: usize) -> Result<(), String> {
-    let warnings_overhead = if request["method"] == "engine.execute" {
-        let warnings = execute_warnings(&request["params"], DEPRECATIONS);
-        if warnings.is_empty() { 0 } else { b",\"warnings\":".len() + serde_json::to_vec(&warnings).map_or(0, |encoded| encoded.len()) }
-    } else {
-        0
-    };
+    check_execute_reply_size_with_warnings(request, report, &[], max_bytes)
+}
+
+/// Count the complete command reply, including transport deprecation warnings and any extra
+/// editor warnings attached before serialization.
+fn check_execute_reply_size_with_warnings(request: &Value, report: &Value, extra_warnings: &[Value], max_bytes: usize) -> Result<(), String> {
+    let mut warnings = if request["method"] == "engine.execute" { execute_warnings(&request["params"], DEPRECATIONS) } else { Vec::new() };
+    warnings.extend_from_slice(extra_warnings);
+    let warnings_overhead =
+        if warnings.is_empty() { 0 } else { b",\"warnings\":".len() + serde_json::to_vec(&warnings).map_or(0, |encoded| encoded.len()) };
     check_reply_size_within(report, max_bytes, warnings_overhead)
 }
 
@@ -733,12 +739,12 @@ fn dispatch_adoption(
     editor: &mut dyn Editor,
     id: &str,
     params: &Value,
-    check_size: impl FnOnce(&Value) -> Result<(), Failure>,
+    check_size: impl FnOnce(&pcbcraft_engine::library::sources::PreparedAdoption) -> Result<(), Failure>,
     authorize: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
     check_deferred_version(id, params)?;
     let prepared = editor.session().prepare_library_adoption(id, params["params"].clone())?.run(&std::sync::atomic::AtomicBool::new(false))?;
-    check_size(prepared.report())?;
+    check_size(&prepared)?;
     if id == AVAILABLE_REVISIONS {
         return editor.session().commit_library_adoption(prepared, || Ok(()));
     }
@@ -838,7 +844,10 @@ pub(crate) fn call_editor_with_commit_limit(
                 });
             }
             if matches!(id, AVAILABLE_REVISIONS | PREVIEW_ADOPTION | APPLY_ADOPTION) {
-                let check_size = |report: &Value| check_library_adoption_reply_size(request, report, reply_limit);
+                let check_size = |prepared: &pcbcraft_engine::library::sources::PreparedAdoption| {
+                    let notices = prepared.model_notices();
+                    check_library_adoption_reply_size(request, prepared.report(), &notices, reply_limit)
+                };
                 return dispatch_adoption(editor, id, params, check_size, authorize);
             }
             if id == pcbcraft_engine::PREVIEW_BOARD_SETUP {
@@ -1004,9 +1013,10 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                 timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
                 let exec_start = Instant::now();
                 let mut size_ns = 0;
-                let check_size = |report: &Value| {
+                let check_size = |prepared: &pcbcraft_engine::library::sources::PreparedAdoption| {
                     let start = Instant::now();
-                    let checked = check_library_adoption_reply_size(request, report, reply_limit);
+                    let notices = prepared.model_notices();
+                    let checked = check_library_adoption_reply_size(request, prepared.report(), &notices, reply_limit);
                     size_ns = elapsed_ns(start);
                     checked
                 };

@@ -1986,3 +1986,30 @@ fn local_edits_do_not_supply_a_removed_native_source_or_take_external_part_revis
     overlay.index.insert(Key { revision: 3, ..local.clone() }, ("external".into(), 0));
     assert_eq!(pins.latest_key(&local, &overlay), Some(&local));
 }
+
+#[test]
+fn opening_or_creating_a_project_clears_pending_adoption_preview() {
+    let (mut session, _, key) = fixture(2);
+    let id = place(&mut session, &key);
+    let preview = session.execute(PREVIEW_ADOPTION, &json!({"instances":[id],"expected_revision":session.revision()})).unwrap();
+    assert!(session.adoption_preview.is_some());
+
+    // Direct open_snapshot without closing clears the pending review.
+    let replacement = session.snapshot().unwrap();
+    session.open_snapshot(replacement);
+    assert!(session.adoption_preview.is_none());
+    let err = session
+        .execute(APPLY_ADOPTION, &json!({"instances":[id],"expected_revision":session.revision(),"preview":preview["preview"]}))
+        .unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(_)) && err.to_string().contains("no review is pending in this session"), "{err}");
+
+    // Direct project.new without closing also clears the pending review.
+    let preview = session.execute(PREVIEW_ADOPTION, &json!({"instances":[id],"expected_revision":session.revision()})).unwrap();
+    assert!(session.adoption_preview.is_some());
+    session.apply("project.new", &json!({})).unwrap();
+    assert!(session.adoption_preview.is_none());
+    let err = session
+        .execute(APPLY_ADOPTION, &json!({"instances":[id],"expected_revision":session.revision(),"preview":preview["preview"]}))
+        .unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(_)) && err.to_string().contains("no review is pending in this session"), "{err}");
+}
