@@ -150,7 +150,13 @@ fn revisions_follow_the_shared_publication_rules() {
     let published = destination(first.documents());
     let changed = metadata(json!({"id":"box","redistribution":"unknown"}));
     let error = prepare_box(&published, changed.clone(), 1, None, false).unwrap_err();
-    assert!(error.contains("Revision 1 is available"), "{error}");
+    assert!(error.contains("already has revision 1") && error.contains("`base_revision: 1`") && error.contains("revision 2"), "{error}");
+    // A stale base names both revisions.
+    let parsed = Metadata::parse(&changed).unwrap();
+    let error = check_revision(&parsed, "workshop", 3, Some(2), false).unwrap_err();
+    assert!(error.contains("`base_revision` 2 is older than revision 3") && error.contains("`base_revision: 3`"), "{error}");
+    assert_eq!(check_revision(&parsed, "workshop", 3, Some(3), false), Ok(()));
+    assert_eq!(check_revision(&parsed, "workshop", 3, None, true), Ok(()));
     let second = prepare_box(&published, changed.clone(), 1, Some(1), false).unwrap();
     assert_eq!(second.record().revision, 2);
     assert_eq!(second.documents().keys().next().unwrap(), "models/box-body-r2.json");

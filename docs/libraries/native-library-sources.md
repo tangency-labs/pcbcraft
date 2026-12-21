@@ -993,7 +993,11 @@ It takes the destination `documents` (including `library.json`, as for
   accuracy can [still be refused](../design/geometry-kernel.md#known-limits-and-open-work).
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
-  revision, or `allow_older`. Content identical to the latest revision is refused
+  revision, or `allow_older`. Without either, the import is refused with an
+  error that names the latest revision, the `base_revision` to pass and the
+  revision the import would become; `app.library_import_model` refuses it
+  before starting its worker, against the loaded catalog, so the call itself
+  fails. Content identical to the latest revision is refused
   as already published; older revisions are not compared.
 - **Result.** `address`, the record in `documents` under its generated path
   (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
