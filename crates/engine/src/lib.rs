@@ -7695,7 +7695,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_VARIANT_MATRIX,
         title: "Export Assembly Variant Matrix",
-        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
+        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part the BOM or placement file can list (no power symbols or parts excluded from the board), in natural reference order, and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
         params: &[],
     },
     board::assembly::bom::check::COMMAND,
