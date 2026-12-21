@@ -390,6 +390,51 @@ fn stacked_vias_are_named_so_one_can_be_removed() {
     }
 }
 
+/// Give board-local nets to vias: each entry is a net ID, its name and its vias.
+fn assign_local_nets(s: &mut Session, nets: &[(u32, &str, &[String])]) {
+    use crate::board::local_nets::{LocalNets, Row};
+    let mut project = s.project().unwrap().clone();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let mut rows = Vec::new();
+    for &(id, name, vias) in nets {
+        rows.push(Row::Net { id, name: name.into() });
+        rows.extend(vias.iter().map(|via| Row::Copper { object: via.parse().unwrap(), net: id }));
+    }
+    board.local_nets = std::sync::Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    s.open_snapshot(std::sync::Arc::new(project));
+}
+
+/// A via without an assignment can carry a board-local net. Stacked vias on two board-local
+/// nets are not copies and keep the plain overlap message; on one board-local net they are named.
+#[test]
+fn stacked_vias_on_different_board_local_nets_are_not_named_as_copies() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    let copies = vias_at(&s, 10 * MM, 10 * MM);
+    let message = |s: &Session| findings(&check(s, json!({})), "hole_to_hole")[0]["message"].clone();
+    assign_local_nets(&mut s, &[(1, "FIRST", &copies[..1]), (2, "SECOND", &copies[1..])]);
+    assert_eq!(message(&s), "Drilled holes overlap or touch");
+    assign_local_nets(&mut s, &[(1, "FIRST", &copies[..])]);
+    assert_eq!(message(&s), format!("Vias {} and {} are on the same position, net and layers; remove one of them", copies[0], copies[1]));
+}
+
+/// Stacked vias that differ in fabrication protection are not interchangeable, so the finding
+/// does not advise removing one of them.
+#[test]
+fn stacked_vias_with_different_protection_are_not_named_as_copies() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    let copies = vias_at(&s, 10 * MM, 10 * MM);
+    let board = view(&s).target.board;
+    s.apply(crate::SET_VIA_PROTECTION, &json!({"board":board,"vias":[copies[0]],"protection":"tented","expected_revision":s.revision()})).unwrap();
+    let report = check(&s, json!({}));
+    let found = findings(&report, "hole_to_hole");
+    assert_eq!(found.len(), 1, "{report:#}");
+    assert_eq!(found[0]["message"], "Drilled holes overlap or touch", "{report:#}");
+}
+
 /// The resumable job reports rule-free overlaps exactly as the synchronous check does.
 #[test]
 fn resumable_job_reports_overlapping_holes_without_a_hole_rule() {

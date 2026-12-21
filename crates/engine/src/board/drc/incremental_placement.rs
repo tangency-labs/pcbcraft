@@ -394,7 +394,7 @@ impl Holes {
     }
 
     /// A hole pair depends only on the two holes (their drilled contours and layers and, for
-    /// vias, their centres and nets) and the rule. A hole's copper
+    /// vias, their centres, nets and build) and the rule. A hole's copper
     /// findings depend on its contour, its own copper and the copper in its window, with
     /// their kinds, layers, intended nets and contact islands; they are kept when none of that
     /// copper changed. Changed copper is expanded to its whole old and new islands, since a
