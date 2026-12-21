@@ -21,6 +21,25 @@ fn paired(board: bool) -> (Session, Pair, String) {
     (session, pair, label)
 }
 
+/// Placing the left resistor pin on the positive label changes membership, not pair identity.
+#[cfg(feature = "plugin-host")]
+#[test]
+fn preview_counts_reconciled_pair_as_changed() {
+    let (mut session, pair, _) = paired(false);
+    let before = session.snapshot().unwrap();
+    let mut params = json!({"dry_run":true,"steps":[
+        {"command":crate::PLACE_SYMBOL,"args":{"definition":"resistor","x_nm":5_080_000,"y_nm":0}}
+    ]});
+    let preview = crate::plugin_host::execute_batch(&mut session, &params).unwrap();
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(preview.to_json()["changes"]["pair"], json!({"created":0,"changed":1,"deleted":0}));
+    params["dry_run"] = json!(false);
+    assert!(crate::plugin_host::execute_batch(&mut session, &params).unwrap().committed);
+    let updated = &session.project().unwrap().net_registry.pairs[0];
+    assert_eq!(updated.id, pair.id);
+    assert!(matches!(&updated.state, PairState::NeedsReview { .. }));
+}
+
 /// Locate registry data without inventing a second ownership path.
 fn stored_registry(value: &mut Value) -> &mut Value {
     if value.get("schematic_instances").is_some() { &mut value["schematic_instances"]["net_registry"] } else { &mut value["net_registry"] }

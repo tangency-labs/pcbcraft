@@ -145,6 +145,7 @@ impl Inventory {
                     fixed_parameters: BTreeMap::new(),
                     packages: BTreeMap::from([("package".into(), package)]),
                     terminal_ratings: BTreeMap::new(),
+                    capacitor_polarity: None,
                     description: None,
                     keywords: vec![],
                     links: vec![],

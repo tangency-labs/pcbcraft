@@ -403,7 +403,7 @@ impl Project {
     /// extend the original group, including any terminals outside the channel. With a naming
     /// scheme, a local copy's display and authored names get the channel suffix; a suffixed
     /// name that already exists or exceeds the net name limit is refused. An unnamed lone
-    /// terminal keeps its shared placeholder name, which is not unique to begin with.
+    /// terminal is unconnected in every channel, and a placeholder name is never suffixed.
     pub fn instance_netlist(&self, records: &Instances) -> Result<Netlist, String> {
         if records == &self.sheet_instances() {
             return Ok(self.netlist()?.netlist);
