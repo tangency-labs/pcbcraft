@@ -92,11 +92,13 @@ report measures the member at the target, within the tuner's error.
 For a `path` member, `track` may be left out. The tuner then meanders the path's default
 segment, the one the [group report](../formats/matching-groups.md#evaluating-groups) names in
 the member's `tuning.track`: the longest straight track on the path that is not locked, that no
-other member of the group uses, and that other copper joins only at its two ends. Equal lengths
-go to the track nearest the `from` pad. The whole path, series parts included, is brought to the
-target, so the bumps go on one net while the length counted is the path's. The reply's
-`track_source` is `longest_path_segment`; it is `request` when `track` is given. Name a track
-to tune another segment, for example when the default one has no room for the bumps.
+other member of the group uses, and that other copper joins only at its two ends. A member that
+is not measured lists no route on a net it could not measure, so every track on that net counts
+as used by it and is skipped. Equal lengths go to the track nearest the `from` pad. The whole
+path, series parts included, is brought to the target, so the bumps go on one net while the
+length counted is the path's. The reply's `track_source` is `longest_path_segment`; it is
+`request` when `track` is given. Name a track to tune another segment, for example when the
+default one has no room for the bumps.
 
 ```json
 {"command": "pcb.tune_track_length", "params": {

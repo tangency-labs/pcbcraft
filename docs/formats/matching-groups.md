@@ -272,7 +272,7 @@ the net by), `status` and `length_nm`, that net's own routed length. The path's
 | Field | Meaning |
 | --- | --- |
 | `needed_nm` | The group target less the member's length, `0` when the member already reaches it, `null` while the target is not settled (an `absolute` group with an unmeasured member, or no measured reference). |
-| `track` | The straight track [`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group) meanders when the request names none: the longest one on the path that is not locked, that no other member of the group uses, and that other copper joins only at its ends; the first from the `from` pad among equals. `null` with a `reason` when none qualifies or the member is not measured. |
+| `track` | The straight track [`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group) meanders when the request names none: the longest one on the path that is not locked, that no other member of the group uses (a track on a net where another member is not measured counts as used), and that other copper joins only at its ends; the first from the `from` pad among equals. `null` with a `reason` when none qualifies or the member is not measured. |
 | `track_length_nm` | That track's length. |
 | `segment` | The `index` of the segment the track is on. |
 | `reason` | Why there is no `track`; otherwise `null`. |

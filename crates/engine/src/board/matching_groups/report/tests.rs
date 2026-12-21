@@ -1061,6 +1061,67 @@ fn tuning_a_track_shared_with_the_target_member_is_refused() {
     assert!((row["length_nm"].as_i64().unwrap() - lengths[1]).abs() <= 1_000, "{row:#}");
 }
 
+/// Two paths from one driver pad over a shared trunk: A to B and A to C, with no series parts.
+/// While both are measured, the default track for A to B is the only track C's path does not
+/// list. A loop on C's branch, beyond the trunk, makes C's path ambiguous and lists no route, so
+/// every track on the shared net may be C's: the default is refused rather than meandering the
+/// trunk C would also lengthen, in the report and in the tuner, with the board unchanged.
+#[test]
+fn the_default_track_skips_nets_where_a_member_is_not_measured() {
+    use crate::board::route_length::signal_path::tests::{chain_fixture, netted_pad, resistor};
+    let (mut session, footprints) = chain_fixture(&[resistor(), resistor(), resistor()], &[((0, "2"), (1, "1")), ((0, "2"), (2, "1"))]);
+    let (a_pad, _, a) = netted_pad(&session, &footprints[0]);
+    let (b_pad, _, b) = netted_pad(&session, &footprints[1]);
+    let (c_pad, _, c) = netted_pad(&session, &footprints[2]);
+    let layer = copper_layers(&session)[0];
+    let low = a.y_nm + 3_000_000;
+    let (corner, junction, knee) = (Point { x_nm: a.x_nm, y_nm: low }, Point { x_nm: b.x_nm, y_nm: low }, Point { x_nm: c.x_nm, y_nm: low });
+    for points in [vec![a, corner, junction, b], vec![junction, knee, c]] {
+        session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    }
+    let track = |session: &Session, start: Point, end: Point| {
+        view(session)
+            .tracks()
+            .iter()
+            .find(|track| (track.start, track.end) == (start, end) || (track.start, track.end) == (end, start))
+            .map(|track| track.id)
+            .expect("the track is routed")
+    };
+    let (trunk, spur) = (track(&session, corner, junction), track(&session, junction, b));
+    let (to_b, to_c) = (path(&(a_pad.clone(), b_pad)), path(&(a_pad, c_pad)));
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"FANOUT","members":[to_b,to_c],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = created["matching_group"]["id"].clone();
+    let row = member_row(&mut session, &group, &to_b);
+    assert_eq!(member_row(&mut session, &group, &to_c)["status"], "measured");
+    assert_eq!(row["tuning"]["track"], json!(spur), "the trunk is on both paths, so only the spur to B is B's alone: {row:#}");
+
+    // A second route from the junction to C's branch: C's length is no longer unique.
+    let below = low + 3_000_000;
+    let points = [junction, Point { x_nm: b.x_nm, y_nm: below }, Point { x_nm: c.x_nm, y_nm: below }, knee];
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    let other = member_row(&mut session, &group, &to_c);
+    assert_eq!(other["status"], "ambiguous", "{other:#}");
+    let row = member_row(&mut session, &group, &to_b);
+    assert_eq!(row["status"], "measured", "the loop hangs off B's path as a stub: {row:#}");
+    assert_eq!(row["tuning"]["track"], Value::Null, "the trunk {trunk} may be on C's route: {row:#}");
+    let reason = row["tuning"]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("without a measured route are skipped"), "{reason}");
+
+    let revision = session.revision();
+    let error = session
+        .execute(crate::TUNE_TRACK_LENGTH, &json!({"expected_revision":revision,"group":group,"member":to_b,"amplitude_max_nm":3_000_000}))
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams, "{error}");
+    assert!(error.to_string().contains("no segment to tune by default"), "{error}");
+    assert_eq!(session.revision(), revision, "a refusal changes nothing");
+}
+
 /// A group request is checked in order: membership, the member's measurement, then the group
 /// target. A member outside the group, an unmeasured member and a group without a known target
 /// each get their own refusal, and an unmeasured member is named before the unknown target it

@@ -57,8 +57,10 @@ pub(crate) struct TuneTrack {
 /// pad, so the choice is stable. `lengths` is the group's evaluation, as
 /// [`matching_groups::report::evaluate_group`] returns it, and `copper` the board's prepared copper.
 /// The measured object lists are whole paths, however long, so a track far along a long path is
-/// still a candidate and a sibling's use of it is still seen. The member's nets are built once
-/// ([`member_pieces`]) for all candidates.
+/// still a candidate and a sibling's use of it is still seen. A member that is not measured lists
+/// no objects where its route is unknown, so every track on such a net is treated as used by it
+/// ([`unlisted_sibling_nets`]) and skipped. The member's nets are built once ([`member_pieces`])
+/// for all candidates.
 ///
 /// Returns the reason as text when the member is not measured or no track qualifies, including
 /// when the member's net topology cannot be built.
@@ -78,10 +80,18 @@ pub(crate) fn default_tune_track(
         .filter_map(|other| lengths.get(other))
         .flat_map(|other| other.objects.iter().copied())
         .collect();
+    let unlisted = unlisted_sibling_nets(group, lengths, member);
+    let net_of = |id: &Uuid| measured.segments.iter().find(|segment| segment.objects.contains(id)).and_then(|segment| segment.net);
+    let mut skipped_unlisted = false;
     let mut seen = BTreeSet::new();
     let mut candidates: Vec<&Track> = Vec::new();
     for id in &measured.objects {
         if shared.contains(id) || !seen.insert(*id) {
+            continue;
+        }
+        // A track whose net is unknown cannot be cleared of an unlisted route either.
+        if !unlisted.is_empty() && net_of(id).is_none_or(|net| unlisted.contains(&net)) {
+            skipped_unlisted = true;
             continue;
         }
         if let Ok(index) = view.tracks().binary_search_by_key(id, |track| track.id) {
@@ -103,8 +113,53 @@ pub(crate) fn default_tune_track(
             segment: measured.segments.iter().find(|segment| segment.objects.contains(&track.id)).map(|segment| segment.index),
         })
         .ok_or_else(|| {
-            "no unlocked straight track on the member's path, unused by other members, is joined to other copper only at its ends".to_owned()
+            let mut reason =
+                "no unlocked straight track on the member's path, unused by other members, is joined to other copper only at its ends".to_owned();
+            if skipped_unlisted {
+                reason.push_str("; tracks on a net that another member runs on without a measured route are skipped, since that member may use them");
+            }
+            reason
         })
+}
+
+/// Persistent nets on which a member of `group` other than `member` may run over copper that its
+/// evaluation in `lengths` does not list, so any track on them may be on its route: a net member
+/// that is not measured, each pair side that is not measured, and each path segment that is not
+/// measured. Measured routes list their objects and are not included. A path whose series chain
+/// could not be chosen has no segments and no route between its pads, so it adds no net; a net
+/// without a registered identity cannot be named and is left out, as is a pair that is no longer
+/// stored. A member missing from `lengths` counts as not measured.
+fn unlisted_sibling_nets(
+    group: &matching_groups::MatchingGroup,
+    lengths: &BTreeMap<Member, route_length::MemberLength>,
+    member: &Member,
+) -> BTreeSet<Uuid> {
+    let mut nets = BTreeSet::new();
+    for other in group.members.iter().filter(|other| *other != member) {
+        let length = lengths.get(other);
+        match other {
+            Member::Net { net } => {
+                if length.is_none_or(|length| length.status != "measured") {
+                    nets.insert(*net);
+                }
+            }
+            Member::Pair { .. } => {
+                let detail = length.and_then(|length| length.pair.as_ref());
+                for side in detail.into_iter().flat_map(|detail| [&detail["positive"], &detail["negative"]]) {
+                    if side["status"] != "measured"
+                        && let Some(net) = side["net"].as_str().and_then(|net| net.parse().ok())
+                    {
+                        nets.insert(net);
+                    }
+                }
+            }
+            Member::Path { .. } => {
+                let segments = length.into_iter().flat_map(|length| &length.segments);
+                nets.extend(segments.filter(|segment| segment.status != "measured").filter_map(|segment| segment.net));
+            }
+        }
+    }
+    nets
 }
 
 /// Whether a meander segment lies on the original segment's centerline, within 1 nm. Such
