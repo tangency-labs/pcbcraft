@@ -30,19 +30,22 @@ specify how it divides among branches. A trial temperature rise is an explicit
 resistivity assumption, not a thermal prediction. The voltage budget is
 optional; without one the check does not make a pass/fail judgment.
 
-If a load cannot reach the source, the trial is **Unsupported**. The card lists
-every island, starting with the one marked **(source)** and including islands
-with no requested load. Match the legend colors to visible tracks, via rings
-and pin rings on Layout. Hover over an island to see its pins. Closing the card
-or changing the board removes the highlight; run again after an edit. Other
-model refusals or missing facts (such as an unspecified track copper thickness,
-which returns **Unknown**) take precedence over reachability and do not list
-islands even when a load is disconnected; resolve those reasons first and run
-the trial again.
+Some model refusals or missing facts can stop the trial before it checks
+reachability. For example, if a track’s copper thickness is unspecified and
+there are no model refusals, the trial returns **Unknown** without listing
+islands. Resolve the reported issues and run the trial again.
 
-On this refusal, `voltage_drop.islands` contains one entry per disconnected
-component: `source` (true only for the first entry, which contains the source
-pad), `pins` (footprint:pad names), `objects` (unique track, arc, via and
+If the reachability check finds a load that cannot reach the source, the trial
+is **Unsupported**. The card lists every island, starting with the one marked
+**(source)** and including islands with no requested load. Match the legend
+colors to visible tracks, via rings and pin rings on Layout. Hover over an
+island to see its pins. Closing the card or changing the board removes the
+highlight; run again after an edit.
+
+When the trial refuses to solve because a load is unreachable,
+`voltage_drop.islands` contains one entry per connected component: `source`
+(true only for the first entry, which contains the source pad), `pins`
+(footprint:pad names), `objects` (unique track, arc, via and
 zone UUIDs), and `fills` (zone UUID, layer UUID and zero-based retained island
 index triples). A zone can contribute separate pieces to different components.
 Other outcomes return an empty array.
