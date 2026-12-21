@@ -415,6 +415,10 @@ pub(super) struct ViewState {
     schematic: Option<SheetTarget>,
     hidden_layers: std::collections::BTreeSet<String>,
     active_layer: Option<String>,
+    #[serde(default)]
+    layers_panel_hidden: bool,
+    #[serde(default)]
+    properties_panel_hidden: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
     properties_collapsed: bool,
@@ -980,6 +984,8 @@ pub(super) struct BoardState {
     pub(super) active_layer: Option<String>,
     /// An outline chosen as the only default before copper is available.
     pub(super) default_outline_active: bool,
+    pub(super) layers_panel_hidden: bool,
+    pub(super) properties_panel_hidden: bool,
     pub(super) layers_collapsed: bool,
     pub(super) browser_collapsed: bool,
     pub(super) properties_collapsed: bool,
@@ -1483,6 +1489,8 @@ impl EditorView {
             ratsnest_nets: self.board.ratsnest_nets.clone(),
             ratsnest_classes: self.board.ratsnest_classes.clone(),
             active_layer: self.board.active_layer.clone(),
+            layers_panel_hidden: self.board.layers_panel_hidden,
+            properties_panel_hidden: self.board.properties_panel_hidden,
             layers_collapsed: self.board.layers_collapsed,
             browser_collapsed: self.board.browser_collapsed,
             properties_collapsed: self.board.properties_collapsed,
@@ -1525,6 +1533,8 @@ impl EditorView {
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;
+        view.board.layers_panel_hidden = state.layers_panel_hidden;
+        view.board.properties_panel_hidden = state.properties_panel_hidden;
         view.board.layers_collapsed = state.layers_collapsed;
         view.board.browser_collapsed = state.browser_collapsed;
         view.board.properties_collapsed = state.properties_collapsed;
@@ -1613,6 +1623,8 @@ impl EditorView {
             unavailable: self.unavailable.clone(),
             board: BoardState {
                 target: self.board.target,
+                layers_panel_hidden: self.board.layers_panel_hidden,
+                properties_panel_hidden: self.board.properties_panel_hidden,
                 layers_collapsed: self.board.layers_collapsed,
                 browser_collapsed: self.board.browser_collapsed,
                 properties_collapsed: self.board.properties_collapsed,
@@ -1858,6 +1870,8 @@ impl EditorView {
     /// retaining the displayed transforms of both cameras. Excluded-object hints are dropped.
     pub(super) fn release_input(&mut self) {
         self.cancel_gesture();
+        // A focus change can transfer the Browser before this pane sees the pointer leave.
+        self.board.zones.browser_hover = None;
         self.camera.cancel_zoom();
         self.parked_camera.cancel_zoom();
         for panel in &mut self.panels {

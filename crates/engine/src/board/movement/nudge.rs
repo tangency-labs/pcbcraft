@@ -1,7 +1,7 @@
 use super::{BTreeMap, BTreeSet, CommandError, MovePlan, Point, Project, Uuid, dragged_ends, invalid};
 use crate::board::{
     route::{Posture, elbow},
-    track::{Track, replacements::Replacement},
+    track::{Track, Via, replacements::Replacement},
 };
 use geo_index::rtree::{RTree, RTreeBuilder, RTreeIndex, sort::HilbertSort};
 use std::sync::Arc;
@@ -71,15 +71,19 @@ impl StationaryTracks {
 pub struct ContactPreview {
     legs: Vec<(Track, Vec<Track>)>,
     attached: Vec<Track>,
-    anchors: BTreeSet<(i64, i64)>,
+    /// The selected vias, by position.
+    anchors: BTreeMap<(i64, i64), Vec<Via>>,
 }
 
 impl ContactPreview {
     /// Capture the context for moving `selected` tracks and vias. `None` when no unselected track
     /// ends exactly on a selected via's centre: the move is then rigid and needs no preview.
-    pub fn capture(tracks: &[Track], vias: &[crate::board::track::Via], selected: &BTreeSet<Uuid>) -> Result<Option<Self>, CommandError> {
-        let anchors: BTreeSet<_> = vias.iter().filter(|via| selected.contains(&via.id)).map(|via| (via.at.x_nm, via.at.y_nm)).collect();
-        let on_anchor = |track: &&Track| [track.start, track.end].iter().any(|end| anchors.contains(&(end.x_nm, end.y_nm)));
+    pub fn capture(tracks: &[Track], vias: &[Via], selected: &BTreeSet<Uuid>) -> Result<Option<Self>, CommandError> {
+        let mut anchors: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for via in vias.iter().filter(|via| selected.contains(&via.id)) {
+            anchors.entry((via.at.x_nm, via.at.y_nm)).or_default().push(via.clone());
+        }
+        let on_anchor = |track: &&Track| [track.start, track.end].into_iter().any(|end| anchored(&anchors, end, track.layer));
         let attached: Vec<Track> = tracks.iter().filter(|track| !selected.contains(&track.id)).filter(on_anchor).cloned().collect();
         if attached.is_empty() {
             return Ok(None);
@@ -121,18 +125,23 @@ impl ContactPreview {
                 propose(id, [start, end]);
             }
         }
-        let shift = |point: Point| match self.anchors.contains(&(point.x_nm, point.y_nm)) {
+        let shift = |point: Point, layer: Uuid| match anchored(&self.anchors, point, layer) {
             true => Point { x_nm: point.x_nm.saturating_add(offset.0), y_nm: point.y_nm.saturating_add(offset.1) },
             false => point,
         };
         for track in &self.attached {
-            let ends = [shift(track.start), shift(track.end)];
+            let ends = [shift(track.start, track.layer), shift(track.end, track.layer)];
             if ends != [track.start, track.end] {
                 propose(track.id, ends);
             }
         }
         out
     }
+}
+
+/// Whether one of the vias `anchors` lists at `point` has copper on `layer`.
+fn anchored(anchors: &BTreeMap<(i64, i64), Vec<Via>>, point: Point, layer: Uuid) -> bool {
+    anchors.get(&(point.x_nm, point.y_nm)).is_some_and(|vias| vias.iter().any(|via| via.reaches(layer)))
 }
 
 /// Merge constraints from different moving objects without choosing an arbitrary winner at a junction.
@@ -261,7 +270,7 @@ impl TrackDrag {
                 neighbors.sort_unstable_by_key(|other| other.id);
                 let anchors = [t.start, t.end].map(|end| {
                     lands.iter().any(|(shape, layers)| layers.contains(&t.layer) && shape.overlaps_segment(end, end, t.width_nm as f64 / 2.))
-                        || view.vias().iter().any(|via| {
+                        || view.vias().iter().filter(|via| via.reaches(t.layer)).any(|via| {
                             let dx = i128::from(via.at.x_nm) - i128::from(end.x_nm);
                             let dy = i128::from(via.at.y_nm) - i128::from(end.y_nm);
                             4 * (dx * dx + dy * dy) <= i128::from(via.diameter_nm + t.width_nm).pow(2)
@@ -639,16 +648,14 @@ impl MovePlan {
                 }
             }
         }
-        let moved_vias: BTreeMap<_, _> = view
-            .vias()
-            .iter()
-            .zip(&board.vias)
-            .filter(|(old, new)| old.at != new.at)
-            .map(|(old, new)| ((old.at.x_nm, old.at.y_nm), new.at))
-            .collect();
+        let mut moved_vias: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (old, new) in view.vias().iter().zip(&board.vias).filter(|(old, new)| old.at != new.at) {
+            moved_vias.entry((old.at.x_nm, old.at.y_nm)).or_default().push((old, new.at));
+        }
         for (original, moved) in tracks.iter().zip(&mut board.tracks) {
             for (old, at) in [(original.start, &mut moved.start), (original.end, &mut moved.end)] {
-                if let Some(&new) = moved_vias.get(&(old.x_nm, old.y_nm)) {
+                let vias = moved_vias.get(&(old.x_nm, old.y_nm)).into_iter().flatten();
+                for &(_, new) in vias.filter(|(via, _)| via.reaches(original.layer)) {
                     if self.items.tracks.contains(&original.id) && *at != new {
                         return Err(invalid("A held track end cannot follow its moving via."));
                     }

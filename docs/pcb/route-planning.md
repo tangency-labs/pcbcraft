@@ -634,9 +634,12 @@ route, and the command turns it into two coupled tracks and checks them.
   pad. With
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way. Without them the tracks end beside the centerline's last point, half a pitch to each
-  side; the last entry of each member's `points` is where to continue. Each pad number used
-  by the route must identify one land on its footprint. Preview and commit refuse a number
-  shared by multiple lands.
+  side; the last entry of each member's `points` is where to continue. Where a
+  footprint has several lands with the same number on the route's layer, add `at` to the pad, a
+  point on the copper of the land you mean: `{"footprint": "footprint-1", "pad": "2", "at":
+  {"x_nm": 5525000, "y_nm": 5000000}}`. Without it, preview and commit refuse the number and list
+  a point for each of the first eight lands. On the canvas, the land you click is the one used. Where lands
+  with the same number overlap, click copper that only the one you mean has.
 - **Layer changes.** `layer_changes` lists centerline vertices, after the first and in
   increasing order, where both tracks change copper layer, in the same `{"at", "layer"}` form
   as [`pcb.add_tracks`](#command): the route starts on `layer` and continues on each change's
@@ -895,7 +898,8 @@ a path.
   from its net classes or the board rules, so widths can differ within a bundle.
 - **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
   straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
-  together than the tracks. Where the pads do not leave room for `gap_nm`, the fans come closer
+  together than the tracks. Where a 45° leg would cross the pad beside it, as on a fine-pitch chip,
+  the tracks first run straight to the end of the longest pad. Where the pads do not leave room for `gap_nm`, the fans come closer
   than that, but never within clearance.
 - **Rounded bends.** `corner_radius_nm` turns every bend of the bundle into one arc per track about
   the same centre. The innermost track gets this radius and each other track as much more as it lies
