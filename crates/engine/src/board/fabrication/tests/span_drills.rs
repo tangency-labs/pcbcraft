@@ -78,6 +78,24 @@ fn the_reviewer_and_the_test_netlist_read_blind_and_buried_vias() {
     assert_eq!(vias.iter().filter(|(code, through)| *code == "327" && !*through).count(), 2, "{text}");
 }
 
+/// A blind or buried via file cannot drill a hole of the test netlist: without the through drill
+/// file, the netlist's holes are reported unverified rather than matched against via spans.
+#[test]
+fn a_layer_pair_file_does_not_verify_test_netlist_holes() {
+    let s = span_board();
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["test_netlist"] = json!(true);
+    let files: Vec<_> =
+        s.export_fabrication(&json!({"configuration": configuration})).unwrap().into_iter().filter(|file| file.name != "kit-PTH.drl").collect();
+    let package = review::Package::read(&zip(&files).unwrap()).unwrap();
+    assert!(package.layers.iter().any(|layer| layer.drilled.is_some()));
+    assert!(
+        package.findings.iter().any(|finding| matches!(finding, review::Finding::UnverifiedNetlistHoles { plated: true, .. })),
+        "{:#?}",
+        package.findings
+    );
+}
+
 /// IPC-2581 writes one drill layer through the board, so it still stops at a blind or buried via.
 #[test]
 fn ipc_2581_still_refuses_blind_and_buried_vias() {
