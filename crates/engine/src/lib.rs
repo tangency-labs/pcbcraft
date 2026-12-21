@@ -49,7 +49,7 @@ pub mod part_instances;
 pub mod persistence;
 pub mod phase_timing;
 pub mod pin_functions;
-#[cfg(feature = "plugins")]
+#[cfg(feature = "plugin-host")]
 pub mod plugin_host;
 pub mod project_merge;
 pub mod query;
@@ -85,7 +85,7 @@ pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::height::CHECK_HEIGHTS;
 pub use board::orientation::CHECK_ASSEMBLY;
-pub use board::origin::SET_PLACEMENT_ORIGIN;
+pub use board::origin::{CHECK_OUTPUT_ORIGINS, SET_PLACEMENT_ORIGIN};
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
@@ -717,6 +717,8 @@ enum ParamKind {
     NetPropertyTargets,
     /// Sparse wire appearance and class membership changes for a batch.
     NetPropertyChanges,
+    ClassAssignments,
+    PartGroupAssignments,
     ViaDiameter,
     ViaDrill,
     ViaArrayCount,
@@ -786,6 +788,12 @@ enum ParamKind {
     FabricationPackage,
     /// Fabrication files as `pcb.export_fabrication` returns them, each with a name and text.
     FabricationFiles,
+    /// Coordinate origin selector for `pcb.export_assembly_drawing`: board_origin or placement_origin.
+    AssemblyDrawingOrigin,
+    /// Display name for a manufacturing package in `pcb.check_output_origins`.
+    OutputOriginPackageName,
+    /// Separately exported output origin records for `pcb.check_output_origins`.
+    OutputOriginList,
 }
 
 impl ParamKind {
@@ -931,6 +939,9 @@ impl ParamKind {
             Self::FabricationFiles => json!({"type":"array","minItems":1,"maxItems":board::fabrication::review::connectivity::MAX_FILES,"items":{
                 "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_FILE_NAME},"contents":{"type":"string"}},
                 "required":["name","contents"],"additionalProperties":false}}),
+            Self::AssemblyDrawingOrigin => json!({"type":"string","enum":["board_origin","placement_origin"]}),
+            Self::OutputOriginPackageName => json!({"type":"string","minLength":1,"maxLength":board::origin::check::MAX_OUTPUT_NAME}),
+            Self::OutputOriginList => board::origin::check::outputs_schema(),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
@@ -1184,6 +1195,8 @@ impl ParamKind {
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
+            Self::ClassAssignments => nets::class_assignments_schema(),
+            Self::PartGroupAssignments => part_groups::assignments_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::DesignRuleQuery => design_rules::query_schema(),
@@ -1715,6 +1728,16 @@ impl ParamKind {
                 Ok(())
             }
             Self::FabricationFiles => Err("must list 1 to 79 files, each an object with only name and contents text"),
+            Self::AssemblyDrawingOrigin if matches!(value.as_str(), Some("board_origin" | "placement_origin")) => Ok(()),
+            Self::AssemblyDrawingOrigin => Err("must be board_origin or placement_origin"),
+            Self::OutputOriginPackageName
+                if value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= board::origin::check::MAX_OUTPUT_NAME) =>
+            {
+                Ok(())
+            }
+            Self::OutputOriginPackageName => Err("must be a non-empty name of at most 1024 bytes"),
+            Self::OutputOriginList if board::origin::check::parse_outputs(value).is_ok() => Ok(()),
+            Self::OutputOriginList => Err("must list 1 to 64 outputs, each with a non-empty name and optional frame metadata"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
@@ -1991,6 +2014,12 @@ impl ParamKind {
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
             Self::PlacementReportLimit => board::placement_report::validate_limit(value),
             Self::TemperatureKelvin => board::power::validate_temperature(value),
+            Self::ClassAssignments => {
+                nets::parse_class_assignments(value).map(|_| ()).map_err(|_| "must contain 1–4096 complete target/classes entries")
+            }
+            Self::PartGroupAssignments => {
+                part_groups::parse_assignments(value).map(|_| ()).map_err(|_| "must contain 1–4096 complete part_instance/groups entries")
+            }
             Self::ImpedanceSection => board::impedance::validate_section(value),
             Self::ImpedanceCover => board::impedance::validate_cover(value),
             Self::ImpedanceTarget => board::impedance::validate_target(value),
@@ -2764,6 +2793,10 @@ impl Command {
         if self.id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             schema["oneOf"] = json!([{"required":["package"]}, {"required":["files"]}]);
         }
+        if self.id == CHECK_OUTPUT_ORIGINS {
+            schema["anyOf"] = json!([{"required":["package"]}, {"required":["recipe"]}, {"required":["outputs"]}]);
+            schema["dependentRequired"] = json!({"package_name":["package"]});
+        }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
                 "if": {"required": [flag], "properties": {(flag): {"const": true}}},
@@ -2979,6 +3012,10 @@ fn junction_revision(value: &Value) -> Option<u64> {
 
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
+const PREVIEW_CLASS_ASSIGNMENT: Param =
+    Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Preview before/after bindings for registered nets without editing" };
+const PREVIEW_GROUP_ASSIGNMENT: Param =
+    Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Preview before/after memberships without editing" };
 const RULE_SET: Param = Param {
     required: true,
     name: "document",
@@ -5103,6 +5140,8 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[24],
     library::sources::COMMANDS[25],
     library::sources::COMMANDS[26],
+    library::sources::COMMANDS[27],
+    library::sources::COMMANDS[28],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -5945,11 +5984,16 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: TUNE_TRACK_LENGTH,
         title: "Tune Track Length",
-        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, or brings a matching-group member to its group's target, in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
+        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, or brings a matching-group member to its group's target (a signal path member's longest unshared segment by default), in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
-            Param { name: "track", required: true, summary: "UUID of the straight track segment to tune", kind: ParamKind::TrackId },
+            Param {
+                name: "track",
+                required: false,
+                summary: "UUID of the straight track segment to tune; required unless group and member name a signal path member, whose default segment (the longest straight track that only it uses, named in pcb.matching_group_report) is then tuned",
+                kind: ParamKind::TrackId,
+            },
             Param {
                 name: "add_length_nm",
                 required: false,
@@ -5974,7 +6018,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "member",
                 required: false,
-                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path. A pair member is refused; tune it with pcb.tune_pair_length",
+                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path, and a path member's default segment is tuned when track is omitted. A pair member is refused; tune it with pcb.tune_pair_length",
                 kind: ParamKind::MatchingMember,
             },
             Param {
@@ -6563,7 +6607,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "hole_spacing",
                 required: false,
-                summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
+                summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unset, and drills that overlap or touch are reported either way. Omit the parameter to keep the saved ones",
                 kind: ParamKind::HoleSpacing,
             },
             Param {
@@ -7462,7 +7506,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "hole_to_hole_nm",
                 required: false,
-                summary: "Request-local minimum drill edge to drill edge distance; unchecked unless given here or saved, and cannot weaken a saved value",
+                summary: "Request-local minimum drill edge to drill edge distance; when not given here or saved, only drills that overlap or touch are reported. Cannot weaken a saved value",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -7695,7 +7739,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_VARIANT_MATRIX,
         title: "Export Assembly Variant Matrix",
-        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
+        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part the BOM or placement file can list (no power symbols or parts excluded from the board), in natural reference order, and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
         params: &[],
     },
     board::assembly::bom::check::COMMAND,
@@ -7746,6 +7790,38 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Fabrication files as pcb.export_fabrication returns them, packed with a fresh manifest; give this or package",
                 kind: ParamKind::FabricationFiles,
+            },
+        ],
+    },
+    Command {
+        id: CHECK_OUTPUT_ORIGINS,
+        title: "Check Output Origins",
+        summary: "Compare manufacturing output frames. Groups mixed_origins warnings by physical datum with signed offsets in nm. Lists incomplete records as unverified. Edits nothing.",
+        params: &[
+            BOARD,
+            Param {
+                name: "package",
+                required: false,
+                summary: "Manufacturing ZIP as base64, at most 8 MiB decoded, with manifest.json",
+                kind: ParamKind::FabricationPackage,
+            },
+            Param {
+                name: "package_name",
+                required: false,
+                summary: "Display name for package in findings (default \"package\"); requires package",
+                kind: ParamKind::OutputOriginPackageName,
+            },
+            Param {
+                name: "recipe",
+                required: false,
+                summary: "Saved output recipe UUID on the addressed board whose resolved origin is included",
+                kind: ParamKind::OutputRecipeId,
+            },
+            Param {
+                name: "outputs",
+                required: false,
+                summary: "Separately exported outputs, each with name and optional origin {kind, at, units, axes, bottom_side}",
+                kind: ParamKind::OutputOriginList,
             },
         ],
     },
@@ -8269,7 +8345,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::SET_CLASSES,
         title: "Set Net Classes",
-        summary: "Replace a net's complete class set, promoting an eligible derived target in the same undo step. An empty set removes assignments.",
+        summary: "Replace a net's class set in one undo step. Edits promote eligible derived targets; previews require a registered net. An empty set removes assignments.",
         params: &[
             EXPECTED_REVISION,
             Param {
@@ -8284,6 +8360,22 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "Complete set of class UUIDs; origin is retained for unchanged assignments",
             },
+            PREVIEW_CLASS_ASSIGNMENT,
+        ],
+    },
+    Command {
+        id: nets::SET_CLASSES_BULK,
+        title: "Set Net Classes in Bulk",
+        summary: "Replace class sets on registered nets in one step. Undoable; one invalid target refuses the whole command.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "targets",
+                kind: ParamKind::ClassAssignments,
+                required: true,
+                summary: "Complete target/classes entries for registered nets",
+            },
+            PREVIEW_CLASS_ASSIGNMENT,
         ],
     },
     Command {
@@ -8431,11 +8523,22 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: part_groups::SET_GROUPS,
         title: "Set Part-Instance Groups",
-        summary: "Replace a part instance's complete group set in one undoable step. An empty set removes its memberships.",
+        summary: "Replace a part instance's group set in one step. Undoable; an empty set removes its memberships.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "part_instance", kind: ParamKind::Text, required: true, summary: "Stable part-instance ID from project inspection" },
             Param { name: "groups", kind: ParamKind::ClassSet, required: true, summary: "Complete set of part-group UUIDs" },
+            PREVIEW_GROUP_ASSIGNMENT,
+        ],
+    },
+    Command {
+        id: part_groups::SET_GROUPS_BULK,
+        title: "Set Part-Instance Groups in Bulk",
+        summary: "Replace group sets on part instances in one step. Undoable; one invalid target refuses the whole command.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "part_instances", kind: ParamKind::PartGroupAssignments, required: true, summary: "Complete part_instance/groups entries" },
+            PREVIEW_GROUP_ASSIGNMENT,
         ],
     },
     Command {
@@ -8517,7 +8620,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::matching_groups::report::REPORT,
         title: "Matching Group Report",
-        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member's routed length (a net between its two pads, a path through series parts, a differential pair as the mean of its sides with its skew), the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason.",
+        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member's routed length (a net between its two pads, a path through series parts, a differential pair as the mean of its sides with its skew), the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason. A path member also lists each segment's routed length, the length it still needs and the track pcb.tune_track_length would meander by default.",
         params: &[
             BOARD,
             Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to evaluate every group" },
@@ -9682,6 +9785,8 @@ impl Session {
             | review_comments::LIST
             | library::sources::PREVIEW_LOCAL_FOOTPRINT
             | library::sources::APPLY_LOCAL_FOOTPRINT
+            | library::sources::PREVIEW_LOCAL_SYMBOL
+            | library::sources::APPLY_LOCAL_SYMBOL
             | pin_functions::SET
             | decoupling::EDIT
             | decoupling::INSPECT
@@ -9709,6 +9814,7 @@ impl Session {
             | nets::REMOVE_PAIR
             | nets::PROPOSE_PAIRS
             | nets::SET_CLASSES
+            | nets::SET_CLASSES_BULK
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
             | nets::intent::SET
@@ -9726,6 +9832,7 @@ impl Session {
             | part_groups::REMOVE
             | part_groups::INSPECT
             | part_groups::SET_GROUPS
+            | part_groups::SET_GROUPS_BULK
             | part_groups::INSPECT_GROUPS
             | part_groups::FIND_GROUP_CANDIDATES
             | nets::PROMOTE
@@ -9856,6 +9963,7 @@ impl Session {
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+            | CHECK_OUTPUT_ORIGINS
             | ADD_TRACKS
             | ADD_VIA
             | ADD_VIA_ARRAY
@@ -10115,6 +10223,7 @@ impl Session {
     /// review report. Queries never change authored project state or history.
     /// Removal previews collect authored references once, checking the source and replacement
     /// but not simulating eventual edit validation.
+    /// Assignment `dry_run` previews return before/after membership sets without publishing an edit.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
@@ -10169,6 +10278,14 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(result);
+        }
+        if is_assignment_preview(id, params) {
+            self.validate_project_command(id, params)?;
+            return if matches!(id, nets::SET_CLASSES | nets::SET_CLASSES_BULK) {
+                self.preview_net_class_assignments(params)
+            } else {
+                self.preview_part_group_assignments(params)
+            };
         }
         if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
             let removal = self.prepare_class_removal(id, params)?;
@@ -10400,6 +10517,10 @@ impl Session {
         if id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"connectivity":self.fabrication_connectivity_report(params)?}));
+        }
+        if id == CHECK_OUTPUT_ORIGINS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"origin_check":self.check_output_origins_report(params)?}));
         }
         if id == nets::FIND_CLASS_CANDIDATES {
             self.validate_project_command(id, params)?;
@@ -11005,8 +11126,9 @@ impl Session {
 
     /// Run the shared command without building an inspection snapshot. Returns the current
     /// revision, which remains unchanged on a no-op. Failed commands leave the project intact.
-    /// Class-removal previews use the same read-only validation as `execute`. Other previews
-    /// may replace runtime-only cached authority without an authored edit.
+    /// Assignment previews validate the same final candidate as `execute` without publishing it;
+    /// class-removal previews use the same read-only validation as `execute`. Other preview
+    /// commands may replace runtime-only cached authority without an authored edit.
     /// `pcb.preview_relation` requires [`Self::execute`] to return its token; `apply` refuses
     /// it without replacing the current preview.
     /// Property and package dry runs validate a candidate without notifying the edit observer.
@@ -11047,6 +11169,18 @@ impl Session {
         }
         if id == board::clipboard::CUT {
             self.cut_board(params)?;
+            return Ok(self.revision);
+        }
+        if is_assignment_preview(id, params) {
+            self.validate_project_command(id, params)?;
+            let candidate = if matches!(id, nets::SET_CLASSES | nets::SET_CLASSES_BULK) {
+                self.prepare_net_class_assignments(params, false)?.0
+            } else {
+                self.prepare_part_group_assignments(params, false)?.0
+            };
+            if let Some(candidate) = candidate {
+                self.prepare_change(candidate)?;
+            }
             return Ok(self.revision);
         }
         if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
@@ -11328,6 +11462,7 @@ impl Session {
                     | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+                    | CHECK_OUTPUT_ORIGINS
                     | board::replication::MATCH_BLOCK_TARGETS
                     | board::impedance::CALCULATE_IMPEDANCE
                     // Reads the stackup and one track record only, never arc or teardrop copper.
@@ -11462,6 +11597,7 @@ impl Session {
                 | board::specctra::EXPORT_SPECCTRA_DSN
                 | board::fabrication::ipc2581::EXPORT_IPC2581
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+                | CHECK_OUTPUT_ORIGINS
                 | ADD_TRACKS
                 | ADD_VIA
                 | ADD_VIA_ARRAY
@@ -11566,6 +11702,7 @@ impl Session {
                 | nets::REMOVE_PAIR
                 | nets::PROPOSE_PAIRS
                 | nets::SET_CLASSES
+                | nets::SET_CLASSES_BULK
                 | nets::INSPECT_CLASSES
                 | nets::FIND_CLASS_CANDIDATES
                 | nets::intent::SET
@@ -11591,6 +11728,7 @@ impl Session {
                 | part_groups::REMOVE
                 | part_groups::INSPECT
                 | part_groups::SET_GROUPS
+                | part_groups::SET_GROUPS_BULK
                 | part_groups::INSPECT_GROUPS
                 | part_groups::FIND_GROUP_CANDIDATES
                 | board::matching_groups::CREATE
@@ -11783,7 +11921,7 @@ impl Session {
             nets::intent::INSPECT => {
                 self.inspect_electrical_intent(params)?;
             }
-            nets::SET_CLASSES => self.set_net_classes(params)?,
+            nets::SET_CLASSES | nets::SET_CLASSES_BULK => self.set_net_classes(params)?,
             nets::FIND_CLASS_CANDIDATES => {
                 self.find_net_class_candidates(params)?;
             }
@@ -11809,7 +11947,7 @@ impl Session {
                 self.inspect_net_appearance(params)?;
             }
             part_groups::CREATE | part_groups::UPDATE | part_groups::REMOVE => self.edit_part_group(id, params)?,
-            part_groups::SET_GROUPS => self.set_part_instance_groups(params)?,
+            part_groups::SET_GROUPS | part_groups::SET_GROUPS_BULK => self.set_part_instance_groups(params)?,
             part_groups::INSPECT | part_groups::INSPECT_GROUPS => {
                 self.part_group_query(id, params)?;
             }
@@ -12211,6 +12349,9 @@ impl Session {
                 }
             }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => self.validate_fabrication_connectivity(params)?,
+            CHECK_OUTPUT_ORIGINS => {
+                self.check_output_origins_report(params)?;
+            }
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
             CHOOSE_TEST_POINTS => {
@@ -12796,6 +12937,19 @@ impl Session {
         let prepared = self.prepare_with(project, &board::relations::RelationInput::default())?;
         prepared.disclosure.require_no_decisions()?;
         Ok(prepared)
+    }
+
+    /// Run the same transaction preparation on an immutable source, including on a worker.
+    pub(crate) fn prepare_snapshot_change(source: &package_completion::ProjectEditSource, project: Project) -> Result<(Project, u64), CommandError> {
+        Self::prepare_change_from_snapshot(
+            Some(&source.snapshot),
+            source.revision(),
+            source.defer_net_reconciliation,
+            source.relation_stage,
+            project,
+            Project::reconcile_nets,
+            board::relations::Disclosure::require_no_decisions,
+        )
     }
 
     /// The one preparation for a detached candidate that a deferred job publishes directly
@@ -13521,6 +13675,12 @@ fn assert_same_content(expected: &Arc<Project>, actual: &Arc<Project>) {
     let expected = Project::with_allocation_watermark(expected.clone(), actual.numeric_id_high_water);
     let expected = Project::with_assembly_profile_watermarks(expected, actual);
     assert_eq!(persistence::encode_documents(expected).unwrap(), persistence::encode_documents(actual.clone()).unwrap());
+}
+
+/// Assignment previews use the ordinary edit commands and never publish a candidate.
+fn is_assignment_preview(id: &str, params: &Value) -> bool {
+    matches!(id, nets::SET_CLASSES | nets::SET_CLASSES_BULK | part_groups::SET_GROUPS | part_groups::SET_GROUPS_BULK)
+        && params["dry_run"].as_bool() == Some(true)
 }
 
 /// Validate declared inputs, requiring mandatory parameters and rejecting unknown or invalid values.

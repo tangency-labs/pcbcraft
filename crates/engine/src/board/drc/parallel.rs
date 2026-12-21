@@ -57,6 +57,7 @@ impl Piece {
 
 /// A saved limit with its lengths as floats.
 struct Limit {
+    index: usize,
     classes: [Option<Uuid>; 2],
     layers: ParallelLayers,
     gap: f64,
@@ -92,7 +93,7 @@ pub(super) struct ParallelCheck {
     /// Both orders of each differential pair's nets; its members are meant to run together.
     pairs: BTreeSet<(usize, usize)>,
     /// Limits that could not be checked, still to report.
-    unavailable: IntoIter<String>,
+    unavailable: IntoIter<(usize, String)>,
     next: usize,
     candidates: Option<IntoIter<usize>>,
     runs: BTreeMap<Key, Runs>,
@@ -114,11 +115,11 @@ impl ParallelCheck {
             .filter(|(index, rule)| {
                 let known = rule.classes.iter().flatten().all(|class| view.net_class_name(*class).is_some());
                 if !known {
-                    unavailable.push(format!("Parallel run limit {} was not checked: its net class no longer exists", index + 1));
+                    unavailable.push((*index, format!("Parallel run limit {} was not checked: its net class no longer exists", index + 1)));
                 }
                 known
             })
-            .map(|(_, rule)| Limit { classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 })
+            .map(|(index, rule)| Limit { index, classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 })
             .collect();
         let widest = |layers| limits.iter().filter(|limit| limit.layers == layers).map(|limit| limit.gap).reduce(f64::max);
         let reach = [widest(ParallelLayers::Same), widest(ParallelLayers::Neighboring)];
@@ -175,8 +176,9 @@ impl ParallelCheck {
     /// not depend on the budget. A zero budget does no work.
     pub(super) fn step(&mut self, view: BoardView<'_>, geometry: &BoardGeometry, budget: usize, found: &mut Findings) -> bool {
         for _ in 0..budget {
-            if let Some(message) = self.unavailable.next() {
+            if let Some((index, message)) = self.unavailable.next() {
                 found.push(Violation {
+                    origin: super::Origin::Parallel(index),
                     kind: Kind::ParallelRunUnavailable,
                     message,
                     at: Point { x_nm: 0, y_nm: 0 },
@@ -288,6 +290,7 @@ impl ParallelCheck {
         let gap = runs.gap.unwrap_or_default();
         let nearest = if gap > 0. || upper == lower { format!("{} apart at the closest", mm(gap)) } else { "overlapping".to_owned() };
         Some(Violation {
+            origin: super::Origin::Parallel(limit.index),
             kind: Kind::ParallelRun,
             message: format!(
                 "{} and {} run side by side for {} on {place}, {nearest}; nets closer than {} may do so for {}",
