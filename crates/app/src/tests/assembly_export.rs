@@ -1347,11 +1347,12 @@ fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_
     h.run();
 
     let scope = format!("properties:{}:symbol:{symbol}", h.state().views.active.id().0);
-    live_click(&mut h, &format!("{scope}:more"));
-    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
+    // Start in the compact inspector so opening the dialog copies a dirty General draft.
     live_click(&mut h, &format!("{scope}:value"));
     h.event(egui::Event::Text("Edited".into()));
     h.run();
+    live_click(&mut h, &format!("{scope}:more"));
+    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
     live_click(&mut h, &format!("{scope}:tab:bom_parts"));
     live_click(&mut h, &format!("{scope}:bom_part:add"));
     // The blank part fails validation; both it and the General draft remain editable.
@@ -1375,6 +1376,9 @@ fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_
     assert!(!targets.iter().find(|target| target.name == format!("{scope}:footprint")).unwrap().enabled);
     live_click(&mut h, &format!("{scope}:tab:bom_parts"));
     live_click(&mut h, &format!("{scope}:bom_part:save"));
+    // The inspector sees the new revision without warning that General edits were discarded.
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
     assert_eq!(h.state().message, None);
     let saved = &h.state().session.project().unwrap().components().next().unwrap().bom_parts;
     assert_eq!(saved.len(), 1);

@@ -947,6 +947,10 @@ impl PcbApp {
                     } else if let Some(refreshed) = self.read_property_edit().filter(|current| current.symbol == edit.symbol) {
                         // SET_FIELDS changed only the attachments. Keep even invalid General input
                         // and advance the draft to the revision that includes the saved parts.
+                        // The dialog owns the pending edits; retire the inspector's pre-save copy.
+                        if let Some(view) = self.views.view_mut(edit.source.view()) {
+                            view.schematic.properties.draft = None;
+                        }
                         edit.source = refreshed.source;
                         edit.bom_parts = refreshed.bom_parts;
                         edit.original_bom_parts = refreshed.original_bom_parts;
