@@ -929,3 +929,456 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
     assert_eq!(split_mdeg(&s), (base_905, base_895), "Off millidegree Layout restored");
     assert_eq!(view(&s).assembly_drawing(None, None).unwrap().bytes, baseline_pdf, "Off assembly PDF must be byte-identical to baseline");
 }
+
+/// Replace the pinned definition of the placement at `index` by an edited copy at a revision no
+/// other copy of that definition uses, as a library update would pin it.
+fn edit_placed_definition(s: &mut Session, index: usize, edit: impl FnOnce(&mut crate::board::definition::FootprintDefinition)) {
+    use std::sync::Arc;
+    let mut snapshot = s.snapshot().unwrap();
+    let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let key = physical.footprints()[index].key().unwrap();
+    let mut definition = physical.definitions[&key].as_ref().clone();
+    let latest = physical.definitions.keys().filter(|(library, id, _)| *library == key.0 && *id == key.1).map(|(_, _, revision)| *revision).max();
+    definition.revision = latest.unwrap() + 1;
+    edit(&mut definition);
+    physical.footprints[index].definition_revision = definition.revision;
+    physical.definitions.insert((key.0, key.1, definition.revision), Arc::new(definition));
+    s.open_snapshot(snapshot);
+}
+
+/// The local centre of the courtyard the outline-source fixture gives its second part, away from
+/// the centre of its pads.
+const COURTYARD_CENTRE: Point = Point { x_nm: 400_000, y_nm: -200_000 };
+
+/// The outlined board with three front parts on the 0402 resistor footprint, in placement order:
+/// the first keeps its fabrication outline (and its larger courtyard), the second has only a
+/// courtyard, moved to [`COURTYARD_CENTRE`], and the third, turned a quarter turn, has neither.
+fn outline_source_fixture() -> Session {
+    use crate::board::definition::GraphicPurpose;
+    let (mut s, _) = bare_board();
+    outline(&mut s);
+    for x_nm in [2_000_000, 10_000_000, 18_000_000] {
+        add_resistor(&mut s, x_nm, Point { x_nm, y_nm: 10_000_000 }, "front");
+    }
+    let footprint = view(&s).footprint_ids().last().unwrap();
+    apply(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":18_000_000,"y_nm":10_000_000,"rotation":90,"side":"front"}));
+    edit_placed_definition(&mut s, 1, |definition| {
+        definition.graphics.retain(|graphic| graphic.purpose == GraphicPurpose::Courtyard);
+        definition.artwork.retain(|artwork| artwork.purpose == GraphicPurpose::Courtyard);
+        definition.layer_artwork.clear();
+        for graphic in &mut definition.graphics {
+            graphic.center = COURTYARD_CENTRE;
+        }
+    });
+    edit_placed_definition(&mut s, 2, |definition| {
+        definition.graphics.clear();
+        definition.artwork.clear();
+        definition.layer_artwork.clear();
+    });
+    s
+}
+
+/// The least X, least Y, greatest X and greatest Y of `points`.
+fn extent<'a>(points: impl IntoIterator<Item = &'a Point>) -> [i64; 4] {
+    points.into_iter().fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |[left, top, right, bottom], point| {
+        [left.min(point.x_nm), top.min(point.y_nm), right.max(point.x_nm), bottom.max(point.y_nm)]
+    })
+}
+
+/// The outline of each part comes from its fabrication shape, else its courtyard, else the
+/// bounding box of its pads, which turns with the part; each reference designator is centred on
+/// the outline printed for it within 0.01 mm.
+#[test]
+fn outline_source_order_is_fabrication_then_courtyard_then_bounds() {
+    use crate::board::definition::GraphicPurpose;
+    let s = outline_source_fixture();
+    let board = view(&s);
+    let footprints: Vec<_> = board.footprints().collect();
+    let parts = board.assembly_parts(None);
+    assert_eq!(parts.len(), 3);
+    let drawn = |index: usize, purpose: GraphicPurpose| -> Vec<(Vec<Point>, bool)> {
+        footprints[index]
+            .graphics
+            .iter()
+            .filter(|graphic| graphic.purpose == purpose && !graphic.reference)
+            .map(|graphic| (graphic.points.clone(), graphic.closed))
+            .collect()
+    };
+
+    // The fabrication shape wins over the courtyard the part also has.
+    assert!(!drawn(0, GraphicPurpose::Courtyard).is_empty(), "the first part also has a courtyard");
+    assert_eq!(drawn(0, GraphicPurpose::Fabrication).len(), 1);
+    assert_eq!(parts[0].outlines, drawn(0, GraphicPurpose::Fabrication), "the fabrication shape is the outline");
+
+    // Without a fabrication shape, the courtyard is the outline.
+    assert!(drawn(1, GraphicPurpose::Fabrication).is_empty());
+    assert_eq!(drawn(1, GraphicPurpose::Courtyard).len(), 1);
+    assert_eq!(parts[1].outlines, drawn(1, GraphicPurpose::Courtyard), "the courtyard is the outline");
+
+    // With neither, one closed rectangle bounds the pads' copper, turned with the part.
+    assert!(drawn(2, GraphicPurpose::Fabrication).is_empty() && drawn(2, GraphicPurpose::Courtyard).is_empty());
+    let [(rectangle, closed)] = parts[2].outlines.as_slice() else { panic!("one bounding box: {:?}", parts[2].outlines) };
+    assert!(*closed && rectangle.len() == 4, "a closed rectangle: {rectangle:?}");
+    let copper: Vec<Point> = footprints[2].pads.iter().filter_map(|pad| pad.copper).flatten().collect();
+    assert_eq!(copper.len(), 8, "both pads have copper");
+    let [left, top, right, bottom] = extent(rectangle);
+    for (got, want) in [left, top, right, bottom].into_iter().zip(extent(&copper)) {
+        assert!((got - want).abs() <= 1_000, "the box bounds the pads: {rectangle:?} against {copper:?}");
+    }
+    assert!(right - left < bottom - top, "the quarter-turned part's box is taller than wide: {rectangle:?}");
+
+    // Each designator is centred on its own outline within 0.01 mm.
+    for (part, footprint) in parts.iter().zip(&footprints) {
+        let label = part.label.as_ref().expect("every part has a reference");
+        let [left, top, right, bottom] = extent(part.outlines.iter().flat_map(|(points, _)| points));
+        let centre = Point { x_nm: left + (right - left) / 2, y_nm: top + (bottom - top) / 2 };
+        assert!(
+            (label.at.x_nm - centre.x_nm).abs() <= 10_000 && (label.at.y_nm - centre.y_nm).abs() <= 10_000,
+            "{} sits at {:?}, its outline is centred on {centre:?}",
+            label.text,
+            label.at
+        );
+        assert_eq!(label.text, footprint.reference);
+    }
+    // The courtyard, not the pads, centres the second designator.
+    let position = footprints[1].position;
+    let expected = Point { x_nm: position.x_nm + COURTYARD_CENTRE.x_nm, y_nm: position.y_nm + COURTYARD_CENTRE.y_nm };
+    assert_eq!(parts[1].label.as_ref().unwrap().at, expected);
+
+    // The page prints the Board Outline and the three part outlines, all closed, the same each time.
+    let drawing = board.assembly_drawing(None, None).unwrap();
+    assert_eq!(drawing.sides, [Side::Front]);
+    let objects = objects(&drawing.bytes);
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (4, 4));
+    let text: Vec<_> = text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect();
+    for footprint in &footprints {
+        assert!(text.iter().any(|line| *line == footprint.reference), "{} is searchable text: {text:?}", footprint.reference);
+    }
+    assert_eq!(drawing, view(&s).assembly_drawing(None, None).unwrap());
+}
+
+/// An authored assembly label position still places the designator; the courtyard only centres an
+/// unset one, and the courtyard stays the outline.
+#[test]
+fn an_authored_assembly_label_wins_over_the_courtyard_centre() {
+    use crate::board::definition::{AssemblyLabel, GraphicPurpose};
+    let mut s = outline_source_fixture();
+    let authored = Point { x_nm: -300_000, y_nm: 100_000 };
+    edit_placed_definition(&mut s, 1, |definition| {
+        definition.assembly_label = Some(AssemblyLabel { position: Some(authored), ..Default::default() });
+    });
+    let board = view(&s);
+    let footprint = board.footprints().nth(1).unwrap();
+    let parts = board.assembly_parts(None);
+    let at = parts[1].label.as_ref().unwrap().at;
+    assert_eq!(at, Point { x_nm: footprint.position.x_nm + authored.x_nm, y_nm: footprint.position.y_nm + authored.y_nm });
+    let courtyard: Vec<_> = footprint
+        .graphics
+        .iter()
+        .filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard)
+        .map(|graphic| (graphic.points.clone(), graphic.closed))
+        .collect();
+    assert_eq!(parts[1].outlines, courtyard);
+}
+
+/// A part on the bottom with neither a fabrication shape nor a courtyard gets its pads' bounding
+/// box mirrored with the part, and its designator centred on it.
+#[test]
+fn a_bottom_part_without_fabrication_or_courtyard_prints_its_mirrored_bounds() {
+    let (mut s, _) = fixture();
+    edit_definition(&mut s, true, |definition| {
+        definition.graphics.clear();
+        definition.artwork.clear();
+        definition.layer_artwork.clear();
+        // Move one pad right so the pads' centre is off the origin.
+        definition.pads[1].center.x_nm += 3_000_000;
+    });
+    let board = view(&s);
+    let (part, footprint) = board.assembly_parts(None).into_iter().zip(board.footprints()).find(|(_, footprint)| footprint.bottom).unwrap();
+    let [(rectangle, true)] = part.outlines.as_slice() else { panic!("one closed bounding box: {:?}", part.outlines) };
+    let copper: Vec<Point> = footprint.pads.iter().filter_map(|pad| pad.copper).flatten().collect();
+    let [left, top, right, bottom] = extent(rectangle);
+    for (got, want) in [left, top, right, bottom].into_iter().zip(extent(&copper)) {
+        assert!((got - want).abs() <= 1_000, "the box bounds the mirrored pads: {rectangle:?} against {copper:?}");
+    }
+    assert!(right - left > bottom - top, "an unturned 0402 is wider than tall: {rectangle:?}");
+    let centre = Point { x_nm: left + (right - left) / 2, y_nm: top + (bottom - top) / 2 };
+    assert!(centre.x_nm < footprint.position.x_nm, "seen from the top, the mirrored body lies left of the origin: {centre:?}");
+    let at = part.label.as_ref().unwrap().at;
+    assert!((at.x_nm - centre.x_nm).abs() <= 10_000 && (at.y_nm - centre.y_nm).abs() <= 10_000, "{at:?} against {centre:?}");
+    let drawing = board.assembly_drawing(None, None).unwrap();
+    let objects = objects(&drawing.bytes);
+    assert_eq!(drawing.sides, [Side::Front, Side::Back]);
+    assert_eq!(path_counts(&objects, kids(&objects)[1]), (2, 2), "the Board Outline and the box");
+}
+
+#[test]
+fn bounds_fallback_mirrors_mounting_pad_artwork_and_centres_the_label() {
+    use crate::{
+        board::user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        library_graphics::{Geometry, Graphic},
+    };
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let copper = |side, end| Artwork::Shape {
+        layer: LayerRef::Copper { side, owner: CopperOwner::Pad { number: "2".into() } },
+        shape: Graphic { geometry: Geometry::Rectangle { min: point(500_000, -100_000), max: point(end, 100_000) }, stroke_nm: 0, fill: Fill::Solid },
+    };
+    let (mut s, _) = bare_board();
+    outline(&mut s);
+    let origin = point(10_000_000, 10_000_000);
+    add_resistor(&mut s, 10_000_000, origin, "back");
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.format = crate::board::definition::CURRENT_FORMAT.into();
+        definition.graphics.clear();
+        definition.artwork.clear();
+        definition.layer_artwork = vec![copper(LocalSide::Mounting, 2_025_000), copper(LocalSide::Opposite, 4_000_000)];
+    });
+    let parts = view(&s).assembly_parts(None);
+    let [(rectangle, true)] = parts[0].outlines.as_slice() else { panic!("expected one closed outline") };
+    // Local X spans the left land at -0.825 mm to the mounting artwork at +2.025 mm.
+    for (got, want) in extent(rectangle).into_iter().zip([7_975_000, 9_700_000, 10_825_000, 10_300_000]) {
+        assert!((got - want).abs() <= 1_000, "mirrored pad and artwork bounds: {rectangle:?}");
+    }
+    let at = parts[0].label.as_ref().unwrap().at;
+    assert!((at.x_nm - 9_400_000).abs() <= 1_000 && (at.y_nm - 10_000_000).abs() <= 1_000, "{at:?}");
+}
+
+/// Opposite-side fabrication layer artwork does not print on the part's side, does not suppress
+/// the courtyard or pad-bounds fallbacks, and does not pull an unset assembly label away from
+/// the mounting-side body; non-body text on the mounting Fabrication layer and authored assembly
+/// label positions are retained.
+#[test]
+fn opposite_fabrication_artwork_falls_back_to_courtyard_then_bounds_and_keeps_mounting_centre() {
+    use crate::{
+        board::{
+            definition::{AssemblyLabel, CURRENT_FORMAT, GraphicPurpose},
+            drawing::VerticalAlign,
+            user_artwork::{Artwork, Content, LayerRef, LocalSide, TechnicalPurpose, Text, TextStyle},
+        },
+        library_graphics::{Geometry, Graphic},
+    };
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let fab_shape = |side, min, max| Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side },
+        shape: Graphic { geometry: Geometry::Rectangle { min, max }, stroke_nm: 100_000, fill: Fill::None },
+    };
+    let mounting_note = Artwork::Text {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+        text: Text {
+            at: point(0, -1_500_000),
+            style: TextStyle {
+                height_nm: 800_000,
+                width_nm: 800_000,
+                stroke_nm: 120_000,
+                rotation_mdeg: 0,
+                horizontal: Some(TextAlign::Middle),
+                vertical: Some(VerticalAlign::Middle),
+                mirrored: false,
+            },
+            content: Content::Literal { value: "NOTE".into() },
+        },
+    };
+    let opposite_offset = fab_shape(LocalSide::Opposite, point(12_000_000, 6_000_000), point(16_000_000, 10_000_000));
+
+    // Case 1: opposite-only fabrication artwork plus a courtyard and mounting-side non-body text.
+    let (mut s, _) = bare_board();
+    outline(&mut s);
+    add_resistor(&mut s, 10_000_000, point(10_000_000, 10_000_000), "front");
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.format = CURRENT_FORMAT.into();
+        definition.graphics.retain(|graphic| graphic.purpose == GraphicPurpose::Courtyard);
+        definition.artwork.clear();
+        for graphic in &mut definition.graphics {
+            graphic.center = COURTYARD_CENTRE;
+        }
+        definition.layer_artwork = vec![opposite_offset.clone(), mounting_note.clone()];
+    });
+    let board = view(&s);
+    let footprint = board.footprints().next().unwrap();
+    let position = footprint.position;
+    let fab_layer = board.layers().iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(Side::Front)).unwrap().id;
+    let note_paths: Vec<_> =
+        footprint.user_graphics.iter().filter(|path| path.layer == fab_layer).map(|path| (path.points.clone(), path.closed)).collect();
+    assert!(!note_paths.is_empty(), "non-body text stays on the mounting Fabrication layer");
+    let courtyard: Vec<_> = footprint
+        .graphics
+        .iter()
+        .filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard && !graphic.reference)
+        .map(|graphic| (graphic.points.clone(), graphic.closed))
+        .collect();
+    assert_eq!(courtyard.len(), 1);
+    let parts = board.assembly_parts(None);
+    assert_eq!(parts[0].outlines, [note_paths.as_slice(), courtyard.as_slice()].concat(), "courtyard prints alongside non-body text");
+    let expected_courtyard = point(position.x_nm + COURTYARD_CENTRE.x_nm, position.y_nm + COURTYARD_CENTRE.y_nm);
+    assert_eq!(parts[0].label.as_ref().unwrap().at, expected_courtyard, "unset label centres on the courtyard");
+
+    // An authored label position still wins over the courtyard fallback.
+    let authored = point(-300_000, 250_000);
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.assembly_label = Some(AssemblyLabel { position: Some(authored), ..Default::default() });
+    });
+    let parts = view(&s).assembly_parts(None);
+    assert_eq!(
+        parts[0].label.as_ref().unwrap().at,
+        point(position.x_nm + authored.x_nm, position.y_nm + authored.y_nm),
+        "authored label position survives"
+    );
+
+    // Case 2: removing the courtyard falls back to pad bounds while retaining non-body text.
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.graphics.clear();
+        definition.assembly_label = None;
+        definition.pads[1].center.x_nm += 2_000_000;
+    });
+    let board = view(&s);
+    let footprint = board.footprints().next().unwrap();
+    let parts = board.assembly_parts(None);
+    assert_eq!(parts[0].outlines.len(), note_paths.len() + 1, "non-body text plus one pad bounding box");
+    let (rectangle, closed) = parts[0].outlines.last().unwrap();
+    assert!(*closed && rectangle.len() == 4, "a closed rectangle: {rectangle:?}");
+    let copper: Vec<Point> = footprint.pads.iter().filter_map(|pad| pad.copper).flatten().collect();
+    let [left, top, right, bottom] = extent(rectangle);
+    for (got, want) in [left, top, right, bottom].into_iter().zip(extent(&copper)) {
+        assert!((got - want).abs() <= 1_000, "the box bounds the pads: {rectangle:?} against {copper:?}");
+    }
+    let bounds_centre = point(left + (right - left) / 2, top + (bottom - top) / 2);
+    let label_at = parts[0].label.as_ref().unwrap().at;
+    assert!((label_at.x_nm - bounds_centre.x_nm).abs() <= 10_000 && (label_at.y_nm - bounds_centre.y_nm).abs() <= 10_000);
+
+    // Case 3: offset opposite-side fabrication artwork alongside mounting-side fabrication artwork.
+    let mounting_box = fab_shape(LocalSide::Mounting, point(-1_000_000, -500_000), point(3_000_000, 1_500_000));
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.layer_artwork = vec![opposite_offset, mounting_box];
+    });
+    let board = view(&s);
+    let footprint = board.footprints().next().unwrap();
+    let parts = board.assembly_parts(None);
+    let [(outline_points, true)] = parts[0].outlines.as_slice() else {
+        panic!("only the mounting-side fabrication outline prints: {:?}", parts[0].outlines)
+    };
+    let [left, top, right, bottom] = extent(outline_points);
+    let mounting_centre = point(left + (right - left) / 2, top + (bottom - top) / 2);
+    assert_eq!(mounting_centre, point(footprint.position.x_nm + 1_000_000, footprint.position.y_nm + 500_000));
+    assert_eq!(parts[0].label.as_ref().unwrap().at, mounting_centre, "offset opposite artwork does not shift the unset label");
+    let drawing = board.assembly_drawing(None, None).unwrap();
+    let objects = objects(&drawing.bytes);
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (2, 2), "the Board Outline and the mounting-side fabrication outline");
+}
+
+/// A bounds-only footprint with a board-local pad override calculates its fallback rectangle and
+/// unset assembly label centre from the placement's effective pads together with the definition's
+/// non-plated holes and mechanical slots, rotating and mirroring cleanly with the part.
+#[test]
+fn bounds_fallback_uses_effective_pad_overrides_with_holes_and_slots() {
+    use crate::board::definition::{AssemblyLabel, CURRENT_FORMAT, CircularNpth};
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+    use crate::board::slot::MechanicalSlot;
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+
+    // Case 1: rotated front bounds-only 0402 whose right pad is widened from 0.6 mm to 1.2 mm.
+    let mut s = outline_source_fixture();
+    let fp_id = view(&s).footprints().nth(2).unwrap().id;
+    let orig_box = view(&s).assembly_parts(None)[2].outlines[0].0.clone();
+    let [_, orig_top, _, orig_bottom] = extent(&orig_box);
+    let mut widened = view(&s).pad_properties(&fp_id, "2").unwrap().effective.clone();
+    widened.width_nm = 1_200_000;
+    apply(&mut s, SET_PAD_PROPERTIES, json!({"footprint": fp_id, "pad": "2", "properties": widened}));
+
+    let board = view(&s);
+    let footprint = board.footprints().nth(2).unwrap();
+    let parts = board.assembly_parts(None);
+    let [(rectangle, true)] = parts[2].outlines.as_slice() else { panic!("one closed bounding box: {:?}", parts[2].outlines) };
+    assert_eq!(rectangle.len(), 4);
+    let copper: Vec<Point> = footprint.pads.iter().filter_map(|pad| pad.copper).flatten().collect();
+    let [left, top, right, bottom] = extent(rectangle);
+    for (got, want) in [left, top, right, bottom].into_iter().zip(extent(&copper)) {
+        assert!((got - want).abs() <= 1_000, "the box encloses the overridden pads: {rectangle:?} against {copper:?}");
+    }
+    assert!(
+        ((bottom - top) - (orig_bottom - orig_top) - 300_000).abs() <= 1_000,
+        "widening the rotated pad by 0.6 mm extends the turned box by 0.3 mm: before={}, after={}",
+        orig_bottom - orig_top,
+        bottom - top
+    );
+    let centre = point(left + (right - left) / 2, top + (bottom - top) / 2);
+    let label_at = parts[2].label.as_ref().unwrap().at;
+    assert!(
+        (label_at.x_nm - centre.x_nm).abs() <= 10_000 && (label_at.y_nm - centre.y_nm).abs() <= 10_000,
+        "unset label centres on the updated bounds: {label_at:?} vs {centre:?}"
+    );
+    assert_ne!(label_at, footprint.position, "widening one pad shifts the unset label off the origin");
+
+    // Clearing the pad override restores the library bounds.
+    apply(&mut s, SET_PAD_PROPERTIES, json!({"footprint": fp_id, "pad": "2", "properties": null}));
+    let reset_box = view(&s).assembly_parts(None)[2].outlines[0].0.clone();
+    let [_, reset_top, _, reset_bottom] = extent(&reset_box);
+    assert!(((reset_bottom - reset_top) - (orig_bottom - orig_top)).abs() <= 1_000, "resetting restores the library bounds");
+
+    // Case 2: mirrored bottom bounds-only part with a pad override, a non-plated hole and a slot.
+    let (mut s, _) = bare_board();
+    outline(&mut s);
+    add_resistor(&mut s, 10_000_000, point(10_000_000, 10_000_000), "back");
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.format = CURRENT_FORMAT.into();
+        definition.graphics.clear();
+        definition.artwork.clear();
+        definition.layer_artwork.clear();
+        definition.non_plated_holes.push(CircularNpth {
+            center: point(-1_500_000, 0),
+            diameter_nm: 500_000,
+            machining: Vec::new(),
+            finished_hole: None,
+        });
+        definition.mechanical_slots.push(MechanicalSlot {
+            center: point(0, 1_000_000),
+            width_nm: 400_000,
+            length_nm: 1_000_000,
+            rotation_mdeg: 0,
+            mounting_mask: false,
+            opposite_mask: false,
+        });
+    });
+    let bottom_id = view(&s).footprints().next().unwrap().id;
+    let mut widened = view(&s).pad_properties(&bottom_id, "2").unwrap().effective.clone();
+    widened.width_nm = 1_200_000;
+    apply(&mut s, SET_PAD_PROPERTIES, json!({"footprint": bottom_id, "pad": "2", "properties": widened}));
+
+    let board = view(&s);
+    let footprint = board.footprints().next().unwrap();
+    let position = footprint.position;
+    let parts = board.assembly_parts(None);
+    let [(rectangle, true)] = parts[0].outlines.as_slice() else { panic!("one closed bounding box: {:?}", parts[0].outlines) };
+    let [left, top, right, bottom] = extent(rectangle);
+    // Local bounds [-1.75 mm, +1.125 mm] x [-0.3 mm, +1.2 mm], mirrored in X for the bottom side.
+    let expected = [position.x_nm - 1_125_000, position.y_nm - 300_000, position.x_nm + 1_750_000, position.y_nm + 1_200_000];
+    for (got, want) in [left, top, right, bottom].into_iter().zip(expected) {
+        assert!((got - want).abs() <= 1_000, "mirrored box encloses overridden pad, hole and slot: {rectangle:?} vs {expected:?}");
+    }
+    for corner in footprint.pads.iter().filter_map(|pad| pad.copper).flatten() {
+        assert!(
+            corner.x_nm >= left - 1_000 && corner.x_nm <= right + 1_000 && corner.y_nm >= top - 1_000 && corner.y_nm <= bottom + 1_000,
+            "placed copper {corner:?} must lie inside fallback rectangle {rectangle:?}"
+        );
+    }
+    let centre = point(left + (right - left) / 2, top + (bottom - top) / 2);
+    let label_at = parts[0].label.as_ref().unwrap().at;
+    assert!((label_at.x_nm - centre.x_nm).abs() <= 10_000 && (label_at.y_nm - centre.y_nm).abs() <= 10_000, "{label_at:?} vs {centre:?}");
+    let drawing = board.assembly_drawing(None, None).unwrap();
+    assert_eq!(drawing.sides, [Side::Back]);
+    let objects = objects(&drawing.bytes);
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (2, 2), "the Board Outline and the mirrored box");
+
+    // An authored assembly label position still stays fixed when a pad override is active.
+    let authored = point(-200_000, 150_000);
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.assembly_label = Some(AssemblyLabel { position: Some(authored), ..Default::default() });
+    });
+    let board = view(&s);
+    assert!(board.pad_properties(&bottom_id, "2").unwrap().overridden);
+    let parts = board.assembly_parts(None);
+    assert_eq!(
+        parts[0].label.as_ref().unwrap().at,
+        point(position.x_nm + 200_000, position.y_nm + 150_000),
+        "authored label position survives active pad override"
+    );
+}

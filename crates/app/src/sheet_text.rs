@@ -184,6 +184,7 @@ fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl F
 }
 
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
     rect: Rect,
@@ -192,20 +193,34 @@ pub(super) fn paint(
     tool: Option<&Tool>,
     pointer: Option<Point>,
     selected: &Selection,
+    hatch_unconfirmed_previews: bool,
+    preview_selection: bool,
 ) {
     let tokens = Tokens::drawing();
     let scale = camera.unit_step() / GRID_NM as f32;
-    let draw = |text: &Text, ink| {
+    let draw = |text: &Text, ink, hatched: bool| {
         let projected = text.resolved(project);
         let lettering = lettering(painter.ctx(), &projected);
         let width = (lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
+        if hatched {
+            let mut text_bounds = Rect::NOTHING;
+            for path in &lettering.paths {
+                for &pt in path {
+                    text_bounds = text_bounds.union(Rect::from_pos(camera.screen(pt, rect)));
+                }
+            }
+            if text_bounds.is_finite() {
+                pcbcraft_chrome::preview_style::hatched_rect(painter, text_bounds.expand(3.0), ink, false);
+            }
+        }
         stroke_paths(painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
     };
     for text in project.texts() {
-        draw(text, if selected.texts.contains(&text.object_id()) { tokens.accent } else { tokens.text });
+        let is_selected = selected.texts.contains(&text.object_id());
+        draw(text, if is_selected { tokens.accent } else { tokens.text }, hatch_unconfirmed_previews && preview_selection && is_selected);
     }
     if let (Some(Tool::Text { text, .. }), Some(at)) = (tool, pointer) {
-        draw(&Text { at, ..text.clone() }, tokens.accent);
+        draw(&Text { at, ..text.clone() }, tokens.accent, hatch_unconfirmed_previews);
     }
 }
 
@@ -483,7 +498,7 @@ impl PcbApp {
         let enabled = matches!(self.dialog, Dialog::None);
         let collapsed = self.views.active.schematic.properties.collapsed;
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
-        let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
             ui,
             egui::Id::unique(("selection_properties", self.views.host)),
             "Properties",
@@ -517,6 +532,9 @@ impl PcbApp {
                 more = response.clicked();
             },
         );
+        if close {
+            self.properties_open = false;
+        }
         if collapse {
             self.views.active.schematic.properties.collapsed = !collapsed;
         }

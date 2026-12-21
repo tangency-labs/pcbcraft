@@ -99,6 +99,10 @@ pub const BOARD_ROUTE_OFFSET: &str = "board.route_offset";
 pub const BOARD_RADIUS_UP: &str = "board.corner_radius_up";
 /// Make the corner radius smaller while routing; below half the track width the corners are sharp.
 pub const BOARD_RADIUS_DOWN: &str = "board.corner_radius_down";
+/// Make the gap between the tracks of a group larger while routing.
+pub const BOARD_GAP_UP: &str = "board.group_gap_up";
+/// Make the gap between the tracks of a group smaller while routing, down to the clearance.
+pub const BOARD_GAP_DOWN: &str = "board.group_gap_down";
 /// Switch between 45° and 90° corners while routing.
 pub const BOARD_ROUTE_CORNERS: &str = "board.route_corners";
 pub const BOARD_VIEW_PRESET_ALL: &str = "board.view_preset_all";
@@ -325,12 +329,14 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 7] = [
+const NEWER_DEFAULTS: [(&str, Scope); 9] = [
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
     (BOARD_RADIUS_UP, Scope::Board),
     (BOARD_RADIUS_DOWN, Scope::Board),
+    (BOARD_GAP_UP, Scope::Board),
+    (BOARD_GAP_DOWN, Scope::Board),
     (BOARD_ROUTE_CORNERS, Scope::Board),
     (SCHEMATIC_FIND_REPLACE, Scope::Schematic),
 ];
@@ -399,6 +405,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_ROUTE_OFFSET, "Board", "Turn or step sideways while routing", &["O"], Scope::Board),
     spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
     spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
+    // Alt keeps these on the same keys in layouts where Shift turns the period into another character.
+    spec(BOARD_GAP_UP, "Board", "Larger track gap while routing a group", &["Alt+Period"], Scope::Board),
+    spec(BOARD_GAP_DOWN, "Board", "Smaller track gap while routing a group", &["Alt+Comma"], Scope::Board),
     spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+Slash"], Scope::Board),
     spec(BOARD_VIEW_PRESET_ALL, "Board", "View preset: all layers", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_TOP, "Board", "View preset: top side", &[], Scope::Board),
@@ -1152,7 +1161,7 @@ impl Keymap {
     /// (so a macOS `Ctrl+Cmd` press never bypasses) is also tried with `Ctrl` stripped, always in
     /// [`MatchMode::Logical`] whatever `options.mode` is; that retry is skipped when the full
     /// chord is reserved, held exactly by a clashing action, or accepted by another clashing
-    /// action ([`Self::claimed_by_other`]). Only the matched event is touched: an
+    /// action ([`Self::claimed_by_other`]) while `id` is not bound to exactly the stripped chord. Only the matched event is touched: an
     /// `AltRight` transition is kept and marked as a repeat (so later scans keep its AltGr
     /// history) instead of being removed.
     fn consume_with(&self, input: &mut egui::InputState, id: &str, options: ConsumeOptions<'_>) -> bool {
@@ -1186,15 +1195,17 @@ impl Keymap {
             }
             if ctrl_bypass && normalized.ctrl && !normalized.mac_cmd {
                 let full_chord = key_name(*key, normalized);
+                let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
+                // Alt+Comma with Ctrl held is nearer to an Alt+Comma binding than to a Ctrl+Comma one,
+                // which would have to ignore Alt.
+                let exact = || self.matches_key_event_with(id, *key, stripped, MatchMode::Exact, ignore, mac);
                 if !is_reserved(&full_chord)
                     && !self.has_clashing_exact_binding(id, &full_chord, ignore)
-                    && !self.claimed_by_other(id, *key, normalized, ignore, mac, cfg!(target_arch = "wasm32"))
+                    && (exact() || !self.claimed_by_other(id, *key, normalized, ignore, mac, cfg!(target_arch = "wasm32")))
+                    && self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore, mac)
                 {
-                    let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
-                    if self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore, mac) {
-                        matched_index = Some(index);
-                        break;
-                    }
+                    matched_index = Some(index);
+                    break;
                 }
             }
         }
@@ -3666,6 +3677,12 @@ mod tests {
         assert!(alone.consume_in_input_on(&mut input, BOARD_BACK_LAYER, false, true, &[]), "unclaimed Ctrl+Shift+J still bypasses");
         let mut input = input_with(vec![pressed(egui::Key::PageUp, CTRL)]);
         assert!(Keymap::default().consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true, &[]));
+        // Preferences on Ctrl+Comma would also accept extra Alt, but Alt+Comma is bound exactly.
+        let ctrl_alt = egui::Modifiers { alt: true, ..CTRL };
+        let mut input = input_with(vec![pressed(egui::Key::Comma, ctrl_alt)]);
+        assert!(Keymap::default().consume_in_input_on(&mut input, BOARD_GAP_DOWN, false, true, &[]));
+        let mut input = input_with(vec![pressed(egui::Key::Comma, CTRL)]);
+        assert!(!Keymap::default().consume_in_input_on(&mut input, BOARD_RADIUS_DOWN, false, true, &[]), "Ctrl+Comma stays with Preferences");
     }
 
     #[test]

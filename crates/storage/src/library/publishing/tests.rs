@@ -384,6 +384,21 @@ fn recovery_after_the_asset_and_before_the_record_publishes_the_record() {
     assert!(confirm(&root, &prepared).is_err(), "a changed asset is not confirmed");
 }
 
+/// Recovery that can't tell whether the record is there, because the library folder can't be
+/// opened, reports it as possibly published, never as unwritten; a record known to be absent
+/// that can't be written now is unwritten.
+#[test]
+fn recovery_reports_unknown_presence_as_possibly_published() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    create(&root, &manifest).unwrap();
+    let prepared = model_import(&root, &manifest);
+    assert!(matches!(recover(&temp.path().join("gone"), &prepared), Err(Failure::Published(_))));
+    std::fs::write(root.join("library.json"), format!("{manifest}\n")).unwrap();
+    assert!(matches!(recover(&root, &prepared), Err(Failure::BeforeWrite(_))));
+}
+
 /// A linked asset directory cannot redirect the model bytes, and no record is published.
 #[cfg(unix)]
 #[test]

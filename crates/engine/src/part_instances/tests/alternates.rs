@@ -133,10 +133,10 @@ fn saved_alternates_need_their_project_format() {
     refused(&saved, |v| v["components"][0]["alternates"][0]["price"] = json!(1), "unknown field");
     // How this version reports a later file that adds a member to an alternate.
     let later = |v: &mut Value| {
-        v["format"] = json!("pcbcraft-project/83");
+        v["format"] = json!("pcbcraft-project/86");
         v["components"][0]["alternates"][0]["stock"] = json!(3);
     };
-    refused(&saved, later, "saved by a newer PCBCraft in format pcbcraft-project/83; this version reads formats up to pcbcraft-project/82");
+    refused(&saved, later, "saved by a newer PCBCraft in format pcbcraft-project/86; this version reads formats up to pcbcraft-project/85");
 }
 
 /// Alternates on a project with a saved Simulation setup and no class thermal settings select
@@ -157,6 +157,11 @@ fn alternates_keep_a_saved_simulation_setup() {
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(listed(&mut reopened, &r1), json!([vishay()]));
     assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "a save after reopening changes nothing");
+
+    let mut missing = saved;
+    missing.remove(crate::persistence::SIMULATION_SETUP_PATH).unwrap();
+    let error = decode_documents(&missing).unwrap_err();
+    assert!(error.contains("simulation.json") && error.contains(FORMAT), "{error}");
 }
 
 /// Alternates, page references and both at once each reopen with what they hold and save the same

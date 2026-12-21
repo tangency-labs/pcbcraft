@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Electronics workspace</title>
+  <path d="M11 8L53 8Q57 8 57 12L57 52Q57 56 53 56L11 56Q7 56 7 52L7 12Q7 8 11 8Z" fill="#328bd3" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M18 19L18 30L33 45L46 45M46 19L35 19L29 25" fill="none" stroke="#e2e8ef" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="18" cy="19" r="5.4" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="46" cy="19" r="5.4" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="46" cy="45" r="5.4" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

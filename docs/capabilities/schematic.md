@@ -24,7 +24,7 @@
   standard/custom component fields and population/exclusion attributes, move/delete symbols.
 - edit references, values, component fields and footprint assignments on several components as
   one undo step, with a dry run listing every change (`part.set_fields`).
-- a component table (Analyze → Reports → Fields) with one row per physical component,
+- a component table (Capture → Modify → Edit Component Fields) with one row per physical component,
   display-only filter and column sort, and a grouped field or footprint edit that is previewed
   before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
 - mirror a multi-item selection (symbols, wires and net labels) as one undoable edit about the
@@ -117,6 +117,8 @@
 - `schematic.route_wire` (MCP) joins two pins with a wire routed around symbol bodies, labels,
   other pins and wires, reports each crossing it makes and whether it joins two named nets, and
   refuses when no clear route exists near the pins; `dry_run` previews the report.
+- Placing or moving a part connects pins that land exactly on another part's pin, with the pins
+  marked while dragging. Joining two nets asks first (`connect_pins` and `join_nets` in MCP).
 - **Join at Crossing** on two selected wires connects them at one ordinary crossing with a
   junction, after a preview of the nets that join (`schematic.join_wires`, with `dry_run`).
 - A selected wire’s **Net appearance** in Properties sets the color and width for all wires on

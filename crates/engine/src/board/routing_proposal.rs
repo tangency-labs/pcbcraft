@@ -11,9 +11,11 @@ use std::{
     sync::Arc,
 };
 
+use serde::Serialize;
 use uuid::Uuid;
 
 use super::{
+    census::ApplyCensusGate,
     clearance::{Authority, BindingMismatch, BoardGeometry, ClearanceQuery, ObjectKind, Overlay, OverlayDecision, OverlayResults, QueryBinding},
     drc::{Kind, Page, Report as DrcReport, Violation as DrcViolation},
     footprint_rule_area,
@@ -507,6 +509,13 @@ fn diff_new_violations(baseline: &[DrcViolation], candidate: &[DrcViolation]) ->
     added
 }
 
+/// Result of applying a [`RoutingProposal`] through the pre/post board census gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProposalApplyReport {
+    pub revision: u64,
+    pub census: ApplyCensusGate,
+}
+
 /// Clearance messages include mutable display names and rounded distances. Compare the
 /// canonical object pair and the exact measured and required distances instead.
 fn violation_key(violation: &DrcViolation) -> String {
@@ -520,17 +529,74 @@ impl Session {
     /// Atomically apply every track and via in `proposal` as a single undo step.
     ///
     /// Refuses read-only sessions, stale authority (any edit, undo/redo, reopen or pour change
-    /// after capture), locked-copper tampering and net shorts, without silently rebasing.
+    /// after capture), locked-copper tampering, net shorts and any pre/post census mismatch,
+    /// without silently rebasing or publishing partial edits.
     pub fn apply_routing_proposal(&mut self, proposal: &RoutingProposal) -> Result<u64, CommandError> {
-        self.apply_routing_proposal_checked(proposal, || {})
+        self.apply_routing_proposal_with_census(proposal).map(|report| report.revision)
     }
 
+    /// Atomically apply `proposal` and return the verified pre/post [`ApplyCensusGate`] proof.
+    pub fn apply_routing_proposal_with_census(&mut self, proposal: &RoutingProposal) -> Result<ProposalApplyReport, CommandError> {
+        self.apply_routing_proposal_inner(proposal, || {}, |prepared| prepared)
+    }
+
+    #[cfg(test)]
     fn apply_routing_proposal_checked(&mut self, proposal: &RoutingProposal, before_publish: impl FnOnce()) -> Result<u64, CommandError> {
+        self.apply_routing_proposal_inner(
+            proposal,
+            || {},
+            |prepared| {
+                before_publish();
+                prepared
+            },
+        )
+        .map(|report| report.revision)
+    }
+
+    #[cfg(test)]
+    fn apply_routing_proposal_with_prepared_transform(
+        &mut self,
+        proposal: &RoutingProposal,
+        transform: impl FnOnce(&mut Project),
+    ) -> Result<ProposalApplyReport, CommandError> {
+        self.apply_routing_proposal_inner(
+            proposal,
+            || {},
+            |mut prepared| {
+                transform(Arc::make_mut(&mut prepared.snapshot));
+                prepared
+            },
+        )
+    }
+
+    fn apply_routing_proposal_inner(
+        &mut self,
+        proposal: &RoutingProposal,
+        after_census: impl FnOnce(),
+        transform_prepared: impl FnOnce(super::relations::Prepared) -> super::relations::Prepared,
+    ) -> Result<ProposalApplyReport, CommandError> {
         self.authorize_command(ADD_TRACKS)?;
         proposal.check_capacity(0)?;
         let source = self.routing_proposal_source(proposal)?;
+        let target = proposal.authority.target();
+        let current = self.revision();
+        let before_view = self
+            .project()
+            .and_then(|project| project.board_view(target))
+            .ok_or_else(|| CommandError::NotFound("captured board is no longer available".into()))?;
+        // The census verifies authored copper, not the shared pour policy. Make the final
+        // freshness decision after traversal, while a published edit can still roll back.
+        let accept_census = |census| {
+            after_census();
+            if !proposal.authority.fill_is_current() {
+                return Err(CommandError::StaleRevision { current });
+            }
+            Ok(census)
+        };
+        let before_census = before_view.capture_for_apply_gate(current)?;
         if proposal.is_empty() {
-            return Ok(self.revision());
+            let census = before_census.verify_add_only_apply(before_view, current, &[], &[])?;
+            return Ok(ProposalApplyReport { revision: current, census: accept_census(census)? });
         }
         source.complete_view()?.profile_drawings().map_err(CommandError::InvalidParams)?;
         proposal.refuse_unassigned_contacts(&source)?;
@@ -549,25 +615,35 @@ impl Session {
         // After arc-aware connectivity and DRC checks, use ordinary lock and relation validation.
         let prepared = self.prepare_with(candidate, &super::relations::RelationInput::default())?;
         prepared.disclosure.require_no_decisions()?;
-        before_publish();
-        // Another session sharing the source can change pour policy during DRC or preparation.
-        // Check after adoption while history and previews can still be restored exactly.
-        let current = self.revision();
-        self.publish_checked(prepared, |_| {
+        let prepared = transform_prepared(prepared);
+        let proposed_tracks: Vec<&Track> = proposal.tracks().collect();
+        let proposed_vias: Vec<&Via> = proposal.vias().collect();
+        // Another session sharing the source can change pour policy during DRC or preparation,
+        // and the census gate proves on the actual published snapshot that only the declared
+        // tracks and vias were added while every existing record and resolved net stayed intact.
+        let mut gate = None;
+        self.publish_checked(prepared, |published| {
             if !proposal.authority.fill_is_current() {
                 return Err(CommandError::StaleRevision { current });
             }
+            let after_view = published
+                .project()
+                .and_then(|project| project.board_view(target))
+                .ok_or_else(|| CommandError::NotFound("captured board is no longer available".into()))?;
+            let census = before_census.verify_add_only_apply(after_view, published.revision(), &proposed_tracks, &proposed_vias)?;
+            gate = Some(accept_census(census)?);
             Ok(())
         })?;
+        let census = gate.ok_or_else(|| CommandError::Unavailable("Census gate did not complete.".into()))?;
         if self.observer.is_some() {
             let params = serde_json::json!({
-                "target": proposal.authority.target(),
+                "target": target,
                 "expected_revision": proposal.authority.revision(),
-                "tracks": proposal.tracks().collect::<Vec<_>>(),
-                "vias": proposal.vias().collect::<Vec<_>>(),
+                "tracks": proposed_tracks,
+                "vias": proposed_vias,
             });
             self.report_committed("pcb.apply_routing_proposal", &params);
         }
-        Ok(self.revision())
+        Ok(ProposalApplyReport { revision: self.revision(), census })
     }
 }

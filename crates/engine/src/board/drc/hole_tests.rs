@@ -122,6 +122,24 @@ fn hole_to_copper_checks_inner_layers_and_excludes_own_and_same_net_copper() {
     assert!(findings(&check(&s, json!({"hole_to_copper_nm":350_000})), "hole_to_copper").is_empty());
 }
 
+/// Vias between different layers never come near each other's copper, though the copper index returns
+/// every object that spans several layers. A through via is still compared with both.
+#[test]
+fn blind_via_holes_ignore_copper_on_other_layers() {
+    let mut s = four_layers();
+    let stack: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
+    for (x_nm, start, end) in [(10 * MM, stack[0], stack[1]), (10 * MM + 600_000, stack[2], stack[3])] {
+        let params = json!({"at":{"x_nm":x_nm,"y_nm":10 * MM},"span":{"start":start,"end":end},
+            "via_diameter_nm":500_000,"via_drill_nm":200_000,"expected_revision":s.revision()});
+        s.apply(ADD_VIA, &params).unwrap();
+    }
+    let report = check(&s, json!({"hole_to_copper_nm":400_000}));
+    assert!(findings(&report, "hole_to_copper").is_empty(), "{report:#}");
+    via(&mut s, 10 * MM, 10 * MM + 650_000);
+    let report = check(&s, json!({"hole_to_copper_nm":400_000}));
+    assert!(!findings(&report, "hole_to_copper").is_empty(), "{report:#}");
+}
+
 /// Plated pad drills are holes too: a header's 1 mm drills at 2.54 mm pitch are 1.54 mm apart,
 /// and each drill is 1.19 mm from the other pad's 1.7 mm land on an unconnected net.
 #[test]

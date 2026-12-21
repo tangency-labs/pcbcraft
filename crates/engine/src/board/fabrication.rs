@@ -1126,6 +1126,24 @@ impl BoardView<'_> {
         self.selected_profile(selection, &layers).map(|(origin, _)| origin)
     }
 
+    /// Resolve a saved recipe's frame for its placement file: its origin, or the board's when it
+    /// has none, measured against the profile layers the recipe selects, as its Gerbers are. A
+    /// recipe that selects no outline layer uses the board-wide profile.
+    pub(super) fn recipe_assembly_origin(self, recipe: &Recipe) -> Result<Resolved, String> {
+        let layers = self.layers();
+        let selection = Selection(Some(ConfiguredSelection {
+            content: &recipe.content,
+            origin_source: OriginSource::Recipe { recipe: recipe.id },
+            snapshot_header: "",
+            zone_fill: None,
+        }));
+        if !selection.purpose(&layers, LayerPurpose::Outline, None) {
+            let configured = recipe.content.origin.map(|anchor| (anchor, OriginSource::Recipe { recipe: recipe.id }));
+            return self.resolve_output_origin(configured, None);
+        }
+        self.selected_profile(selection, &layers).map(|(origin, _)| origin)
+    }
+
     fn validate_selection(selection: Selection<'_>, layers: &[Layer]) -> Result<(), String> {
         if let Some(content) = selection.content() {
             if content.units != Units::Mm {
@@ -1177,6 +1195,8 @@ impl BoardView<'_> {
         self.plotted_fabrication_with_drill_hook(Selection::default(), None, None, drill_hook)
     }
 
+    /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
+    /// with blind or buried vias, or with machining the files cannot describe, before writing any.
     fn plotted_fabrication_with_drill_hook(
         self,
         selection: Selection<'_>,
@@ -1186,6 +1206,8 @@ impl BoardView<'_> {
     ) -> Result<Fabrication, String> {
         let recording = plots.is_some();
         self.require_post_machining_support()?;
+        // One plated drill file cannot say how deep a hole goes.
+        self.require_through_vias("Fabrication export")?;
         let layers = self.layers();
         Self::validate_selection(selection, &layers)?;
         let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
@@ -1827,6 +1849,15 @@ impl Session {
                 zip_with_manifest(&captured.fabrication.files, &captured.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
             }
         }
+    }
+
+    /// Capture and run one saved output recipe for the addressed board without editing or pouring
+    /// missing copper zones. Interactive hosts call this from the UI, so a pending zone fill is
+    /// refused and left to the host's Pour copper job.
+    pub fn export_fabrication_recipe(&self, params: &Value) -> Result<GeneratedRun, CommandError> {
+        let recipe =
+            requested_recipe(params)?.ok_or_else(|| CommandError::InvalidParams("recipe must identify an output recipe by non-nil UUID".into()))?;
+        self.generate_fabrication_recipe(params, recipe, false)
     }
 
     /// Capture and run one saved output recipe for the addressed board. With `pour_missing` in a
