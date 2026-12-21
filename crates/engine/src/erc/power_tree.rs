@@ -318,11 +318,19 @@ impl NetVoltage {
         }
     }
 
+    fn is_current(&self) -> bool {
+        matches!(self, Self::Declared { view, .. } if view.review == "current")
+    }
+
     fn is_zero_dc_earth(&self) -> bool {
         matches!(
             self,
             Self::Declared { view, .. } if view.magnitude_volts == "0" && view.basis == "dc" && view.reference == VoltageReference::Earth
         )
+    }
+
+    fn is_current_zero_dc_earth(&self) -> bool {
+        self.is_current() && self.is_zero_dc_earth()
     }
 
     fn referenced_net(&self) -> Option<Uuid> {
@@ -333,6 +341,10 @@ impl NetVoltage {
             },
             Self::Missing | Self::ConflictingClasses { .. } => None,
         }
+    }
+
+    fn current_referenced_net(&self) -> Option<Uuid> {
+        if self.is_current() { self.referenced_net() } else { None }
     }
 
     fn to_info(&self, net_names_by_id: &BTreeMap<Uuid, String>) -> Option<VoltageInfo> {
@@ -473,10 +485,16 @@ impl Project {
         }
 
         // Step 1: Identify declared voltage reference nets strictly from rule voltages, never from names.
+        // Preserve stale declarations for display, but track current references separately so
+        // needs_review evidence cannot suppress a rail or drop connected loads.
         let mut referenced_by_id = BTreeMap::<Uuid, BTreeSet<String>>::new();
+        let mut current_referenced_by_id = BTreeSet::<Uuid>::new();
         for net in nets.iter().filter(|net| net.wired_or_named) {
             if let Some(ref_id) = net.voltage.referenced_net() {
                 referenced_by_id.entry(ref_id).or_default().insert(net.rail_key.clone());
+            }
+            if let Some(ref_id) = net.voltage.current_referenced_net() {
+                current_referenced_by_id.insert(ref_id);
             }
         }
         let mut unresolved = Vec::<UnresolvedItem>::new();
@@ -550,7 +568,10 @@ impl Project {
                     detail: format!("{} has {issue} working voltage declarations ({scope}: {}).", net.name, names.join(", ")),
                 });
             }
-            if reference_net_indices.get(&net.index) == Some(&ReferenceReason::Both)
+            let current_zero_earth = net.voltage.is_current_zero_dc_earth();
+            let current_ref_target = net.net_id.is_some_and(|id| current_referenced_by_id.contains(&id));
+            if current_zero_earth
+                && current_ref_target
                 && !net.pins.iter().any(|p| p.electrical_type == ElectricalType::PowerOut || p.supply_range.is_some())
             {
                 continue;
@@ -570,6 +591,21 @@ impl Project {
                     reasons: vec![],
                     detail: format!("{} has voltage intent but no declared power terminal; not a supply rail.", net.name),
                 });
+                if !reference_net_indices.contains_key(&net.index)
+                    && let NetVoltage::Declared { view, .. } = &net.voltage
+                    && view.review != "current"
+                {
+                    unresolved.push(UnresolvedItem {
+                        kind: UnresolvedKind::RuleVoltageNeedsReview,
+                        rail: Some(net.rail_key.clone()),
+                        rail_name: Some(net.name.clone()),
+                        component: None,
+                        reference: None,
+                        terminal: None,
+                        reasons: view.reasons.clone(),
+                        detail: format!("Net {} working voltage rule requires review ({}).", net.name, view.reasons.join(", ")),
+                    });
+                }
             }
         }
 
