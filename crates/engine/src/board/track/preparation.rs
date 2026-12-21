@@ -127,8 +127,6 @@ fn through_vias_only(command: &str) -> Option<&'static str> {
     Some(match command {
         super::pair_route::ROUTE_PAIR => "Differential pair routing",
         super::bundle_route::ROUTE_BUNDLE => "Group routing",
-        fanout::FANOUT_PADS => "Fan-out",
-        ESCAPE_PADS => "Signal escape",
         super::tune::TUNE_TRACK_LENGTH | super::tune_pair::TUNE_PAIR_LENGTH => "Length tuning",
         crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE => "Routing along a guide",
         _ => return None,
