@@ -255,9 +255,11 @@ Internally connected pads share a net when their group has one accepted net
 assignment. That proof extends to unassigned pads, including pads reached
 through overlapping jumper groups. The ratsnest uses the internal connection
 while the physical copper islands retain their separate geometry. Geometry
-checks and fabrication use the same net proof. A group with conflicting
-assignments or no accepted net requires resolution before those checks and
-outputs can proceed.
+checks and fabrication use the same net proof. Design checks report each
+connected jumper group whose pads span distinct intended nets as a structured
+`jumper_nets` finding (using the accepted baseline when present, or project
+connectivity otherwise), while routing/clearance, zone fill, and fabrication
+still require one accepted net per connected group before proceeding.
 
 Rule areas belong to the footprint and resolve their local polygons and
 copper selectors after placement. Footprint rule areas with a pour

@@ -188,6 +188,7 @@ fn paint(ui: &mut Ui, board: BoardView<'_>, camera: &mut Camera, state: &mut Boa
         &Default::default(),
         None,
         None,
+        false,
     )
     .error
     .map(|(_, message)| message)

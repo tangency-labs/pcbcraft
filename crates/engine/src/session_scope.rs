@@ -1,9 +1,9 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_JUNCTION,
-    INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard,
-    clipboard_text, command, design_rules, erc,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, EXPORT_TEST_POINTS,
+    INSPECT_JUNCTION, INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation,
+    board, clipboard, clipboard_text, command, design_rules, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -63,8 +63,8 @@ impl Session {
 /// returns data without setting a system clipboard. Export/publication preparation does
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Running ERC replaces only
-/// the session's runtime report. Sheet split and wire
-/// cleanup previews cache no proposal, junction inspection previews a detach on a disposable
+/// the session's runtime report. Sheet split, wire cleanup previews, and differential pair
+/// suggestions cache no proposal. Junction inspection previews a detach on a disposable
 /// candidate, and zone fill inspection starts no pour. The symbol
 /// overlap check only measures drawings in the open snapshot, and sheet inspection only reads
 /// one sheet of it. The fabrication connectivity check only reads the package it is given.
@@ -88,6 +88,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::clipboard::COPY
             | sheets::page::LIST_TEMPLATES
             | crate::decoupling::INSPECT
+            | crate::erc::voltage_rating::INSPECT
             | crate::review_comments::LIST
             | parameters::LIST
             | parameters::RESOLVE
@@ -109,17 +110,20 @@ pub fn is_read_command(id: &str) -> bool {
             | board::impedance::CALCULATE_IMPEDANCE
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::preroute::PREROUTE_CHECK
             | board::census::CENSUS
             | board::circular_guide::INSPECT_GUIDES
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
             | board::matching_objects::FIND_MATCHING
+            | board::bus_selection::RESOLVE_BUS
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::mass::BOARD_MASS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
@@ -134,6 +138,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::height::CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
+            | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -145,11 +150,14 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
+            | crate::EXPORT_VARIANT_MATRIX
             | crate::CHECK_BOM
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | design_rules::INSPECT
             | design_rules::KINDS
+            | crate::rule_set::EXPORT
+            | crate::rule_set::PREVIEW
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
@@ -161,6 +169,7 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET
             | nets::INSPECT_APPEARANCE
+            | nets::PROPOSE_PAIRS
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
             | board::matching_groups::INSPECT
@@ -173,12 +182,14 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_ADOPTION
             | sources::WHERE_USED
             | sources::RESOLVE_PART
+            | sources::PART_PIN_MAP
             | sources::REVIEW_PACKAGE_MAP
             | sources::READ_SYMBOL
             | sources::PARSE_QUANTITY
             | sources::COMPARE_PARTS
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
+            | sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | sources::PREVIEW_FOOTPRINT_REVISION

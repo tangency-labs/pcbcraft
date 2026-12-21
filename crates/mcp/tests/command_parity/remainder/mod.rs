@@ -122,6 +122,7 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [V
         "schematic.draw_wire" => Some("wire_changes"),
         "schematic.place_part" => Some("placed_part"),
         "pcb.add_zone" => Some("zone_id"),
+        "pcb.apply_update" => Some("board_update_result"),
         _ => None,
     };
     if let Some(field) = report {
@@ -130,6 +131,8 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [V
         for reply in [&mut a, &mut b] {
             if field == "zone_id" {
                 assert_eq!(reply[field], reply["project"]["boards"][0]["zones"][0]["id"]);
+            } else if field == "board_update_result" {
+                assert_eq!(reply[field], json!({"complete":true,"remaining_changes":0}));
             }
             reply.as_object_mut().unwrap().remove(field);
         }

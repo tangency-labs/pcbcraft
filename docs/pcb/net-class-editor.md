@@ -17,6 +17,12 @@ class authors that value. Inputs accept the shared length syntax, including expl
 the selected display unit rounds the text. **Save class** creates or updates one
 stable class identity in one undoable transaction.
 
+Routing, zone refill, clearance queries and DRC honor
+[class-to-class copper spacing](../formats/net-classes.md#class-to-class-clearance)
+set with `clearance_to`. A 6 mm minimum between A and B works in both directions
+without raising A-to-A or B-to-B spacing. Stricter applicable limits still win.
+After changing or undoing a rule, refill the zones to update their copper.
+
 **Zone connections** sets how pads of the class's nets join zones of their net:
 **Pad connection** (Thermal, Solid or None), **Thermal relief gap** and **Thermal
 spoke width**. As with dimensions, check a row to give the class an opinion; an
@@ -131,6 +137,21 @@ previous relationship. The [MCP commands](../automation/board-commands.md#differ
 validation and history. This records intent only: no pair classes, suffix
 inference, split/merge repair or differential routing are applied. MCP can route
 a saved pair's tracks with [`pcb.route_pair`](route-planning.md#differential-pairs).
+
+Choose **Review pair suggestions… → Build review list** to inspect current
+names without creating pairs or persistent net IDs. The defaults match `_P`/`_N`,
+`+`/`-` and `_DP`/`_DN` exactly, including case. **Use custom suffixes** replaces
+those defaults with one literal positive/negative suffix pair (1–32 Unicode
+code points, trimmed, control-free, non-overlapping). Local labels and ports
+match within the same sheet occurrence; global names can match across sheets,
+and identical spellings on the same hierarchical nets count as one match. Each
+result shows the exact labels to select in the pair form, even when a different
+spelling matched the suffix. The list shows proposed polarity and explains
+skipped nets, such as a missing partner, ambiguous name, or an existing pair.
+The review builds incrementally in the background, stays cancellable via **Back
+to pairs**, and is discarded when the project revision changes. To keep a
+suggestion, return to the pair form and create it explicitly; there is no bulk
+Apply action.
 
 ## Matching groups
 
