@@ -61,9 +61,10 @@ part at board rotation 90 is written at 270, and one at 45 is written at 315.
 | `.ROUTE_KEEPOUT`, `.VIA_KEEPOUT`, `.PLACE_KEEPOUT` | One per footprint rule area that forbids tracks, vias or footprints. Route keepouts name `TOP`, `BOTTOM`, `BOTH`, `INNER` or `ALL`; placement keepouts name the side and a height of 0, which excludes every part |
 | `.PLACEMENT` | Each placed part with a recorded height: geometry name, part number and reference, then X, Y, mounting offset, rotation, `TOP` or `BOTTOM`, and `PLACED` |
 
-Curved Board Outline drawings are refused; IDF arcs are not written yet. Closed
-Board Outline drawings that cross or touch are refused too, because their nesting
-is ambiguous.
+Curved Board Outline drawings are refused; IDF arcs are not written yet. A closed
+Board Outline drawing that crosses or touches itself is refused, because it has
+no inside to describe. Closed Board Outline drawings that cross or touch each
+other are refused too, because their nesting is ambiguous.
 
 ## Library file
 

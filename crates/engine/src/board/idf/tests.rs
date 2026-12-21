@@ -447,3 +447,39 @@ fn a_placement_without_a_definition_is_listed() {
     assert_eq!(listed[0]["reference"], json!(&*legacy.reference));
     assert_eq!(listed[0]["footprint"], json!(legacy.id));
 }
+
+/// A closed contour that crosses or touches itself has no inside to describe, so the export is
+/// refused even when it is the only Board Outline drawing and nothing else can meet it.
+#[test]
+fn a_self_crossing_outline_is_refused() {
+    let bow_tie = [(0, 0), (40, 30), (40, 0), (0, 20)];
+    let lopsided_bow_tie = [(0, 0), (40, 30), (40, 0), (0, 30)];
+    let corner_on_an_edge = [(0, 0), (40, 0), (40, 30), (20, 0), (0, 30)];
+    for corners in [&bow_tie[..], &lopsided_bow_tie[..], &corner_on_an_edge[..]] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        finished_thickness(&mut s);
+        let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let points: Vec<Value> = corners.iter().map(|(x, y)| json!({"x_nm":x*MM,"y_nm":y*MM})).collect();
+        apply(&mut s, ADD_DRAWING, json!({"layer":layer,"points":points,"closed":true}));
+        let error = s.execute(EXPORT_IDF, &json!({})).unwrap_err();
+        assert!(error.to_string().contains("crosses or touches itself"), "{corners:?}: {error}");
+    }
+}
+
+/// Arc edges cannot bring a self-crossing contour past the check: any curved Board Outline
+/// drawing is refused before the contours are read.
+#[test]
+fn a_curved_self_crossing_outline_is_refused() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    finished_thickness(&mut s);
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points: Vec<Value> = [(0, 0), (40, 30), (40, 0), (0, 20)].iter().map(|(x, y)| json!({"x_nm":x*MM,"y_nm":y*MM})).collect();
+    let arcs = json!([{"edge":1,"center":{"x_nm":40*MM,"y_nm":15*MM},"direction":"clockwise"}]);
+    apply(&mut s, ADD_DRAWING, json!({"layer":layer,"points":points,"arcs":arcs,"closed":true}));
+    let error = s.execute(EXPORT_IDF, &json!({})).unwrap_err();
+    assert!(error.to_string().contains("curved"), "{error}");
+}

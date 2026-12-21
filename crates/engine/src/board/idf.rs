@@ -110,6 +110,27 @@ fn contours_meet(a: &[Point], b: &[Point]) -> bool {
     a.iter().any(|&(p, q)| b.iter().any(|&(r, s)| super::drc::courtyard::segments_meet(p, q, r, s)))
 }
 
+/// Whether a closed contour is a simple polygon: it encloses an area, no edge has zero length or
+/// folds back onto the edge before it, and edges that are not neighbours never cross, touch or
+/// overlap. `ring` must not repeat its first point.
+fn is_simple(ring: &[Point]) -> bool {
+    let n = ring.len();
+    if n < 3 || doubled_area(ring) == 0 {
+        return false;
+    }
+    let wide = |point: Point| (i128::from(point.x_nm), i128::from(point.y_nm));
+    (0..n).all(|i| {
+        let (a, b, c) = (ring[i], ring[(i + 1) % n], ring[(i + 2) % n]);
+        let ((ax, ay), (bx, by), (cx, cy)) = (wide(a), wide(b), wide(c));
+        let (ux, uy, vx, vy) = (ax - bx, ay - by, cx - bx, cy - by);
+        // Neighbours share the corner `b`; they overlap when `c` lies back along the edge to `a`.
+        let folds_back = ux * vy == uy * vx && ux * vx + uy * vy > 0;
+        // The last edge is a neighbour of the first.
+        let apart = (i + 2..n).filter(|j| i != 0 || *j != n - 1);
+        a != b && !folds_back && apart.into_iter().all(|j| !super::drc::courtyard::segments_meet(a, b, ring[j], ring[(j + 1) % n]))
+    })
+}
+
 /// Append one loop's point records under `label`, wound counterclockwise (Y up) when `ccw`
 /// and clockwise otherwise, with straight edges and its first point repeated at the end.
 /// `points` are already in the written frame and must not repeat their first point.
@@ -187,7 +208,8 @@ impl BoardView<'_> {
     ///
     /// The output depends only on the board, so the same board gives the same bytes. Fails
     /// without a board setup, a known thickness or a closed Board Outline, for curved outline
-    /// drawings, and when closed outline drawings meet. Everything else the files leave out is reported in the findings.
+    /// drawings, when a closed outline drawing crosses or touches itself, and when closed outline
+    /// drawings meet. Everything else the files leave out is reported in the findings.
     pub fn idf(self) -> Result<Export, String> {
         let project = self.project();
         let setup = self.setup().ok_or("Initialize the board setup before exporting IDF.")?;
@@ -206,6 +228,10 @@ impl BoardView<'_> {
         let closed: Vec<Vec<Point>> =
             profile.iter().filter(|drawing| drawing.closed && drawing.points.len() >= 3).map(|drawing| open_ring(drawing.points.clone())).collect();
         left_out(&mut findings, "open_outline", profile.len() - closed.len(), "open Board Outline paths");
+        // A contour that meets itself has no inside, so neither its winding nor its nesting holds.
+        if !closed.iter().all(|ring| is_simple(ring)) {
+            return Err("A closed Board Outline drawing crosses or touches itself; redraw it as a simple closed shape before exporting IDF.".into());
+        }
         let outer = closed
             .iter()
             .enumerate()
