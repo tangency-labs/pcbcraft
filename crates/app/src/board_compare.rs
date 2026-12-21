@@ -324,10 +324,9 @@ impl State {
         self.compared = Some(wanted);
         let (send, receive) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
-        let upgrade = files.design_upgrade();
+        let original = files.design_upgrade();
         match std::thread::Builder::new().name("design-compare".into()).spawn(move || {
-            let original = upgrade.and_then(|(disk, opened)| diff::design::SavedDesign::before_upgrade(&disk, &opened));
-            let _ = send.send(Review::build(&current, saved.as_deref(), target, original.as_ref()));
+            let _ = send.send(Review::build(&current, saved.as_deref(), target, original.as_deref()));
             ctx.request_repaint();
         }) {
             Ok(_) => self.reviewing = Some(receive),
@@ -743,8 +742,11 @@ fn layer_name(board: BoardView<'_>, id: &str) -> Option<String> {
 }
 
 impl PcbApp {
-    /// Open the comparison card of a board view and read `path`, or the copy the person picks.
-    /// Refused without a board in that view, during a project operation or behind a dialog.
+    /// Open the comparison card of a board view. A first call with `path: None` opens the card
+    /// without starting a picker so a comparison source can be chosen; subsequent no-path calls
+    /// open the copy picker unless Outstanding is selected, and an explicit `path` switches to
+    /// board revision comparison and reads that copy. Refused without a board in that view,
+    /// during a project operation or behind a dialog.
     pub(super) fn compare_board(&mut self, ctx: &egui::Context, id: ViewId, path: Option<PathBuf>) -> Result<(), String> {
         if self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return Err("Finish the current project operation before comparing boards.".into());

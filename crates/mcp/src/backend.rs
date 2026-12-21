@@ -258,7 +258,9 @@ const DEFAULT_VERSIONS: u64 = 50;
 /// when the host supplies [`ReadCopy`].
 pub const COMPARE_BOARD: &str = "file.compare_board";
 
-/// Compare the accepted board input with a saved schematic and embedded footprints.
+/// The `file.` command that compares the accepted board input with outstanding Update PCB
+/// changes or a saved schematic and embedded footprints when the host configures
+/// [`ReadCopy::with_saved_design`].
 pub const COMPARE_DESIGN: &str = "file.compare_design";
 
 /// The longest file command path accepted, in characters, as the live editor's path schema.
@@ -565,12 +567,16 @@ pub struct ReadCopy {
 type CopyReader = dyn Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send;
 
 impl ReadCopy {
-    /// Wrap the host's reader. Nothing is read until an edit-scope session runs a comparison.
+    /// Wrap the host's prepared-copy reader for `file.compare_board`. Nothing is read until an
+    /// edit-scope session runs a comparison. Call [`Self::with_saved_design`] to also offer
+    /// `file.compare_design` with an unprepared saved-copy reader.
     pub fn new(read: impl Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static) -> Self {
         Self { board: Box::new(read), design: None, original: None }
     }
 
-    /// Use saved addresses on both sides when the editor migrates library addresses.
+    /// Enable `file.compare_design` with an unprepared saved-copy reader that preserves saved
+    /// library addresses before editor migration, together with the open board's pre-upgrade
+    /// accepted pins when opening migrated them.
     pub fn with_saved_design(
         mut self,
         original: Option<diff::design::SavedDesign>,
@@ -579,6 +585,11 @@ impl ReadCopy {
         self.original = original;
         self.design = Some(Box::new(read));
         self
+    }
+
+    /// Whether the host installed an unprepared saved-copy reader for `file.compare_design`.
+    fn supports_saved_design(&self) -> bool {
+        self.design.is_some()
     }
 }
 
@@ -670,7 +681,13 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
     }
     let path = absolute_path(fields)?;
     if command == COMPARE_DESIGN {
-        let before = read.design.as_ref().unwrap_or(&read.board)(&path)?;
+        let Some(read_design) = read.design.as_ref() else {
+            return Err(Failure::new(
+                ErrorCode::Unavailable,
+                "Saved-design comparison requires a host reader that preserves saved library addresses.",
+            ));
+        };
+        let before = read_design(&path)?;
         let report = diff::design::compare_saved(&after, &before, target, read.original.as_ref())
             .map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         return Ok(json!({"source":"saved", "path": path.display().to_string(), "revision": session.revision(), "comparison": report}));
@@ -709,14 +726,24 @@ fn compare_design_reads_selected_copy_without_changing_the_session() {
     let selected = setup.snapshot().unwrap();
     let path = std::env::current_dir().unwrap().join("selected.pc");
     let request = json!({"command":COMPARE_DESIGN,"params":{"path":path}});
-    let mut restricted =
-        Headless::with_scope(SessionScope::ReadOnly, Some(board.clone())).with_read_copy(ReadCopy::new(|_| panic!("unexpected read")));
+    // A host with only the prepared board-copy reader must not advertise or silently fall back for saved design comparison.
+    let mut board_only = Headless::with_project(board.clone()).with_read_copy(ReadCopy::new(|_| panic!("unexpected prepared board read")));
+    assert!(board_only.described_commands().iter().any(|entry| entry["id"] == COMPARE_BOARD));
+    assert!(!board_only.described_commands().iter().any(|entry| entry["id"] == COMPARE_DESIGN));
+    assert!(!board_only.describe().contains(COMPARE_DESIGN));
+    assert!(board_only.execute(request.clone()).is_err());
+
+    let mut restricted = Headless::with_scope(SessionScope::ReadOnly, Some(board.clone()))
+        .with_read_copy(ReadCopy::new(|_| panic!("unexpected read")).with_saved_design(None, |_| panic!("unexpected read")));
     assert_eq!(restricted.execute(request.clone()).unwrap_err(), Failure::from(CommandError::OutOfScope { command: COMPARE_DESIGN }));
-    let mut host = Headless::with_project(board).with_read_copy(ReadCopy::new(move |input| {
-        assert_eq!(input, path);
-        Ok(selected.clone())
-    }));
+    let mut host = Headless::with_project(board).with_read_copy(
+        ReadCopy::new(|_| panic!("saved design comparison must not fall back to board reader")).with_saved_design(None, move |input| {
+            assert_eq!(input, path);
+            Ok(selected.clone())
+        }),
+    );
     assert!(host.described_commands().iter().any(|entry| entry["id"] == COMPARE_DESIGN));
+    assert!(host.describe().contains(COMPARE_DESIGN));
     let revision = host.session.revision();
     assert!(host.execute(json!({"command":COMPARE_DESIGN,"params":{"path":"relative"}})).is_err());
     let (result, _) = host.execute(request).unwrap();
@@ -807,7 +834,8 @@ impl Headless {
         self
     }
 
-    /// Offer both file comparisons through the host's project reader in edit scope only.
+    /// Offer `file.compare_board`, and `file.compare_design` when configured via
+    /// [`ReadCopy::with_saved_design`], through the host's project reader in edit scope only.
     pub fn with_read_copy(mut self, read: ReadCopy) -> Self {
         self.read_copy = Some(read);
         self
@@ -838,10 +866,13 @@ impl Headless {
                 let versions = self.versions.as_ref()?;
                 Some(pinned(RESTORE_VERSION).and_then(|()| restore_version(&mut self.session, versions, params)))
             }
-            COMPARE_BOARD | COMPARE_DESIGN => {
+            COMPARE_BOARD => {
                 let read = self.read_copy.as_ref()?;
-                let command = if request["command"] == COMPARE_BOARD { COMPARE_BOARD } else { COMPARE_DESIGN };
-                Some(pinned(command).and_then(|()| compare_copy(command, &self.session, read, params)))
+                Some(pinned(COMPARE_BOARD).and_then(|()| compare_copy(COMPARE_BOARD, &self.session, read, params)))
+            }
+            COMPARE_DESIGN => {
+                let read = self.read_copy.as_ref().filter(|read| read.supports_saved_design())?;
+                Some(pinned(COMPARE_DESIGN).and_then(|()| compare_copy(COMPARE_DESIGN, &self.session, read, params)))
             }
             _ => None,
         }
@@ -854,7 +885,7 @@ impl Headless {
         commands.extend(self.save_as.is_some().then(save_as_descriptor));
         commands.extend(self.versions.is_some().then(version_descriptors).into_iter().flatten());
         commands.extend(self.read_copy.is_some().then(compare_board_descriptor));
-        commands.extend(self.read_copy.is_some().then(compare_design_descriptor));
+        commands.extend(self.read_copy.as_ref().is_some_and(ReadCopy::supports_saved_design).then(compare_design_descriptor));
         commands
     }
 
@@ -958,8 +989,11 @@ impl Backend for Headless {
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
         let versions =
             if self.versions.is_some() { "; file.versions and file.restore_version read the project's Git history in edit scope" } else { "" };
-        let compare =
-            if self.read_copy.is_some() { "; file.compare_board and file.compare_design read another saved copy in edit scope" } else { "" };
+        let compare = match self.read_copy.as_ref() {
+            Some(read) if read.supports_saved_design() => "; file.compare_board and file.compare_design read another saved copy in edit scope",
+            Some(_) => "; file.compare_board reads another saved copy in edit scope",
+            None => "",
+        };
         let duplicates = self
             .session
             .project()

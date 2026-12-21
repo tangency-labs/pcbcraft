@@ -123,6 +123,9 @@ pub(super) struct ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) template_directory: Option<std::path::PathBuf>,
     saved: Option<Saved>,
+    /// Pre-upgrade accepted footprint pins from an opening library migration, retained across
+    /// ordinary saves until the project is replaced or a later board acceptance changes the baseline.
+    design_upgrade: Option<Arc<pcbcraft_engine::board::diff::design::SavedDesign>>,
     /// Clean initial content of a bundled example that has no user-selected location.
     example_baseline: Option<Arc<Project>>,
     job: Option<Job>,
@@ -306,6 +309,7 @@ impl ProjectFiles {
             return false;
         }
         self.saved = None;
+        self.design_upgrade = None;
         self.example_baseline = None;
         true
     }
@@ -472,15 +476,17 @@ impl ProjectFiles {
         })
     }
 
-    /// Give Compare the original pin addresses and the exact opening upgrade they belong to.
-    pub(super) fn design_upgrade(&self) -> Option<(Arc<Project>, Arc<Project>)> {
-        let saved = self.saved.as_ref().filter(|saved| saved.upgrades.libraries)?;
-        Some((saved.snapshot.clone(), saved.opened.clone()?))
+    /// Give Compare the original accepted footprint pins captured before an opening library
+    /// migration, if any. Retained across ordinary saves; [`pcbcraft_engine::board::diff::design::SavedDesign`]
+    /// checks live baseline identity so a later board acceptance stops using these pins.
+    pub(super) fn design_upgrade(&self) -> Option<Arc<pcbcraft_engine::board::diff::design::SavedDesign>> {
+        self.design_upgrade.clone()
     }
 
     /// Release the closed project's save baseline and location, retaining recent files and job IDs.
     pub(super) fn release_project(&mut self) {
         self.saved = None;
+        self.design_upgrade = None;
         self.example_baseline = None;
     }
 
@@ -948,6 +954,17 @@ impl ProjectFiles {
                 finished.duplicate_references = session.project().map(Project::duplicate_references).unwrap_or_default();
                 saved.opened = session.snapshot().filter(|installed| !Arc::ptr_eq(installed, &saved.snapshot));
                 self.example_baseline = None;
+                self.design_upgrade = saved
+                    .upgrades
+                    .libraries
+                    .then(|| {
+                        saved
+                            .opened
+                            .as_deref()
+                            .and_then(|opened| pcbcraft_engine::board::diff::design::SavedDesign::before_upgrade(&saved.snapshot, opened))
+                            .map(Arc::new)
+                    })
+                    .flatten();
                 self.saved = Some(saved);
                 Some(Update::Opened)
             }

@@ -502,3 +502,118 @@ fn the_card_names_the_copy_by_its_folder_and_file() {
     assert_eq!(short_path(&copy), Path::new("monday").join("board.pc").display().to_string());
     assert_eq!(short_path(Path::new("board.pc")), "board.pc");
 }
+
+/// Ordinary desktop saves must retain pre-upgrade accepted footprint pins until a later board
+/// acceptance replaces the live baseline.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saved_design_retains_original_accepted_pins_across_desktop_save() {
+    use pcbcraft_engine::{
+        ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL,
+        board::update::commands::{APPLY_UPDATE, PREVIEW_UPDATE},
+        library::sources,
+    };
+    let mut base = Session::default();
+    base.apply("project.new", &json!({"create_board":true})).unwrap();
+    let symbol = base.libraries().symbol("starter", "led", 2).unwrap();
+    let digest = sources::symbol_digest(&symbol).unwrap();
+    base.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
+            "x_nm":0,"y_nm":0,"expected_revision":base.revision()}),
+    )
+    .unwrap();
+    let id = base.project().unwrap().components().next().unwrap().id();
+    base.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({"component":id,"library":"starter","definition":"led-0402","definition_revision":4,
+            "mapping":{"1":"2","2":"1"},"expected_revision":base.revision()}),
+    )
+    .unwrap();
+    base.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":id,"x_nm":0,"y_nm":0,"expected_revision":base.revision()})).unwrap();
+    base.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":base.revision()})).unwrap();
+    let original = base.snapshot().unwrap();
+
+    // Build a saved copy with altered content at the original `starter:led-0402 v4` pin.
+    let key = ("starter".to_owned(), "led-0402".to_owned(), 4);
+    let mut drifted = (*original).clone();
+    let mut modified = (**original.board.definitions.get(&key).unwrap()).clone();
+    modified.pads[0].width_nm += 100_000;
+    Arc::make_mut(&mut drifted.board).definitions.insert(key, Arc::new(modified));
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(folder.path()).unwrap();
+    let legacy = root.join("legacy.pc");
+    let changed = root.join("changed.pc");
+    std::fs::write(&legacy, pcbcraft_engine::persistence::encode_packed(original).unwrap()).unwrap();
+    std::fs::write(&changed, pcbcraft_engine::persistence::encode_packed(Arc::new(drifted)).unwrap()).unwrap();
+
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    h.state_mut().automation.observing = true;
+    let ctx = h.ctx.clone();
+    let finish_file = |h: &mut App| {
+        for _ in 0..500 {
+            h.run_steps(1);
+            if !h.state().files.busy() {
+                h.run_steps(2);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("file worker did not finish");
+    };
+
+    let revision = h.state().session.revision();
+    h.state_mut().files.open_path(legacy, revision, &ctx).unwrap();
+    finish_file(&mut h);
+    assert!(h.state().files.design_upgrade().is_some(), "opening migrated legacy pins");
+    {
+        let app = h.state_mut();
+        app.views.active.switch(crate::editor_view::Workspace::Board, &app.session);
+    }
+    h.run();
+
+    // Perform an ordinary desktop Save; `self.saved` is replaced without a new board acceptance.
+    h.state_mut().save_project_file(None, &ctx);
+    finish_file(&mut h);
+    assert!(!h.state().files.dirty(&h.state().session));
+    assert!(h.state().files.design_upgrade().is_some(), "ordinary save must retain pre-upgrade pins");
+
+    // Rebuilding a Saved schematic comparison after Save still checks the original `starter` pin.
+    let view = h.state().views.active.id();
+    h.state_mut().compare_board(&ctx, view, None).unwrap();
+    click(&mut h, "board_compare:source");
+    click(&mut h, "board_compare:source:saved");
+    h.state_mut().views.active.board.compare.read(&ctx, Some(changed), None).unwrap();
+    let after_save = settle(&mut h);
+    assert_eq!(after_save["comparison"]["counts"]["Footprint definitions"], 1, "{after_save}");
+    let rows = h.state().views.active.board.compare.review.as_ref().unwrap().category_rows("Footprint definitions");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "starter:led-0402 v4", "{rows:?}");
+    assert!(rows[0].1.contains("\"different_content\""), "{rows:?}");
+
+    // A subsequent board acceptance publishes a new baseline and retires the opening pin override.
+    {
+        let session = &mut h.state_mut().session;
+        let rev = session.revision();
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":20_000_000,"y_nm":0,"expected_revision":rev})).unwrap();
+        let added = *session.project().unwrap().components.keys().next_back().unwrap();
+        let rev = session.revision();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":added,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"expected_revision":rev}),
+            )
+            .unwrap();
+        let rev = session.revision();
+        let preview = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":rev})).unwrap();
+        let token = preview["board_update_preview"]["plan_token"].clone();
+        let rev = session.revision();
+        session.apply(APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":rev})).unwrap();
+    }
+    let after_accept = settle(&mut h);
+    assert!(after_accept["comparison"]["counts"]["Footprint definitions"].as_u64().unwrap() >= 1, "{after_accept}");
+    let rows = h.state().views.active.board.compare.review.as_ref().unwrap().category_rows("Footprint definitions");
+    assert!(rows.iter().all(|(label, _)| !label.starts_with("starter:")), "{rows:?}");
+}

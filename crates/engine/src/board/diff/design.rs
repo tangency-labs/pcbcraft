@@ -174,6 +174,7 @@ pub fn outstanding(project: &Project, board: BoardTarget) -> Result<Outstanding,
 
 /// The accepted addresses on disk before an editor upgrade, tied to the exact upgraded
 /// baseline. Keep only the historical input and pins, not another whole project.
+#[derive(Debug)]
 pub struct SavedDesign {
     opened: Arc<Baseline>,
     original: Arc<Baseline>,

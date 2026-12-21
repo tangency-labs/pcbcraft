@@ -5,26 +5,34 @@ use pcbcraft_engine::board::{
     update::{Blocker, NetState, TerminalKey},
 };
 
+/// Which comparison source the Compare card displays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Source {
+    /// Object-level board diff against an earlier saved copy.
     #[default]
     Board,
+    /// Pending Update PCB reconciliation changes for the open project.
     Outstanding,
+    /// Accepted board baseline compared against a selected saved schematic copy.
     Saved,
 }
 
 impl Source {
+    /// Available sources in UI order with their stable inspection key and menu label.
     pub(super) const ALL: [(Self, &'static str, &'static str); 3] = [
         (Self::Board, "board", "Board revision"),
         (Self::Outstanding, "outstanding", "Outstanding schematic changes"),
         (Self::Saved, "saved", "Saved schematic"),
     ];
 
+    /// Stable key reported for this source in `inspect_editor` output.
     pub(super) fn key(self) -> &'static str {
         Self::ALL.into_iter().find(|(source, ..)| *source == self).map_or("board", |(_, key, _)| key)
     }
 }
 
+/// One displayed section of a schematic comparison review, holding the full count alongside a
+/// bounded prefix of `(label, detail)` rows.
 #[derive(Debug)]
 struct Category {
     title: &'static str,
@@ -32,6 +40,8 @@ struct Category {
     rows: Vec<(String, String)>,
 }
 
+/// Off-thread schematic comparison report rendered inside the Compare card, keeping limitations,
+/// categorized change rows, and the currently selected row.
 #[derive(Debug)]
 pub(super) struct Review {
     limits: Vec<&'static str>,
@@ -44,6 +54,9 @@ fn category<T>(title: &'static str, total: usize, rows: &[T], render: impl Fn(&T
     Category { title, total, rows: rows.iter().take(64).map(render).collect() }
 }
 
+/// Format an added, removed, or edited part row as `(summary_label, multiline_details)`,
+/// including before/after states, typed quantity text, terminals, package mapping, and
+/// unconnected pads when present.
 fn part(row: &PartChange) -> (String, String) {
     let mut text = String::new();
     for (label, state) in [("Before", &row.before), ("After", &row.after)] {
@@ -84,26 +97,44 @@ fn part(row: &PartChange) -> (String, String) {
     (format!("Part {} · {kind}", row.id), text)
 }
 
+/// Format an unresolved part row using its component number and [`part`] details.
 fn unresolved(row: &PartChange) -> (String, String) {
     (format!("Part {}", row.id), part(row).1)
 }
 
+/// Format up to 16 logical terminals alongside the total terminal count.
 fn terminals(pins: &[TerminalKey]) -> String {
     let shown = pins.iter().take(16).map(|pin| format!("{}:{}", pin.component, pin.terminal)).collect::<Vec<_>>();
     format!("Showing {} of {} terminals: {}", shown.len(), pins.len(), shown.join(", "))
 }
 
+/// Format a net change row using its display name (falling back to joined net names) and
+/// terminal summary.
 fn net(row: &NetState) -> (String, String) {
     let name = row.display_name.clone().unwrap_or_else(|| row.names.join(", "));
     (format!("{name} · {} terminals", row.terminals.len()), terminals(&row.terminals))
 }
 
+/// Format a saved-comparison logical connection group with its total count and retained pins.
 fn group(row: &design::ConnectionGroup) -> (String, String) {
     let pins = row.terminals.iter().map(|pin| format!("{}:{}", pin.component, pin.terminal)).collect::<Vec<_>>();
     (format!("{} terminals", row.terminal_count), format!("Showing {}: {}", pins.len(), pins.join(", ")))
 }
 
 impl Review {
+    /// Build a read-only schematic review for `board` on a worker thread.
+    ///
+    /// Pass `saved: Some(project)` to run [`design::compare_saved`] against that saved copy, or
+    /// `saved: None` to run [`design::outstanding`] for pending Update PCB changes. When opening
+    /// migrated bundled libraries, `original` supplies the pre-upgrade accepted footprint pins so
+    /// saved comparisons check the exact original pins while that opening baseline remains active
+    /// (ignored for Outstanding or after a subsequent board acceptance).
+    ///
+    /// # Errors
+    ///
+    /// Propagates engine comparison failures such as a missing board, mismatched project or board
+    /// target, missing accepted baseline, library migration failure, or Update PCB reconciliation
+    /// error.
     pub(super) fn build(
         current: &Project,
         saved: Option<&Project>,
@@ -168,11 +199,21 @@ impl Review {
         Ok(Self { limits, categories, selected: None })
     }
 
+    /// Return the retained `(label, detail)` rows of one named category for UI tests.
+    #[cfg(test)]
+    pub(super) fn category_rows(&self, title: &str) -> &[(String, String)] {
+        self.categories.iter().find(|category| category.title == title).map_or(&[], |category| category.rows.as_slice())
+    }
+
+    /// Serialize the review's revision, full category counts, and limitation notices for
+    /// `inspect_editor` output.
     pub(super) fn inspect(&self, revision: u64) -> Value {
         let counts: BTreeMap<_, _> = self.categories.iter().map(|category| (category.title, category.total)).collect();
         json!({"revision":revision,"counts":counts,"limitations":self.limits})
     }
 
+    /// Render limitation notices, the scrollable categorized list (marking truncated categories
+    /// that exceed the 64-row prefix), and the selected row's details.
     pub(super) fn show(&mut self, ui: &mut Ui) {
         for limit in &self.limits {
             ui.add(egui::Label::new(shell::dim(*limit)).wrap());
