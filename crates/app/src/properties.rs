@@ -978,6 +978,9 @@ impl PcbApp {
                         if let Some(error) = self.message.take() {
                             edit.refuse(error);
                             self.dialog = Dialog::EditFields(Box::new(edit));
+                        } else if let Some(view) = self.views.view_mut(edit.source.view()) {
+                            // General edits may have been reverted only in the dialog.
+                            view.schematic.properties.draft = None;
                         }
                     }
                     Err(error) => {
