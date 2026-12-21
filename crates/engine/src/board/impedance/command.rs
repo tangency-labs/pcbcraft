@@ -201,7 +201,7 @@ fn outer(setup: &BoardSetup, side: Side) -> Result<Outer<'_>, CommandError> {
 /// test to circular arc segments.
 pub(super) fn segments_hit_hatched_zone(view: BoardView<'_>, reference_layer: Uuid, tracks: &[&Track], arcs: &[&ArcTrack]) -> bool {
     view.zones().iter().filter(|zone| zone.on_layer(reference_layer) && zone.options.hatch.is_some()).any(|zone| {
-        let Some((zmin_x, zmin_y, zmax_x, zmax_y)) = zone.points.iter().fold(None, |acc, point| {
+        let Some((zmin_x, zmin_y, zmax_x, zmax_y)) = zone.points.iter().fold(None::<(f64, f64, f64, f64)>, |acc, point| {
             let (x, y) = (point.x_nm as f64, point.y_nm as f64);
             Some(match acc {
                 None => (x, y, x, y),
