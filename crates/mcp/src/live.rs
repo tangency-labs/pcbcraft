@@ -1775,7 +1775,7 @@ mod reply_size_tests {
         let (component, at) = {
             let project = editor.0.project().unwrap();
             let symbol = &project.symbols()[0];
-            (format!("component-{}", symbol.component_id()), project.terminal_position(symbol.terminals()[0]).unwrap())
+            (symbol.component_id(), project.terminal_position(symbol.terminals()[0]).unwrap())
         };
         apply(&mut editor.0, pcbcraft_engine::net_labels::ADD, json!({"name":"TP1","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
         let package = editor.0.inspect()["footprint_catalog"]
