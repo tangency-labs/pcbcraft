@@ -662,10 +662,7 @@ fn net_class_edge_clearance_override_is_enforced() {
     assert_eq!(parallel_findings(&s).len(), 1);
 
     let err = propose(&mut s, json!({"nets": [net0.clone(), net1.clone()], "move_net": net0})).unwrap_err().to_string();
-    assert!(
-        err.contains("edge clearance") && err.contains("2650000"),
-        "expected net-class edge-clearance refusal, got: {err}"
-    );
+    assert!(err.contains("edge clearance") && err.contains("2650000"), "expected net-class edge-clearance refusal, got: {err}");
 
     // Without `move_net`, net 1 shifts downward away from the y = 12 mm edge cleanly.
     propose(&mut s, json!({"nets": [net0, net1], "dry_run": false})).unwrap();
@@ -696,11 +693,11 @@ fn canceled_copper_job_aborts_parallel_run_planning() {
     // Also verify `parallel_fix::plan` honors `canceled` directly when invoked with the flag set.
     let target = s.project().unwrap().board_target().unwrap();
     let prep = s.copper_preparation(target).unwrap();
-    let err = plan(&prep.source, &params, &AtomicBool::new(true)).unwrap_err();
-    assert!(
-        matches!(err, CommandError::Unavailable(ref msg) if msg.contains("canceled")),
-        "expected Unavailable cancellation error, got: {err:?}"
-    );
+    let err = match plan(prep.source(), &params, &AtomicBool::new(true)) {
+        Err(err) => err,
+        Ok(_) => panic!("expected Unavailable cancellation error"),
+    };
+    assert!(matches!(err, CommandError::Unavailable(ref msg) if msg.contains("canceled")), "expected Unavailable cancellation error, got: {err:?}");
 }
 
 /// A multi-segment unresolvable run (more than `MAX_CANDIDATE_RUNS` segments of alternating width
@@ -713,12 +710,9 @@ fn multi_segment_unresolvable_run_refuses_within_bounded_trials() {
     // Net 0: 40 consecutive 1 mm segments along y = 14.800 mm with alternating widths so they do
     // not merge into a single uniform-width collinear chain; moving any single 1 mm segment leaves
     // 39 mm > 10 mm of parallel run.
+    let pad = left_pad(&s, 5);
     let mut prev = Point { x_nm: 8 * MM, y_nm: 14_800_000 };
-    apply(
-        &mut s,
-        ADD_TRACKS,
-        json!({"layer": front, "width_nm": WIDTH, "points": [left_pad(&s, 5), Point { x_nm: 8 * MM, y_nm: 5 * MM }, prev]}),
-    );
+    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [pad, Point { x_nm: 8 * MM, y_nm: 5 * MM }, prev]}));
     for i in 0..40_i64 {
         let next = Point { x_nm: (9 + i) * MM, y_nm: 14_800_000 };
         let w = if i % 2 == 0 { WIDTH } else { WIDTH + 2_000 };
@@ -728,16 +722,12 @@ fn multi_segment_unresolvable_run_refuses_within_bounded_trials() {
     // Net 1: straight 40 mm track at y = 15.200 mm.
     route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
     // Two violated gap bands so 32 capped runs * 2 anchors * 2 bands = 128 > MAX_VERIFY_TRIALS (64).
-    set_rules_with_limits(
-        &mut s,
-        100_000,
-        &[limit([None, None], "same", 200, 10), limit([None, None], "same", 300, 15)],
-    );
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 10), limit([None, None], "same", 300, 15)]);
     assert!(!parallel_findings(&s).is_empty());
 
     let net0 = net_target(&s, 0);
     let net1 = net_target(&s, 1);
-    let err = propose(&mut s, json!({"nets": [net0, net1], "move_net": net_target(&s, 0)})).unwrap_err().to_string();
+    let err = propose(&mut s, json!({"nets": [net0.clone(), net1], "move_net": net0})).unwrap_err().to_string();
     assert!(
         err.contains(&format!("{MAX_VERIFY_TRIALS}-trial verification limit")),
         "expected bounded verification trial-limit refusal, got: {err}"
