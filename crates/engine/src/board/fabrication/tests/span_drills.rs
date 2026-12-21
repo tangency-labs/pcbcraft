@@ -20,6 +20,7 @@ fn span_board() -> Session {
         }
         s.apply(crate::ADD_VIA, &params).unwrap();
     }
+    outline(&mut s);
     s
 }
 
