@@ -4306,6 +4306,8 @@ export interface CommandSignatures {
     "board"?: string;
     "expected_revision": number;
     "mode"?: ("shove" | "shove_vias" | "walkaround" | "highlight");
+    "remove_loops"?: boolean;
+    "remove_vias"?: boolean;
     "tracks": Array<{
       "bends"?: Array<{
         "x_nm": number;
