@@ -93,17 +93,8 @@ pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, tit
 pub const BOUNDARY_DIRECTION: Rule = Rule { id: "boundary_direction", title: "Hierarchy boundary direction", evaluate: boundary_direction_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[
-    NO_CONNECT,
-    BUS,
-    HIERARCHY_PAIRING,
-    UNDRIVEN_INPUT,
-    MULTIPLY_DRIVEN,
-    PIN_CONFLICT,
-    VOLTAGE_RATING,
-    CAPACITOR_POLARITY,
-    BOUNDARY_DIRECTION,
-];
+static RULES: &[Rule] =
+    &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, CAPACITOR_POLARITY, BOUNDARY_DIRECTION];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
