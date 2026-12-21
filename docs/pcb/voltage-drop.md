@@ -153,8 +153,11 @@ never silent:
   shift bounded by the overlap length; width-only overlaps on arcs are
   `unsupported` as ambiguous.
 - **Track ends inside a pad or via** join the land at the track's own end,
-  wherever inside the land it lies; the land's copper is ideal. The same copper
-  connectivity, without resistances, backs [route length](route-length.md).
+  wherever inside the land it lies; the land's copper is ideal and shorts track
+  pieces drawn wholly inside it. An end just outside the land counts as inside
+  when the track's copper around it reaches the land. The same copper connectivity, without
+  resistances, backs [route length](route-length.md), which counts those
+  pieces as drawn track length.
 - **Pad and pin barrels are not modeled**; vias are.
 - **Recesses are not removed from routed copper in the model.** It can return a
   drop for an intact modeled track even where machining would cut the actual

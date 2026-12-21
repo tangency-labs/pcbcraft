@@ -44,7 +44,7 @@ const MAX_STUB_OBJECTS: usize = 32;
 /// The stated measurement conventions, repeated in every report.
 fn conventions() -> Value {
     json!({
-        "pad_entry": "a track or arc ending inside a pad or via is measured from its own end; the pad centre and copper inside the land are not counted",
+        "pad_entry": "a track or arc ending inside a pad or via is measured from its own end; the pad centre and the land's own copper are not counted, while track pieces drawn wholly inside the land on the way to the route's end are",
         "arcs": "arc tracks count their swept centerline length",
         "junctions": "tracks split where another track meets them, so a T-junction counts each side once",
         "via_barrels": "reported separately per contacted layer pair from the stackup distance; null when a stratum between the layers has no thickness; with_vias_nm adds them",
