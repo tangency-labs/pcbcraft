@@ -4170,6 +4170,7 @@ export interface CommandSignatures {
     "board"?: string;
     "exclude_changes"?: Array<number>;
     "expected_revision": number;
+    "relink_by_designator"?: boolean;
     "remap_choices"?: Array<{
       "choice": ({
         "kind": "correspond";
