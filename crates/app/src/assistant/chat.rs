@@ -4,7 +4,7 @@
 //! endpoint; every request from that endpoint passes [`gate`] before the editor runs it, and the
 //! ones that need the person's answer wait here as [`Approval`]s.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use craft_agents::{
     acp::{self, McpBridge, ModelInfo},
@@ -57,7 +57,8 @@ pub(super) enum State {
 /// One entry in the conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Item {
-    User(String),
+    /// The person's message and when it was sent.
+    User(String, SystemTime),
     /// Streamed text; `thought` is the agent's reasoning, shown dimmed. `parsed` holds the
     /// reply's Markdown once drawn, so it is parsed once rather than every frame; it is cleared
     /// whenever more text arrives and goes with the item when old items are dropped.
@@ -67,6 +68,8 @@ pub(super) enum Item {
         parsed: std::cell::OnceCell<Vec<craft_agents::markdown::Block>>,
         /// The reply reached [`MAX_TEXT`]: the rest was dropped, and the panel says so.
         cut: bool,
+        /// When the first part arrived. Later parts of the same reply leave it alone.
+        at: SystemTime,
     },
     Tool {
         id: String,
@@ -79,6 +82,21 @@ pub(super) enum Item {
     /// A confirmed local edit, distinct from messages supplied by the agent.
     Edit(String),
     Notice(String),
+    /// How a task ended and how long it ran, kept in the conversation after it.
+    Task {
+        outcome: Outcome,
+        elapsed: Duration,
+    },
+}
+
+/// How a task ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Completed,
+    /// The person stopped it, or the agent ended it early.
+    Stopped,
+    /// The agent exited, lost its session or needs sign-in.
+    Failed,
 }
 
 /// Keep the original title and identify calls whose name comes from PCBcraft's tool catalog.
@@ -202,6 +220,9 @@ pub(super) struct Chat {
     /// Whether a message is being answered. Tool calls run only then: once the person stops the
     /// reply or starts a new chat, calls already on their way are refused, not run.
     turn_open: bool,
+    /// When the task being answered began. Only a message that starts a task sets it, so a
+    /// message sent into a running task leaves the timer alone.
+    pub(super) task_started: Option<Instant>,
 }
 
 impl std::fmt::Debug for Chat {
@@ -366,6 +387,7 @@ impl Chat {
         }
         self.token_dir = None;
         self.bridge_name = None;
+        self.end_task(Outcome::Stopped);
         self.turn_open = false;
         self.config.clear();
         self.models = None;
@@ -383,6 +405,7 @@ impl Chat {
 
     /// Clear the conversation; a connected agent starts a fresh session.
     pub(super) fn new_conversation(&mut self) {
+        self.task_started = None;
         self.items.clear();
         self.close_turn("A new chat started.");
         self.deny_all("A new chat started.");
@@ -396,9 +419,10 @@ impl Chat {
     pub(super) fn send(&mut self, text: &str) -> bool {
         let Some(backend) = self.backend.as_mut().filter(|_| self.state == State::Ready) else { return false };
         backend.prompt(&[PromptPart::Text(text.to_owned())]);
-        self.push(Item::User(text.to_owned()));
+        self.push(Item::User(text.to_owned(), SystemTime::now()));
         self.state = State::Running;
         self.turn_open = true;
+        self.task_started = Some(Instant::now());
         // This reply's requests are a generation of their own: nothing from before runs in it.
         if let Some(control) = &self.control {
             control.next_generation();
@@ -409,6 +433,7 @@ impl Chat {
     /// Stop the message being answered. Held tool calls are denied with it, and calls still on
     /// their way are refused when they arrive (see [`Self::turn_open`]).
     pub(super) fn stop(&mut self) {
+        self.end_task(Outcome::Stopped);
         self.close_turn("Stopped.");
         if let Some(backend) = self.backend.as_mut() {
             backend.cancel();
@@ -434,6 +459,19 @@ impl Chat {
     /// Whether a message is being answered, so its tool calls may run.
     pub(super) fn turn_open(&self) -> bool {
         self.turn_open
+    }
+
+    /// How long the task being answered has run so far.
+    pub(super) fn elapsed(&self) -> Option<Duration> {
+        self.task_started.map(|started| started.elapsed())
+    }
+
+    /// Record how the running task ended and how long it took. A task ends once: a Stop followed
+    /// by the agent's own end, or an end with no task running, adds nothing.
+    fn end_task(&mut self, outcome: Outcome) {
+        if let Some(started) = self.task_started.take() {
+            self.push(Item::Task { outcome, elapsed: started.elapsed() });
+        }
     }
 
     /// The endpoint's current request generation; only requests stamped with it may run.
@@ -615,6 +653,7 @@ impl Chat {
                 }
             }
             Event::AuthRequired { methods } => {
+                self.end_task(Outcome::Failed);
                 self.close_turn("The chat needs sign-in.");
                 self.state = State::SignIn(methods);
             }
@@ -636,9 +675,11 @@ impl Chat {
                 Err(error) => self.push(Item::Notice(error)),
             },
             Event::TurnEnded { reason } => {
-                if !reason.is_empty() && reason != "end_turn" {
+                let early = !reason.is_empty() && reason != "end_turn";
+                if early {
                     self.push(Item::Notice(format!("Stopped: {reason}")));
                 }
+                self.end_task(if early { Outcome::Stopped } else { Outcome::Completed });
                 self.close_turn("The chat turn ended.");
                 if self.state == State::Running {
                     self.state = State::Ready;
@@ -646,6 +687,7 @@ impl Chat {
             }
             Event::SetupFailed(reason) => {
                 // The agent may keep running; end it so the panel offers Retry, as on exit.
+                self.end_task(Outcome::Failed);
                 self.disconnect();
                 self.state = State::Failed(format!("The agent could not start a session: {reason}"));
             }
@@ -653,6 +695,7 @@ impl Chat {
             Event::Exited { tail } => {
                 let reason = tail.last().cloned().unwrap_or_else(|| "The agent stopped.".to_owned());
                 self.backend = None;
+                self.end_task(Outcome::Failed);
                 self.disconnect();
                 self.state = State::Failed(reason);
             }
@@ -661,7 +704,7 @@ impl Chat {
 
     /// Append streamed text to the agent's current reply or thought, or start a new one.
     fn stream(&mut self, thought: bool, text: &str) {
-        if let Some(Item::Agent { thought: current, text: reply, parsed, cut }) = self.items.last_mut()
+        if let Some(Item::Agent { thought: current, text: reply, parsed, cut, .. }) = self.items.last_mut()
             && *current == thought
         {
             // Once cut, the reply takes nothing more, so it never skips a part and goes on.
@@ -674,7 +717,7 @@ impl Chat {
             return;
         }
         let (part, cut) = capped(text, MAX_TEXT);
-        self.push(Item::Agent { thought, text: part.to_owned(), parsed: Default::default(), cut });
+        self.push(Item::Agent { thought, text: part.to_owned(), parsed: Default::default(), cut, at: SystemTime::now() });
     }
 
     /// Record or update a tool call, keeping the original title and its origin for display.
@@ -729,7 +772,7 @@ impl Chat {
     /// Add an item, dropping the oldest beyond the limit.
     pub(super) fn push(&mut self, mut item: Item) {
         // Notices carry agent and endpoint messages; they are bounded like replies.
-        if let Item::Notice(text) | Item::Edit(text) | Item::User(text) = &mut item {
+        if let Item::Notice(text) | Item::Edit(text) | Item::User(text, _) = &mut item {
             let (part, short) = capped(text, MAX_TEXT);
             if short {
                 *text = format!("{part}…");
@@ -1034,6 +1077,39 @@ mod tests {
         chat.stream(false, " world");
         assert_eq!(parsed(&chat), None, "new text is parsed again when drawn");
         assert!(matches!(chat.items.as_slice(), [Item::Agent { text, .. }] if text == "**Hello** world"));
+    }
+
+    /// A reply shows when it began: text that streams in later does not move its time.
+    #[test]
+    fn a_streamed_reply_keeps_the_time_of_its_first_part() {
+        let mut chat = Chat::default();
+        chat.stream(false, "Hello");
+        if let Some(Item::Agent { at, .. }) = chat.items.last_mut() {
+            *at = SystemTime::UNIX_EPOCH;
+        }
+        chat.stream(false, " world");
+        assert!(matches!(chat.items.as_slice(), [Item::Agent { text, at, .. }] if text == "Hello world" && *at == SystemTime::UNIX_EPOCH));
+    }
+
+    /// A task's time is recorded once, when it first ends, and a new chat starts without one.
+    #[test]
+    fn a_task_records_its_duration_once() {
+        let mut chat = Chat::default();
+        assert_eq!(chat.elapsed(), None);
+        chat.task_started = Instant::now().checked_sub(Duration::from_secs(75));
+        assert!(chat.elapsed().is_some_and(|elapsed| elapsed >= Duration::from_secs(75)));
+        chat.stop();
+        chat.event(Event::TurnEnded { reason: "cancelled".to_owned() }, Mode::Ask, false);
+        let tasks: Vec<_> = chat
+            .items
+            .iter()
+            .filter_map(|item| if let Item::Task { outcome, elapsed } = item { Some((*outcome, elapsed.as_secs())) } else { None })
+            .collect();
+        assert!(matches!(tasks.as_slice(), [(Outcome::Stopped, 75..=135)]), "{tasks:?}");
+        assert_eq!(chat.elapsed(), None);
+        chat.task_started = Some(Instant::now());
+        chat.new_conversation();
+        assert!(chat.items.is_empty() && chat.elapsed().is_none());
     }
 
     /// Replies are capped in bytes on a character boundary, from their first chunk on, and once

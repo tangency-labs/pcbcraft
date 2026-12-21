@@ -56,6 +56,15 @@ pub(super) fn message(ui: &Ui, response: &Response, label: &str, text: &str) {
     });
 }
 
+/// A visible Copy for one message, for the pointer and the keyboard. It takes the same
+/// original text as the right-click action: Markdown and code as written, without the
+/// message's time, status labels or controls.
+pub(super) fn copy_button(ui: &mut Ui, name: &str, text: &str) {
+    if pcbcraft_chrome::assistant::copy_button(ui, name).clicked() && human_input(ui.ctx()) && !text.is_empty() {
+        ui.ctx().copy_text(text.to_owned());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{Event, TextEdit, accesskit::Role};

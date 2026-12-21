@@ -224,6 +224,10 @@ impl Assistant {
         if let Some(due) = self.chat.next_expiry() {
             ctx.request_repaint_after(due);
         }
+        // The running task's time counts up in the status, expanded or collapsed.
+        if self.chat.elapsed().is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
     }
 
     /// Advance the agent and render the conversation. Home passes no workspace and suspends its
@@ -722,7 +726,7 @@ impl Assistant {
             State::Connecting => chrome::Status::Connecting,
             State::Ready => chrome::Status::Ready,
             State::Running if !self.chat.turn_open() => chrome::Status::Stopping,
-            State::Running => chrome::Status::Working,
+            State::Running => chrome::Status::Working(self.chat.elapsed().unwrap_or_default()),
             State::SignIn(_) => chrome::Status::SignIn,
             State::Failed(_) => chrome::Status::Failed,
         }
@@ -925,6 +929,10 @@ impl Assistant {
                     self.chat.stop();
                 }
                 ui.spinner();
+                // The header hides its status in a narrow panel; the time stays beside Stop.
+                if let Some(elapsed) = self.chat.elapsed() {
+                    chrome::meta(ui, &chrome::elapsed_label(elapsed));
+                }
             } else if pcbcraft_chrome::controls::enabled_button(ui, can_send, "Send").on_hover_text("Send (Enter)").clicked() || enter {
                 let text = self.draft.trim().to_owned();
                 if self.chat.send(&text) {
@@ -958,12 +966,21 @@ fn test_endpoint(entry: &Entry, protocol: craft_agents::agents::Protocol) -> Res
 /// its plan, or a notice.
 fn conversation_item(ui: &mut Ui, item: &Item, agent: &str, active: bool) {
     match item {
-        Item::User(text) => {
-            let bubble = ui.scope(|ui| chrome::user_bubble(ui, text));
+        Item::User(text, at) => {
+            let bubble = ui.scope(|ui| {
+                chrome::user_bubble(ui, text, |ui| {
+                    edit_menu::copy_button(ui, "Copy message", text);
+                    chrome::meta(ui, &transcript::clock(*at));
+                });
+            });
             edit_menu::message(ui, &bubble.response, "Copy message", text);
         }
-        Item::Agent { thought: false, text, parsed, cut } => {
-            ui.strong(agent);
+        Item::Agent { thought: false, text, parsed, cut, at } => {
+            ui.horizontal(|ui| {
+                ui.strong(agent);
+                chrome::meta(ui, &transcript::clock(*at));
+                edit_menu::copy_button(ui, "Copy reply", text);
+            });
             let reply = ui.scope(|ui| chrome::prose(ui, |ui| markdown_view(ui, parsed.get_or_init(|| markdown::parse(text)))));
             edit_menu::message(ui, &reply.response, "Copy reply", text);
             if *cut {
@@ -989,6 +1006,9 @@ fn conversation_item(ui: &mut Ui, item: &Item, agent: &str, active: bool) {
         }
         Item::Notice(text) | Item::Edit(text) => {
             ui.label(dim(text));
+        }
+        Item::Task { outcome, elapsed } => {
+            chrome::meta(ui, &transcript::task_label(*outcome, *elapsed));
         }
     }
 }
@@ -1401,16 +1421,96 @@ mod chat_tests {
         h.get_by_label("Minimize Assistant").click();
         h.run_steps(4);
         h.get_by_label("Expand Assistant");
-        h.get_by_label("Working…");
+        h.get_by_label_contains("Working… ");
         h.state_mut().assistant.chat.stop();
         h.run_steps(3);
         h.get_by_label("Stopping…");
         push(&script, Event::TurnEnded { reason: "cancelled".into() });
         h.run();
         h.get_by_label("Ready");
-        assert!(h.query_by_label("Working…").is_none());
+        assert!(h.query_by_label_contains("Working…").is_none());
         click(&mut h, "Expand Assistant");
         h.get_by_label("Minimize Assistant");
+        Ok(())
+    }
+
+    /// The text a Copy button put on the clipboard, drawing until the press lands.
+    fn copied(harness: &mut Harness<'_, PcbApp>) -> Option<String> {
+        (0..4).find_map(|_| {
+            harness.step();
+            harness.output().platform_output.commands.iter().find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    /// Messages and replies offer a visible Copy that takes keyboard focus and works while the
+    /// reply streams, taking the original text only. The status counts the task's time, and
+    /// each task keeps how long it ran once it completes, is stopped or fails.
+    #[test]
+    fn messages_offer_copy_and_tasks_keep_their_duration() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        h.get_by_label_contains("Working… ");
+        let reply = "Use `R1`:\n\n```\nnet A\n```";
+        push(&script, Event::Text { thought: false, text: reply.to_owned() });
+        h.run_steps(3);
+        h.get_by_label("Copy reply").focus();
+        h.run_steps(2);
+        assert!(egui_kittest::kittest::NodeT::accesskit_node(&h.get_by_label("Copy reply")).is_focused(), "Copy takes keyboard focus");
+        h.get_by_label("Copy reply").click();
+        assert_eq!(copied(&mut h).as_deref(), Some(reply), "a streaming reply is copied as written");
+        h.get_by_label("Copy message").click();
+        assert_eq!(copied(&mut h).as_deref(), Some("Go ahead"));
+
+        push(&script, Event::TurnEnded { reason: "end_turn".to_owned() });
+        h.run();
+        h.get_by_label_contains("Completed in ");
+        open_turn(&mut h);
+        h.state_mut().assistant.chat.stop();
+        h.run_steps(3);
+        h.get_by_label_contains("Stopped after ");
+        push(&script, Event::TurnEnded { reason: "cancelled".to_owned() });
+        h.run();
+        open_turn(&mut h);
+        push(&script, Event::Exited { tail: Vec::new() });
+        h.run();
+        h.get_by_label_contains("Failed after ");
+        assert_eq!(h.query_all_by_label_contains("Stopped after ").count(), 1, "a stopped task is timed once");
+        Ok(())
+    }
+
+    /// Collapsing and reopening the panel leaves the task's start alone, and every message
+    /// shows the local time it was sent or began.
+    #[test]
+    fn a_collapsed_assistant_keeps_counting_the_same_task() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        push(&script, Event::Text { thought: false, text: "On it".to_owned() });
+        h.run_steps(3);
+        let times: Vec<_> = h
+            .state()
+            .assistant
+            .chat
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User(_, at) | Item::Agent { at, .. } => Some(transcript::clock(*at)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times.len(), 2);
+        for time in &times {
+            assert!(h.query_all_by_label(time).count() >= 1, "{time} is shown");
+        }
+        h.state_mut().assistant.chat.task_started = Instant::now().checked_sub(Duration::from_secs(75));
+        h.get_by_label("Minimize Assistant").click();
+        h.run_steps(4);
+        h.get_by_label_contains("Working… 1m ");
+        click(&mut h, "Expand Assistant");
+        h.get_by_label_contains("Working… 1m ");
+        assert!(h.state().assistant.chat.elapsed().is_some_and(|elapsed| elapsed >= Duration::from_secs(75)));
         Ok(())
     }
 

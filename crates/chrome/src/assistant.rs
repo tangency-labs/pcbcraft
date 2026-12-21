@@ -36,7 +36,8 @@ pub enum Status {
     Disconnected,
     Connecting,
     Ready,
-    Working,
+    /// A task is running, for this long so far.
+    Working(std::time::Duration),
     Waiting,
     Stopping,
     SignIn,
@@ -47,17 +48,31 @@ impl Status {
     /// Use the same label and tone in expanded and minimized views.
     fn badge(self, ui: &mut Ui) {
         use solidcraft_ui_kit::AssistantTone as Tone;
+        let working;
         let (label, tone) = match self {
             Self::Disconnected => ("Not connected", Tone::Neutral),
             Self::Connecting => ("Connecting…", Tone::Working),
             Self::Ready => ("Ready", Tone::Success),
-            Self::Working => ("Working…", Tone::Working),
+            Self::Working(elapsed) => {
+                working = format!("Working… {}", elapsed_label(elapsed));
+                (working.as_str(), Tone::Working)
+            }
             Self::Waiting => ("Needs approval", Tone::Warning),
             Self::Stopping => ("Stopping…", Tone::Neutral),
             Self::SignIn => ("Sign-in required", Tone::Warning),
             Self::Failed => ("Connection failed", Tone::Error),
         };
         solidcraft_ui_kit::assistant_badge(ui, label, tone);
+    }
+}
+
+/// A task's running or final time in at most two units: `42s`, `3m 07s`, `1h 05m`.
+pub fn elapsed_label(elapsed: std::time::Duration) -> String {
+    let seconds = elapsed.as_secs();
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
     }
 }
 
@@ -73,7 +88,7 @@ pub fn toolbar(ui: &mut Ui, active: bool, status: Status, shortcut: &str) -> boo
     paint_glyph(ui.painter(), rect.center(), t.text, cutout);
     let mark = rect.right_top() + vec2(-t.space_4, t.space_4);
     match status {
-        Status::Working | Status::Connecting => {
+        Status::Working(_) | Status::Connecting => {
             egui::Spinner::new().color(t.accent).paint_at(ui, Rect::from_center_size(mark, vec2(t.space_12, t.space_12)));
         }
         Status::Ready | Status::Waiting => {
@@ -391,12 +406,31 @@ pub fn composer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// Place the user's message in a right-aligned bubble within the conversation.
+/// Place the user's message in a right-aligned bubble within the conversation. `footer` fills
+/// the bubble's last row from its right edge (the message's Copy button and time).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn user_bubble(ui: &mut Ui, message: &str) {
+pub fn user_bubble(ui: &mut Ui, message: &str, footer: impl FnOnce(&mut Ui)) {
     solidcraft_ui_kit::assistant_bubble(ui, |ui| {
         ui.add(egui::Label::new(message).wrap());
+        solidcraft_ui_kit::assistant_bubble_footer(ui, footer);
     });
+}
+
+/// A dim note beside a message, such as its time or a task's duration. A text selection
+/// dragged across the conversation skips it, so it never lands in copied text.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn meta(ui: &mut Ui, text: &str) -> egui::Response {
+    ui.add(egui::Label::new(crate::shell::dim_in(ui, text)).selectable(false))
+}
+
+/// A compact Copy button beside a message, reachable with Tab and pressed with Enter or Space.
+/// `name` is its accessible name and tooltip, saying which text it takes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn copy_button(ui: &mut Ui, name: &str) -> egui::Response {
+    let response = solidcraft_ui_kit::button(ui, "Copy", solidcraft_ui_kit::Button::Small).on_hover_text(name);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), name));
+    crate::automation::publish(ui, &response, format!("button:{name}"));
+    response
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -424,4 +458,19 @@ pub fn tool_card(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, state: ToolS
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::elapsed_label;
+
+    /// Times stay compact from seconds to hours.
+    #[test]
+    fn elapsed_times_use_at_most_two_units() {
+        for (seconds, label) in [(0, "0s"), (59, "59s"), (60, "1m 00s"), (187, "3m 07s"), (3599, "59m 59s"), (3900, "1h 05m")] {
+            assert_eq!(elapsed_label(Duration::from_secs(seconds)), label);
+        }
+    }
 }
