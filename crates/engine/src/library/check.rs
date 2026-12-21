@@ -2049,6 +2049,14 @@ fn polygon_area_twice(points: &[Point]) -> f64 {
 /// Distance from `point` to the finite line segment `(a, b)`.
 fn point_to_segment_dist(point: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    if dx == 0. {
+        let y = point.1.clamp(a.1.min(b.1), a.1.max(b.1));
+        return (point.0 - a.0).hypot(point.1 - y);
+    }
+    if dy == 0. {
+        let x = point.0.clamp(a.0.min(b.0), a.0.max(b.0));
+        return (point.0 - x).hypot(point.1 - a.1);
+    }
     let len2 = dx * dx + dy * dy;
     let t = if len2 > 0. { (((point.0 - a.0) * dx + (point.1 - a.1) * dy) / len2).clamp(0., 1.) } else { 0. };
     (point.0 - (a.0 + t * dx)).hypot(point.1 - (a.1 + t * dy))
