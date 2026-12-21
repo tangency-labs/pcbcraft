@@ -37,9 +37,13 @@ const MAX_STRETCH_GROWTH_STEPS: usize = 4;
 /// Most whole-nanometre outward nudges to compensate for integer rounding on non-axis-aligned tracks.
 const MAX_OFFSET_NUDGE_NM: i64 = 4;
 
+fn canceled_error() -> CommandError {
+    CommandError::Unavailable("Parallel-run spacing was canceled.".into())
+}
+
 fn check_canceled(canceled: &AtomicBool) -> Result<(), CommandError> {
     if canceled.load(Ordering::Acquire) {
-        return Err(CommandError::Unavailable("Parallel-run spacing was canceled.".into()));
+        return Err(canceled_error());
     }
     Ok(())
 }
@@ -709,17 +713,23 @@ fn verify_candidate(
     query: &ClearanceQuery,
     replace: &Value,
     verify: &VerifyTarget<'_>,
+    canceled: &AtomicBool,
 ) -> Result<VerifyOutcome, CommandError> {
+    check_canceled(canceled)?;
     let edit = edit_candidate(&source.snapshot, REPLACE_TRACK_PATH, replace, None)?;
     if let Some(mut contacts) = edit.contact_check {
-        while !contacts.step(view, &query.geometry().lands, usize::MAX)? {}
+        while !contacts.step(view, &query.geometry().lands, drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH)? {
+            check_canceled(canceled)?;
+        }
     }
+    check_canceled(canceled)?;
     let candidate = edit.candidate.ok_or_else(|| CommandError::Unavailable("spacing candidate produced no board".into()))?;
     let cand_view = candidate.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let cand_geom = BoardGeometry::try_with_arcs(cand_view).map_err(CommandError::Unavailable)?;
     let cand_net_rules = NetRules::new(cand_view, source.effective.clone())?;
     let cand_class_rules = cand_net_rules.as_ref().map(|r| r.capture(cand_view, &cand_geom)).transpose()?;
-    let after = drc::parallel::analyze_pair(cand_view, &cand_geom, cand_class_rules.as_ref(), &source.effective.parallel_runs, verify.nets);
+    let after = drc::parallel::analyze_pair(cand_view, &cand_geom, cand_class_rules.as_ref(), &source.effective.parallel_runs, verify.nets, canceled)
+        .map_err(|_| canceled_error())?;
     let target_evals: Vec<&LimitEvaluation> =
         after.evaluations.iter().filter(|eval| eval.limit.layers == verify.target.layers && eval.layer_ids == verify.target.layer_ids).collect();
     let max_excess =
@@ -754,7 +764,9 @@ fn verify_candidate(
         &source.effective.parallel_runs,
         mover_net,
         other_net,
-    );
+        canceled,
+    )
+    .map_err(|_| canceled_error())?;
     for (key, after_len) in after_others {
         if verify.preexisting_others.get(&key).is_none_or(|&before_len| after_len > before_len + 1.) {
             let third = view.net_membership_name(key.1).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("net #{}", key.1));
@@ -778,7 +790,9 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value, canceled
     let query = ClearanceQuery::for_source(source)?;
     check_canceled(canceled)?;
     let req = resolve_request(&source.snapshot, view, &query, params)?;
-    let analysis = drc::parallel::analyze_pair(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, req.nets);
+    let analysis =
+        drc::parallel::analyze_pair(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, req.nets, canceled)
+            .map_err(|_| canceled_error())?;
     check_canceled(canceled)?;
     let target = select_violated_target(view, &analysis, req.explicit_layer, &req.track_layers)?;
     let violated_target: Vec<&LimitEvaluation> = analysis
@@ -858,7 +872,9 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value, canceled
             &source.effective.parallel_runs,
             mover_net,
             other_net,
-        );
+            canceled,
+        )
+        .map_err(|_| canceled_error())?;
         sides.push(SideCandidates { mover_side, mover_net, other_net, other_tracks, runs, preexisting_others });
     }
 
@@ -967,7 +983,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value, canceled
                                 preexisting_other_pair: &preexisting_other_pair,
                                 preexisting_others: &side.preexisting_others,
                             };
-                            match verify_candidate(source, view, &query, &replace, &verify_target) {
+                            match verify_candidate(source, view, &query, &replace, &verify_target, canceled) {
                                 Ok(VerifyOutcome::Pass { after_length_nm, after_gap_nm }) => {
                                     let net_name = |net: usize| view.net_membership_name(net).unwrap_or_default();
                                     let layer_name = |id: Uuid| {
@@ -1018,6 +1034,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value, canceled
                                     target_offset_len += excess_nm.ceil().max(1.);
                                 }
                                 Err(error) => {
+                                    check_canceled(canceled)?;
                                     record_error(error);
                                     break;
                                 }

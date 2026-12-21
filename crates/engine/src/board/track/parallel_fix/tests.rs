@@ -728,3 +728,192 @@ fn multi_segment_unresolvable_run_refuses_within_bounded_trials() {
     let err = propose(&mut s, json!({"nets": [net0.clone(), net1], "move_net": net0})).unwrap_err().to_string();
     assert!(err.contains(&format!("{MAX_VERIFY_TRIALS}-trial verification limit")), "expected bounded verification trial-limit refusal, got: {err}");
 }
+
+/// Sparse split-net pair analysis must prune distant segments via per-layer spatial trees (both
+/// same-layer and neighbouring-layer) instead of scanning the full Cartesian product, while still
+/// detecting both same-layer and neighbouring-layer violations accurately.
+#[test]
+fn sparse_split_net_pair_analysis_prunes_distant_segments_for_same_and_neighboring() {
+    let mut s = fixture(2);
+    let front = copper_layers(&s)[0];
+    let back = copper_layers(&s)[1];
+
+    // Net 0 on front: 40 mm close run at y = 14.800 mm, plus 140 distant 1 mm segments along y = 5 mm.
+    route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    let mut net0_tail = vec![Point { x_nm: 8 * MM, y_nm: 5 * MM }, Point { x_nm: 100 * MM, y_nm: 5 * MM }];
+    for i in 1..=140_i64 {
+        net0_tail.push(Point { x_nm: (100 + i) * MM, y_nm: 5 * MM });
+    }
+    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": net0_tail}));
+
+    // Net 1 on front: 40 mm close run at y = 15.200 mm (0.15 mm edge gap from net 0), plus 140
+    // distant 1 mm segments along y = 35 mm (so front layer exceeds Tree's 128-item R-tree cutoff).
+    route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    let mut net1_front_tail =
+        vec![Point { x_nm: 8 * MM, y_nm: 25 * MM }, Point { x_nm: 8 * MM, y_nm: 35 * MM }, Point { x_nm: 100 * MM, y_nm: 35 * MM }];
+    for i in 1..=140_i64 {
+        net1_front_tail.push(Point { x_nm: (100 + i) * MM, y_nm: 35 * MM });
+    }
+    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": net1_front_tail}));
+
+    // Net 1 on back: via at (8 mm, 25 mm), 38 mm overlapping neighbouring-layer run at y = 14.800 mm,
+    // plus 140 distant 1 mm segments along y = 45 mm (so back layer also exceeds the R-tree cutoff).
+    let via_at = Point { x_nm: 8 * MM, y_nm: 25 * MM };
+    apply(&mut s, ADD_VIA, json!({"at": via_at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000}));
+    apply(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer": back, "width_nm": WIDTH, "points": [via_at, Point { x_nm: 10 * MM, y_nm: 25 * MM }, Point { x_nm: 10 * MM, y_nm: 14_800_000 }, Point { x_nm: 48 * MM, y_nm: 14_800_000 }]}),
+    );
+    let mut net1_back_tail = vec![via_at, Point { x_nm: 8 * MM, y_nm: 45 * MM }, Point { x_nm: 100 * MM, y_nm: 45 * MM }];
+    for i in 1..=140_i64 {
+        net1_back_tail.push(Point { x_nm: (100 + i) * MM, y_nm: 45 * MM });
+    }
+    apply(&mut s, ADD_TRACKS, json!({"layer": back, "width_nm": WIDTH, "points": net1_back_tail}));
+
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20), limit([None, None], "neighboring", 200, 20)]);
+
+    let target = s.project().unwrap().board_target().unwrap();
+    let prep = s.copper_preparation(target).unwrap();
+    let source = prep.source();
+    let view = source.snapshot.board_view(source.target).unwrap();
+    let query = ClearanceQuery::for_source(source).unwrap();
+    let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": [net_target(&s, 0), net_target(&s, 1)]})).unwrap();
+
+    let canceled = AtomicBool::new(false);
+    let (result, stats) = drc::parallel::analyze_pair_observed(
+        view,
+        query.geometry(),
+        query.authority().class_rules(),
+        &source.effective.parallel_runs,
+        req.nets,
+        &canceled,
+        |_| {},
+    );
+    let analysis = result.expect("uncanceled sparse pair analysis should succeed");
+    assert!(
+        analysis.evaluations.iter().any(|e| e.limit.layers == ParallelLayers::Same && e.violated && (e.length_nm - 40. * MM as f64).abs() < 10_000.),
+        "expected violated same-layer 40 mm evaluation, got: {:#?}",
+        analysis.evaluations
+    );
+    assert!(
+        analysis
+            .evaluations
+            .iter()
+            .any(|e| e.limit.layers == ParallelLayers::Neighboring && e.violated && (e.length_nm - 38. * MM as f64).abs() < 10_000.),
+        "expected violated neighbouring-layer 38 mm evaluation, got: {:#?}",
+        analysis.evaluations
+    );
+    // Without spatial pruning, >= 140 * 280 = 39,200 pairs would be checked. With per-layer trees,
+    // only the handful of segments near the close run become candidates.
+    assert!(
+        stats.candidate_pairs <= 16,
+        "expected per-layer spatial pruning to keep candidate pairs tiny, got {} (limit_measurements={})",
+        stats.candidate_pairs,
+        stats.limit_measurements
+    );
+}
+
+/// Even in a dense neighbourhood where spatial filtering returns many nearby pairs, flipping
+/// `canceled` mid-measurement must stop `analyze_pair` within one bounded batch of
+/// `PAIR_ANALYSIS_CANCEL_BATCH` work units and propagate `AnalysisCanceled` instead of returning
+/// partial results.
+#[test]
+fn dense_pair_analysis_cancels_within_bounded_measurement_batch() {
+    let mut s = fixture(2);
+    let front = copper_layers(&s)[0];
+
+    // Connect both nets to a dense 20x20 neighbourhood: 20 parallel 2 mm segments on net 0 near
+    // y = 14.800 mm and 20 parallel 2 mm segments on net 1 near y = 15.200 mm (edge gap <= 0.23 mm).
+    route(&mut s, 5, &[(8 * MM, 14_800_000)]);
+    for i in 0..20_i64 {
+        let y = 14_800_000 - i * 2_000;
+        apply(
+            &mut s,
+            ADD_TRACKS,
+            json!({"layer": front, "width_nm": WIDTH, "points": [Point { x_nm: 8 * MM, y_nm: 14_800_000 }, Point { x_nm: 10 * MM, y_nm: y }, Point { x_nm: 12 * MM, y_nm: y }]}),
+        );
+    }
+    route(&mut s, 25, &[(8 * MM, 15_200_000)]);
+    for i in 0..20_i64 {
+        let y = 15_200_000 + i * 2_000;
+        apply(
+            &mut s,
+            ADD_TRACKS,
+            json!({"layer": front, "width_nm": WIDTH, "points": [Point { x_nm: 8 * MM, y_nm: 15_200_000 }, Point { x_nm: 10 * MM, y_nm: y }, Point { x_nm: 12 * MM, y_nm: y }]}),
+        );
+    }
+    set_rules_with_limits(
+        &mut s,
+        100_000,
+        &[
+            limit([None, None], "same", 300, 1),
+            limit([None, None], "same", 350, 1),
+            limit([None, None], "same", 400, 1),
+            limit([None, None], "same", 450, 1),
+        ],
+    );
+
+    let target = s.project().unwrap().board_target().unwrap();
+    let prep = s.copper_preparation(target).unwrap();
+    let source = prep.source();
+    let view = source.snapshot.board_view(source.target).unwrap();
+    let query = ClearanceQuery::for_source(source).unwrap();
+    let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": [net_target(&s, 0), net_target(&s, 1)]})).unwrap();
+
+    // Baseline: uncanceled dense analysis performs far more than one cancel batch of measurements.
+    let uncanceled = AtomicBool::new(false);
+    let (full_res, full_stats) = drc::parallel::analyze_pair_observed(
+        view,
+        query.geometry(),
+        query.authority().class_rules(),
+        &source.effective.parallel_runs,
+        req.nets,
+        &uncanceled,
+        |_| {},
+    );
+    let full = full_res.expect("uncanceled dense analysis should succeed");
+    assert!(full.evaluations.iter().any(|e| e.violated), "expected violated dense parallel run");
+    assert!(
+        full_stats.limit_measurements > drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH * 4,
+        "fixture must exceed multiple cancel batches, got {}",
+        full_stats.limit_measurements
+    );
+
+    // Trigger cancellation on the very first measurement; analysis must abort within one batch
+    // and return Err(AnalysisCanceled) rather than partial passing results.
+    let canceled = AtomicBool::new(false);
+    let (cancel_res, cancel_stats) = drc::parallel::analyze_pair_observed(
+        view,
+        query.geometry(),
+        query.authority().class_rules(),
+        &source.effective.parallel_runs,
+        req.nets,
+        &canceled,
+        |stats| {
+            if stats.limit_measurements == 1 {
+                canceled.store(true, Ordering::Release);
+            }
+        },
+    );
+    assert_eq!(cancel_res.unwrap_err(), drc::parallel::AnalysisCanceled);
+    assert!(
+        cancel_stats.limit_measurements <= drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH + 1,
+        "expected abort within one batch ({} + 1), got {} measurements",
+        drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH,
+        cancel_stats.limit_measurements
+    );
+    assert!(cancel_stats.cancel_checks >= 2, "expected mid-measurement cancellation check, got {}", cancel_stats.cancel_checks);
+
+    // Third-net violation scan must also propagate cancellation.
+    let third_res = drc::parallel::net_violations_excluding(
+        view,
+        query.geometry(),
+        query.authority().class_rules(),
+        &source.effective.parallel_runs,
+        req.nets[0],
+        req.nets[1],
+        &AtomicBool::new(true),
+    );
+    assert_eq!(third_res.unwrap_err(), drc::parallel::AnalysisCanceled);
+}
