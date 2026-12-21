@@ -85,7 +85,10 @@ impl PcbApp {
     /// the packaged copy, or else at the linked STEP source. Imported bodies store the inverse rotation
     /// of the linked default (`Rz(-z)·Ry(-y)·Rx(-x)` instead of `Rx(x)·Ry(y)·Rz(z)`), so the alignment's
     /// `rotation_mdeg` is converted with [`RotationMdeg::inverse`](pcbcraft_engine::library::parts::RotationMdeg::inverse)
-    /// and a compound turn keeps the orientation the chooser previewed.
+    /// and a compound turn keeps the orientation the chooser previewed. When the chooser's rotation is
+    /// still the value derived from the replaced body, its stored angles are kept exactly instead:
+    /// the rounded inverse isn't an exact involution for every compound turn, so an unchanged Apply
+    /// would otherwise move one angle by a millidegree.
     ///
     /// Nothing is written until every check passes. Then the edit commits as one `SetFootprintAssets`
     /// action (one footprint history entry) through the shared document edit path at `revision`.
@@ -104,6 +107,7 @@ impl PcbApp {
         let mut assets = item.assets.clone();
         let mut imported_body_models = item.imported_body_models.clone();
         let local = doc.local.is_some();
+        let chosen_rotation = binding.as_ref().and_then(|(_, alignment)| alignment.and_then(|a| a.rotation_mdeg));
         let record = if let Some((model, alignment)) = binding {
             let key = Key { library: model.library, id: model.id, revision: model.revision, kind: sources::Kind::Model };
             let record = if local {
@@ -115,10 +119,13 @@ impl PcbApp {
         } else {
             None
         };
+        // The stored rotation of the body being replaced, with the chooser value derived from it.
+        let mut kept_rotation = None;
         if local {
-            project_binding(&item.draft_footprint()?, self.project_library_inventory()?.as_ref())?;
+            let (_, derived) = project_binding(&item.draft_footprint()?, self.project_library_inventory()?.as_ref())?;
             if let Some(body) = imported_body_models.pop() {
                 assets.retain(|a| Some(&a.id) != body.asset.as_ref());
+                kept_rotation = body.rotation_mdeg.zip(derived.and_then(|a| a.rotation_mdeg));
             }
         }
         default_step::replace(&mut assets, &mut imported_body_models, record.as_ref().map(|(r, a)| (r.as_ref(), *a)))?;
@@ -140,8 +147,15 @@ impl PcbApp {
                 body.source_path = Some(source.0);
             }
             if let Some(r) = &mut body.rotation_mdeg {
-                let imported = pcbcraft_engine::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z }.inverse();
-                (r.x, r.y, r.z) = (imported.x, imported.y, imported.z);
+                match kept_rotation {
+                    // An unchanged chooser rotation keeps the stored angles: inverting the rounded
+                    // inverse again can move a compound turn by a millidegree.
+                    Some((stored, derived)) if chosen_rotation == Some(derived) => *r = stored,
+                    _ => {
+                        let imported = pcbcraft_engine::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z }.inverse();
+                        (r.x, r.y, r.z) = (imported.x, imported.y, imported.z);
+                    }
+                }
             }
         }
         self.library_editors.edit(
@@ -305,6 +319,114 @@ mod tests {
                 assert!((preview_axes[i][j] - board_axes[j][i]).abs() < 1e-4, "{preview_axes:?} vs transpose of {board_axes:?}");
             }
         }
+    }
+
+    /// A project with one footprint whose embedded body has the KiCad `rotate` angles `xyz`,
+    /// opened as a project-local footprint document: the app, the document ID and the model.
+    #[allow(clippy::unwrap_used)]
+    fn local_footprint_with_body(xyz: &str) -> (PcbApp, u64, Reference) {
+        let sheet = r#"(kicad_sch (version 20231120)
+            (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+               (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+            (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1") (property "Value" "1k")))"#;
+        let board = format!(
+            r#"(kicad_pcb (version 20260206)
+                (footprint "Test:Body" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+                   (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+                   (model "body.step" (offset (xyz 0 0 0.25)) (rotate (xyz {xyz})))))"#
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Body.kicad_sch");
+        let pcb = path.with_extension("kicad_pcb");
+        std::fs::write(&path, sheet).unwrap();
+        std::fs::write(&pcb, board).unwrap();
+        std::fs::write(folder.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
+        let options = pcbcraft_storage::kicad::ModelOptions { embed: true, directories: Vec::new() };
+        let project = pcbcraft_storage::kicad::import_with_models(&path, Some(&pcb), None, Some(&options)).unwrap().project;
+        let ctx = Context::default();
+        let mut app = PcbApp::default();
+        app.session.open_snapshot(project.clone());
+        app.place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        let inv = app.project_library_inventory().unwrap();
+        let footprint = inv.entries().find(|entry| entry.item.key.kind == sources::Kind::Footprint).unwrap().item.key.clone();
+        let model = inv.entries().find_map(|entry| entry.item.model()).unwrap().reference();
+        let view = app.views.active.id().0;
+        let browse = serde_json::json!({"view":view,"scope":"project","library":footprint.library,"type":2,"item":footprint.id});
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.edit_catalog_selection(&ctx, false).unwrap();
+        let id = app.library_editors.documents.iter().find(|(_, doc)| doc.local.is_some()).map(|(id, _)| *id).unwrap();
+        (app, id, model)
+    }
+
+    /// The single imported body of an open footprint document.
+    #[allow(clippy::unwrap_used)]
+    fn body(app: &PcbApp, id: u64) -> pcbcraft_engine::board::footprint_assets::BodyModel {
+        let fp = app.library_editors.documents[&id].session.snapshot().draft_footprint().unwrap();
+        assert_eq!(fp.imported_body_models.len(), 1);
+        fp.imported_body_models[0].clone()
+    }
+
+    /// Apply in the chooser with `edit` applied to the alignment it opened with, and return the
+    /// stored body before and after.
+    #[allow(clippy::unwrap_used)]
+    fn apply_chooser(
+        xyz: &str,
+        edit: impl FnOnce(Option<Alignment>) -> Option<Alignment>,
+    ) -> (pcbcraft_engine::board::footprint_assets::BodyModel, pcbcraft_engine::board::footprint_assets::BodyModel) {
+        let (mut app, id, model) = local_footprint_with_body(xyz);
+        let before = body(&app, id);
+        let fp = app.library_editors.documents[&id].session.snapshot().draft_footprint().unwrap();
+        let (_, opened) = project_binding(&fp, app.project_library_inventory().unwrap().as_ref()).unwrap();
+        let revision = app.library_editors.documents[&id].session.revision();
+        app.assign_footprint_model(id, revision, Some((model, edit(opened)))).unwrap();
+        (before, body(&app, id))
+    }
+
+    /// An unchanged Apply keeps a compound stored rotation exactly, even though inverting the
+    /// chooser's rounded value again would move Y from 30000 to 29999 (review of #1818).
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn unchanged_apply_keeps_a_compound_rotation_exactly() {
+        let (before, after) = apply_chooser("20 30 40", |opened| opened);
+        let stored = before.rotation_mdeg.unwrap();
+        let derived = pcbcraft_engine::library::parts::RotationMdeg { x: stored.x, y: stored.y, z: stored.z }.inverse();
+        assert_ne!(derived.inverse(), pcbcraft_engine::library::parts::RotationMdeg { x: stored.x, y: stored.y, z: stored.z });
+        assert_eq!(after.rotation_mdeg, before.rotation_mdeg);
+        assert_eq!(after.offset, before.offset);
+    }
+
+    /// Changing only the offset keeps the compound rotation exactly and stores the new offset.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn offset_only_apply_keeps_a_compound_rotation_exactly() {
+        let offset = pcbcraft_engine::library::parts::PointNm { x_nm: 1_000_000, y_nm: 0, z_nm: 500_000 };
+        let (before, after) = apply_chooser("20 30 40", |opened| Some(Alignment { offset: Some(offset), ..opened.unwrap() }));
+        assert_eq!(after.rotation_mdeg, before.rotation_mdeg);
+        assert_eq!(after.offset, Some(offset));
+        assert_ne!(after.offset, before.offset);
+    }
+
+    /// A body turned about one axis round-trips exactly, unchanged or not.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn single_axis_apply_keeps_its_rotation_exactly() {
+        let (before, after) = apply_chooser("0 0 90", |opened| opened);
+        assert_eq!(after.rotation_mdeg, before.rotation_mdeg);
+        assert_eq!(after.offset, before.offset);
+    }
+
+    /// An edited compound rotation is stored as the inverse of the chooser's angles, as the
+    /// imported-body convention requires.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn edited_compound_rotation_is_stored_as_its_inverse() {
+        use pcbcraft_engine::library::parts::RotationMdeg;
+        let chosen = RotationMdeg { x: 10_000, y: 50_000, z: 70_000 };
+        let (before, after) = apply_chooser("20 30 40", |opened| Some(Alignment { rotation_mdeg: Some(chosen), ..opened.unwrap() }));
+        let stored = after.rotation_mdeg.unwrap();
+        assert_eq!(RotationMdeg { x: stored.x, y: stored.y, z: stored.z }, chosen.inverse());
+        assert_ne!(after.rotation_mdeg, before.rotation_mdeg);
+        assert_eq!(after.offset, before.offset);
     }
 
     #[test]
