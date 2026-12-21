@@ -3593,16 +3593,37 @@ fn curved_artwork_keeps_between_vertex_protrusions_and_silk_overlap() {
     let mut pad = land("1", 0, (200_000, 200_000), PadShape::Circle, None);
     pad.pad_stack = Some(Box::new(crate::board::padstack::PadStack { mounting_paste: Some(LayerFeature::Omitted), ..Default::default() }));
     item.objects.insert(1, Primitive::Pad { pad: pad.clone() });
-    for geometry in [circle.clone(), arc(0, 240), arc(240, -240)] {
-        item.objects.insert(2, courtyard(999_700));
-        item.objects.insert(3, artwork(GraphicPurpose::Fabrication, geometry));
-        let report = check(&Capture::from_item(&item).unwrap());
-        assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
-        assert_eq!(report.findings()[0].measured.value, -300);
-        assert_eq!(report.findings()[0].fabrication, [FabricationRef::Artwork { index: 0 }]);
-        item.objects.insert(2, courtyard(1_000_000));
-        assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+    let inner_courtyard = Primitive::Outline {
+        graphic: GraphicRect {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            center,
+            width_nm: 1_000_000,
+            height_nm: 1_000_000,
+            rotation: 0,
+        },
+    };
+    for with_inner in [false, true] {
+        if with_inner {
+            item.objects.insert(4, inner_courtyard.clone());
+        } else {
+            item.objects.remove(&4);
+        }
+        for geometry in [circle.clone(), arc(0, 240), arc(240, -240)] {
+            item.objects.insert(3, artwork(GraphicPurpose::Fabrication, geometry));
+            for (half, expected) in [(999_700, -300), (999_999, -1)] {
+                item.objects.insert(2, courtyard(half));
+                let report = check(&Capture::from_item(&item).unwrap());
+                assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+                assert_eq!(report.findings()[0].measured.value, expected);
+                assert_eq!(report.findings()[0].fabrication, [FabricationRef::Artwork { index: 0 }]);
+            }
+            item.objects.insert(2, courtyard(1_000_000));
+            assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+        }
     }
+    item.objects.remove(&4);
     item.objects.insert(2, courtyard(2_000_000));
     pad.center = Point { x_nm: 1_149_284, y_nm: 37_624 };
     item.objects.insert(1, Primitive::Pad { pad });

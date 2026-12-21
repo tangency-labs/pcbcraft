@@ -5,6 +5,12 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 type Pt = (f64, f64);
 
 #[derive(Clone, Copy)]
+struct CutAngle {
+    angle: f64,
+    deg: Option<u16>,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct CircularPath {
     center: Pt,
     radius: f64,
@@ -113,15 +119,12 @@ impl CircularPath {
         [self.at(self.start), self.at(self.end)]
     }
 
-    fn deg_at(self, angle: f64) -> Option<u16> {
-        let (lo, hi) = self.bounds();
-        if angle == lo {
-            return self.lo_deg;
+    fn at_cut(self, cut: CutAngle) -> Pt {
+        if let Some(deg) = cut.deg {
+            let (cos, sin) = arc_cos_sin_deg(deg);
+            return (self.center.0 + self.radius * cos, self.center.1 + self.radius * sin);
         }
-        if angle == hi {
-            return self.hi_deg;
-        }
-        None
+        self.at(cut.angle)
     }
 
     fn rect_endpoint_margin(self, local_center: Pt, half_w: f64, half_h: f64, rotation: u16, deg: u16) -> f64 {
@@ -130,14 +133,21 @@ impl CircularPath {
         (half_w - lx.abs()).min(half_h - ly.abs())
     }
 
-    fn shape_margin(self, shape: &ClosedRegion, angle: f64) -> f64 {
-        if let ClosedRegion::Rect { center, half_w, half_h, rotation } = shape
-            && let Some(deg) = self.deg_at(angle)
-        {
+    fn shape_margin(self, shape: &ClosedRegion, cut: CutAngle) -> f64 {
+        if let ClosedRegion::Rect { center, half_w, half_h, rotation } = shape {
             let local_center = unrotate_deg(self.center.0 - center.0, self.center.1 - center.1, *rotation);
-            return self.rect_endpoint_margin(local_center, *half_w, *half_h, *rotation, deg);
+            if let Some(deg) = cut.deg {
+                return self.rect_endpoint_margin(local_center, *half_w, *half_h, *rotation, deg);
+            }
+            let (cos, sin) = cos_sin_rad(cut.angle + f64::from(*rotation % 360).to_radians());
+            let (lx, ly) = (local_center.0 + self.radius * cos, local_center.1 + self.radius * sin);
+            return (half_w - lx.abs()).min(half_h - ly.abs());
         }
-        shape.signed_margin(self.at(angle))
+        shape.signed_margin(self.at_cut(cut))
+    }
+
+    fn union_margin(self, shapes: &[ClosedRegion], cut: CutAngle) -> f64 {
+        shapes.iter().map(|shape| self.shape_margin(shape, cut)).fold(f64::NEG_INFINITY, f64::max)
     }
 
     fn at(self, angle: f64) -> Pt {
@@ -185,16 +195,28 @@ impl CircularPath {
         }
     }
 
-    fn order(self, angles: &mut Vec<f64>, work: &mut Budget) -> Result<(), CheckError> {
-        work.charge(sort_units(angles.len() + 2))?;
+    fn order_cuts(self, cuts: &mut Vec<CutAngle>, work: &mut Budget) -> Result<(), CheckError> {
+        work.charge(sort_units(cuts.len() + 2))?;
         let (lo, hi) = self.bounds();
-        for a in angles.iter_mut() {
-            *a = lo + (*a - lo).rem_euclid(TAU);
+        for cut in cuts.iter_mut() {
+            cut.angle = lo + (cut.angle - lo).rem_euclid(TAU);
         }
-        angles.retain(|&a| a > lo && a < hi);
-        angles.extend([lo, hi]);
-        angles.sort_by(f64::total_cmp);
-        angles.dedup();
+        cuts.retain(|c| c.angle > lo && c.angle < hi);
+        cuts.extend([CutAngle { angle: lo, deg: self.lo_deg }, CutAngle { angle: hi, deg: self.hi_deg }]);
+        cuts.sort_by(|a, b| a.angle.total_cmp(&b.angle));
+        let mut deduped: Vec<CutAngle> = Vec::with_capacity(cuts.len());
+        for cut in cuts.drain(..) {
+            if let Some(last) = deduped.last_mut()
+                && last.angle == cut.angle
+            {
+                if last.deg.is_none() {
+                    last.deg = cut.deg;
+                }
+            } else {
+                deduped.push(cut);
+            }
+        }
+        *cuts = deduped;
         Ok(())
     }
 
@@ -350,42 +372,46 @@ impl CircularPath {
             }
             return Ok(shapes[0].signed_margin(ends[0]).min(shapes[0].signed_margin(ends[1])));
         }
-        let mut angles = Vec::new();
+        let mut cuts = Vec::new();
         let units = shapes.iter().map(ClosedRegion::scan_units).sum::<usize>();
         work.charge(units.saturating_mul(16))?;
         for shape in shapes {
             match shape {
                 ClosedRegion::Circle { center, .. } => {
                     let angle = self.direction(*center);
-                    angles.extend([angle, angle + PI]);
+                    cuts.extend([CutAngle { angle, deg: None }, CutAngle { angle: angle + PI, deg: None }]);
                 }
                 ClosedRegion::Rect { rotation, .. } => {
-                    let axis = -f64::from(*rotation).to_radians();
-                    angles.extend([axis, axis + FRAC_PI_2, axis + PI, axis + PI + FRAC_PI_2]);
+                    let base = (360 - (*rotation % 360)) % 360;
+                    for k in 0..4_u16 {
+                        let deg = (base + k * 90) % 360;
+                        cuts.push(CutAngle { angle: f64::from(deg).to_radians(), deg: Some(deg) });
+                    }
                 }
                 ClosedRegion::Polygon(vertices) => {
+                    let mut poly_angles = Vec::new();
                     for (a, b) in polygon_edges(vertices) {
-                        self.cuts(LandBoundaryEdge::Line(a, b), &mut angles);
+                        self.cuts(LandBoundaryEdge::Line(a, b), &mut poly_angles);
                     }
+                    cuts.extend(poly_angles.into_iter().map(|angle| CutAngle { angle, deg: None }));
                 }
             }
         }
-        self.order(&mut angles, work)?;
+        self.order_cuts(&mut cuts, work)?;
         let mut best = f64::INFINITY;
-        for &angle in &angles {
+        for &cut in &cuts {
             work.charge(units)?;
-            let margin = shapes.iter().map(|shape| self.shape_margin(shape, angle)).fold(f64::NEG_INFINITY, f64::max);
-            best = best.min(margin);
+            best = best.min(self.union_margin(shapes, cut));
         }
         // On each span a rectangle's four side margins and a circle's radial margin
         // attain their minima at endpoints. For a polygon outside span, each negative
         // edge distance does too. Max of these minima bounds the envelope from below.
-        let mut spans: Vec<_> = angles.windows(2).map(|w| (w[0], w[1])).collect();
+        let mut spans: Vec<_> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
         while let Some((lo, hi)) = spans.pop() {
             work.charge(units.saturating_mul(8))?;
-            let mid = (lo + hi) / 2.;
-            let (a, b, p) = (self.at(lo), self.at(hi), self.at(mid));
-            best = best.min(union_courtyard_margin(shapes, p));
+            let mid = CutAngle { angle: (lo.angle + hi.angle) / 2., deg: None };
+            let (a, b, p) = (self.at_cut(lo), self.at_cut(hi), self.at_cut(mid));
+            best = best.min(self.union_margin(shapes, mid));
             let mut lower = f64::NEG_INFINITY;
             for shape in shapes {
                 let bound = match shape {
@@ -401,7 +427,7 @@ impl CircularPath {
             if lower >= best.floor().min(0.) {
                 continue;
             }
-            if mid == lo || mid == hi {
+            if mid.angle == lo.angle || mid.angle == hi.angle {
                 return Err(CheckError::TooLarge { what: "Courtyard arc precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize });
             }
             spans.extend([(lo, mid), (mid, hi)]);
