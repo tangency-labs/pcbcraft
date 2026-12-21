@@ -101,6 +101,7 @@ fn long_routing_job_returns_pending_receipt_then_done_once() {
     assert!(fixture.session.project().unwrap().board.vias.is_empty());
 }
 
+/// Both exact and excess phase budgets finish the review without occupying a live slot.
 #[test]
 fn job_within_the_wait_returns_done_without_a_receipt() {
     let fixture = routing_fixture();
@@ -114,6 +115,7 @@ fn job_within_the_wait_returns_done_without_a_receipt() {
     }
 }
 
+/// Zero-budget asks preserve progress until a later ask funds the four review phases.
 #[test]
 fn zero_wait_keeps_the_job_pending_without_progress() {
     let fixture = routing_fixture();
@@ -131,6 +133,7 @@ fn zero_wait_keeps_the_job_pending_without_progress() {
     assert_eq!(jobs.ask(&fixture.session, receipt, 4).unwrap().state(), "done");
 }
 
+/// Incomplete, canceled and failed runs assemble in one phase without DRC or permission to apply.
 #[test]
 fn diagnostic_outcomes_skip_checks_and_finish_in_one_phase() {
     let mut fixture = routing_fixture();
@@ -184,6 +187,7 @@ fn stale_receipts_are_dropped_unpublished_and_keep_answering_stale() {
     assert!(fixture.session.project().unwrap().board.vias.is_empty());
 }
 
+/// A full store refuses new work without eviction; collection and cancellation each free a slot.
 #[test]
 fn live_receipts_are_bounded_and_never_evicted() {
     let fixture = routing_fixture();
@@ -215,6 +219,7 @@ fn live_receipts_are_bounded_and_never_evicted() {
     assert_eq!(jobs.live_receipts(), MAX_LIVE_ROUTING_RECEIPTS);
 }
 
+/// Another session can fill the store and retire its own stale jobs but cannot advance or discard ours.
 #[test]
 fn shared_store_preserves_other_sessions_pending_reviews() {
     let first = routing_fixture();
@@ -240,6 +245,7 @@ fn shared_store_preserves_other_sessions_pending_reviews() {
     assert_eq!(jobs.live_receipts(), 1);
 }
 
+/// After an edit and undo, a fresh submission reclaims the stale slots before checking capacity.
 #[test]
 fn stale_jobs_do_not_hold_receipt_capacity() {
     let mut fixture = routing_fixture();
@@ -261,6 +267,7 @@ fn stale_jobs_do_not_hold_receipt_capacity() {
     }
 }
 
+/// Reject unknown or malformed receipts, mismatched rules and proposals captured before an edit.
 #[test]
 fn unknown_malformed_and_mismatched_requests_are_refused() {
     let mut fixture = routing_fixture();

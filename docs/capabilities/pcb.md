@@ -192,10 +192,12 @@
   job at once, so both give equal reports. A host-owned `RoutingJobs` returns `done` when a
   submit finishes within its budget. Otherwise it returns `pending` with an opaque UUID receipt
   and stage progress; later asks advance the job by their own budget and return `pending` or
-  `done`. The report is handed out once, because it holds the only apply handle; asking again
-  is refused as already collected. An edit, undo, redo, reopen or pour change since capture
-  drops the job unpublished, and its receipt answers stale. Sessions sharing a store share four
-  live slots. A submit retires only that session’s stale jobs and is refused if the store is still
+  `done`. A report can be collected at most once. An edit, undo, redo, reopen or pour change
+  since capture makes the job stale, so the store discards it without publishing a report.
+  The store remembers the last 64 collected or stale receipts. A repeat ask returns “already
+  collected” or `StaleRevision` while the record is retained. The oldest record is evicted first;
+  asking for an evicted receipt returns `NotFound`. Sessions sharing a store share four live
+  slots. A submit retires only that session’s stale jobs and is refused if the store is still
   full. Asking from another session returns `NotFound` for a live receipt without disturbing the
   review. Hosts should cancel outstanding receipts when a session closes. Receipts are
   runtime state only: never saved, never in undo history, with no format number. Requesting and

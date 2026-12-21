@@ -226,10 +226,13 @@ enum Closed {
 /// cloned into snapshots, saved or recorded in undo history.
 ///
 /// Every submit and ask advances a job by at most its budget in phases (see [`RoutingJob`]).
-/// A receipt answers `pending` until its job finishes, then
-/// `done` exactly once; asking again is refused as already collected. Only the capturing
-/// session can advance a job or retire it as stale after a board, revision, opening or pour
-/// policy change. Hosts can cancel abandoned jobs by receipt when a session closes.
+/// Only the capturing session can advance a job or retire it as stale after a board, revision,
+/// opening or pour policy change. Hosts can cancel abandoned jobs by receipt when a session closes.
+///
+/// A report can be collected at most once. Repeat asks return “already collected” or
+/// [`CommandError::StaleRevision`] for the last 64 collected or stale receipts
+/// ([`MAX_CLOSED_ROUTING_RECEIPTS`]). The oldest record is evicted first; subsequent asks
+/// for that receipt return [`CommandError::NotFound`].
 #[derive(Default)]
 pub struct RoutingJobs {
     live: BTreeMap<RoutingReceipt, RoutingJob>,
