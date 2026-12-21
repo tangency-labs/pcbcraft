@@ -189,10 +189,12 @@ pub fn walkaround(query: &ClearanceQuery, request: &Request, budget: usize, canc
 
 /// Reject malformed requests before any search work or asynchronous capture. Circular copper
 /// arcs are fixed obstacles checked by the query's exact sweep predicates; stored teardrop
-/// intents still refuse, because the query does not project their copper.
+/// intents still refuse, because the query does not project their copper, and so does a board with
+/// blind or buried vias.
 fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<(), CommandError> {
     if let Some(view) = query.authority().view() {
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        view.require_through_vias("Guided routing").map_err(CommandError::Unavailable)?;
     }
     if !crate::wire::valid_point(&request.head)
         || !crate::wire::valid_point(&request.target)

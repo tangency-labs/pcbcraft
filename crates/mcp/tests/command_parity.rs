@@ -911,6 +911,14 @@ fn board_cases(coverage: &mut Coverage) {
     let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
     let board = &state["project"]["boards"][0]["id"];
     let copper_stack: Vec<_> = s.project().unwrap().board_setup().unwrap().copper_stack().map(|facts| facts.layer).collect();
+    // Exercise a real through-to-blind edit without changing the two-layer cases below.
+    let mut multilayer = Session::default();
+    multilayer.execute("project.new", &json!({"create_board":true})).unwrap();
+    seed(&mut multilayer, "pcb.initialize_board_setup", json!({"copper_layers":4}));
+    let stack: Vec<_> = multilayer.project().unwrap().board_setup().unwrap().copper_stack().map(|facts| facts.layer).collect();
+    let placed = seed(&mut multilayer, "pcb.add_via", json!({"at":{"x_nm":5_000_000,"y_nm":5_000_000}}));
+    let via = &placed["project"]["boards"][0]["vias"][0]["id"];
+    coverage.run(&multilayer, &[("pcb.set_via_span", Edit, json!({"vias":[via],"span":{"start":stack[0],"end":stack[1]},"expected_revision":null}))]);
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
     coverage.run(
         &s,

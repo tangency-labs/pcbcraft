@@ -60,6 +60,7 @@ fn stale_label(stale: Stale) -> &'static str {
         Stale::Worse => "worse than accepted",
         Stale::LimitChanged => "limit changed",
         Stale::Moved => "moved",
+        Stale::NetsChanged => "jumper nets changed",
         Stale::ObjectMissing => "object removed",
         Stale::Resolved => "no longer found",
         Stale::NotChecked => "not checked",

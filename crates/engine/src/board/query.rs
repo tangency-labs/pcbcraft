@@ -94,11 +94,12 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Session {
-    /// Filter the addressed board's routed copper (straight tracks, circular arcs and through vias)
+    /// Filter the addressed board's routed copper (straight tracks, circular arcs and vias)
     /// without edits, selection changes or history. Accepts bounded query text rather than a
     /// caller-constructed tree. Unknown or ambiguous values and unsupported predicates refuse the
     /// whole request, even on an empty board. A board with teardrops or unsupported copper
-    /// geometry refuses the request instead of returning partial rows.
+    /// geometry refuses the request instead of returning partial rows. A via matches each layer it
+    /// reaches.
     pub fn query_board_objects(&self, target: BoardTarget, text: &str) -> Result<Matches, Error> {
         let syntax = query::parse(text).map_err(Error::Syntax)?;
         let snapshot = self.snapshot().ok_or(Error::UnknownBoard)?;
@@ -133,9 +134,10 @@ impl Session {
             layers: std::slice::from_ref(&arc.layer),
             net: membership.get(&arc.id).copied(),
         });
-        let vias = board.vias().iter().map(|via| Row {
+        let spans: Vec<_> = board.vias().iter().map(super::track::Via::span_layers).collect();
+        let vias = board.vias().iter().zip(&spans).map(|(via, span)| Row {
             object: ObjectMatch { kind: ObjectKind::Via, id: via.id },
-            layers: &copper,
+            layers: span.as_deref().unwrap_or(&copper),
             net: membership.get(&via.id).copied(),
         });
         Ok(Matches {

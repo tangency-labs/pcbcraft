@@ -2,6 +2,7 @@ mod attachment;
 mod detachment;
 mod healing;
 mod joining;
+mod landing;
 mod redraws;
 mod segments;
 mod snapping;
@@ -554,14 +555,14 @@ fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
     let key = |x| symbol_key(x, true);
     let build = || {
         builds.set(builds.get() + 1);
-        Some(pcbcraft_engine::Project::clone(&project))
+        Some(crate::schematic_canvas::landing::Candidate::plain(pcbcraft_engine::Project::clone(&project)))
     };
 
     let first = cache.get(&project, revision, key(1), build).unwrap();
     let again = cache.get(&project, revision, key(1), build).unwrap();
     assert_eq!(builds.get(), 1, "the same snapped inputs must reuse the candidate");
     assert_eq!(cache.hits(), 1);
-    assert!(std::ptr::eq(first.wires(), again.wires()));
+    assert!(std::ptr::eq(first.project.wires(), again.project.wires()));
 
     cache.get(&project, revision, key(2), build);
     assert_eq!(builds.get(), 2, "a new snapped position builds a new candidate");

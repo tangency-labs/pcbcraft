@@ -62,7 +62,7 @@ class DesignRulesSchemaTests(unittest.TestCase):
         for command, schema in self.schemas.items():
             validator = self.validators[command]
             self.assertTrue(validator.is_valid(make_definition(scope={})))
-            for term in ("boards", "net_classes"):
+            for term in ("boards", "net_classes", "nets"):
                 term_schema = schema["properties"]["scope"]["properties"][term]
                 self.assertEqual((term_schema["minItems"], term_schema["maxItems"], term_schema["uniqueItems"]), (1, MAX_SCOPE_IDS, True))
                 self.assertTrue(validator.is_valid(make_definition(scope={term: [SAMPLE_ID]})))

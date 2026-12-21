@@ -827,7 +827,7 @@ pub fn type_filter(ui: &mut Ui, current: &mut usize) {
     *current = TYPES.iter().position(|s| *s == value).unwrap_or(0);
 }
 
-/// The single acquisition action leads to folder/bundle selection on either platform.
+/// Folder and bundle selection for native libraries on either platform.
 pub fn add_choices(ui: &mut Ui) -> (bool, bool) {
     ui.set_min_width(Tokens::get().control_height * 8.0);
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -835,10 +835,21 @@ pub fn add_choices(ui: &mut Ui) -> (bool, bool) {
         .tool_icon(crate::workspace::ToolIcon::LibraryFolder(crate::workspace::LibraryFolderAction::Add))
         .show(ui);
     let bundle = crate::MenuItem::new("Choose bundle…").tool_icon(crate::workspace::ToolIcon::Shared("library")).show(ui);
-    crate::menu::separator(ui);
-    crate::MenuItem::new("Connect Git…").enabled(false).show(ui);
-    crate::MenuItem::new("Connect remote catalog…").enabled(false).show(ui);
     (folder, bundle)
+}
+
+/// Available provider choices for **Add connection +**, with no disabled placeholder rows.
+/// Each entry supplies `(label, handle)` so the menu row publishes a stable live MCP target.
+pub fn connection_choices(ui: &mut Ui, providers: &[(&str, &str)]) -> Option<usize> {
+    ui.set_min_width(Tokens::get().control_height * 8.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut chosen = None;
+    for (index, &(label, handle)) in providers.iter().enumerate() {
+        if crate::MenuItem::new(label).named(handle).show(ui) {
+            chosen = Some(index);
+        }
+    }
+    chosen
 }
 
 /// Main item titles use the same interface introduction face as the app's catalog forms.

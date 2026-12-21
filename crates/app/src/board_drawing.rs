@@ -10,6 +10,7 @@ use pcbcraft_engine::{
         drawing::{
             Drawing,
             code::{Code, Rect as CodeSquare},
+            dimensions::Anchor,
         },
         setup::LayerPurpose,
         view::BoardView,
@@ -46,6 +47,7 @@ struct Edit {
     held: bool,
     handle: Option<Handle>,
     radial: Option<RadialDrag>,
+    resize: Option<SizeDrag>,
 }
 
 #[derive(Clone, Debug)]
@@ -54,11 +56,42 @@ struct RadialDrag {
     last: Option<(i64, Result<Drawing, String>)>,
 }
 
+/// A drag of an outer edge of an outline with arcs: it sets the size along the axis across the
+/// edge, so the opposite side and every radius stay.
+#[derive(Clone, Debug)]
+struct SizeDrag {
+    axis: usize,
+    anchor: Anchor,
+    size_nm: i64,
+    last: Option<(i64, Result<Drawing, String>)>,
+}
+
+impl SizeDrag {
+    /// The resize that dragging this edge starts; `None` for an edge that can't be dragged alone.
+    fn new(drawing: &Drawing, edge: usize) -> Option<Self> {
+        let (axis, anchor) = drawing.outer_edge(edge).filter(|_| !drawing.arcs.is_empty())?;
+        let (low, high) = drawing.extent(axis)?;
+        Some(Self { axis, anchor, size_nm: high - low, last: None })
+    }
+
+    /// Follow the pointer, solving once per changed size.
+    fn update(&mut self, view: BoardView<'_>, drawing: &Drawing, (dx, dy): (i64, i64)) {
+        let by = if self.axis == 0 { dx } else { dy };
+        let size = self.size_nm.saturating_add(if self.anchor == Anchor::Start { by } else { by.saturating_neg() });
+        if self.last.as_ref().map(|last| last.0) != Some(size) {
+            self.last = Some((size, view.preview_outline_size(drawing.id, self.axis, size, self.anchor).map_err(|error| error.to_string())));
+        }
+    }
+}
+
 impl Edit {
     /// Keep arc centers and endpoints together for both the paint pass and the final command.
     fn preview(&self) -> Result<Drawing, String> {
         if let Some(radial) = &self.radial {
             return radial.last.as_ref().map(|(_, result)| result.clone()).unwrap_or_else(|| Err("Choose a radius.".into()));
+        }
+        if let Some(resize) = &self.resize {
+            return resize.last.as_ref().map_or_else(|| Ok(self.drawing.clone()), |(_, result)| result.clone());
         }
         let mut candidate = self.drawing.clone();
         if !candidate.arcs.is_empty()
@@ -184,6 +217,8 @@ impl<'a> ZoneUse<'a> {
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) zone: bool,
+    /// Temporary Browser outline, separate from editable selection.
+    pub(super) browser_hover: Option<uuid::Uuid>,
     pub(super) zone_choices: Option<(pcbcraft_engine::board::view::BoardTarget, u64, Vec<crate::board_net_choice::NetChoice>)>,
     pub(super) zone_target: Option<pcbcraft_engine::nets::ClassTarget>,
     /// A chosen net owns its revision before the first point, and between repeated creations.
@@ -459,6 +494,12 @@ fn drag_target<'a>(
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
     let handle = |drawing: &'a Drawing| {
+        if !drawing.arcs.is_empty()
+            && !drawing.is_anchored()
+            && let Some(edge) = canvas.nearest_edge(pointer, path(drawing), |edge| drawing.outer_edge(edge).is_some())
+        {
+            return Some((drawing, Some(Handle::Edge(edge))));
+        }
         if drawing.is_anchored() || !drawing.arcs.is_empty() {
             return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
         }
@@ -838,14 +879,19 @@ pub(super) fn interact(
             let radial = radial_center(view, drawing)
                 .filter(|center| !move_requested && camera.screen(*center, rect).distance(origin) > 6. && hit(origin, camera, rect, view, drawing))
                 .map(|center| RadialDrag { center, last: None });
+            let resize = match handle {
+                Some(Handle::Edge(edge)) => SizeDrag::new(drawing, edge),
+                _ => None,
+            };
             state.select(Some(drawing.id.to_string()));
             state.edit = Some(Edit {
                 source,
                 drawing: drawing.clone(),
-                drag: Drag::new(Canvas { camera, rect }, path(drawing), origin, handle),
+                drag: Drag::new(Canvas { camera, rect }, path(drawing), origin, handle.filter(|_| resize.is_none())),
                 held: !move_requested,
                 handle,
                 radial,
+                resize,
             });
         }
     }
@@ -867,6 +913,9 @@ pub(super) fn interact(
             let canvas = Canvas { camera, rect };
             let external = drawings.iter().filter(|drawing| drawing.id != edit.drawing.id).flat_map(|drawing| drawing.points.iter().copied());
             edit.drag.update(canvas, pointer, external, modifiers.alt);
+            if let Some(resize) = &mut edit.resize {
+                resize.update(view, &edit.drawing, edit.drag.moved());
+            }
         }
         let completed = if edit.held { response.drag_stopped_by(PointerButton::Primary) } else { response.clicked() && !move_requested };
         if completed {
@@ -1358,7 +1407,7 @@ mod tests {
         }
         let source = h.state().views.active.input(h.state().session()).unwrap();
         let drag = Drag::new(Canvas { camera: &camera, rect }, path(drawing), rect.center(), None);
-        let mut edit = Edit { source, drawing: drawing.clone(), drag, held: true, handle: None, radial: None };
+        let mut edit = Edit { source, drawing: drawing.clone(), drag, held: true, handle: None, radial: None, resize: None };
         for dx in [5_000_000, 10_000_000] {
             for (p, original) in edit.drag.points.iter_mut().zip(&drawing.points) {
                 p.x_nm = original.x_nm + dx;

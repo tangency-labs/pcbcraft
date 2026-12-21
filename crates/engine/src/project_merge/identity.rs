@@ -118,6 +118,21 @@ impl Renumber {
         }
         match value {
             Value::Object(fields) if key == "local_nets" => self.fields(fields),
+            // Waivers store sorted object names. Only the footprint number moves; pad names
+            // and indexed mechanical openings belong to that footprint's definition.
+            Value::Object(fields) if key == "waivers" => {
+                if let Some(Value::Array(items)) = fields.get_mut("items") {
+                    for item in items.iter_mut() {
+                        let Some(text) = item.as_str() else { continue };
+                        let (object, suffix) = text.split_at(text.find(':').unwrap_or(text.len()));
+                        if let Some(moved) = self.token(object) {
+                            *item = json!(format!("{moved}{suffix}"));
+                        }
+                    }
+                    items.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                }
+                Ok(())
+            }
             // A `{library, id, revision}` reference pins a library item, whose `id` is a library
             // name even when it reads like `symbol-12`.
             Value::Object(fields) if is_library_reference(fields) => Ok(()),
