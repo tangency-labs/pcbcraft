@@ -522,7 +522,7 @@ fn alternate_package_model_provider_removal_refuses_until_restored() {
     second["model"] = json!({
         "kind": "library",
         "definition": {"library": "parts-demo", "id": "alternate-body", "revision": 1},
-        "alignment": {"rotation_mdeg": {"x": 0, "y": 0, "z": 0}}
+        "alignment": {"rotation_mdeg": {"x": 0, "y": 0, "z": 90000}}
     });
     part["packages"]["alternate"] = second;
     write_parts("parts/resistor.json", &part.to_string());
