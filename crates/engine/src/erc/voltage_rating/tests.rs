@@ -509,3 +509,72 @@ fn rules_and_decoupling_are_saved_together() {
     let header = |documents: &crate::persistence::Documents| serde_json::from_slice::<Json>(&documents[ENTRY_POINT]).unwrap()["format"].clone();
     assert_eq!((header(&alone), header(&save(&session))), (json!("pcbcraft-project/80"), json!("pcbcraft-project/80")));
 }
+
+/// A class via limit saves beside voltage rating rules, ERC waivers and custom placement columns
+/// in a folder and in a `.pc` archive. Clearing the last limit returns the earlier saved bytes, and
+/// class drill limits ride the same header.
+#[test]
+fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
+    use crate::persistence::{decode_packed, encode_packed, has_current_write_formats};
+    let mut session = session();
+    place(&mut session, "rated", 0, ["VCC", "GND"]);
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    apply(&mut session, SET, rules(50)).unwrap();
+    let key = report(&session).findings[0].key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
+    apply(&mut session, crate::board::identity::CREATE_BOARD, json!({})).unwrap();
+    let (board, layer) = {
+        let board = session.project().unwrap().boards().next().unwrap();
+        (board.target.board, board.layers()[0].id)
+    };
+    let content = json!({
+        "name":"Assembly", "board":board, "units":"mm", "file_stem":"assembly", "gerber_layers":[layer], "drill":true,
+        "placement_columns":[{"field":"reference","title":"Designator"}],
+    });
+    apply(&mut session, crate::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":Uuid::from_u128(0x86),"content":content})).unwrap();
+    apply(&mut session, net_classes::CREATE, json!({"name":"Clock","rules":{}})).unwrap();
+    let id = session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Clock").unwrap().id;
+    let update = |session: &mut Session, limits: Json, via_limit: Json| {
+        apply(session, net_classes::UPDATE, json!({"class":id,"name":"Clock","rules":limits,"max_via_count":via_limit})).unwrap();
+    };
+    // Save as a folder and as an archive, reopen both, and return the folder documents.
+    let check = |session: &Session, format: &str| {
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Json = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], format);
+        assert!(entry.get("rating_rules").is_some() && entry.get("erc_waivers").is_some(), "{entry}");
+        assert_eq!(entry["output_recipes"][0]["content"]["placement_columns"][0]["title"], "Designator");
+        let project = session.project().unwrap();
+        let archive = decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+        assert_eq!(archive.documents, saved);
+        for opened in [decode_documents(&saved).unwrap(), decode_documents(&archive.documents).unwrap()] {
+            assert!(has_current_write_formats(&saved, &opened));
+            assert_eq!(opened.rating_rules(), project.rating_rules());
+            assert_eq!(opened.erc_waivers(), project.erc_waivers());
+            assert_eq!(opened.output_recipes(), project.output_recipes());
+            assert_eq!(opened.net_classes().definitions, project.net_classes().definitions);
+            assert_eq!(encode_documents(opened).unwrap(), saved);
+        }
+        saved
+    };
+    let before = check(&session, "pcbcraft-project/83");
+    update(&mut session, json!({}), json!(2));
+    let limited = check(&session, "pcbcraft-project/86");
+    let entry: Json = serde_json::from_slice(&limited[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["net_classes"]["definitions"][0]["max_via_count"], 2);
+    update(&mut session, json!({}), Json::Null);
+    assert_eq!(check(&session, "pcbcraft-project/83"), before);
+
+    // A class drill limit shares the via limit header and stays when the via limit is cleared.
+    let holes = json!({"min_plated_drill_nm":500_000});
+    update(&mut session, holes.clone(), json!(2));
+    let both = check(&session, "pcbcraft-project/86");
+    let entry: Json = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["net_classes"]["format"], net_classes::VIA_COUNT_FORMAT);
+    update(&mut session, holes, Json::Null);
+    let holes_only = check(&session, "pcbcraft-project/84");
+    let entry: Json = serde_json::from_slice(&holes_only[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["net_classes"]["format"], net_classes::HOLE_FORMAT);
+    session.apply("edit.undo", &Json::Null).unwrap();
+    assert_eq!(check(&session, "pcbcraft-project/86"), both);
+}

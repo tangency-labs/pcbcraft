@@ -102,10 +102,10 @@ pub(crate) const CLASS_HOLE_PROJECT_FORMAT: &str = "pcbcraft-project/84";
 /// required `matching_groups` list. Written only while a project without a board has matching
 /// groups; a registered board saves them in its own document.
 pub const MATCHING_PROJECT_FORMAT: &str = "pcbcraft-project/85";
-/// Project/80 with every one of its records optional, decoupling ties included, plus net classes
-/// with a maximum via count, which it requires. Written only while a class sets one, so earlier
-/// readers report a newer file instead of an unknown class field, and other projects keep their
-/// header.
+/// Project/85 with every one of its records optional, matching groups and class drill and slot
+/// limits included, plus net classes with a maximum via count, which it requires. Written only
+/// while a class sets one, so earlier readers report a newer file instead of an unknown class
+/// field, and other projects keep their header.
 pub(crate) const CLASS_VIA_COUNT_PROJECT_FORMAT: &str = "pcbcraft-project/86";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
@@ -1222,6 +1222,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// requires `erc_waivers`. Project/83 makes waivers optional and requires custom placement columns.
 /// Project/84 makes the columns optional and requires class hole limits.
 /// Project/85 makes class hole limits optional as well and requires `matching_groups` and no registered board.
+/// Project/86 makes the groups optional too and requires a class with a maximum via count.
 /// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
@@ -1284,13 +1285,16 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // Project/84 requires class hole limits and makes the layout optional.
     // Project/85 makes both optional, and requires `matching_groups` in a project without a board. The
     // groups are checked below, once the net registry is loaded.
+    // Project/86 makes the groups and every earlier record optional, and requires a class maximum
+    // via count, which is checked below with the net-class catalog.
+    let class_via_count_format = project.format == CLASS_VIA_COUNT_PROJECT_FORMAT;
     let matching_format = project.format == MATCHING_PROJECT_FORMAT;
     let schematic_groups = project.matching_groups.take();
-    if matching_format != schematic_groups.is_some() {
+    if !class_via_count_format && matching_format != schematic_groups.is_some() {
         check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
     }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
-    let placement_format = matching_format || class_hole_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let placement_format = class_via_count_format || matching_format || class_hole_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1313,8 +1317,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         (false, None) => crate::erc::voltage_rating::Rules::default(),
         (required, _) => check_project_field(&project.format, "rating_rules", required, !required).map(|()| Default::default())?,
     };
-    let class_via_count_format = project.format == CLASS_VIA_COUNT_PROJECT_FORMAT;
-    let decoupling_format = rating_format || class_via_count_format || project.format == DECOUPLING_PROJECT_FORMAT;
+    let decoupling_format = rating_format || project.format == DECOUPLING_PROJECT_FORMAT;
     let decoupling = match (decoupling_format, project.decoupling.take()) {
         (true, None) if rating_format => crate::decoupling::Decoupling::default(),
         (true, Some(ties)) if !ties.is_empty() => {
@@ -1323,7 +1326,6 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, Some(_)) => return Err(format!("{ENTRY_POINT}: decoupling must hold a tie or a default distance.")),
         (false, None) => crate::decoupling::Decoupling::default(),
-        (true, None) if class_via_count_format => crate::decoupling::Decoupling::default(),
         (required, _) => check_project_field(&project.format, "decoupling", required, !required).map(|()| Default::default())?,
     };
     let comment_format = project.format == COMMENT_PROJECT_FORMAT;
@@ -1338,7 +1340,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     };
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
     // The formats that accept every earlier record, each of them optional.
-    let open_format = page_reference_format || comment_format || decoupling_format || class_via_count_format;
+    let open_format = page_reference_format || comment_format || decoupling_format;
     let page_references = match (open_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
         (false, None) => None,
@@ -1501,7 +1503,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         has_columns = true;
     }
-    if placement_format && !class_hole_format && !matching_format && !has_columns {
+    if placement_format && !class_hole_format && !matching_format && !class_via_count_format && !has_columns {
         return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
     }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
@@ -1863,9 +1865,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         return Err(format!("Class maximum via count requires {CLASS_VIA_COUNT_PROJECT_FORMAT}, and that format requires it."));
     }
     let class_holes = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits);
-    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format) {
+    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format && !class_via_count_format) {
         return Err(format!(
-            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT} or {MATCHING_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
+            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {CLASS_VIA_COUNT_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
         ));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);

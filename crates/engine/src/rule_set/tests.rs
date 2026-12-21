@@ -723,3 +723,19 @@ fn only_scoped_rules_that_limit_something_are_kept() {
         assert!(session.project().unwrap().design_rules().is_empty());
     }
 }
+
+/// A rule set does not carry a class's maximum via count, and an import keeps the one the project has.
+#[test]
+fn an_updated_class_keeps_its_maximum_via_count() {
+    let mut session = source();
+    let power = named(&session, "Power").id;
+    let rules = named(&session, "Power").rules.clone();
+    edit(&mut session, net_classes::UPDATE, json!({"class":power,"name":"Power","rules":rules,"max_via_count":2})).unwrap();
+    let document = export(&mut session);
+    let index = document["net_classes"].as_array().unwrap().iter().position(|class| class["id"] == json!(power)).unwrap();
+    assert!(document["net_classes"][index].get("max_via_count").is_none(), "{document}");
+    let mut changed = document.clone();
+    changed["net_classes"][index]["name"] = json!("Supply");
+    import(&mut session, &changed, json!({}));
+    assert_eq!(named(&session, "Supply").max_via_count, Some(2));
+}
