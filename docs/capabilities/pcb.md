@@ -184,6 +184,25 @@
   measured values at or below their limits. This comparison is not a package qualification,
   a measurement of interactive performance or a fabrication sign-off. The report lists
   unsupported checks separately; no HDI or large-package workload is qualified by this API.
+- `Session::routing_job` captures the same review as a resumable job, so a long review can run
+  on the shared bounded snapshot queue or behind a receipt. Building the candidate, checking the
+  baseline, checking the candidate and assembling the report are four phases (incomplete,
+  canceled and failed runs only assemble); one budget unit is one phase, at most one full design
+  check of a proposal within the 8,192-item limit. `Session::routing_job_report` runs the same
+  job at once, so both give equal reports. A host-owned `RoutingJobs` returns `done` when a
+  submit finishes within its budget. Otherwise it returns `pending` with an opaque UUID receipt
+  and stage progress; later asks advance the job by their own budget and return `pending` or
+  `done`. A report can be collected at most once. An edit, undo, redo, reopen or pour change
+  since capture makes the job stale, so the store discards it without publishing a report.
+  The store remembers the last 64 collected or stale receipts. While a record is retained, a
+  repeat ask from the owning session returns “already collected” or `StaleRevision`. The oldest
+  record is evicted first; asking for an evicted receipt returns `NotFound`. Sessions sharing a
+  store share four live slots. A submit retires only that session’s stale jobs and is refused if
+  the store is still full. Asking from another session returns `NotFound` for both live and
+  closed receipts without disturbing the review. Hosts should cancel outstanding receipts when a
+  session closes. Receipts are
+  runtime state only: never saved, never in undo history, with no format number. Requesting and
+  asking are read-only. No MCP command exposes routing receipts yet.
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
@@ -307,7 +326,8 @@
   needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
-  clearance. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
+  clearance. A signal path member is tuned on its longest unshared segment unless a track is
+  named. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
 - `pcb.tune_pair_length` meanders both tracks of a straight differential-pair run together,
   keeping the gap and adding no skew, to add a length or reach a mean-length or matching-group
   target, in one undo step. See [Length tuning](../pcb/length-tuning.md#differential-pairs).
@@ -622,7 +642,8 @@ a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a p
 limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
-named. DRC and the router do not use them yet.
+named; a path member adds each segment's length, the length it still needs and its default
+tuning segment. DRC and the router do not use them yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
@@ -639,7 +660,11 @@ instances in 256 groups. Copy/Cut leave groups project-owned; pasted independent
 parts start ungrouped. Rules that consume groups are later work. Net-class and
 part-group removal commands expose referencing record identities, support
 read-only `dry_run` previews, and can explicitly rebind references in one undo
-step without cascade deletion.
+step without cascade deletion. Bulk assignment commands accept 1–4096 complete
+target sets, subject to transport byte limits, with per-target dry-run previews.
+A changed, accepted request creates one Undo step; a no-op creates none and a bad
+target refuses all entries. The schematic Properties panel supports relative class
+changes on multiple nets. There is no part-group multi-select widget.
 
 The boardless PCB workspace explains setup, footprint updates and routing, with
 explicit Create board and Open schematic actions. Create board opens a disposable

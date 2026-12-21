@@ -9,10 +9,119 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub mod check;
+
+pub use self::check::{CHECK_OUTPUT_ORIGINS, MIXED_ORIGINS_CODE, MixedOriginFinding, OriginCheckReport, OutputOrigin, check_output_origins};
+
 /// Replace the addressed board's placement origin, or restore the built-in one with null.
 pub const SET_PLACEMENT_ORIGIN: &str = "pcb.set_placement_origin";
 /// The saved vocabulary of a placement origin record.
 const FORMAT: &str = "pcbcraft-origin/1";
+
+/// The kind of coordinate origin recorded on a manufacturing output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginKind {
+    /// Board coordinate zero (0, 0).
+    BoardOrigin,
+    /// The board's or recipe's placement origin (e.g. outline lower-left or fixed point).
+    PlacementOrigin,
+    /// A drill-file coordinate origin.
+    DrillOrigin,
+    /// Absolute sheet/board coordinate origin.
+    Absolute,
+}
+
+impl OriginKind {
+    /// All serialized spellings of [`OriginKind`].
+    pub const ALL: [&'static str; 4] = ["board_origin", "placement_origin", "drill_origin", "absolute"];
+
+    /// The canonical serialized name of this origin kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BoardOrigin => "board_origin",
+            Self::PlacementOrigin => "placement_origin",
+            Self::DrillOrigin => "drill_origin",
+            Self::Absolute => "absolute",
+        }
+    }
+}
+
+/// Distance units in an emitted file, independent of the recipe's selectable units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Units {
+    Mm,
+    In,
+    /// IPC-D-356A CUST 0: one count is 2,540 nm.
+    TenThousandthInch,
+}
+
+/// Axes for output distances from the datum, before any bottom-side reflection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Axes {
+    #[serde(rename = "x_right_y_up")]
+    RightUp,
+    #[serde(rename = "x_right_y_down")]
+    RightDown,
+}
+
+/// Canonical coordinate origin recorded in a manufacturing output's manifest or report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginRecord {
+    /// Which coordinate origin was used.
+    pub kind: OriginKind,
+    /// The origin point in board coordinates (integer nanometres, Y down).
+    pub at: Point,
+    /// Output distances, not the unit of `at`. Legacy records lack frame metadata.
+    pub units: Option<Units>,
+    pub axes: Option<Axes>,
+    pub bottom_side: Option<BottomSide>,
+}
+
+impl OriginRecord {
+    /// Construct an origin record with the given kind and board point.
+    pub const fn new(kind: OriginKind, at: Point) -> Self {
+        Self { kind, at, units: Some(Units::Mm), axes: Some(Axes::RightUp), bottom_side: Some(BottomSide::ViewedFromTop) }
+    }
+
+    /// The canonical board origin at (0, 0).
+    pub const fn board_origin() -> Self {
+        Self::new(OriginKind::BoardOrigin, Point { x_nm: 0, y_nm: 0 })
+    }
+
+    /// The physical board datum is already normalized to nm. Both documented axis
+    /// changes and Frame::place's bottom reflection are about that datum: they change
+    /// local vectors, never the board point. Never infer a missing convention.
+    fn normalized(self) -> Option<Frame> {
+        match (self.units?, self.axes?, self.bottom_side?) {
+            (
+                Units::Mm | Units::In | Units::TenThousandthInch,
+                Axes::RightUp | Axes::RightDown,
+                BottomSide::ViewedFromTop | BottomSide::ViewedFromBottom,
+            ) => Some(Frame { origin: self.at }),
+        }
+    }
+
+    pub(crate) fn with_bottom(self, bottom_side: BottomSide) -> Self {
+        Self { bottom_side: Some(bottom_side), ..self }
+    }
+
+    /// Validate that the recorded origin point lies inside the board coordinate range.
+    pub fn validate(&self) -> Result<(), String> {
+        if !crate::wire::valid_point(&self.at) {
+            return Err("The origin record point must lie inside the board coordinate range.".into());
+        }
+        Ok(())
+    }
+
+    /// Format the origin kind and point in millimetres for findings, drawings and reviews, for
+    /// example `placement_origin (-5.000000 mm, 35.000000 mm)`.
+    pub fn describe(self) -> String {
+        format!("{} ({} mm, {} mm)", self.kind.as_str(), super::fabrication::mm(self.at.x_nm, 6), super::fabrication::mm(self.at.y_nm, 6))
+    }
+}
 
 /// Where output coordinates are measured from. Requests and saved files are read through
 /// the same strict path, so both refuse fields an anchor's kind does not use.
@@ -120,6 +229,18 @@ impl Resolved {
     /// The transform from board coordinates to this origin's output frame.
     pub fn frame(self) -> Frame {
         Frame { origin: self.at }
+    }
+
+    /// The canonical origin record for manifests, reports and cross-output origin checks.
+    /// Validates the point against the board coordinate range so producers never emit a
+    /// manifest record that readers reject.
+    pub fn record(self) -> Result<OriginRecord, String> {
+        let record = match self.anchor {
+            Anchor::BoardZero => OriginRecord::board_origin(),
+            Anchor::OutlineLowerLeft | Anchor::Point { .. } => OriginRecord::new(OriginKind::PlacementOrigin, self.at),
+        };
+        record.validate()?;
+        Ok(record)
     }
 }
 
@@ -232,8 +353,57 @@ impl<'a> BoardView<'a> {
                 Point { x_nm: min.x_nm, y_nm: max.y_nm }
             }
         };
+        if !crate::wire::valid_point(&at) {
+            return Err("The placement origin must lie inside the board coordinate range.".into());
+        }
         Ok(Resolved { anchor, source, at, axes: "x_right_y_up" })
     }
+}
+
+/// Missing fields mean an unverified frame, not a default origin. Still reject
+/// misspelled fields, malformed values and unsupported conventions.
+pub(crate) fn read_record<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<OriginRecord>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Coordinates {
+        x_nm: Option<i64>,
+        y_nm: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Record {
+        kind: Option<OriginKind>,
+        at: Option<Coordinates>,
+        units: Option<Units>,
+        axes: Option<Axes>,
+        bottom_side: Option<BottomSide>,
+    }
+    Ok(Option::<Record>::deserialize(reader)?.and_then(|record| {
+        let at = record.at?;
+        Some(OriginRecord {
+            kind: record.kind?,
+            at: Point { x_nm: at.x_nm?, y_nm: at.y_nm? },
+            units: record.units,
+            axes: record.axes,
+            bottom_side: record.bottom_side,
+        })
+    }))
+}
+
+/// JSON Schema for one canonical [`OriginRecord`].
+pub(crate) fn record_schema() -> Value {
+    let coordinate = json!({"type":"integer","minimum":-crate::schematic::MAX_CENTER_NM,"maximum":crate::schematic::MAX_CENTER_NM});
+    json!({
+        "type":["object","null"],
+        "properties":{
+            "kind":{"type":"string","enum":OriginKind::ALL},
+            "units":{"enum":["mm","in","ten_thousandth_inch",null]},
+            "axes":{"enum":["x_right_y_up","x_right_y_down",null]},
+            "bottom_side":{"enum":["viewed_from_top","viewed_from_bottom",null]},
+            "at":{"type":"object","properties":{"x_nm":coordinate,"y_nm":coordinate},"additionalProperties":false}
+        },
+        "additionalProperties":false
+    })
 }
 
 /// The shared catalog accepts one anchor object or null.

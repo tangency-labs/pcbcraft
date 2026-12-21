@@ -97,7 +97,12 @@ fn runs() -> (GeneratedRun, GeneratedRun) {
 }
 
 fn runs_with_drills(drill: bool) -> (GeneratedRun, GeneratedRun) {
+    runs_with_options(drill, false)
+}
+
+fn runs_with_options(drill: bool, test_netlist: bool) -> (GeneratedRun, GeneratedRun) {
     let (mut session, mut content) = fixture(drill);
+    content["test_netlist"] = json!(test_netlist);
     let mut capture = |stem| {
         content["file_stem"] = json!(stem);
         set_recipe(&mut session, &content);
@@ -745,7 +750,8 @@ fn corrupt_prior_provenance_refuses_replacement() {
     }
 }
 
-/// Exercise both engine generations: older records omitted the census even for drill jobs.
+/// Exercise both engine generations: older records omitted the census even for drill jobs, and
+/// newer ones may list blind and buried via files with their layers.
 #[cfg(target_os = "linux")]
 #[test]
 fn drill_census_is_optional_but_strict_when_present() {
@@ -777,6 +783,19 @@ fn drill_census_is_optional_but_strict_when_present() {
         record["drill_census"] = if drill { census.clone() } else { json!(null) };
         fs::write(destination.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
         publish_package_folder(&destination, &old, PackageMode::Replace).unwrap();
+        if drill {
+            // A blind or buried via file's entries name the copper layers it joins.
+            let mut spans = census.clone();
+            let mut entry = census["entries"][0].clone();
+            entry["layers"] = json!([1, 2]);
+            spans["entries"].as_array_mut().unwrap().push(entry);
+            (spans["board_plated_total"], spans["file_plated_total"]) = (json!(2), json!(2));
+            // The folder now holds the old run's package, so its own record carries the census.
+            let mut spanned = serde_json::to_value(old.record()).unwrap();
+            spanned["drill_census"] = spans;
+            fs::write(destination.join(MANIFEST), serde_json::to_vec(&spanned).unwrap()).unwrap();
+            publish_package_folder(&destination, &old, PackageMode::Replace).unwrap();
+        }
         let mut legacy = serde_json::to_value(old.record()).unwrap();
         legacy.as_object_mut().unwrap().remove("drill_census");
         fs::write(destination.join(MANIFEST), serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -808,6 +827,128 @@ fn prior_variant_manifest_is_replaceable_and_validated() {
     assert_eq!(publish_package_folder(&destination, &new, PackageMode::Replace), Ok(PackagePublication::Published));
     assert_eq!(read_package(&destination), expected(&new));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// Packages with and without a test netlist publish and replace cleanly, legacy manifests
+/// without origin records remain replaceable, and malformed records or extra fields are refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn origin_records_are_optional_for_legacy_and_strict_when_present() {
+    for test_netlist in [false, true] {
+        let (old, new) = runs_with_options(true, test_netlist);
+        assert!(old.record().manifest.origin_record.is_some());
+        assert_eq!(old.record().manifest.test_netlist_origin.is_some(), test_netlist);
+        let dir = private_parent().unwrap();
+        let destination = dir.path().join("fab");
+        assert_eq!(publish_package_folder(&destination, &old, PackageMode::Create), Ok(PackagePublication::Published));
+        assert_eq!(publish_package_folder(&destination, &new, PackageMode::Replace), Ok(PackagePublication::Published));
+        assert_eq!(read_package(&destination), expected(&new));
+
+        // Legacy manifests created before origin records remain replaceable.
+        let mut legacy = serde_json::to_value(new.record()).unwrap();
+        legacy.as_object_mut().unwrap().remove("origin_record");
+        legacy.as_object_mut().unwrap().remove("test_netlist_origin");
+        fs::write(destination.join(MANIFEST), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(publish_package_folder(&destination, &old, PackageMode::Replace), Ok(PackagePublication::Published));
+        assert_eq!(read_package(&destination), expected(&old));
+
+        // Malformed origin_record, malformed test_netlist_origin, and unknown fields are refused.
+        let base = serde_json::to_value(old.record()).unwrap();
+        let valid_origin = base["origin_record"].clone();
+        let mut bad_cases: Vec<Value> = Vec::new();
+
+        for bad_origin in [
+            json!([]),
+            json!({}),
+            {
+                let mut v = valid_origin.clone();
+                v["at"] = json!([0, 0]);
+                v
+            },
+            {
+                let mut v = valid_origin.clone();
+                v["unexpected"] = json!(true);
+                v
+            },
+            {
+                let mut v = valid_origin.clone();
+                v["units"] = json!(null);
+                v
+            },
+            {
+                let mut v = valid_origin.clone();
+                v["kind"] = json!("board_origin");
+                v
+            },
+            {
+                let mut v = valid_origin.clone();
+                v["at"] = json!({"x_nm": 1, "y_nm": 0});
+                v
+            },
+            {
+                let mut v = valid_origin.clone();
+                v["units"] = json!("ten_thousandth_inch");
+                v
+            },
+            {
+                let mut v = valid_origin.clone();
+                v["axes"] = json!("x_right_y_down");
+                v
+            },
+            {
+                let mut v = valid_origin.clone();
+                v["bottom_side"] = json!("viewed_from_bottom");
+                v
+            },
+        ] {
+            let mut record = base.clone();
+            record["origin_record"] = bad_origin;
+            bad_cases.push(record);
+        }
+
+        let valid_netlist = json!({
+            "kind": "placement_origin",
+            "at": {"x_nm": 0, "y_nm": 0},
+            "units": "ten_thousandth_inch",
+            "axes": "x_right_y_up",
+            "bottom_side": "viewed_from_top",
+        });
+        for bad_netlist in [
+            json!([]),
+            {
+                let mut v = valid_netlist.clone();
+                v["unexpected"] = json!(true);
+                v
+            },
+            {
+                let mut v = valid_netlist.clone();
+                v["units"] = json!("mm");
+                v
+            },
+        ] {
+            let mut record = base.clone();
+            record["test_netlist_origin"] = bad_netlist;
+            bad_cases.push(record);
+        }
+
+        let mut netlist_without_origin = base.clone();
+        netlist_without_origin.as_object_mut().unwrap().remove("origin_record");
+        netlist_without_origin["test_netlist_origin"] = valid_netlist;
+        bad_cases.push(netlist_without_origin);
+
+        let mut unknown_top = base.clone();
+        unknown_top["unexpected_field"] = json!(true);
+        bad_cases.push(unknown_top);
+
+        for bad in bad_cases {
+            fs::write(destination.join(MANIFEST), serde_json::to_vec(&bad).unwrap()).unwrap();
+            let before = read_package(&destination);
+            let failure = publish_package_folder(&destination, &new, PackageMode::Replace).unwrap_err();
+            assert!(failure.contains("Incomplete or invalid fabrication provenance"), "{failure}");
+            assert_eq!(read_package(&destination), before);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
 }
 
 /// Finish a real DRC job on the package test fixture within a bounded step budget.

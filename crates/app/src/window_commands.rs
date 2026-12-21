@@ -603,7 +603,7 @@ mod live {
                                 "required": ["pins"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); generate_from_pin_table pins [{number,name,electrical_type,unit,side}] replaces a symbol's units with the units laid out from a validated pin table; undo/redo. A pad with a drill or plated slot, and a non_plated_hole's hole, accept optional finished_hole {tolerance:{plus_nm,minus_nm},press_fit:true} with at least one of the two (press_fit on plated holes only). Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images (a body's optional offset {x_nm,y_nm,z_nm} and rotation_mdeg {x,y,z}, each angle 0-359999, turn it about all three axes: the linked pcbcraft-default-step body applies Rx(x)·Ry(y)·Rz(z), intrinsic X then Y then Z; every other imported body stores the inverse, Rz(-z)·Ry(-y)·Rx(-x), so a body lying along +X stands up with y:90000; see docs/design/3d-model-records.md); set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); generate_from_pin_table pins [{number,name,electrical_type,unit,side}] replaces a symbol's units with the units laid out from a validated pin table; undo/redo. A pad with a drill or plated slot, and a non_plated_hole's hole, accept optional finished_hole {tolerance:{plus_nm,minus_nm},press_fit:true} with at least one of the two (press_fit on plated holes only). Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -683,9 +683,16 @@ mod live {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= pcbcraft_engine::library::sources::MAX_FILE_BYTES)
                         && serde_json::from_value::<pcbcraft_engine::part_authoring::Record>(value.clone()).is_ok()
                 }
+                // Name the bad or missing field, as the deserializer reports it, rather than only
+                // saying that the action is invalid.
                 Self::LibraryAction => {
-                    serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= pcbcraft_engine::authoring::MAX_BYTES)
-                        && serde_json::from_value::<pcbcraft_engine::authoring::Action>(value.clone()).is_ok()
+                    let max = pcbcraft_engine::authoring::MAX_BYTES;
+                    if !serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= max) {
+                        return Err(format!("must be a native authoring Action of at most {max} bytes of JSON"));
+                    }
+                    return serde_json::from_value::<pcbcraft_engine::authoring::Action>(value.clone())
+                        .map(|_| ())
+                        .map_err(|error| format!("must be a valid native authoring Action: {error}"));
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
                     value.as_u64().is_some()
@@ -731,7 +738,7 @@ mod live {
                 Self::PlacementFilter => "must contain valid bounded placement criteria".into(),
                 Self::ModelMetadata => "must contain valid model record metadata".into(),
                 Self::KicadSymbols => "must list 1 to 500 distinct KiCad symbol names, each with an optional copy_as ID".into(),
-                Self::LibraryAction => "must be a bounded native authoring Action".into(),
+                Self::LibraryAction => "must be a valid native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
                 Self::LibraryPrimitive => "must be a primitive ID from library inspection".into(),
@@ -1317,9 +1324,18 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_apply_local_symbol",
+            title: "Apply Local Symbol Variant",
+            summary: "Apply a forked symbol draft to its part instances. Runs in one project undo step and returns to the schematic.",
+            params: &[
+                Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Current authoring document revision", required: true, kind: Kind::LibraryRevision },
+            ],
+        },
+        WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
-            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged. A symbol copy can apply to the selected part instances.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
@@ -3607,6 +3623,24 @@ mod live {
                 let kind = command.params.iter().find(|p| p.name == param).unwrap().kind;
                 assert!(kind.validate(&json!("x".repeat(limit))).is_ok(), "{param}");
                 assert!(kind.validate(&json!("x".repeat(limit + 1))).is_err(), "{param}");
+            }
+        }
+
+        /// A malformed `app.library_edit` action names the missing, unknown or mistyped field
+        /// rather than only saying that the action is invalid.
+        #[test]
+        fn library_edit_action_refusals_name_the_field() {
+            let command = CATALOG.iter().find(|command| command.id == "app.library_edit").unwrap();
+            let refusal = |action: Value| command.check(&json!({"document":1,"expected_revision":1,"action":action})).unwrap_err();
+            let assets = |models: Value| json!({"operation":"set_footprint_assets","assets":[],"imported_body_models":models,"reference_images":[]});
+            for (action, field) in [
+                (json!({"operation":"set_footprint_assets","assets":[],"reference_images":[]}), "missing field `imported_body_models`"),
+                (assets(json!([{"asset":"a","rotation_x_mdeg":90000}])), "unknown field `rotation_x_mdeg`"),
+                (assets(json!([{"asset":"a","rotation_mdeg":90000}])), "expected struct Axes"),
+                (json!({"operation":"set_footprint_asset"}), "unknown variant `set_footprint_asset`"),
+            ] {
+                let error = refusal(action.clone());
+                assert!(error.starts_with("`action` must be a valid native authoring Action: ") && error.contains(field), "{action}: {error}");
             }
         }
 
