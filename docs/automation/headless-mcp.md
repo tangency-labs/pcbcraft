@@ -989,7 +989,7 @@ mappings; initial spacing follows their resolved geometry: the first footprint's
 origin sits on the anchor, the group fills a near-square grid in `components`
 order, and each column and row is as wide as its own largest footprint plus 2 mm,
 so one large part does not widen every cell. A footprint's size covers its pad
-copper and the full stroke width of its graphics, not just their centrelines. A group that would run past the
+copper and the full stroke width of its graphics and user layer artwork, not just their centrelines. A group that would run past the
 board coordinate range is refused with its size and the side it crossed. Existing placements
 stay fixed, and the entire group is one undo step. Duplicate/unknown, already
 placed, excluded or pending assignments refuse the whole command, as does a group

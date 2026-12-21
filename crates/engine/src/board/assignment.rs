@@ -630,11 +630,63 @@ pub(crate) fn component_ids(value: &Value) -> Option<Vec<u64>> {
     (ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len()).then_some(ids)
 }
 
+/// A group placement laid out before its anchor and rotation are applied.
+struct GroupLayout {
+    /// The project with the group's footprints appended at the board origin.
+    next: Project,
+    /// The index of the group's first footprint in the board's footprint list.
+    start: usize,
+    /// Each footprint's origin offset from the anchor, before rotation, in group order.
+    offsets: Vec<(i64, i64)>,
+}
+
 impl Session {
     /// Build the group placement candidate without the commit-time short check or changes to the live
     /// snapshot, allocation watermark, approval capability or history. Only accepted, eligible,
     /// unplaced assignments are included. The preview is disposable and grants no commit authority.
     pub fn preview_footprint_placement(&self, params: &Value) -> Result<Arc<Project>, CommandError> {
+        let GroupLayout { mut next, start, offsets } = self.group_layout(params)?;
+        let rotation = params["rotation"].as_u64().unwrap_or(0) as u16;
+        let anchor = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
+        let mut overflow = None;
+        for (footprint, (x, y)) in Arc::make_mut(&mut next.board).footprints.iter_mut().skip(start).zip(&offsets) {
+            let (x, y) = super::rotate(*x, *y, rotation);
+            footprint.x_nm = anchor.x_nm.saturating_add(x);
+            footprint.y_nm = anchor.y_nm.saturating_add(y);
+            footprint.rotation = rotation;
+            if !footprint.valid() {
+                overflow = Some((footprint.x_nm, footprint.y_nm));
+                break;
+            }
+        }
+        if let Some(origin) = overflow {
+            return Err(CommandError::InvalidParams(group_overflow_message(&offsets, rotation, anchor, origin)));
+        }
+        if next.numeric_id_high_water.is_some() {
+            next.numeric_id_high_water = Some(next.allocation_high_water());
+        }
+        crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+        Ok(Arc::new(next))
+    }
+
+    /// The anchor that centres the footprint origins of the group `params` names (unturned) on
+    /// the board origin. A host that previews a group before a cursor places it can start there
+    /// when the origin itself would put the group past the board coordinate range; the group
+    /// keeps its layout and a placement at any anchor is checked as usual. `x_nm`, `y_nm` and
+    /// `rotation` in `params` are ignored; other refusals are those of
+    /// [`Self::preview_footprint_placement`].
+    pub fn centred_group_anchor(&self, params: &Value) -> Result<Point, CommandError> {
+        let offsets = self.group_layout(params)?.offsets;
+        let centre = |values: &mut dyn Iterator<Item = i64>| {
+            let (min, max) = values.fold((0, 0), |(min, max), value| (value.min(min), value.max(max)));
+            -(min / 2 + max / 2)
+        };
+        Ok(Point { x_nm: centre(&mut offsets.iter().map(|o| o.0)), y_nm: centre(&mut offsets.iter().map(|o| o.1)) })
+    }
+
+    /// Check a group placement request and lay it out (see [`GroupLayout`]). Refuses unknown,
+    /// excluded, unassigned or unaccepted components.
+    fn group_layout(&self, params: &Value) -> Result<GroupLayout, CommandError> {
         let command = crate::command(PLACE_ASSIGNED_FOOTPRINTS).ok_or_else(|| CommandError::Unknown(PLACE_ASSIGNED_FOOTPRINTS.into()))?;
         crate::check_params(command, params)?;
         self.check_revision(params)?;
@@ -661,40 +713,21 @@ impl Session {
                 .append(assignment.footprint(id, Point { x_nm: 0, y_nm: 0 }))
                 .map_err(|error| CommandError::InvalidParams(error.into()))?;
         }
-        // Each footprint's local bounds cover every resolved pad's copper and every technical
-        // graphic's stroke, including off-center origins. This is an initial arrangement, not an
-        // electrical clearance check.
+        // Each footprint's local bounds cover every resolved pad's copper, every technical
+        // graphic's stroke and the projected user layer artwork with its stroke, including
+        // off-center origins. This is an initial arrangement, not an electrical clearance check.
         let mut bounds = Vec::with_capacity(components.len());
         if let Some(board) = next.board_view(target) {
             for footprint in board.footprints().skip(start) {
                 let lands =
                     footprint.pads.iter().flat_map(|pad| pad.copper_lands().flat_map(|land| land.bounds_points()).chain(std::iter::once(pad.center)));
                 let graphics = footprint.graphics.iter().map(|graphic| (graphic.points.as_slice(), placed_stroke_nm(graphic)));
-                bounds.push(footprint_bounds(lands, graphics));
+                let artwork = footprint.user_graphics.iter().map(|graphic| (graphic.points.as_slice(), graphic.stroke_nm));
+                bounds.push(footprint_bounds(lands, graphics.chain(artwork)));
             }
         }
         bounds.resize(components.len(), Bounds::default());
         let offsets = grid_offsets(&bounds);
-        let rotation = params["rotation"].as_u64().unwrap_or(0) as u16;
-        let anchor = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let mut overflow = None;
-        for (footprint, (x, y)) in Arc::make_mut(&mut next.board).footprints.iter_mut().skip(start).zip(&offsets) {
-            let (x, y) = super::rotate(*x, *y, rotation);
-            footprint.x_nm = anchor.x_nm.saturating_add(x);
-            footprint.y_nm = anchor.y_nm.saturating_add(y);
-            footprint.rotation = rotation;
-            if !footprint.valid() {
-                overflow = Some((footprint.x_nm, footprint.y_nm));
-                break;
-            }
-        }
-        if let Some(origin) = overflow {
-            return Err(CommandError::InvalidParams(group_overflow_message(&offsets, rotation, anchor, origin)));
-        }
-        if next.numeric_id_high_water.is_some() {
-            next.numeric_id_high_water = Some(next.allocation_high_water());
-        }
-        crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
-        Ok(Arc::new(next))
+        Ok(GroupLayout { next, start, offsets })
     }
 }
