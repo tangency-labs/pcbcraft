@@ -28,6 +28,36 @@ assignments; on an unpromoted derived network it is a no-op. Clearing a set keep
 an already promoted net ID. Identical class sets retain their origins and do not
 create history steps.
 
+`nets.set_classes_bulk` adds bulk assignment to command API 4. A request takes
+`expected_revision` and a `targets` array of 1–4096 complete `{target, classes}`
+entries. Bulk edits and all assignment previews require registered nets, whether
+addressed by UUID or by an anchor on a registered net.
+All targets and classes are checked before publication. A valid-size bulk array
+reports one reason and zero-based index per refused row, including malformed rows.
+Single-target errors are not indexed. Malformed envelopes, stale revisions and
+final shared registry capacity failures are request-level. Discovery
+specifies the shape; the reader also enforces canonical integer spelling, scoped
+identity, anchor kind/occurrence/token compatibility, a 256 UTF-8 byte terminal
+limit, and non-nil UUIDs and uniqueness after parsing. Duplicate targets, including a
+derived and persistent address for the same net, are refused. One invalid target
+refuses the whole request. Changed targets publish in one revision and one Undo step;
+unchanged targets retain their origins, and an all-unchanged request adds no history.
+Existing generated net numbers and unaddressed assignments are retained. In the
+live desktop app, bulk assignment and bulk preview prepare off the editor thread
+and require final commit authorization before publishing an effectful change.
+
+`dry_run: true` on either assignment form returns `revision` and an `assignments`
+array of `{target, before, after}` entries. The before/after arrays contain complete
+bindings, including origins, even for unchanged entries. The after-bindings come
+from the same candidate preparation used by publication. The candidate is not
+published: the open snapshot, saved bytes, revision and history are unchanged. MCP returns this preview even with `inspect: false`,
+subject to the [live reply limit](../automation/board-commands.md#explicit-net-class-rules).
+
+Use bulk assignment when you know each net's complete desired set. Use
+`nets.set_properties` for relative `add_classes` and `remove_classes` on up to
+64 targets; it can promote eligible derived nets. The schematic Properties
+panel supports relative class changes on selected nets.
+
 Passing `target` to `nets.inspect_classes` instead returns that net's bindings,
 identity status and dimensional resolution under `net_assignments`. Active status
 is `ready` or `conflicted`; historical targets report `retired` or
@@ -155,8 +185,8 @@ a nonnegative integer JSON literal representable as u64, and then equality with
 the actual session revision. Thus `1.0`, `1e0` and `-0` are not accepted literal
 revisions, even though JSON Schema can regard their numeric values as integers;
 a positive integer past u64 is not admitted by runtime decoding either. Valid
-large u64 literals still do not authorize a stale edit. This piece does not
-tighten that inherited schema or change the command API version.
+large u64 literals still do not authorize a stale edit. The removal commands
+use that inherited revision schema without tightening it.
 
 ## Storage and consumer boundary
 

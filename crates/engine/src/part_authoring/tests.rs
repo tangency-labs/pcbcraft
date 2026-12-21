@@ -30,6 +30,77 @@ fn fixture() -> (Catalog, Record, String) {
     let manifest = publishing::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     (catalog, record, manifest)
 }
+/// Verify custom capacitor polarity requires `pcbcraft-part/8`, validates terminal IDs against
+/// the symbol, previews cleanly, and reverts in one undo step.
+#[test]
+fn a_format_capacitor_polarity_is_explicit_validated_and_undoable() {
+    use crate::library::parts::{CapacitorPolarity, POLARIZED_PART_FORMAT};
+    let (catalog, original, manifest) = fixture();
+    let mut session = Session::new(original.clone(), false).unwrap();
+    let Record::Part(mut part) = original.clone() else { panic!() };
+    assert_eq!(PartDefinition::read(&part.encode().unwrap()).unwrap().capacitor_polarity, None);
+    let mapped = |negative: &str| Some(CapacitorPolarity::Terminals { positive: "2".into(), negative: negative.into() });
+    part.capacitor_polarity = mapped("1");
+    assert!(part.validate().is_err(), "old format cannot carry new roles");
+    part.use_authored_format();
+    assert_eq!(part.format, POLARIZED_PART_FORMAT);
+    for negative in ["2", "absent"] {
+        let mut bad = part.clone();
+        bad.capacitor_polarity = mapped(negative);
+        assert!(Record::Part(bad).validate(&catalog).is_err());
+    }
+    session.replace(1, Record::Part(part)).unwrap();
+    let preview = session.prepare(&catalog, &manifest, 0, false, false).unwrap();
+    assert_eq!(preview.inspect()["record"]["capacitor_polarity"]["positive"], "2");
+    assert_eq!(PartDefinition::read(preview.documents().values().next().unwrap()).unwrap().capacitor_polarity, mapped("1"));
+    session.history(2, false).unwrap();
+    assert_eq!(session.record(), &original);
+}
+
+/// Verify custom capacitor polarity rejects non-two-terminal symbols and the bundled polarized
+/// capacitor while preserving terminal-existence checks on two-terminal symbols.
+#[test]
+fn capacitor_polarity_rejects_non_two_terminal_and_bundled_symbols() {
+    use crate::library::parts::CapacitorPolarity;
+    let (mut catalog, _, manifest) = fixture();
+    let part_with = |symbol: Reference, polarity: CapacitorPolarity| {
+        let Record::Part(mut part) = Record::new_part(symbol).unwrap() else { panic!() };
+        part.library = "workshop".into();
+        part.id = "custom-cap".into();
+        part.name = "Custom capacitor".into();
+        part.capacitor_polarity = Some(polarity);
+        part.use_authored_format();
+        part
+    };
+    let three_pin = Reference { library: "basic-components".into(), id: "header-3".into(), revision: 2 };
+    for polarity in [CapacitorPolarity::Terminals { positive: "1".into(), negative: "3".into() }, CapacitorPolarity::Unknown {}] {
+        let bad = part_with(three_pin.clone(), polarity);
+        assert!(Record::Part(bad).validate(&catalog).unwrap_err().contains("two-terminal symbol"));
+    }
+    let one_pin = Reference { library: "basic-components".into(), id: "test-point".into(), revision: 1 };
+    let bad_one = part_with(one_pin, CapacitorPolarity::Unknown {});
+    assert!(Record::Part(bad_one).validate(&catalog).unwrap_err().contains("two-terminal symbol"));
+
+    let bundled = Reference { library: "basic-components".into(), id: "capacitor-polarized".into(), revision: 1 };
+    for polarity in [CapacitorPolarity::Terminals { positive: "1".into(), negative: "2".into() }, CapacitorPolarity::Unknown {}] {
+        let bad = part_with(bundled.clone(), polarity);
+        assert!(Record::Part(bad).validate(&catalog).unwrap_err().contains("already defines its terminal roles"));
+    }
+
+    let two_pin = Reference { library: "basic-components".into(), id: "connector".into(), revision: 4 };
+    let missing = part_with(two_pin.clone(), CapacitorPolarity::Terminals { positive: "1".into(), negative: "9".into() });
+    assert!(Record::Part(missing).validate(&catalog).unwrap_err().contains("must name terminals on the exact symbol"));
+    for polarity in [CapacitorPolarity::Terminals { positive: "2".into(), negative: "1".into() }, CapacitorPolarity::Unknown {}] {
+        let good = part_with(two_pin.clone(), polarity);
+        Record::Part(good).validate(&catalog).unwrap();
+    }
+
+    let bad_three = part_with(three_pin, CapacitorPolarity::Terminals { positive: "1".into(), negative: "3".into() });
+    let docs = Documents::from([("library.json".into(), manifest), ("parts/custom-cap.json".into(), bad_three.encode().unwrap())]);
+    catalog.install("workshop", Arc::new(NativeSource::load(&docs).unwrap())).unwrap();
+    assert!(catalog.resolve_part(&bad_three.reference()).unwrap_err().contains("two-terminal symbol"));
+}
+
 /// Draft edits may be incomplete, but stale/identity changes and invalid publication are atomic.
 #[test]
 fn incomplete_mapping_stale_identity_and_publication_validation() {

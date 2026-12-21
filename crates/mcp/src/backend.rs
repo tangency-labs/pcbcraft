@@ -22,8 +22,11 @@ use pcbcraft_engine::{
 use serde_json::{Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::timing::{EditorTiming, elapsed_ns};
-use crate::{Failure, timing::PhaseDetails};
+use crate::timing::{EditorTiming, duration_ns, elapsed_ns};
+use crate::{
+    Failure,
+    timing::{PhaseDetails, StepTiming},
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -204,11 +207,24 @@ pub trait Backend {
         }
         self.call("engine.execute", request).map(|result| (result, Vec::new()))
     }
+    /// Whether this backend offers the headless ordered-batch tool (`engine.execute_batch`).
+    fn supports_execute_batch(&self) -> bool {
+        false
+    }
+    /// Run an ordered list of allowlisted commands as one transaction (`engine.execute_batch`),
+    /// returning the batch outcome alongside any publication warnings (such as `model_not_embedded`).
+    fn execute_batch(&mut self, _params: Value, _cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+        Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) run only in headless sessions in this release"))
+    }
     /// Enable or disable per-phase backend timing. Off by default.
     fn set_timing_enabled(&mut self, _enabled: bool) {}
     /// Take and clear the phase timings recorded during the most recent backend call, if any.
     fn take_timing(&mut self) -> Option<PhaseDetails> {
         None
+    }
+    /// Take and clear per-step timings from the most recent `engine.execute_batch` call.
+    fn take_step_timings(&mut self) -> Vec<StepTiming> {
+        Vec::new()
     }
 }
 
@@ -647,6 +663,7 @@ pub struct Headless {
     read_copy: Option<ReadCopy>,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
+    last_step_timings: Vec<StepTiming>,
 }
 
 impl Default for Headless {
@@ -663,6 +680,7 @@ impl Default for Headless {
             read_copy: None,
             timing_enabled: false,
             last_timing: None,
+            last_step_timings: Vec::new(),
         }
     }
 }
@@ -793,6 +811,7 @@ impl Headless {
 impl Backend for Headless {
     /// Apply the requested command and return either inspection or the resulting revision.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        self.last_step_timings.clear();
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.check.discard_expired();
@@ -818,6 +837,55 @@ impl Backend for Headless {
         }
     }
 
+    fn supports_execute_batch(&self) -> bool {
+        cfg!(not(target_arch = "wasm32"))
+    }
+
+    fn execute_batch(&mut self, params: Value, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+        self.last_timing = None;
+        self.last_step_timings.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use pcbcraft_engine::plugin_host::{self, BatchFailure, BatchOutcome, BatchTimings};
+            let map_result = |res: Result<BatchOutcome, BatchFailure>| match res {
+                Ok(outcome) => {
+                    let body = outcome.to_json();
+                    Ok((body, outcome.warnings))
+                }
+                Err(err) => Err(Failure::new(err.code, err.message).with_details(err.details)),
+            };
+            if self.timing_enabled {
+                let total_start = Instant::now();
+                let mut batch_timings = BatchTimings::default();
+                let result = plugin_host::execute_batch_cancellable(&mut self.session, &params, Some(&mut batch_timings), cancelled);
+                let total_ns = elapsed_ns(total_start);
+                let batch_begin_ns = duration_ns(batch_timings.begin);
+                let batch_steps_ns = duration_ns(batch_timings.steps_total);
+                let batch_commit_ns = duration_ns(batch_timings.commit);
+                let phases_sum = batch_begin_ns.saturating_add(batch_steps_ns).saturating_add(batch_commit_ns);
+                self.last_timing = Some(PhaseDetails {
+                    execute_ns: total_ns.saturating_sub(phases_sum),
+                    batch_begin_ns,
+                    batch_steps_ns,
+                    batch_commit_ns,
+                    ..PhaseDetails::default()
+                });
+                self.last_step_timings = batch_timings
+                    .steps
+                    .into_iter()
+                    .map(|step| StepTiming { index: step.index, command: step.command, ns: duration_ns(step.duration), ok: step.ok })
+                    .collect();
+                return map_result(result);
+            }
+            map_result(plugin_host::execute_batch_cancellable(&mut self.session, &params, None, cancelled))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (params, cancelled);
+            Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) run only in native headless sessions in this release"))
+        }
+    }
+
     fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
         self.call("engine.commands", json!({})).map(|commands| (commands, api_metadata(self.api_version)))
     }
@@ -840,12 +908,18 @@ impl Backend for Headless {
         self.timing_enabled = enabled;
         if !enabled {
             self.last_timing = None;
+            self.last_step_timings.clear();
         }
     }
 
     /// Take and clear the phase timings captured during the previous headless call.
     fn take_timing(&mut self) -> Option<PhaseDetails> {
         self.last_timing.take()
+    }
+
+    /// Take and clear per-step timings captured during the previous `engine.execute_batch` call.
+    fn take_step_timings(&mut self) -> Vec<StepTiming> {
+        std::mem::take(&mut self.last_step_timings)
     }
 
     /// Report the engine's fixed scope, not a client-provided preference.
@@ -953,12 +1027,20 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Previews, read commands and the commands listed below answer with their own report, such as
 /// [`pcbcraft_engine::STRAIGHTEN_TRACKS`]'s per-net change, so `inspect: false` keeps that report.
 fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
-    let removal_preview = matches!(id, pcbcraft_engine::net_classes::REMOVE | pcbcraft_engine::part_groups::REMOVE)
-        && params["params"]["dry_run"].as_bool() == Some(true);
+    // Removal and assignment previews carry command data even when inspection is disabled.
+    let command_preview = matches!(
+        id,
+        pcbcraft_engine::net_classes::REMOVE
+            | pcbcraft_engine::part_groups::REMOVE
+            | pcbcraft_engine::nets::SET_CLASSES
+            | pcbcraft_engine::nets::SET_CLASSES_BULK
+            | pcbcraft_engine::part_groups::SET_GROUPS
+            | pcbcraft_engine::part_groups::SET_GROUPS_BULK
+    ) && params["params"]["dry_run"].as_bool() == Some(true);
     let pair_preview = matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
         && params["params"]["dry_run"].as_bool() == Some(true);
     params["inspect"].as_bool() == Some(false)
-        && !removal_preview
+        && !command_preview
         && !pair_preview
         && !pcbcraft_engine::is_document_preview(id, &params["params"])
         && !(id == pcbcraft_engine::clipboard::blocks::INSERT && params["params"]["dry_run"].as_bool() == Some(true))
@@ -1080,6 +1162,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::review_comments::DELETE
                 | pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
+                | pcbcraft_engine::library::sources::PREVIEW_LOCAL_SYMBOL
+                | pcbcraft_engine::library::sources::APPLY_LOCAL_SYMBOL
                 | pcbcraft_engine::library::sources::RESOLVE_PART
                 | pcbcraft_engine::library::sources::PART_PIN_MAP
                 | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP

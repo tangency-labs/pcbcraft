@@ -152,7 +152,7 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
             }
             pads.entry((pad.reference.clone(), pad.pin.clone())).or_default().extend(met);
         }
-        layers.push(islands);
+        layers.push((layer.copper, islands));
     }
 
     let mut plated_holes = 0;
@@ -161,7 +161,10 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
             plated_holes += 1;
             let Some(hole) = region(mark).map_err(geometry)? else { continue };
             let node = groups.node();
-            for island in layers.iter().flatten() {
+            // A blind or buried via joins only the copper layers its file names.
+            let reached =
+                |copper: &Option<u8>| layer.drilled.is_none_or(|[first, last]| copper.is_some_and(|number| (first..=last).contains(&number)));
+            for island in layers.iter().filter(|(copper, _)| reached(copper)).flat_map(|(_, islands)| islands) {
                 if touches(island, mark, &hole).map_err(geometry)? {
                     groups.join(node, island.node);
                 }

@@ -1370,6 +1370,67 @@ fn route_target(
     (grid_target(pointer, camera, rect, snap_to_grid), None)
 }
 
+/// Where a new route starts when the click misses all copper on the active `layer` but lands on
+/// a pad that has copper only on other layers: the pad's contact on that layer, the layer to
+/// start on, and the pad contact. A pad counts when the pointer is over its copper on a visible
+/// copper layer or within [`SNAP_PX`] of its contact there; the nearest such pad wins.
+/// `Ok(None)` when there is no such pad, or its copper is on hidden layers only, so the ordinary
+/// free start applies. See [`pad_start_layer`] for a pad with copper on several visible layers.
+fn other_layer_pad_start(
+    pointer: Pos2,
+    camera: &Camera,
+    rect: Rect,
+    view: BoardView<'_>,
+    layer: &str,
+    hidden: &BTreeSet<String>,
+) -> Result<Option<(String, Point, RouteContact)>, String> {
+    let (Some(setup), Ok(active)) = (view.setup(), Uuid::try_parse(layer)) else { return Ok(None) };
+    let copper: Vec<_> = setup
+        .layers()
+        .iter()
+        .filter(|record| record.purpose == LayerPurpose::Copper && record.id != active && !hidden.contains(&record.id.to_string()))
+        .collect();
+    let free = camera.unsnapped(pointer, rect);
+    let nearest = view
+        .footprints()
+        .flat_map(|footprint| footprint.pads.into_iter().map(move |pad| (footprint.id.clone(), pad)))
+        .filter(|(_, pad)| pad.contact_on(active).is_none() && pad.copper_land_on(active).is_none())
+        .filter_map(|(footprint, pad)| {
+            let mut distance = None::<f32>;
+            let mut layers = Vec::new();
+            for &record in &copper {
+                let (Some(land), Some(center)) = (pad.copper_land_on(record.id), pad.contact_on(record.id)) else { continue };
+                let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
+                let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
+                let near = if over { 0. } else { camera.screen(center, rect).distance(pointer) };
+                if over || near <= SNAP_PX {
+                    distance = Some(distance.map_or(near, |best| best.min(near)));
+                }
+                layers.push((record.id.to_string(), record.name.as_str(), center));
+            }
+            Some((distance?, footprint, pad, layers))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((_, footprint, pad, layers)) = nearest else { return Ok(None) };
+    let active_name = setup.layers().iter().find(|record| record.id == active).map_or(layer, |record| record.name.as_str());
+    let Some((start, at)) = pad_start_layer(&layers, active_name)? else { return Ok(None) };
+    Ok(Some((start, at, RouteContact::Pad { net: pad.net, membership: pad.net_membership, footprint, number: pad.number })))
+}
+
+/// Choose the layer a route starts on from a pad's visible copper `layers` (ID, name, contact),
+/// none of which is the active layer `active_name`. One layer is chosen; none gives `Ok(None)`.
+/// Several are refused with a notice naming the active layer, since the start layer would be a guess.
+fn pad_start_layer(layers: &[(String, &str, Point)], active_name: &str) -> Result<Option<(String, Point)>, String> {
+    match layers {
+        [] => Ok(None),
+        [(id, _, at)] => Ok(Some((id.clone(), *at))),
+        several => {
+            let names = several.iter().map(|(_, name, _)| *name).collect::<Vec<_>>().join(", ");
+            Err(format!("Track start is blocked: this pad has no copper on {active_name}. Make one of its layers ({names}) active to start from it."))
+        }
+    }
+}
+
 /// The target of the next click: [`route_target`], with a free point of a route in progress moved onto
 /// the horizontal or vertical line through the centre of a pad it can end on when the pointer is within
 /// [`SNAP_PX`] of that line, so the track runs straight into the pad. Also returns that centre. Held
@@ -2120,10 +2181,23 @@ pub(super) fn interact(
         let ((at, contact), _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid));
         let (at, contact) = state.snap_target((at, contact), pointer, camera, rect, layer);
         match state.draft.take() {
-            None => match state.new_draft(view, source, layer, at, contact) {
-                Ok(draft) => state.draft = Some(draft),
-                Err(error) => out.error = Some(error),
-            },
+            None => {
+                // A click on a pad with copper only on another layer starts there and makes
+                // that layer active, the way a via does mid-route.
+                let pad_start = if contact.is_none() { other_layer_pad_start(pointer, camera, rect, view, layer, hidden) } else { Ok(None) };
+                let started = pad_start.and_then(|switched| {
+                    let switch = switched.as_ref().map(|(start, ..)| start.clone());
+                    let (start, at, contact) = switched.map_or_else(|| (layer.to_owned(), at, contact), |(start, at, pad)| (start, at, Some(pad)));
+                    state.new_draft(view, source, &start, at, contact).map(|draft| (draft, switch))
+                });
+                match started {
+                    Ok((draft, switch)) => {
+                        out.switch_layer = switch;
+                        state.draft = Some(draft);
+                    }
+                    Err(error) => out.error = Some(error),
+                }
+            }
             Some(draft) => {
                 if shift_place {
                     state.preview_target = Some((at, contact.is_some()));
@@ -3588,6 +3662,69 @@ mod tests {
         assert!(route_target(edge, &camera, rect, view, &layer.to_string(), false, false).1.is_none());
         let center = camera.screen(land.center, rect);
         assert!(matches!(route_target(center, &camera, rect, view, &layer.to_string(), false, false).1, Some(RouteContact::Pad { .. })));
+    }
+
+    /// #1883: with Bottom active, a click on a front-only SMD pad starts on Top from the pad's
+    /// contact instead of a free Bottom point under it. A pad with copper on the active layer, or
+    /// whose only copper layer is hidden, keeps the ordinary start.
+    #[test]
+    fn a_route_started_on_a_pad_without_active_copper_starts_on_the_pad_layer() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/resistor-0603.json".into(), include_str!("../../../examples/native-parts/footprints/resistor-0603.json").into()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"resistor-0603","documents":documents})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().last().unwrap().id();
+        for (command, params) in [
+            (
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                json!({"component":component,"library":"parts-demo","definition":"resistor-0603","definition_revision":1,"mapping":{"1":"1","2":"2"}}),
+            ),
+            (pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0})),
+            (pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true})),
+        ] {
+            let mut params = params;
+            params["expected_revision"] = json!(session.revision());
+            session.apply(command, &params).unwrap();
+        }
+        let view = session.project().unwrap().boards().next().unwrap();
+        let copper =
+            |side| view.setup().unwrap().layers().iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(side)).unwrap().id;
+        let (top, bottom) = (copper(Side::Front), copper(Side::Back));
+        let pad = view.footprints().next().unwrap().pads.into_iter().next().unwrap();
+        assert!(pad.copper_land_on(bottom).is_none(), "the fixture pad is front-only");
+        let contact = pad.contact_on(top).unwrap();
+        let mut camera = Camera::default();
+        camera.set_zoom(4.);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let pointer = camera.screen(contact, rect);
+        let none = BTreeSet::new();
+        assert!(route_target(pointer, &camera, rect, view, &bottom.to_string(), false, true).1.is_none(), "Bottom has no copper here");
+
+        let (layer, at, start) = other_layer_pad_start(pointer, &camera, rect, view, &bottom.to_string(), &none).unwrap().unwrap();
+        assert_eq!(layer, top.to_string());
+        assert_eq!(at, contact);
+        assert!(matches!(start, RouteContact::Pad { ref number, .. } if *number == pad.number));
+
+        assert!(other_layer_pad_start(pointer, &camera, rect, view, &top.to_string(), &none).unwrap().is_none(), "Top copper starts normally");
+        let top_hidden = BTreeSet::from([top.to_string()]);
+        assert!(other_layer_pad_start(pointer, &camera, rect, view, &bottom.to_string(), &top_hidden).unwrap().is_none());
+        let far = pointer + egui::vec2(10. * SNAP_PX, 10. * SNAP_PX);
+        assert!(other_layer_pad_start(far, &camera, rect, view, &bottom.to_string(), &none).unwrap().is_none());
+    }
+
+    /// A pad with copper on one other visible layer starts there; on several, the start is
+    /// refused with a notice that names the active layer and the pad's layers.
+    #[test]
+    fn a_pad_start_layer_is_chosen_only_when_it_is_unambiguous() {
+        let at = Point { x_nm: 1, y_nm: 2 };
+        assert_eq!(pad_start_layer(&[], "Bottom"), Ok(None));
+        assert_eq!(pad_start_layer(&[("top".into(), "Top", at)], "Bottom"), Ok(Some(("top".into(), at))));
+        let error = pad_start_layer(&[("top".into(), "Top", at), ("in1".into(), "Inner 1", at)], "Bottom").unwrap_err();
+        assert!(error.contains("no copper on Bottom") && error.contains("Top, Inner 1"), "{error}");
     }
 
     /// The target stays latched in the release band and changes only beyond it or on a new layer.

@@ -316,11 +316,6 @@ impl Project {
         let connectivity = crate::phase_timing::timed("connectivity", || self.connectivity());
         let own: BTreeSet<_> = ends.iter().filter_map(|end| connectivity.net_index_for_endpoint(*end)).collect();
         let foreign = |end: WireEndpoint| !ends.contains(&end) && connectivity.net_index_for_endpoint(end).is_none_or(|net| !own.contains(&net));
-        // Even a zero-length wire contacts a port at its end. Unlike ordinary labels,
-        // that port need not have been connected to the bare pin before this command.
-        if let Some(port) = self.hierarchical_labels().iter().find(|port| (port.at == a || port.at == b) && foreign(WireEndpoint::Label(port.id))) {
-            return Err(CommandError::Unavailable(format!("Connecting these pins would also connect hierarchical label {}.", port.name)));
-        }
         if a == b {
             return Ok(None);
         }
@@ -1006,16 +1001,23 @@ mod tests {
         at
     }
 
-    /// The automatic two-pin command must not pick up a third net at either end.
+    /// A port on a requested pin already belongs to that pin's net, as a text label does, so
+    /// the automatic two-pin command joins the other pin to the port's net.
     #[test]
-    fn foreign_port_at_requested_pin_blocks_route() {
-        let mut session = connector_and_resistor();
-        port_on_resistor(&mut session);
-        let revision = session.revision();
+    fn port_at_requested_pin_joins_the_route() {
         for (a, b) in [("symbol-2", "symbol-3"), ("symbol-3", "symbol-2")] {
-            assert!(matches!(connect(&mut session, (a,"1"),(b,"1")), Err(CommandError::Unavailable(message)) if message.contains("PORT")));
+            let mut session = connector_and_resistor();
+            port_on_resistor(&mut session);
+            connect(&mut session, (a, "1"), (b, "1")).unwrap();
+            let project = session.project().unwrap();
+            let graph = project.electrical_connectivity();
+            let port = graph.net_index_for_endpoint(WireEndpoint::Label(project.hierarchical_labels()[0].id));
+            assert!(port.is_some());
+            for symbol in &project.symbols()[..2] {
+                let pin = symbol.terminals().into_iter().find(|pin| pin.number() == "1").unwrap();
+                assert_eq!(graph.net_index_for(pin), port, "{}", symbol.id());
+            }
         }
-        assert_eq!(session.revision(), revision);
     }
 
     /// A connected move must keep the port where the wire used to end.
@@ -1036,16 +1038,22 @@ mod tests {
         }
     }
 
-    /// A port names the legacy wire but does not join the bare pin it crosses.
+    /// A port on a pin joins that pin and the legacy wire through it, as a text label does, so
+    /// wire cleanup does not report the pin as an obstruction of that wire.
     #[test]
-    fn port_on_legacy_wire_does_not_hide_pin_obstruction() {
+    fn port_on_legacy_wire_joins_the_pin_it_sits_on() {
         let mut session = connector_and_resistor();
         let at = port_on_resistor(&mut session);
         legacy_wire(&mut session, json!({"x_nm":at.x_nm,"y_nm":at.y_nm-5*GRID_NM}), json!({"x_nm":at.x_nm,"y_nm":at.y_nm+5*GRID_NM}));
         let project = session.project().unwrap();
+        let graph = project.electrical_connectivity();
+        let port = graph.net_index_for_endpoint(WireEndpoint::Label(project.hierarchical_labels()[0].id));
+        assert!(port.is_some());
+        assert_eq!(graph.net_index_for(project.symbols()[1].terminals()[0]), port);
+        assert_eq!(graph.net_index_for_endpoint(project.wires()[0].endpoints()[0]), port);
         let mut items = crate::selection::Selection::default();
         items.wires.insert(project.wires()[0].id());
-        assert!(project.wire_obstructions(&items).unwrap().iter().any(|hit| hit.symbol == "symbol-3" && hit.pin.as_deref() == Some("1")));
+        assert!(!project.wire_obstructions(&items).unwrap().iter().any(|hit| hit.symbol == "symbol-3" && hit.pin.as_deref() == Some("1")));
     }
 
     /// A pin-to-pin wire never runs over another net's pin or along its wire, so an edit that
