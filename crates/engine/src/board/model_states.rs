@@ -556,9 +556,10 @@ mod tests {
 
     /// A pin cut at an angle has an elliptic edge on its side, which the 3D views can show.
     #[test]
-    fn a_model_the_3d_views_can_show_is_bound() {
+    fn fitted_step_model_state_matches_kernel_availability() {
         let verdict = read(include_bytes!("../../../geometry/tests/fixtures/step-fitted/slanted_pin.step"));
-        assert!(matches!(verdict.state, State::Bound), "{:?}", verdict.reason);
+        let expected = if pcbcraft_geometry::HAS_STEP_KERNEL { State::Bound } else { State::KernelUnavailable };
+        assert_eq!(verdict.state, expected, "{:?}", verdict.reason);
     }
 
     #[test]

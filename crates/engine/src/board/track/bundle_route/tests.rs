@@ -370,6 +370,22 @@ fn refuses_requests_it_cannot_route_cleanly() {
     assert!(refused(&mut f, params).contains(&format!("of {reference}")));
 }
 
+/// Where a track runs over another net's pad into its own end pad, the refusal names that other
+/// pad, not the end pad that the same piece of track also touches.
+#[test]
+fn a_refusal_names_the_other_net_beside_the_tracks_own_pad() {
+    let mut f = fixture(3, 2 * MM, p(30 * MM, 5 * MM));
+    // The third row's end pad moves onto the 45° leg into the first one.
+    let footprint = f.ends[2]["footprint"].clone();
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":28_900_000,"y_nm":5_075_000,"rotation":90}));
+    let reference = view(&f.s).footprints().find(|placed| json!(placed.id) == footprint).unwrap().reference.to_string();
+    let mut params = request(&f, &[p(9 * MM, 7 * MM), p(24 * MM, 7 * MM)]);
+    params["starts"] = json!(f.starts[..2]);
+    params["ends"] = json!(f.ends[..2]);
+    let error = refused(&mut f, params);
+    assert!(error.contains(&format!("pad 1 of {reference}")), "{error}");
+}
+
 /// On a 45° line rounding can give two tracks more than the asked gap. A gap below the clearance
 /// is refused all the same, and a bundle without members is refused instead of planned.
 #[test]

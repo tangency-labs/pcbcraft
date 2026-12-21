@@ -7,7 +7,7 @@ use solidcore_record::step::product::{ItemKind, MAX_ASSEMBLY_DEPTH, MAX_VISITS, 
 use solidcore_step::write::product::{ExportBody, ExportError, ExportProduct, Header};
 
 use crate::guard::guard;
-use crate::substrate::{BoardMesh, BoardPoint, Recess, RecessProfile, Region, RoundDrill, SlotDrill};
+use crate::substrate::{BoardMesh, BoardPoint, DepthDrill, Recess, RecessProfile, Region, RoundDrill, SlotDrill};
 use crate::{ErrorCode, GeometryError, NM_PER_MM, RefusedItem, Result, point_nm};
 
 /// Written into the STEP header as the originating system.
@@ -130,6 +130,31 @@ pub(crate) fn cut_recesses(body: KernelBody, recesses: &[Recess], thickness_nm: 
             body = boolean(body, tool, BooleanOp::Subtract)
                 .map_err(|error| ops_error("subtract board recess", error))?
                 .ok_or_else(|| GeometryError::new(ErrorCode::InvalidParams, "secondary drill removes all board material"))?;
+        }
+        Ok(KernelBody(body, Default::default()))
+    })
+}
+
+/// Subtract a cylinder for each hole between two depths. A hole that opens on a face crosses it
+/// slightly, so the subtraction does not depend on a coincident cap; a hole inside the stock
+/// leaves a closed void.
+pub(crate) fn cut_depth_drills(body: KernelBody, holes: &[DepthDrill], thickness_nm: i64) -> Result<KernelBody> {
+    use solidcore_ops::{BooleanOp, boolean::boolean, make_cylinder};
+
+    let mm = |nm: i64| nm as f64 / NM_PER_MM as f64;
+    guard("cut depth drills", || {
+        let mut body = body.0;
+        for hole in holes {
+            let [x, y] = hole.drill.center.0.map(mm);
+            let radius = mm(hole.drill.diameter_nm) / 2.0;
+            let overrun = radius * 0.01;
+            // Kernel Z runs up from the bottom face, depths down from the top face.
+            let low = mm(thickness_nm - hole.bottom_nm) - if hole.bottom_nm == thickness_nm { overrun } else { 0.0 };
+            let high = mm(thickness_nm - hole.top_nm) + if hole.top_nm == 0 { overrun } else { 0.0 };
+            let tool = make_cylinder([x, y, low], radius, high - low).map_err(|error| ops_error("make depth drill", error))?;
+            body = boolean(body, tool, BooleanOp::Subtract)
+                .map_err(|error| ops_error("subtract depth drill", error))?
+                .ok_or_else(|| GeometryError::new(ErrorCode::InvalidParams, "a depth drill removes all board material"))?;
         }
         Ok(KernelBody(body, Default::default()))
     })
