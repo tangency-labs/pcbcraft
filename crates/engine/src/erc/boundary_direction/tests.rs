@@ -376,14 +376,17 @@ fn repeated_shared_pin_drawings_produce_one_finding() {
 }
 
 /// Reports retain at most `MAX_FINDINGS` detailed entries while keeping `total_findings` exact,
-/// setting `truncated = true`, and preserving deterministic ordering across runs.
+/// setting `truncated = true`, preserving deterministic ordering across runs, and keeping
+/// aggregate prefix counting active under stale waivers, waiver probes and covered keys past 256.
 #[test]
 fn truncates_findings_at_max_findings_with_exact_total() {
     let (mut s, _, child) = hierarchy(&[]);
     let label_count = 10usize;
     let driver_count = 30usize;
+    let mut label_ids = Vec::with_capacity(label_count);
     for idx in 0..label_count {
         let id = add_label(&mut s, child, &format!("IN_{idx:02}"), "input", (idx as i64) * 2_540_000);
+        label_ids.push(id);
         let at = endpoint_position(&s, child, &json!({"label": format!("label-{id}")}));
         place_net_label(&mut s, child, "SHARED", "local", at);
     }
@@ -398,7 +401,8 @@ fn truncates_findings_at_max_findings_with_exact_total() {
 
     let project = s.project().unwrap();
     let revision = s.revision();
-    let first = check(project, revision);
+    let table = ConflictTable::defaults();
+    let (first, base_work) = screen_with_work(project, revision, &table, &mut Screen::default());
     let second = check(project, revision);
     assert_eq!(first, second, "two runs on one revision must be byte-for-byte identical");
     assert_eq!(first.total_findings, label_count * driver_count);
@@ -406,6 +410,9 @@ fn truncates_findings_at_max_findings_with_exact_total() {
     assert!(first.truncated);
     assert_eq!(first.total_errors, label_count * driver_count);
     assert_eq!(erc::RuleResult::BoundaryDirection(first.clone()).total_errors(), first.total_errors);
+    assert_eq!(base_work.watched_candidates, 0);
+    // Boundaries 0..8 visit 240 pins; boundary 8 visits 16 selected + 1 break pin; boundary 9 visits 0.
+    assert_eq!(base_work.detail_pins_visited, MAX_FINDINGS + 1);
     // Boundaries 0..8 emit all 30 pins (240 findings); boundary 8 emits the first 16 pins in part ordinal order.
     assert_eq!(first.findings[0].name, "IN_00");
     assert_eq!(first.findings[239].name, "IN_07");
@@ -414,6 +421,91 @@ fn truncates_findings_at_max_findings_with_exact_total() {
     let boundary_8_parts: Vec<&str> = first.findings[240..256].iter().map(|f| f.part.as_str()).collect();
     let expected_slice: Vec<&str> = expected_parts[..16].iter().map(String::as_str).collect();
     assert_eq!(boundary_8_parts, expected_slice);
+
+    // An unrelated stale waiver must keep aggregate prefix counting active with zero candidate checks.
+    let unrelated_stale = waivers::Waiver {
+        finding: waivers::FindingId { key: "pin_conflict/stale-net/output:output".into(), sheet: None },
+        circuit: "0".repeat(32),
+        reason: "Stale waiver from another rule".into(),
+    };
+    let stale_waivers_in = [unrelated_stale.clone()];
+    let mut stale_screen = Screen::new(&stale_waivers_in);
+    let (with_stale, stale_work) = screen_with_work(project, revision, &table, &mut stale_screen);
+    assert_eq!(with_stale, first);
+    assert_eq!(stale_work.watched_candidates, 0);
+    assert_eq!(stale_work.detail_pins_visited, MAX_FINDINGS + 1);
+    let (waived, stale_out) = stale_screen.finish();
+    assert!(waived.is_empty());
+    assert_eq!(stale_out.len(), 1);
+    assert_eq!(stale_out[0].status, waivers::Stale::NotFound);
+
+    // Probing a finding past the 256 detail cap resolves its circuit in one candidate check.
+    let past_cap_key = format!("{BOUNDARY_DIRECTION_CONFLICT}/{}/label-{}/child/{}/1", child.id(), label_ids[9], expected_parts[29]);
+    let probe_id = waivers::FindingId { key: past_cap_key.clone(), sheet: None };
+    let mut probe_screen = Screen::probing(&probe_id);
+    let (with_probe, probe_work) = screen_with_work(project, revision, &table, &mut probe_screen);
+    assert_eq!(with_probe, first);
+    assert_eq!(probe_work.watched_candidates, 1);
+    assert_eq!(probe_work.detail_pins_visited, MAX_FINDINGS + 1);
+    let past_cap_circuit = probe_screen.probed_circuit().expect("probe past 256 must resolve circuit").to_owned();
+    assert!(!probe_screen.watches(), "resolved probe must stop watching subsequent rules");
+
+    // Waiving both a finding within 256 and a finding past 256, alongside an unrelated stale waiver
+    // and a changed-circuit waiver past 256, subtracts only covered counts, pulls replacement detail
+    // into slot 255, and checks only the three named real-face candidates.
+    let first_key = first.findings[0].key.clone();
+    let first_probe_id = waivers::FindingId { key: first_key.clone(), sheet: None };
+    let mut first_probe = Screen::probing(&first_probe_id);
+    let _ = screen_with_work(project, revision, &table, &mut first_probe);
+    let first_circuit = first_probe.probed_circuit().expect("probe within 256 must resolve circuit").to_owned();
+
+    let changed_past_cap_key = format!("{BOUNDARY_DIRECTION_CONFLICT}/{}/label-{}/child/{}/1", child.id(), label_ids[9], expected_parts[28]);
+    let waivers_list = [
+        unrelated_stale,
+        waivers::Waiver { finding: waivers::FindingId { key: first_key.clone(), sheet: None }, circuit: first_circuit, reason: "Accepted first".into() },
+        waivers::Waiver {
+            finding: waivers::FindingId { key: past_cap_key.clone(), sheet: None },
+            circuit: past_cap_circuit,
+            reason: "Accepted past cap".into(),
+        },
+        waivers::Waiver {
+            finding: waivers::FindingId { key: changed_past_cap_key.clone(), sheet: None },
+            circuit: "f".repeat(32),
+            reason: "Stale changed past cap".into(),
+        },
+    ];
+    let mut active_screen = Screen::new(&waivers_list);
+    let (filtered, filtered_work) = screen_with_work(project, revision, &table, &mut active_screen);
+    assert_eq!(filtered.total_findings, label_count * driver_count - 2);
+    assert_eq!(filtered.total_errors, label_count * driver_count - 2);
+    assert_eq!(filtered.findings.len(), MAX_FINDINGS);
+    assert!(filtered.truncated);
+    // Boundary 0 skips expected_parts[0], pulling expected_parts[16] into boundary 8's last retained slot.
+    assert_eq!(filtered.findings[0].name, "IN_00");
+    assert_eq!(filtered.findings[0].part, expected_parts[1]);
+    assert_eq!(filtered.findings[255].name, "IN_08");
+    assert_eq!(filtered.findings[255].part, expected_parts[16]);
+    assert_eq!(filtered_work.watched_candidates, 3);
+    assert_eq!(filtered_work.detail_pins_visited, MAX_FINDINGS + 2);
+    let (waived, stale_out) = active_screen.finish();
+    assert_eq!(waived.len(), 2);
+    assert!(waived.iter().any(|w| w.id.key == first_key));
+    assert!(waived.iter().any(|w| w.id.key == past_cap_key));
+    assert_eq!(stale_out.len(), 2);
+    assert!(stale_out.iter().any(|w| w.waiver.finding.key == "pin_conflict/stale-net/output:output" && w.status == waivers::Stale::NotFound));
+    assert!(stale_out.iter().any(|w| w.waiver.finding.key == changed_past_cap_key && w.status == waivers::Stale::Changed));
+
+    // End-to-end WAIVE command also works for a finding past the 256 detail cap.
+    s.apply(erc::waivers::WAIVE, &json!({"finding": {"key": past_cap_key}, "reason": "Waived past 256 via command", "expected_revision": s.revision()}))
+        .unwrap();
+    let after_cmd = erc::run(s.project().unwrap(), s.revision());
+    let bd = after_cmd.boundary_direction().unwrap();
+    assert_eq!(bd.total_findings, label_count * driver_count - 1);
+    assert_eq!(bd.total_errors, label_count * driver_count - 1);
+    assert_eq!(bd.findings.len(), MAX_FINDINGS);
+    assert!(bd.truncated);
+    assert_eq!(after_cmd.waived.len(), 1);
+    assert_eq!(after_cmd.waived[0].id.key, past_cap_key);
 }
 
 /// The rule stays bounded and exact at the project sheet limit (`MAX_SHEETS = 64`) and six levels
