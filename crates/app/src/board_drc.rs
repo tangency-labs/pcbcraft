@@ -2114,8 +2114,7 @@ mod tests {
             assert!(!drc.pending());
         };
 
-        let mut drc = Drc::default();
-        drc.page_limit = Some(1);
+        let mut drc = Drc { page_limit: Some(1), ..Drc::default() };
         drc.run(&session, target).unwrap();
         poll_done(&mut drc, &session);
         let page0 = drc.result.as_ref().expect("expected page 0");
