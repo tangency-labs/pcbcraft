@@ -445,18 +445,12 @@ fn row_references(cell: &str, count: Option<usize>, grouped: bool, bom_only: boo
     if grouped && count != Some(1) { cell.split(',').map(str::trim).collect() } else { vec![cell.trim()] }
 }
 
-/// Candidate single owner decoded from an escaped grouped attachment reference (`\\...` or
-/// `\...,...`). Ordinary grouped lists such as `\J1,\J2` share this syntax, so legacy detection
-/// counts the decoded owner only when an unmarked fitted row already names it.
-fn escaped_owner(cell: &str, grouped: bool) -> Option<&str> {
-    super::single_owner(cell, grouped, true).map(str::trim).filter(|owner| !owner.is_empty())
-}
-
 /// Earlier drafts used a plain `BOM Only` header, also legal custom metadata. Recognize it
-/// only with evidence of attachments in the file itself: more units than ordinary designators,
-/// a repeated ordinary owner across fitted rows, or an escaped single-owner form (`\\...` or
-/// `\...,...`) corroborated by an unmarked fitted owner. Literal references can look identical
-/// to escapes, but a marked footprint or a non-marker value rules out a generated column.
+/// only with unambiguous evidence of attachments in the file itself: more units than ordinary
+/// designators, or a repeated literal owner across fitted rows. Ambiguous literal references
+/// that merely resemble escaped single owners (such as `\J1,A` beside `J1,A` with quantity 1)
+/// stay ordinary custom metadata, and any marked footprint or non-marker value rules out a
+/// generated column.
 fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
     let (Some(&marker), Some(&quantity)) = (index.get("bom only"), index.get("quantity")) else { return false };
     let Some(&reference) = index.get("reference").or_else(|| index.get("references")) else { return false };
@@ -487,9 +481,6 @@ fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
         }
         let Some(cell) = row.get(reference) else { continue };
         let count = count_of(row);
-        if escaped_owner(cell, grouped).is_some_and(|owner| unmarked.contains(owner)) {
-            return true;
-        }
         let refs = row_references(cell, count, grouped, false);
         if count.is_some_and(|units| units > refs.len())
             || refs.iter().any(|owner| !owner.is_empty() && (unmarked.contains(*owner) || !marked_owners.insert(*owner)))

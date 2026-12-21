@@ -89,18 +89,29 @@ fn legacy_grouped_overlapping_owners_preserve_attachment_role() {
         "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\nJ1,Conn A,,,,1\nJ2,Conn B,,,,1\n\"J1,J2\",M3 screw,Yes,,,2\n";
     assert!(compare(side_of(read(old_reverse).unwrap()).unwrap(), side_of(read(new_reverse).unwrap()).unwrap()).unwrap().changes.is_empty());
 
-    let old_escaped = "References,Value,Datasheet,Description,BOM Only,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,,,Yes,1\n";
-    let new_escaped = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,Yes,,,1\n";
+    // Unambiguous legacy escaped single-owner rows (quantity exceeds ordinary designator count)
+    // still decode as attachments, while explicit `BOM Only (attachment)` handles quantity 1.
+    let old_escaped = "References,Value,Datasheet,Description,BOM Only,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,,,Yes,4\n";
+    let new_escaped = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,Yes,,,4\n";
     let before_escaped = side_of(read(old_escaped).unwrap()).unwrap();
     assert!(!before_escaped.parts[0].bom_only && before_escaped.parts[1].bom_only);
     assert_eq!(before_escaped.parts[1].reference, "J1,A");
+    assert_eq!(before_escaped.parts[1].quantity, 4);
     assert!(compare(before_escaped, side_of(read(new_escaped).unwrap()).unwrap()).unwrap().changes.is_empty());
 
-    let old_backslash = "References,Value,Datasheet,Description,BOM Only,Quantity\n\\J1,Conn,,,,1\n\\\\J1,M3 screw,,,Yes,1\n";
-    let new_backslash = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\\J1,Conn,,,,1\n\\\\J1,M3 screw,Yes,,,1\n";
+    let explicit_escaped_one =
+        "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,Yes,,,1\n";
+    let explicit_side = side_of(read(explicit_escaped_one).unwrap()).unwrap();
+    assert!(!explicit_side.parts[0].bom_only && explicit_side.parts[1].bom_only);
+    assert_eq!(explicit_side.parts[1].reference, "J1,A");
+    assert_eq!(explicit_side.parts[1].quantity, 1);
+
+    let old_backslash = "References,Value,Datasheet,Description,BOM Only,Quantity\n\\J1,Conn,,,,1\n\\\\J1,M3 screw,,,Yes,2\n";
+    let new_backslash = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\\J1,Conn,,,,1\n\\\\J1,M3 screw,Yes,,,2\n";
     let before_backslash = side_of(read(old_backslash).unwrap()).unwrap();
     assert!(!before_backslash.parts[0].bom_only && before_backslash.parts[1].bom_only);
     assert_eq!(before_backslash.parts[1].reference, "\\J1");
+    assert_eq!(before_backslash.parts[1].quantity, 2);
     assert!(compare(before_backslash, side_of(read(new_backslash).unwrap()).unwrap()).unwrap().changes.is_empty());
 
     // Unrelated custom `BOM Only = Yes` rows stay ordinary metadata.
@@ -154,11 +165,46 @@ fn custom_marker_with_literal_comma_and_backslash_references() {
         assert_eq!(diff["changes"][0]["before"]["references"], json!(["\\J1,A"]));
         assert_eq!(diff["changes"][0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
     }
-    let legacy =
-        concat!("References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n", "\"J1,A\",Conn,,,,,1\n", "\"\\J1,A\",Bracket,0402,,,Yes,1\n");
-    let side = side_of(read(legacy).unwrap()).unwrap();
-    assert!(side.parts.iter().all(|part| !part.bom_only));
-    assert_eq!(side.parts[1].reference, "\\J1,A");
+    for footprint in ["0402", ""] {
+        let legacy = format!(
+            "References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n\"J1,A\",Conn,,,,,1\n\"\\J1,A\",Bracket,{footprint},,,Yes,1\n"
+        );
+        let side = side_of(read(&legacy).unwrap()).unwrap();
+        assert!(side.parts.iter().all(|part| !part.bom_only));
+        assert_eq!(side.parts[1].reference, "\\J1,A");
+        assert!(compare(side, side_of(read(&legacy).unwrap()).unwrap()).unwrap().changes.is_empty());
+    }
+    let legacy_backslash = concat!(
+        "References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n",
+        "\\J1,Conn,,,,,1\n",
+        "\\\\J1,Bracket,,,,Yes,1\n",
+    );
+    let backslash_side = side_of(read(legacy_backslash).unwrap()).unwrap();
+    assert!(backslash_side.parts.iter().all(|part| !part.bom_only));
+    assert_eq!(backslash_side.parts[1].reference, "\\\\J1");
+    assert!(compare(backslash_side, side_of(read(legacy_backslash).unwrap()).unwrap()).unwrap().changes.is_empty());
+
+    // An unchanged unpackaged project compared against a legacy plain `BOM Only` CSV with
+    // distinct literal references `J1,A` and `\J1,A` reports no changes.
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"LiteralRefs"})).unwrap();
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":10_000_000,"y_nm":0}));
+    let [c1, c2] = [component_of(&s, &s.project().unwrap().symbols()[0].id()), component_of(&s, &s.project().unwrap().symbols()[1].id())];
+    apply(
+        &mut s,
+        crate::part_instances::SET_FIELDS,
+        json!({"edits":[
+            {"component":c1,"reference":"J1,A","value":"Conn"},
+            {"component":c2,"reference":"\\J1,A","value":"Bracket","fields":{CUSTOM:{"name":"BOM Only","value":"Yes"}}}
+        ]}),
+    );
+    let legacy_unpackaged = concat!(
+        "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,BOM Only,Quantity\n",
+        "\"J1,A\",Conn,,,,,,,1\n",
+        "\"\\J1,A\",Bracket,,,,,,Yes,1\n",
+    );
+    assert_eq!(changes(&mut s, json!({"before_bom":legacy_unpackaged}))["same"], json!(true));
 }
 
 /// Ordinary grouped custom `BOM Only = Yes` rows whose designators start with a literal

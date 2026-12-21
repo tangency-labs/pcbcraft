@@ -138,7 +138,9 @@ replaces the stored one; an empty list clears it.
 `bom_parts` replaces the component's list of up to 32 BOM-only parts; `[]` clears it.
 For example, `"bom_parts":[{"value":"M3 screw","quantity":4}]` adds one row of four
 screws to the BOM without placing them on the board. Quantities are integers from
-1 to 10,000. Deleting the component removes its attached parts. In a saved BOM,
+1 to 10,000. Deleting the component removes its attached parts. Attached parts stay
+in the BOM even when their owner is marked `exclude_from_bom` or `exclude_from_board`,
+and follow their owner's DNP and variant fitted state. In a saved BOM,
 `BOM Only (attachment)` before `Datasheet` marks attached rows with `Yes`.
 Custom fields follow `Description`. When the marker is present, a custom field
 matching its name (including names with repeated ` (custom field)` suffixes)

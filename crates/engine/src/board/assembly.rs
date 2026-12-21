@@ -582,6 +582,14 @@ pub(crate) struct Tables<'a> {
 }
 
 impl<'a> Tables<'a> {
+    /// Whether `part` itself appears as an ordinary component row in the BOM.
+    ///
+    /// Components marked `exclude_from_board` or `exclude_from_bom` are omitted as ordinary rows,
+    /// while any attached BOM-only parts are still listed under the owner's fitted state.
+    fn lists_component(part: &PartInstance) -> bool {
+        !part.metadata.attributes.exclude_from_board && !part.metadata.attributes.exclude_from_bom
+    }
+
     /// Collect the parts, columns and packages of `project` for Base or `variant`. With a
     /// variant, each part is listed as that build lists it ([`Variant::effective`]: Base, then its
     /// substitute, then its field overrides), and a substituted part adds the substitution
@@ -593,20 +601,30 @@ impl<'a> Tables<'a> {
     /// the table budget.
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let duplicated = duplicated_references(project);
-        let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
+        let mut parts: Vec<_> = project
+            .components
+            .values()
+            .filter(|part| !part.metadata.attributes.exclude_from_board || !part.bom_parts.is_empty())
+            .collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
         let parts = parts
             .into_iter()
-            .map(|part| variant.map_or(Ok(Cow::Borrowed(part)), |variant| variant.effective(part)))
+            .map(|part| {
+                if part.metadata.attributes.exclude_from_board {
+                    Ok(Cow::Borrowed(part))
+                } else {
+                    variant.map_or(Ok(Cow::Borrowed(part)), |variant| variant.effective(part))
+                }
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(CommandError::Unavailable)?;
         let substituted = variant.is_some_and(|variant| {
-            parts.iter().any(|part| !part.metadata.attributes.exclude_from_bom && variant.substitutions.contains_key(&part.ordinal))
+            parts.iter().any(|part| Self::lists_component(part) && variant.substitutions.contains_key(&part.ordinal))
         });
         let mut custom = BTreeMap::new();
         let mut bom_rows = 0usize;
         for part in &parts {
-            if !part.metadata.attributes.exclude_from_bom {
+            if Self::lists_component(part) {
                 bom_rows += 1;
                 for (id, field) in &part.metadata.fields {
                     if is_custom(id) {
@@ -624,7 +642,7 @@ impl<'a> Tables<'a> {
         custom_cell_budget(bom_rows, custom.len())?;
         // Even an empty marker before Datasheet identifies a later `BOM Only` as metadata.
         let bom_only = custom.contains_key("bom only") || parts.iter().any(|part| !part.bom_parts.is_empty());
-        let listed = || parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
+        let listed = || parts.iter().filter(|part| Self::lists_component(part));
         let tolerance = listed().any(|part| tolerance(part).is_some() || required_tolerance(part).is_some());
         let required =
             listed().any(|part| part.part.as_ref().is_some_and(|selection| selection.manufacturer.is_some()) && required_tolerance(part).is_some());
@@ -686,9 +704,12 @@ impl<'a> Tables<'a> {
     /// Refuse ambiguous references in any of the three files before preview or export.
     fn check_assembly_references(&self) -> Result<(), CommandError> {
         self.refuse_duplicate_references(self.parts.iter().map(Cow::as_ref).filter(|part| {
-            !part.metadata.attributes.exclude_from_bom
+            Self::lists_component(part)
                 || !part.bom_parts.is_empty()
-                || (self.fitted(part) && !part.metadata.attributes.exclude_from_position_files && self.placed.contains_key(&part.ordinal))
+                || (!part.metadata.attributes.exclude_from_board
+                    && self.fitted(part)
+                    && !part.metadata.attributes.exclude_from_position_files
+                    && self.placed.contains_key(&part.ordinal))
         }))
     }
 
@@ -723,17 +744,18 @@ impl<'a> Tables<'a> {
             .parts
             .iter()
             .map(Cow::as_ref)
-            .filter(|part| (!part.metadata.attributes.exclude_from_bom || !part.bom_parts.is_empty()) && (!fitted_only || self.fitted(part)));
+            .filter(|part| (Self::lists_component(part) || !part.bom_parts.is_empty()) && (!fitted_only || self.fitted(part)));
         self.refuse_duplicate_references(selected)
     }
 
     /// Every BOM row in natural reference order: each listed schematic component followed by any
-    /// BOM-only parts attached to it. When `fitted_only` is true, not-fitted components and their
-    /// attached BOM-only parts are omitted.
+    /// BOM-only parts attached to it (including attachments whose owner is marked
+    /// `exclude_from_bom` or `exclude_from_board`). When `fitted_only` is true, not-fitted
+    /// components and their attached BOM-only parts are omitted.
     fn listed_rows(&self, fitted_only: bool) -> Vec<Part<'_>> {
         let mut rows = Vec::new();
         for part in self.parts.iter().filter(|part| !fitted_only || self.fitted(part)) {
-            if !part.metadata.attributes.exclude_from_bom {
+            if Self::lists_component(part) {
                 rows.push(self.bom_part(part));
             }
             for attached in &part.bom_parts {
@@ -749,9 +771,9 @@ impl<'a> Tables<'a> {
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
-    /// The ordinals of the parts this build fits, also of those left out of the BOM.
+    /// The ordinals of the board parts this build fits, also of those left out of the BOM.
     pub(super) fn fitted_parts(&self) -> std::collections::BTreeSet<u64> {
-        self.parts.iter().filter(|part| self.fitted(part)).map(|part| part.ordinal).collect()
+        self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_board && self.fitted(part)).map(|part| part.ordinal).collect()
     }
 
     /// The parts of the per-part BOM with the cells that tell ordered parts apart, for formats
@@ -947,7 +969,11 @@ impl<'a> Tables<'a> {
         let header = columns.iter().map(|column| cell(column.header())).collect::<Vec<_>>().join(",");
         let mut lines = vec![header];
         let mut total_rows = 0usize;
-        for part in self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files) {
+        for part in self
+            .parts
+            .iter()
+            .filter(|part| !part.metadata.attributes.exclude_from_board && self.fitted(part) && !part.metadata.attributes.exclude_from_position_files)
+        {
             let Some(footprint) = self.placed.get(&part.ordinal) else { continue };
             total_rows += 1;
             if max_rows.is_some_and(|limit| lines.len() > limit) {

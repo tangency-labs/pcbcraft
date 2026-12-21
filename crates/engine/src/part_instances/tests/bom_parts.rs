@@ -270,6 +270,74 @@ fn variants_dnp_and_exclude_from_bom_behave_consistently_with_bom_parts() {
     assert_eq!(lite_grouped.totals.fields["Cost"].value, "$0.05");
 }
 
+/// An `exclude_from_board` owner stays out of the BOM itself, while its attached BOM-only parts
+/// appear in the per-part BOM, grouped BOM and CSV export and follow the owner's fitted state.
+#[test]
+fn exclude_from_board_owner_keeps_attached_bom_parts_in_bom() {
+    let mut s = two_parts();
+    let ids = components(&s);
+    let sym0 = s.project().unwrap().symbols()[0].id();
+    run(
+        &mut s,
+        json!([
+            {"component":ids[0],"reference":"J1","value":"PanelConn","bom_parts":[m3_screw(4)]},
+            {"component":ids[1],"reference":"R1","value":"10k"}
+        ]),
+        false,
+    )
+    .unwrap();
+    apply(
+        &mut s,
+        SET_SYMBOL_FIELDS,
+        json!({
+            "symbol": sym0,
+            "metadata": {
+                "fields": {},
+                "attributes": {
+                    "do_not_populate": false,
+                    "exclude_from_bom": false,
+                    "exclude_from_board": true,
+                    "exclude_from_simulation": false,
+                    "exclude_from_position_files": false
+                }
+            }
+        }),
+    );
+
+    let per_part = s.bom_view(&json!({"grouped":false})).unwrap();
+    assert!(per_part.rows.iter().all(|r| r[1] != "PanelConn"));
+    assert_eq!(per_part.rows.len(), 2);
+    let screw = per_part.rows.iter().find(|r| r[1] == "M3 screw").unwrap();
+    assert_eq!(screw[0], "J1");
+    assert_eq!(screw.last().unwrap(), "4");
+    assert_eq!(per_part.totals.fields["Cost"].value, "$0.20");
+
+    let grouped = s.bom_view(&json!({"grouped":true})).unwrap();
+    assert_eq!(grouped.rows.len(), 2);
+    let grouped_screw = grouped.rows.iter().find(|r| r[1] == "M3 screw").unwrap();
+    assert_eq!(grouped_screw[0], "J1");
+    assert_eq!(grouped_screw.last().unwrap(), "4");
+
+    let csv = s.export_bom(&json!({"format":"csv","grouped":false})).unwrap();
+    let text = String::from_utf8(csv.bytes).unwrap();
+    assert!(!text.contains("PanelConn"), "{text}");
+    assert!(text.contains("J1,M3 screw"), "{text}");
+
+    let variant = "00000000-0000-0000-0000-000000000080";
+    apply(&mut s, CREATE_VARIANT, json!({"variant":variant,"name":"NoPanel"}));
+    apply(&mut s, SET_VARIANT_POPULATION, json!({"variant":variant,"population":{ids[0].as_str():false}}));
+
+    let lite_per_part = s.bom_view(&json!({"grouped":false,"variant":variant})).unwrap();
+    let dnp_col = lite_per_part.columns.iter().position(|c| c == "DNP").unwrap();
+    let dnp_screw = lite_per_part.rows.iter().find(|r| r[1] == "M3 screw").unwrap();
+    assert_eq!(dnp_screw[dnp_col], "DNP");
+    assert_eq!(lite_per_part.totals.fields["Cost"].value, "");
+
+    let lite_grouped = s.bom_view(&json!({"grouped":true,"variant":variant})).unwrap();
+    assert_eq!(lite_grouped.rows.len(), 1);
+    assert_eq!(lite_grouped.rows[0][0], "R1");
+}
+
 /// Validation, trimming, dry-run, undo/redo, and persistence under `pcbcraft-project/86` (including
 /// format enforcement and coexistence with alternates, page references, and simulation setup).
 #[test]

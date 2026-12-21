@@ -117,6 +117,13 @@ impl BomPartDraft {
         }
     }
 
+    /// Convert one dialog draft row into a BOM-only part for `part.set_fields`.
+    ///
+    /// Parses `quantity` as an unsigned integer (returning a 1-based row error on parse failure),
+    /// trims `value` and optional text fields, and omits blank optional values (`manufacturer`,
+    /// `mpn`, `datasheet`, `description`) while keeping `fields` intact. The engine validates
+    /// quantity bounds (`1..=MAX_QUANTITY`), normalizes custom fields, and checks the complete
+    /// list before committing.
     fn to_part(&self, row: usize) -> Result<pcbcraft_engine::part_instances::bom_parts::BomPart, String> {
         let quantity = self.quantity.trim().parse::<u32>().map_err(|_| {
             format!(
