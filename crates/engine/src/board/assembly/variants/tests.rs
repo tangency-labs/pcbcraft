@@ -863,7 +863,8 @@ mod substitution {
         use crate::{instances::InstanceOverrides, part_instances::Selection};
         use std::{collections::BTreeMap, sync::Arc};
         let (mut s, component) = fixture();
-        substitute(&mut s, &component, request(&s, "resistor-weighed", Some("test-resistor-weighed"))).unwrap();
+        let weighed = request(&s, "resistor-weighed", Some("test-resistor-weighed"));
+        substitute(&mut s, &component, weighed).unwrap();
         let p = s.project().unwrap();
         let before = encode_documents(s.snapshot().unwrap()).unwrap();
         let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
@@ -911,7 +912,8 @@ mod substitution {
         let error = cleared.instance_netlist(&edited).unwrap_err();
         assert!(error.contains("Missing pinned instance part."), "{error}");
 
-        substitute(&mut s, &component, request(&s, "resistor", Some("test-resistor-alt"))).unwrap();
+        let mfg = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, mfg).unwrap();
         let p = s.project().unwrap();
         let mfg_only = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices).unwrap();
         let inspected = p.instance_properties(&mfg_only, row.circuit_use, row.definition).unwrap();
