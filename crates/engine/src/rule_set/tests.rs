@@ -278,10 +278,11 @@ fn the_published_fixture_matches_the_original_board() {
         catalog.definitions.push(serde_json::from_value(native(class)).unwrap());
     }
     catalog.format = catalog.content_format().into();
-    let rules = Arc::make_mut(&mut project.design_rules);
+    let mut rules = Vec::new();
     for rule in document["scoped_rules"].as_array().unwrap() {
         rules.push(Arc::new(serde_json::from_value(native(rule)).unwrap()));
     }
+    Arc::make_mut(&mut project.design_rules).replace_rules(rules);
 
     // Save and reopen to check references and dimensions under the project's own validation.
     let reopened = decode_documents(&encode_documents(snapshot).unwrap()).unwrap();
