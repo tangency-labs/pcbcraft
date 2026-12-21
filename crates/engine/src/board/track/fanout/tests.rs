@@ -993,3 +993,36 @@ fn escape_pads_works_on_a_board_with_a_blind_via() {
     assert_eq!(reply["escape"]["refused"], json!([]), "{reply}");
     assert_eq!(reply["escape"]["escaped"].as_array().unwrap().len(), 1, "{reply}");
 }
+
+/// Plane fan-out holds a later via's drill to hole-to-copper spacing from the land of a via placed
+/// earlier in the same request. The GND via has a large land and a small drill, the 3V3 via a
+/// small land and a large drill, so only the 3V3 drill comes too close.
+#[test]
+fn a_later_drill_keeps_its_spacing_from_earlier_fan_out_copper() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    for (name, net, diameter, drill) in [("Big land", "GND", 1_200_000, 300_000), ("Big drill", "3V3", 800_000, 500_000)] {
+        run(&mut s, crate::net_classes::CREATE, json!({"name":name,"rules":{"preferred_via_diameter_nm":diameter,"preferred_via_drill_nm":drill}}));
+        let class = s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id;
+        let target = net_target(&s, net);
+        run(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    }
+    let pads = json!([{"footprint":footprints[0],"pad":"2"},{"footprint":footprints[1],"pad":"1"}]);
+    let fan = |s: &mut Session| run(s, FANOUT_PADS, json!({"board":b,"pads":pads,"dry_run":true}))["fanout"].clone();
+    let plain = fan(&mut s);
+    let at = |row: &Value| serde_json::from_value::<Point>(row["via"]["at"].clone()).unwrap();
+    let [first, second] = [0, 1].map(|row| at(&plain["fanned"][row]));
+    let distance = |a: Point, b: Point| ((a.x_nm - b.x_nm) as f64).hypot((a.y_nm - b.y_nm) as f64);
+    // Between the gaps of the two drills to the other land: 0.55 mm and 0.85 mm less than the
+    // distance between the vias.
+    let limit = (distance(first, second) - 700_000.).round() as i64;
+    assert!(limit > 0, "{plain}");
+    let (target, rules) = (view(&s).target.board, view(&s).effective_rules().values);
+    run(&mut s, crate::board::rules::SET_RULES, json!({"board":target,"rules":rules,"hole_spacing":{"hole_to_copper_nm":limit}}));
+    let report = fan(&mut s);
+    assert_eq!(at(&report["fanned"][0]), first, "{report}");
+    match report["fanned"].as_array().unwrap().get(1) {
+        Some(row) => assert!(distance(at(row), first) - 250_000. - 600_000. >= limit as f64 - 1., "{report}"),
+        None => assert_eq!(report["refused"][0]["blocked"]["rule"], "hole_to_copper", "{report}"),
+    }
+}

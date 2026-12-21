@@ -567,8 +567,10 @@ impl<'q> Planner<'q> {
                 }
                 let via = through_via(at, diameter_nm, drill_nm)?;
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer, width_nm, start: center, end: at };
-                self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;
-                self.overlay.add(stub.id, stub_contour, vec![layer], Some(index))?;
+                // Registered like a signal escape's copper, so the drills of later pads keep
+                // their spacing from it.
+                self.add_escape_obstacle(index, "planned via", via_contour, self.copper.clone())?;
+                self.add_escape_obstacle(index, "planned track", stub_contour, vec![layer])?;
                 return Ok(Ok(Fanned { pad: (footprint.to_owned(), number.to_owned()), net: pad_net_name, net_id: net, direction, via, stub }));
             }
         }
