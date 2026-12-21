@@ -585,6 +585,35 @@ fn custom_symbols_require_declared_resistor_simulation_model_and_passive_pins() 
     }
 }
 
+/// A waiver takes a missing-pull finding out of its list and totals, and lists it apart with its
+/// open pins. Another pin on the net counts the finding again and marks the waiver stale.
+#[test]
+fn missing_pull_findings_are_waived_until_their_net_changes() {
+    let mut session = pin_session();
+    let oc = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+    let input = place_pin(&mut session, ElectricalType::Input, at(PITCH_NM, 0));
+    connect(&mut session, &oc, "1", &input, "1");
+
+    let run = |session: &Session| erc::run(session.project().unwrap(), session.revision());
+    let before = run(&session);
+    assert_eq!((before.total_findings, before.total_errors()), (1, 0));
+    let key = before.missing_pull().unwrap().findings[0].key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding": {"key": key}, "reason": "External pull resistor off-board"}));
+
+    let waived = run(&session);
+    assert_eq!((waived.total_findings, waived.total_errors(), waived.stale_waivers.len()), (0, 0, 0));
+    let [entry] = &waived.waived[..] else { panic!("one waived finding: {:?}", waived.waived) };
+    assert!(matches!(&entry.finding, erc::waivers::Finding::MissingPull(finding)
+        if finding.key == key && finding.open_pins.len() == 1 && finding.open_pins[0].appearances.len() == 1));
+    assert_eq!(check(session.project().unwrap(), session.revision()).total_findings, 1, "the rule alone ignores waivers");
+
+    let extra = place_pin(&mut session, ElectricalType::Input, at(2 * PITCH_NM, 0));
+    connect(&mut session, &input, "1", &extra, "1");
+    let changed = run(&session);
+    assert_eq!((changed.missing_pull().unwrap().total_findings, changed.waived.len()), (1, 0));
+    assert_eq!(changed.stale_waivers[0].status, erc::waivers::Stale::Changed);
+}
+
 /// Exactly the two open types need a pull and exactly the two push-pull types exempt a net.
 #[test]
 fn classification_covers_every_electrical_type() {

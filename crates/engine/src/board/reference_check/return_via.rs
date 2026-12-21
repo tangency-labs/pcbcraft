@@ -18,7 +18,7 @@ use super::{
         track::{Track, Via},
         view::BoardView,
     },
-    Basis, Evidence, LayerBasis, Side, Sides, capture_from_fill, physical_layer_basis, saved_binding_blocker,
+    Basis, Evidence, LayerBasis, ReferenceTarget, Side, Sides, capture_from_fill, physical_layer_basis, saved_binding_blocker,
 };
 use crate::schematic::Point;
 
@@ -278,6 +278,8 @@ fn resolve_profile_layer(view: BoardView<'_>, profile: Option<Uuid>, signal_laye
 }
 
 /// Plan one transition using the same layer-basis and fill-capture rules as reference copper checks.
+/// Each plane layer is judged for the expected return net, so a hatched zone of that net leaves the
+/// layer unavailable rather than counted as a solid plane.
 #[allow(clippy::too_many_arguments)]
 fn plan_transition(
     view: BoardView<'_>,
@@ -335,7 +337,7 @@ fn plan_transition(
                 let union_set: BTreeSet<Uuid> = from_set.union(to_set).copied().collect();
                 let mut layer_bases = Vec::with_capacity(union_set.len());
                 for &layer in &union_set {
-                    let basis = match physical_layer_basis(view, layer) {
+                    let basis = match physical_layer_basis(view, ReferenceTarget { layer, net: *net }) {
                         LayerBasis::NoAuthoredZones => Basis::NoAuthoredZones,
                         LayerBasis::Unresolved(reason) => Basis::Observation(Evidence::Unavailable { reason }),
                         LayerBasis::NeedsFill => {
@@ -375,19 +377,20 @@ fn no_reference_message(profile: Option<Uuid>, signal_layer: Uuid) -> String {
 }
 
 /// Enumerate centered straight-route layer changes at either end of the selected track.
-/// An endpoint with several coincident through vias is ambiguous, not a passing transition.
+/// An endpoint with several coincident vias that reach the track is ambiguous, not a passing
+/// transition. A blind or buried via only leads to the layers it reaches.
 pub(super) fn transitions<'a>(vias: &'a [Via], tracks: &[Track], track: &Track) -> Result<Vec<(&'a Via, Uuid)>, &'static str> {
     let mut result = Vec::new();
     let endpoints = if track.start == track.end { vec![track.start] } else { vec![track.start, track.end] };
     for endpoint in endpoints {
-        let mut at = vias.iter().filter(|via| via.at == endpoint);
+        let mut at = vias.iter().filter(|via| via.at == endpoint && via.reaches(track.layer));
         let Some(via) = at.next() else { continue };
         if at.next().is_some() {
-            return Err("More than one through via occupies a signal endpoint.");
+            return Err("More than one via occupies a signal endpoint.");
         }
         let other_layers: BTreeSet<_> = tracks
             .iter()
-            .filter(|other| other.layer != track.layer && (other.start == endpoint || other.end == endpoint))
+            .filter(|other| other.layer != track.layer && via.reaches(other.layer) && (other.start == endpoint || other.end == endpoint))
             .map(|other| other.layer)
             .collect();
         result.extend(other_layers.into_iter().map(|layer| (via, layer)));

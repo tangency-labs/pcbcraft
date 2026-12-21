@@ -69,7 +69,7 @@ fn check(view: BoardView<'_>, items: &[Drawing], old: &Drawing, new: &Drawing, s
     for (i, &a) in after.iter().enumerate() {
         for (j, &b) in after.iter().enumerate().skip(i + 2) {
             if !(i == 0 && j + 1 == after.len()) && contour_edges_meet(a, b) {
-                return Err(CommandError::InvalidParams("The corner edit would cross or touch another edge of this outline.".into()));
+                return Err(CommandError::InvalidParams("The edit would cross or touch another edge of this outline.".into()));
             }
         }
     }
@@ -95,10 +95,15 @@ fn check(view: BoardView<'_>, items: &[Drawing], old: &Drawing, new: &Drawing, s
                 && !before.iter().any(|&a| other.iter().any(|&b| contour_edges_meet(a, b)))
         };
         if changed.iter().any(|&a| other.iter().any(|&b| new_contact(a, b, &before))) || nesting_changed() {
-            return Err(CommandError::InvalidParams("This corner would cross, touch or pass another outline or cutout.".into()));
+            return Err(CommandError::InvalidParams("The edit would cross, touch or pass another outline or cutout.".into()));
         }
     }
     Ok(())
+}
+
+/// [`check`] for a width or height edit of a chain with arcs, on any layer.
+pub(in crate::board::drawing) fn check_resized(view: BoardView<'_>, items: &[Drawing], old: &Drawing, new: &Drawing) -> Result<(), CommandError> {
+    check(view, items, old, new, CornerStyle::Chamfer)
 }
 
 struct Trim {

@@ -23,9 +23,10 @@ that value follows too, and other text stays; read them back with
 [library data in instance fields](../libraries/part-schema.md#library-data-in-instance-fields).
 
 `library.check` takes transported `documents` with an optional footprint `item`
-or generic part `record` and returns typed findings for repeated pad numbers and
-incomplete or inconsistent package maps, each with its severity, plus counts per
-severity, totals per rule and `blocks_publish`, even with `inspect: false`. A
+or generic part `record` and returns typed findings for repeated pad numbers,
+incomplete or inconsistent package maps, annular rings and paste area ratios,
+each with its severity, plus counts per severity, totals per rule and
+`blocks_publish`, even with `inspect: false`. A
 report lists at most 4 MiB of findings, the first in report order; `truncated`
 and `omitted` say how many more it counted. Optional `stage` and
 per-rule `severity` parameters choose which rules run and how much their

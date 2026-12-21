@@ -1,7 +1,10 @@
 //! Connection counts on wired or named nets. A loose pin belongs to the no-connect
 //! check; a wire stub or an isolated label is a connection worth checking here.
 
-use super::net_pins::{self, NetScope};
+use super::{
+    net_pins::{self, NetScope},
+    waivers::Screen,
+};
 use crate::{Project, schematic::ElectricalType};
 use serde::Serialize;
 
@@ -38,7 +41,7 @@ pub(super) enum Check {
 }
 
 impl Check {
-    pub(super) fn run(self, project: &Project, revision: u64) -> Report {
+    pub(super) fn run(self, project: &Project, revision: u64, screen: &mut Screen) -> Report {
         let (rule, enabled, scope) = match self {
             Self::Single => (super::SINGLE_PIN_NET.id, true, NetScope::ConnectedPins),
             Self::Passive { strict } => (super::PASSIVE_ONLY_NET.id, strict, NetScope::WiredOrNamed),
@@ -47,15 +50,16 @@ impl Check {
         if !enabled {
             return report;
         }
-        let (findings, total) = net_pins::findings(
+        let (findings, total, _) = net_pins::findings(
             project,
             rule,
             scope,
+            screen,
             |pins| match self {
-                Self::Single => (pins.len() == 1).then_some(()),
+                Self::Single => (pins.len() == 1).then_some(((), false)),
                 Self::Passive { .. } => (pins.len() >= 2
                     && pins.values().all(|pin| !pin.is_supply_symbol() && pin.electrical_type == ElectricalType::Passive))
-                .then_some(()),
+                .then_some(((), false)),
             },
             |_, _| true,
             |(), net| Finding {

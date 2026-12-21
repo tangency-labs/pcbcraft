@@ -1526,8 +1526,7 @@ fn fillet_conflicting_with_inner_cutout_is_refused() {
 }
 
 /// Downstream DRC (closure, edge clearance / outside board), native document export and board
-/// clipboard export accept a filleted outline directly; Gerber fabrication export on this base
-/// explicitly refuses curved drawings.
+/// clipboard export accept a filleted outline directly; Gerber exports the fillet as a native arc.
 #[test]
 fn downstream_drc_closure_edge_clearance_and_exports_accept_fillet() {
     let mut s = configured_session();
@@ -1585,9 +1584,12 @@ fn downstream_drc_closure_edge_clearance_and_exports_accept_fillet() {
     assert_eq!(parsed_fragment.counts().1, 1);
     assert!(clipboard_text.contains("\"arcs\""), "clipboard export should carry fillet arcs: {clipboard_text}");
 
-    // Gerber fabrication output does not yet support curved drawings on this base.
-    let fab_err = s.project().unwrap().boards().next().unwrap().fabrication_outputs().unwrap_err();
-    assert!(fab_err.to_string().contains("curved drawings"), "unexpected fabrication result: {fab_err}");
+    // Export 3: the outline Gerber plots the single clockwise fillet as a native arc.
+    let outputs = s.project().unwrap().boards().next().unwrap().fabrication_outputs().unwrap();
+    let profile = outputs.iter().find(|file| file.name.ends_with("-Outline.gbr")).unwrap();
+    assert!(profile.contents.contains("G75*\n"));
+    assert_eq!(profile.contents.lines().filter(|line| *line == "G02*").count(), 1);
+    assert!(!profile.contents.contains("G03*"));
 }
 
 #[test]

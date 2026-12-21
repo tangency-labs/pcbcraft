@@ -8,6 +8,7 @@ mod named_pose;
 mod redraws;
 mod segment_slides;
 mod symbol_transform;
+mod touching;
 
 /// Build a model point in the fixture's schematic grid units.
 fn p(x: i64, y: i64) -> Point {

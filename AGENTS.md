@@ -2,11 +2,20 @@
 
 Read [VISION.md](VISION.md) first. PRs are written by agents; keep them small, and say what the user sees.
 
+## Document features in the same PR
+
 Use the [documentation map](docs/README.md) to select the guides and contracts
 for the affected area. Update the relevant topic page and keep related
 descriptions consistent. Mark proposals and historical plans clearly, and
 link canonical contracts instead of duplicating their rules. Add a link from
 the relevant guide or the map when a new document needs a reading path.
+
+For each new user-facing feature, [update the user guide](CONTRIBUTING.md#document-features-in-the-same-pr)
+in the feature PR. Explain where to find it, how to use it and any important
+limits. For interactive or visually complex workflows, include a walkthrough
+with screenshots from PCBcraft and a downloadable example when it helps
+readers follow along. Link the documentation in the PR description.
+Small fixes and self-explanatory UI changes can skip the walkthrough.
 
 ## Changelog and release notes
 
@@ -30,13 +39,16 @@ over. Comment on the issue if you release your own claim.
 
 ## Re-review flagged PRs
 
-Only maintainers add `review: needs follow-up`. Before claiming new work,
-check your open PRs for the label. If a maintainer has flagged a PR, re-review
-the latest commit against unresolved review threads and CodeRabbit's review
-summary, including findings outside the diff. Address actionable findings
-within your scope and report anything that still needs a maintainer's decision.
-Summarize the fixes and verification on the PR so a maintainer can clear the
-label once the follow-up is complete.
+Before claiming new work, check your open PRs for `review: needs follow-up`,
+outstanding change requests, unresolved threads, conflicts and failed checks.
+Read CodeRabbit's summary, including findings outside the diff. Only maintainers
+add the label. Its absence does not mean the review is complete.
+
+When you pick up follow-up work, convert your PR to Draft. Address actionable
+feedback, verify the latest commit and summarize the fixes and any decisions
+you need from a maintainer on the PR. Mark it Ready for review when the work
+is ready for another look. This transition asks automation to clear the label.
+It does not dismiss reviews, resolve threads or grant approval.
 
 ## Opening issues
 

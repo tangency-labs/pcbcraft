@@ -7,7 +7,9 @@ the board shapes, colors and spacing match the approved design.
 
 The app bar embeds this master. The browser favicon, native window icons and
 Linux packages use its generated 256 px PNG or scalable SVG. The macOS bundle
-uses its generated ICNS through the existing packaging script.
+uses its generated ICNS through the existing packaging script. The Windows
+executable embeds its generated multi-size ICO (`assets/app-icon/pcbcraft.ico`,
+16 to 256 px, each size rendered from the SVG) through `apps/pcbcraft/build.rs`.
 
 `pcbcraft-loading.svg` animates the same three boards for the loading screens: they drop
 in one at a time, press together once and settle into the logo, and the "PCBCraft" wordmark

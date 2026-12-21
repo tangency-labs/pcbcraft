@@ -26,7 +26,10 @@
 //! drive nor pull them. Classification uses each logical pin's selected function, or its primary
 //! type when unselected. Bare shared contacts without a wire or name stay with `no_connect`.
 
-use super::net_pins::{self, NetScope, Order, PinIndex};
+use super::{
+    net_pins::{self, NetScope, Order, PinIndex},
+    waivers::Screen,
+};
 use crate::{
     Project,
     library::{self, SimulationModel},
@@ -126,11 +129,18 @@ fn anchored_pins(project: &Project) -> BTreeSet<Order> {
 
 /// Evaluate the missing-pull rule over hierarchy-resolved connectivity without editing the project.
 pub fn check(project: &Project, revision: u64) -> Report {
+    screen(project, revision, &mut Screen::default())
+}
+
+/// The same check, leaving out the findings `screen` covers.
+pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
     let anchored = anchored_pins(project);
-    let (findings, total_findings) = net_pins::findings(
+    // Every finding is a warning.
+    let (findings, total_findings, _) = net_pins::findings(
         project,
         RULE_ID,
         NetScope::WiredOrNamed,
+        screen,
         |pins| {
             let mut open = false;
             for (order, pin) in pins {
@@ -139,7 +149,7 @@ pub fn check(project: &Project, revision: u64) -> Report {
                 }
                 open |= is_open(pin.electrical_type);
             }
-            open.then_some(())
+            open.then_some(((), false))
         },
         |(), kind| is_open(kind),
         |(), net| Finding {
