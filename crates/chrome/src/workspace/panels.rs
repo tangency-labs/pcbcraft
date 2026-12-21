@@ -822,13 +822,13 @@ impl Panel {
                     });
                     // How much taller the body would need to be to show everything.
                     let mut hidden = None;
-                    if collapsed && !collapsed_summary.is_empty() {
+                    if collapsed && let Some(fallback) = collapsed_summary.last() {
                         let inner_width = (width - margins.x).max(1.0);
                         let font = egui::TextStyle::Body.resolve(ui.style());
                         let chosen = collapsed_summary
                             .iter()
                             .find(|text| ui.painter().layout_no_wrap((*text).clone(), font.clone(), t.text).size().x <= inner_width)
-                            .unwrap_or_else(|| collapsed_summary.last().expect("non-empty collapsed summary"));
+                            .unwrap_or(fallback);
                         ui.add(egui::Label::new(chosen).wrap());
                     } else if !collapsed && body_height > 0.0 {
                         ui.separator();
