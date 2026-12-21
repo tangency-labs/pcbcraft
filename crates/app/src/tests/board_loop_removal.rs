@@ -2774,14 +2774,14 @@ fn starting_route_from_top_only_pad_while_bottom_is_active_previews_and_commits_
         assert!(pad.copper_land_on(bottom_id).is_none(), "fixture pad must be Top-only");
     }
 
-    // Existing Top detour between a1 and a2.
+    // Existing Top detour above a1 and a2 so the lower replacement path does not touch it mid-route.
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::ADD_TRACKS,
         &json!({
             "layer": top,
             "width_nm": 250_000,
-            "points": [a1, p(a1.x_nm, -6_350_000), p(a2.x_nm, -6_350_000), a2],
+            "points": [a1, p(a1.x_nm, 5_080_000), p(a2.x_nm, 5_080_000), a2],
             "expected_revision": rev
         }),
     );
@@ -2805,8 +2805,8 @@ fn starting_route_from_top_only_pad_while_bottom_is_active_previews_and_commits_
         "starting on a Top-only pad while Bottom is active must switch the active layer to Top"
     );
 
-    click_route(&mut h, p(a1.x_nm, -2_540_000));
-    click_route(&mut h, p(a2.x_nm, -2_540_000));
+    click_route(&mut h, p(a1.x_nm, -3_810_000));
+    click_route(&mut h, p(a2.x_nm, -3_810_000));
     h.hover_at(at(&h, a2));
     wait_for_loop_preview(&mut h);
     let preview = h
