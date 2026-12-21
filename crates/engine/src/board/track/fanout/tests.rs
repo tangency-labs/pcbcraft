@@ -541,6 +541,76 @@ fn cancelling_during_the_plane_fill_stops_the_job_without_a_result() {
     assert_eq!(s.revision(), revision);
 }
 
+/// The browser gets the zone fill from an isolated worker before planning starts, so no planning
+/// step fills a zone, and the pad is refused as on the desktop. The board keeps the fill state it
+/// showed: removed pours, a failed fill, or none yet.
+#[test]
+fn a_worker_fill_replaces_the_fill_inside_planning() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let gnd = net_target(&s, "GND");
+    let pad = pad_center(&s, &footprints[0], "2");
+    let above = Point { x_nm: pad.x_nm, y_nm: pad.y_nm - 3_000_000 };
+    run(&mut s, crate::ADD_VIA, json!({"at":above,"target":gnd}));
+    let top = copper(&s)[0];
+    run(&mut s, crate::ADD_TRACKS, json!({"layer":top,"width_nm":250_000,"points":[pad, above]}));
+    let params = json!({"board":b,"pads":[{"footprint":footprints[0],"pad":"2"}],"dry_run":true,"expected_revision":s.revision()});
+    let delete = json!({"tracks":[view(&s).tracks()[0].id],"expected_revision":s.revision()});
+    assert!(s.prepare_copper_edit(crate::DELETE_TRACKS, &delete).unwrap().browser_fill_request().is_none());
+
+    // Count the zones filled inside planning, and return the finished report.
+    let finish = |mut job: crate::board::track::preparation::CopperEditJob| {
+        let zones = std::rc::Rc::new(std::cell::Cell::new(0));
+        let filled = zones.clone();
+        FILL_ZONE_HOOK.set(Some(Box::new(move |_| filled.set(filled.get() + 1))));
+        while !job.step(64) {}
+        FILL_ZONE_HOOK.set(None);
+        let prepared = job.take_result().unwrap().unwrap();
+        (zones.get(), prepared.report().unwrap()["fanout"]["refused"].clone())
+    };
+    let (zones, expected) = finish(s.prepare_copper_edit(FANOUT_PADS, &params).unwrap());
+    assert_eq!(zones, 2);
+    assert_eq!(expected.as_array().unwrap().len(), 1, "{expected}");
+
+    for state in ["removed", "failed", "missing"] {
+        if state == "removed" {
+            s.execute(crate::board::fill::UNFILL_ZONES, &json!({"board":b})).unwrap();
+        } else {
+            s.execute(crate::board::fill::REFILL_ZONES, &json!({"board":b})).unwrap();
+            s.open_snapshot(crate::persistence::decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap());
+        }
+        if state == "failed" {
+            let job = s.prepare_zone_fill(view(&s).target, false).unwrap();
+            assert!(s.fail_zone_fill(job.source(), "Worker could not load".into()));
+        }
+        let mut params = params.clone();
+        params["expected_revision"] = json!(s.revision());
+        // The board shows the same fill state as before, whatever the worker answers.
+        let shown = |s: &Session| view(s).filled_zones().map(|fill| fill.err());
+        let before = shown(&s);
+        let mut job = s.prepare_copper_edit(FANOUT_PADS, &params).unwrap();
+        let request = job.browser_fill_request().unwrap().unwrap();
+        let response = crate::board::fill::worker::execute(&request);
+        job.accept_browser_fill(&response).unwrap();
+        assert_eq!(finish(job), (0, expected.clone()), "{state}");
+        assert_eq!(shown(&s), before, "{state}");
+
+        let mut foreign: Value = serde_json::from_str(&response).unwrap();
+        foreign["source"] = json!("0".repeat(64));
+        for bad in ["{}".to_owned(), foreign.to_string()] {
+            let mut job = s.prepare_copper_edit(FANOUT_PADS, &params).unwrap();
+            job.browser_fill_request().unwrap().unwrap();
+            let error = job.accept_browser_fill(&bad).unwrap_err();
+            assert!(!error.contains("No isolated"), "{error}");
+        }
+    }
+    // A fill the board already shows is used as it is.
+    s.execute(crate::board::fill::REFILL_ZONES, &json!({"board":b})).unwrap();
+    let mut params = params;
+    params["expected_revision"] = json!(s.revision());
+    assert!(s.prepare_copper_edit(FANOUT_PADS, &params).unwrap().browser_fill_request().is_none());
+}
+
 #[test]
 fn escape_pads_alone_requires_unique_addresses_in_the_contract() {
     let pad = json!({"footprint":"footprint-1","pad":"1"});

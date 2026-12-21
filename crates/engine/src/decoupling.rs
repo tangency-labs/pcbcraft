@@ -13,11 +13,12 @@ use crate::{
         geometry::Contour,
         view::{BoardView, FootprintView, PadView},
     },
-    schematic::{MAX_CENTER_NM, Point, wiring::parse_id},
+    schematic::{ElectricalType, MAX_CENTER_NM, PinDefinition, Point, wiring::parse_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -149,6 +150,106 @@ fn valid_pin(pin: &str) -> bool {
     (1..=8).contains(&pin.len()) && pin.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'_' | b'-'))
 }
 
+/// A part whose supply pins a capacitor could serve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// `component-N`.
+    pub part: String,
+    pub reference: String,
+    /// The part's pins on the capacitor's nets, in the symbol's order.
+    pub pins: Vec<PinChoice>,
+}
+
+/// One pin of a [`Choice`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinChoice {
+    pub number: String,
+    pub name: Option<String>,
+    /// Whether the pin takes supply power, by its selected function.
+    pub supply: bool,
+    /// Whether it is on the capacitor's ground net.
+    pub ground: bool,
+}
+
+impl Choice {
+    /// The pins to offer first: the supply pins off the ground net, or every pin off it when
+    /// none is marked as a supply.
+    pub fn suggested(&self) -> Vec<String> {
+        let pins = || self.pins.iter().filter(|pin| !pin.ground);
+        let any = pins().any(|pin| pin.supply);
+        pins().filter(|pin| pin.supply || !any).map(|pin| pin.number.clone()).collect()
+    }
+}
+
+/// Whether ties are meant for this part: its symbol numbers parts with `C`, or it has a tie.
+pub fn is_capacitor(project: &Project, component: &str) -> bool {
+    let part = parse_id(component, "component-").and_then(|id| project.components.get(&id));
+    part.is_some_and(|part| part.definition.reference_prefix() == "C" || project.decoupling.tie(part.ordinal).is_some())
+}
+
+/// Whether a net's name says that it is a ground, such as `GND`, `AGND`, `GND_USB` or `VSS`.
+fn is_ground_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.contains("GND") || name.starts_with("VSS") || matches!(name.as_str(), "0" | "0V" | "GROUND" | "EARTH")
+}
+
+/// For each of `capacitors`, the parts whose pins it could serve, by reference. These are the
+/// parts, other than capacitors and power symbols, with a pin on one of its nets. A part that is
+/// only on the capacitor's ground nets is left out. Ground is every net named as one, or the net
+/// with the most terminals when no net is. A capacitor between two named grounds, such as `AGND`
+/// and `DGND`, is offered no part. An unknown ID gets an empty list.
+pub fn choices(project: &Project, capacitors: &[String]) -> Vec<Vec<Choice>> {
+    let connectivity = project.electrical_connectivity();
+    let wanted: BTreeMap<u64, usize> = capacitors.iter().enumerate().filter_map(|(index, id)| Some((parse_id(id, "component-")?, index))).collect();
+    let owners: BTreeMap<u64, u64> = project.all_symbols().map(|symbol| (symbol.ordinal, symbol.component)).collect();
+    let mut own = vec![BTreeSet::new(); capacitors.len()];
+    for (net, terminals) in connectivity.nets.iter().enumerate() {
+        for &index in terminals.iter().filter_map(|terminal| wanted.get(owners.get(&terminal.symbol)?)) {
+            own[index].insert(net);
+        }
+    }
+    let part_choices = |nets: &BTreeSet<usize>| {
+        let named = |net: &usize| connectivity.names.get(*net).is_some_and(|names| names.iter().any(|name| is_ground_name(name)));
+        let mut grounds: BTreeSet<usize> = nets.iter().copied().filter(named).collect();
+        if grounds.is_empty() {
+            grounds = nets.iter().copied().max_by_key(|net| connectivity.nets[*net].len()).filter(|_| nets.len() > 1).into_iter().collect();
+        }
+        // Each part's pins on these nets, with whether the net is a ground.
+        let mut parts: BTreeMap<u64, BTreeMap<&str, bool>> = BTreeMap::new();
+        for &net in nets {
+            for terminal in &connectivity.nets[net] {
+                if let Some(owner) = owners.get(&terminal.symbol) {
+                    parts.entry(*owner).or_default().insert(terminal.number(), grounds.contains(&net));
+                }
+            }
+        }
+        parts.retain(|_, pins| pins.values().any(|ground| !ground));
+        let mut listed: Vec<Choice> = parts
+            .into_iter()
+            .filter_map(|(id, numbers)| {
+                let part = project.components.get(&id)?;
+                if part.definition.reference_prefix() == "C" || part.definition.power_terminal().is_some() {
+                    return None;
+                }
+                let pin = |pin: &PinDefinition| {
+                    let (name, kind) = project.effective_pin(part, pin);
+                    let ground = *numbers.get(pin.number.as_str())?;
+                    Some(PinChoice { number: pin.number.clone(), name: name.map(str::to_owned), supply: kind == ElectricalType::PowerIn, ground })
+                };
+                let pins = part.definition.pins().iter().filter_map(pin).collect();
+                Some(Choice { part: format!("component-{id}"), reference: part.reference().to_owned(), pins })
+            })
+            .collect();
+        listed.sort_by(|a, b| crate::authoring::natural_cmp(&a.reference, &b.reference));
+        listed
+    };
+    let mut found: Vec<_> = own.iter().map(part_choices).collect();
+    for (offered, capacitor) in found.iter_mut().zip(capacitors) {
+        offered.retain(|choice| choice.part != *capacitor);
+    }
+    found
+}
+
 /// One requested tie, with component IDs as the commands write them.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -250,13 +351,13 @@ impl Row {
 }
 
 /// A placement that takes part in a tie, with its resolved pads.
-struct Placed<'a> {
+struct Placed<'a, 'v, 'f> {
     record: &'a crate::board::Footprint,
-    view: FootprintView<'a>,
+    view: Cow<'v, FootprintView<'f>>,
 }
 
 /// The pads of one placement that belong to `pins`, each with its pin.
-fn pads<'p>(placed: &'p Placed<'_>, pins: &[String]) -> Vec<(String, &'p PadView)> {
+fn pads<'p>(placed: &'p Placed<'_, '_, '_>, pins: &[String]) -> Vec<(String, &'p PadView)> {
     let mut found = Vec::new();
     for pin in pins {
         for number in placed.record.pads_for(pin) {
@@ -300,8 +401,33 @@ impl<'a> BoardView<'a> {
         self.project().decoupling.ties.iter().filter_map(|tie| self.measure(tie, &placed)).collect()
     }
 
+    /// Measure the ties of the footprints named in `focus` between already resolved `footprints`, for
+    /// drawing. `moved` may put one of those placements somewhere else first: it returns the
+    /// footprint as it is shown, or `None` to use it as it is.
+    pub fn decoupling_shown<'f>(
+        self,
+        footprints: &[FootprintView<'f>],
+        focus: &BTreeSet<String>,
+        moved: impl Fn(&FootprintView<'f>) -> Option<FootprintView<'f>>,
+    ) -> Vec<Row> {
+        let ties = &self.project().decoupling.ties;
+        if ties.is_empty() || focus.is_empty() {
+            return Vec::new();
+        }
+        let focus: BTreeSet<u64> = focus.iter().filter_map(|id| self.placement(id)?.schematic_owner()).collect();
+        let ties: Vec<_> = ties.iter().filter(|tie| focus.contains(&tie.capacitor) || focus.contains(&tie.part)).collect();
+        let wanted: BTreeMap<String, u64> = ties.iter().flat_map(|tie| [tie.capacitor, tie.part]).map(|id| (format!("component-{id}"), id)).collect();
+        let placed = footprints.iter().filter_map(|footprint| {
+            let component = *wanted.get(&footprint.component)?;
+            let view = moved(footprint).map_or(Cow::Borrowed(footprint), Cow::Owned);
+            Some((component, Placed { record: self.placement(&footprint.id)?, view }))
+        });
+        let placed = placed.collect();
+        ties.into_iter().filter_map(|tie| self.measure(tie, &placed)).collect()
+    }
+
     /// The placements that take part in a tie, by component number. Other placements are not resolved.
-    fn tied_placements(self) -> BTreeMap<u64, Placed<'a>> {
+    fn tied_placements(self) -> BTreeMap<u64, Placed<'a, 'a, 'a>> {
         let project = self.project();
         let wanted: BTreeSet<u64> = project.decoupling.ties.iter().flat_map(|tie| [tie.capacitor, tie.part]).collect();
         if wanted.is_empty() {
@@ -310,7 +436,7 @@ impl<'a> BoardView<'a> {
         let records = project.board.footprints().iter().filter(|record| record.schematic_owner().is_some_and(|owner| wanted.contains(&owner)));
         let placed = self.copper_of(records).filter_map(|view| {
             let record = self.placement(&view.id)?;
-            Some((record.schematic_owner()?, Placed { record, view }))
+            Some((record.schematic_owner()?, Placed { record, view: Cow::Owned(view) }))
         });
         placed.collect()
     }
@@ -318,7 +444,7 @@ impl<'a> BoardView<'a> {
     /// Measure one tie between the placements in `placed`. `None` when the capacitor itself is gone.
     /// Pads without copper are left out; when any pair on a shared net cannot be compared the tie
     /// is [`State::Unmeasured`] instead of reporting a distance.
-    fn measure(self, tie: &Tie, placed: &BTreeMap<u64, Placed<'_>>) -> Option<Row> {
+    fn measure(self, tie: &Tie, placed: &BTreeMap<u64, Placed<'_, '_, '_>>) -> Option<Row> {
         let capacitor = self.project().components.get(&tie.capacitor)?;
         let state = match (placed.get(&tie.capacitor), placed.get(&tie.part)) {
             (Some(from), Some(to)) => {
@@ -417,9 +543,10 @@ impl Project {
         &self.decoupling
     }
 
-    /// Every tie in capacitor order: measured on the project's board, or listed as not placed
-    /// while there is none.
-    fn decoupling_rows(&self) -> Vec<Row> {
+    /// Every tie in capacitor order: measured on the project's only board, or listed as not placed
+    /// while there is none. For clients without a board of their own, such as the schematic; use
+    /// [`BoardView::decoupling`] for a given board.
+    pub fn decoupling_rows(&self) -> Vec<Row> {
         match self.board_target().and_then(|target| self.board_view(target)) {
             Some(view) => view.decoupling(),
             None => self.decoupling.ties.iter().filter_map(|tie| self.tie_row(tie, State::NotPlaced)).collect(),

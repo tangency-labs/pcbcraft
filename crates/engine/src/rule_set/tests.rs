@@ -1,0 +1,725 @@
+use super::*;
+use crate::{
+    CommandError, Session,
+    board::{rules::SET_RULES, track::tests::routed_fixture},
+    design_rules, nets,
+    persistence::{decode_documents, encode_documents},
+};
+use std::sync::Arc;
+
+/// A project with one empty board, built through the shared commands.
+fn empty() -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session
+}
+
+/// Submit an edit at the current revision.
+fn edit(session: &mut Session, command: &str, mut params: Value) -> Result<u64, CommandError> {
+    params["expected_revision"] = json!(session.revision());
+    session.apply(command, &params)
+}
+
+/// The project's only board.
+fn board(session: &Session) -> Uuid {
+    session.project().unwrap().board_target().unwrap().board
+}
+
+/// The board's saved rules.
+fn saved(session: &Session) -> Settings {
+    session.project().unwrap().board.rules.clone().unwrap()
+}
+
+/// Create a class and return its ID.
+fn class(session: &mut Session, name: &str, rules: Value) -> Uuid {
+    let before: Vec<_> = session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect();
+    edit(session, net_classes::CREATE, json!({"name":name,"rules":rules})).unwrap();
+    session.project().unwrap().net_classes().definitions.iter().find(|class| !before.contains(&class.id)).unwrap().id
+}
+
+/// The class called `name`, which must be the only one.
+fn named<'a>(session: &'a Session, name: &str) -> &'a Definition {
+    let mut found = session.project().unwrap().net_classes().definitions.iter().filter(|class| class.name == name);
+    let class = found.next().unwrap();
+    assert!(found.next().is_none(), "{name} is not unique");
+    class
+}
+
+/// Create a scoped rule.
+fn rule(session: &mut Session, name: &str, scope: Value) {
+    let definition = json!({"name":name,"kind":"clearance_nm","scope":scope,"value_nm":250_000,"priority":2,"enabled":{"live":false,"full":true}});
+    edit(session, design_rules::CREATE, json!({"definition":definition})).unwrap();
+}
+
+/// Save board rules: `values` with optional limits beside them.
+fn set_board(session: &mut Session, values: Values, extra: Value) {
+    let mut params = json!({"board":board(session),"rules":values});
+    for (name, value) in extra.as_object().unwrap() {
+        params[name] = value.clone();
+    }
+    edit(session, SET_RULES, params).unwrap();
+}
+
+/// A project that uses every part of a rule set.
+fn source() -> Session {
+    let mut session = empty();
+    let power = class(&mut session, "Power", json!({"clearance_nm":300_000,"preferred_track_width_nm":600_000}));
+    let signal = class(&mut session, "Signal", json!({"max_via_drill_nm":500_000}));
+    let update = json!({"class":power,"name":"Power","rules":{"clearance_nm":300_000,"preferred_track_width_nm":600_000},
+        "clearance_to":{(signal.to_string()):800_000},"thermal":{"connection":"solid"}});
+    edit(&mut session, net_classes::UPDATE, update).unwrap();
+    let extra = json!({
+        "hole_spacing":{"hole_to_hole_nm":250_000},
+        "solder_mask":{"min_mask_sliver_nm":100_000},
+        "parallel_runs":[
+            {"classes":[power,null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000},
+            {"classes":[signal,power],"layers":"neighboring","gap_nm":200_000,"length_nm":5_000_000}
+        ]
+    });
+    set_board(&mut session, Values { clearance_nm: 150_000, ..Values::default() }, extra);
+    let source_board = board(&session);
+    rule(&mut session, "Everywhere", json!({}));
+    rule(&mut session, "Power here", json!({"boards":[source_board],"net_classes":[power, signal]}));
+    session
+}
+
+/// The exported document as a client gets it.
+fn export(session: &mut Session) -> Value {
+    session.execute(EXPORT, &json!({"name":"Shared rules"})).unwrap()["rule_set"].clone()
+}
+
+/// Preview `document` with the given switches.
+fn preview(session: &mut Session, document: &Value, options: &Value) -> Value {
+    session.execute(PREVIEW, &request(document, options)).unwrap()
+}
+
+/// The parameters a preview and its import share.
+fn request(document: &Value, options: &Value) -> Value {
+    let mut params = options.clone();
+    params["document"] = document.clone();
+    params
+}
+
+/// Preview and import, as a client does, and return the preview.
+fn import(session: &mut Session, document: &Value, options: Value) -> Value {
+    let review = preview(session, document, &options);
+    assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])));
+    let mut params = request(document, &options);
+    params["acceptance"] = review["acceptance"].clone();
+    edit(session, IMPORT, params).unwrap();
+    review
+}
+
+/// Check that the preview and the import refuse `document` and that nothing changes. Returns the
+/// preview.
+fn refused(session: &mut Session, document: &Value, options: Value) -> Value {
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let review = preview(session, document, &options);
+    assert!(review["acceptance"].is_null(), "{review}");
+    let mut params = request(document, &options);
+    params["acceptance"] = json!("0".repeat(64));
+    assert!(matches!(edit(session, IMPORT, params), Err(CommandError::InvalidParams(_))));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    review
+}
+
+/// The rows with this change, as `(field, before, after)`.
+fn rows(review: &Value, change: &str) -> Vec<(Value, Value, Value)> {
+    let listed = review["rows"].as_array().unwrap();
+    listed.iter().filter(|row| row["change"] == change).map(|row| (row["field"].clone(), row["before"].clone(), row["after"].clone())).collect()
+}
+
+/// The fields of the rows with this change that give a reason.
+fn reasons(review: &Value, change: &str) -> Vec<String> {
+    let listed = review["rows"].as_array().unwrap();
+    let given = listed.iter().filter(|row| row["change"] == change && row["reason"].is_string());
+    given.map(|row| row["field"].as_str().unwrap().to_owned()).collect()
+}
+
+/// A copy of `document` with another value at `pointer`.
+fn with(document: &Value, pointer: &str, value: Value) -> Value {
+    let mut changed = document.clone();
+    *changed.pointer_mut(pointer).unwrap() = value;
+    changed
+}
+
+/// Exporting, importing into an empty project and exporting again gives the same rules under the
+/// new board's ID. One Undo takes everything back, and the result saves and opens again.
+#[test]
+fn a_rule_set_round_trips_into_an_empty_project_as_one_undo_step() {
+    let mut first = source();
+    let document = export(&mut first);
+    let mut second = empty();
+    let before = second.snapshot().unwrap();
+    let revision = second.revision();
+    let review = import(&mut second, &document, json!({}));
+    assert_eq!(second.revision(), revision + 1);
+    assert_eq!(rows(&review, "added").len(), 5, "{review}");
+    // The only limit looser than the built-in default is listed on its own.
+    assert_eq!(rows(&review, "changed"), [(json!("clearance_nm"), json!(200_000), json!(150_000))]);
+    assert_eq!(review["rows"].as_array().unwrap().len(), 6);
+    assert_eq!(review["mapping"]["board"]["project"], json!(board(&second)));
+
+    let mut expected = with(&document, "/source_board", json!(board(&second)));
+    for rule in expected["scoped_rules"].as_array_mut().unwrap() {
+        if rule["scope"].get("boards").is_some() {
+            rule["scope"]["boards"] = json!([board(&second)]);
+        }
+    }
+    assert_eq!(export(&mut second), expected);
+    // The null class of a parallel run limit still means any net.
+    assert_eq!(saved(&second).parallel_runs, saved(&first).parallel_runs);
+    assert!(saved(&second).parallel_runs[0].classes[1].is_none());
+
+    let imported = second.snapshot().unwrap();
+    let reopened = decode_documents(&encode_documents(imported).unwrap()).unwrap();
+    let target = reopened.board_target().unwrap();
+    assert_eq!(serde_json::to_value(reopened.board_view(target).unwrap().rule_set("Shared rules").unwrap()).unwrap(), expected);
+
+    second.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &second.snapshot().unwrap());
+}
+
+/// The same project always gives the same bytes, and they read back to the same rule set.
+#[test]
+fn exported_bytes_are_deterministic() {
+    let session = source();
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let set = view.rule_set("Shared rules").unwrap();
+    let bytes = set.encode().unwrap();
+    assert_eq!(bytes, view.rule_set("Shared rules").unwrap().encode().unwrap());
+    assert!(bytes.ends_with(b"}\n"));
+    let read = RuleSet::decode(&bytes).unwrap();
+    assert_eq!((read.encode().unwrap(), &read), (bytes, &set));
+    // A board without saved rules says nothing about them.
+    let bare = empty();
+    let project = bare.project().unwrap();
+    assert!(project.board_view(project.board_target().unwrap()).unwrap().rule_set("Bare").unwrap().board.is_none());
+}
+
+/// Importing the same file again matches every record and adds no undo step.
+#[test]
+fn a_repeated_import_changes_nothing() {
+    let document = export(&mut source());
+    let mut session = empty();
+    import(&mut session, &document, json!({}));
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    for options in [json!({}), json!({"remove_missing":true,"apply_looser_limits":true})] {
+        let review = import(&mut session, &document, options);
+        assert_eq!(review["rows"], json!([]));
+        assert!(review["mapping"]["net_classes"].as_array().unwrap().iter().all(|entry| entry["by"] == "id"));
+    }
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// The shared fixture, which the published schema is checked against too, is in canonical form. In
+/// another project its source board stands for that project's board, and only those IDs change.
+#[test]
+fn the_published_fixture_round_trips() {
+    let bytes = include_bytes!("fixtures/five-rules.json");
+    let set = RuleSet::decode(bytes).unwrap();
+    assert_eq!(String::from_utf8(set.encode().unwrap()).unwrap(), String::from_utf8(bytes.to_vec()).unwrap());
+
+    let document: Value = serde_json::from_slice(bytes).unwrap();
+    let mut session = empty();
+    import(&mut session, &document, json!({}));
+    let exported = session.execute(EXPORT, &json!({"name":set.name})).unwrap()["rule_set"].to_string();
+    let here = board(&session).to_string();
+    assert!(!exported.contains(&set.source_board.to_string()));
+    assert_eq!(serde_json::from_str::<Value>(&exported.replace(&here, &set.source_board.to_string())).unwrap(), document);
+}
+
+/// A class with another ID matches by its name, and every reference to it follows.
+#[test]
+fn a_unique_name_matches_and_carries_its_references() {
+    let document = export(&mut source());
+    let mut session = empty();
+    let own = class(&mut session, "Power", json!({}));
+    let review = import(&mut session, &document, json!({}));
+    let by: Vec<_> = review["mapping"]["net_classes"].as_array().unwrap().iter().map(|entry| entry["by"].as_str().unwrap()).collect();
+    assert!(by.contains(&"name") && by.contains(&"added"), "{by:?}");
+    let power = named(&session, "Power");
+    assert_eq!((power.id, power.revision), (own, 2));
+    assert_eq!(power.clearance_to.keys().copied().collect::<Vec<_>>(), [named(&session, "Signal").id]);
+    let runs = saved(&session).parallel_runs;
+    assert_eq!(runs[0].classes, [Some(own), None]);
+    assert_eq!(runs[1].classes[1], Some(own));
+    let scoped = session.project().unwrap().design_rules().iter().find(|rule| rule.name == "Power here").unwrap();
+    assert!(scoped.scope.names_class(own));
+    assert!(scoped.scope.net_classes.as_ref().unwrap().is_sorted());
+    // The second import finds the same records.
+    assert_eq!(import(&mut session, &document, json!({}))["rows"], json!([]));
+}
+
+/// Two classes of one name on either side are not guessed between.
+#[test]
+fn ambiguous_names_stop_the_import() {
+    let document = export(&mut source());
+    let mut session = empty();
+    class(&mut session, "Signal", json!({}));
+    class(&mut session, "Signal", json!({}));
+    let review = refused(&mut session, &document, json!({"remove_missing":true}));
+    assert!(review["unresolved"].as_array().unwrap().iter().any(|entry| entry["name"] == "Signal" && entry["field"] == "name"), "{review}");
+    assert!(rows(&review, "removed").is_empty(), "{review}");
+
+    // The same with both in the file and one in the project.
+    let mut twice = source();
+    let signal = named(&twice, "Signal").id;
+    let power = named(&twice, "Power").id;
+    let update = json!({"class":power,"name":"Signal","rules":{}});
+    edit(&mut twice, net_classes::UPDATE, update).unwrap();
+    let document = export(&mut twice);
+    let mut session = empty();
+    class(&mut session, "Signal", json!({}));
+    let review = refused(&mut session, &document, json!({}));
+    let names = |id: Uuid| review["unresolved"].as_array().unwrap().iter().any(|entry| entry["field"] == "name" && entry["reference"] == json!(id));
+    assert!(names(signal) && names(power), "{review}");
+    // Without a class of that name in the project both are added.
+    import(&mut empty(), &document, json!({}));
+}
+
+/// Only the file's own board is known; any other board or class ID is reported.
+#[test]
+fn unknown_ids_are_unresolved() {
+    let document = export(&mut source());
+    let mut session = empty();
+    let own = board(&session);
+    let index = document["scoped_rules"].as_array().unwrap().iter().position(|rule| rule["name"] == "Power here").unwrap();
+    // Not even the ID of the board imported into, which the file cannot mean.
+    for foreign in [Uuid::from_u128(77), own] {
+        let changed = with(&document, &format!("/scoped_rules/{index}/scope/boards"), json!([foreign]));
+        let review = refused(&mut session, &changed, json!({}));
+        assert_eq!(review["unresolved"][0]["reference"], json!(foreign));
+        assert_eq!(review["unresolved"][0]["field"], "scope.boards");
+    }
+    let changed = with(&document, "/board/parallel_runs/0/classes/0", json!(Uuid::from_u128(78)));
+    let review = refused(&mut session, &changed, json!({}));
+    assert_eq!(review["unresolved"][0]["field"], "parallel_runs");
+}
+
+/// Either section can require a newer reader independently of the other one.
+#[test]
+fn portable_hole_formats_follow_the_exported_keys() {
+    for (board_limit, class_limit) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut session = empty();
+        if board_limit {
+            set_board(&mut session, Values { min_non_plated_drill_nm: 500_000, ..Values::default() }, json!({}));
+        }
+        let rules = if class_limit { json!({"min_plated_slot_width_nm":400_000}) } else { json!({"clearance_nm":300_000}) };
+        let id = class(&mut session, "Power", rules);
+        let document = export(&mut session);
+        let extended = board_limit || class_limit;
+        assert_eq!(document["format"], if extended { HOLE_FORMAT } else { FORMAT });
+        let wrong = with(&document, "/format", json!(if extended { FORMAT } else { HOLE_FORMAT }));
+        let mut target = empty();
+        assert!(target.execute(PREVIEW, &json!({"document":wrong})).is_err());
+        assert!(edit(&mut target, IMPORT, json!({"document":wrong,"acceptance":"0".repeat(64)})).is_err());
+        import(&mut target, &document, json!({}));
+        assert_eq!(export(&mut target), with(&document, "/source_board", json!(board(&target))));
+        if board_limit {
+            set_board(&mut session, Values::default(), json!({}));
+        }
+        if class_limit {
+            edit(&mut session, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{"min_plated_drill_nm":0}})).unwrap();
+            assert_eq!(export(&mut session)["format"], HOLE_FORMAT);
+            edit(&mut session, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":{}})).unwrap();
+        }
+        assert_eq!(export(&mut session)["format"], FORMAT);
+    }
+    let legacy = export(&mut source());
+    for field in crate::board::rules::HOLE_DRILL_LIMIT_FIELDS {
+        let mut bad = legacy.clone();
+        bad["board"]["values"][*field] = json!(if field.starts_with("min_") { 0 } else { 100_000_000 });
+        assert!(RuleSet::from_value(&bad).is_err(), "{field}");
+    }
+}
+
+/// Importing legacy defaults must not silently remove plated or non-plated hole limits.
+#[test]
+fn rule_sets_keep_hole_limits_until_explicitly_loosened() {
+    let mut session = empty();
+    let strict = Values {
+        min_plated_drill_nm: 300_000,
+        max_plated_drill_nm: 5_000_000,
+        min_plated_slot_width_nm: 400_000,
+        max_plated_slot_width_nm: 6_000_000,
+        min_non_plated_drill_nm: 500_000,
+        max_non_plated_drill_nm: 7_000_000,
+        min_non_plated_slot_width_nm: 600_000,
+        max_non_plated_slot_width_nm: 8_000_000,
+        ..Values::default()
+    };
+    set_board(&mut session, strict, json!({}));
+    let mut document = export(&mut session);
+    let mut target = empty();
+    import(&mut target, &document, json!({}));
+    assert_eq!(saved(&target).values, strict);
+    assert_eq!(saved(&target).format, "pcbcraft-rules/2");
+    document["board"]["values"] = json!(Values::default());
+    document["format"] = json!(FORMAT);
+    let review = import(&mut target, &document, json!({}));
+    assert_eq!(rows(&review, "kept").len(), 8);
+    assert_eq!(saved(&target).values, strict);
+    import(&mut target, &document, json!({"apply_looser_limits":true}));
+    assert_eq!(saved(&target).values, Values::default());
+    assert_eq!(saved(&target).format, "pcbcraft-rules/1");
+}
+
+/// Board limits only get tighter, in either direction, unless the import asks for looser ones.
+/// Preferred sizes are not limits.
+#[test]
+fn looser_board_limits_are_kept_unless_applied() {
+    let mut session = empty();
+    let strict = Values { clearance_nm: 300_000, max_via_drill_nm: 1_000_000, min_track_width_nm: 100_000, ..Values::default() };
+    let run = json!({"classes":[null,null],"layers":"same","gap_nm":300_000,"length_nm":10_000_000});
+    let extra = json!({"hole_spacing":{"hole_to_hole_nm":250_000,"hole_to_copper_nm":200_000},"solder_mask":{"min_mask_sliver_nm":100_000},"parallel_runs":[run]});
+    set_board(&mut session, strict, extra);
+    let original = saved(&session);
+    let mut document = export(&mut session);
+    document["board"]["values"]["clearance_nm"] = json!(200_000);
+    document["board"]["values"]["max_via_drill_nm"] = json!(2_000_000);
+    document["board"]["values"]["min_track_width_nm"] = json!(120_000);
+    document["board"]["values"]["preferred_track_width_nm"] = json!(200_000);
+    document["board"]["hole_spacing"] = json!({"hole_to_hole_nm":300_000});
+    document["board"].as_object_mut().unwrap().remove("solder_mask");
+    document["board"]["parallel_runs"][0]["length_nm"] = json!(15_000_000);
+
+    let review = import(&mut session, &document, json!({}));
+    let kept: Vec<_> = rows(&review, "kept")
+        .into_iter()
+        .map(|(field, before, after)| {
+            assert_eq!(before, after);
+            field
+        })
+        .collect();
+    assert_eq!(kept, ["clearance_nm", "max_via_drill_nm", "hole_to_copper_nm", "min_mask_sliver_nm", "parallel_runs"]);
+    let after = saved(&session);
+    assert_eq!(after.id, original.id);
+    assert_eq!(after.values, Values { min_track_width_nm: 120_000, preferred_track_width_nm: 200_000, ..strict });
+    assert_eq!(after.hole_spacing, Some(HoleSpacing { hole_to_hole_nm: Some(300_000), hole_to_copper_nm: Some(200_000) }));
+    assert_eq!((after.solder_mask, &after.parallel_runs), (original.solder_mask, &original.parallel_runs));
+    // Nothing more happens the second time.
+    let revision = session.revision();
+    import(&mut session, &document, json!({}));
+    assert_eq!(session.revision(), revision);
+
+    let review = import(&mut session, &document, json!({"apply_looser_limits":true}));
+    assert!(rows(&review, "kept").is_empty());
+    assert_eq!(reasons(&review, "changed"), ["clearance_nm", "max_via_drill_nm", "hole_to_copper_nm", "min_mask_sliver_nm", "parallel_runs"]);
+    let after = saved(&session);
+    assert_eq!((after.values.clearance_nm, after.values.max_via_drill_nm), (200_000, 2_000_000));
+    assert_eq!((after.solder_mask, after.parallel_runs[0].length_nm), (None, 15_000_000));
+    assert_eq!(after.hole_spacing, Some(HoleSpacing { hole_to_hole_nm: Some(300_000), hole_to_copper_nm: None }));
+}
+
+/// A saved parallel run limit only goes when a limit in the file covers it: one for more nets,
+/// from as far away and at most as long.
+#[test]
+fn parallel_run_limits_are_never_silently_loosened() {
+    let mut session = empty();
+    let power = class(&mut session, "Power", json!({}));
+    let run = |classes: Value, gap: i64, length: i64| json!({"classes":classes,"layers":"same","gap_nm":gap,"length_nm":length});
+    set_board(&mut session, Values::default(), json!({"parallel_runs":[run(json!([power, null]), 300_000, 10_000_000)]}));
+    let document = export(&mut session);
+    for (proposed, kept) in [
+        (json!([]), true),
+        (json!([run(json!([null, power]), 300_000, 10_000_000)]), false),
+        (json!([run(json!([null, null]), 300_000, 10_000_000)]), false),
+        (json!([run(json!([null, null]), 200_000, 10_000_000)]), true),
+        (json!([run(json!([power, power]), 300_000, 1_000_000)]), true),
+        (json!([run(json!([power, null]), 400_000, 20_000_000)]), true),
+    ] {
+        let changed = with(&document, "/board/parallel_runs", proposed.clone());
+        let review = preview(&mut session, &changed, &json!({}));
+        assert_eq!(!rows(&review, "kept").is_empty(), kept, "{proposed}");
+        assert_eq!(rows(&review, "removed").len(), usize::from(proposed[0]["classes"] == json!([null, null]) && !kept), "{proposed}");
+        assert!(review["errors"].as_array().unwrap().is_empty(), "{review}");
+    }
+}
+
+/// A class keeps its own stricter limits and its electrical intent, and takes everything else.
+#[test]
+fn an_updated_class_keeps_stricter_limits_and_its_electrical_intent() {
+    let mut session = source();
+    let power = named(&session, "Power").id;
+    let signal = named(&session, "Signal").id;
+    let target = json!({"kind":"net_class","project":session.project().unwrap().id(),"class":power});
+    let voltage = json!({"working_voltage":{"magnitude":{"value":"48","unit":"V"},"basis":"dc","reference":{"kind":"earth"}}});
+    edit(&mut session, nets::intent::SET, json!({"version":1,"target":target,"intent":voltage})).unwrap();
+    let intent = named(&session, "Power").authored_intent.clone();
+    assert!(!intent.is_empty());
+    let document = export(&mut session);
+    let index = document["net_classes"].as_array().unwrap().iter().position(|class| class["id"] == json!(power)).unwrap();
+    let mut changed = document.clone();
+    changed["net_classes"][index] = json!({"id":power,"name":"Supply","rules":{"clearance_nm":200_000,"min_track_width_nm":400_000}});
+    let review = import(&mut session, &changed, json!({}));
+    assert_eq!(rows(&review, "kept").len(), 2, "{review}");
+    let supply = named(&session, "Supply");
+    assert_eq!(supply.rules, Rules::from([(Property::ClearanceNm, 300_000), (Property::MinTrackWidthNm, 400_000)]));
+    assert_eq!(supply.clearance_to, Clearances::from([(signal, 800_000)]));
+    assert!(supply.thermal.is_empty());
+    assert_eq!(supply.authored_intent, intent);
+
+    import(&mut session, &changed, json!({"apply_looser_limits":true}));
+    let supply = named(&session, "Supply");
+    assert_eq!(supply.rules[&Property::ClearanceNm], 200_000);
+    assert!(supply.clearance_to.is_empty());
+    assert_eq!(supply.authored_intent, intent);
+}
+
+/// A kept limit that contradicts the file's preferred size is an error, not another adjustment.
+#[test]
+fn a_kept_limit_that_contradicts_the_file_is_reported() {
+    let mut session = empty();
+    set_board(&mut session, Values { min_track_width_nm: 200_000, preferred_track_width_nm: 250_000, ..Values::default() }, json!({}));
+    let mut document = export(&mut session);
+    document["board"]["values"]["min_track_width_nm"] = json!(100_000);
+    document["board"]["values"]["preferred_track_width_nm"] = json!(150_000);
+    let review = refused(&mut session, &document, json!({}));
+    assert_eq!(review["errors"].as_array().unwrap().len(), 1, "{review}");
+    import(&mut session, &document, json!({"apply_looser_limits":true}));
+    assert_eq!(saved(&session).values.preferred_track_width_nm, 150_000);
+}
+
+/// Removing what the file lacks is opt-in, touches only sections the file has, and never takes a
+/// class that nets or remaining rules use.
+#[test]
+fn missing_classes_are_removed_only_when_asked_and_unused() {
+    let mut session = routed_fixture();
+    let used = class(&mut session, "Used", json!({}));
+    class(&mut session, "Unused", json!({}));
+    rule(&mut session, "Old rule", json!({}));
+    let document = export(&mut empty());
+    assert_eq!(preview(&mut session, &document, &json!({}))["rows"], json!([]));
+    let mut silent = document.clone();
+    silent.as_object_mut().unwrap().remove("net_classes");
+    silent.as_object_mut().unwrap().remove("scoped_rules");
+    assert_eq!(preview(&mut session, &silent, &json!({"remove_missing":true}))["rows"], json!([]));
+
+    let project = session.project().unwrap();
+    let anchor = nets::Anchor {
+        kind: nets::AnchorKind::Terminal,
+        project: project.id,
+        scope: project.net_scope(),
+        occurrence: Uuid::nil(),
+        object: *project.components.keys().next().unwrap(),
+        terminal: "1".into(),
+    };
+    edit(&mut session, nets::SET_CLASSES, json!({"target":nets::ClassTarget::Derived { anchor },"classes":[used]})).unwrap();
+    let review = refused(&mut session, &document, json!({"remove_missing":true}));
+    let errors = review["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{review}");
+    assert!(errors[0].as_str().unwrap().contains("\"Used\"") && errors[0].as_str().unwrap().contains("1 net"), "{review}");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let review = import(&mut session, &document, json!({"remove_missing":true,"apply_looser_limits":true}));
+    assert_eq!(rows(&review, "removed").len(), 3);
+    assert!(session.project().unwrap().net_classes().definitions.is_empty());
+    assert!(session.project().unwrap().design_rules().is_empty());
+}
+
+/// A class stays while a rule that remains names it, and goes together with one that does not.
+#[test]
+fn a_removed_class_is_checked_against_the_rules_that_remain() {
+    let mut session = empty();
+    let power = class(&mut session, "Power", json!({}));
+    rule(&mut session, "Power rule", json!({"net_classes":[power]}));
+    let document = export(&mut empty());
+    let mut classes_only = document.clone();
+    classes_only.as_object_mut().unwrap().remove("scoped_rules");
+    let review = refused(&mut session, &classes_only, json!({"remove_missing":true}));
+    assert!(review["errors"][0].as_str().unwrap().contains("design rule \"Power rule\""), "{review}");
+    // The rule is a limit, so it stays too, and the class with it, until looser limits are applied.
+    refused(&mut session, &document, json!({"remove_missing":true}));
+    import(&mut session, &document, json!({"remove_missing":true,"apply_looser_limits":true}));
+    assert!(session.project().unwrap().net_classes().definitions.is_empty());
+}
+
+/// Broken files are refused by the decoder and leave the project alone.
+#[test]
+fn unreadable_documents_change_nothing() {
+    let mut session = empty();
+    let document = export(&mut source());
+    let before = session.snapshot().unwrap();
+    let mut scoped = document.clone();
+    scoped["scoped_rules"][0]["scope"] = json!({"nets":[Uuid::from_u128(1)]});
+    let mut intent = document.clone();
+    intent["net_classes"][0]["authored_intent"] = json!({});
+    let mut twice = document.clone();
+    twice["net_classes"][1]["id"] = twice["net_classes"][0]["id"].clone();
+    for (bad, named) in [
+        (with(&document, "/format", json!("pcbcraft-rule-set/3")), "pcbcraft-rule-set/3"),
+        (with(&document, "/source_board", json!(Uuid::nil())), "board"),
+        (with(&document, "/board/values/clearance_nm", json!(-1)), "Copper clearance"),
+        (with(&document, "/board/values", json!([1, 2])), "map of distinct native identities"),
+        (with(&document, "/net_classes", Value::Null), "null"),
+        (with(&document, "/scoped_rules/0/value_nm", json!(-1)), "clearance_nm"),
+        (scoped, "nets"),
+        (intent, "authored_intent"),
+        (twice, "unique"),
+        (json!({}), "format"),
+    ] {
+        let error = session.execute(PREVIEW, &json!({"document":bad})).unwrap_err();
+        assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains(named)), "{named}: {error}");
+        let params = json!({"document":bad,"acceptance":"0".repeat(64)});
+        assert!(edit(&mut session, IMPORT, params).is_err());
+    }
+    let text = serde_json::to_string(&document).unwrap();
+    let repeated = text.replacen("\"name\":", "\"name\":\"Twice\",\"name\":", 1);
+    assert!(RuleSet::decode(repeated.as_bytes()).unwrap_err().contains("Duplicate"));
+    assert!(RuleSet::decode(&vec![b' '; MAX_BYTES + 1]).unwrap_err().contains("1 MiB"));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// An acceptance code fits one project state, document and choice of options only.
+#[test]
+fn stale_acceptance_and_revision_change_nothing() {
+    let document = export(&mut source());
+    let mut session = empty();
+    let review = preview(&mut session, &document, &json!({}));
+    let accepted = json!({"document":document,"acceptance":review["acceptance"]});
+    let before = session.snapshot().unwrap();
+
+    let mut stale = accepted.clone();
+    stale["expected_revision"] = json!(session.revision() - 1);
+    assert!(matches!(session.apply(IMPORT, &stale), Err(CommandError::StaleRevision { .. })));
+    let mut other_options = accepted.clone();
+    other_options["remove_missing"] = json!(true);
+    assert!(matches!(edit(&mut session, IMPORT, other_options), Err(CommandError::InvalidParams(_))));
+    let mut other_document = accepted.clone();
+    other_document["document"]["name"] = json!("Other rules");
+    assert!(matches!(edit(&mut session, IMPORT, other_document), Err(CommandError::InvalidParams(_))));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+    // An edit in between makes the code stale even at the new revision.
+    class(&mut session, "Late", json!({}));
+    let late = session.snapshot().unwrap();
+    assert!(matches!(edit(&mut session, IMPORT, accepted), Err(CommandError::InvalidParams(_))));
+    assert!(Arc::ptr_eq(&late, &session.snapshot().unwrap()));
+}
+
+/// A project without a board has no rule set to export or to receive.
+#[test]
+fn rule_sets_need_a_board() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    assert!(!session.available(EXPORT));
+    assert!(matches!(session.execute(EXPORT, &json!({})), Err(CommandError::Unavailable(_))));
+}
+
+/// The edit's own checks count in the preview. Stored teardrops refuse new board limits, so the
+/// preview gives that reason and no acceptance, and the import changes nothing.
+#[test]
+fn what_the_edit_refuses_is_refused_in_the_preview() {
+    use crate::board::teardrop::{UNSUPPORTED, tests::regeneration::checked_site};
+    let (mut session, _) = checked_site();
+    let mut other = empty();
+    set_board(&mut other, Values { clearance_nm: 250_000, ..Values::default() }, json!({}));
+    let document = export(&mut other);
+    let review = refused(&mut session, &document, json!({}));
+    assert_eq!(review["errors"], json!([UNSUPPORTED]));
+    assert_eq!(review["unresolved"], json!([]));
+}
+
+/// Every way a file can weaken a project's scoped rule keeps that part of the rule, and the rest of
+/// the file's version still applies. With looser limits the file's version is taken whole.
+#[test]
+fn a_scoped_rule_is_not_loosened_unless_asked() {
+    let mut session = empty();
+    let classes = ["Power", "Signal", "Clock"].map(|name| class(&mut session, name, json!({})));
+    let [power, signal, clock] = classes;
+    rule(&mut session, "Spacing", json!({"net_classes":[power, signal]}));
+    let document = export(&mut session);
+    let here = board(&session);
+    let sorted = |mut ids: Vec<Uuid>| {
+        ids.sort();
+        json!(ids)
+    };
+    let both = json!({"net_classes":sorted(vec![power, signal])});
+    for (field, value, kept) in [
+        ("value_nm", json!(200_000), Some(json!(250_000))),
+        ("value_nm", json!(300_000), None),
+        ("scope", json!({"net_classes":[power]}), Some(both.clone())),
+        ("scope", json!({"net_classes":sorted(vec![power, clock])}), Some(both.clone())),
+        ("scope", json!({"boards":[here],"net_classes":both["net_classes"]}), Some(both.clone())),
+        ("scope", json!({"net_classes":sorted(classes.to_vec())}), None),
+        ("scope", json!({}), None),
+        ("enabled", json!({"live":false,"full":false}), Some(json!({"live":false,"full":true}))),
+        ("enabled", json!({"live":true,"full":true}), None),
+        ("kind", json!("min_track_width_nm"), Some(json!("clearance_nm"))),
+    ] {
+        let before = document["scoped_rules"][0][field].clone();
+        let changed = with(&with(&document, &format!("/scoped_rules/0/{field}"), value.clone()), "/scoped_rules/0/priority", json!(7));
+        let review = preview(&mut session, &changed, &json!({}));
+        let priority = (json!("priority"), json!(2), json!(7));
+        let mut whole = vec![(json!(field), before, value.clone()), priority.clone()];
+        if field == "enabled" {
+            // Rows are in the order of the rule's fields.
+            whole.reverse();
+        }
+        match &kept {
+            Some(kept) => {
+                assert_eq!(rows(&review, "kept"), [(json!(field), kept.clone(), kept.clone())], "{field} {value}");
+                assert!(review["rows"].as_array().unwrap().iter().any(|row| row["change"] == "kept" && row["reason"].is_string()));
+                // A rule about something else has no priority to give to this one.
+                let others = if field == "kind" { vec![] } else { vec![priority.clone()] };
+                assert_eq!(rows(&review, "changed"), others, "{field} {value}");
+            }
+            None => {
+                assert_eq!(rows(&review, "kept"), [], "{field} {value}");
+                assert_eq!(rows(&review, "changed"), whole, "{field} {value}");
+            }
+        }
+        let review = preview(&mut session, &changed, &json!({"apply_looser_limits":true}));
+        assert_eq!(rows(&review, "kept"), []);
+        assert_eq!(rows(&review, "changed"), whole, "{field} {value}");
+        // What gets looser says so; the new priority and a stricter value do not.
+        assert_eq!(reasons(&review, "changed"), if kept.is_some() { vec![field.to_owned()] } else { vec![] }, "{field} {value}");
+    }
+
+    // Switching one check off and another on keeps the first and takes the second.
+    let swapped = with(&document, "/scoped_rules/0/enabled", json!({"live":true,"full":false}));
+    let review = import(&mut session, &swapped, json!({}));
+    let on = (json!("enabled"), json!({"live":false,"full":true}), json!({"live":true,"full":true}));
+    assert_eq!((rows(&review, "changed"), rows(&review, "kept")), (vec![on.clone()], vec![on]));
+    let saved = &session.project().unwrap().design_rules()[0];
+    assert_eq!((saved.enabled, saved.value_nm, saved.revision), (design_rules::Enabled { live: true, full: true }, 250_000, 2));
+}
+
+/// A maximum is loosened by raising it. Preferred sizes and switched-off rules limit nothing, so
+/// they take the file's version and can be removed.
+#[test]
+fn only_scoped_rules_that_limit_something_are_kept() {
+    for (kind, on, value_nm, kept) in [
+        ("max_via_drill_nm", true, 600_000, true),
+        ("max_via_drill_nm", true, 400_000, false),
+        ("preferred_track_width_nm", true, 400_000, false),
+        ("clearance_nm", false, 400_000, false),
+    ] {
+        let mut session = empty();
+        let definition = json!({"name":"Rule","kind":kind,"scope":{},"value_nm":500_000,"priority":1,"enabled":{"live":on,"full":on}});
+        edit(&mut session, design_rules::CREATE, json!({"definition":definition})).unwrap();
+        let document = export(&mut session);
+        let review = preview(&mut session, &with(&document, "/scoped_rules/0/value_nm", json!(value_nm)), &json!({}));
+        assert_eq!(rows(&review, "kept").len(), usize::from(kept), "{kind} {value_nm}");
+        assert_eq!(rows(&review, "changed").len(), usize::from(!kept), "{kind} {value_nm}");
+
+        let limits = on && kind != "preferred_track_width_nm";
+        let missing = with(&document, "/scoped_rules", json!([]));
+        // Only the removal of a rule that limits something gives a reason.
+        let review = preview(&mut session, &missing, &json!({"remove_missing":true,"apply_looser_limits":true}));
+        let removed: Vec<_> = review["rows"].as_array().unwrap().iter().filter(|row| row["change"] == "removed").collect();
+        assert_eq!(removed.len(), 1, "{kind} {on}");
+        assert_eq!(removed[0]["reason"].is_string(), limits, "{kind} {on}");
+        let review = import(&mut session, &missing, json!({"remove_missing":true}));
+        assert_eq!(rows(&review, if limits { "kept" } else { "removed" }).len(), 1, "{kind} {on}");
+        assert_eq!(session.project().unwrap().design_rules().len(), usize::from(limits));
+        import(&mut session, &missing, json!({"remove_missing":true,"apply_looser_limits":true}));
+        assert!(session.project().unwrap().design_rules().is_empty());
+    }
+}

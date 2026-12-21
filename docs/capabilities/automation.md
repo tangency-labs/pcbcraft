@@ -24,10 +24,18 @@
   or resolved state, through `comment.*` commands. In the editor, the Comments card lists them and markers show them on
   the canvas.
 - Read-only `project.export_netlist` writes the schematic's components, logical terminals and nets
-  across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), `project.compare_netlist`
-  reads an export back to compare counts and connectivity, with notes for annotation or net-metadata
-  changes, and `pcb.export_netlist` writes one board's accepted components, pads and nets as JSON
-  format 2.
+  across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), and
+  `pcb.export_netlist` writes one board's accepted components, pads and nets as JSON format 2.
+- Read-only [`project.compare_netlist`](../formats/netlist-format.md#comparing-several-netlists)
+  compares 2 to 8 PCBCraft netlists against the first, optionally including the open project.
+  A full report lists each net and the terminals on that net with `same`, `differs` or
+  `missing` per input; a terminal that no input lists on a net, such as one only in
+  `unconnected`, has no terminal row. `pin_map`
+  compares two mirrored twin boards by declared pin pairs and exact net names.
+  `pcbcraft-cli compare` compares files and saved projects without an editor. It exits 0 for
+  identical inputs, 1 for differences (including notes), and 2 for refused inputs. With
+  `--pin-map` it exits 0 when every mapped pair agrees, even if the exports differ elsewhere,
+  1 when a mapped pair differs, and 2 for refused inputs.
 
 - `pcbcraft-cli check` runs ERC and DRC with exit statuses for CI and an optional JSON report, and
   `pcbcraft-cli export` writes a saved output recipe's ZIP. Both leave the project unchanged. See
