@@ -9,8 +9,9 @@ writes the poured copper into each copper layer's Gerber file.
 
 ## Finding a zone
 
-In PCB Layout, expand **Browser → Boards → your board → Zones**. Each outline
-appears once with its net and copper layers, including zones that have no fill.
+In PCB Layout, the **Zones** folder appears under **Browser → Boards → your board**
+when the board has at least one zone. Expand it to see each outline listed once
+with its net and copper layers, including zones that have no fill.
 Hover over a row to see its boundary on visible layers and its priority and
 fill status in the tooltip.
 

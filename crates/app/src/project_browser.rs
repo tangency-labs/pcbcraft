@@ -760,13 +760,13 @@ impl Tree<'_> {
         view: pcbcraft_engine::board::view::BoardView<'_>,
         state: &mut crate::board_drawing::State,
     ) {
+        // An empty folder would push down Footprints and reduce the dock space left for Layers.
+        if view.zones().is_empty() {
+            return;
+        }
         let board = items.target;
         let node = Node::Zones(board);
         if !self.branch(ui, node, 3, TreeIcon::Folder, "Zones", false, None) {
-            return;
-        }
-        if view.zones().is_empty() {
-            empty_row(ui, 4, "No zones");
             return;
         }
         let rows = items.zones.get_or_init(|| {
