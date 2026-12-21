@@ -3137,12 +3137,32 @@ mod copper_tests {
     fn deferred_library_adoption_reply_limit_counts_model_warnings() {
         use pcbcraft_engine::{
             library::{
-                parts::Reference,
-                sources::{APPLY_ADOPTION, PREVIEW_ADOPTION, part_digest},
+                parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
+                sources::{APPLY_ADOPTION, LOAD, PREVIEW_ADOPTION, part_digest},
             },
             part_instances::PLACE_PART,
         };
-        let (mut app, ctx) = restricted_model_app();
+        let (mut app, ctx, _) = fixture();
+        let original: Value = serde_json::from_str(include_str!("../../../examples/native-parts/parts/resistor.json")).unwrap();
+        let mut newer = original.clone();
+        newer["format"] = json!(BOUND_PART_FORMAT);
+        newer["revision"] = json!(2);
+        newer["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-body","revision":1},
+            "alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}});
+        let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"parts-demo","id":"resistor-body",
+            "revision":1,"name":"resistor-body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+            "redistribution":"not_allowed","geometry":{"kind":"step","sha256":"ab".repeat(32),"size_bytes":10}}))
+        .unwrap();
+        let documents = json!({
+            "library.json":include_str!("../../../examples/native-parts/library.json"),
+            "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+            "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+            "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+            "parts/resistor.json":original.to_string(),
+            "parts/resistor-r2.json":newer.to_string(),
+            "models/resistor-body.json":record.encode().unwrap(),
+        });
+        app.session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
         let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
         let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
         app.session
