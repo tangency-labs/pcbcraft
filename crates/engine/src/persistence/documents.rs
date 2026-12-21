@@ -3862,27 +3862,67 @@ pub(crate) fn design_rules_entry(rules: &[Arc<crate::design_rules::Rule>]) -> Re
     Ok(format!("  \"design_rules\": {},\n", crate::design_rules::encode(rules)?))
 }
 
-/// Apply the native writer's project-document and folder-total limits to `documents` plus
-/// `omitted` bytes that a disposable encoding left out of `project.json` but the saved folder
-/// writes there. Model assets count against their own total, as in [`check_documents`].
-pub(crate) fn check_omitted_entry_bytes(documents: &Documents, omitted: usize) -> Result<(), String> {
+/// Exact byte length of the `reference_intent` field written into `board.json`; zero when empty.
+/// Encoding uses only the stored intent's UUIDs and metadata and does not consult `net_registry`.
+pub(crate) fn reference_intent_entry_bytes(intent: &crate::board::reference_intent::StoredReferenceIntent) -> Result<usize, String> {
+    if intent.is_empty() {
+        return Ok(0);
+    }
+    let mut bytes = BoardByteCounter::default();
+    bytes.write_all(b"  \"reference_intent\": {\n").map_err(|error| error.to_string())?;
+    let plane_end: &[u8] = if intent.intent().profiles().is_empty() && intent.reviewed_lineage().is_empty() { b"    ]\n" } else { b"    ],\n" };
+    let profiles_end: &[u8] = if intent.reviewed_lineage().is_empty() { b"    ]\n" } else { b"    ],\n" };
+    write_optional_rows_with_end(&mut bytes, b"    \"plane_defaults\": [\n", plane_end, intent.intent().plane_defaults())?;
+    write_optional_rows_with_end(&mut bytes, b"    \"profiles\": [\n", profiles_end, intent.intent().profiles())?;
+    write_optional_rows_with_end(&mut bytes, b"    \"reviewed_lineage\": [\n", b"    ]\n", intent.reviewed_lineage())?;
+    bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
+    Ok(bytes.0)
+}
+
+/// Apply the native writer's per-document and folder-total limits to `documents` plus bytes
+/// omitted from `project.json` (`omitted_entry`) and, when a board document is present, from
+/// `board.json` (`omitted_board`). Model assets count against their own total, as in
+/// [`check_documents`].
+pub(crate) fn check_omitted_document_bytes(documents: &Documents, omitted_entry: usize, omitted_board: Option<(&str, usize)>) -> Result<(), String> {
     let entry = documents.get(ENTRY_POINT).map_or(0, Vec::len);
-    if entry.saturating_add(omitted) > MAX_DOCUMENT_BYTES {
+    if entry.saturating_add(omitted_entry) > MAX_DOCUMENT_BYTES {
         return Err(format!("{ENTRY_POINT}: document exceeds its size limit"));
     }
+    let board_extra = match omitted_board {
+        Some((path, extra)) if extra > 0 => {
+            if let Some(board) = documents.get(path) {
+                if board.len().saturating_add(extra) > MAX_DOCUMENT_BYTES {
+                    return Err(format!("{path}: document exceeds its size limit"));
+                }
+                extra
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
     let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
     let total = documents.values().map(Vec::len).sum::<usize>() - models;
-    if total.saturating_add(omitted) > MAX_DOCUMENTS_BYTES {
+    if total.saturating_add(omitted_entry).saturating_add(board_extra) > MAX_DOCUMENTS_BYTES {
         return Err("project exceeds the document count or total size limit".to_owned());
     }
     Ok(())
 }
 
-/// Encode `project` as [`encode_documents`] does and apply [`check_omitted_entry_bytes`] with
-/// `omitted` bytes. Like Save, the encoding restarts at most once with compact memberships; see
-/// [`DocumentsEncoder::finish_with_omitted_entry_bytes`].
-pub(crate) fn encode_documents_with_omitted_entry_bytes(project: Arc<Project>, omitted: usize) -> Result<Documents, String> {
-    DocumentsEncoder::new(project).finish_with_omitted_entry_bytes(omitted)
+/// Apply the native writer's project-document and folder-total limits to `documents` plus
+/// `omitted` bytes that a disposable encoding left out of `project.json` but the saved folder
+/// writes there. Model assets count against their own total, as in [`check_documents`].
+#[cfg(test)]
+pub(crate) fn check_omitted_entry_bytes(documents: &Documents, omitted: usize) -> Result<(), String> {
+    check_omitted_document_bytes(documents, omitted, None)
+}
+
+/// Encode `project` as [`encode_documents`] does and apply [`check_omitted_document_bytes`] with
+/// `omitted_entry` bytes omitted from `project.json` and `omitted_board` bytes omitted from
+/// `board.json`. Like Save, the encoding restarts at most once with compact memberships; see
+/// [`DocumentsEncoder::finish_with_omitted_bytes`].
+pub(crate) fn encode_documents_with_omitted_bytes(project: Arc<Project>, omitted_entry: usize, omitted_board: usize) -> Result<Documents, String> {
+    DocumentsEncoder::new(project).finish_with_omitted_bytes(omitted_entry, omitted_board)
 }
 
 /// Encode the folder's complete logical contents; filesystem publication is a separate operation.
@@ -4198,20 +4238,28 @@ impl DocumentsEncoder {
         self.use_compact_memberships = true;
     }
 
-    /// Finish the encoding and apply [`check_omitted_entry_bytes`] with `omitted` bytes that the
-    /// encoded project leaves out of `project.json`. When those bytes overflow a limit, an expanded
-    /// membership encoding restarts with compact memberships, as Save does when they overflow its
-    /// own encoding. The restart happens at most once in total: an encoding that is already compact,
-    /// because the project prefers it or because the encoder restarted on its own, is refused
-    /// without being encoded again.
-    pub(crate) fn finish_with_omitted_entry_bytes(&mut self, omitted: usize) -> Result<Documents, String> {
+    /// Finish the encoding and apply [`check_omitted_document_bytes`] with `omitted_entry` bytes
+    /// left out of `project.json` and `omitted_board` bytes left out of `board.json`. When those
+    /// bytes overflow a limit, an expanded membership encoding restarts with compact memberships,
+    /// as Save does when they overflow its own encoding. The restart happens at most once in total:
+    /// an encoding that is already compact, because the project prefers it or because the encoder
+    /// restarted on its own, is refused without being encoded again.
+    pub(crate) fn finish_with_omitted_bytes(&mut self, omitted_entry: usize, omitted_board: usize) -> Result<Documents, String> {
+        let board_path = self.project.board_document_path();
         loop {
             let Some(documents) = self.step(256)? else { continue };
-            match check_omitted_entry_bytes(&documents, omitted) {
+            let board = board_path.as_deref().map(|path| (path, omitted_board));
+            match check_omitted_document_bytes(&documents, omitted_entry, board) {
                 Err(_) if self.can_restart_compact() => self.restart_compact(),
                 result => return result.map(|()| documents),
             }
         }
+    }
+
+    /// Finish the encoding with `omitted` bytes left out of `project.json` only.
+    #[cfg(test)]
+    pub(crate) fn finish_with_omitted_entry_bytes(&mut self, omitted: usize) -> Result<Documents, String> {
+        self.finish_with_omitted_bytes(omitted, 0)
     }
 
     /// Completed encoding units, including work in a discarded expanded encoding.
@@ -6850,13 +6898,32 @@ fn start_record(bytes: &mut impl Write, first: &mut bool) -> Result<(), String> 
     bytes.write_all(RECORD_INDENT).map_err(|error| error.to_string())
 }
 
+/// Emit one compact native row between the standard indentation and newline without updating
+/// test write-step counters.
+fn write_record(bytes: &mut impl Write, first: &mut bool, value: &impl Serialize) -> Result<(), String> {
+    start_record(bytes, first)?;
+    serde_json::to_writer(&mut *bytes, value).map_err(|e| e.to_string())?;
+    bytes.write_all(RECORD_END).map_err(|error| error.to_string())
+}
+
+/// Write one optional native board array with the exact framing of [`BoardRows::optional_rows_with_end`].
+fn write_optional_rows_with_end<T: Serialize>(bytes: &mut impl Write, prefix: &[u8], end: &[u8], values: &[T]) -> Result<(), String> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    bytes.write_all(prefix).map_err(|error| error.to_string())?;
+    let mut first = true;
+    for row in values {
+        write_record(bytes, &mut first, row)?;
+    }
+    bytes.write_all(end).map_err(|error| error.to_string())
+}
+
 /// Emit one compact native row between the standard indentation and newline.
 fn record(bytes: &mut impl Write, first: &mut bool, value: &impl Serialize) -> Result<(), String> {
     #[cfg(test)]
     BOARD_RECORD_WRITES.with(|count| count.set(count.get().saturating_add(1)));
-    start_record(bytes, first)?;
-    serde_json::to_writer(&mut *bytes, value).map_err(|e| e.to_string())?;
-    bytes.write_all(RECORD_END).map_err(|error| error.to_string())
+    write_record(bytes, first, value)
 }
 
 /// Serialize a small header field without introducing unstable object ordering.
@@ -7308,6 +7375,77 @@ mod tests {
         Arc::make_mut(&mut empty.board).reference_intent =
             Arc::new(serde_json::from_value(json!({"plane_defaults":[],"profiles":[],"reviewed_lineage":[]})).unwrap());
         assert_eq!(steps(&empty), (plain_steps, plain_bound), "the empty-intent path is immediate");
+    }
+
+    /// Omitted `reference_intent` byte accounting matches the exact bytes `encode_documents`
+    /// writes into `board.json` across every combination of sections, enforces board and folder
+    /// limits without charging `project.json`, and keeps `clipboard::validate_candidate` aligned
+    /// with Save at the 48 MiB folder total boundary.
+    #[test]
+    fn reference_intent_omitted_bytes_match_encoder_and_folder_limit() {
+        use super::{Documents, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, check_omitted_document_bytes, reference_intent_entry_bytes};
+        use crate::board::reference_intent::StoredReferenceIntent;
+
+        let session = routed_fixture();
+        let layers = copper_layers(&session);
+        let net = session.project().unwrap().net_registry.records.iter().map(|record| record.id).next().unwrap();
+        let plain = session.snapshot().unwrap();
+        let board_path = plain.board_document_path().unwrap();
+        let plain_docs = encode_documents(plain.clone()).unwrap();
+        let plain_board_len = plain_docs[&board_path].len();
+        assert_eq!(reference_intent_entry_bytes(&plain.board.reference_intent).unwrap(), 0);
+
+        let profile_id = uuid::Uuid::from_u128(0x1157);
+        let samples = [
+            json!({"plane_defaults":[{"layer":layers[0],"net":net}],"profiles":[],"reviewed_lineage":[]}),
+            json!({"plane_defaults":[],"profiles":[{"id":profile_id,"name":"Return","signals":[
+                {"signal_layer":layers[1],"above":{"layer":layers[0],"net":net}}]}],"reviewed_lineage":[]}),
+            json!({"plane_defaults":[{"layer":layers[0],"net":net}],"profiles":[{"id":profile_id,"name":"Return","signals":[
+                {"signal_layer":layers[1],"above":{"layer":layers[0],"net":net}}]}],"reviewed_lineage":[]}),
+            json!({"plane_defaults":[{"layer":layers[0],"net":net}],"profiles":[{"id":profile_id,"name":"Return","signals":[
+                {"signal_layer":layers[1],"above":{"layer":layers[0],"net":net}}]}],"reviewed_lineage":[
+                {"binding":{"kind":"plane_default","layer":layers[0]},"splits_seen":1}]}),
+        ];
+        let mut last_with_intent = None;
+        for sample in samples {
+            let intent: StoredReferenceIntent = serde_json::from_value(sample).unwrap();
+            let counted = reference_intent_entry_bytes(&intent).unwrap();
+            let mut with_intent = (*plain).clone();
+            Arc::make_mut(&mut with_intent.board).reference_intent = Arc::new(intent);
+            let with_docs = encode_documents(Arc::new(with_intent.clone())).unwrap();
+            assert_eq!(with_docs[&board_path].len() - plain_board_len, counted);
+            last_with_intent = Some((with_intent, counted));
+        }
+
+        // Omitted board bytes count against board.json and folder total, not against project.json.
+        let mut docs = Documents::new();
+        docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES]);
+        docs.insert(board_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 10]);
+        assert!(check_omitted_document_bytes(&docs, 0, Some((&board_path, 10))).is_ok());
+        assert!(check_omitted_document_bytes(&docs, 0, Some((&board_path, 11))).unwrap_err().contains(&board_path));
+
+        // Folder total counts both omitted project.json bytes and omitted board.json bytes.
+        docs.insert(ENTRY_POINT.to_owned(), vec![b' '; 10]);
+        docs.insert(board_path.clone(), vec![b' '; 20]);
+        let mut rest = MAX_DOCUMENTS_BYTES - 30 - 15;
+        while rest > 0 {
+            let size = rest.min(MAX_DOCUMENT_BYTES);
+            docs.insert(format!("sheets/{rest}.json"), vec![b' '; size]);
+            rest -= size;
+        }
+        assert!(check_omitted_document_bytes(&docs, 5, Some((&board_path, 10))).is_ok());
+        assert!(check_omitted_document_bytes(&docs, 5, Some((&board_path, 11))).unwrap_err().contains("total size limit"));
+
+        // Encoder omitted-board check enforces exact headroom and validate_candidate retains intent
+        // without validating it against the temporary empty net registry.
+        let (with_intent, intent_bytes) = last_with_intent.unwrap();
+        assert!(intent_bytes > 0);
+        let board_headroom = MAX_DOCUMENT_BYTES - plain_board_len;
+        assert!(super::encode_documents_with_omitted_bytes(plain.clone(), 0, board_headroom).is_ok());
+        assert!(super::encode_documents_with_omitted_bytes(plain, 0, board_headroom + 1).unwrap_err().contains(&board_path));
+        let expected_intent = with_intent.board.reference_intent.clone();
+        let validated = crate::clipboard::validate_candidate(with_intent).unwrap();
+        assert_eq!(validated.board.reference_intent, expected_intent);
     }
 
     /// The rows estimate counts the local-net list, so writing it does not grow the progress total:

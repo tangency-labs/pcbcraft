@@ -1463,7 +1463,7 @@ fn tied_plane_syncs_and_refuses_on_board_setup_outline_layer_changes() {
 /// the same tied-plane validation during `dry_run: true` as during apply.
 #[test]
 fn tied_plane_syncs_and_refuses_on_outline_dimension_edits() {
-    use crate::board::drawing::dimensions::SET_OUTLINE_DIMENSION;
+    use crate::board::drawing::dimensions::{Anchor, DimensionEdit, SET_OUTLINE_DIMENSION};
 
     let (mut s, layer, _, _) = fixture();
     let board = view(&s).target.board;
@@ -1475,8 +1475,27 @@ fn tied_plane_syncs_and_refuses_on_outline_dimension_edits() {
     let review = preview(&mut s, &args);
     accept(&mut s, args, &review);
     let before_points = view(&s).zones()[0].points.clone();
+    let before_drawings = view(&s).drawings();
 
-    // Shrinking width to 0.8 mm collapses a 0.5 mm pullback: both dry_run and apply refuse atomically.
+    // Shrinking width to 0.8 mm collapses a 0.5 mm pullback: public preview, dry_run and apply all refuse atomically.
+    let before_preview_rev = s.revision();
+    let preview_err = view(&s)
+        .preview_outline_dimension(outline_id, DimensionEdit::Width { size_nm: 800_000, anchor: Anchor::Start })
+        .unwrap_err()
+        .to_string();
+    assert!(preview_err.contains("Pullback"), "preview_outline_dimension: {preview_err}");
+    assert_eq!(s.revision(), before_preview_rev);
+    assert_eq!(view(&s).drawings(), before_drawings);
+    assert_eq!(view(&s).zones()[0].points, before_points);
+
+    // A valid preview succeeds while leaving stored drawings, tied zones, and revision untouched.
+    let valid_plan = view(&s).preview_outline_dimension(outline_id, DimensionEdit::Width { size_nm: 40_000_000, anchor: Anchor::Start }).unwrap();
+    assert_eq!(valid_plan.value_nm, Some(40_000_000));
+    assert!(!valid_plan.moved.is_empty());
+    assert_eq!(s.revision(), before_preview_rev);
+    assert_eq!(view(&s).drawings(), before_drawings);
+    assert_eq!(view(&s).zones()[0].points, before_points);
+
     for dry_run in [true, false] {
         let rev = s.revision();
         let err = refuses(
@@ -1748,4 +1767,95 @@ fn tied_plane_changes_census_zone_digest_when_tie_breaks() {
     let broken_digest = s.execute(CENSUS, &json!({"board": board})).unwrap()["census"]["digests"]["zones"].clone();
     assert!(broken_digest.is_string(), "{broken_digest}");
     assert_ne!(tied_digest, broken_digest);
+}
+
+/// When the complete Board Outline exterior comes from a footprint (with no authored outline
+/// drawings), moving both that footprint and the tied zone succeeds in one undo step, while
+/// moving the tied zone alone or without the exterior-owner footprint is still rejected.
+#[test]
+fn tied_plane_allows_complete_move_with_footprint_owned_exterior() {
+    use crate::board::{
+        clipboard::BoardSelection,
+        definition::USER_ARTWORK_FORMAT,
+        movement::{MOVE_ITEMS, MovePlan},
+    };
+
+    let (mut s, layer, _, _) = fixture();
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    assert!(board.drawings.is_none());
+    let owner = 0usize;
+    let other = 1usize;
+    let owner_fp = &board.footprints()[owner];
+    let owner_pos = Point { x_nm: owner_fp.x_nm, y_nm: owner_fp.y_nm };
+    let owner_id = format!("footprint-{}", owner_fp.id);
+    let other_id = format!("footprint-{}", board.footprints()[other].id);
+    let base_key = owner_fp.key().unwrap();
+    let mut owned_def = (**board.definitions.get(&base_key).unwrap()).clone();
+    owned_def.id = "exterior-owner".to_owned();
+    owned_def.format = USER_ARTWORK_FORMAT.to_owned();
+    // Split a 30x40 mm closed exterior around the owner footprint into two open outline_segments.
+    let local = |x: i64, y: i64| Point { x_nm: x - owner_pos.x_nm, y_nm: y - owner_pos.y_nm };
+    owned_def.outline_segments = vec![
+        vec![local(-5_000_000, -5_000_000), local(25_000_000, -5_000_000), local(25_000_000, 35_000_000)],
+        vec![local(25_000_000, 35_000_000), local(-5_000_000, 35_000_000), local(-5_000_000, -5_000_000)],
+    ];
+    let new_key = owned_def.key();
+    board.definitions.insert(new_key, Arc::new(owned_def));
+    board.footprints[owner].definition = "exterior-owner".to_owned();
+    s.open_snapshot(Arc::new(project));
+    assert!(view(&s).authored_outline().is_empty());
+
+    let mut args = params(&s, layer, Options::default());
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    let zone_id = accept(&mut s, args, &review).zone;
+    let before_points = view(&s).zones()[0].points.clone();
+    let board_id = view(&s).target.board;
+    let source = s.snapshot().unwrap();
+
+    // Independent zone move and zone + unrelated footprint move are both rejected.
+    for items in [json!({"zones": [zone_id]}), json!({"zones": [zone_id], "footprints": [other_id]})] {
+        let sel = BoardSelection::parse(&items).unwrap();
+        let plan_err = MovePlan::new(source.clone(), view(&s).target, sel).unwrap_err().to_string();
+        assert!(plan_err.contains("tied to the Board Outline"), "{plan_err}");
+        let rev = s.revision();
+        let cmd_err = refuses(
+            &mut s,
+            MOVE_ITEMS,
+            &json!({"board": board_id, "expected_revision": rev, "items": items, "dx_nm": 2_000_000, "dy_nm": 1_000_000}),
+        )
+        .to_string();
+        assert!(cmd_err.contains("tied to the Board Outline"), "{cmd_err}");
+    }
+
+    // Selecting both the exterior-owner footprint and the tied zone succeeds and shifts both together.
+    let both = json!({"footprints": [owner_id], "zones": [zone_id]});
+    let delta = Point { x_nm: 2_000_000, y_nm: 1_000_000 };
+    let plan = MovePlan::new(source.clone(), view(&s).target, BoardSelection::parse(&both).unwrap()).unwrap();
+    let shown = plan.at(delta).unwrap();
+    let expected_points: Vec<Point> = before_points.iter().map(|p| Point { x_nm: p.x_nm + delta.x_nm, y_nm: p.y_nm + delta.y_nm }).collect();
+    assert_eq!(shown.board.zones[0].points, expected_points);
+
+    let rev = s.revision();
+    s.apply(MOVE_ITEMS, &json!({"board": board_id, "expected_revision": rev, "items": both, "dx_nm": delta.x_nm, "dy_nm": delta.y_nm})).unwrap();
+    assert_eq!(s.revision(), rev + 1);
+    assert_eq!(view(&s).zones()[0].points, expected_points);
+    assert_eq!(s.project().unwrap().board.footprints()[owner].x_nm, owner_pos.x_nm + delta.x_nm);
+    assert_eq!(s.project().unwrap().board.footprints()[owner].y_nm, owner_pos.y_nm + delta.y_nm);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).zones()[0].points, before_points);
+    assert_eq!(s.project().unwrap().board.footprints()[owner].x_nm, owner_pos.x_nm);
+    assert_eq!(s.project().unwrap().board.footprints()[owner].y_nm, owner_pos.y_nm);
+
+    // Moving only the exterior-owner footprint still brings the tied zone along.
+    let rev = s.revision();
+    s.apply(
+        MOVE_ITEMS,
+        &json!({"board": board_id, "expected_revision": rev, "items": {"footprints": [owner_id]}, "dx_nm": delta.x_nm, "dy_nm": delta.y_nm}),
+    )
+    .unwrap();
+    assert_eq!(view(&s).zones()[0].points, expected_points);
 }

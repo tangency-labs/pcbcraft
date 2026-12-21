@@ -142,11 +142,34 @@ pub struct OutlineDimensionPlan {
 }
 
 impl BoardView<'_> {
-    /// Validate an outline edit against this board using the same planner as the command.
-    /// No project data, revision or undo history changes while the editor previews a value.
+    /// Validate an outline edit against this board using the same planner as the command,
+    /// including outline-tied plane checks. No project data, revision or undo history changes
+    /// while the editor previews a value.
     pub fn preview_outline_dimension(self, drawing: Uuid, edit: DimensionEdit) -> Result<OutlineDimensionPlan, CommandError> {
-        plan_outline_dimension(self.project(), self, drawing, edit).map(|(plan, _)| plan)
+        let (plan, data) = plan_outline_dimension(self.project(), self, drawing, edit)?;
+        if !plan.moved.is_empty() {
+            validate_tied_zones(self.project(), data)?;
+        }
+        Ok(plan)
     }
+}
+
+/// Build a disposable candidate project with `data` replacing the board's authored drawings.
+fn candidate_with_drawings(project: &Project, data: Drawings) -> Project {
+    let mut next = project.clone();
+    let board = std::sync::Arc::make_mut(&mut next.board);
+    board.outline = None;
+    board.drawings = Some(data);
+    next
+}
+
+/// Validate outline-tied plane synchronization on a disposable candidate without mutating `project`.
+fn validate_tied_zones(project: &Project, data: Drawings) -> Result<(), CommandError> {
+    if !project.board.zones.iter().any(|zone| zone.outline_tie.is_some()) {
+        return Ok(());
+    }
+    let mut next = candidate_with_drawings(project, data);
+    crate::board::plane_zone::sync_tied_zones(project, &mut next)
 }
 
 /// The integer length of segment `(a, b)`, rounded to the nearest nanometre.
@@ -498,14 +521,10 @@ impl Session {
         let (plan, data) = plan_outline_dimension(project, view, drawing_id, edit)?;
         let changed = !plan.moved.is_empty();
         if changed {
-            let mut next = project.clone();
-            let board = std::sync::Arc::make_mut(&mut next.board);
-            board.outline = None;
-            board.drawings = Some(data);
             if dry_run {
-                crate::board::plane_zone::sync_tied_zones(project, &mut next)?;
+                validate_tied_zones(project, data)?;
             } else {
-                self.change(next)?;
+                self.change(candidate_with_drawings(project, data))?;
             }
         }
         let mut result = json!({

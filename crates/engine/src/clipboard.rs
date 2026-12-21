@@ -855,14 +855,21 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
-/// Matching groups and design rules can also name registry nets, so omit both from the geometry check.
-/// The rules' exact saved bytes still count against the document limits; their scopes are not
-/// checked against the temporary registry. Like the writer, an expanded membership encoding that
-/// exceeds a limit with those bytes restarts with compact memberships, at most once in total.
+/// Matching groups, reference intent, and design rules can also name registry nets, so omit them
+/// from the temporary empty-registry geometry check. The exact saved bytes of `design_rules` (in
+/// `project.json`) and `reference_intent` (in `board.json`) still count against their document
+/// limits and the folder total without validating either against the temporary empty registry.
+/// Like the writer, an expanded membership encoding that exceeds a limit with those bytes restarts
+/// with compact memberships, at most once in total.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
     let rule_bytes = crate::persistence::design_rules_entry(&project.design_rules).map_err(invalid)?.len();
+    let intent_bytes = if project.board_document_path().is_some() {
+        crate::persistence::reference_intent_entry_bytes(&project.board.reference_intent).map_err(invalid)?
+    } else {
+        0
+    };
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
     geometry.design_rules = Arc::default();
@@ -873,7 +880,7 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     board.reference_intent = Arc::default();
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
-    let documents = crate::persistence::encode_documents_with_omitted_entry_bytes(Arc::new(geometry), rule_bytes).map_err(invalid)?;
+    let documents = crate::persistence::encode_documents_with_omitted_bytes(Arc::new(geometry), rule_bytes, intent_bytes).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)
 }
