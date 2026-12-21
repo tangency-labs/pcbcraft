@@ -4235,7 +4235,7 @@ impl PcbApp {
             Dialog::Recovery => self.recovery_dialog(ctx),
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
-                let per_net_loop_removal = self.board_appearance.has_any_remove_loops_override();
+                window.per_net_loop_removal = self.board_appearance.has_any_remove_loops_override();
                 #[cfg(not(target_arch = "wasm32"))]
                 let outcome = window.show(
                     ctx,
@@ -4243,18 +4243,10 @@ impl PcbApp {
                     &mut self.keymap,
                     &mut self.library_preferences,
                     self.session.libraries(),
-                    per_net_loop_removal,
                     &mut self.assistant,
                 );
                 #[cfg(target_arch = "wasm32")]
-                let outcome = window.show(
-                    ctx,
-                    &mut self.preferences,
-                    &mut self.keymap,
-                    &mut self.library_preferences,
-                    self.session.libraries(),
-                    per_net_loop_removal,
-                );
+                let outcome = window.show(ctx, &mut self.preferences, &mut self.keymap, &mut self.library_preferences, self.session.libraries());
                 if std::mem::take(&mut window.import_theme) {
                     self.start_theme_import(ctx, window.session());
                 }

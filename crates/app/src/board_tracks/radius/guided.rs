@@ -594,8 +594,16 @@ mod tests {
         let mut guide = Guide { catalog: Some((source, vec![near.clone(), feasible.clone()])), ..Default::default() };
         let layer = layer.to_string();
         let hidden = BTreeSet::new();
-        let input =
-            Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true, popup_suspended: false, connectivity: None };
+        let input = Input {
+            view,
+            active: Some(&layer),
+            hidden: &hidden,
+            source: Some(source),
+            enabled: true,
+            popup_suspended: false,
+            connectivity: None,
+            per_net_remove_loops: false,
+        };
         let camera = Camera::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 1000.));
         let head = Point { x_nm: 1_000_000, y_nm: 0 };

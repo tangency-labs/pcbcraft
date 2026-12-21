@@ -1111,6 +1111,9 @@ pub(crate) struct PreferencesWindow {
     /// The name typed for saving the scheme in use, and why the last save was refused.
     scheme_name: String,
     scheme_error: Option<String>,
+    /// Whether any saved per-net override forces automatic loop removal (`RemoveLoops`), refreshed
+    /// by the host before showing the window so `Remove loops with vias` stays editable.
+    pub(crate) per_net_loop_removal: bool,
     /// Identifies this opening of the window, so a theme file picked for it is used only while
     /// it stays open, never by a later Preferences window.
     session: u64,
@@ -1298,6 +1301,7 @@ impl PreferencesWindow {
             scheme_file: None,
             scheme_name: String::new(),
             scheme_error: None,
+            per_net_loop_removal: false,
             session: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1384,7 +1388,6 @@ impl PreferencesWindow {
         keymap: &mut crate::keymap::Keymap,
         library_preferences: &mut crate::placement_filters::Settings,
         catalog: &pcbcraft_engine::library::sources::Catalog,
-        per_net_loop_removal: bool,
         #[cfg(not(target_arch = "wasm32"))] assistant: &mut crate::assistant::Assistant,
     ) -> Outcome {
         adopt_outside_changes(&mut self.kept, &self.seen, preferences);
@@ -1411,7 +1414,7 @@ impl PreferencesWindow {
             keymap,
             was_searching,
             shortcuts_shown: false,
-            per_net_loop_removal,
+            per_net_loop_removal: self.per_net_loop_removal,
             pending_scale: &mut self.pending_scale,
             #[cfg(not(target_arch = "wasm32"))]
             saving: &mut self.saving,
@@ -3207,25 +3210,11 @@ mod tests {
             |ui, host: &mut Host| {
                 let ctx = ui.ctx();
                 let catalog = pcbcraft_engine::library::sources::Catalog::default();
+                host.window.per_net_loop_removal = host.per_net_loop_removal;
                 #[cfg(not(target_arch = "wasm32"))]
-                let _ = host.window.show(
-                    ctx,
-                    &mut host.preferences,
-                    &mut host.keymap,
-                    &mut host.library,
-                    &catalog,
-                    host.per_net_loop_removal,
-                    &mut host.assistant,
-                );
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, &mut host.assistant);
                 #[cfg(target_arch = "wasm32")]
-                let _ = host.window.show(
-                    ctx,
-                    &mut host.preferences,
-                    &mut host.keymap,
-                    &mut host.library,
-                    &catalog,
-                    host.per_net_loop_removal,
-                );
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog);
             },
             host,
         );

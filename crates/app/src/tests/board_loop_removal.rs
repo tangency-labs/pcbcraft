@@ -2331,7 +2331,8 @@ fn post_placement_shortcut_blocks_unfinished_drawing_and_zone_edits() {
         h.state_mut().views.active.board.tracks.cancel();
         h.state_mut().views.active.board.drawing.start(Tool::Lines, layer);
         h.run();
-        click_canvas_at(&mut h, at(&h, p(0, 5_080_000)));
+        let pt = at(&h, p(0, 5_080_000));
+        click_canvas_at(&mut h, pt);
         h.run();
         assert!(h.state().views.active.board.drawing.has_pending_edit());
 
@@ -2369,7 +2370,8 @@ fn post_placement_shortcut_blocks_unfinished_drawing_and_zone_edits() {
         assert!(h.state().views.active.board.zones.has_pending_edit());
 
         // Placing a zone draft vertex also blocks Alt+L and keeps the draft intact.
-        click_canvas_at(&mut h, at(&h, p(0, 5_080_000)));
+        let pt = at(&h, p(0, 5_080_000));
+        click_canvas_at(&mut h, pt);
         h.run();
         h.key_press_modifiers(Modifiers::ALT, Key::L);
         h.run_steps(40);

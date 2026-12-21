@@ -465,6 +465,7 @@ mod tests {
                             enabled: false,
                             popup_suspended: popup,
                             connectivity: None,
+                            per_net_remove_loops: false,
                         },
                         RoutingPreferences::default(),
                     );
