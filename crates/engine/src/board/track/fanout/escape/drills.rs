@@ -24,7 +24,7 @@ pub(crate) struct Drills {
 impl Drills {
     /// Index drilled holes unless both `hole_to_hole_nm` and `hole_to_copper_nm`
     /// are unset. Only in that case does planning skip the index and return `None`.
-    pub(super) fn new(view: BoardView<'_>, query: &ClearanceQuery) -> Option<Self> {
+    pub(in super::super) fn new(view: BoardView<'_>, query: &ClearanceQuery) -> Option<Self> {
         let rules = view.effective_rules().hole_spacing;
         if rules.is_empty() {
             return None;
@@ -43,7 +43,7 @@ impl Drills {
         Some(Self { rules, source, tree, staged: Vec::new() })
     }
 
-    pub(super) fn stage(&mut self, pad: usize, contour: Contour, name: &str) {
+    pub(in super::super) fn stage(&mut self, pad: usize, contour: Contour, name: &str) {
         self.staged.push(Drill { name: format!("planned via for {name}"), contour, owners: vec![pad] });
     }
 
@@ -72,7 +72,7 @@ impl Drills {
 
     /// A new drill against all other holes, then source and overlay copper. Its own
     /// tracks and land have not entered the overlay yet and are exempt by construction.
-    pub(super) fn check_drill(&self, planner: &Planner<'_>, pad: usize, drill: &Contour, at: Point) -> Result<Option<Block>, CommandError> {
+    pub(in super::super) fn check_drill(&self, planner: &Planner<'_>, pad: usize, drill: &Contour, at: Point) -> Result<Option<Block>, CommandError> {
         if let Some(limit) = self.rules.hole_to_hole_nm {
             for hole in self.near(drill, limit) {
                 let gap = drill.gap(&hole.contour);
