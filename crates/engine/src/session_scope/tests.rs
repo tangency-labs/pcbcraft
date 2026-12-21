@@ -195,6 +195,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 // A read: both hosts check the same generated files and give the same report.
                 json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})
             }
+            crate::CHECK_OUTPUT_ORIGINS => {
+                // A read: both hosts compare the same recorded output origins and give the same report.
+                json!({"board":board,"outputs":[{"name":"placement.csv","origin":{"kind":"board_origin","at":{"x_nm":0,"y_nm":0}}}]})
+            }
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
             | erc::RUN

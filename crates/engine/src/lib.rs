@@ -85,7 +85,7 @@ pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::height::CHECK_HEIGHTS;
 pub use board::orientation::CHECK_ASSEMBLY;
-pub use board::origin::SET_PLACEMENT_ORIGIN;
+pub use board::origin::{CHECK_OUTPUT_ORIGINS, SET_PLACEMENT_ORIGIN};
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
@@ -786,6 +786,12 @@ enum ParamKind {
     FabricationPackage,
     /// Fabrication files as `pcb.export_fabrication` returns them, each with a name and text.
     FabricationFiles,
+    /// Coordinate origin selector for `pcb.export_assembly_drawing`: board_origin or placement_origin.
+    AssemblyDrawingOrigin,
+    /// Display name for a manufacturing package in `pcb.check_output_origins`.
+    OutputOriginPackageName,
+    /// Separately exported output origin records for `pcb.check_output_origins`.
+    OutputOriginList,
 }
 
 impl ParamKind {
@@ -931,6 +937,9 @@ impl ParamKind {
             Self::FabricationFiles => json!({"type":"array","minItems":1,"maxItems":board::fabrication::review::connectivity::MAX_FILES,"items":{
                 "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":board::fabrication::review::connectivity::MAX_FILE_NAME},"contents":{"type":"string"}},
                 "required":["name","contents"],"additionalProperties":false}}),
+            Self::AssemblyDrawingOrigin => json!({"type":"string","enum":["board_origin","placement_origin"]}),
+            Self::OutputOriginPackageName => json!({"type":"string","minLength":1,"maxLength":board::origin::check::MAX_OUTPUT_NAME}),
+            Self::OutputOriginList => board::origin::check::outputs_schema(),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
@@ -1715,6 +1724,16 @@ impl ParamKind {
                 Ok(())
             }
             Self::FabricationFiles => Err("must list 1 to 79 files, each an object with only name and contents text"),
+            Self::AssemblyDrawingOrigin if matches!(value.as_str(), Some("board_origin" | "placement_origin")) => Ok(()),
+            Self::AssemblyDrawingOrigin => Err("must be board_origin or placement_origin"),
+            Self::OutputOriginPackageName
+                if value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= board::origin::check::MAX_OUTPUT_NAME) =>
+            {
+                Ok(())
+            }
+            Self::OutputOriginPackageName => Err("must be a non-empty name of at most 1024 bytes"),
+            Self::OutputOriginList if board::origin::check::parse_outputs(value).is_ok() => Ok(()),
+            Self::OutputOriginList => Err("must list 1 to 64 outputs, each with a non-empty name and optional frame metadata"),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
             Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
@@ -2763,6 +2782,10 @@ impl Command {
         }
         if self.id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             schema["oneOf"] = json!([{"required":["package"]}, {"required":["files"]}]);
+        }
+        if self.id == CHECK_OUTPUT_ORIGINS {
+            schema["anyOf"] = json!([{"required":["package"]}, {"required":["recipe"]}, {"required":["outputs"]}]);
+            schema["dependentRequired"] = json!({"package_name":["package"]});
         }
         if self.id == RESHAPE_TRACKS {
             schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
@@ -7755,6 +7778,38 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: CHECK_OUTPUT_ORIGINS,
+        title: "Check Output Origins",
+        summary: "Compare manufacturing output frames. Groups mixed_origins warnings by physical datum with signed offsets in nm. Lists incomplete records as unverified. Edits nothing.",
+        params: &[
+            BOARD,
+            Param {
+                name: "package",
+                required: false,
+                summary: "Manufacturing ZIP as base64, at most 8 MiB decoded, with manifest.json",
+                kind: ParamKind::FabricationPackage,
+            },
+            Param {
+                name: "package_name",
+                required: false,
+                summary: "Display name for package in findings (default \"package\"); requires package",
+                kind: ParamKind::OutputOriginPackageName,
+            },
+            Param {
+                name: "recipe",
+                required: false,
+                summary: "Saved output recipe UUID on the addressed board whose resolved origin is included",
+                kind: ParamKind::OutputRecipeId,
+            },
+            Param {
+                name: "outputs",
+                required: false,
+                summary: "Separately exported outputs, each with name and optional origin {kind, at, units, axes, bottom_side}",
+                kind: ParamKind::OutputOriginList,
+            },
+        ],
+    },
+    Command {
         id: INSPECT_PAD_OPENINGS,
         title: "Inspect Pad Openings",
         summary: "Inspect a pad's mask and paste openings. Reports provenance, geometry, area and paste coverage for one board side. Edits nothing.",
@@ -9861,6 +9916,7 @@ impl Session {
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+            | CHECK_OUTPUT_ORIGINS
             | ADD_TRACKS
             | ADD_VIA
             | ADD_VIA_ARRAY
@@ -10405,6 +10461,10 @@ impl Session {
         if id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"connectivity":self.fabrication_connectivity_report(params)?}));
+        }
+        if id == CHECK_OUTPUT_ORIGINS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"origin_check":self.check_output_origins_report(params)?}));
         }
         if id == nets::FIND_CLASS_CANDIDATES {
             self.validate_project_command(id, params)?;
@@ -11333,6 +11393,7 @@ impl Session {
                     | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+                    | CHECK_OUTPUT_ORIGINS
                     | board::replication::MATCH_BLOCK_TARGETS
                     | board::impedance::CALCULATE_IMPEDANCE
                     // Reads the stackup and one track record only, never arc or teardrop copper.
@@ -11467,6 +11528,7 @@ impl Session {
                 | board::specctra::EXPORT_SPECCTRA_DSN
                 | board::fabrication::ipc2581::EXPORT_IPC2581
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+                | CHECK_OUTPUT_ORIGINS
                 | ADD_TRACKS
                 | ADD_VIA
                 | ADD_VIA_ARRAY
@@ -12216,6 +12278,9 @@ impl Session {
                 }
             }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => self.validate_fabrication_connectivity(params)?,
+            CHECK_OUTPUT_ORIGINS => {
+                self.check_output_origins_report(params)?;
+            }
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
             CHOOSE_TEST_POINTS => {
