@@ -194,7 +194,6 @@ fn reference_terminal(netlist: &Netlist, drives: &[Drive]) -> Result<TerminalRef
     Err("Connect a Ground symbol or label a wire GND or 0 to set the reference node.".into())
 }
 
-
 /// Keep schematic connectivity, then omit flagged devices and unused solver nodes.
 /// Power symbols still supply net names because they are connectivity markers, not devices.
 fn simulation_netlist(project: &Project, excluded: &BTreeSet<String>) -> Result<Netlist, String> {
