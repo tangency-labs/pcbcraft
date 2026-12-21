@@ -1315,7 +1315,7 @@ fn differential_pair_memberships_step_and_cancel_within_budget() {
     let mut s = forty_mm_at_015();
     set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
     let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
-    for symbol in [symbols[0], symbols[2]] {
+    for symbol in [&symbols[0], &symbols[2]] {
         apply(&mut s, PROMOTE, json!({"anchor": {"symbol": symbol, "terminal": "2"}}));
     }
     let persistent: Vec<_> = s.project().unwrap().net_registry.records.iter().map(|record| record.id).collect();

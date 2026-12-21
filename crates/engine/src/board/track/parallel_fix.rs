@@ -1457,7 +1457,7 @@ struct ActiveVerify {
 enum PendingSidePhase {
     CollectOtherIds { stretch_idx: usize, ids: BTreeSet<Uuid> },
     BuildRuns { other_track_ids: BTreeSet<Uuid>, builder: CandidateRunsBuilder },
-    BaselineThirdNets { other_track_ids: BTreeSet<Uuid>, runs: Vec<StraightRun>, stepper: NetViolationsStepper },
+    BaselineThirdNets { other_track_ids: BTreeSet<Uuid>, runs: Vec<StraightRun>, stepper: Box<NetViolationsStepper> },
 }
 
 struct PendingSideSetup {
@@ -1681,7 +1681,7 @@ impl Planner {
                                     pending.phase = PendingSidePhase::BaselineThirdNets {
                                         other_track_ids,
                                         runs,
-                                        stepper: NetViolationsStepper::new(pending.mover_net, pending.other_net),
+                                        stepper: Box::new(NetViolationsStepper::new(pending.mover_net, pending.other_net)),
                                     };
                                 }
                                 Ok(None) => {}
