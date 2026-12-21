@@ -114,7 +114,14 @@ enum Anchor {
 
 /// Resolve either `nets` (`[ClassTarget; 2]`) or `tracks` (`Vec<Uuid>`) and optional `layer` /
 /// `move_net` / `dry_run` against the captured snapshot.
-fn resolve_request(project: &Project, view: BoardView<'_>, query: &ClearanceQuery, params: &Value) -> Result<ResolvedRequest, CommandError> {
+fn resolve_request(
+    project: &Project,
+    view: BoardView<'_>,
+    query: &ClearanceQuery,
+    params: &Value,
+    canceled: &AtomicBool,
+) -> Result<ResolvedRequest, CommandError> {
+    check_canceled(canceled)?;
     let has_nets = params.get("nets").is_some_and(|value| !value.is_null());
     let has_tracks = params.get("tracks").is_some_and(|value| !value.is_null());
     if has_nets == has_tracks {
@@ -139,36 +146,49 @@ fn resolve_request(project: &Project, view: BoardView<'_>, query: &ClearanceQuer
         ([a, b], BTreeSet::new())
     } else {
         let ids: Vec<Uuid> = param(params, "tracks")?;
-        let unique: BTreeSet<Uuid> = ids.iter().copied().collect();
-        if ids.len() < 2 || unique.len() != ids.len() {
+        if ids.len() < 2 {
             return Err(CommandError::InvalidParams("`tracks` must list at least two distinct track UUIDs".into()));
         }
+        let mut unique: BTreeSet<Uuid> = BTreeSet::new();
+        for (seen, &id) in ids.iter().enumerate() {
+            if seen % drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH == 0 {
+                check_canceled(canceled)?;
+            }
+            if !unique.insert(id) {
+                return Err(CommandError::InvalidParams("`tracks` must list at least two distinct track UUIDs".into()));
+            }
+        }
+        let mut seen_nets: BTreeSet<usize> = BTreeSet::new();
         let mut found_nets: Vec<usize> = Vec::new();
         let mut found_layers: BTreeSet<Uuid> = BTreeSet::new();
-        for id in &ids {
+        let track_base = query.geometry().lands.len();
+        for (seen, id) in ids.iter().enumerate() {
+            if seen % drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH == 0 {
+                check_canceled(canceled)?;
+            }
             if view.arc_tracks().binary_search_by_key(id, |arc| arc.id).is_ok() {
                 return Err(CommandError::InvalidParams(format!(
                     "arc track {id} is in the parallel-run stretch; only straight tracks are supported for automatic spacing"
                 )));
             }
-            let track = view
+            let index = view
                 .tracks()
                 .binary_search_by_key(id, |track| track.id)
-                .map(|index| &view.tracks()[index])
                 .map_err(|_| CommandError::NotFound(format!("unknown track {id}")))?;
+            let track = &view.tracks()[index];
             found_layers.insert(track.layer);
             let name = id.to_string();
             let object = query
                 .objects()
-                .iter()
-                .find(|object| object.kind == clearance::ObjectKind::Track && object.name == name)
+                .get(track_base + index)
+                .filter(|object| object.kind == clearance::ObjectKind::Track && object.name == name)
                 .ok_or_else(|| CommandError::Unavailable(format!("track {id} has no copper in the clearance query")))?;
             let [net] = object.intended_nets[..] else {
                 return Err(CommandError::InvalidParams(format!(
                     "track {id} does not belong to a single resolved net and cannot participate in a parallel-run fix"
                 )));
             };
-            if !found_nets.contains(&net) {
+            if seen_nets.insert(net) {
                 found_nets.push(net);
             }
         }
@@ -789,7 +809,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value, canceled
     let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let query = ClearanceQuery::for_source(source)?;
     check_canceled(canceled)?;
-    let req = resolve_request(&source.snapshot, view, &query, params)?;
+    let req = resolve_request(&source.snapshot, view, &query, params, canceled)?;
     let analysis =
         drc::parallel::analyze_pair(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, req.nets, canceled)
             .map_err(|_| canceled_error())?;

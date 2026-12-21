@@ -297,9 +297,17 @@ impl ParallelCheck {
 }
 
 /// Widest gap on one layer and between neighbouring layers across `limits`.
-fn widest_reach(limits: &[Limit]) -> [Option<f64>; 2] {
-    let widest = |layers| limits.iter().filter(|limit| limit.layers == layers).map(|limit| limit.gap).reduce(f64::max);
-    [widest(ParallelLayers::Same), widest(ParallelLayers::Neighboring)]
+fn widest_reach<'a>(limits: impl IntoIterator<Item = &'a Limit>) -> [Option<f64>; 2] {
+    let mut same: Option<f64> = None;
+    let mut neighboring: Option<f64> = None;
+    for limit in limits {
+        let slot = match limit.layers {
+            ParallelLayers::Same => &mut same,
+            ParallelLayers::Neighboring => &mut neighboring,
+        };
+        *slot = Some(slot.map_or(limit.gap, |known| known.max(limit.gap)));
+    }
+    [same, neighboring]
 }
 
 /// Build one spatial [`Tree`] per copper layer over the selected `indices` into `pieces`.
@@ -336,6 +344,12 @@ fn limit_covers(classes: &BTreeMap<usize, BTreeSet<Uuid>>, limit: &Limit, nets: 
     let member = |class: Option<Uuid>, net: usize| class.is_none_or(|class| classes.get(&net).is_some_and(|own| own.contains(&class)));
     let [a, b] = limit.classes;
     (member(a, nets[0]) && member(b, nets[1])) || (member(b, nets[0]) && member(a, nets[1]))
+}
+
+/// Whether at least one class slot of `limit` can match `net`.
+fn limit_can_cover_net(classes: &BTreeMap<usize, BTreeSet<Uuid>>, limit: &Limit, net: usize) -> bool {
+    let member = |class: Option<Uuid>| class.is_none_or(|class| classes.get(&net).is_some_and(|own| own.contains(&class)));
+    member(limit.classes[0]) || member(limit.classes[1])
 }
 
 /// Evaluate one pair's accumulated stretches with [`Coverage`]: returns `(length, noise, [net0, net1])`
@@ -632,32 +646,87 @@ pub(in crate::board) fn net_violations_excluding(
     exclude_other: usize,
     canceled: &AtomicBool,
 ) -> Result<NetViolations, AnalysisCanceled> {
-    let mut observer = NoopObserver;
+    net_violations_excluding_core(view, geometry, context, rules, net, exclude_other, canceled, &mut NoopObserver)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::board) fn net_violations_excluding_observed(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    context: Option<&crate::board::class_rules::Context>,
+    rules: &[ParallelRun],
+    net: usize,
+    exclude_other: usize,
+    canceled: &AtomicBool,
+    mut on_candidate: impl FnMut(&PairAnalysisStats),
+) -> (Result<NetViolations, AnalysisCanceled>, PairAnalysisStats) {
+    struct StatsObserver<F> {
+        stats: PairAnalysisStats,
+        on_candidate: F,
+    }
+    impl<F: FnMut(&PairAnalysisStats)> PairObserver for StatsObserver<F> {
+        fn on_cancel_check(&mut self) {
+            self.stats.cancel_checks += 1;
+        }
+        fn on_candidate_pair(&mut self) {
+            self.stats.candidate_pairs += 1;
+            (self.on_candidate)(&self.stats);
+        }
+        fn on_limit_measurement(&mut self) {
+            self.stats.limit_measurements += 1;
+        }
+    }
+    let mut observer = StatsObserver { stats: PairAnalysisStats::default(), on_candidate: |s: &PairAnalysisStats| on_candidate(s) };
+    let result = net_violations_excluding_core(view, geometry, context, rules, net, exclude_other, canceled, &mut observer);
+    (result, observer.stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn net_violations_excluding_core(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    context: Option<&crate::board::class_rules::Context>,
+    rules: &[ParallelRun],
+    net: usize,
+    exclude_other: usize,
+    canceled: &AtomicBool,
+    observer: &mut impl PairObserver,
+) -> Result<NetViolations, AnalysisCanceled> {
     let mut budget = CancelBudget::new(canceled);
-    budget.check_now(&mut observer)?;
+    budget.check_now(observer)?;
     let check = ParallelCheck::new(view, geometry, context, rules);
-    budget.check_now(&mut observer)?;
+    budget.check_now(observer)?;
     if check.limits.is_empty() || check.pieces.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let net_limits: Vec<(usize, &Limit)> =
+        check.limits.iter().enumerate().filter(|(_, limit)| limit_can_cover_net(&check.classes, limit, net)).collect();
+    if net_limits.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let net_reach = widest_reach(net_limits.iter().map(|(_, limit)| *limit));
     let order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
     let mut runs_map: BTreeMap<Key, Runs> = BTreeMap::new();
     for (a, &first) in check.pieces.iter().enumerate() {
+        budget.step(observer)?;
         if first.net != net {
             continue;
         }
-        budget.step(&mut observer)?;
-        for b in layer_candidates(&check.layers, first, check.reach) {
+        for b in layer_candidates(&check.layers, first, net_reach) {
+            budget.step(observer)?;
+            observer.on_candidate_pair();
             let second = check.pieces[b];
             if second.net == net || second.net == exclude_other || check.pairs.contains(&(first.net, second.net)) {
                 continue;
             }
             let layers = if first.layer == second.layer { ParallelLayers::Same } else { ParallelLayers::Neighboring };
-            for (index, limit) in check.limits.iter().enumerate() {
+            for &(index, limit) in &net_limits {
+                budget.step(observer)?;
                 if limit.layers != layers || !limit_covers(&check.classes, limit, [first.net, second.net]) {
                     continue;
                 }
-                budget.step(&mut observer)?;
+                observer.on_limit_measurement();
                 let sides = [(a, first.faces(&second, limit.gap)), (b, second.faces(&first, limit.gap))];
                 for (side, (piece, facing)) in sides.into_iter().enumerate() {
                     let Some((stretches, gap)) = facing else { continue };
@@ -669,10 +738,10 @@ pub(in crate::board) fn net_violations_excluding(
             }
         }
     }
-    budget.check_now(&mut observer)?;
+    budget.check_now(observer)?;
     let mut violated = BTreeMap::new();
     for ((index, other, upper, lower), runs) in runs_map {
-        budget.step(&mut observer)?;
+        budget.step(observer)?;
         let Some(limit) = check.limits.get(index) else { continue };
         let (Some(&upper_id), Some(&lower_id)) = (order.get(upper), order.get(lower)) else { continue };
         let (_, length, noise, _) = evaluate_runs(&check.pieces, &runs);

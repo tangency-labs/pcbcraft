@@ -778,9 +778,8 @@ fn sparse_split_net_pair_analysis_prunes_distant_segments_for_same_and_neighbori
     let source = prep.source();
     let view = source.snapshot.board_view(source.target).unwrap();
     let query = ClearanceQuery::for_source(source).unwrap();
-    let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": [net_target(&s, 0), net_target(&s, 1)]})).unwrap();
-
     let canceled = AtomicBool::new(false);
+    let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": [net_target(&s, 0), net_target(&s, 1)]}), &canceled).unwrap();
     let (result, stats) = drc::parallel::analyze_pair_observed(
         view,
         query.geometry(),
@@ -859,10 +858,10 @@ fn dense_pair_analysis_cancels_within_bounded_measurement_batch() {
     let source = prep.source();
     let view = source.snapshot.board_view(source.target).unwrap();
     let query = ClearanceQuery::for_source(source).unwrap();
-    let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": [net_target(&s, 0), net_target(&s, 1)]})).unwrap();
+    let uncanceled = AtomicBool::new(false);
+    let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": [net_target(&s, 0), net_target(&s, 1)]}), &uncanceled).unwrap();
 
     // Baseline: uncanceled dense analysis performs far more than one cancel batch of measurements.
-    let uncanceled = AtomicBool::new(false);
     let (full_res, full_stats) = drc::parallel::analyze_pair_observed(
         view,
         query.geometry(),
@@ -905,15 +904,100 @@ fn dense_pair_analysis_cancels_within_bounded_measurement_batch() {
     );
     assert!(cancel_stats.cancel_checks >= 2, "expected mid-measurement cancellation check, got {}", cancel_stats.cancel_checks);
 
-    // Third-net violation scan must also propagate cancellation.
-    let third_res = drc::parallel::net_violations_excluding(
+    // Third-net violation scan must also propagate cancellation mid-scan even when every spatial
+    // candidate is skipped (`second.net == net` or `second.net == exclude_other`, zero measurements).
+    let (third_full_res, third_full_stats) = drc::parallel::net_violations_excluding_observed(
         view,
         query.geometry(),
         query.authority().class_rules(),
         &source.effective.parallel_runs,
         req.nets[0],
         req.nets[1],
-        &AtomicBool::new(true),
+        &uncanceled,
+        |_| {},
     );
-    assert_eq!(third_res.unwrap_err(), drc::parallel::AnalysisCanceled);
+    assert!(third_full_res.expect("uncanceled third-net scan should succeed").is_empty());
+    assert_eq!(third_full_stats.limit_measurements, 0, "all candidates belong to net or exclude_other");
+    assert!(
+        third_full_stats.candidate_pairs > drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH * 2,
+        "skipped-candidate fixture must exceed multiple cancel batches, got {}",
+        third_full_stats.candidate_pairs
+    );
+
+    let skipped_canceled = AtomicBool::new(false);
+    let (third_cancel_res, third_cancel_stats) = drc::parallel::net_violations_excluding_observed(
+        view,
+        query.geometry(),
+        query.authority().class_rules(),
+        &source.effective.parallel_runs,
+        req.nets[0],
+        req.nets[1],
+        &skipped_canceled,
+        |stats| {
+            if stats.candidate_pairs == 1 {
+                skipped_canceled.store(true, Ordering::Release);
+            }
+        },
+    );
+    assert_eq!(third_cancel_res.unwrap_err(), drc::parallel::AnalysisCanceled);
+    assert_eq!(third_cancel_stats.limit_measurements, 0);
+    assert!(
+        third_cancel_stats.candidate_pairs <= drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH + 1,
+        "expected skipped-candidate abort within one batch ({} + 1), got {} candidate visits",
+        drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH,
+        third_cancel_stats.candidate_pairs
+    );
+    assert!(third_cancel_stats.cancel_checks >= 3, "expected mid-scan cancellation check, got {}", third_cancel_stats.cancel_checks);
+
+    // When no saved limit can cover `net`, `net_violations_excluding` must short-circuit before
+    // querying any spatial candidates.
+    apply(&mut s, crate::net_classes::CREATE, json!({"name": "UnusedClass", "rules": {}}));
+    let unused_class = s.project().unwrap().net_classes().definitions[0].id;
+    set_rules_with_limits(&mut s, 100_000, &[limit([Some(unused_class), Some(unused_class)], "same", 450, 1)]);
+    let prep_unused = s.copper_preparation(target).unwrap();
+    let source_unused = prep_unused.source();
+    let view_unused = source_unused.snapshot.board_view(source_unused.target).unwrap();
+    let query_unused = ClearanceQuery::for_source(source_unused).unwrap();
+    let (unused_res, unused_stats) = drc::parallel::net_violations_excluding_observed(
+        view_unused,
+        query_unused.geometry(),
+        query_unused.authority().class_rules(),
+        &source_unused.effective.parallel_runs,
+        req.nets[0],
+        req.nets[1],
+        &uncanceled,
+        |_| {},
+    );
+    assert!(unused_res.expect("non-matching class scan should succeed").is_empty());
+    assert_eq!(unused_stats.candidate_pairs, 0, "limits that cannot cover `net` must not widen reach or scan candidates");
+}
+
+/// `resolve_request` with `tracks` resolves track objects directly via `lands.len() + index`
+/// and honors cooperative cancellation.
+#[test]
+fn resolve_request_tracks_uses_direct_lookup_and_honors_cancellation() {
+    let mut s = fixture(2);
+    let front = copper_layers(&s)[0];
+    route(&mut s, 5, &[(10 * MM, 15 * MM), (20 * MM, 15 * MM)]);
+    route(&mut s, 25, &[(10 * MM, 16 * MM), (20 * MM, 16 * MM)]);
+
+    let target = s.project().unwrap().board_target().unwrap();
+    let prep = s.copper_preparation(target).unwrap();
+    let source = prep.source();
+    let view = source.snapshot.board_view(source.target).unwrap();
+    let query = ClearanceQuery::for_source(source).unwrap();
+    let track_ids: Vec<Uuid> = view.tracks().iter().map(|track| track.id).collect();
+    assert!(track_ids.len() >= 2);
+
+    let uncanceled = AtomicBool::new(false);
+    let resolved = resolve_request(&source.snapshot, view, &query, &json!({"tracks": track_ids}), &uncanceled)
+        .expect("tracks resolve_request should succeed");
+    assert_ne!(resolved.nets[0], resolved.nets[1]);
+    assert_eq!(resolved.track_layers, BTreeSet::from([front]));
+
+    let canceled = AtomicBool::new(true);
+    let err = resolve_request(&source.snapshot, view, &query, &json!({"tracks": track_ids}), &canceled)
+        .err()
+        .expect("canceled resolve_request should fail");
+    assert!(matches!(err, CommandError::Unavailable(_)), "expected Unavailable on cancellation, got: {err:?}");
 }
