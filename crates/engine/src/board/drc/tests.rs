@@ -397,10 +397,8 @@ fn fabrication_profile_revalidates_combined_hard_limits_for_authored_boards() {
     }
 
     // Tightening past unused routing preferences stays valid when hard bounds remain feasible.
-    let past_preferences = profile_with(
-        json!({"min_trace_width_nm": 250_000}),
-        json!({"min_via_land_diameter_nm": 550_000, "min_annular_ring_nm": 120_000}),
-    );
+    let past_preferences =
+        profile_with(json!({"min_trace_width_nm": 250_000}), json!({"min_via_land_diameter_nm": 550_000, "min_annular_ring_nm": 120_000}));
     let ok_params = json!({"board": board, "fabrication_profile": past_preferences});
     let report = &s.execute(CHECK_DESIGN, &ok_params).unwrap()["design_check"];
     assert_eq!(report["rules"]["min_track_width_nm"], 250_000);
