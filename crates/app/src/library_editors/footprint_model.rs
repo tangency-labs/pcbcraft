@@ -88,7 +88,9 @@ impl PcbApp {
     /// and a compound turn keeps the orientation the chooser previewed. When the chooser's rotation is
     /// still the value derived from the replaced body, its stored angles are kept exactly instead:
     /// the rounded inverse isn't an exact involution for every compound turn, so an unchanged Apply
-    /// would otherwise move one angle by a millidegree.
+    /// would otherwise move one angle by a millidegree. The two are compared with a zero rotation
+    /// and no rotation treated alike, as the chooser's form parses them, so stored angles whose
+    /// inverse displays as zero (such as `(180000, 180000, 180000)`) are kept too.
     ///
     /// Nothing is written until every check passes. Then the edit commits as one `SetFootprintAssets`
     /// action (one footprint history entry) through the shared document edit path at `revision`.
@@ -107,7 +109,7 @@ impl PcbApp {
         let mut assets = item.assets.clone();
         let mut imported_body_models = item.imported_body_models.clone();
         let local = doc.local.is_some();
-        let chosen_rotation = binding.as_ref().and_then(|(_, alignment)| alignment.and_then(|a| a.rotation_mdeg));
+        let chosen_rotation = chooser_rotation(binding.as_ref().and_then(|(_, alignment)| *alignment));
         let record = if let Some((model, alignment)) = binding {
             let key = Key { library: model.library, id: model.id, revision: model.revision, kind: sources::Kind::Model };
             let record = if local {
@@ -119,13 +121,16 @@ impl PcbApp {
         } else {
             None
         };
-        // The stored rotation of the body being replaced, with the chooser value derived from it.
+        // The stored rotation of the body being replaced, kept when the chooser's rotation is still
+        // the one derived from it (`Some(None)` keeps a body without a stored rotation).
         let mut kept_rotation = None;
         if local {
             let (_, derived) = project_binding(&item.draft_footprint()?, self.project_library_inventory()?.as_ref())?;
             if let Some(body) = imported_body_models.pop() {
                 assets.retain(|a| Some(&a.id) != body.asset.as_ref());
-                kept_rotation = body.rotation_mdeg.zip(derived.and_then(|a| a.rotation_mdeg));
+                if chooser_rotation(derived) == chosen_rotation {
+                    kept_rotation = Some(body.rotation_mdeg);
+                }
             }
         }
         default_step::replace(&mut assets, &mut imported_body_models, record.as_ref().map(|(r, a)| (r.as_ref(), *a)))?;
@@ -146,12 +151,13 @@ impl PcbApp {
                     .ok_or("No linked STEP source for this model.")?;
                 body.source_path = Some(source.0);
             }
-            if let Some(r) = &mut body.rotation_mdeg {
-                match kept_rotation {
-                    // An unchanged chooser rotation keeps the stored angles: inverting the rounded
-                    // inverse again can move a compound turn by a millidegree.
-                    Some((stored, derived)) if chosen_rotation == Some(derived) => *r = stored,
-                    _ => {
+            match kept_rotation {
+                // An unchanged chooser rotation keeps the stored angles, even when the form left
+                // a zero rotation out: inverting the rounded inverse again can move a compound
+                // turn by a millidegree, and a dropped field would lose the stored triple.
+                Some(stored) => body.rotation_mdeg = stored,
+                None => {
+                    if let Some(r) = &mut body.rotation_mdeg {
                         let imported = pcbcraft_engine::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z }.inverse();
                         (r.x, r.y, r.z) = (imported.x, imported.y, imported.z);
                     }
@@ -250,6 +256,12 @@ impl PcbApp {
             self.dialog = Dialog::FootprintModel(draft);
         }
     }
+}
+
+/// The rotation an alignment shows in the chooser, with a zero rotation and no rotation alike:
+/// the form's parser leaves a zero rotation out, so both mean "not turned".
+fn chooser_rotation(alignment: Option<Alignment>) -> Option<pcbcraft_engine::library::parts::RotationMdeg> {
+    alignment.and_then(|a| a.rotation_mdeg).filter(|r| *r != pcbcraft_engine::library::parts::RotationMdeg::default())
 }
 
 /// A single-model chooser must never discard additional imported bodies or transforms.
@@ -366,19 +378,23 @@ mod tests {
         fp.imported_body_models[0].clone()
     }
 
-    /// Apply in the chooser with `edit` applied to the alignment it opened with, and return the
+    /// Open the chooser as the GUI does, apply `edit` to its six alignment fields (offset X, Y, Z
+    /// in mm, then rotation X, Y, Z in degrees), parse them as Apply does and apply. Returns the
     /// stored body before and after.
     #[allow(clippy::unwrap_used)]
     fn apply_chooser(
         xyz: &str,
-        edit: impl FnOnce(Option<Alignment>) -> Option<Alignment>,
+        edit: impl FnOnce(&mut [String; 6]),
     ) -> (pcbcraft_engine::board::footprint_assets::BodyModel, pcbcraft_engine::board::footprint_assets::BodyModel) {
         let (mut app, id, model) = local_footprint_with_body(xyz);
         let before = body(&app, id);
-        let fp = app.library_editors.documents[&id].session.snapshot().draft_footprint().unwrap();
-        let (_, opened) = project_binding(&fp, app.project_library_inventory().unwrap().as_ref()).unwrap();
-        let revision = app.library_editors.documents[&id].session.revision();
-        app.assign_footprint_model(id, revision, Some((model, edit(opened)))).unwrap();
+        app.begin_footprint_model(&Context::default(), id, false).unwrap();
+        let crate::Dialog::FootprintModel(draft) = std::mem::take(&mut app.dialog) else { panic!("the chooser did not open") };
+        let mut texts: [String; 6] = std::array::from_fn(|i| draft.fields[i].1.clone());
+        edit(&mut texts);
+        let fields: Vec<(String, String)> = draft.fields.iter().zip(texts).map(|((key, _), text)| (key.clone(), text)).collect();
+        let alignment = parse_alignment(&fields).unwrap();
+        app.assign_footprint_model(id, draft.revision, Some((model, alignment))).unwrap();
         (before, body(&app, id))
     }
 
@@ -387,7 +403,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn unchanged_apply_keeps_a_compound_rotation_exactly() {
-        let (before, after) = apply_chooser("20 30 40", |opened| opened);
+        let (before, after) = apply_chooser("20 30 40", |_| {});
         let stored = before.rotation_mdeg.unwrap();
         let derived = pcbcraft_engine::library::parts::RotationMdeg { x: stored.x, y: stored.y, z: stored.z }.inverse();
         assert_ne!(derived.inverse(), pcbcraft_engine::library::parts::RotationMdeg { x: stored.x, y: stored.y, z: stored.z });
@@ -399,18 +415,32 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn offset_only_apply_keeps_a_compound_rotation_exactly() {
-        let offset = pcbcraft_engine::library::parts::PointNm { x_nm: 1_000_000, y_nm: 0, z_nm: 500_000 };
-        let (before, after) = apply_chooser("20 30 40", |opened| Some(Alignment { offset: Some(offset), ..opened.unwrap() }));
+        let (before, after) = apply_chooser("20 30 40", |texts| (texts[0], texts[2]) = ("1".into(), "0.5".into()));
         assert_eq!(after.rotation_mdeg, before.rotation_mdeg);
-        assert_eq!(after.offset, Some(offset));
+        assert_eq!(after.offset.map(|o| (o.x_nm, o.y_nm, o.z_nm)), Some((1_000_000, 0, 500_000)));
         assert_ne!(after.offset, before.offset);
+    }
+
+    /// Stored angles whose inverse shows as no rotation in the chooser, here a half turn about
+    /// every axis, are kept exactly by an unchanged Apply and by an offset-only edit, although
+    /// the form's parser drops the zero rotation (review of #1818).
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn apply_keeps_stored_angles_that_show_as_no_rotation() {
+        let (before, after) = apply_chooser("180 180 180", |texts| assert_eq!(texts[3..], ["0", "0", "0"].map(String::from)));
+        assert_eq!(before.rotation_mdeg.map(|r| (r.x, r.y, r.z)), Some((180_000, 180_000, 180_000)));
+        assert_eq!(after.rotation_mdeg, before.rotation_mdeg);
+        assert_eq!(after.offset, before.offset);
+        let (before, after) = apply_chooser("180 180 180", |texts| texts[0] = "2".into());
+        assert_eq!(after.rotation_mdeg, before.rotation_mdeg);
+        assert_eq!(after.offset.map(|o| (o.x_nm, o.z_nm)), Some((2_000_000, 250_000)));
     }
 
     /// A body turned about one axis round-trips exactly, unchanged or not.
     #[test]
     #[allow(clippy::unwrap_used)]
     fn single_axis_apply_keeps_its_rotation_exactly() {
-        let (before, after) = apply_chooser("0 0 90", |opened| opened);
+        let (before, after) = apply_chooser("0 0 90", |_| {});
         assert_eq!(after.rotation_mdeg, before.rotation_mdeg);
         assert_eq!(after.offset, before.offset);
     }
@@ -422,7 +452,11 @@ mod tests {
     fn edited_compound_rotation_is_stored_as_its_inverse() {
         use pcbcraft_engine::library::parts::RotationMdeg;
         let chosen = RotationMdeg { x: 10_000, y: 50_000, z: 70_000 };
-        let (before, after) = apply_chooser("20 30 40", |opened| Some(Alignment { rotation_mdeg: Some(chosen), ..opened.unwrap() }));
+        let (before, after) = apply_chooser("20 30 40", |texts| {
+            for (text, value) in texts[3..].iter_mut().zip(["10", "50", "70"]) {
+                *text = value.into();
+            }
+        });
         let stored = after.rotation_mdeg.unwrap();
         assert_eq!(RotationMdeg { x: stored.x, y: stored.y, z: stored.z }, chosen.inverse());
         assert_ne!(after.rotation_mdeg, before.rotation_mdeg);
