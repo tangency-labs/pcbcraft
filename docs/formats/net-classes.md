@@ -11,7 +11,8 @@ and inspects them from schematic and PCB views.
 ## Authored definitions
 
 The catalog has a `format` and a `definitions` array. It uses
-`pcbcraft-net-classes/6` when a class-to-class clearance entry exists.
+`pcbcraft-net-classes/7` for plated drill or slot width overrides, or
+`pcbcraft-net-classes/6` for class-to-class clearances without those overrides.
 Otherwise it uses `pcbcraft-net-classes/2` with [thermal settings](#class-thermal-settings)
 and `pcbcraft-net-classes/1` without them. A definition may also carry
 optional [authored electrical intent](electrical-intent.md), which remains
@@ -39,13 +40,22 @@ calculations in this vocabulary. Empty rule sets are valid classifications.
 | `max_via_diameter_nm` | Routed via outer diameter upper bound | Smallest applicable maximum |
 | `min_via_drill_nm` | Routed via drill lower bound | Largest applicable minimum |
 | `max_via_drill_nm` | Routed via drill upper bound | Smallest applicable maximum |
+| `min_plated_drill_nm` | Plated circular pad drill lower bound; zero disables this minimum | Largest applicable minimum |
+| `max_plated_drill_nm` | Plated circular pad drill upper bound | Smallest applicable maximum |
+| `min_plated_slot_width_nm` | Plated slot finished width lower bound; zero disables this minimum | Largest applicable minimum |
+| `max_plated_slot_width_nm` | Plated slot finished width upper bound | Smallest applicable maximum |
 | `preferred_track_width_nm` | Upcoming routed track size, not existing copper | Class preference, otherwise addressed board preference, otherwise built-in |
 | `preferred_via_diameter_nm` | Upcoming routed via outer diameter | Same preference precedence |
 | `preferred_via_drill_nm` | Upcoming routed via drill diameter | Same preference precedence |
 
 Per-property ranges match `board::rules::Values` and command discovery: track
 widths cannot exceed 10 mm, via outer diameters range from 0.050001 to 10 mm,
-and via drills range from 0.05 to 9.999999 mm. Preferred track width has the
+via drills range from 0.05 to 9.999999 mm, plated pad drills and plated slot
+widths range from 0 to 100 mm for minimums and 1 nm to 100 mm for maximums.
+Non-plated hole drill limits (`min_non_plated_drill_nm` and
+`max_non_plated_drill_nm`) and non-plated slot width limits
+(`min_non_plated_slot_width_nm` and `max_non_plated_slot_width_nm`) are
+board-level rules only because non-plated openings belong to no electrical net. Preferred track width has the
 existing supported geometry minimum, 0.01 mm. Clearance, edge clearance and
 annular ring permit zero through the supported coordinate range. Limits describe
 supported representation, not fabrication qualification. Class validation refuses
@@ -169,8 +179,9 @@ An entry must name a different existing class with a clearance in the
 `net_classes.update` replaces it when given and keeps the current entries when it
 is omitted, and `{}` clears them. `net_classes.remove` refuses a class that
 another class's entry names, even with `rebind`, and lists those classes; change
-or clear those entries first. Routing, clearance queries, DRC and fills do not
-apply class-to-class entries yet; they still use each object's own clearance.
+or clear those entries first. Routing, clearance queries, DRC and zone refill apply the same symmetric minimum
+for copper spacing. A stricter board, pad or zone clearance still wins. Refill
+zones after changing or removing an entry to see the updated copper.
 
 ## Shared commands
 
@@ -178,7 +189,7 @@ apply class-to-class entries yet; they still use each object's own clearance.
 | --- | --- |
 | `net_classes.create` | `expected_revision`, `name`, sparse `rules`, optional `clearance_to` and `thermal`; allocates one stable ID at definition revision 1 |
 | `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`, optional complete replacements `clearance_to` and `thermal`; omitting either keeps its settings and `{}` clears them; retains ID, increments definition revision on actual changes |
-| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, or by a [design rule](../pcb/design-rules.md) scope, even with `rebind`. |
+| `net_classes.remove` | `expected_revision`, `class`, optional `rebind` and `dry_run`; a preview lists net assignments without editing. Real removal refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, or by a [design rule](../pcb/design-rules.md) scope, even with `rebind`. |
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 
@@ -191,9 +202,16 @@ Normal project inspection includes a nonempty `net_classes` catalog. Commands
 accept unique class IDs within the 256-class limit; the native resolver also
 deduplicates repeated IDs. Edit failures, stale revisions, exhausted definition
 revisions and no-op updates preserve the current snapshot/history. Undo/Redo
-restore exact IDs and definition revisions. Read-only commands need no revision
-guard. All commands are available through headless and live MCP, with the live
-editor's ordinary modal/file-operation refusal policy.
+restore exact IDs and definition revisions. The `inspect` and `resolve` queries
+need no revision guard. A removal preview is the exception: `dry_run: true` still
+requires the current `expected_revision`, an existing source and, if supplied, a
+different existing replacement. It returns `references` and the unchanged
+`revision`, including with MCP `inspect: false`, preserving the snapshot and
+both history stacks. This is a reference query, not a
+simulation of final edit validation. All commands are available through headless
+and live MCP, with the live editor's ordinary modal/file-operation refusal policy.
+See [removal and assignment semantics](net-class-assignments.md) for the typed
+refusal payload.
 
 For example, after inspecting the current revision:
 
@@ -213,7 +231,7 @@ electrical intent.
 Board-owned bindings use the [current instance format](native-project-storage.md#board-instance-records).
 The nonempty `net_classes` record is stored in `project.json`, with definitions
 sorted by UUID and one definition per line. Its format is `pcbcraft-net-classes/6`
-when at least one class has a `clearance_to` entry, with or without thermal settings.
+when at least one class has a `clearance_to` entry and none has a drill or slot override.
 Readers that know only formats 1 or 2 refuse format 6 rather than drop the entries,
 and a catalog whose format does not match its entries is refused.
 The catalog extends the existing folder/occurrence vocabulary
@@ -223,21 +241,25 @@ Older project headers reject class records; formats 20/21 reject missing, null,
 empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
-Thermal settings are versioned by the project header and the catalog's own. While at
-least one class has them, the project is written as `pcbcraft-project/75`;
-otherwise the project keeps its earlier header. Without class-to-class entries,
-the catalog uses `pcbcraft-net-classes/2` with thermal settings and
-`pcbcraft-net-classes/1` without them. Format 2 requires a class with thermal settings and format 1 refuses them,
-so each catalog has one encoding. Project/75 likewise requires the settings and other
-project formats refuse them. An older build reports that the project was saved by a
-newer version.
+A plated drill or slot width override on any class selects `pcbcraft-project/84` (`/85` while a
+project without a board has [matching groups](matching-groups.md#groups-before-there-is-a-board))
+and `pcbcraft-net-classes/7`, even in a schematic-only project. Project format 84 and catalog format 7 require
+at least one such override, and earlier versions reject these properties. Under
+`pcbcraft-project/84`, projects that own review comments carry `"comments": true`.
+Decoupling, voltage rating rules, ERC waivers and custom placement columns are optional in format 84.
+Removing the last override restores the formats required by the remaining data.
+
+Thermal settings require at least `pcbcraft-project/75` and `pcbcraft-net-classes/2`.
+Catalog formats 6 and 7 can also carry them. Without class-to-class clearances,
+drill or slot overrides, the catalog uses format 2 for thermal settings and format 1
+otherwise. An older build reports that the project was saved by a newer version.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores
 the earlier snapshot. Untouched projects without classes retain their existing
-encoding. Removing the last class omits the catalog and selects the format needed
-by the remaining data. Canonical folder and `.pc` archive reopen/save preserve
-IDs, revisions and bytes.
+encoding. Removing the last class omits the catalog and selects the format
+needed by the remaining data.
+Canonical folder and `.pc` archive reopen/save preserve IDs, revisions and bytes.
 
 #301's [assignment contract](net-class-assignments.md) defines removal protection,
 origins and topology reconciliation. #302's [routing, query and DRC consumers](net-class-consumers.md)

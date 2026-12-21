@@ -11,6 +11,7 @@ use crate::{
     board::{setup::LayerPurpose, view::BoardView},
     schematic::{MAX_CENTER_NM, Point},
 };
+pub(super) use fillets::check_resized;
 use pcbcraft_geometry::substrate::{BoardPoint, OutlinePath, outline_contours};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

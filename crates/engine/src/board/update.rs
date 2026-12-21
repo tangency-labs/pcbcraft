@@ -138,7 +138,7 @@ impl Package {
     }
 
     /// Preserve a physical or legacy placement's exact logical pad correspondence.
-    fn from_footprint(footprint: &Footprint) -> Self {
+    pub(super) fn from_footprint(footprint: &Footprint) -> Self {
         let mapping = footprint.mapping.clone().unwrap_or_else(|| {
             BTreeMap::from([("1".into(), footprint.pin_1_pad.to_string().into()), ("2".into(), (3 - footprint.pin_1_pad).to_string().into())])
         });

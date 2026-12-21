@@ -48,6 +48,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             "footprint-v23.schema.json",
             "footprint-v24.schema.json",
             "footprint-v25.schema.json",
+            "footprint-v26.schema.json",
             f"footprint-placement-v{placement_version}.schema.json",
             "library-common-v1.schema.json",
         )
@@ -75,7 +76,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             if validator is legacy and isinstance(value, dict) and isinstance(value.get("format"), str):
                 validator = by_format.get(value["format"], legacy)
             validator.validate(value)
-            if isinstance(value, dict) and value.get("format") in ("pcbcraft-footprint/14", "pcbcraft-footprint/15", "pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23", "pcbcraft-footprint/24", "pcbcraft-footprint/25"):
+            if isinstance(value, dict) and value.get("format") in ("pcbcraft-footprint/14", "pcbcraft-footprint/15", "pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23", "pcbcraft-footprint/24", "pcbcraft-footprint/25", "pcbcraft-footprint/26"):
                 validate_candidate(value)
         except (OSError, ValueError, ValidationError) as error:
             raise ValueError(f"{path}: {error}") from error
@@ -95,7 +96,7 @@ def unique_ids(document: dict, field: str) -> dict:
 
 
 def validate_candidate(document: dict) -> None:
-    """Check cross-references and dimensional relationships in a format-14, format-15, format-21, format-22, format-23, format-24 or format-25 definition."""
+    """Check cross-references and dimensional relationships in a format-14, format-15, format-21, format-22, format-23, format-24, format-25 or format-26 definition."""
     layers = unique_ids(document, "user_layers")
     fields = unique_ids(document, "fields")
     assets = unique_ids(document, "assets")

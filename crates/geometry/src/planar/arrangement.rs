@@ -22,8 +22,10 @@ const SUPPORT_MM: f64 = JOIN_MM;
 /// Most input boundary loops one arrangement accepts. Result loops are not capped by this:
 /// they are already bounded by [`MAX_SEGMENTS`] result pieces and by the [`MAX_WORK`] budget
 /// that hole ownership spends, so a result with many small islands stays analytic (#873).
-const MAX_LOOPS: usize = 1_024;
-const MAX_SEGMENTS: usize = 8_192;
+/// A filled plane has one loop per via or pad clearance. [`MAX_WORK`] bounds the time, so these two
+/// only bound memory: a plane above them falls back to the general kernel, which is far slower.
+const MAX_LOOPS: usize = 4_096;
+const MAX_SEGMENTS: usize = 16_384;
 // Allow one maximal loop pair for intersection and another equivalent budget for
 // classification and hole ownership. Keep the total bounded across all pairs.
 pub(super) const MAX_WORK: usize = 2 * bulge::MAX_LOOP_SEGMENTS * bulge::MAX_LOOP_SEGMENTS;
@@ -1096,8 +1098,8 @@ mod tests {
         assert_eq!(cut.contains([0, 0]).unwrap(), Some(false));
     }
 
-    /// A grid of 33 by 33 crossing strips leaves 1,024 enclosed islands, so the result has more
-    /// loops than the input limit. Few inputs and pieces must still resolve here, instead of
+    /// A grid of 33 by 33 crossing strips leaves 1,024 enclosed islands from 67 inputs. Few inputs
+    /// and pieces must resolve here, instead of
     /// falling back to the general kernel, which took about 100 times longer on a zone fill (#873).
     #[test]
     fn many_result_loops_stay_in_one_arrangement() {
@@ -1115,7 +1117,6 @@ mod tests {
         let (length, width) = ((span + 2 * PITCH) as f64, (2 * HALF) as f64);
         let strip_area = 2.0 * K as f64 * width * length - (K * K) as f64 * width * width;
         let islands = ((K - 1) * (K - 1)) as usize;
-        assert!(islands + 2 > MAX_LOOPS);
 
         let cut = difference_many(&stock, &strips).expect("1,026 result loops from 67 inputs fit the piece and work budgets");
         assert_eq!(cut.region_count(), islands + 1);
@@ -1128,5 +1129,22 @@ mod tests {
         assert_eq!(united.region_count(), 1);
         assert_eq!(united.regions[0].holes.len(), islands);
         assert!((united.area().unwrap().value_nm2 - strip_area).abs() < 100.0);
+    }
+
+    /// A plane with a clearance around each of 1,500 vias takes more input loops than the former
+    /// limit of 1,024. It must not fall back to the general kernel, about 35 times slower (#873).
+    #[test]
+    fn a_plane_with_more_than_a_thousand_clearances_stays_in_one_arrangement() {
+        const PITCH: i64 = 1_000_000;
+        const DIAMETER: i64 = 800_000;
+        let stock = rectangle(-PITCH, -PITCH, 50 * PITCH, 30 * PITCH);
+        let vias: Vec<_> = (0..1_500).map(|i| Regions::circle([i % 50 * PITCH, i / 50 * PITCH], DIAMETER).unwrap()).collect();
+        let cut = difference_many(&stock, &vias).expect("1,501 input loops fit the limits and the work budget");
+        assert_eq!(cut.region_count(), 1);
+        assert_eq!(cut.regions[0].holes.len(), vias.len());
+        let expected = stock.area().unwrap().value_nm2 - vias.len() as f64 * std::f64::consts::PI * (DIAMETER * DIAMETER) as f64 / 4.0;
+        assert!((cut.area().unwrap().value_nm2 / expected - 1.0).abs() < 1e-6);
+        assert_eq!(cut.contains([0, 0]).unwrap(), Some(false));
+        assert_eq!(cut.contains([PITCH / 2, PITCH / 2]).unwrap(), Some(true));
     }
 }

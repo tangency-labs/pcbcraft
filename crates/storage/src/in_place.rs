@@ -285,6 +285,15 @@ fn open_folder(root: &Path) -> Result<(Arc<Project>, Baseline), String> {
     Ok((snapshot, baseline))
 }
 
+/// Replace the archive at `path` with `bytes` as an in-place Save does, for a caller that wrote
+/// the new archive itself, such as a merge. The archive must still hold exactly `expected`: under
+/// its writer lock the new file is staged beside it with the old file's permissions, the archive
+/// is compared again, and the new file is renamed over it. A held lock, a changed or missing
+/// archive or a failed write is an error and leaves the old archive in place.
+pub fn replace_archive(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<(), String> {
+    publish(path, Some(expected), bytes, false, &mut |_| Ok(())).map(|_| ())
+}
+
 /// Publish `snapshot` at a new `path`, which must not hold a project yet: a `.pc` archive for
 /// [`Encoding::Zip`], else a project folder. Documents unchanged since `previous` (a snapshot
 /// and the baseline it was read or saved with) keep their exact bytes. A `deflated` archive is

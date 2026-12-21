@@ -36,6 +36,90 @@ fn pad_contours_test_contact_with_round_track_ends() {
     }
 }
 
+/// At the comparison target size, coincident X ranges should not produce a quadratic
+/// candidate set when rows are separated in Y. Adjacent segments touch exactly at their radii.
+#[test]
+fn indexed_compare_visits_only_sparse_neighbors() {
+    // Exercise the contact kernel directly, without timing the fixture's construction.
+    let count = 65_536;
+    let tracks: Vec<_> = (0..count)
+        .map(|i| {
+            let x = (i % 2) as i64 * 110_000;
+            let y = (i / 2) as i64 * 100_000;
+            Track {
+                id: Uuid::from_u128(i as u128 + 1),
+                layer: Uuid::from_u128(1),
+                locked: false,
+                width_nm: 10_000,
+                start: Point { x_nm: x, y_nm: y },
+                end: Point { x_nm: x + 100_000, y_nm: y },
+            }
+        })
+        .collect();
+    for size in [1_024, 8_192, count] {
+        let start = std::time::Instant::now();
+        let (members, candidates) = comparison_islands(&[], &tracks[..size], &[], &DirectPadTies::default());
+        eprintln!("{size} straight segments: {candidates} candidate pairs in {:?}", start.elapsed());
+        assert_eq!(candidates, size / 2);
+        assert_eq!(members.len(), size / 2);
+        assert!(members.iter().enumerate().all(|(i, nodes)| nodes == &[2 * i, 2 * i + 1]));
+    }
+}
+
+/// A board authored through route commands at the native limit has one candidate per
+/// adjacent segment pair, not one visit per possible pair of segments on the board.
+#[test]
+fn indexed_compare_is_sparse_at_native_track_limit() {
+    let mut session = routed_fixture();
+    let front = copper_layers(&session)[0];
+    let mut count = 0;
+    let mut rows = 0;
+    while count < MAX_TRACKS {
+        let segments = (MAX_TRACKS - count).min(MAX_PATH_POINTS - 1);
+        let points: Vec<_> = (0..=segments).map(|x| Point { x_nm: x as i64 * 1_000_000, y_nm: -30_000_000 - rows as i64 * 1_000_000 }).collect();
+        route(&mut session, front, &points).unwrap();
+        count += segments;
+        rows += 1;
+    }
+    let board = view(&session);
+    assert_eq!(board.tracks().len(), MAX_TRACKS);
+    let (members, candidates) = comparison_islands(&[], board.tracks(), board.vias(), &DirectPadTies::default());
+    assert_eq!(candidates, MAX_TRACKS - rows);
+    assert_eq!(members.len(), rows);
+}
+
+/// Use the existing exhaustive connectivity result as an oracle for mixed copper, including
+/// direct same-layer pad contact, a different-layer pad, and a through via.
+#[test]
+fn indexed_compare_matches_mixed_copper_contact_oracle() {
+    let mut session = routed_fixture();
+    let [front, back] = copper_layers(&session).try_into().unwrap();
+    let a = Point { x_nm: 10_000_000, y_nm: -30_000_000 };
+    let b = Point { x_nm: 15_000_000, ..a };
+    let c = Point { x_nm: 20_000_000, ..a };
+    route(&mut session, front, &[a, b]).unwrap();
+    route(&mut session, back, &[b, c]).unwrap();
+    session.apply(ADD_VIA, &json!({"at":b,"expected_revision":session.revision()})).unwrap();
+    let board = view(&session);
+    let mut lands = lands(board);
+    lands[0].layers = vec![front];
+    let original = lands[0].clone();
+    for (id, layers) in [("same-layer", vec![front]), ("other-layer", vec![back])] {
+        let mut copy = original.clone();
+        copy.key.0 = id.into();
+        copy.layers = layers;
+        lands.push(copy);
+    }
+    let tracks = board.tracks();
+    let vias = board.vias();
+    let (_, expected) = build_islands(CopperItems { lands: &lands, tracks, vias, arcs: &[] }, Some(&DirectPadTies::default())).unwrap();
+    let (actual, _) = comparison_islands(&lands, tracks, vias, &DirectPadTies::default());
+    assert_eq!(actual, expected);
+    assert!(actual.iter().any(|nodes| nodes.contains(&0) && nodes.contains(&(lands.len() - 2))));
+    assert!(actual.contains(&vec![lands.len() - 1]));
+    assert!(actual.contains(&vec![lands.len(), lands.len() + 1, lands.len() + 2]));
+}
+
 /// Three placed 0402 resistors whose first terminals share the accepted net ACCEPTED and whose
 /// last two share a second net, on a two-layer board with an accepted baseline. Built through
 /// the shared production commands.
