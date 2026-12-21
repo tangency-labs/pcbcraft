@@ -3,6 +3,7 @@ mod compare;
 mod deletion;
 mod export;
 mod fetch_part;
+use fetch_part::ReviewedRecord;
 pub use fetch_part::{PartFetch, PartPreview};
 pub mod inventory;
 pub mod lifecycle;
@@ -1323,9 +1324,9 @@ pub struct Catalog {
     field_conflicts: BTreeSet<String>,
     /// Read-only resolution is cached by exact identity and invalidated on every catalog mutation.
     resolved_parts: BTreeMap<Key, OnceLock<Result<ResolvedPart, String>>>,
-    /// Parts accepted via explicit Git fetch whose full closure (symbol category and all package
-    /// models) must remain intact until removed.
-    fetched_parts: BTreeSet<Key>,
+    /// Parts accepted via explicit Git fetch with the exact reviewed dependency closure
+    /// (winning source ID, Git provenance, file path, and item digest for every record).
+    fetched_parts: BTreeMap<Key, BTreeMap<Key, ReviewedRecord>>,
     disabled_builtin: BTreeSet<String>,
     manufacturer_index: BTreeMap<Reference, Vec<Reference>>,
     inspection: OnceLock<Value>,
@@ -1458,7 +1459,7 @@ impl Catalog {
         let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
         let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
         let resolved = self.validate_part(part)?;
-        if self.fetched_parts.contains(&key) {
+        if let Some(reviewed) = self.fetched_parts.get(&key) {
             if let Some(binding) = resolved.symbol.as_ref().and_then(|symbol| symbol.category.as_ref()) {
                 let category = self.category(&binding.definition)?;
                 binding.validate_category(&category)?;
@@ -1466,6 +1467,27 @@ impl Catalog {
             for package in resolved.definition.packages.values() {
                 if let Some(model) = package.model.as_ref().and_then(|m| m.definition()) {
                     self.exact(model, Kind::Model)?.model().ok_or("Expected a model record.")?;
+                }
+            }
+            for (dep_key, expected) in reviewed {
+                if self.conflicts.contains(dep_key) {
+                    return Err(format!("Conflicting {}.", dep_key.describe()));
+                }
+                let Some((source_id, index)) = self.index.get(dep_key) else {
+                    return Err(self.unavailable_reason(dep_key));
+                };
+                let source = &self.sources[source_id];
+                let item = &source.items[*index];
+                if source_id != &expected.source_id
+                    || source.git.as_ref() != Some(&expected.git)
+                    || item.file != expected.file
+                    || item.digest != expected.digest
+                {
+                    return Err(format!(
+                        "Fetched dependency {} changed or no longer comes from reviewed Git source {}; fetch the part again.",
+                        dep_key.describe(),
+                        expected.source_id
+                    ));
                 }
             }
         }
@@ -2000,7 +2022,14 @@ impl Catalog {
         self.changed_assertions.remove(id);
         self.seen_assertions.remove(id);
         self.unavailable.remove(id);
-        self.fetched_parts.retain(|key| self.sources.values().any(|s| s.git.is_some() && s.items.iter().any(|item| &item.key == key)));
+        self.fetched_parts.retain(|key, reviewed| {
+            reviewed.get(key).is_some_and(|expected| {
+                self.sources.get(&expected.source_id).is_some_and(|source| {
+                    source.git.as_ref() == Some(&expected.git)
+                        && source.items.iter().any(|item| &item.key == key && item.file == expected.file && item.digest == expected.digest)
+                })
+            })
+        });
         self.rebuild_conflicts();
         self.generation = self.generation.wrapping_add(1);
         Ok(())

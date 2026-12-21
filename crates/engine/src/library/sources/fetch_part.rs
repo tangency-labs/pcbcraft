@@ -1,6 +1,15 @@
 //! A host fetch stages immutable Git sources off-thread. Only the catalog can be committed.
 use super::*;
 
+/// Exact reviewed dependency identity captured when accepting a Git part fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReviewedRecord {
+    pub(super) source_id: String,
+    pub(super) git: GitOrigin,
+    pub(super) file: String,
+    pub(super) digest: sha2::digest::Output<Sha256>,
+}
+
 /// Catalog ownership captured before the first host read.
 #[derive(Debug)]
 pub struct PartFetch(Arc<Catalog>);
@@ -26,9 +35,9 @@ impl Session {
         if !Arc::ptr_eq(&self.libraries, &preview.base) {
             return Err("Library sources changed; fetch the part again".into());
         }
-        preview.records(part)?;
+        let (closure, _) = preview.closure(part)?;
         let catalog = Arc::make_mut(&mut preview.candidate);
-        catalog.fetched_parts.insert(part.clone());
+        catalog.fetched_parts.insert(part.clone(), closure);
         catalog.resolved_parts.insert(part.clone(), OnceLock::new());
         self.libraries = preview.candidate;
         Ok(())
@@ -61,9 +70,17 @@ impl PartFetch {
             }
         }
         self.0.check_git_consumers("", &candidate).map_err(|e| e.to_string())?;
+        let saved_fetched = std::mem::take(&mut Arc::make_mut(&mut candidate).fetched_parts);
         for id in providers.keys() {
             candidate.validate_git(&candidate.sources[id]).map_err(|e| format!("{id}: {e}"))?;
         }
+        let catalog = Arc::make_mut(&mut candidate);
+        for key in saved_fetched.keys() {
+            if let Some(slot) = catalog.resolved_parts.get_mut(key) {
+                *slot = OnceLock::new();
+            }
+        }
+        catalog.fetched_parts = saved_fetched;
         if parts.is_empty() {
             return Err("Choose a connection containing a native part".into());
         }
@@ -80,11 +97,15 @@ impl PartPreview {
     /// Match exact native addresses, never descriptive links. The winning source must
     /// also be the one placement will use for provenance, even for identical copies.
     pub fn records(&self, part: &Key) -> Result<Vec<String>, String> {
+        Ok(self.closure(part)?.1)
+    }
+
+    fn closure(&self, part: &Key) -> Result<(BTreeMap<Key, ReviewedRecord>, Vec<String>), String> {
         if self.parts.binary_search(part).is_err() {
             return Err(format!("Not a fetched part: {}", part.describe()));
         }
         let definition = self.candidate.item(part)?.part().ok_or("Expected a part")?;
-        let resolved = self.candidate.resolve_part(&definition.reference())?;
+        let resolved = self.candidate.validate_part(definition.clone())?;
         let mut keys = BTreeSet::from([part.clone()]);
         let mut add = |kind, r: &Reference| {
             keys.insert(Key { library: r.library.clone(), kind, id: r.id.clone(), revision: r.revision });
@@ -106,6 +127,7 @@ impl PartPreview {
                 add(Kind::Model, model);
             }
         }
+        let mut reviewed = BTreeMap::new();
         let mut rows = Vec::new();
         for key in keys {
             let item = self.candidate.item(&key)?;
@@ -118,11 +140,12 @@ impl PartPreview {
                 return Err(format!("Select the connection for {name} (catalog source {id})"));
             }
             let git = self.candidate.sources[id].git.as_ref().ok_or("Expected Git provenance")?;
+            reviewed.insert(key, ReviewedRecord { source_id: id.clone(), git: git.clone(), file: item.file.clone(), digest: item.digest });
             rows.push(format!("{name} · {id} @ {} · {} · {:x}", git.commit, item.file, item.digest));
         }
         for (id, package) in &resolved.definition.packages {
             rows.push(format!("Package {id}: {}/{} r{}", package.footprint.library, package.footprint.id, package.footprint.revision));
         }
-        Ok(rows)
+        Ok((reviewed, rows))
     }
 }

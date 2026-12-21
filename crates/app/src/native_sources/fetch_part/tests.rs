@@ -233,7 +233,7 @@ fn symbol_category_needs_its_own_selected_provider() {
     let category = resistor.replace("resistor", "drawing");
     let drawing = pcbcraft_engine::library::parts::Category::read(&category).unwrap();
     let resistor = pcbcraft_engine::library::parts::Category::read(resistor).unwrap();
-    for (id, path, text) in [("symbols", "symbols/resistor.json", symbol.to_string()), ("categories", "categories/drawing.json", category)] {
+    for (id, path, text) in [("symbols", "symbols/resistor.json", symbol.to_string()), ("categories", "categories/drawing.json", category.clone())] {
         let repo = root.join(id);
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "--quiet", "--template="], "");
@@ -277,6 +277,28 @@ fn symbol_category_needs_its_own_selected_provider() {
     assert!(place_err.contains("drawing"), "{place_err}");
     assert_eq!(session.revision(), before_rev);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_saved);
+    let mut replacement: serde_json::Value = serde_json::from_str(&category).unwrap();
+    replacement["name"] = json!("Replaced drawing");
+    let replacement_source = NativeSource::load(&std::collections::BTreeMap::from([
+        ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").into()),
+        ("categories/drawing.json".into(), replacement.to_string()),
+    ]))
+    .unwrap();
+    session.install_library_source("replacement", Arc::new(replacement_source)).unwrap();
+    let replace_resolve_err = session.execute("library.resolve_part", &params).unwrap_err().to_string();
+    assert!(replace_resolve_err.contains("drawing"), "{replace_resolve_err}");
+    let replace_place_err = session
+        .apply(
+            "schematic.place_part",
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                "definition_digest":resolved["digest"],"x_nm":0,"y_nm":0,"expected_revision":before_rev}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(replace_place_err.contains("drawing"), "{replace_place_err}");
+    assert_eq!(session.revision(), before_rev);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_saved);
+    session.execute("library.remove_source", &json!({"source":"replacement"})).unwrap();
     run_fetch(manager, session, false);
     manager.accept_part(session).unwrap();
     let mut h = place_resistor(app);
