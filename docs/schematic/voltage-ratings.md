@@ -4,6 +4,31 @@ The electrical rules check can compare the voltage rating of parts with the
 [working voltages](../formats/electrical-intent.md) declared on their nets. It
 compares entered values and does not simulate the circuit.
 
+## Capacitor polarity
+
+A 25 V electrolytic or tantalum capacitor on a 12 V rail can be within its
+rating and still be backwards. Declare the working voltages of the nets as
+**DC** against Earth or a common reference net. Run **Analyze → ERC**. If + is
+on GND (0 V) and − on VCC (12 V), use **Show** to locate the reversed part,
+swap its connections and run again. Equal potentials are not reversed.
+Negative rails retain their sign: −12 V is lower than −2 V. The displayed
+voltages use the first shared reference, which can itself be floating.
+
+The bundled `basic-components/capacitor-polarized` revision 1 defines + on
+terminal 1 and − on 2. For a custom two-terminal symbol open **Capacitor
+polarity** in the generic part draft, choose the terminal pair by ID, review
+the draft and publish it. **Undo** reverses the draft choice in one step.
+Choose **Polarized, roles unknown** if necessary. See the
+[part record](../libraries/part-schema.md#capacitor-polarity) for automation.
+Without either declaration ERC skips the part; names and package markings
+do not establish polarity.
+
+Polarity needs no rating or category rule. Missing roles, disconnected pins,
+unclear or circular declarations, peak AC in place of a DC step, and rails
+without a common reference are reported as **not checked**, not as passes.
+The check does not simulate ripple or transients. A polarity waiver does not
+waive overvoltage, or vice versa.
+
 ## Rating rules
 
 A project has one rule per part category. The rule names the category field that

@@ -14,7 +14,7 @@ fn at(x_nm: i64, y_nm: i64) -> Point {
 
 /// A plot or drill layer with no tool table.
 fn layer(role: LayerRole, copper: Option<u8>, marks: Vec<Mark>, pads: Vec<PadMarks>) -> Layer {
-    Layer { name: String::new(), role, copper, marks, tools: Vec::new(), pads }
+    Layer { name: String::new(), role, copper, drilled: None, marks, tools: Vec::new(), pads }
 }
 
 /// A square board profile from the origin, drawn as four strokes.
@@ -25,7 +25,7 @@ fn profile(side: i64) -> Layer {
 }
 
 fn package(layers: Vec<Layer>) -> Package {
-    Package { generator_version: String::new(), selected_outputs: false, layers, findings: Vec::new(), bounds: None }
+    Package { generator_version: String::new(), selected_outputs: false, origin_record: None, layers, findings: Vec::new(), bounds: None }
 }
 
 fn pad(reference: &str, pin: &str, marks: std::ops::Range<usize>) -> PadMarks {
@@ -215,4 +215,25 @@ fn a_column_of_profile_loops_past_the_budget_gives_no_answer() {
     assert_eq!(loops_meet(&column, 1_000_000), Some(false));
     let crossing = [closed_square(0, 0, 10 * MM), closed_square(5 * MM, 5 * MM, 10 * MM)];
     assert_eq!(loops_meet(&crossing, 1_000), Some(true));
+}
+
+/// A blind via's drill joins only the copper layers its file names. Over a pad on Top and a pad of
+/// another net on Bottom, a through drill is a short and a blind drill from Top to Inner 1 is not.
+#[test]
+fn a_blind_drill_joins_only_the_layers_it_reaches() {
+    let nets = expected(&[("A", &[("R1", "1")]), ("B", &[("R2", "1")])]);
+    let side = |role, copper, reference| {
+        let marks = vec![square(at(10 * MM, 10 * MM), 2 * MM)];
+        layer(role, Some(copper), marks, vec![pad(reference, "1", 0..1)])
+    };
+    let board = |drilled| {
+        let mut drill = layer(LayerRole::PlatedDrill, None, vec![Mark::Stroke { ends: [at(10 * MM, 10 * MM); 2], diameter_nm: 300_000 }], Vec::new());
+        drill.drilled = drilled;
+        package(vec![profile(20 * MM), side(LayerRole::TopCopper, 1, "R1"), side(LayerRole::BottomCopper, 4, "R2"), drill])
+    };
+    let through = compare(&nets, &extract(&board(None)).unwrap());
+    assert_eq!(through.verdict, Verdict::Mismatch, "{through:#?}");
+    assert!(!through.shorts.is_empty(), "{through:#?}");
+    let blind = compare(&nets, &extract(&board(Some([1, 2]))).unwrap());
+    assert_eq!(blind.verdict, Verdict::Match, "{blind:#?}");
 }
