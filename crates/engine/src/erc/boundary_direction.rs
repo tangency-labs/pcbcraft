@@ -15,6 +15,7 @@
 //! table produces one finding with that severity for the pin; an `ok` cell produces nothing.
 //! The rule reads the table it is given, so changing a cell changes the result.
 
+use super::waivers::{self, Screen};
 use crate::{
     PartInstance, Project, SheetTarget,
     erc::conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind},
@@ -413,9 +414,57 @@ pub fn check(project: &Project, revision: u64) -> Report {
     check_with(project, revision, &ConflictTable::defaults())
 }
 
+/// The same check with the default table, leaving out the findings `screen` covers.
+pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
+    screen_with(project, revision, &ConflictTable::defaults(), screen)
+}
+
 /// Evaluate boundary directions on `project` with `table`. Read-only; two runs with one table
 /// on one revision produce identical findings in identical order.
 pub fn check_with(project: &Project, revision: u64, table: &ConflictTable) -> Report {
+    screen_with(project, revision, table, &mut Screen::default())
+}
+
+fn finding_key(pair: &BoundaryPair, side: Side, pin: NetPin<'_>) -> String {
+    format!("{BOUNDARY_DIRECTION_CONFLICT}/{}/label-{}/{}/{}/{}", pair.child.sheet.id(), pair.label, side.as_str(), pin.placed.part.id(), pin.number)
+}
+
+fn make_finding(
+    pair: &BoundaryPair,
+    side: Side,
+    side_kind: ConnectionKind,
+    boundary_at: &Appearance,
+    pin: NetPin<'_>,
+    severity: &'static str,
+    key: String,
+) -> Finding {
+    let position = pin
+        .placed
+        .symbol
+        .unit_definition()
+        .pin_index(pin.terminal.number())
+        .and_then(|idx| pin.placed.symbol.pins().get(idx).copied())
+        .unwrap_or(pin.placed.symbol.position);
+    Finding {
+        key,
+        rule: BOUNDARY_DIRECTION_CONFLICT,
+        severity,
+        name: pair.name.clone(),
+        direction: pair.direction,
+        path: pair.path.to_string(),
+        side,
+        cell: ConflictPair::new(pin.pin_kind, side_kind).key(),
+        interface_kind: side_kind,
+        part: pin.placed.part.id(),
+        reference: pin.placed.part.reference().to_owned(),
+        terminal: pin.number.to_owned(),
+        pin_kind: pin.pin_kind,
+        boundary: boundary_at.clone(),
+        pin: Appearance { sheet: pin.placed.sheet, at: position },
+    }
+}
+
+fn screen_with(project: &Project, revision: u64, table: &ConflictTable, screen: &mut Screen) -> Report {
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, total_errors: 0, truncated: false };
     let pairs = boundaries(project);
     if pairs.is_empty() {
@@ -531,47 +580,98 @@ pub fn check_with(project: &Project, revision: u64, table: &ConflictTable) -> Re
                 continue;
             }
             let ranges = forest.side_ranges(boundary_idx, start_vertex);
-            let mut side_conflicts = 0usize;
-            for (k, &pin_type) in ConnectionKind::PIN_TYPES.iter().enumerate() {
-                let severity = table.get(ConnectionKind::Pin(pin_type), side_kind);
-                if severity != ConflictSeverity::Ok {
-                    let count = ranges.count(&prefix, k);
-                    side_conflicts += count;
-                    if severity == ConflictSeverity::Error {
-                        report.total_errors += count;
+            let need = MAX_FINDINGS.saturating_sub(report.findings.len());
+            let mut selected: BinaryHeap<NetPin<'_>>;
+            if !screen.watches() {
+                let mut side_conflicts = 0usize;
+                for (k, &pin_type) in ConnectionKind::PIN_TYPES.iter().enumerate() {
+                    let severity = table.get(ConnectionKind::Pin(pin_type), side_kind);
+                    if severity != ConflictSeverity::Ok {
+                        let count = ranges.count(&prefix, k);
+                        side_conflicts += count;
+                        if severity == ConflictSeverity::Error {
+                            report.total_errors += count;
+                        }
                     }
                 }
-            }
-            report.total_findings += side_conflicts;
-            if side_conflicts == 0 || report.findings.len() >= MAX_FINDINGS {
-                continue;
-            }
-
-            let need = MAX_FINDINGS - report.findings.len();
-            let mut selected: BinaryHeap<NetPin<'_>> = BinaryHeap::with_capacity(need.min(side_conflicts));
-            for (k, &pin_type) in ConnectionKind::PIN_TYPES.iter().enumerate() {
-                if table.get(ConnectionKind::Pin(pin_type), side_kind) == ConflictSeverity::Ok {
+                report.total_findings += side_conflicts;
+                if side_conflicts == 0 || need == 0 {
                     continue;
                 }
-                ranges.for_each(|lo, hi| {
-                    let positions = &nonempty_pos[k];
-                    let start = positions.partition_point(|&pos| pos < lo);
-                    for idx in start..positions.len() {
-                        if positions[idx] >= hi {
-                            break;
-                        }
-                        for &pin in &pins_at_pos[k][idx] {
-                            if selected.len() < need {
-                                selected.push(pin);
-                            } else if selected.peek().is_some_and(|worst| pin < *worst) {
-                                selected.pop();
-                                selected.push(pin);
-                            } else {
+
+                selected = BinaryHeap::with_capacity(need.min(side_conflicts));
+                for (k, &pin_type) in ConnectionKind::PIN_TYPES.iter().enumerate() {
+                    if table.get(ConnectionKind::Pin(pin_type), side_kind) == ConflictSeverity::Ok {
+                        continue;
+                    }
+                    ranges.for_each(|lo, hi| {
+                        let positions = &nonempty_pos[k];
+                        let start = positions.partition_point(|&pos| pos < lo);
+                        for idx in start..positions.len() {
+                            if positions[idx] >= hi {
                                 break;
                             }
+                            for &pin in &pins_at_pos[k][idx] {
+                                if selected.len() < need {
+                                    selected.push(pin);
+                                } else if selected.peek().is_some_and(|worst| pin < *worst) {
+                                    selected.pop();
+                                    selected.push(pin);
+                                } else {
+                                    break;
+                                }
+                            }
                         }
-                    }
-                });
+                    });
+                }
+            } else {
+                selected = BinaryHeap::with_capacity(need);
+                for (k, &pin_type) in ConnectionKind::PIN_TYPES.iter().enumerate() {
+                    let severity = table.get(ConnectionKind::Pin(pin_type), side_kind);
+                    let severity_str = match severity {
+                        ConflictSeverity::Ok => continue,
+                        ConflictSeverity::Warning => "warning",
+                        ConflictSeverity::Error => "error",
+                    };
+                    ranges.for_each(|lo, hi| {
+                        let positions = &nonempty_pos[k];
+                        let start = positions.partition_point(|&pos| pos < lo);
+                        for idx in start..positions.len() {
+                            if positions[idx] >= hi {
+                                break;
+                            }
+                            for &pin in &pins_at_pos[k][idx] {
+                                let key = finding_key(pair, side, pin);
+                                let circuit = || {
+                                    vec![
+                                        pair.name.clone(),
+                                        serde_json::json!(pair.direction).to_string(),
+                                        side.as_str().to_owned(),
+                                        serde_json::json!(pin.pin_kind).to_string(),
+                                        severity_str.to_owned(),
+                                    ]
+                                };
+                                if screen.covers(&key, None, circuit, || {
+                                    waivers::Finding::BoundaryDirection(make_finding(pair, side, side_kind, boundary_at, pin, severity_str, key.clone()))
+                                }) {
+                                    continue;
+                                }
+                                report.total_findings += 1;
+                                if severity == ConflictSeverity::Error {
+                                    report.total_errors += 1;
+                                }
+                                if need > 0 {
+                                    if selected.len() < need {
+                                        selected.push(pin);
+                                    } else if selected.peek().is_some_and(|worst| pin < *worst) {
+                                        selected.pop();
+                                        selected.push(pin);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
             }
 
             for pin in selected.into_sorted_vec() {
@@ -580,37 +680,8 @@ pub fn check_with(project: &Project, revision: u64, table: &ConflictTable) -> Re
                     ConflictSeverity::Warning => "warning",
                     ConflictSeverity::Error => "error",
                 };
-                let position = pin
-                    .placed
-                    .symbol
-                    .unit_definition()
-                    .pin_index(pin.terminal.number())
-                    .and_then(|idx| pin.placed.symbol.pins().get(idx).copied())
-                    .unwrap_or(pin.placed.symbol.position);
-                report.findings.push(Finding {
-                    key: format!(
-                        "{BOUNDARY_DIRECTION_CONFLICT}/{}/label-{}/{}/{}/{}",
-                        pair.child.sheet.id(),
-                        pair.label,
-                        side.as_str(),
-                        pin.placed.part.id(),
-                        pin.number
-                    ),
-                    rule: BOUNDARY_DIRECTION_CONFLICT,
-                    severity,
-                    name: pair.name.clone(),
-                    direction: pair.direction,
-                    path: pair.path.to_string(),
-                    side,
-                    cell: ConflictPair::new(pin.pin_kind, side_kind).key(),
-                    interface_kind: side_kind,
-                    part: pin.placed.part.id(),
-                    reference: pin.placed.part.reference().to_owned(),
-                    terminal: pin.number.to_owned(),
-                    pin_kind: pin.pin_kind,
-                    boundary: boundary_at.clone(),
-                    pin: Appearance { sheet: pin.placed.sheet, at: position },
-                });
+                let key = finding_key(pair, side, pin);
+                report.findings.push(make_finding(pair, side, side_kind, boundary_at, pin, severity, key));
             }
         }
     }

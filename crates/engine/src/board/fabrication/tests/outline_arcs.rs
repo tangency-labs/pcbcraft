@@ -432,6 +432,52 @@ fn placement_registers_with_the_selected_gerber_profile() {
     assert!(file(&default, "-Placement.csv").contains(",31.0000,35.0000,0,top,"));
 }
 
+/// A saved recipe's placement file uses the same origin as its Gerber run: measured against the
+/// profile layers the recipe selects, or the board-wide profile when it selects none. A recipe
+/// and an inline configuration together are refused.
+#[test]
+fn recipe_placement_registers_with_its_selected_gerber_profile() {
+    let (mut s, mut content) = two_profile_board();
+    add_assembly_resistor(&mut s, 0, pt(7_000_000, 9_000_000), 0);
+    let saved = view(&s).placement_origin().unwrap();
+    let recipe = Uuid::from_u128(0x124);
+    let selected = content["gerber_layers"].clone();
+    let none = json!([]);
+    let lower_left = json!({"kind":"outline_lower_left"});
+    let registered = (pt(-5_000_000, 35_000_000), ",12.0000,26.0000,0,top,");
+    let board_wide = (saved.at, ",31.0000,35.0000,0,top,");
+    for (origin, layers, source, (at, placement)) in [
+        (None, &selected, saved.source, registered),
+        (Some(&lower_left), &selected, OriginSource::Recipe { recipe }, registered),
+        (Some(&lower_left), &none, OriginSource::Recipe { recipe }, board_wide),
+    ] {
+        match origin {
+            Some(anchor) => content["origin"] = anchor.clone(),
+            None => assert!(content.get("origin").is_none()),
+        }
+        content["gerber_layers"] = layers.clone();
+        s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"expected_revision":s.revision(),"content":content}))
+            .unwrap();
+        let run = s.capture_fabrication_run(recipe, s.revision(), None).unwrap().generate().unwrap();
+        let frame = run.record().origin;
+        assert_eq!((frame.source, frame.at), (source, at));
+        let report = s.execute(crate::EXPORT_ASSEMBLY, &json!({"recipe":recipe})).unwrap();
+        assert_eq!(report["assembly"]["origin"], json!(frame));
+        let files: Vec<Output> = serde_json::from_value(report["assembly"]["files"].clone()).unwrap();
+        assert!(file(&files, "-Placement.csv").contains(placement), "{}", file(&files, "-Placement.csv"));
+    }
+
+    let before = (s.revision(), encode_documents(s.snapshot().unwrap()).unwrap());
+    for dry_run in [false, true] {
+        let both = json!({"recipe":recipe,"configuration":content,"dry_run":dry_run});
+        let refused = s.execute(crate::EXPORT_ASSEMBLY, &both);
+        assert!(matches!(&refused, Err(crate::CommandError::InvalidParams(message)) if message.contains("not both")), "{refused:?}");
+    }
+    let direct = s.export_assembly(&json!({"recipe":recipe,"configuration":content}));
+    assert!(matches!(direct, Err(crate::CommandError::InvalidParams(_))));
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), before);
+}
+
 #[test]
 fn outline_lower_left_uses_only_the_recipe_profile_layers() {
     let (mut s, mut content) = two_profile_board();

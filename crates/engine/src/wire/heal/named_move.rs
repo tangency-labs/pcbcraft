@@ -168,13 +168,25 @@ impl Edit {
 impl Project {
     /// Set a current-sheet pose while preserving naming-terminal contacts. Existing explicit
     /// routes keep their endpoints and authored bends; no automatic route cleanup is performed.
+    /// A pin that lands on another symbol's pin is treated as `landing` says.
     /// Invalid indices, coordinates, orientations or bounded contact allocations fail atomically,
     /// as does a pose that would leave another net's label on a pin or a following wire.
-    pub(crate) fn retained_symbol_pose(&self, index: usize, to: Point, rotation: u8, mirrored: bool, revision: u64) -> Result<Self, CommandError> {
-        let next = self.retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?;
+    pub(crate) fn retained_symbol_pose(
+        &self,
+        index: usize,
+        to: Point,
+        rotation: u8,
+        mirrored: bool,
+        revision: u64,
+        landing: Landing,
+    ) -> Result<Self, CommandError> {
+        let posed = self.symbols().get(index).map(|symbol| symbol.ordinal).into_iter().collect();
+        let next = self
+            .retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?
+            .linked_where_moved(self, &posed, revision, landing)?;
         let unchanged = BTreeSet::new();
-        next.check_label_contacts(self, &[index], &unchanged)?;
-        next.check_followed_wires(self, &unchanged)?;
+        next.check_label_contacts(self, &[index], &unchanged, landing)?;
+        next.check_followed_wires(self, &unchanged, landing)?;
         Ok(next)
     }
 
@@ -182,9 +194,23 @@ impl Project {
     /// before. Labels do not follow a symbol that turns or mirrors in place, so a label left on one
     /// pin's old position can land on another pin of the same part and join two nets without
     /// warning. Labels in `moved` move with the edit; a label that already names the pin's net in
-    /// `before` changes nothing and is allowed. `posed` lists symbol indices shared by both snapshots.
-    pub(crate) fn check_label_contacts(&self, before: &Project, posed: &[usize], moved: &BTreeSet<String>) -> Result<(), CommandError> {
+    /// `before` changes nothing and is allowed. So is a label on another symbol's pin, where
+    /// `landing` connects touching pins: that pair was reviewed as a pin contact. `posed` lists symbol indices shared by both snapshots.
+    pub(crate) fn check_label_contacts(
+        &self,
+        before: &Project,
+        posed: &[usize],
+        moved: &BTreeSet<String>,
+        landing: Landing,
+    ) -> Result<(), CommandError> {
         let nets = before.connectivity();
+        // The pins that stayed, which a posed pin can have connected to at their exact point.
+        let stationary: BTreeSet<_> = if landing.connect_pins {
+            let others = self.symbols().iter().enumerate().filter(|(index, _)| !posed.contains(index));
+            others.flat_map(|(_, symbol)| symbol.pins()).map(|at| (at.x_nm, at.y_nm)).collect()
+        } else {
+            BTreeSet::new()
+        };
         for &index in posed {
             let (Some(symbol), Some(old)) = (self.symbols().get(index), before.symbols().get(index)) else { continue };
             for ((terminal, at), from) in symbol.terminals().into_iter().zip(symbol.pins()).zip(old.pins()) {
@@ -193,6 +219,7 @@ impl Project {
                     label.style.contact()
                         && label.at == at
                         && at != from
+                        && !stationary.contains(&(at.x_nm, at.y_nm))
                         && !moved.contains(&label.object_id())
                         && nets.net_index_for_endpoint(WireEndpoint::NetLabel(label.id)).is_none_or(|label| Some(label) != net)
                 });

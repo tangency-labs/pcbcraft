@@ -85,36 +85,7 @@ const PAPER_REPLACED: &str = "paper sizes other than A4 to A1 replaced by the sm
 /// The report line for a drawing that reaches past the paper the import could give it.
 const PAPER_SHORT: &str = "drawings reaching past the replacement paper";
 
-/// What an import left out or changed, by description, with how often.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Report {
-    notes: BTreeMap<String, usize>,
-}
-
-impl Report {
-    /// Count one more of `what`.
-    pub fn note(&mut self, what: &str) {
-        self.add(what, 1);
-    }
-
-    /// Count `count` more of `what`.
-    fn add(&mut self, what: &str, count: usize) {
-        if count > 0 {
-            let total = self.notes.entry(what.to_owned()).or_default();
-            *total = total.saturating_add(count);
-        }
-    }
-
-    /// Each description with its count, ordered by description.
-    pub fn notes(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.notes.iter().map(|(what, count)| (what.as_str(), *count))
-    }
-
-    /// The report as command output.
-    pub fn to_json(&self) -> Value {
-        Value::Array(self.notes().map(|(what, count)| json!({"what": what, "count": count})).collect())
-    }
-}
+pub use crate::import_report::Report;
 
 /// A finished import: the project and what it left out.
 #[derive(Debug, Clone)]
@@ -620,6 +591,9 @@ fn file_nets(
                     contacts.labels.push(("local", value.to_owned(), at));
                 } else {
                     contacts.power.push(((index, number.clone()), value.to_owned()));
+                    if has_local_label(schematic, value) {
+                        contacts.labels.push(("local", value.to_owned(), at));
+                    }
                 }
             }
             cuts.insert(at);
@@ -737,10 +711,18 @@ fn is_power_flag(symbol: &pcbcraft_kicad::schematic::LibSymbol) -> bool {
     symbol.power && only.is_some_and(|p| p.electrical == pcbcraft_kicad::schematic::Electrical::PowerOut && symbols::valid_number(&p.number))
 }
 
+/// Whether the sheet has a local label of this name. Netlists exported by KiCad 10.0.9 join such
+/// a label to the power symbols of the same name on its own sheet, and so to that net everywhere.
+/// On a sheet without the power symbol, the label names a separate net.
+fn has_local_label(schematic: &Schematic, name: &str) -> bool {
+    schematic.labels.iter().any(|label| label.kind == LabelKind::Local && label.name == name)
+}
+
 /// Refuse a net name used by more than one kind of named marker: local labels, global labels,
 /// power symbols and local power symbols (KiCad 10's `(power local)`). The hierarchy importer
-/// handles per-occurrence naming for local and global labels and local power symbols. Other
-/// mixes keep the existing conservative check.
+/// handles per-occurrence naming for local and global labels and local power symbols. A local
+/// label beside a power symbol joins it on that sheet only ([`has_local_label`]). Other mixes
+/// keep the existing conservative check.
 fn refuse_name_clashes(schematic: &Schematic, converted: &BTreeMap<&str, symbols::Converted>, hierarchical: bool, refusals: &mut Refusals) {
     let mut kinds: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for label in &schematic.labels {
@@ -757,6 +739,9 @@ fn refuse_name_clashes(schematic: &Schematic, converted: &BTreeMap<&str, symbols
     for (name, kinds) in kinds.iter().filter(|(_, kinds)| kinds.len() > 1) {
         if hierarchical && !kinds.contains("power symbol") {
             // Verified against KiCad's export: these markers join by name within one occurrence.
+            continue;
+        }
+        if kinds.iter().eq(&["local label", "power symbol"]) {
             continue;
         }
         let kinds: Vec<&str> = kinds.iter().copied().collect();
@@ -1102,13 +1087,13 @@ impl Builder {
             match existing {
                 Some(component) => {
                     let params = json!({"component": format!("component-{component}"), "unit": unit, "rotation": rotation,
-                        "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false});
+                        "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false, "connect_pins": false});
                     self.apply(PLACE_UNIT, params, &format!("placing {} unit {}", symbol.reference, symbol.unit))?;
                 }
                 None => {
                     let digest = self.digests.get(&c.id).cloned().unwrap_or(Value::Null);
                     let mut params = json!({"library": self.library, "definition": c.id, "definition_revision": 1, "definition_digest": digest,
-                        "unit": unit, "rotation": rotation, "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false});
+                        "unit": unit, "rotation": rotation, "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false, "connect_pins": false});
                     if let Some(value) = &native_value(symbol) {
                         params["value"] = json!(value);
                     }
@@ -1122,7 +1107,7 @@ impl Builder {
             if mirrored {
                 self.apply(
                     crate::MIRROR_SYMBOL,
-                    json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal"}),
+                    json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal", "connect_pins": false}),
                     "mirroring a symbol",
                 )?;
             }
@@ -1658,6 +1643,9 @@ fn check_nets(
                 && let Some(value) = symbol.property("Value")
             {
                 contacts.power.push(((part, number.clone()), value.to_owned()));
+                if has_local_label(schematic, value) {
+                    contacts.labels.push(("local", value.to_owned(), *at));
+                }
             }
         }
     }

@@ -519,3 +519,56 @@ fn erc_run_keeps_boundary_direction_distinct_from_driver_rules() {
     assert_eq!(contention.total_findings, 1);
     assert_eq!(contention.findings[0].total_drivers, 2);
 }
+
+/// Waiving a boundary direction finding removes it from totals and lists, and changing the
+/// boundary direction makes the waiver stale so the finding counts again.
+#[test]
+fn boundary_direction_finding_can_be_waived_and_turns_stale_on_direction_change() {
+    let (mut s, _main, child) = hierarchy(&[]);
+    let sig = add_label(&mut s, child, "SIG", "input", 0);
+    let child_drv = place(&mut s, child, 25_400_000);
+    wire(&mut s, child, child_drv, "1", json!({"label": format!("label-{sig}")}));
+
+    let before = erc::run(s.project().unwrap(), s.revision());
+    let finding = &before.boundary_direction().unwrap().findings[0];
+    let key = finding.key.clone();
+    assert_eq!((before.boundary_direction().unwrap().total_findings, before.boundary_direction().unwrap().total_errors), (1, 1));
+
+    s.apply(
+        erc::waivers::WAIVE,
+        &json!({"finding": {"key": key}, "reason": "Intentional test harness driver", "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let waived = erc::run(s.project().unwrap(), s.revision());
+    let bd = waived.boundary_direction().unwrap();
+    assert_eq!((bd.total_findings, bd.total_errors, bd.findings.len()), (0, 0, 0));
+    assert_eq!(waived.waived.len(), 1);
+    assert!(matches!(&waived.waived[0].finding, erc::waivers::Finding::BoundaryDirection(f) if f.key == key));
+    assert!(waived.stale_waivers.is_empty());
+
+    // Renaming the label changes the circuit behind the same finding key, so the waiver turns
+    // stale (Changed) and the finding counts again.
+    apply(
+        &mut s,
+        crate::hierarchy::EDIT_LABEL,
+        json!({"sheet": child.id(), "id": format!("label-{sig}"), "name": "SIG2", "direction": "input", "x_nm": 2_540_000, "y_nm": 0}),
+    );
+    let changed = erc::run(s.project().unwrap(), s.revision());
+    let bd = changed.boundary_direction().unwrap();
+    assert_eq!((bd.total_findings, bd.total_errors, bd.findings.len()), (1, 1, 1));
+    assert!(changed.waived.is_empty());
+    assert_eq!(changed.stale_waivers.len(), 1);
+    assert_eq!(changed.stale_waivers[0].status, erc::waivers::Stale::Changed);
+
+    // Changing the direction to output clears the conflict, so the waiver turns NotFound.
+    apply(
+        &mut s,
+        crate::hierarchy::EDIT_LABEL,
+        json!({"sheet": child.id(), "id": format!("label-{sig}"), "name": "SIG2", "direction": "output", "x_nm": 2_540_000, "y_nm": 0}),
+    );
+    let cleared = erc::run(s.project().unwrap(), s.revision());
+    let bd = cleared.boundary_direction().unwrap();
+    assert_eq!((bd.total_findings, bd.total_errors, bd.findings.len()), (0, 0, 0));
+    assert_eq!(cleared.stale_waivers.len(), 1);
+    assert_eq!(cleared.stale_waivers[0].status, erc::waivers::Stale::NotFound);
+}

@@ -1,6 +1,7 @@
 //! Authored fabrication selections. A recipe is not an export run or a destination.
 
 use super::{
+    assembly::{PlacementColumn, placement_columns_schema, validate_placement_columns},
     assembly_profile::{Adoption, normalize_number},
     origin::Anchor,
 };
@@ -43,7 +44,7 @@ const MAX_RECIPE_LAYERS: usize = 128;
 const MAX_RECIPE_NAME: usize = 80;
 const MAX_FILE_STEM: usize = 48;
 /// Trimmed, nonempty recipe name without C0/C1 control characters.
-const RECIPE_NAME_PATTERN: &str =
+pub(super) const RECIPE_NAME_PATTERN: &str =
     "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])";
 /// Lowercase ASCII file stem with interior hyphens only.
 const FILE_STEM_PATTERN: &str = "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])";
@@ -103,11 +104,15 @@ pub struct Content {
     pub origin: Option<Anchor>,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub assembly_profile: Option<Adoption>,
+    /// Optional placement CSV column order and custom titles. Omitted when absent so existing
+    /// recipes and projects keep their saved bytes.
+    #[serde(default, deserialize_with = "present_placement_columns", skip_serializing_if = "Option::is_none")]
+    pub placement_columns: Option<Vec<PlacementColumn>>,
 }
 
 /// A record that must be a keyed object, never the positional sequence a derived struct also reads.
 /// The key stream still reaches Serde's missing, duplicate and unknown field checks.
-struct Keyed<T>(T);
+pub(super) struct Keyed<T>(pub(super) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Keyed<T> {
     /// Refuse arrays and other non-map shapes before decoding the typed record.
@@ -140,13 +145,24 @@ fn present_keyed<'de, D: de::Deserializer<'de>, T: Deserialize<'de>>(deserialize
     keyed(deserializer).map(Some)
 }
 
+/// Decode an optional placement column list: each item must be a keyed object; explicit null is refused.
+fn present_placement_columns<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<PlacementColumn>>, D::Error> {
+    Vec::<Keyed<PlacementColumn>>::deserialize(deserializer).map(|columns| Some(columns.into_iter().map(|Keyed(column)| column).collect()))
+}
+
+/// Compare effective headers too: explicitly naming a standard title does not change the CSV.
+pub(crate) fn is_standard_layout(columns: &[PlacementColumn]) -> bool {
+    columns.iter().map(|column| column.field).eq(super::assembly::PlacementField::ALL)
+        && columns.iter().all(|column| column.header() == column.field.default_title())
+}
+
 /// The native recipe list, when present: an array of keyed recipe objects. Explicit null is refused.
 pub(crate) fn stored_recipes<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<Recipe>>, D::Error> {
     Vec::<Keyed<Recipe>>::deserialize(deserializer).map(|recipes| Some(recipes.into_iter().map(|Keyed(recipe)| recipe).collect()))
 }
 
 /// Leading or trailing characters rejected by both runtime validation and ECMA-262 `\s`.
-fn is_edge_whitespace(ch: char) -> bool {
+pub(super) fn is_edge_whitespace(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{feff}'
 }
 
@@ -185,6 +201,9 @@ impl Content {
         }
         if self.assembly_profile.as_ref().is_some_and(|address| address.profile.is_nil() || address.revision == 0) {
             return Err("An output recipe assembly profile address requires a non-nil UUID and positive revision.".into());
+        }
+        if let Some(columns) = &self.placement_columns {
+            validate_placement_columns(columns)?;
         }
         Ok(())
     }
@@ -226,7 +245,8 @@ pub(crate) fn schema() -> Value {
             "test_netlist":{"type":"boolean"},
             "origin":{"oneOf":origin["oneOf"].as_array().into_iter().flatten().filter(|item| item["type"] != "null").collect::<Vec<_>>()},
             "assembly_profile":{"type":"object","additionalProperties":false,"required":["profile","revision"],
-                "properties":{"profile":id,"revision":{"type":"integer","minimum":1,"maximum":u32::MAX}}}
+                "properties":{"profile":id,"revision":{"type":"integer","minimum":1,"maximum":u32::MAX}}},
+            "placement_columns":placement_columns_schema()
         }
     }]})
 }
@@ -251,9 +271,13 @@ pub(super) fn parse(value: &Value) -> Result<Option<Content>, String> {
             normalize_number(revision);
         }
     }
-    let content = serde_json::from_value::<Option<Keyed<Content>>>(value).map_err(|error| error.to_string())?.map(|Keyed(content)| content);
-    if let Some(content) = &content {
+    let mut content = serde_json::from_value::<Option<Keyed<Content>>>(value).map_err(|error| error.to_string())?.map(|Keyed(content)| content);
+    if let Some(content) = &mut content {
         content.validate()?;
+        // A command spelling out the standard CSV is a reset, not a new project format.
+        if content.placement_columns.as_deref().is_some_and(is_standard_layout) {
+            content.placement_columns = None;
+        }
     }
     Ok(content)
 }

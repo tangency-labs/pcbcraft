@@ -22,7 +22,7 @@ pub(crate) const UNSUPPORTED: &str = "straight via teardrops are stored but unsu
 pub(super) const EXPLICIT_DIMENSIONS: &str = "supply explicit copper dimensions on boards with straight via teardrops";
 pub(super) use regeneration::Regeneration;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Requested axial extension past the via's outer land, before applying any cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +195,9 @@ impl ViaTeardrop {
         let vias = board.vias();
         let track = &tracks[tracks.binary_search_by_key(&self.track, |track| track.id).map_err(|_| Error::MissingTrack)?];
         let via = &vias[vias.binary_search_by_key(&self.via, |via| via.id).map_err(|_| Error::MissingVia)?];
+        if !via.reaches(track.layer) {
+            return Err(Error::NotCentered);
+        }
         let outer = if track.start == via.at {
             track.end
         } else if track.end == via.at {

@@ -43,7 +43,7 @@ both PCB Layout and the 3D viewer for that layer.
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete. [Circular arcs](pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout) are selected, moved, rotated, deleted and given a width or layer the same way | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
 | Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
-| View | Mirrored bottom view, layer visibility and colors, [placement dimensions and relations](pcb/placement-dimensions.md#on-the-canvas) | View › Navigate › Flip view, View › Display, Layers |
+| View | Mirrored bottom view, layer visibility and colors, [placement dimensions and relations](pcb/placement-dimensions.md#on-the-canvas), [test points](pcb/test-points.md#see-the-marked-points) | View › Navigate › Flip view, View › Display, Layers |
 
 When items overlap, hover over them and press **Shift+Space** to cycle through
 the selectable items at that point. A click on overlapping tracks starts with
@@ -86,12 +86,17 @@ every segment's stroke without moving the board edge. A hairline has no
 physical stroke width. Use the button beside **Hairline** to apply the
 current width before editing it.
 
-Select a closed, straight-sided outline to see its overall width and height.
+Select a closed outline to see its overall width and height.
 Click an edge to show its length, or a corner to show X and Y. Click a value
 on the canvas and type a length or expression in the board's units. The preview
 shows what will move. Press **Enter** to apply it in one undo step or **Escape**
 to cancel. Double-click a corner to chamfer it. Width and height also remain
 available in **Properties**.
+
+Width and height also work for a board with rounded corners. The straight edges
+between the corners change length and every radius stays. Dragging an outer straight
+edge does the same and keeps the opposite side in place. A size the corners don't
+fit in is refused, with the smallest one that works.
 
 Drag a dimension line or its value to reposition it in the current view.
 The arrows flip when space gets tight. Click the rim of a circular cutout
@@ -194,11 +199,16 @@ silkscreen, the board outline, drill hits and the assembly layers.
 
 ## Preview the board in 3D
 
-On desktop, choose **3D render** from the workspace picker. Open it beside
+Choose **3D render** from the workspace picker. Open it beside
 PCB Layout to watch outline and hole changes as you edit or undo. The left
 **Browser** lists the project's boards and highlights the one shown in this pane.
 
-You can orbit the board while its components load. PCBcraft caches component
+You can orbit the board while its components load. In the browser, the
+preview uses STEP models embedded in the project. A Web Worker builds the
+board first, then adds the components. Turn off **Visibility filters →
+Components** to inspect the bare board.
+
+On desktop, PCBcraft also reads linked models and supports ray tracing. It caches component
 geometry locally between launches and checks the STEP source before reusing it.
 If a linked model is missing or has changed, the preview omits it. Ray tracing
 waits for the preview to finish loading.
@@ -214,6 +224,23 @@ Isometric) to look along a board axis or return to the isometric view. **Fit**
 the bottom of the view, whose **Zoom out**, **Zoom in** and **Fit** buttons act
 on this view only. See [3D board views and headless snapshots](pcb/board-3d-view.md)
 for CLI and headless MCP snapshot usage.
+
+On desktop, selection is shared with PCB Layout. Click a part in 3D to select its
+footprint in PCB Layout, so Properties and the schematic follow it as they do
+for a click on the board. Shift adds the part to the selection, Ctrl (Command
+on macOS) adds or removes it, and a click on empty space clears the selection.
+Parts selected in PCB Layout, or symbols selected in the schematic, are outlined
+in the 3D view of the same board, and they stay outlined after a move or an
+undo. Set **Preferences → Views → Follow selection** to **All views**, then
+change the selection in PCB Layout or the schematic to the offscreen part you
+want to see. The selection change, not the preference change, pans the 3D view
+without changing the zoom or orientation.
+Use **Zoom to Selection** in the navigation bar to frame the selected parts.
+Selecting is view state: it doesn't change the project or add an undo step.
+A part is picked by its 3D body, or by its pads when it shows no body. The board
+hides parts on the far side, so turn the board over (or hide **Substrate**) to
+pick a part on the back. Selecting from 3D needs PCB Layout for that board open
+in a pane.
 
 **Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
 in both modes. The raster preview follows the camera during navigation.
@@ -306,16 +333,16 @@ out-of-range or coincident centers, a new short, or exceeding the board limit of
 | Slice | Stored formats | Stored |
 | --- | --- | --- |
 | 1. Footprint moves carry copper | none | — |
-| 2. Board rules (implemented) | board/59–/73, /75, /79–/96 | Board-scoped rule records |
+| 2. Board rules (implemented) | board/59–/73, /75, /79–/97 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59–/73, /75, /79–/96 | Zone outlines and island-removal settings; fills are not stored |
+| 4. Zones | board/59–/73, /75, /79–/97 | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
-| Placed-footprint lock metadata | [board/59–/73, /75, /79–/96](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
-| Named layer groups | [board/59–/73, /75, /79–/96](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
-| Via stitch groups | [board/86–/95](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
+| Placed-footprint lock metadata | [board/59–/73, /75, /79–/97](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
+| Named layer groups | [board/59–/73, /75, /79–/97](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
+| Via stitch groups | [board/86–/95, /97](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
 
-Current saves use board/59–/73, /75 or /79–/96 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with a zone's nonzero `min_unconnected_island_area_nm2`, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 79 with a multi-layer zone and length-matching groups or solder mask entries, 80 with a driving placement dimension, 81 with a multi-layer zone and an island area limit, 82 with an island area limit and a minimum width or driving dimension, 83 with reference intent, 84 with exact reference review lineage, 85 with drawing arcs, 86 with via stitch groups, 87 with a dimension on a slanted edge, 88 with a solder mask rule, 89 with a matching-group path member, 90 with Keep layout, 91 with a QR code, 92 with a parallel run limit, 93 with a pair member or pair skew limit, 94 with non-default `silkscreen.text_readability`, 95 with a hatched zone, or 96 with reference-only dimensions), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
+Current saves use board/59–/73, /75 or /79–/97 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with a zone's nonzero `min_unconnected_island_area_nm2`, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 79 with a multi-layer zone and length-matching groups or solder mask entries, 80 with a driving placement dimension, 81 with a multi-layer zone and an island area limit, 82 with an island area limit and a minimum width or driving dimension, 83 with reference intent, 84 with exact reference review lineage, 85 with drawing arcs, 86 with via stitch groups, 87 with a dimension on a slanted edge, 88 with a solder mask rule, 89 with a matching-group path member, 90 with Keep layout, 91 with a QR code, 92 with a parallel run limit, 93 with a pair member or pair skew limit, 94 with non-default `silkscreen.text_readability`, 95 with a hatched zone, 96 with reference-only dimensions, or 97 with waived findings), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
 adopt the current format for their contents on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 
