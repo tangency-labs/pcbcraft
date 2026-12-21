@@ -216,6 +216,31 @@ fn live_receipts_are_bounded_and_never_evicted() {
 }
 
 #[test]
+fn shared_store_preserves_other_sessions_pending_reviews() {
+    let first = routing_fixture();
+    let mut second = routing_fixture();
+    let mut jobs = RoutingJobs::default();
+    let RoutingAsk::Pending { receipt, progress } = jobs.submit(&first.session, five_track_job(&first), 1).unwrap() else {
+        panic!("one phase must not finish the review");
+    };
+    assert!(matches!(jobs.ask(&second.session, receipt, 4), Err(CommandError::NotFound(_))));
+    assert_eq!(jobs.progress(receipt), Some(progress));
+
+    for _ in 1..MAX_LIVE_ROUTING_RECEIPTS {
+        assert_eq!(jobs.submit(&second.session, five_track_job(&second), 0).unwrap().state(), "pending");
+    }
+    assert!(matches!(jobs.submit(&second.session, five_track_job(&second), 0), Err(CommandError::CapExceeded(_))));
+    assert_eq!(jobs.progress(receipt), Some(progress));
+
+    // Only the second session's jobs became stale. Reclaim their slots, not the first's.
+    edit_board(&mut second);
+    assert_eq!(jobs.submit(&second.session, five_track_job(&second), 0).unwrap().state(), "pending");
+    assert_eq!(jobs.live_receipts(), 2);
+    assert_eq!(jobs.ask(&first.session, receipt, 3).unwrap().state(), "done");
+    assert_eq!(jobs.live_receipts(), 1);
+}
+
+#[test]
 fn stale_jobs_do_not_hold_receipt_capacity() {
     let mut fixture = routing_fixture();
     let mut jobs = RoutingJobs::default();

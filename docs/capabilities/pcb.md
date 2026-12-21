@@ -194,8 +194,10 @@
   and stage progress; later asks advance the job by their own budget and return `pending` or
   `done`. The report is handed out once, because it holds the only apply handle; asking again
   is refused as already collected. An edit, undo, redo, reopen or pour change since capture
-  drops the job unpublished, and its receipt answers stale. At most four jobs stay live: another
-  submit is refused until one is collected or canceled, and no live job is evicted. Receipts are
+  drops the job unpublished, and its receipt answers stale. Sessions sharing a store share four
+  live slots. A submit retires only that session’s stale jobs and is refused if the store is still
+  full. Asking from another session returns `NotFound` for a live receipt without disturbing the
+  review. Hosts should cancel outstanding receipts when a session closes. Receipts are
   runtime state only: never saved, never in undo history, with no format number. Requesting and
   asking are read-only. No MCP command exposes routing receipts yet.
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from

@@ -227,9 +227,9 @@ enum Closed {
 ///
 /// Every submit and ask advances a job by at most its budget in phases (see [`RoutingJob`]).
 /// A receipt answers `pending` until its job finishes, then
-/// `done` exactly once; asking again is refused as already collected. If the board, its
-/// revision, the session, the opening or the pour policy changed since capture, the job is
-/// dropped unpublished and its receipt answers `stale`.
+/// `done` exactly once; asking again is refused as already collected. Only the capturing
+/// session can advance a job or retire it as stale after a board, revision, opening or pour
+/// policy change. Hosts can cancel abandoned jobs by receipt when a session closes.
 #[derive(Default)]
 pub struct RoutingJobs {
     live: BTreeMap<RoutingReceipt, RoutingJob>,
@@ -246,7 +246,7 @@ impl RoutingJobs {
     /// Run `job` for up to `budget` phases. A job that finishes returns `done` with no receipt;
     /// otherwise it is kept behind a new receipt and `pending` is returned.
     ///
-    /// Stale jobs are retired first. If [`MAX_LIVE_ROUTING_RECEIPTS`] jobs are still live, the
+    /// This session's stale jobs are retired first. If [`MAX_LIVE_ROUTING_RECEIPTS`] jobs are still live across sessions, the
     /// submit is refused before any work and nothing is evicted.
     pub fn submit(&mut self, session: &Session, mut job: RoutingJob, budget: usize) -> Result<RoutingAsk, CommandError> {
         if !job.source.is_current(session) {
@@ -281,6 +281,9 @@ impl RoutingJobs {
                 None => CommandError::NotFound(format!("unknown routing receipt {receipt}")),
             });
         };
+        if !job.source.belongs_to(session) {
+            return Err(CommandError::NotFound(format!("unknown routing receipt {receipt}")));
+        }
         // Pour authority may also change while a phase is running.
         let done = job.source.is_current(session) && job.step(budget);
         if !job.source.is_current(session) {
@@ -313,7 +316,12 @@ impl RoutingJobs {
     }
 
     fn retire_stale(&mut self, session: &Session) {
-        let stale: Vec<_> = self.live.iter().filter(|(_, job)| !job.source.is_current(session)).map(|(&receipt, _)| receipt).collect();
+        let stale: Vec<_> = self
+            .live
+            .iter()
+            .filter(|(_, job)| job.source.belongs_to(session) && !job.source.is_current(session))
+            .map(|(&receipt, _)| receipt)
+            .collect();
         for receipt in stale {
             self.live.remove(&receipt);
             self.close(receipt, Closed::Stale);
