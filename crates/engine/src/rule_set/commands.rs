@@ -111,4 +111,21 @@ impl Session {
         }
         Ok(())
     }
+
+    /// Answer [`super::DIFF`]: compare two rule-set documents without opening or editing a project.
+    ///
+    /// # Errors
+    ///
+    /// Fails when either document is invalid or exceeds the rule-set size limit.
+    pub(crate) fn diff_rule_sets(&self, params: &Value) -> Result<Value, CommandError> {
+        let before = RuleSet::from_value(&params["before"]).map_err(|error| CommandError::InvalidParams(format!("before: {error}")))?;
+        let after = RuleSet::from_value(&params["after"]).map_err(|error| CommandError::InvalidParams(format!("after: {error}")))?;
+        let diff = super::diff(&before, &after);
+        Ok(json!({
+            "revision": self.revision(),
+            "mapping": diff.mapping,
+            "entries": diff.entries,
+            "summary": diff.summary,
+        }))
+    }
 }

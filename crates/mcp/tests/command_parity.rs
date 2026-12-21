@@ -767,10 +767,12 @@ fn rule_set_cases(coverage: &mut Coverage) {
     seed(&mut s, "rules.create", json!({"definition":definition}));
     let values = s.inspect()["project"]["boards"][0]["rules"]["effective"]["values"].clone();
     seed(&mut s, "pcb.set_rules", json!({"board":board,"rules":values}));
-    let mut document = s.execute("rules.export_set", &json!({"board":board})).unwrap()["rule_set"].clone();
+    let original = s.execute("rules.export_set", &json!({"board":board})).unwrap()["rule_set"].clone();
+    let mut document = original.clone();
     document["board"]["values"]["clearance_nm"] = json!(values["clearance_nm"].as_i64().unwrap() + 50_000);
     document["net_classes"][0]["name"] = json!("Main power");
     let request = json!({"board":board,"document":document});
+    let diff_request = json!({"before":original,"after":document});
     // The acceptance code belongs to one opening of the snapshot; every pair opens it the same way.
     let mut reviewer = Session::default();
     reviewer.open_snapshot(s.snapshot().unwrap());
@@ -784,6 +786,7 @@ fn rule_set_cases(coverage: &mut Coverage) {
             ("rules.export_set", Payload("rule_set"), json!({"board":board})),
             ("rules.preview_set_import", Payload("rows"), request),
             ("rules.import_set", Edit, import),
+            ("rules.diff", Payload("entries"), diff_request),
         ],
     );
 }

@@ -6659,6 +6659,25 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: rule_set::DIFF,
+        title: "Diff Rule Sets",
+        summary: "Compare two rule-set documents without opening or editing a project. Lists each added, changed or removed board rule section, net class and scoped design rule once, with field-level differences and ID mapping.",
+        params: &[
+            Param {
+                required: true,
+                name: "before",
+                summary: "The baseline pcbcraft-rule-set/1, /2 or /3 document",
+                kind: ParamKind::RuleSet,
+            },
+            Param {
+                required: true,
+                name: "after",
+                summary: "The comparison pcbcraft-rule-set/1, /2 or /3 document",
+                kind: ParamKind::RuleSet,
+            },
+        ],
+    },
+    Command {
         id: SET_PLACEMENT_ORIGIN,
         title: "Set Placement Origin",
         summary: "Set the origin fabrication and placement outputs measure from, in one undo step; null restores board zero. Outputs are written with Y up.",
@@ -9593,7 +9612,7 @@ impl Session {
     /// placement and setup still need a board. Unknown IDs are unavailable.
     pub fn available(&self, id: &str) -> bool {
         // Comparing files needs no project; the comparison itself refuses `"open"` without one.
-        if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE | sheets::page::LIST_TEMPLATES | netlist::COMPARE_NETLIST) {
+        if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE | sheets::page::LIST_TEMPLATES | netlist::COMPARE_NETLIST | rule_set::DIFF) {
             return true;
         }
         if board::relations::commands::handles(id) {
@@ -10567,6 +10586,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.preview_rule_set(params);
         }
+        if id == rule_set::DIFF {
+            self.validate_project_command(id, params)?;
+            return self.diff_rule_sets(params);
+        }
         if id == board::census::CENSUS {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"census":self.board_census(params)?}));
@@ -11251,6 +11274,12 @@ impl Session {
         if id == netlist::COMPARE_NETLIST {
             self.validate_project_command(id, params)?;
             self.compare_netlist(params)?;
+            return Ok(self.revision);
+        }
+        // A read-only comparison of two rule-set documents; needs no open project.
+        if id == rule_set::DIFF {
+            self.validate_project_command(id, params)?;
+            self.diff_rule_sets(params)?;
             return Ok(self.revision);
         }
         if id.starts_with("library.") {
