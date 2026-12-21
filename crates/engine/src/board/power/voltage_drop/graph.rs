@@ -204,12 +204,20 @@ fn nearest_to_centre(copper: &PieceCopper, centres: &[(f64, f64)]) -> Option<(f6
             }
         };
         for candidate in candidates {
-            if best.is_none_or(|(known, _, _)| candidate.0 < known) {
+            if best.is_none_or(|known| nearer(candidate, known)) {
                 best = Some(candidate);
             }
         }
     }
     best
+}
+
+/// Whether candidate `a` beats `b` for [`nearest_to_centre`]: the smaller squared distance,
+/// and on equal distance the lower rounded coordinates, the order the pass-through join
+/// uses across tracks. Equal candidates keep the earlier one.
+fn nearer(a: (f64, f64, (f64, f64)), b: (f64, f64, (f64, f64))) -> bool {
+    let key = |point: (f64, f64)| (point.0.round() as i64, point.1.round() as i64);
+    a.0.total_cmp(&b.0).then(key(a.2).cmp(&key(b.2))).is_lt()
 }
 
 /// How close, in nanometres, a land's centre must be to an arc's centre to count as on it,
@@ -1657,8 +1665,22 @@ fn stackup_distance(strata: &[Option<i64>], stratum_layers: &[Option<Uuid>], a: 
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NET_COPPER, stackup_distance};
+    use super::{CopperShape, MAX_NET_COPPER, PieceCopper, nearest_to_centre, stackup_distance};
+    use crate::schematic::Point;
     use uuid::Uuid;
+
+    /// Two ends equally far from the centre resolve to the lower coordinates, whichever end the
+    /// track starts from, so the join cannot depend on how the copper was drawn or split.
+    #[test]
+    fn an_equal_distance_tie_goes_to_the_lower_coordinates() {
+        let low = Point { x_nm: -1_000, y_nm: 0 };
+        let high = Point { x_nm: 1_000, y_nm: 0 };
+        for (from, to) in [(low, high), (high, low)] {
+            let copper = PieceCopper { layer: Uuid::from_u128(1), from, to, shape: CopperShape::EndsOnly };
+            let (distance, _, point) = nearest_to_centre(&copper, &[(0., 0.)]).unwrap();
+            assert_eq!((distance, point), (1_000_000., (-1_000., 0.)));
+        }
+    }
 
     /// Partial barrel heights come from the strata strictly between the copper
     /// layers, and one unknown dielectric leaves the distance unknown.
