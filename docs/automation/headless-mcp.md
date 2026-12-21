@@ -165,8 +165,8 @@ supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
 `jumper_nets`, `clearance`, `track_width`, `via_diameter`, `via_drill`, `plated_drill`,
 `plated_slot_width`, `non_plated_drill`, `non_plated_slot_width`, `annular_ring`, `hole_to_hole` and
-`hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
-are set), `unconnected`,
+`hole_to_copper` (for the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing);
+with no hole-to-hole rule, `hole_to_hole` still reports drills that overlap or touch), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `rule_area`, `zone_fabrication`, `silkscreen_clearance`, `solder_mask_bridge`, `mask_sliver` (only when the optional
 [minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set), `parallel_run`
