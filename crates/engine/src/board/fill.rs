@@ -1045,7 +1045,10 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
     let zone_rules = pour_rules(view)?;
     let pairs = super::class_rules::PairRules::new(view.project());
     let mut solids = Solids::new();
-    let board = board_region(view)?;
+    let outline = view.outline_edges();
+    let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
+    let (board, chord_error_nm) = board_from_outline(&outline, edge_clearance_nm)?;
+    let has_open_edges = outline.has_open_edges();
     let inset = std::cell::OnceCell::new();
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
@@ -1066,8 +1069,14 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
         } else {
             let inset = inset
                 .get_or_init(|| {
-                    let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM;
-                    keep_away(&board, -edge)
+                    // Flattened curved edges can lie up to the chord error outside the true
+                    // curve, so keep that much farther away to hold the clearance from it.
+                    let edge = edge_clearance_nm + CLEARANCE_RESERVE_NM + chord_error_nm;
+                    let inset = keep_away(&board, -edge)?;
+                    match outline.open_edge_exclusions(edge_clearance_nm + CLEARANCE_RESERVE_NM)? {
+                        Some(open) => clip(&inset, &open, Operation::Difference),
+                        None => Ok(inset),
+                    }
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
@@ -1086,6 +1095,23 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
                     zone_fill(view, (zone, layer), inset, &sources, &fill.zones, &memo, Some(canceled)).map_err(|err| {
                         if zone.layers.len() > 1 { format!("Zone {} on layer {layer}: {err}", zone.id) } else { format!("Zone {}: {err}", zone.id) }
                     })?;
+                if chord_error_nm != 0 || has_open_edges {
+                    for island in &result.islands {
+                        check_cancel(Some(canceled))?;
+                        // At zero rule retain 1 nm of the numerical reserve, so rounding
+                        // the containment witness cannot move it across the boundary.
+                        let required = edge_clearance_nm.max(1);
+                        let clear = if chord_error_nm != 0 {
+                            outline.clears_copper(&island.region, required)?
+                        } else {
+                            outline.clears_open_edges(&island.region, required)?
+                        };
+                        if !clear {
+                            let target = if chord_error_nm != 0 { "original curved Board Outline" } else { "open Board Outline path" };
+                            return Err(format!("Zone {} cannot keep its clearance from the {target}.", zone.id));
+                        }
+                    }
+                }
                 if !solid.is_empty() {
                     solids.insert((zone.id, layer), solid);
                 }
@@ -1199,6 +1225,11 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
     canceled: &AtomicBool,
 ) -> Result<Vec<Problem>, String> {
     let mut problems = fill.problems.clone();
+    let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
+    let needs_outline = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| !d.arcs.is_empty() || !d.closed);
+    let outline = needs_outline.then(|| view.outline_edges());
+    let curved = outline.as_ref().is_some_and(super::drc::Outline::has_curved_contours);
+    let has_open = outline.as_ref().is_some_and(super::drc::Outline::has_open_edges);
     let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
     for zone in &fill.zones {
         let Some(authored) = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)) else {
@@ -1207,6 +1238,29 @@ pub(in crate::board) async fn diagnostics_for_fill_incremental(
         for island in &zone.islands {
             super::work::yield_unit().await;
             check_cancel(Some(canceled))?;
+            let violates_edge = if let Some(outline) = outline.as_ref().filter(|_| curved) {
+                match outline.clears_copper(&island.region, edge_clearance_nm) {
+                    Ok(clear) => !clear,
+                    Err(message) => return Ok(unavailable(view, message)),
+                }
+            } else if let Some(outline) = outline.as_ref().filter(|_| has_open) {
+                match outline.clears_open_edges(&island.region, edge_clearance_nm) {
+                    Ok(clear) => !clear,
+                    Err(message) => return Ok(unavailable(view, message)),
+                }
+            } else {
+                false
+            };
+            if violates_edge {
+                problems.push(Problem {
+                    kind: ProblemKind::BoardEdge,
+                    zone: zone.id,
+                    message: layer_message(view, authored, zone.layer, "Filled copper violates the board-edge clearance.".into()),
+                    at: authored.points[0],
+                    items: Vec::new(),
+                    measure: None,
+                });
+            }
             if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
                 problems.push(Problem {
                     kind: ProblemKind::Fabrication,

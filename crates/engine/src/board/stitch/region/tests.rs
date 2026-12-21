@@ -336,6 +336,7 @@ fn prepared_stitch_dry_run_flag_matches_request() {
     let board_id = view(&s).target.board;
     let before = s.snapshot().unwrap();
     let revision = s.revision();
+    let can_undo = s.inspect()["can_undo"].clone();
     for dry_run in [Some(true), Some(false), None] {
         let mut params = json!({
             "board": board_id,
@@ -357,6 +358,7 @@ fn prepared_stitch_dry_run_flag_matches_request() {
             let (after_rev, report) = s.commit_copper_edit_with_report(prepared).unwrap();
             assert_eq!(after_rev, revision);
             assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+            assert_eq!(s.inspect()["can_undo"], can_undo);
             assert_eq!(report.unwrap()["stitching"]["dry_run"], true);
         }
     }
@@ -1179,4 +1181,109 @@ fn browser_snapshot_request_enforces_worker_size_bound() {
     let _reset = Reset(worker::TEST_REQUEST_LIMIT.replace(128));
     let error = worker::encode_snapshot_request(&snapshot, target, Some(rules)).unwrap_err();
     assert_eq!(error, "Fill worker request exceeds its bound.");
+}
+
+/// Incremental zone fills and diagnostics used by `pcb.stitch_zones` enforce the same
+/// curved-outline and open Board Outline path clearances as `fill::compute` and
+/// `diagnostics_for_fill`.
+#[test]
+fn incremental_fill_and_diagnostics_enforce_curved_and_open_outline_clearance() {
+    use crate::board::{
+        drawing::{Direction, DrawingArc},
+        fill::{ProblemKind, compute_incremental},
+    };
+    for curved in [false, true] {
+        let (mut s, zones, _) = two_zone_fixture();
+        let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        // Open straight Board Outline path inside the zone overlap at x = 11 mm, y in [10, 14] mm.
+        let open_line = [Point { x_nm: 11_000_000, y_nm: 10_000_000 }, Point { x_nm: 11_000_000, y_nm: 14_000_000 }];
+        s.apply(crate::ADD_DRAWING, &json!({"layer":outline_layer,"points":open_line,"closed":false,"expected_revision":s.revision()})).unwrap();
+        if curved {
+            // Closed circular Board Outline cut-out centered at (11, 22) mm, radius 2 mm.
+            let cutout_pts = [Point { x_nm: 9_000_000, y_nm: 22_000_000 }, Point { x_nm: 13_000_000, y_nm: 22_000_000 }];
+            let cutout_arcs = [
+                DrawingArc { edge: 0, center: Point { x_nm: 11_000_000, y_nm: 22_000_000 }, direction: Direction::Clockwise },
+                DrawingArc { edge: 1, center: Point { x_nm: 11_000_000, y_nm: 22_000_000 }, direction: Direction::Clockwise },
+            ];
+            s.apply(
+                crate::ADD_DRAWING,
+                &json!({"layer":outline_layer,"points":cutout_pts,"closed":true,"arcs":cutout_arcs,"expected_revision":s.revision()}),
+            )
+            .unwrap();
+        }
+
+        let board = view(&s);
+        let clearance = board.effective_rules().values.edge_clearance_nm;
+        let canceled = AtomicBool::new(false);
+        let fill = {
+            let mut work = std::pin::pin!(compute_incremental(board, &canceled, false));
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
+                    break result.unwrap();
+                }
+            }
+        };
+        assert!(!fill.zones.is_empty());
+        for zone in &fill.zones {
+            assert!(!zone.islands.is_empty(), "curved={curved}: expected filled islands");
+            for island in &zone.islands {
+                assert!(
+                    board.outline_edges().clears_open_edges(&island.region, clearance).unwrap(),
+                    "curved={curved}: incremental fill must keep edge clearance from open outline paths"
+                );
+                assert_eq!(island.region.contains([11_000_000, 12_000_000]).unwrap(), Some(false));
+                if curved {
+                    assert!(
+                        board.outline_edges().clears_copper(&island.region, clearance).unwrap(),
+                        "incremental fill must keep edge clearance from curved Board Outline"
+                    );
+                    assert_eq!(island.region.contains([11_000_000, 22_000_000]).unwrap(), Some(false));
+                }
+            }
+        }
+        let valid_problems = {
+            let mut work = std::pin::pin!(diagnostics_for_fill_incremental(board, &fill, &canceled));
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
+                    break result.unwrap();
+                }
+            }
+        };
+        assert!(valid_problems.iter().all(|p| p.kind != ProblemKind::BoardEdge), "curved={curved}: {valid_problems:?}");
+
+        // Tampering an island to cross the open outline path (or curved cut-out) must trigger BoardEdge.
+        let mut tampered = (*fill).clone();
+        tampered.zones.truncate(1);
+        tampered.zones[0].islands.truncate(1);
+        tampered.zones[0].islands[0].region = if curved {
+            Regions::polygon(&[[10_000_000, 21_000_000], [12_000_000, 21_000_000], [12_000_000, 23_000_000], [10_000_000, 23_000_000]]).unwrap()
+        } else {
+            Regions::polygon(&[[10_000_000, 11_000_000], [12_000_000, 11_000_000], [12_000_000, 13_000_000], [10_000_000, 13_000_000]]).unwrap()
+        };
+        let tampered_problems = {
+            let mut work = std::pin::pin!(diagnostics_for_fill_incremental(board, &tampered, &canceled));
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(result) = Future::poll(work.as_mut(), &mut cx) {
+                    break result.unwrap();
+                }
+            }
+        };
+        assert!(
+            tampered_problems.iter().any(|p| p.kind == ProblemKind::BoardEdge),
+            "curved={curved}: expected BoardEdge on tampered island, got {tampered_problems:?}"
+        );
+
+        // Stitching on the same board must succeed cleanly without placing a via on the open path.
+        let result = stitch(&mut s, zones, json!({"dry_run": true})).unwrap();
+        let vias = result["stitching"]["vias"].as_array().unwrap();
+        assert!(!vias.is_empty(), "curved={curved}: expected valid stitch sites outside the exclusions");
+        for via in vias {
+            let x = via["at"]["x_nm"].as_i64().unwrap();
+            let y = via["at"]["y_nm"].as_i64().unwrap();
+            assert!(!(x == 11_000_000 && (10_000_000..=14_000_000).contains(&y)), "curved={curved}: via placed on open outline path");
+        }
+    }
 }
