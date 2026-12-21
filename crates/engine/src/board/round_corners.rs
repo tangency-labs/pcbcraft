@@ -684,7 +684,7 @@ fn kept_point(centre: Point, ideal: Vec2, outward: Vec2, keep: Keep, circle: Opt
                 None => false,
             };
             let key = (loose, norm(sub(float(candidate), ideal)));
-            if best.as_ref().is_none_or(|(best, _)| key.0 < best.0 || key.0 == best.0 && key.1 < best.1) {
+            if best.as_ref().is_none_or(|(best, _)| if key.0 != best.0 { best.0 } else { key.1 < best.1 }) {
                 best = Some((key, candidate));
             }
         }
