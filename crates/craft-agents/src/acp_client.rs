@@ -107,6 +107,18 @@ impl AcpBackend {
         self.request(Pending::SessionNew, "session/new", params);
     }
 
+    /// Forget the session a sign-in demand ended, with every request sent in it. A late reply to
+    /// its prompt must not end a task of the session opened after sign-in, and a late reply to a
+    /// setting must not ask for sign-in again. The prompt's cancellation deadline goes with it,
+    /// since no reply can clear it any more.
+    fn retire_session(&mut self) {
+        self.session = None;
+        self.modern_config = false;
+        self.config_pending = None;
+        self.pending.retain(|_, request| matches!(request, Pending::Initialize | Pending::SessionNew | Pending::Authenticate));
+        self.cancelling = None;
+    }
+
     /// Apply one message from the agent: match a reply to its request, or pass on what it streams and asks.
     fn handle(&mut self, msg: Incoming, out: &mut Vec<Event>) {
         match msg {
@@ -189,10 +201,7 @@ impl AcpBackend {
                         }
                         let auth = acp::needs_sign_in(code, &message);
                         if auth {
-                            self.session = None;
-                            self.modern_config = false;
-                            self.config_pending = None;
-                            self.pending.retain(|_, request| *request != Pending::SetConfig);
+                            self.retire_session();
                             if what == Pending::Prompt {
                                 out.push(Event::TurnEnded { reason: "auth".into() });
                             }
@@ -485,6 +494,58 @@ mod tests {
         backend.handle(Incoming::Reply { id: old_prompt, result: Ok(json!({"stopReason":"cancelled"})) }, &mut events);
         assert!(events.is_empty(), "an old reply must not end the new turn or clear its cancellation deadline");
         assert!(matches!(backend.poll_at(Instant::now() + CANCEL_GRACE).as_slice(), [Event::Exited { .. }]));
+    }
+
+    /// A prompt still unanswered when a setting request demands sign-in belongs to the session the
+    /// demand ended: its late reply does not end the task of the session opened after sign-in.
+    #[test]
+    fn a_prompt_reply_from_before_sign_in_does_not_end_the_next_task() {
+        for setting in 0..3 {
+            let mut backend = ready_backend().unwrap();
+            backend.prompt(&[PromptPart::Text("old task".into())]);
+            let old_prompt = backend.next_id;
+            match setting {
+                0 => backend.set_config_option("provider.model", "smart"),
+                1 => backend.set_mode("plan"),
+                _ => backend.set_model("smart"),
+            }
+            let mut events = Vec::new();
+            backend.handle(Incoming::Reply { id: backend.next_id, result: Err((acp::AUTH_REQUIRED, "Authentication required".into())) }, &mut events);
+            assert!(matches!(events.last(), Some(Event::AuthRequired { .. })), "{events:?}");
+            backend.authenticate("browser");
+            backend.handle(Incoming::Reply { id: backend.next_id, result: Ok(json!({})) }, &mut events);
+            backend.handle(Incoming::Reply { id: backend.next_id, result: Ok(json!({"sessionId":"s2"})) }, &mut events);
+            assert!(matches!(events.last(), Some(Event::Ready { .. })), "{events:?}");
+            events.clear();
+            backend.prompt(&[PromptPart::Text("new task".into())]);
+            let new_prompt = backend.next_id;
+            backend.handle(Incoming::Reply { id: old_prompt, result: Ok(json!({"stopReason":"end_turn"})) }, &mut events);
+            backend.handle(Incoming::Reply { id: old_prompt, result: Err((-32603, "the old session is gone".into())) }, &mut events);
+            assert!(events.is_empty(), "a reply to the old session's prompt must not end the new task: {events:?}");
+            backend.handle(Incoming::Reply { id: new_prompt, result: Ok(json!({"stopReason":"end_turn"})) }, &mut events);
+            assert!(
+                matches!(events.as_slice(), [Event::TurnEnded { reason }] if reason.is_empty()),
+                "the new task ends on its own reply: {events:?}"
+            );
+            backend.shutdown(true);
+        }
+    }
+
+    /// A sign-in demand also retires the deadline of a prompt that was being stopped: the agent is
+    /// not disconnected while the person signs in.
+    #[test]
+    fn a_sign_in_demand_retires_the_stopped_prompts_deadline() {
+        let mut backend = ready_backend().unwrap();
+        backend.prompt(&[PromptPart::Text("old task".into())]);
+        backend.set_model("smart");
+        let setting = backend.next_id;
+        backend.cancel();
+        let mut events = Vec::new();
+        backend.handle(Incoming::Reply { id: setting, result: Err((acp::AUTH_REQUIRED, "Authentication required".into())) }, &mut events);
+        assert!(matches!(events.as_slice(), [Event::AuthRequired { .. }]), "{events:?}");
+        assert!(backend.poll_at(Instant::now() + CANCEL_GRACE).is_empty(), "the ended session's prompt has no deadline left");
+        assert!(backend.pid().is_some() && !backend.exited);
+        backend.shutdown(true);
     }
 
     fn snapshot(session: &str, value: &str) -> Value {
