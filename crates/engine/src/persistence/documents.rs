@@ -3758,13 +3758,13 @@ fn write_decoupling_tail(out: &mut Vec<u8>, decoupling: &crate::decoupling::Deco
 }
 
 /// Write a list of project records with one record per line, so a changed record changes one line.
-fn write_records(out: &mut Vec<u8>, name: &str, records: &[impl Serialize]) -> Result<(), String> {
+fn write_records(out: &mut impl Write, name: &str, records: &[impl Serialize]) -> Result<(), String> {
     writeln!(out, "  \"{name}\": [").map_err(|error| error.to_string())?;
     for (index, record) in records.iter().enumerate() {
         let comma = if index + 1 == records.len() { "" } else { "," };
         writeln!(out, "    {}{comma}", json(record)?).map_err(|error| error.to_string())?;
     }
-    out.extend_from_slice(b"  ],\n");
+    out.write_all(b"  ],\n").map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -3862,6 +3862,62 @@ pub(crate) fn design_rules_entry(rules: &[Arc<crate::design_rules::Rule>]) -> Re
     Ok(format!("  \"design_rules\": {},\n", crate::design_rules::encode(rules)?))
 }
 
+/// Optional `project.json` ownership flags written when a newer format takes precedence over
+/// project/79 (`comments`) or project/74 (`simulation_setup`).
+const COMMENTS_FLAG_FIELD: &[u8] = b"  \"comments\": true,\n";
+const SIMULATION_SETUP_FLAG_FIELD: &[u8] = b"  \"simulation_setup\": true,\n";
+
+/// Whether `project.json` writes `"comments": true` because a newer format takes precedence over project/79.
+fn writes_comments_flag(p: &Project) -> bool {
+    p.owns_comments
+        && (!p.decoupling.is_empty()
+            || !p.rating_rules.is_empty()
+            || !p.erc_waivers.is_empty()
+            || has_placement_columns(p)
+            || p.net_classes.has_hole_limits()
+            || !p.schematic_matching_groups().is_empty())
+}
+
+/// Whether `project.json` writes `"simulation_setup": true` because a newer format takes precedence over project/74.
+fn writes_simulation_setup_flag(p: &Project, has_alternates: bool) -> bool {
+    (p.net_classes.has_thermal()
+        || has_alternates
+        || p.page_reference_settings.is_some()
+        || p.owns_comments
+        || !p.decoupling.is_empty()
+        || !p.rating_rules.is_empty()
+        || !p.erc_waivers.is_empty()
+        || has_placement_columns(p)
+        || p.net_classes.has_hole_limits()
+        || !p.schematic_matching_groups().is_empty())
+        && !p.simulation_setups.is_empty()
+}
+
+/// Exact bytes omitted from `project.json` when temporary empty-registry validation clears
+/// `design_rules` and (for schematic-only projects without a board) `board.matching_groups`:
+/// the serialized `design_rules` and schematic `matching_groups` fields plus any dependent
+/// `"comments": true`, `"simulation_setup": true`, or format-header length change. Encoding uses
+/// only stored record data and does not consult `net_registry`.
+pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Project) -> Result<usize, String> {
+    let rule_bytes = if stripped_project.design_rules.is_empty() { design_rules_entry(&full_project.design_rules)?.len() } else { 0 };
+    let groups = full_project.schematic_matching_groups();
+    if groups.is_empty() || !stripped_project.schematic_matching_groups().is_empty() {
+        return Ok(rule_bytes);
+    }
+    let mut bytes = BoardByteCounter::default();
+    write_records(&mut bytes, "matching_groups", groups)?;
+    let format_delta = project_write_format(full_project).len().saturating_sub(project_write_format(stripped_project).len());
+    let comments_delta = if writes_comments_flag(full_project) && !writes_comments_flag(stripped_project) { COMMENTS_FLAG_FIELD.len() } else { 0 };
+    let has_alternates = full_project.components.values().any(|part| !part.alternates.is_empty());
+    let simulation_delta =
+        if writes_simulation_setup_flag(full_project, has_alternates) && !writes_simulation_setup_flag(stripped_project, has_alternates) {
+            SIMULATION_SETUP_FLAG_FIELD.len()
+        } else {
+            0
+        };
+    Ok(rule_bytes.saturating_add(bytes.0).saturating_add(format_delta).saturating_add(comments_delta).saturating_add(simulation_delta))
+}
+
 /// Exact byte length of the `reference_intent` field written into `board.json`; zero when empty.
 /// Encoding uses only the stored intent's UUIDs and metadata and does not consult `net_registry`.
 fn reference_intent_entry_bytes(intent: &crate::board::reference_intent::StoredReferenceIntent) -> Result<usize, String> {
@@ -3879,36 +3935,50 @@ fn reference_intent_entry_bytes(intent: &crate::board::reference_intent::StoredR
     Ok(bytes.0)
 }
 
-/// Exact bytes omitted from `board.json` when `intent` is cleared from `board_without_intent`
-/// during temporary empty-registry validation: the serialized `reference_intent` field plus the
-/// dependent `"pad_override_format": true` compatibility marker whenever clearing `intent` causes
-/// [`board_metadata_tail`] to omit that marker. Encoding uses only the stored intent's UUIDs and
-/// metadata and does not consult `net_registry`.
-pub(crate) fn reference_intent_omitted_bytes(
-    board_without_intent: &Board,
-    intent: &crate::board::reference_intent::StoredReferenceIntent,
-) -> Result<usize, String> {
-    let entry_bytes = reference_intent_entry_bytes(intent)?;
-    if entry_bytes == 0 || !board_without_intent.pad_override_format {
-        return Ok(entry_bytes);
-    }
-    let mut placements = BoardPlacementFormat::default();
-    for footprint in board_without_intent.footprints() {
-        placements.observe(footprint);
-    }
-    if placements.has_pad_overrides {
-        return Ok(entry_bytes);
-    }
-    let has_stitch_groups = board_without_intent.vias.iter().any(|via| via.stitch_group.is_some());
-    let mut drawings = BoardDrawingFormat::default();
-    if let Some(data) = &board_without_intent.drawings {
-        for item in &data.items {
-            drawings.observe(item);
+/// Exact bytes omitted from `board.json` when temporary empty-registry validation clears
+/// `zones`, `pour_keepouts`, `matching_groups`, `reference_intent`, and `relations` from
+/// `stripped_board`: the serialized bytes of those five fields plus any dependent header-format
+/// length change (such as `pcbcraft-board/101` dropping to a two-digit format) and any dependent
+/// `"pad_override_format": true` compatibility marker removed by clearing them. Encoding uses
+/// only stored record data and does not consult `net_registry`.
+pub(crate) fn omitted_board_bytes(full_board: &Board, stripped_board: &Board) -> Result<usize, String> {
+    let mut bytes = BoardByteCounter::default();
+    if let Some(relations) = &full_board.relations
+        && stripped_board.relations.is_none()
+    {
+        bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
+        let mut first = true;
+        for relation in &relations.relations {
+            write_record(&mut bytes, &mut first, relation)?;
         }
+        bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
     }
-    let marker_bytes =
-        if has_other_pad_override_marker_trigger(board_without_intent, has_stitch_groups, drawings) { 0 } else { PAD_OVERRIDE_FORMAT_MARKER.len() };
-    Ok(entry_bytes.saturating_add(marker_bytes))
+    if stripped_board.matching_groups.is_empty() {
+        write_optional_rows_with_end(&mut bytes, b"  \"matching_groups\": [\n", LIST_END, &full_board.matching_groups)?;
+    }
+    if stripped_board.zones.is_empty() {
+        write_optional_rows_with_end(&mut bytes, b"  \"zones\": [\n", LIST_END, &full_board.zones)?;
+    }
+    if stripped_board.pour_keepouts.is_empty() {
+        write_optional_rows_with_end(&mut bytes, b"  \"pour_keepouts\": [\n", LIST_END, &full_board.pour_keepouts)?;
+    }
+    let intent_bytes = if stripped_board.reference_intent.is_empty() { reference_intent_entry_bytes(&full_board.reference_intent)? } else { 0 };
+    let field_bytes = bytes.0.saturating_add(intent_bytes);
+    if field_bytes == 0 {
+        return Ok(0);
+    }
+    let (has_stitch_groups, has_via_protection, placements, drawings) = board_format_facts(stripped_board);
+    let full_format = board_write_format(full_board, has_stitch_groups, has_via_protection, || placements, || drawings);
+    let stripped_format = board_write_format(stripped_board, has_stitch_groups, has_via_protection, || placements, || drawings);
+    let format_delta = full_format.len().saturating_sub(stripped_format.len());
+    let marker_delta = if writes_pad_override_format_marker(full_board, has_stitch_groups, drawings, placements)
+        && !writes_pad_override_format_marker(stripped_board, has_stitch_groups, drawings, placements)
+    {
+        PAD_OVERRIDE_FORMAT_MARKER.len()
+    } else {
+        0
+    };
+    Ok(field_bytes.saturating_add(format_delta).saturating_add(marker_delta))
 }
 
 /// Apply the native writer's per-document and folder-total limits to `documents` plus bytes
@@ -4411,21 +4481,9 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        let groups = p.schematic_matching_groups();
         // /75, /76 and /78 to /85 own the setup document only through this flag; /74 owns it implicitly.
-        if (p.net_classes.has_thermal()
-            || self.header.has_alternates
-            || p.page_reference_settings.is_some()
-            || p.owns_comments
-            || !p.decoupling.is_empty()
-            || !p.rating_rules.is_empty()
-            || !p.erc_waivers.is_empty()
-            || has_placement_columns(p)
-            || p.net_classes.has_hole_limits()
-            || !groups.is_empty())
-            && !p.simulation_setups.is_empty()
-        {
-            self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
+        if writes_simulation_setup_flag(p, self.header.has_alternates) {
+            self.bytes.extend_from_slice(SIMULATION_SETUP_FLAG_FIELD);
         }
         write_parameters(&mut self.bytes, &p.parameters)?;
         write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
@@ -4709,15 +4767,8 @@ impl DocumentsEncoder {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
                     // /80 to /85 own the `comments` folder only through this flag; /79 owns it implicitly.
-                    if p.owns_comments
-                        && (!p.decoupling.is_empty()
-                            || !p.rating_rules.is_empty()
-                            || !p.erc_waivers.is_empty()
-                            || has_placement_columns(p)
-                            || p.net_classes.has_hole_limits()
-                            || !p.schematic_matching_groups().is_empty())
-                    {
-                        self.bytes.extend_from_slice(b"  \"comments\": true,\n");
+                    if writes_comments_flag(p) {
+                        self.bytes.extend_from_slice(COMMENTS_FLAG_FIELD);
                     }
                     let ties = !p.decoupling.is_empty();
                     if ties {
@@ -5948,40 +5999,36 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
     Ok(())
 }
 
+/// Gather via, placement, and drawing write-format facts for `board` in a single pass.
+fn board_format_facts(board: &Board) -> (bool, bool, BoardPlacementFormat, BoardDrawingFormat) {
+    let (mut has_stitch_groups, mut has_via_protection) = (false, false);
+    for via in &board.vias {
+        has_stitch_groups |= via.stitch_group.is_some();
+        has_via_protection |= via.protection.is_some();
+        if has_stitch_groups {
+            break;
+        }
+    }
+    let mut placements = BoardPlacementFormat::default();
+    for footprint in board.footprints() {
+        placements.observe(footprint);
+    }
+    let mut drawings = BoardDrawingFormat::default();
+    if let Some(data) = &board.drawings {
+        for item in &data.items {
+            drawings.observe(item);
+        }
+    }
+    (has_stitch_groups, has_via_protection, placements, drawings)
+}
+
 impl Project {
     /// The native board header Save writes for this snapshot, if it has a board document.
     /// Shared with the app's persistence adapter, not part of the command API.
     #[doc(hidden)]
     pub fn board_write_format(&self) -> &'static str {
-        let (mut has_stitch_groups, mut has_via_protection) = (false, false);
-        for via in &self.board.vias {
-            has_stitch_groups |= via.stitch_group.is_some();
-            has_via_protection |= via.protection.is_some();
-            if has_stitch_groups {
-                break;
-            }
-        }
-        board_write_format(
-            &self.board,
-            has_stitch_groups,
-            has_via_protection,
-            || {
-                let mut placements = BoardPlacementFormat::default();
-                for footprint in self.board.footprints() {
-                    placements.observe(footprint);
-                }
-                placements
-            },
-            || {
-                let mut drawings = BoardDrawingFormat::default();
-                if let Some(data) = &self.board.drawings {
-                    for item in &data.items {
-                        drawings.observe(item);
-                    }
-                }
-                drawings
-            },
-        )
+        let (has_stitch_groups, has_via_protection, placements, drawings) = board_format_facts(&self.board);
+        board_write_format(&self.board, has_stitch_groups, has_via_protection, || placements, || drawings)
     }
 }
 
@@ -6137,30 +6184,25 @@ impl BoardHeaderSteps {
 /// Compatibility marker preserving format-60 pad-override awareness under newer board headers.
 const PAD_OVERRIDE_FORMAT_MARKER: &[u8] = b"  \"pad_override_format\": true,\n";
 
-/// Whether a feature other than `reference_intent` takes precedence over format 60 and causes
-/// [`board_metadata_tail`] to preserve `pad_override_format` when no pad overrides remain.
-fn has_other_pad_override_marker_trigger(board: &Board, has_stitch_groups: bool, drawings: BoardDrawingFormat) -> bool {
-    drawings.has_curved
-        || has_stitch_groups
-        || board.relations.as_deref().is_some_and(|relations| !relations.has_driving() || relations.has_slanted())
-        || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule)
-        || crate::board::matching_groups::has_path_members(&board.matching_groups)
-        || board.dimension_follow == crate::board::relations::Follow::KeepLayout
-        || drawings.has_code
-        || board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty())
-        || crate::board::matching_groups::has_pair_matching(&board.matching_groups)
-        || board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default())
-        || board.zones.iter().any(|zone| zone.options.hatch.is_some())
-        || board.zones.iter().any(|zone| zone.outline_tie.is_some())
-        || !board.waivers.is_empty()
-        || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
-        || board.vias.iter().any(|via| via.span.is_some())
-}
-
 /// Whether [`board_metadata_tail`] emits [`PAD_OVERRIDE_FORMAT_MARKER`] for `board`.
 fn writes_pad_override_format_marker(board: &Board, has_stitch_groups: bool, drawings: BoardDrawingFormat, placements: BoardPlacementFormat) -> bool {
     board.pad_override_format
-        && (!board.reference_intent.is_empty() || has_other_pad_override_marker_trigger(board, has_stitch_groups, drawings))
+        && (!board.reference_intent.is_empty()
+            || drawings.has_curved
+            || has_stitch_groups
+            || board.relations.as_deref().is_some_and(|relations| !relations.has_driving() || relations.has_slanted())
+            || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule)
+            || crate::board::matching_groups::has_path_members(&board.matching_groups)
+            || board.dimension_follow == crate::board::relations::Follow::KeepLayout
+            || drawings.has_code
+            || board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty())
+            || crate::board::matching_groups::has_pair_matching(&board.matching_groups)
+            || board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default())
+            || board.zones.iter().any(|zone| zone.options.hatch.is_some())
+            || board.zones.iter().any(|zone| zone.outline_tie.is_some())
+            || !board.waivers.is_empty()
+            || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
+            || board.vias.iter().any(|via| via.span.is_some()))
         && !placements.has_pad_overrides
 }
 
@@ -7431,8 +7473,8 @@ mod tests {
     #[test]
     fn reference_intent_omitted_bytes_match_encoder_and_folder_limit() {
         use super::{
-            Documents, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, PAD_OVERRIDE_FORMAT_MARKER, check_omitted_document_bytes,
-            reference_intent_entry_bytes, reference_intent_omitted_bytes,
+            Documents, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, PAD_OVERRIDE_FORMAT_MARKER, check_omitted_document_bytes, omitted_board_bytes,
+            reference_intent_entry_bytes,
         };
         use crate::board::reference_intent::StoredReferenceIntent;
 
@@ -7444,7 +7486,7 @@ mod tests {
         let plain_docs = encode_documents(plain.clone()).unwrap();
         let plain_board_len = plain_docs[&board_path].len();
         assert_eq!(reference_intent_entry_bytes(&plain.board.reference_intent).unwrap(), 0);
-        assert_eq!(reference_intent_omitted_bytes(&plain.board, &plain.board.reference_intent).unwrap(), 0);
+        assert_eq!(omitted_board_bytes(&plain.board, &plain.board).unwrap(), 0);
 
         let profile_id = uuid::Uuid::from_u128(0x1157);
         let samples = [
@@ -7460,10 +7502,11 @@ mod tests {
         let mut last_with_intent = None;
         for sample in samples {
             let intent: StoredReferenceIntent = serde_json::from_value(sample).unwrap();
-            let counted = reference_intent_omitted_bytes(&plain.board, &intent).unwrap();
-            assert_eq!(counted, reference_intent_entry_bytes(&intent).unwrap());
+            let entry_len = reference_intent_entry_bytes(&intent).unwrap();
             let mut with_intent = (*plain).clone();
             Arc::make_mut(&mut with_intent.board).reference_intent = Arc::new(intent);
+            let counted = omitted_board_bytes(&with_intent.board, &plain.board).unwrap();
+            assert_eq!(counted, entry_len);
             let with_docs = encode_documents(Arc::new(with_intent.clone())).unwrap();
             assert_eq!(with_docs[&board_path].len() - plain_board_len, counted);
             last_with_intent = Some((with_intent, counted));
@@ -7482,7 +7525,7 @@ mod tests {
         Arc::make_mut(&mut pad_fmt_with.board).reference_intent = Arc::new(intent.clone());
         let pad_fmt_with_docs = encode_documents(Arc::new(pad_fmt_with.clone())).unwrap();
         assert_eq!(super::document_format(&pad_fmt_with_docs[&board_path]).as_deref(), Some(super::REFERENCE_INTENT_BOARD_FORMAT));
-        let pad_fmt_omitted = reference_intent_omitted_bytes(&pad_fmt_without.board, &intent).unwrap();
+        let pad_fmt_omitted = omitted_board_bytes(&pad_fmt_with.board, &pad_fmt_without.board).unwrap();
         assert_eq!(pad_fmt_omitted, entry_bytes + PAD_OVERRIDE_FORMAT_MARKER.len());
         assert_eq!(pad_fmt_with_docs[&board_path].len() - pad_fmt_without_docs[&board_path].len(), pad_fmt_omitted);
         let validated_pad_fmt = crate::clipboard::validate_candidate(pad_fmt_with.clone()).unwrap();
@@ -7496,8 +7539,8 @@ mod tests {
         let keep_layout_without_docs = encode_documents(Arc::new(keep_layout_without.clone())).unwrap();
         let mut keep_layout_with = keep_layout_without.clone();
         Arc::make_mut(&mut keep_layout_with.board).reference_intent = Arc::new(intent.clone());
-        let keep_layout_with_docs = encode_documents(Arc::new(keep_layout_with)).unwrap();
-        let keep_layout_omitted = reference_intent_omitted_bytes(&keep_layout_without.board, &intent).unwrap();
+        let keep_layout_with_docs = encode_documents(Arc::new(keep_layout_with.clone())).unwrap();
+        let keep_layout_omitted = omitted_board_bytes(&keep_layout_with.board, &keep_layout_without.board).unwrap();
         assert_eq!(keep_layout_omitted, entry_bytes);
         assert_eq!(keep_layout_with_docs[&board_path].len() - keep_layout_without_docs[&board_path].len(), keep_layout_omitted);
 
@@ -7513,8 +7556,8 @@ mod tests {
         let override_without_docs = encode_documents(Arc::new(override_without.clone())).unwrap();
         let mut override_with = override_without.clone();
         Arc::make_mut(&mut override_with.board).reference_intent = Arc::new(intent.clone());
-        let override_with_docs = encode_documents(Arc::new(override_with)).unwrap();
-        let override_omitted = reference_intent_omitted_bytes(&override_without.board, &intent).unwrap();
+        let override_with_docs = encode_documents(Arc::new(override_with.clone())).unwrap();
+        let override_omitted = omitted_board_bytes(&override_with.board, &override_without.board).unwrap();
         assert_eq!(override_omitted, entry_bytes);
         assert_eq!(override_with_docs[&board_path].len() - override_without_docs[&board_path].len(), override_omitted);
 
@@ -7558,6 +7601,397 @@ mod tests {
         let flat_headroom = MAX_DOCUMENT_BYTES - flat_docs[&adopted_board_path].len();
         assert!(super::encode_documents_with_omitted_bytes(flat.clone(), 0, flat_headroom).is_ok());
         assert!(super::encode_documents_with_omitted_bytes(flat, 0, flat_headroom + 1).unwrap_err().contains(&adopted_board_path));
+    }
+
+    /// Omitted-byte accounting in `clipboard::validate_candidate` matches `encode_documents` to
+    /// the byte for `zones` (including hatched and format-101 outline-tied zones), `pour_keepouts`,
+    /// `matching_groups` (on a board and on a schematic-only project), `relations`, and
+    /// `reference_intent`, and enforces the 48 MiB folder total at the exact boundary including
+    /// for a zone-only board that skips `needs_board_size_check`.
+    #[test]
+    fn omitted_board_and_entry_bytes_cover_zones_keepouts_groups_and_relations() {
+        use super::{
+            COMMENTS_FLAG_FIELD, MAX_DOCUMENTS_BYTES, PAD_OVERRIDE_FORMAT_MARKER, SIMULATION_SETUP_FLAG_FIELD, omitted_board_bytes,
+            omitted_entry_bytes,
+        };
+        use crate::{
+            ADD_DRAWING, CommandError, INITIALIZE_BOARD_SETUP,
+            board::{
+                drc::waivers::Waiver,
+                matching_groups::CREATE as CREATE_GROUP,
+                plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE, PlaneZoneReview},
+                reference_intent::StoredReferenceIntent,
+                relations::{
+                    Relations,
+                    commands::{ADD as ADD_RELATION, FEATURES as RELATION_FEATURES},
+                },
+                setup::LayerPurpose,
+                zones::{Hatch, Options, PourKeepout},
+            },
+            net_labels,
+            nets::AnchorKind,
+            persistence::assets,
+            review_comments::ADD as ADD_COMMENT,
+            sheet_text::{DEFAULT_HEIGHT_NM, Text as SheetText},
+            sheets::CREATE_SHEET,
+            simulation_setup::{Configuration as SimConfig, SET_SETUP},
+        };
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        fn strip_like_clipboard(project: &Project) -> Project {
+            let mut stripped = project.clone();
+            stripped.design_rules = Arc::default();
+            let board = Arc::make_mut(&mut stripped.board);
+            board.zones.clear();
+            board.pour_keepouts.clear();
+            board.matching_groups = Arc::default();
+            board.reference_intent = Arc::default();
+            board.relations = None;
+            stripped
+        }
+
+        fn assert_board_delta_exact(full: &Project) -> usize {
+            let stripped = strip_like_clipboard(full);
+            let board_path = full.board_document_path().unwrap();
+            let full_docs = encode_documents(Arc::new(full.clone())).unwrap();
+            let stripped_docs = encode_documents(Arc::new(stripped.clone())).unwrap();
+            let expected = full_docs[&board_path].len() - stripped_docs[&board_path].len();
+            let counted = omitted_board_bytes(&full.board, &stripped.board).unwrap();
+            assert_eq!(counted, expected, "board format full={} stripped={}", full.board_write_format(), stripped.board_write_format());
+            counted
+        }
+
+        fn add_named_net(session: &mut Session, name: &str, x_nm: i64) -> Uuid {
+            session
+                .apply(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}))
+                .unwrap();
+            let project = session.project().unwrap();
+            let label = project.net_labels().iter().find(|label| label.name == name).unwrap();
+            project
+                .net_registry
+                .records
+                .iter()
+                .find(|record| record.primary.kind == AnchorKind::Label && record.primary.object == label.id)
+                .unwrap()
+                .id
+        }
+
+        fn pad_folder_to(session: &Session, project: &Project, target_total: usize) -> Project {
+            let mut pad_session = Session::default();
+            pad_session.open_snapshot(Arc::new(project.clone()));
+            for index in 0..52usize {
+                pad_session.apply(CREATE_SHEET, &json!({"name":format!("Pad {index}"),"expected_revision":pad_session.revision()})).unwrap();
+            }
+            let mut padded = (*pad_session.snapshot().unwrap()).clone();
+            let note_text = vec!["a".repeat(127); 16].join("\n");
+            let mut next_id = padded.allocation_high_water().saturating_add(1);
+            let sheets = Arc::make_mut(&mut padded.sheets);
+            for sheet in sheets.iter_mut().skip(session.project().unwrap().sheets.len()) {
+                let texts = Arc::make_mut(&mut sheet.texts);
+                for row in 0..256usize {
+                    let id = next_id;
+                    next_id += 1;
+                    texts.push(SheetText {
+                        id,
+                        text: note_text.clone(),
+                        at: Point { x_nm: 0, y_nm: i64::try_from(row).unwrap() * 2_000_000 },
+                        rotation: 0,
+                        height_nm: DEFAULT_HEIGHT_NM,
+                        align: crate::schematic::TextAlign::Start,
+                    });
+                }
+            }
+            padded.numeric_id_high_water = Some(padded.allocation_high_water().max(next_id));
+            let base_docs = encode_documents(Arc::new(padded.clone())).unwrap();
+            let base_total: usize = base_docs.values().map(Vec::len).sum();
+            assert!(base_total < target_total, "base_total {base_total} >= target_total {target_total}");
+            let mut remaining = target_total - base_total;
+            let payloads = Arc::make_mut(&mut padded.asset_payloads);
+            let mut tag = 1u8;
+            while remaining > 0 {
+                let count = remaining.min(assets::MAX_ASSET_BYTES);
+                assets::store(payloads, vec![tag; count]).unwrap();
+                remaining -= count;
+                tag += 1;
+            }
+            padded
+        }
+
+        // 1. Zone-only board (no copper, assignments, mapped footprints, test points, intent or
+        // relations) with a format-101 outline-tied plane: needs_board_size_check is false, and
+        // clearing the tied zone drops both the zone bytes and the 1-byte format-101 header delta
+        // (plus the 31-byte pad_override_format marker when set).
+        let mut zone_only_session = Session::default();
+        zone_only_session.apply("project.new", &json!({"create_board":true})).unwrap();
+        zone_only_session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":zone_only_session.revision()})).unwrap();
+        let net0 = add_named_net(&mut zone_only_session, "GND", 0);
+        let net1 = add_named_net(&mut zone_only_session, "SIG", 2_540_000);
+        let outline_layer = view(&zone_only_session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let copper_layer = copper_layers(&zone_only_session)[0];
+        let stock = vec![
+            Point { x_nm: 0, y_nm: 0 },
+            Point { x_nm: 20_000_000, y_nm: 0 },
+            Point { x_nm: 20_000_000, y_nm: 20_000_000 },
+            Point { x_nm: 0, y_nm: 20_000_000 },
+        ];
+        zone_only_session
+            .apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":stock,"closed":true,"expected_revision":zone_only_session.revision()}))
+            .unwrap();
+        let preview_args = json!({
+            "board": view(&zone_only_session).target.board,
+            "layer": copper_layer,
+            "net": net0,
+            "options": Options::default(),
+            "pullback_nm": 500_000,
+            "tie_to_outline": true,
+            "expected_revision": zone_only_session.revision(),
+        });
+        let review: PlaneZoneReview = serde_json::from_value(zone_only_session.execute(PREVIEW_PLANE_ZONE, &preview_args).unwrap()).unwrap();
+        let mut apply_args = preview_args.clone();
+        apply_args["acceptance"] = json!(review.acceptance);
+        zone_only_session.execute(APPLY_PLANE_ZONE, &apply_args).unwrap();
+        let tied_zone_only = (*zone_only_session.snapshot().unwrap()).clone();
+        assert!(!Session::needs_board_size_check(None, &tied_zone_only));
+        assert_eq!(tied_zone_only.board_write_format(), super::TIED_PLANE_BOARD_FORMAT);
+        let tied_delta = assert_board_delta_exact(&tied_zone_only);
+        assert!(tied_delta > 0);
+
+        // Plain untied zone has 1 byte less format delta than the tied format-101 zone.
+        let mut untied = tied_zone_only.clone();
+        Arc::make_mut(&mut untied.board).zones[0].outline_tie = None;
+        assert_board_delta_exact(&untied);
+
+        // Hatched zone and tied zone with pad_override_format add the 31-byte marker delta.
+        let mut hatched_marked = untied.clone();
+        Arc::make_mut(&mut hatched_marked.board).pad_override_format = true;
+        Arc::make_mut(&mut hatched_marked.board).zones[0].options.hatch = Some(Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 });
+        let hatched_delta = assert_board_delta_exact(&hatched_marked);
+        let mut hatched_unmarked = hatched_marked.clone();
+        Arc::make_mut(&mut hatched_unmarked.board).pad_override_format = false;
+        assert_eq!(hatched_delta - assert_board_delta_exact(&hatched_unmarked), PAD_OVERRIDE_FORMAT_MARKER.len());
+
+        let mut tied_marked = tied_zone_only.clone();
+        Arc::make_mut(&mut tied_marked.board).pad_override_format = true;
+        assert_eq!(assert_board_delta_exact(&tied_marked) - tied_delta, PAD_OVERRIDE_FORMAT_MARKER.len());
+
+        // Alongside a jumper waiver (format 100, 18 bytes), format-101 adds 0 format bytes and 0 marker bytes.
+        let jumper_waiver: Waiver = serde_json::from_value(json!({
+            "id": Uuid::from_u128(0x99),
+            "kind": "jumper_nets",
+            "items": ["pad-1", "pad-2"],
+            "at": {"x_nm": 0, "y_nm": 0},
+            "reason": "Reviewed",
+        }))
+        .unwrap();
+        let mut tied_with_waiver = tied_marked.clone();
+        Arc::make_mut(&mut tied_with_waiver.board).waivers.push(jumper_waiver);
+        assert_eq!(assert_board_delta_exact(&tied_with_waiver), tied_delta - 1);
+
+        // Pour keepouts alone.
+        let mut keepout_only = strip_like_clipboard(&tied_zone_only);
+        Arc::make_mut(&mut keepout_only.board).pour_keepouts.push(PourKeepout {
+            name: "Keepout".into(),
+            layers: vec![copper_layer],
+            points: vec![
+                Point { x_nm: 2_000_000, y_nm: 2_000_000 },
+                Point { x_nm: 8_000_000, y_nm: 2_000_000 },
+                Point { x_nm: 8_000_000, y_nm: 8_000_000 },
+                Point { x_nm: 2_000_000, y_nm: 8_000_000 },
+            ],
+            holes: Vec::new(),
+        });
+        assert_board_delta_exact(&keepout_only);
+
+        // Matching groups alone (plain format 71 and pair-skew format 93 with pad_override_format).
+        let mut group_session = Session::default();
+        group_session.open_snapshot(Arc::new(strip_like_clipboard(&tied_zone_only)));
+        group_session
+            .execute(
+                CREATE_GROUP,
+                &json!({
+                    "expected_revision": group_session.revision(),
+                    "name": "Bus",
+                    "members": [{"kind":"net","net":net0},{"kind":"net","net":net1}],
+                    "reference": {"kind":"net","net":net0},
+                    "tolerance": {"kind":"relative_to_reference","length_nm":1_000_000},
+                }),
+            )
+            .unwrap();
+        let plain_group = (*group_session.snapshot().unwrap()).clone();
+        assert_board_delta_exact(&plain_group);
+        let mut skew_group = plain_group.clone();
+        {
+            let board = Arc::make_mut(&mut skew_group.board);
+            board.pad_override_format = true;
+            Arc::make_mut(&mut board.matching_groups)[0].max_pair_skew_nm = Some(150_000);
+        }
+        assert_board_delta_exact(&skew_group);
+
+        // 2. Relations alone (reference-only with pad_override_format, empty envelope) and all five
+        // collections combined on routed_fixture.
+        let mut rel_session = routed_fixture();
+        let rel_layers = copper_layers(&rel_session);
+        let rel_nets: Vec<Uuid> = rel_session
+            .project()
+            .unwrap()
+            .net_registry
+            .records
+            .iter()
+            .filter(|record| matches!(record.state, crate::nets::State::Active {}))
+            .map(|record| record.id)
+            .take(2)
+            .collect();
+        let fp_ref = |session: &mut Session, index: usize| {
+            let id = session.project().unwrap().board.footprints()[index].id;
+            let features = session.execute(RELATION_FEATURES, &json!({"fp": format!("footprint-{id}")})).unwrap();
+            features["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|item| (item["reference"]["tag"] == "fp.origin").then(|| item["reference"].clone()))
+                .unwrap()
+        };
+        let fp0 = fp_ref(&mut rel_session, 0);
+        let fp1 = fp_ref(&mut rel_session, 1);
+        rel_session
+            .execute(
+                ADD_RELATION,
+                &json!({"expected_revision": rel_session.revision(), "relation": {"kind":"horizontal","refs":[fp0, fp1]}}),
+            )
+            .unwrap();
+        let mut rel_only = (*rel_session.snapshot().unwrap()).clone();
+        Arc::make_mut(&mut rel_only.board).pad_override_format = true;
+        assert_board_delta_exact(&rel_only);
+
+        let mut empty_rel = strip_like_clipboard(&rel_only);
+        Arc::make_mut(&mut empty_rel.board).relations = Some(Arc::new(Relations { relations: Vec::new() }));
+        assert_board_delta_exact(&empty_rel);
+
+        // Combine all five cleared collections on one board and check exact byte match.
+        let mut combined = rel_only.clone();
+        {
+            let board = Arc::make_mut(&mut combined.board);
+            board.zones = vec![untied.board.zones[0].clone()];
+            board.zones[0].layers = vec![rel_layers[0]];
+            board.zones[0].net = rel_nets[0];
+            board.pour_keepouts = vec![PourKeepout {
+                name: "Combined keepout".into(),
+                layers: vec![rel_layers[0]],
+                points: keepout_only.board.pour_keepouts[0].points.clone(),
+                holes: Vec::new(),
+            }];
+            let mut group_rec = plain_group.board.matching_groups[0].clone();
+            group_rec.members = vec![
+                crate::board::matching_groups::Member::Net { net: rel_nets[0] },
+                crate::board::matching_groups::Member::Net { net: rel_nets[1] },
+            ];
+            group_rec.members.sort();
+            group_rec.reference = Some(crate::board::matching_groups::Member::Net { net: rel_nets[0] });
+            board.matching_groups = Arc::new(vec![group_rec]);
+            let intent: StoredReferenceIntent = serde_json::from_value(
+                json!({"plane_defaults":[{"layer":rel_layers[0],"net":rel_nets[0]}],"profiles":[],"reviewed_lineage":[]}),
+            )
+            .unwrap();
+            board.reference_intent = Arc::new(intent);
+        }
+        assert_board_delta_exact(&combined);
+
+        // 3. End-to-end 48 MiB folder-total boundary in clipboard::validate_candidate for the
+        // zone-only format-101 board and for the combined 5-collection board.
+        for (label, base_session, candidate) in [
+            ("zone-only", &zone_only_session, &tied_zone_only),
+            ("combined", &rel_session, &combined),
+        ] {
+            let fits = pad_folder_to(base_session, candidate, MAX_DOCUMENTS_BYTES);
+            let saved_fits = encode_documents(Arc::new(fits.clone())).unwrap();
+            assert_eq!(saved_fits.values().map(Vec::len).sum::<usize>(), MAX_DOCUMENTS_BYTES, "{label}");
+            let accepted = crate::clipboard::validate_candidate(fits).unwrap();
+            assert_eq!(accepted.board.zones.len(), candidate.board.zones.len(), "{label}");
+            assert_eq!(accepted.board.pour_keepouts.len(), candidate.board.pour_keepouts.len(), "{label}");
+            assert_eq!(accepted.board.matching_groups.len(), candidate.board.matching_groups.len(), "{label}");
+            assert_eq!(accepted.board.relations.is_some(), candidate.board.relations.is_some(), "{label}");
+            assert_eq!(accepted.board.reference_intent, candidate.board.reference_intent, "{label}");
+
+            let over = pad_folder_to(base_session, candidate, MAX_DOCUMENTS_BYTES + 1);
+            assert!(encode_documents(Arc::new(over.clone())).unwrap_err().contains("total size limit"), "{label}");
+            let error = crate::clipboard::validate_candidate(over).unwrap_err();
+            assert!(
+                matches!(&error, CommandError::InvalidParams(message) if message.contains("total size limit")),
+                "{label}: {error:?}"
+            );
+        }
+
+        // 4. Schematic-only project (no board): clearing matching_groups removes them from
+        // project.json along with dependent "comments": true and "simulation_setup": true flags.
+        let mut schem = Session::default();
+        schem.apply("project.new", &json!({})).unwrap();
+        let s_net0 = add_named_net(&mut schem, "S0", 0);
+        let s_net1 = add_named_net(&mut schem, "S1", 2_540_000);
+        schem
+            .execute(
+                CREATE_GROUP,
+                &json!({
+                    "expected_revision": schem.revision(),
+                    "name": "SchemBus",
+                    "members": [{"kind":"net","net":s_net0},{"kind":"net","net":s_net1}],
+                    "reference": {"kind":"net","net":s_net0},
+                    "tolerance": {"kind":"relative_to_reference","length_nm":1_000_000},
+                }),
+            )
+            .unwrap();
+        let schem_plain = (*schem.snapshot().unwrap()).clone();
+        assert!(schem_plain.board_target().is_none());
+        let assert_entry_delta_exact = |full: &Project| {
+            let stripped = strip_like_clipboard(full);
+            let full_docs = encode_documents(Arc::new(full.clone())).unwrap();
+            let stripped_docs = encode_documents(Arc::new(stripped.clone())).unwrap();
+            let expected = full_docs[ENTRY_POINT].len() - stripped_docs[ENTRY_POINT].len();
+            let counted = omitted_entry_bytes(full, &stripped).unwrap();
+            assert_eq!(counted, expected);
+            counted
+        };
+        let plain_group_entry_delta = assert_entry_delta_exact(&schem_plain);
+        assert!(plain_group_entry_delta > 0);
+
+        // With simulation_setup only, clearing matching_groups drops "simulation_setup": true.
+        let mut sim_session = Session::default();
+        sim_session.open_snapshot(Arc::new(schem_plain.clone()));
+        sim_session
+            .apply(
+                SET_SETUP,
+                &json!({
+                    "expected_revision": sim_session.revision(),
+                    "configuration": SimConfig { playback_speed: 2.0, ..SimConfig::default() },
+                }),
+            )
+            .unwrap();
+        let schem_sim = (*sim_session.snapshot().unwrap()).clone();
+        assert_eq!(assert_entry_delta_exact(&schem_sim) - plain_group_entry_delta, SIMULATION_SETUP_FLAG_FIELD.len());
+
+        // With review comments, clearing matching_groups drops "comments": true (while comments
+        // already triggers "simulation_setup": true).
+        let mut comment_session = Session::default();
+        comment_session.open_snapshot(Arc::new(schem_plain.clone()));
+        comment_session
+            .execute(
+                ADD_COMMENT,
+                &json!({"expected_revision":comment_session.revision(),"at":{"x_nm":0,"y_nm":0},"text":"Check bus","author":"Ada"}),
+            )
+            .unwrap();
+        let schem_comments = (*comment_session.snapshot().unwrap()).clone();
+        assert_eq!(assert_entry_delta_exact(&schem_comments) - plain_group_entry_delta, COMMENTS_FLAG_FIELD.len());
+
+        let schem_fits = pad_folder_to(&schem, &schem_plain, MAX_DOCUMENTS_BYTES);
+        assert_eq!(encode_documents(Arc::new(schem_fits.clone())).unwrap().values().map(Vec::len).sum::<usize>(), MAX_DOCUMENTS_BYTES);
+        let validated_schem = crate::clipboard::validate_candidate(schem_fits).unwrap();
+        assert_eq!(validated_schem.schematic_matching_groups().len(), 1);
+        let schem_over = pad_folder_to(&schem, &schem_plain, MAX_DOCUMENTS_BYTES + 1);
+        let schem_err = crate::clipboard::validate_candidate(schem_over).unwrap_err();
+        assert!(
+            matches!(&schem_err, CommandError::InvalidParams(message) if message.contains("total size limit")),
+            "{schem_err:?}"
+        );
     }
 
     /// The rows estimate counts the local-net list, so writing it does not grow the progress total:
