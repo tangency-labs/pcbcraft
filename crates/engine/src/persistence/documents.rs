@@ -7785,7 +7785,7 @@ mod tests {
         }))
         .unwrap();
         let mut tied_with_waiver = tied_marked.clone();
-        Arc::make_mut(&mut tied_with_waiver.board).waivers.push(jumper_waiver);
+        Arc::make_mut(&mut Arc::make_mut(&mut tied_with_waiver.board).waivers).push(jumper_waiver);
         assert_eq!(assert_board_delta_exact(&tied_with_waiver), tied_delta - 1);
 
         // Pour keepouts alone.
