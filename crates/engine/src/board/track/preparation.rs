@@ -1647,7 +1647,7 @@ impl CopperEditJob {
             return Ok(false);
         }
         if self.command == super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX {
-            let plan = super::parallel_fix::plan(&self.context.source, &self.params)?;
+            let plan = super::parallel_fix::plan(&self.context.source, &self.params, &self.canceled)?;
             self.command = REPLACE_TRACK_PATH;
             self.params = Arc::new(plan.replace);
             self.tune = Some(("propose_parallel_run_fix", plan.report));

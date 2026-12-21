@@ -22,15 +22,27 @@ use crate::{
     },
     nets::ClassTarget,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Propose or apply a single-undo-step geometric spacing fix for a same-layer or
 /// neighbouring-layer parallel-run DRC violation between two nets.
 pub const PROPOSE_PARALLEL_RUN_FIX: &str = "pcb.propose_parallel_run_fix";
 
+/// Most candidate straight runs considered per mover side (collinear chain(s) first, then longest facing tracks).
+const MAX_CANDIDATE_RUNS: usize = 32;
+/// Most full-board `verify_candidate` evaluations performed across all gap bands and mover sides.
+const MAX_VERIFY_TRIALS: usize = 64;
 /// Most growth iterations when a rounded 45° transition leaves a small parallel remainder.
 const MAX_STRETCH_GROWTH_STEPS: usize = 4;
 /// Most whole-nanometre outward nudges to compensate for integer rounding on non-axis-aligned tracks.
 const MAX_OFFSET_NUDGE_NM: i64 = 4;
+
+fn check_canceled(canceled: &AtomicBool) -> Result<(), CommandError> {
+    if canceled.load(Ordering::Acquire) {
+        return Err(CommandError::Unavailable("Parallel-run spacing was canceled.".into()));
+    }
+    Ok(())
+}
 
 /// Parsed request parameters resolved against the captured board snapshot.
 struct ResolvedRequest {
@@ -365,8 +377,9 @@ fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[Tra
         return Err(CommandError::InvalidParams("no unlocked straight track on the violated layer was found to move".into()));
     }
     let mut runs = Vec::new();
+    let mut singles: Vec<(f64, Uuid, StraightRun)> = Vec::new();
     for layer in target_layers {
-        let Some(mut unlocked) = by_layer.remove(&layer) else { continue };
+        let Some(unlocked) = by_layer.remove(&layer) else { continue };
         // If all participating tracks on this layer are unlocked and form one collinear unbranched
         // chain of uniform width, try replacing the whole chain first so split segments work seamlessly.
         if !locked_layers.contains(&layer) && unlocked.len() > 1 {
@@ -402,8 +415,6 @@ fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[Tra
                 }
             }
         }
-        // Single-track candidates ordered by descending facing length, breaking ties deterministically by UUID.
-        unlocked.sort_by(|a, b| b.len.total_cmp(&a.len).then_with(|| a.track.id.cmp(&b.track.id)));
         for entry in unlocked {
             let len = dist_nm(entry.track.start, entry.track.end);
             if len <= 1. {
@@ -411,18 +422,26 @@ fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[Tra
             }
             let f_min = entry.from.clamp(0., len);
             let f_max = entry.to.clamp(f_min, len);
-            runs.push(StraightRun {
-                tracks: vec![entry.track.id],
-                items: BTreeSet::from([entry.item]),
-                start: entry.track.start,
-                end: entry.track.end,
-                width_nm: entry.track.width_nm,
-                layer,
-                facing_span: [f_min, f_max],
-                length_nm: len,
-            });
+            singles.push((
+                entry.len,
+                entry.track.id,
+                StraightRun {
+                    tracks: vec![entry.track.id],
+                    items: BTreeSet::from([entry.item]),
+                    start: entry.track.start,
+                    end: entry.track.end,
+                    width_nm: entry.track.width_nm,
+                    layer,
+                    facing_span: [f_min, f_max],
+                    length_nm: len,
+                },
+            ));
         }
     }
+    // Single-track candidates ordered by descending facing length across target layers, breaking ties by UUID.
+    singles.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let remaining = MAX_CANDIDATE_RUNS.saturating_sub(runs.len());
+    runs.extend(singles.into_iter().take(remaining).map(|(_, _, run)| run));
     Ok(runs)
 }
 
@@ -615,24 +634,26 @@ fn check_candidate_space(
     jog: &JogPath,
 ) -> Result<(), CommandError> {
     let outline = view.outline_edges();
-    let edge_clearance = query.authority().rules().values.edge_clearance_nm;
+    let base_rules = query.authority().rules().values;
     let run_contours: Vec<PadContour> = run.items.iter().filter_map(|&idx| query.objects().get(idx).map(|obj| obj.contour.clone())).collect();
     for (pair, &role) in jog.points.windows(2).zip(&jog.roles) {
         if role == SegmentRole::Unmoved {
             continue;
         }
         let contour = PadContour::capsule(pair[0], pair[1], run.width_nm as f64 / 2.);
+        if let Some(area) = query.authority().restricted_area(&contour, &[run.layer], Restriction::Tracks, &[mover_net])? {
+            return Err(CommandError::InvalidParams(format!("spacing track {} outward would enter restricted rule area {area}", run.tracks[0])));
+        }
+        let is_jog = role == SegmentRole::Jog;
+        let probe = query.probe_membership_excluding(&contour, &[run.layer], &[mover_net], |idx| run.items.contains(&idx))?;
+        // The edge clearance is the net class's when it has one, as in DRC.
+        let edge_clearance = probe.probe_rules.as_ref().map_or(base_rules, |applied| applied.hard_values(base_rules)).edge_clearance_nm;
         if !outline.allows_copper(&contour, edge_clearance) {
             return Err(CommandError::InvalidParams(format!(
                 "spacing track {} outward would leave the board or come within the {edge_clearance} nm edge clearance",
                 run.tracks[0]
             )));
         }
-        if let Some(area) = query.authority().restricted_area(&contour, &[run.layer], Restriction::Tracks, &[mover_net])? {
-            return Err(CommandError::InvalidParams(format!("spacing track {} outward would enter restricted rule area {area}", run.tracks[0])));
-        }
-        let is_jog = role == SegmentRole::Jog;
-        let probe = query.probe_membership_excluding(&contour, &[run.layer], &[mover_net], |idx| run.items.contains(&idx))?;
         for decision in probe.decisions {
             let object = &query.objects()[decision.second];
             if decision.conflicting_nets {
@@ -751,11 +772,14 @@ fn verify_candidate(
 /// clearance/outline/rule-area/contacts on the mover's physical layer, and self-verify against
 /// [`crate::board::drc::parallel`]. Returns the `pcb.replace_track_path` parameters and the
 /// proposal report; nothing is published here.
-pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Result<tune::TunePlan, CommandError> {
+pub(crate) fn plan(source: &crate::board::work::Source, params: &Value, canceled: &AtomicBool) -> Result<tune::TunePlan, CommandError> {
+    check_canceled(canceled)?;
     let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let query = ClearanceQuery::for_source(source)?;
+    check_canceled(canceled)?;
     let req = resolve_request(&source.snapshot, view, &query, params)?;
     let analysis = drc::parallel::analyze_pair(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, req.nets);
+    check_canceled(canceled)?;
     let target = select_violated_target(view, &analysis, req.explicit_layer, &req.track_layers)?;
     let violated_target: Vec<&LimitEvaluation> = analysis
         .evaluations
@@ -798,33 +822,51 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         }
     };
 
+    struct SideCandidates<'a> {
+        mover_side: usize,
+        mover_net: usize,
+        other_net: usize,
+        other_tracks: Vec<&'a Track>,
+        runs: Vec<StraightRun>,
+        preexisting_others: BTreeMap<(usize, usize, Uuid, Uuid), f64>,
+    }
+
+    // Precompute candidate runs and pre-existing third-net violations once per mover side (at most 2)
+    // instead of repeating them across every target gap band.
+    let mut sides: Vec<SideCandidates<'_>> = Vec::with_capacity(mover_sides.len());
+    for &mover_side in &mover_sides {
+        check_canceled(canceled)?;
+        let mover_net = req.nets[mover_side];
+        let other_net = req.nets[1 - mover_side];
+        let mover_stretches: Vec<TrackStretch> = violated_target.iter().flat_map(|eval| eval.stretches[mover_side].iter().copied()).collect();
+        let other_track_ids: BTreeSet<Uuid> =
+            violated_target.iter().flat_map(|eval| eval.stretches[1 - mover_side].iter().filter_map(|s| s.track_id)).collect();
+        let other_tracks: Vec<&Track> =
+            other_track_ids.iter().filter_map(|id| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|i| &view.tracks()[i])).collect();
+
+        let runs = match candidate_runs(view, target, &mover_stretches) {
+            Ok(runs) => runs,
+            Err(error) => {
+                record_error(error);
+                continue;
+            }
+        };
+        let preexisting_others = drc::parallel::net_violations_excluding(
+            view,
+            query.geometry(),
+            query.authority().class_rules(),
+            &source.effective.parallel_runs,
+            mover_net,
+            other_net,
+        );
+        sides.push(SideCandidates { mover_side, mover_net, other_net, other_tracks, runs, preexisting_others });
+    }
+
+    let mut verify_trials: usize = 0;
     for target_gap_nm in gap_bands {
-        for &mover_side in &mover_sides {
-            let mover_net = req.nets[mover_side];
-            let other_net = req.nets[1 - mover_side];
-            let mover_stretches: Vec<TrackStretch> = violated_target.iter().flat_map(|eval| eval.stretches[mover_side].iter().copied()).collect();
-            let other_track_ids: BTreeSet<Uuid> =
-                violated_target.iter().flat_map(|eval| eval.stretches[1 - mover_side].iter().filter_map(|s| s.track_id)).collect();
-            let other_tracks: Vec<&Track> =
-                other_track_ids.iter().filter_map(|id| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|i| &view.tracks()[i])).collect();
-
-            let runs = match candidate_runs(view, target, &mover_stretches) {
-                Ok(runs) => runs,
-                Err(error) => {
-                    record_error(error);
-                    continue;
-                }
-            };
-            let preexisting_others = drc::parallel::net_violations_excluding(
-                view,
-                query.geometry(),
-                query.authority().class_rules(),
-                &source.effective.parallel_runs,
-                mover_net,
-                other_net,
-            );
-
-            for run in &runs {
+        for side in &sides {
+            for run in &side.runs {
+                check_canceled(canceled)?;
                 let other_layer = match target.layers {
                     ParallelLayers::Same => run.layer,
                     ParallelLayers::Neighboring => {
@@ -835,7 +877,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                         }
                     }
                 };
-                let run_other_tracks: Vec<&Track> = other_tracks.iter().copied().filter(|t| t.layer == other_layer).collect();
+                let run_other_tracks: Vec<&Track> = side.other_tracks.iter().copied().filter(|t| t.layer == other_layer).collect();
                 if run_other_tracks.is_empty() {
                     continue;
                 }
@@ -866,6 +908,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                         // excess length sits at `target_gap_nm` wherever track length permits.
                         let mut target_offset_len = initial_excess_nm.max(1.);
                         for _step in 0..MAX_STRETCH_GROWTH_STEPS {
+                            check_canceled(canceled)?;
                             let move_len = (target_offset_len + 2. * jog_along as f64).min(run.length_nm);
                             let (s0, s1) = match anchor {
                                 Anchor::End => {
@@ -888,12 +931,31 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                                 )));
                                 break;
                             };
-                            if let Err(error) =
-                                check_candidate_space(view, &query, run, mover_net, other_net, target.layers == ParallelLayers::Same, &jog)
-                            {
+                            if let Err(error) = check_candidate_space(
+                                view,
+                                &query,
+                                run,
+                                side.mover_net,
+                                side.other_net,
+                                target.layers == ParallelLayers::Same,
+                                &jog,
+                            ) {
                                 record_error(error);
                                 break;
                             }
+                            check_canceled(canceled)?;
+                            if verify_trials >= MAX_VERIFY_TRIALS {
+                                let detail = match first_error {
+                                    Some(err) => format!(
+                                        "parallel-run spacing search reached its {MAX_VERIFY_TRIALS}-trial verification limit without finding a passing proposal ({err})"
+                                    ),
+                                    None => format!(
+                                        "parallel-run spacing search reached its {MAX_VERIFY_TRIALS}-trial verification limit without finding a passing proposal"
+                                    ),
+                                };
+                                return Err(CommandError::InvalidParams(detail));
+                            }
+                            verify_trials += 1;
                             let mut replace = json!({
                                 "tracks": run.tracks,
                                 "points": jog.points,
@@ -906,10 +968,10 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                             }
                             let verify_target = VerifyTarget {
                                 nets: req.nets,
-                                mover_side,
+                                mover_side: side.mover_side,
                                 target,
                                 preexisting_other_pair: &preexisting_other_pair,
-                                preexisting_others: &preexisting_others,
+                                preexisting_others: &side.preexisting_others,
                             };
                             match verify_candidate(source, view, &query, &replace, &verify_target) {
                                 Ok(VerifyOutcome::Pass { after_length_nm, after_gap_nm }) => {
@@ -926,8 +988,8 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                                     let report = json!({
                                         "dry_run": req.dry_run,
                                         "proposal": {
-                                            "net": {"net": mover_net, "name": net_name(mover_net)},
-                                            "other_net": {"net": other_net, "name": net_name(other_net)},
+                                            "net": {"net": side.mover_net, "name": net_name(side.mover_net)},
+                                            "other_net": {"net": side.other_net, "name": net_name(side.other_net)},
                                             "layer": run.layer,
                                             "layer_name": layer_name(run.layer),
                                             "layers": layers_mode,

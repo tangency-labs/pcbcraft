@@ -628,3 +628,118 @@ fn brand_new_one_nm_regression_against_zero_length_limit_is_refused() {
     propose(&mut s2, json!({"nets": [pair0, pair1], "dry_run": false})).unwrap();
     assert!(parallel_findings(&s2).is_empty());
 }
+
+/// Net-class `edge_clearance_nm` overrides enforced by DRC must also be enforced by
+/// `check_candidate_space`: when net 0 sits clear of its stricter class edge clearance before
+/// moving but shifting outward crosses it, `move_net: net 0` refuses with an edge-clearance error
+/// while fallback to net 1 succeeds with zero `edge_clearance` or `parallel_run` DRC violations.
+#[test]
+fn net_class_edge_clearance_override_is_enforced() {
+    let mut s = fixture_with_pairs(2, &[(55, 20), (55, 30)]);
+    // Board outline y = 12..72 mm, x = 0..60 mm (board default edge clearance is 0.30 mm).
+    crate::board::drc::tests::outline_square(&mut s, 0, 12, 60);
+    // Net 0 horizontal track at y = 14.800 mm (top copper edge 14.675 mm -> 2.675 mm from y = 12 mm).
+    // Route net 0 down at x = 7 mm so it does not cross net 1's entry at x = 8 mm.
+    route_via_x(&mut s, 20, 7 * MM, &[(7 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    // Net 1 horizontal track at y = 15.200 mm -> 0.150 mm edge-to-edge gap for 40 mm.
+    route_via_x(&mut s, 30, 8 * MM, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+
+    // Assign net 0 to a class with 2.65 mm edge clearance: initially clean (2.675 mm > 2.65 mm),
+    // but shifting net 0 outward by 0.05 mm brings its top edge to 2.625 mm < 2.65 mm.
+    let net0 = net_target(&s, 0);
+    let net1 = net_target(&s, 1);
+    apply(&mut s, crate::net_classes::CREATE, json!({"name": "EdgeStrict", "rules": {"edge_clearance_nm": 2_650_000}}));
+    let class_id = s.project().unwrap().net_classes().definitions[0].id;
+    apply(&mut s, crate::nets::SET_CLASSES, json!({"target": net0, "classes": [class_id]}));
+
+    let drc_before = s.check_design(&json!({})).unwrap();
+    let violations_before = drc_before["violations"].as_array().unwrap();
+    assert!(
+        !violations_before.iter().any(|v| v["kind"] == "edge_clearance"),
+        "expected clean initial edge clearance: {violations_before:#?}"
+    );
+    assert_eq!(parallel_findings(&s).len(), 1);
+
+    let err = propose(&mut s, json!({"nets": [net0.clone(), net1.clone()], "move_net": net0})).unwrap_err().to_string();
+    assert!(
+        err.contains("edge clearance") && err.contains("2650000"),
+        "expected net-class edge-clearance refusal, got: {err}"
+    );
+
+    // Without `move_net`, net 1 shifts downward away from the y = 12 mm edge cleanly.
+    propose(&mut s, json!({"nets": [net0, net1], "dry_run": false})).unwrap();
+    let drc_after = s.check_design(&json!({})).unwrap();
+    let violations_after = drc_after["violations"].as_array().unwrap();
+    assert!(
+        !violations_after.iter().any(|v| v["kind"] == "edge_clearance" || v["kind"] == "parallel_run"),
+        "unexpected edge_clearance or parallel_run violation after fallback: {violations_after:#?}"
+    );
+}
+
+/// Canceling a `CopperEditJob` via `cancellation()` aborts parallel-run planning without mutating
+/// the board, and `parallel_fix::plan` itself honors a set `AtomicBool` immediately.
+#[test]
+fn canceled_copper_job_aborts_parallel_run_planning() {
+    let mut s = forty_mm_at_015();
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+    let rev_before = s.revision();
+    let params = json!({"nets": [net_target(&s, 0), net_target(&s, 1)], "dry_run": false, "expected_revision": rev_before});
+
+    let mut job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
+    job.cancellation().store(true, Ordering::Release);
+    assert!(job.step(usize::MAX));
+    assert!(job.take_result().unwrap().is_none());
+    assert_eq!(s.revision(), rev_before);
+    assert_eq!(parallel_findings(&s).len(), 1);
+
+    // Also verify `parallel_fix::plan` honors `canceled` directly when invoked with the flag set.
+    let target = s.project().unwrap().board_target().unwrap();
+    let prep = s.copper_preparation(target).unwrap();
+    let err = plan(&prep.source, &params, &AtomicBool::new(true)).unwrap_err();
+    assert!(
+        matches!(err, CommandError::Unavailable(ref msg) if msg.contains("canceled")),
+        "expected Unavailable cancellation error, got: {err:?}"
+    );
+}
+
+/// A multi-segment unresolvable run (more than `MAX_CANDIDATE_RUNS` segments of alternating width
+/// across multiple violated gap bands) is bounded by `MAX_CANDIDATE_RUNS` and `MAX_VERIFY_TRIALS`
+/// and refuses cleanly once the verification trial cap is reached.
+#[test]
+fn multi_segment_unresolvable_run_refuses_within_bounded_trials() {
+    let mut s = fixture(2);
+    let front = copper_layers(&s)[0];
+    // Net 0: 40 consecutive 1 mm segments along y = 14.800 mm with alternating widths so they do
+    // not merge into a single uniform-width collinear chain; moving any single 1 mm segment leaves
+    // 39 mm > 10 mm of parallel run.
+    let mut prev = Point { x_nm: 8 * MM, y_nm: 14_800_000 };
+    apply(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer": front, "width_nm": WIDTH, "points": [left_pad(&s, 5), Point { x_nm: 8 * MM, y_nm: 5 * MM }, prev]}),
+    );
+    for i in 0..40_i64 {
+        let next = Point { x_nm: (9 + i) * MM, y_nm: 14_800_000 };
+        let w = if i % 2 == 0 { WIDTH } else { WIDTH + 2_000 };
+        apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": w, "points": [prev, next]}));
+        prev = next;
+    }
+    // Net 1: straight 40 mm track at y = 15.200 mm.
+    route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    // Two violated gap bands so 32 capped runs * 2 anchors * 2 bands = 128 > MAX_VERIFY_TRIALS (64).
+    set_rules_with_limits(
+        &mut s,
+        100_000,
+        &[limit([None, None], "same", 200, 10), limit([None, None], "same", 300, 15)],
+    );
+    assert!(!parallel_findings(&s).is_empty());
+
+    let net0 = net_target(&s, 0);
+    let net1 = net_target(&s, 1);
+    let err = propose(&mut s, json!({"nets": [net0, net1], "move_net": net_target(&s, 0)})).unwrap_err().to_string();
+    assert!(
+        err.contains(&format!("{MAX_VERIFY_TRIALS}-trial verification limit")),
+        "expected bounded verification trial-limit refusal, got: {err}"
+    );
+}
