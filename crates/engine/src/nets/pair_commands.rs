@@ -50,6 +50,17 @@ pub struct PairEditSource {
 }
 
 impl PairEditSource {
+    /// Capture the session identity, open snapshot and exact revision once at admission.
+    pub(super) fn capture(session: &Session) -> Result<Self, CommandError> {
+        let project = session.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        Ok(Self { session: session.clearance_identity.clone(), project, revision: session.revision() })
+    }
+
+    /// Borrow the exact immutable project snapshot captured for this job.
+    pub(super) fn project(&self) -> &Arc<Project> {
+        &self.project
+    }
+
     /// Check origin, revision and exact captured snapshot just before publishing.
     pub fn is_current(&self, session: &Session) -> bool {
         Arc::ptr_eq(&self.session, &session.clearance_identity)
@@ -407,8 +418,7 @@ impl Session {
         }
         self.validate_project_command(command, params)?;
         self.check_revision(params)?;
-        let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-        let source = PairEditSource { session: self.clearance_identity.clone(), project, revision: self.revision() };
+        let source = PairEditSource::capture(self)?;
         let command = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?.id;
         let key = Arc::downgrade(&source.project);
         let cached = self.pair_document_budget.lock().ok().and_then(|entry| {

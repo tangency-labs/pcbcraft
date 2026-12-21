@@ -13,6 +13,8 @@ pub use model::{
 pub(crate) mod mapping;
 pub use mapping::PadIds;
 mod package;
+mod pin_map;
+pub use pin_map::{PinMap, PinMapChange, PinMapEdit, PinMapPreview, PinMapRow, ReleasedPad};
 mod quantity;
 mod reference;
 mod requirement;

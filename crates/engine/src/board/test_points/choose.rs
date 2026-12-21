@@ -4,7 +4,7 @@
 //! one board face. A candidate is open in the solder mask there, large enough for the probe, clear
 //! of parts and of the board edge, and far enough from every other point probed from that face.
 //! Marks that exist are kept and count; nothing adds or moves copper.
-use super::{Address, Flags, Location, Purpose, Sides, Target};
+use super::{Address, Flags, Location, Purpose, Sides, Target, faces::exposed};
 use crate::{
     CommandError, Session,
     board::{
@@ -215,15 +215,10 @@ impl Survey {
                 let (Some(membership), Some(target)) = (pad.net_membership, Pad::parse(&footprint.id, &pad.number)) else { continue };
                 let net = survey.nets.entry(membership).or_default();
                 let open = |side: Side| pad.solder_mask_opening(side, probed(side));
-                // A kept mark counts only where its mask opening reaches the pad's copper on that
-                // face; an opening moved off the copper leaves nothing to probe. The request's
-                // land, spacing and clearance limits are not applied to a kept mark.
-                let exposed = |side: Side| match (open(side), probed(side).and_then(|layer| pad.copper_land_on(layer))) {
-                    (Some(opening), Some(copper)) => opening.contour().touches(&copper.contour()),
-                    _ => false,
-                };
+                // A kept mark counts only where its copper is exposed. The request's land, spacing
+                // and clearance limits are not applied to it.
                 if let Some(sides) = mark
-                    && [Side::Front, Side::Back].into_iter().any(|side| covers(sides, side) && exposed(side))
+                    && [Side::Front, Side::Back].into_iter().any(|side| covers(sides, side) && exposed(pad, side, probed(side)))
                 {
                     if counted.insert(pad.number.as_str()) {
                         net.kept += 1;
@@ -260,7 +255,10 @@ impl Survey {
             }
             // A via on copper that reaches no pad belongs to no net a fixture could test.
             let Some(net) = members.get(&via.id).and_then(|member| survey.nets.get_mut(member)) else { continue };
-            let open = |side: Side| view.via_protection(via).is_some_and(|protection| protection.opens_mask(side == Side::Back));
+            let open = |side: Side| {
+                view.via_on_face(via, side == Side::Back)
+                    && view.via_protection(via).is_some_and(|protection| protection.opens_mask(side == Side::Back))
+            };
             if mark.is_some_and(|sides| [Side::Front, Side::Back].into_iter().any(|side| covers(sides, side) && open(side))) {
                 net.kept += 1;
                 continue;
@@ -531,16 +529,20 @@ impl Session {
     }
 }
 
-/// Describe the added points in net-name order, and the nets left short with the reasons.
+/// Describe the added points in net-name order, the kept and added points of each net that has
+/// any, and the nets left short with the reasons.
 fn report(survey: &Survey, picks: &[Pick], names: &BTreeMap<usize, String>, request: &Request) -> Value {
     let mut nets: Vec<(&String, usize)> = names.iter().map(|(member, name)| (name, *member)).collect();
     nets.sort();
-    let (mut added, mut short, mut kept) = (Vec::new(), Vec::new(), 0);
+    let (mut added, mut marked, mut short, mut kept) = (Vec::new(), Vec::new(), Vec::new(), 0);
     for (name, member) in nets {
         let Some(net) = survey.nets.get(&member) else { continue };
         let chosen: Vec<&Candidate> = picks.iter().filter(|pick| pick.net == member).filter_map(|pick| survey.candidate(*pick)).collect();
         kept += net.kept;
         let has = net.kept + chosen.len();
+        if has > 0 {
+            marked.push(json!({"net":name,"kept":net.kept,"added":chosen.len()}));
+        }
         if has < request.per_net {
             let mut refused = net.refused.clone();
             let crowded = net.candidates.len() - chosen.len();
@@ -554,7 +556,7 @@ fn report(survey: &Survey, picks: &[Pick], names: &BTreeMap<usize, String>, requ
             chosen.into_iter().map(|candidate| json!({"net":name,"target":address(candidate.target),"at":candidate.at,"land_nm":candidate.land_nm})),
         );
     }
-    json!({"nets":names.len(),"per_net":request.per_net,"kept":kept,"added":added,"short":short})
+    json!({"nets":names.len(),"per_net":request.per_net,"kept":kept,"added":added,"marked":marked,"short":short})
 }
 
 #[cfg(test)]

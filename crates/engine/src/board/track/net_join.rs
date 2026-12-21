@@ -239,7 +239,7 @@ fn shape(items: CopperItems<'_>, node: usize) -> Option<(CopperShape, Option<Vec
     } else if let Some(track) = items.tracks.get(node - items.lands.len()) {
         (CopperShape::Linear(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)), Some(vec![track.layer]))
     } else if let Some(via) = items.vias.get(node - items.lands.len() - items.tracks.len()) {
-        (CopperShape::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)), None)
+        (CopperShape::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)), via.span_layers())
     } else {
         let arc = items.arcs.get(node - items.lands.len() - items.tracks.len() - items.vias.len())?;
         (CopperShape::Arc(ArcGeometry::from_track(arc).ok()?), Some(vec![arc.layer]))

@@ -181,7 +181,9 @@ impl ParallelCheck {
                     message,
                     at: Point { x_nm: 0, y_nm: 0 },
                     items: Vec::new(),
+                    clearance: None,
                     nets: Vec::new(),
+                    measure: None,
                 });
                 continue;
             }
@@ -267,7 +269,13 @@ impl ParallelCheck {
         let at = Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
         let items: BTreeSet<_> =
             runs.stretches.iter().flatten().filter_map(|(piece, _)| Some(geometry.items.get(self.pieces.get(*piece)?.item)?.name.clone())).collect();
-        let nets = [net, other].map(|net| ShortNet { net, name: view.net_membership_name(net).unwrap_or_default(), terminals: Vec::new() });
+        let nets = [net, other].map(|net| ShortNet {
+            net,
+            name: view.net_membership_name(net).unwrap_or_default(),
+            terminals: Vec::new(),
+            pads: Vec::new(),
+            network: None,
+        });
         let name = |net: &ShortNet| if net.name.is_empty() { "An unnamed net".to_owned() } else { net.name.clone() };
         let order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
         let layer = |index: usize| {
@@ -291,7 +299,9 @@ impl ParallelCheck {
             ),
             at,
             items: items.into_iter().collect(),
+            clearance: None,
             nets: nets.into(),
+            measure: Some(super::Measure { gap_limit: Some(limit.gap.round() as i64), ..super::Measure::new(length, limit.length.round() as i64) }),
         })
     }
 }

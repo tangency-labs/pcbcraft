@@ -31,6 +31,23 @@ pub const KINDS: &str = "rules.kinds";
 mod kinds;
 pub use kinds::catalogue;
 
+/// The kinds a rule may set: the net-class properties of the `pcbcraft-design-rules/1` vocabulary,
+/// in [`Property::ALL`] order. Plated drill and slot limits stay board and net-class rules until
+/// a later rule format adds them, so builds that know only this format never meet them.
+pub const RULE_KINDS: [Property; 11] = [
+    Property::ClearanceNm,
+    Property::MinTrackWidthNm,
+    Property::EdgeClearanceNm,
+    Property::MinAnnularRingNm,
+    Property::MinViaDiameterNm,
+    Property::MaxViaDiameterNm,
+    Property::MinViaDrillNm,
+    Property::MaxViaDrillNm,
+    Property::PreferredTrackWidthNm,
+    Property::PreferredViaDiameterNm,
+    Property::PreferredViaDrillNm,
+];
+
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
 fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     struct MapOnly<T>(std::marker::PhantomData<T>);
@@ -140,7 +157,7 @@ impl Scope {
     }
 
     /// Put set terms in canonical order; repeated ids are left for validation to refuse.
-    fn normalize(&mut self) {
+    pub(crate) fn normalize(&mut self) {
         for ids in [&mut self.boards, &mut self.net_classes, &mut self.nets].into_iter().flatten() {
             ids.sort();
         }
@@ -210,10 +227,11 @@ pub struct Draft {
     pub enabled: Enabled,
 }
 
-// The wire format is a string, not Serde's alternate externally tagged unit-variant object.
-fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
+/// Read a kind by its name. The wire format is a string, not Serde's alternate externally tagged
+/// unit-variant object.
+pub(crate) fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
     let name = String::deserialize(deserializer)?;
-    Property::ALL.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
+    RULE_KINDS.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
 }
 
 impl<'de> Deserialize<'de> for Draft {
@@ -234,14 +252,27 @@ impl<'de> Deserialize<'de> for Draft {
     }
 }
 
+fn validate_kind(kind: Property) -> Result<(), String> {
+    if !RULE_KINDS.contains(&kind) {
+        return Err(format!("{} is not a design rule kind.", kind.as_str()));
+    }
+    Ok(())
+}
+
+fn validate_value(kind: Property, value_nm: i64) -> Result<(), String> {
+    validate_kind(kind)?;
+    let (min, max) = kind.range();
+    if !(min..=max).contains(&value_nm) {
+        return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", kind.as_str()));
+    }
+    Ok(())
+}
+
 impl Draft {
     /// Validate fields that do not depend on the open project's board and class catalogs.
-    fn validate_fields(&self) -> Result<(), String> {
+    pub(crate) fn validate_fields(&self) -> Result<(), String> {
         crate::named_catalog::validate_name("design rule", &self.name)?;
-        let (min, max) = self.kind.range();
-        if !(min..=max).contains(&self.value_nm) {
-            return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", self.kind.as_str()));
-        }
+        validate_value(self.kind, self.value_nm)?;
         self.scope.validate_shape()
     }
 }
@@ -289,7 +320,7 @@ impl<'de> Deserialize<'de> for Rule {
 
 impl Rule {
     /// Build a rule from its identity, revision and authored fields.
-    fn from_draft(id: Uuid, revision: u32, draft: Draft) -> Self {
+    pub(crate) fn from_draft(id: Uuid, revision: u32, draft: Draft) -> Self {
         Self {
             id,
             revision,
@@ -303,7 +334,7 @@ impl Rule {
     }
 
     /// The authored fields, for comparison with a requested replacement.
-    fn draft(&self) -> Draft {
+    pub(crate) fn draft(&self) -> Draft {
         Draft {
             name: self.name.clone(),
             kind: self.kind,
@@ -320,10 +351,7 @@ impl Rule {
             return Err("A design rule needs a non-nil identity and a positive revision.".into());
         }
         crate::named_catalog::validate_name("design rule", &self.name)?;
-        let (min, max) = self.kind.range();
-        if !(min..=max).contains(&self.value_nm) {
-            return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", self.kind.as_str()));
-        }
+        validate_value(self.kind, self.value_nm)?;
         self.scope.validate(project)
     }
 }
@@ -408,10 +436,10 @@ fn scope_set_schema() -> Value {
 
 /// The command-catalog schema of a draft, with the same bounds as native validation.
 pub(crate) fn draft_schema() -> Value {
-    let kinds: Vec<_> = Property::ALL.iter().map(|property| property.as_str()).collect();
-    let min_value = Property::ALL.iter().map(|property| property.range().0).min().unwrap_or(0);
-    let max_value = Property::ALL.iter().map(|property| property.range().1).max().unwrap_or(0);
-    let kind_ranges: Vec<_> = Property::ALL
+    let kinds: Vec<_> = RULE_KINDS.iter().map(|property| property.as_str()).collect();
+    let min_value = RULE_KINDS.iter().map(|property| property.range().0).min().unwrap_or(0);
+    let max_value = RULE_KINDS.iter().map(|property| property.range().1).max().unwrap_or(0);
+    let kind_ranges: Vec<_> = RULE_KINDS
         .iter()
         .map(|property| {
             let (min, max) = property.range();
@@ -446,7 +474,7 @@ pub(crate) fn parse_draft(value: &Value) -> Result<Draft, String> {
 }
 
 mod resolve;
-pub use resolve::{Mode, Resolution};
+pub use resolve::{Conflict, Contributor, Mode, Resolution};
 pub(crate) use resolve::{parse_query, query_schema};
 
 impl Project {
@@ -510,23 +538,26 @@ impl Session {
     /// Read the project's rules without changing history.
     ///
     /// Without `resolve`, return `{revision, rules}` with the rules in ascending id order.
-    /// With `resolve` (`board`, optional `net`, `kind` and `mode`), return
-    /// `{revision, winner, level}`: the winning rule from [`Project::resolve_design_rule`] and
-    /// its scope level, both null when no enabled rule of that kind and mode matches.
+    /// With `resolve` (`board`, `kind`, `mode`, optional `net` and `layer`), return
+    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule_on_layer`].
+    /// Net minimum-width queries also include `value_nm` (null if unresolved) and `derived`
+    /// (sizing inputs and status, or null without sizing targets).
+    /// No match gives null winner and level; an unresolved match retains its level and conflicts.
     ///
     /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
-    /// for a malformed `resolve` object; `NotFound` for an unknown board or net.
+    /// for malformed `resolve` or a layer without a net and minimum-width kind; `NotFound`
+    /// for an unknown board, net or copper layer.
     pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let Resolution { winner, value_nm, derived } =
-                project.resolve_design_rule_on_layer(query.board, query.net, query.kind, query.mode, query.layer)?;
-            let mut result = json!({"revision":self.revision(),"winner":winner,"level":winner.map(|rule| rule.scope.level())});
+            let resolution = project.resolve_design_rule_on_layer(query.board, query.net, query.kind, query.mode, query.layer)?;
+            let mut result = json!(resolution);
+            result["revision"] = json!(self.revision());
             // Preserve the existing response for objects without a net or for unrelated dimensions.
             if query.kind == Property::MinTrackWidthNm && query.net.is_some() {
-                result["value_nm"] = json!(value_nm);
-                result["derived"] = json!(derived);
+                result["value_nm"] = json!(resolution.value_nm);
+                result["derived"] = json!(resolution.derived);
             }
             return Ok(result);
         }

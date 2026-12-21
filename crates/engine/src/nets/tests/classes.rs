@@ -168,37 +168,73 @@ fn split_and_compatible_merge_retain_origins_and_class_sets() {
 /// Definition removal must refuse dangling current/historical references or explicitly rebind all.
 #[test]
 fn conflicting_merge_is_inspectable_resolvable_and_class_removal_rebinds_atomically() {
-    let (mut s, pins) = circuit(4, false);
-    connect(&mut s, &pins[0], &pins[1]);
-    connect(&mut s, &pins[2], &pins[3]);
-    let a = class(&mut s, "Power", json!({"preferred_track_width_nm":400000}));
-    let b = class(&mut s, "Signal", json!({"preferred_track_width_nm":500000}));
-    let left = assign(&mut s, &pins[0], &[a]);
-    let right = assign(&mut s, &pins[2], &[b]);
-    connect(&mut s, &pins[1], &pins[2]);
-    let merged = id_for(&s, &pins[0]);
-    assert_eq!(inspect(&mut s, merged)["status"], "conflicted");
-    assert_eq!(bindings(&s, left), vec![ClassBinding { class: a, origin: left }]);
-    assert_eq!(bindings(&s, right), vec![ClassBinding { class: b, origin: right }]);
-    round_trip(&s);
-    let conflicted = s.snapshot().unwrap();
-    assign(&mut s, &pins[0], &[a]);
-    assert_eq!(inspect(&mut s, merged)["status"], "ready");
-    apply(&mut s, "edit.undo", json!({}));
-    assert_eq!(s.project().unwrap().net_registry, conflicted.net_registry);
-    round_trip(&s);
-    apply(&mut s, "edit.redo", json!({}));
-    let before = s.snapshot().unwrap();
-    assert!(s.apply(net_classes::REMOVE, &json!({"class":b,"expected_revision":s.revision()})).is_err());
-    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
-    assert!(s.apply(SET_CLASSES, &json!({"target":address(&s,right),"classes":[],"expected_revision":s.revision()})).is_err());
-    apply(&mut s, net_classes::REMOVE, json!({"class":b,"rebind":a}));
-    assert!(s.project().unwrap().net_classes().get(b).is_none());
-    assert!(s.project().unwrap().net_registry.records.iter().all(|r| r.class_bindings.iter().all(|binding| binding.class != b)));
-    round_trip(&s);
-    apply(&mut s, "edit.undo", json!({}));
-    assert_eq!(s.project().unwrap().net_registry, before.net_registry);
-    assert!(s.project().unwrap().net_classes().get(b).is_some());
+    for board in [false, true] {
+        let (mut s, pins) = circuit(4, board);
+        connect(&mut s, &pins[0], &pins[1]);
+        connect(&mut s, &pins[2], &pins[3]);
+        let a = class(&mut s, "Power", json!({"preferred_track_width_nm":400000}));
+        let b = class(&mut s, "Signal", json!({"preferred_track_width_nm":500000}));
+        let left = assign(&mut s, &pins[0], &[a]);
+        let right = assign(&mut s, &pins[2], &[b]);
+        connect(&mut s, &pins[1], &pins[2]);
+        let merged = id_for(&s, &pins[0]);
+        assert_eq!(inspect(&mut s, merged)["status"], "conflicted");
+        assert_eq!(bindings(&s, left), vec![ClassBinding { class: a, origin: left }]);
+        assert_eq!(bindings(&s, right), vec![ClassBinding { class: b, origin: right }]);
+        round_trip(&s);
+        let conflicted = s.snapshot().unwrap();
+        assign(&mut s, &pins[0], &[a]);
+        assert_eq!(inspect(&mut s, merged)["status"], "ready");
+        apply(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project().unwrap().net_registry, conflicted.net_registry);
+        round_trip(&s);
+        apply(&mut s, "edit.redo", json!({}));
+        let before = s.snapshot().unwrap();
+        let bytes = encode_documents(before.clone()).unwrap();
+        let revision = s.revision();
+        assert!(!matches!(before.net_registry.record(right).unwrap().state, State::Active {}));
+        let expected_refs = vec![crate::class_references::ClassReference::NetAssignment {
+            address: NetAddress { project: before.id(), scope: fixture_scope(&before, board), net: right },
+        }];
+        for execute in [false, true] {
+            let params = json!({"class":b,"expected_revision":revision});
+            let error =
+                if execute { s.execute(net_classes::REMOVE, &params).unwrap_err() } else { s.apply(net_classes::REMOVE, &params).unwrap_err() };
+            assert!(error.to_string().contains(&right.to_string()));
+            let crate::CommandError::ClassReferenced { references, .. } = error else { panic!("expected retained-record protection refusal") };
+            assert_eq!(references, expected_refs);
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        }
+        for rebind in [None, Some(a)] {
+            let mut params = json!({"class":b,"dry_run":true,"expected_revision":revision});
+            if let Some(rebind) = rebind {
+                params["rebind"] = json!(rebind);
+            }
+            assert_eq!(s.execute(net_classes::REMOVE, &params).unwrap(), json!({"revision":revision,"references":expected_refs}));
+            assert_eq!(s.apply(net_classes::REMOVE, &params).unwrap(), revision);
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        }
+        let refusal = s.apply(SET_CLASSES, &json!({"target":address(&s,right),"classes":[],"expected_revision":s.revision()})).unwrap_err();
+        assert_eq!(refusal, crate::CommandError::InvalidParams("Class assignment requires an active net identity.".into()));
+        let undo_depth = s.undo.len();
+        let mut expected_registry = (*before.net_registry).clone();
+        Arc::make_mut(&mut expected_registry.records).iter_mut().find(|record| record.id == right).unwrap().class_bindings =
+            vec![ClassBinding { class: a, origin: right }];
+        apply(&mut s, net_classes::REMOVE, json!({"class":b,"rebind":a}));
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(s.undo.len(), undo_depth + 1);
+        assert_eq!(s.project().unwrap().net_registry.as_ref(), &expected_registry);
+        let expected_catalog: Vec<_> = before.net_classes().definitions.iter().filter(|class| class.id != b).cloned().collect();
+        assert_eq!(s.project().unwrap().net_classes().definitions, expected_catalog);
+        round_trip(&s);
+        let rebound = encode_documents(s.snapshot().unwrap()).unwrap();
+        apply(&mut s, "edit.undo", json!({}));
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        apply(&mut s, "edit.redo", json!({}));
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), rebound);
+    }
 }
 
 /// An unanchored split retains an identity choice while shareable class intent follows both
@@ -435,4 +471,178 @@ fn single_use_child_sheet_assignment_survives_rename_and_native_reopen() {
     assert_eq!(s.project().unwrap().net_registry, records);
     assert!(s.project().unwrap().board_target().is_none());
     round_trip(&s);
+}
+
+/// Used-class removal reports both record identities and rebinds them in one reversible edit.
+#[test]
+fn removal_lists_records_and_rebind_restores_exact_bytes_in_one_undo() {
+    for board in [false, true] {
+        let (mut s, pins) = circuit(4, board);
+        connect(&mut s, &pins[0], &pins[1]);
+        connect(&mut s, &pins[2], &pins[3]);
+        let old = class(&mut s, "Old", json!({}));
+        let replacement = class(&mut s, "Replacement", json!({}));
+        let left = assign(&mut s, &pins[0], &[old, replacement]);
+        let right = assign(&mut s, &pins[2], &[old]);
+        let snapshot = s.snapshot().unwrap();
+        let before = encode_documents(snapshot.clone()).unwrap();
+        let revision = s.revision();
+        let mut ids = [left, right];
+        ids.sort();
+        let expected_refs: Vec<_> = ids
+            .into_iter()
+            .map(|net| crate::class_references::ClassReference::NetAssignment {
+                address: NetAddress { project: snapshot.id(), scope: fixture_scope(&snapshot, board), net },
+            })
+            .collect();
+        let error = s.apply(net_classes::REMOVE, &json!({"class":old,"expected_revision":revision})).unwrap_err();
+        assert!(error.to_string().contains("explicitly rebind"));
+        for id in [left, right] {
+            assert!(error.to_string().contains(&id.to_string()));
+        }
+        let crate::CommandError::ClassReferenced { references, .. } = error else { panic!("expected structured removal refusal") };
+        assert_eq!(references, expected_refs);
+        assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+        let preview = s.execute(net_classes::REMOVE, &json!({"class":old,"dry_run":true,"expected_revision":revision})).unwrap();
+        assert_eq!(preview["references"], json!(references));
+        assert_eq!(revision, s.revision());
+        assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+        for preview in [false, true] {
+            for (overrides, reason) in [
+                (json!({"rebind":old}), "Choose a different existing replacement class."),
+                (json!({"rebind":Uuid::from_u128(12)}), "Choose a different existing replacement class."),
+                (json!({"rebind":null}), "`rebind` must identify a class by non-nil UUID"),
+                (json!({"rebind":"not-a-uuid"}), "`rebind` must identify a class by non-nil UUID"),
+                (json!({"class":Uuid::nil()}), "`class` must identify a class by non-nil UUID"),
+                (json!({"class":Uuid::from_u128(99)}), "Unknown net class."),
+                (json!({"dry_run":"true"}), "`dry_run` must be a boolean"),
+                (json!({"cascade":true}), "has no parameter `cascade`"),
+                (json!({"extra":true}), "has no parameter `extra`"),
+            ] {
+                let mut params = json!({"class":old,"dry_run":preview,"expected_revision":revision});
+                params.as_object_mut().unwrap().extend(overrides.as_object().unwrap().clone());
+                for execute in [false, true] {
+                    let error = if execute {
+                        s.execute(net_classes::REMOVE, &params).unwrap_err()
+                    } else {
+                        s.apply(net_classes::REMOVE, &params).unwrap_err()
+                    };
+                    let code = if reason == "Unknown net class." {
+                        crate::error_codes::ErrorCode::NotFound
+                    } else {
+                        crate::error_codes::ErrorCode::InvalidParams
+                    };
+                    assert_eq!(error.code(), code, "{error}");
+                    assert!(error.to_string().contains(reason), "expected {reason:?}, got {error}");
+                    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+                    assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+                    assert_eq!(s.revision(), revision);
+                }
+            }
+        }
+        let undo_depth = s.undo.len();
+        let mut expected_registry = (*snapshot.net_registry).clone();
+        for net in [left, right] {
+            Arc::make_mut(&mut expected_registry.records).iter_mut().find(|record| record.id == net).unwrap().class_bindings =
+                vec![ClassBinding { class: replacement, origin: net }];
+        }
+        apply(&mut s, net_classes::REMOVE, json!({"class":old,"rebind":replacement}));
+        assert_eq!(s.revision(), revision + 1);
+        assert!(s.project().unwrap().net_classes().get(old).is_none());
+        for id in [left, right] {
+            assert_eq!(bindings(&s, id), vec![ClassBinding { class: replacement, origin: id }]);
+        }
+        assert_eq!(s.undo.len(), undo_depth + 1);
+        assert!(s.redo.is_empty());
+        assert_eq!(s.project().unwrap().net_registry.as_ref(), &expected_registry);
+        let expected_catalog: Vec<_> = snapshot.net_classes().definitions.iter().filter(|class| class.id != old).cloned().collect();
+        assert_eq!(s.project().unwrap().net_classes().definitions, expected_catalog);
+        let after = encode_documents(s.snapshot().unwrap()).unwrap();
+        apply(&mut s, "edit.undo", json!({}));
+        assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+        apply(&mut s, "edit.redo", json!({}));
+        assert_eq!(after, encode_documents(s.snapshot().unwrap()).unwrap());
+        round_trip(&s);
+    }
+}
+
+/// A merged active record holds distinct authored origins of one class. List that record once
+/// alongside both retained parents; rebind collapses only equal destination+origin pairs.
+#[test]
+fn removal_preserves_distinct_origins_and_deduplicates_only_identical_bindings() {
+    for board in [false, true] {
+        let (mut s, pins) = circuit(4, board);
+        connect(&mut s, &pins[0], &pins[1]);
+        connect(&mut s, &pins[2], &pins[3]);
+        let old = class(&mut s, "Old", json!({}));
+        let destination = class(&mut s, "Destination", json!({}));
+        let left = assign(&mut s, &pins[0], &[old, destination]);
+        let right = assign(&mut s, &pins[2], &[old]);
+        connect(&mut s, &pins[1], &pins[2]);
+        let merged = id_for(&s, &pins[0]);
+        assert!(merged != left && merged != right && left != right);
+        for (net, mut expected) in [
+            (left, vec![ClassBinding { class: old, origin: left }, ClassBinding { class: destination, origin: left }]),
+            (right, vec![ClassBinding { class: old, origin: right }]),
+            (
+                merged,
+                vec![
+                    ClassBinding { class: old, origin: left },
+                    ClassBinding { class: old, origin: right },
+                    ClassBinding { class: destination, origin: left },
+                ],
+            ),
+        ] {
+            expected.sort();
+            assert_eq!(bindings(&s, net), expected);
+        }
+        let before = s.snapshot().unwrap();
+        let bytes = encode_documents(before.clone()).unwrap();
+        let revision = s.revision();
+        let undo_depth = s.undo.len();
+        let mut ids = [left, right, merged];
+        ids.sort();
+        let expected_refs: Vec<_> = ids
+            .into_iter()
+            .map(|net| crate::class_references::ClassReference::NetAssignment {
+                address: NetAddress { project: before.id(), scope: fixture_scope(&before, board), net },
+            })
+            .collect();
+        let refusal = s.apply(net_classes::REMOVE, &json!({"class":old,"expected_revision":revision})).unwrap_err();
+        let crate::CommandError::ClassReferenced { references, .. } = refusal else { panic!("expected typed removal refusal") };
+        assert_eq!(references, expected_refs);
+        for rebind in [None, Some(destination)] {
+            let mut params = json!({"class":old,"dry_run":true,"expected_revision":revision});
+            if let Some(rebind) = rebind {
+                params["rebind"] = json!(rebind);
+            }
+            assert_eq!(s.execute(net_classes::REMOVE, &params).unwrap(), json!({"revision":revision,"references":expected_refs}));
+            assert_eq!(s.apply(net_classes::REMOVE, &params).unwrap(), revision);
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        }
+        let mut expected_registry = (*before.net_registry).clone();
+        for (net, mut expected) in [
+            (left, vec![ClassBinding { class: destination, origin: left }]),
+            (right, vec![ClassBinding { class: destination, origin: right }]),
+            (merged, vec![ClassBinding { class: destination, origin: left }, ClassBinding { class: destination, origin: right }]),
+        ] {
+            expected.sort();
+            Arc::make_mut(&mut expected_registry.records).iter_mut().find(|record| record.id == net).unwrap().class_bindings = expected;
+        }
+        apply(&mut s, net_classes::REMOVE, json!({"class":old,"rebind":destination}));
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(s.undo.len(), undo_depth + 1);
+        assert_eq!(s.project().unwrap().net_registry.as_ref(), &expected_registry);
+        assert_eq!(
+            s.project().unwrap().net_classes().definitions,
+            before.net_classes().definitions.iter().filter(|class| class.id != old).cloned().collect::<Vec<_>>()
+        );
+        round_trip(&s);
+        let after = encode_documents(s.snapshot().unwrap()).unwrap();
+        apply(&mut s, "edit.undo", json!({}));
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        apply(&mut s, "edit.redo", json!({}));
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+    }
 }

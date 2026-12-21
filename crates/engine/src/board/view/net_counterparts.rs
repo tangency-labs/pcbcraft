@@ -54,6 +54,27 @@ impl BoardView<'_> {
         name.or_else(|| self.project.board_intent_memberships().names.remove(&index))
     }
 
+    /// Every name [`Self::net_membership_name`] can give a net of this board, sorted and without
+    /// repeats: the board's own net names, as an imported board keeps them whether or not a pad
+    /// is on the net, the accepted or current schematic net names, and via intent names.
+    pub fn net_membership_names(self) -> Vec<String> {
+        let mut names: BTreeSet<String> = self.project.board.local_nets.names().map(|(_, name)| name).collect();
+        if let Some(baseline) = &self.project.board.baseline {
+            names.extend((0..).map_while(|index| baseline.net_name(index)));
+        } else {
+            let graph = self.project.borrowed_electrical_connectivity();
+            names.extend((0..graph.nets.len()).map(|index| graph.net_name(index)));
+        }
+        names.extend(self.project.board_intent_memberships().names.into_values());
+        names.into_iter().collect()
+    }
+
+    /// Named board-local and assigned memberships, including routes without pad contacts.
+    /// Indices are meaningful only in this board snapshot.
+    pub fn net_intent_names(self) -> BTreeMap<usize, String> {
+        self.project.board_intent_memberships().names
+    }
+
     /// Sorted, deduplicated net-class UUIDs currently bound to persistent net `net` in this
     /// project's net registry, filtered to classes present in the project's net-class catalog.
     pub fn net_class_ids(self, net: uuid::Uuid) -> Vec<uuid::Uuid> {
@@ -115,6 +136,21 @@ impl BoardView<'_> {
     }
 }
 
+impl BoardView<'_> {
+    /// Whether each project-wide schematic net has an accepted terminal on this board, in net order.
+    /// Unlike [`Self::net_counterparts`], a pending update makes no difference: a net that has a
+    /// pad here stays here until an update removes it, also when its component was since excluded from
+    /// the board, and a new one is not here before it.
+    pub(crate) fn schematic_nets_present(self) -> Vec<bool> {
+        let accepted = self.project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
+        let current = terminals_where(self.project, self.project.borrowed_electrical_connectivity(), |component| {
+            accepted.is_some() || self.project.component_is_board_eligible(component)
+        });
+        let present = |key: &TerminalKey| accepted.as_ref().is_none_or(|accepted| accepted.contains_key(&(key.component, key.terminal.as_str())));
+        current.iter().map(|terminals| terminals.iter().any(present)).collect()
+    }
+}
+
 /// Use the same package priority as the update preview. Explicit assignments win over
 /// the placed package. Legacy footprints without a map can only have one land per pin.
 fn has_multiple_desired_lands(project: &Project, terminal: &TerminalKey) -> bool {
@@ -130,11 +166,13 @@ fn has_multiple_desired_lands(project: &Project, terminal: &TerminalKey) -> bool
 /// Strip schematic-only components and deduplicate shared unit appearances using the same
 /// component terminal identities as board capture.
 pub(super) fn projected_terminals(project: &Project, graph: &Connectivity) -> Vec<BTreeSet<TerminalKey>> {
-    let symbols: BTreeMap<_, _> = project
-        .all_symbols()
-        .filter(|symbol| project.component_is_board_eligible(symbol.component))
-        .map(|symbol| (symbol.ordinal, symbol.component))
-        .collect();
+    terminals_where(project, graph, |component| project.component_is_board_eligible(component))
+}
+
+/// The terminals of every schematic net, in net order, for the components that `include` accepts.
+fn terminals_where(project: &Project, graph: &Connectivity, include: impl Fn(u64) -> bool) -> Vec<BTreeSet<TerminalKey>> {
+    let symbols: BTreeMap<_, _> =
+        project.all_symbols().filter(|symbol| include(symbol.component)).map(|symbol| (symbol.ordinal, symbol.component)).collect();
     graph
         .nets
         .iter()
@@ -142,4 +180,35 @@ pub(super) fn projected_terminals(project: &Project, graph: &Connectivity) -> Ve
             pins.iter().filter_map(|pin| Some(TerminalKey { component: *symbols.get(&pin.symbol)?, terminal: pin.number().into() })).collect()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::board::local_nets::{LocalNets, Row};
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    use crate::schematic::Point;
+    use std::sync::Arc;
+
+    /// A board-local net that only a track carries, as an imported board keeps it, is among the
+    /// board's net names, next to the schematic's.
+    #[test]
+    fn board_net_names_include_nets_without_pads() {
+        let mut session = routed_fixture();
+        let layer = copper_layers(&session)[0];
+        let start = Point { x_nm: -40_000_000, y_nm: -40_000_000 };
+        route(&mut session, layer, &[start, Point { x_nm: -38_000_000, y_nm: -40_000_000 }]).unwrap();
+        let track = view(&session).tracks().iter().find(|track| track.start == start || track.end == start).unwrap().id;
+        let before = view(&session).net_membership_names();
+        let mut project = session.snapshot().unwrap().as_ref().clone();
+        {
+            let board = Arc::make_mut(&mut project.board);
+            let rows = vec![Row::Net { id: 1, name: "CLK 100 nm".into() }, Row::Copper { object: track, net: 1 }];
+            board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+        }
+        session.open_snapshot(Arc::new(project));
+        let names = view(&session).net_membership_names();
+        assert!(names.iter().any(|name| name == "CLK 100 nm"), "{names:?}");
+        assert!(before.iter().all(|name| names.contains(name)), "the schematic's names stay");
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]), "sorted without repeats");
+    }
 }

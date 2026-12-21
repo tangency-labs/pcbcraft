@@ -1404,7 +1404,9 @@ fn courtyard_overlap_reports_are_bounded() {
         message: "Footprint courtyards overlap".into(),
         at: Point { x_nm: n as i64, y_nm: 0 },
         items: vec![format!("footprint-{}", n + 1), format!("footprint-{}", n + 2)],
+        clearance: None,
         nets: Vec::new(),
+        measure: None,
     };
     let all = MAX_REPORTED_COURTYARD_OVERLAPS + 1;
     let mut overlaps = CourtyardOverlaps::default();

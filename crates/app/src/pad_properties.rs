@@ -1,7 +1,7 @@
 //! Shared pad-stack fields for reusable footprints and placed-pad overrides.
 
 use egui::{Id, Ui};
-use pcbcraft_chrome::{automation, controls, properties, units::Unit};
+use pcbcraft_chrome::{automation, controls, properties, shell, units::Unit};
 use pcbcraft_engine::{
     board::{
         definition::{CopperBinding, PadShape, RectPad},
@@ -13,36 +13,61 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
-/// Read and stage the selected pad's board-local properties until Apply or Reset.
+/// Shown when a placed castellated pad is inspected read-only because overrides are unsupported.
+pub(super) const CASTELLATED_OVERRIDE_NOTICE: &str = "Board-local pad overrides do not support castellated pads.";
+
+/// Unapplied fields of a selected pad, with the properties they were typed over.
+#[derive(Clone)]
+struct Staged {
+    base: RectPad,
+    draft: RectPad,
+}
+
+/// Edit the selected pad: its board-local properties are staged until Apply or Reset, and its
+/// test point changes at once, also on a locked part. Staged fields are kept as long as the pad
+/// has the properties they were typed over, so a mark keeps them, and so does a change of the
+/// pad that was undone before the panel showed it again. With other properties they are dropped.
+/// Returns the command and its parameters, without board and revision.
 pub(super) fn placed(
     ui: &mut Ui,
     board: BoardView<'_>,
     address: (&str, &str),
     unit: Unit,
     view: crate::editor_view::ViewId,
-    revision: u64,
     enabled: bool,
-) -> Option<Value> {
+) -> Option<(&'static str, Value)> {
     let (footprint, number) = address;
     let handle = format!("pad_inspector:{}:{footprint}:{number}", view.0);
     let auth = board.pad_properties(footprint, number)?;
+    let castellated = auth.default.castellated || auth.effective.castellated;
     let id = ui.make_persistent_id(("pad-properties", board.target.board, footprint, number));
-    let mut draft = ui
-        .data_mut(|data| data.get_temp::<(u64, RectPad)>(id))
-        .filter(|(captured, _)| *captured == revision)
-        .map_or_else(|| auth.effective.clone(), |(_, pad)| pad);
+    let mut draft = if castellated {
+        auth.effective.clone()
+    } else {
+        // Edits that left the pad itself alone, such as test point marks, keep the staged fields,
+        // also when the panel was collapsed in the meantime.
+        ui.data_mut(|data| data.get_temp::<Staged>(id))
+            .filter(|staged| staged.base == *auth.effective)
+            .map_or_else(|| auth.effective.clone(), |staged| staged.draft)
+    };
     let placement = board.footprint(footprint)?;
     let layers = layer_choices(board, placement.bottom);
     let mut action = None;
     properties::identity(ui, "Pad Properties", &format!("{} · Pad {number}", placement.reference));
     ui.label(if auth.overridden { "Board override" } else { "Footprint default" });
-    ui.add_enabled_ui(enabled && !auth.locked, |ui| {
+    if castellated {
+        ui.label(shell::dim(CASTELLATED_OVERRIDE_NOTICE));
+    }
+    let object = crate::board_test_points::marks::Object::Pad { footprint: footprint.to_owned(), pad: number.to_owned() };
+    let mark =
+        ui.add_enabled_ui(enabled, |ui| crate::board_test_points::marks::field(ui, view, &object, board, std::slice::from_ref(&placement))).inner;
+    ui.add_enabled_ui(enabled && !auth.locked && !castellated, |ui| {
         egui::ScrollArea::vertical().id_salt(id).max_height(440.).show(ui, |ui| {
             default_fields(ui, id, &mut draft, unit, &handle);
             stack_fields(ui, id.with("stack"), &mut draft, unit, Some(&layers), Some(&handle));
         });
         ui.horizontal_wrapped(|ui| {
-            let apply = ui.add_enabled_ui(draft != *auth.effective, |ui| controls::button(ui, "Apply")).inner;
+            let apply = ui.add_enabled_ui(!castellated && draft != *auth.effective, |ui| controls::button(ui, "Apply")).inner;
             automation::publish(ui, &apply, format!("{handle}:apply"));
             if apply.clicked() {
                 action = Some(json!({"footprint":footprint,"pad":number,"properties":draft}));
@@ -59,8 +84,9 @@ pub(super) fn placed(
     if draft != *auth.effective {
         crate::board_panels::mark_property_edit(ui);
     }
-    ui.data_mut(|data| data.insert_temp(id, (revision, draft)));
-    action
+    ui.data_mut(|data| data.insert_temp(id, Staged { base: auth.effective.clone(), draft }));
+    mark.map(|params| (pcbcraft_engine::SET_TEST_POINT, params))
+        .or_else(|| action.map(|params| (pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES, params)))
 }
 
 /// Name each physical copper layer while keeping library selectors relative to mounting.

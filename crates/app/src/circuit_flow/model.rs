@@ -7,7 +7,7 @@ use std::{
 
 use pcbcraft_engine::{
     Project,
-    library::{SYMBOL_FORMAT_V10, SYMBOL_FORMAT_V11, SimulationBinding, SimulationModel, parts::Quantity},
+    library::{SWAP_GROUP_FORMAT, SYMBOL_FORMAT_V10, SYMBOL_FORMAT_V11, SimulationBinding, SimulationModel, parts::Quantity},
     netlist::{ComponentKind, Netlist, TerminalRef},
     schematic::{SymbolDefinition, Wire, WireEndpoint},
     wire::path_contains_point,
@@ -197,7 +197,7 @@ fn reference_terminal(netlist: &Netlist, drives: &[Drive]) -> Result<TerminalRef
 /// Use authored model bindings for current definitions. The older assignments
 /// remain readable for already-pinned shipped passives and prototype circuits.
 fn binding(definition: &SymbolDefinition) -> Option<SimulationBinding> {
-    if matches!(definition.format(), SYMBOL_FORMAT_V10 | SYMBOL_FORMAT_V11) {
+    if matches!(definition.format(), SYMBOL_FORMAT_V10 | SYMBOL_FORMAT_V11 | SWAP_GROUP_FORMAT) {
         return definition.simulation.clone();
     }
     let model = match (definition.library.as_str(), definition.id.as_str(), definition.revision()) {
@@ -977,6 +977,18 @@ mod tests {
             let (_, source) = Setup::parse_directive(&format!(".dc {reference} 0 1 1"), &sources).unwrap();
             assert_eq!(source.unwrap().id, *id);
         }
+    }
+
+    #[test]
+    fn swap_groups_preserve_authored_simulation_bindings() {
+        let mut custom: serde_json::Value = serde_json::from_str(include_str!("../../../../libraries/simulation/symbols/npn.json")).unwrap();
+        custom["format"] = json!(SWAP_GROUP_FORMAT);
+        custom["swap_groups"] = json!({"pins":[["C","E"]]});
+        custom["simulation"]["parameters"]["BF"] = json!("125");
+        let definition = pcbcraft_engine::library::parse_symbol(&custom.to_string()).unwrap();
+        let authored = binding(&definition).unwrap();
+        assert_eq!(authored.terminals, ["C", "B", "E"]);
+        assert_eq!(authored.parameters["BF"], "125");
     }
 
     #[test]

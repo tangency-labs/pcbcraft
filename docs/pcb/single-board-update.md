@@ -257,6 +257,14 @@ removal is not performed by calling initialization again. Ordinary explicit PCB
 footprint deletion remains available
 and undoable; accepted history and its package assets remain until reconciled.
 
+## Swap eligibility
+
+A pinned [symbol definition](../libraries/symbol-schema.md#pin-and-gate-swap-groups)
+can declare interchangeable logical pins and gate units. Eligibility checks
+refuse exchanges outside the declared groups. They do not change board nets,
+accepted state or the Update PCB dialog. Applying and back-annotating the swap
+remain separate work.
+
 ## Reveal parts from the review
 
 Use **Reveal affected parts** on a selectable change row, or activate the
@@ -341,6 +349,37 @@ UUID distinguishes byte-identical sources captured from different allocation
 histories. The source address does not promise that a full historical schematic
 snapshot remains available; the retained baseline supplies the information needed
 to inspect the accepted physical state.
+
+## Renumber by board position
+
+Open **Layout → Board → Renumber by position…** from the PCB workspace, or
+**Renumber by position…** from the board's Project Browser context menu. A
+separate **Renumber by Position** preview lists one row per change in aligned
+**Before** and **After** columns, with internal component, footprint, sheet and
+symbol IDs collapsed under **Details**. **Cancel** discards the preview without
+changing the design. **Apply** updates shared references in one undo step.
+Editing a single placed reference in Properties (including **Rename…**) remains
+separate. Moving printed text or overriding it does not change a part reference.
+
+Numbering starts at 1 for each symbol definition's reference prefix and continues
+across both sides. Top precedes bottom. On each side, sort footprint origins by
+increasing board Y, then increasing X within an exact Y row, then numeric footprint
+ID. Neither position nor printed text identifies a part: the addressed board's
+placements must map to live component IDs and compatible terminals and pads.
+
+This whole-board operation refuses missing counterparts (including board-only
+placements), pending removals, duplicate references, incompatible mappings,
+changes to locked designators and outstanding forward updates. Resolve those
+first. Swaps are allowed when the final references are unique. An existing
+accepted baseline follows reference and derived net display changes only; no
+package, connectivity, placement, routing or artwork edits are accepted here.
+
+For automation, call `pcb.preview_reference_renumber` with the explicit `board`
+UUID and `expected_revision`. Review `back_annotation_preview.changes` and pass
+its sibling `token`, the same `board` and the same `expected_revision` to
+`pcb.apply_reference_rename`. The token covers the saved input and ordered
+review, not just the revision number. After an edit, preview again. Discarding
+the token cancels the proposal. An empty batch adds no history or saved changes.
 
 ## Preview a reference rename from the board
 
