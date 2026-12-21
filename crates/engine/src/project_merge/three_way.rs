@@ -16,6 +16,7 @@ const COMPACT_MEMBERSHIPS: &str = "compact_part_group_memberships";
 /// board's tracks and a sheet's drawings. Other lists, such as a sheet's wires, are always written.
 const OMITTED_WHEN_EMPTY: &[&str] = &[
     "zones",
+    "waivers",
     "arcs",
     "teardrops",
     "tracks",

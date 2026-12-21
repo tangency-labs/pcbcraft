@@ -292,7 +292,7 @@ struct PendingBrowserFill {
     target: BoardTarget,
     rules: Rules,
     source: Option<String>,
-    response: Option<(Option<Arc<Fill>>, Vec<Problem>)>,
+    response: Option<Result<(Option<Arc<Fill>>, Vec<Problem>), String>>,
 }
 
 type BrowserChannel = Arc<Mutex<Option<PendingBrowserFill>>>;
@@ -319,7 +319,7 @@ async fn compute_fill_and_diagnostics(
                 if slot.as_ref().is_some_and(|pending| pending.response.is_some()) { slot.take().and_then(|pending| pending.response) } else { None }
             };
             if let Some(result) = ready {
-                return Ok(result);
+                return result.map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")));
             }
             yield_unit().await;
         }
@@ -481,7 +481,7 @@ impl Planner {
     }
 
     /// Encode the currently parked fill+diagnostics request for an isolated browser worker.
-    pub(crate) fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
+    pub(crate) fn next_browser_fill_request(&mut self) -> Option<String> {
         let channel = self.browser.as_ref()?;
         let mut slot = channel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let pending = slot.as_mut()?;
@@ -491,11 +491,11 @@ impl Planner {
         match worker::encode_snapshot_request(&pending.snapshot, pending.target, Some(pending.rules)) {
             Ok((source, payload)) => {
                 pending.source = Some(source);
-                Some(Ok(payload))
+                Some(payload)
             }
             Err(error) => {
-                *slot = None;
-                Some(Err(error))
+                pending.response = Some(Err(error));
+                None
             }
         }
     }
@@ -507,7 +507,7 @@ impl Planner {
         let pending = slot.as_mut().ok_or("No isolated stitch fill work was requested.")?;
         let expected = pending.source.as_deref().ok_or("Stitch fill request was not issued.")?;
         let decoded = worker::decode_snapshot_response(&pending.snapshot, pending.target, expected, response, Some(&self.canceled))?;
-        pending.response = Some(decoded);
+        pending.response = Some(Ok(decoded));
         Ok(())
     }
 }
@@ -611,6 +611,7 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
                 at,
                 diameter_nm,
                 drill_nm,
+                span: None,
                 test_points: Default::default(),
             },
         );

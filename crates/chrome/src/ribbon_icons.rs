@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 pub(crate) const HOST_PAINTED: &str = "pcbcraft-host-painted";
 
 /// Extend the shared icon set with an empty, explicitly registered host-painted slot and the
-/// canvas navigation bar's zoom masters (`assets/navigation`). The pinned ribbon always draws an
+/// navigation and electronics masters. The pinned ribbon always draws an
 /// icon; registering the empty slot avoids its unknown-icon marker.
 pub(crate) fn install() {
     use solidcraft_ui_kit::icons::{IconExtension, IconSet};
@@ -18,6 +18,11 @@ pub(crate) fn install() {
         IconExtension {
             masters: &[
                 (HOST_PAINTED, "flat", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"></svg>"),
+                ("ws_electronics", "workspace", include_str!("../assets/electronics/ws_electronics.svg")),
+                ("pcb_track", "model", include_str!("../assets/electronics/pcb_track.svg")),
+                ("pcb_via", "model", include_str!("../assets/electronics/pcb_via.svg")),
+                ("pcb_drag", "model", include_str!("../assets/electronics/pcb_drag.svg")),
+                ("pcb_connected", "model", include_str!("../assets/electronics/pcb_connected.svg")),
                 ("zoom_in", "flat", include_str!("../assets/navigation/zoom_in.svg")),
                 ("zoom_out", "flat", include_str!("../assets/navigation/zoom_out.svg")),
                 ("zoom_selection", "flat", include_str!("../assets/navigation/zoom_selection.svg")),
@@ -57,14 +62,16 @@ fn source(icon: ToolIcon) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// The pinned shared master for a generic command, drawn by the toolkit's icon renderer in the
+/// The registered master for a command, drawn by the toolkit's icon renderer in the
 /// active theme's full icon palette (line, passive faces and accent ramp), as SolidCraft draws
-/// the same command. Zoom masters are PCBcraft's own registered extension, so the ribbon and the
+/// the same command. PCBcraft registers electronics and zoom extensions so the ribbon and the
 /// canvas navigation bar draw one glyph. `None` leaves an EDA-specific glyph to its SVG master
 /// or native painter.
 pub(crate) fn shared_master(icon: ToolIcon) -> Option<&'static str> {
     Some(match icon {
         ToolIcon::Shared(name) => name,
+        ToolIcon::Track => "pcb_track",
+        ToolIcon::Via => "pcb_via",
         ToolIcon::Select => "select",
         ToolIcon::Line => "line",
         ToolIcon::Rectangle => "rect",
@@ -224,8 +231,28 @@ mod tests {
             assert!(solidcraft_ui_kit::icons::installed().has_master(name), "{icon:?}: {name} is not in the pinned set");
             assert!(source(icon).is_none(), "{icon:?} also has a host SVG master");
         }
-        for icon in [ToolIcon::Wire, ToolIcon::Symbol, ToolIcon::Track, ToolIcon::Via, ToolIcon::NoConnect, ToolIcon::Pad] {
+        for icon in [ToolIcon::Wire, ToolIcon::Symbol, ToolIcon::NoConnect, ToolIcon::Pad] {
             assert_eq!(shared_master(icon), None, "{icon:?} is an EDA glyph");
+        }
+    }
+
+    /// Check the real artwork at tree and ribbon sizes in both palettes, excluding the fallback glyph.
+    #[test]
+    fn electronics_masters_are_registered() {
+        install();
+        assert_eq!(shared_master(ToolIcon::Track), Some("pcb_track"));
+        assert_eq!(shared_master(ToolIcon::Via), Some("pcb_via"));
+        for name in ["ws_electronics", "pcb_track", "pcb_via", "pcb_drag", "pcb_connected"] {
+            let set = solidcraft_ui_kit::icons::installed();
+            assert!(set.has_master(name), "{name}");
+            for size in [16, 32] {
+                let doc = set.doc_for(name, size).unwrap();
+                for dark in [false, true] {
+                    let look = solidcraft_ui_kit::icons::Look::themed(dark, None, Default::default());
+                    let image = solidcraft_ui_kit::icons::render(doc, look, size).unwrap();
+                    assert!(image.pixels().iter().any(|pixel| pixel.alpha() > 0), "{name} {size}px dark={dark}");
+                }
+            }
         }
     }
 

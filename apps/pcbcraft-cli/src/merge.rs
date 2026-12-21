@@ -57,9 +57,10 @@ pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Sid
     };
     let (base_documents, base_folder) = read(base)?;
     let (their_documents, their_folder) = read(theirs)?;
-    if replaced.is_none() {
-        outside_folders(output, [(base, base_folder), (ours, our_folder), (theirs, their_folder)])?;
-    }
+    let destination = match &replaced {
+        Some(package) => package.path.clone(),
+        None => outside_folders(output, [(base, base_folder), (ours, our_folder), (theirs, their_folder)])?,
+    };
     let merged = match project_merge::merge(&base_documents, &our_documents, &their_documents, prefer) {
         Ok(merged) => merged,
         Err(Refusal::Conflicts(conflicts)) => return Ok(Outcome::Conflicts(conflicts.iter().map(ToString::to_string).collect())),
@@ -70,8 +71,7 @@ pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Sid
         // still checked under its writer lock, so a stale merge is refused as a real one is.
         Some(package) if merged.documents == our_documents => package.keep()?,
         Some(package) => package.replace(merged.documents)?,
-        None if conversion::encoding_for(output) == Encoding::Zip => conversion::create(decode_documents(&merged.documents)?, output, Encoding::Zip)?,
-        None => create_folder(decode_documents(&merged.documents)?, output)?,
+        None => create(decode_documents(&merged.documents)?, &destination)?,
     }
     let side = if prefer == Some(Side::Theirs) { "theirs" } else { "ours" };
     let mut notes: Vec<_> = merged.settled.iter().map(|conflict| format!("settled for {side}: {conflict}")).collect();
@@ -86,9 +86,24 @@ pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Sid
 /// it. The folder is the project's own whether `path` names it or its entry file; a package has
 /// none.
 fn read(path: &Path) -> Result<(Documents, Option<PathBuf>), String> {
+    let (project, folder) = open(path)?;
+    Ok((documents(path, project)?, folder))
+}
+
+/// Read the project at `path` without a lock, with the resolved folder that holds it, as for [`read`].
+pub(crate) fn open(path: &Path) -> Result<(Arc<Project>, Option<PathBuf>), String> {
     let (project, split) = pcbcraft_storage::preview_with_folder_root(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
     let folder = split.map(|_| resolve(if path.is_dir() { path } else { parent(path) })).transpose()?;
-    Ok((documents(path, project)?, folder))
+    Ok((project, folder))
+}
+
+/// Write `project` to the unused `output`: a package for a `.pc` name, else a new folder. A failure
+/// leaves no `output`, except where its parent folder could not be synced; see [`merge`].
+pub(crate) fn create(project: Arc<Project>, output: &Path) -> Result<(), String> {
+    match conversion::encoding_for(output) {
+        Encoding::Zip => conversion::create(project, output, Encoding::Zip),
+        Encoding::Json => create_folder(project, output),
+    }
 }
 
 /// The folder `path` is in: the current one for a bare name.
@@ -109,15 +124,22 @@ fn documents(path: &Path, project: Arc<Project>) -> Result<Documents, String> {
 /// Refuse a new `output` inside the resolved project folder of any input, where the next open of
 /// that project would find an unexpected file or a second entry point. The nearest existing
 /// folder above `output` is resolved, following symbolic links, and compared with each folder;
-/// package inputs have none to protect. An unresolvable path is an error.
-fn outside_folders(output: &Path, inputs: [(&Path, Option<PathBuf>); 3]) -> Result<(), String> {
-    let above = resolve(parent(output).ancestors().find(|folder| fs::metadata(folder).is_ok()).unwrap_or(Path::new(".")))?;
+/// package inputs have none to protect. An unresolvable path is an error. Returns `output` in its
+/// resolved folder: writing there keeps to the folder checked here, even if a link in `output`
+/// changes in the meantime.
+pub(crate) fn outside_folders<'a>(output: &Path, inputs: impl IntoIterator<Item = (&'a Path, Option<PathBuf>)>) -> Result<PathBuf, String> {
+    let folder = parent(output);
+    let existing = folder.ancestors().find(|folder| fs::metadata(folder).is_ok()).unwrap_or(Path::new("."));
+    let above = resolve(existing)?;
     for (input, folder) in inputs {
         if folder.is_some_and(|folder| above.starts_with(folder)) {
             return Err(format!("{} is inside the input project {}; choose an output outside it", output.display(), input.display()));
         }
     }
-    Ok(())
+    if existing != folder {
+        return Err(format!("{} does not exist; choose an output in an existing folder", folder.display()));
+    }
+    Ok(above.join(output.file_name().ok_or("the output has no filename")?))
 }
 
 /// The package a merge writes back to, with the bytes it was read as.
@@ -201,7 +223,7 @@ fn sync_parent(output: &Path) -> std::io::Result<()> {
 fn installed(output: &Path, synced: std::io::Result<()>) -> Result<(), String> {
     synced.map_err(|error| {
         format!(
-            "{} was written, but its parent folder could not be synced, so it may not survive a crash: {error}. Check or delete it before merging again.",
+            "{} was written, but its parent folder could not be synced, so it may not survive a crash: {error}. Check or delete it before running this again.",
             output.display()
         )
     })
@@ -248,5 +270,25 @@ mod tests {
         assert_eq!(installed(output, Ok(())), Ok(()));
         let error = installed(output, Err(std::io::Error::other("disk full"))).unwrap_err();
         assert!(error.starts_with("merged was written") && error.contains("could not be synced") && error.contains("disk full"), "{error}");
+    }
+
+    /// The checked destination keeps to its folder when a link in the chosen path changes later.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_output_stays_in_its_folder() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let (outside, project, link) = (root.join("outside"), root.join("project"), root.join("link"));
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(&project).unwrap();
+        symlink(&outside, &link).unwrap();
+        let inputs = || [(project.as_path(), Some(project.clone()))];
+        let destination = outside_folders(&link.join("copy.pc"), inputs()).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&project, &link).unwrap();
+        assert_eq!(destination, outside.join("copy.pc"));
+        assert!(outside_folders(&link.join("copy.pc"), inputs()).is_err());
+        assert!(outside_folders(&root.join("missing/copy.pc"), inputs()).is_err());
     }
 }

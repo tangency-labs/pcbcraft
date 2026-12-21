@@ -7,7 +7,10 @@ pub(super) use editor::Editor;
 use egui::{Pos2, Rect, Vec2, vec2};
 use pcbcraft_chrome::units::{self, Unit};
 use pcbcraft_engine::{
-    board::drawing::dimensions::{extent, segment_length_nm},
+    board::drawing::{
+        Drawing,
+        dimensions::{extent, segment_length_nm},
+    },
     schematic::Point,
 };
 
@@ -49,11 +52,32 @@ pub(crate) struct Layout {
 /// Place the picked edge length outside its segment, even when it is short. The overall
 /// dimensions sit beyond that label. Mirroring the camera reverses the polygon winding.
 pub(crate) fn layout(points: &[Point], edge: Option<usize>, unit: Unit, to_screen: impl Fn(Point) -> Pos2, measure: impl Fn(&str) -> Vec2) -> Layout {
+    layout_within(points, [extent(points, 0), extent(points, 1)], edge, unit, to_screen, measure)
+}
+
+/// [`layout`] for a closed drawing with arcs, which has overall dimensions only, and only those
+/// that can be set.
+fn layout_curved(drawing: &Drawing, unit: Unit, to_screen: impl Fn(Point) -> Pos2, measure: impl Fn(&str) -> Vec2) -> Layout {
+    let mut placed = layout_within(&drawing.points, [drawing.extent(0), drawing.extent(1)], None, unit, to_screen, measure);
+    placed.width = placed.width.filter(|_| drawing.can_stretch(0));
+    placed.height = placed.height.filter(|_| drawing.can_stretch(1));
+    placed
+}
+
+/// Place the labels around the given extents along X and Y.
+fn layout_within(
+    points: &[Point],
+    extents: [Option<(i64, i64)>; 2],
+    edge: Option<usize>,
+    unit: Unit,
+    to_screen: impl Fn(Point) -> Pos2,
+    measure: impl Fn(&str) -> Vec2,
+) -> Layout {
     let mut placed = Layout::default();
     if points.len() < 3 {
         return placed;
     }
-    let (Some((x0, x1)), Some((y0, y1))) = (extent(points, 0), extent(points, 1)) else { return placed };
+    let [Some((x0, x1)), Some((y0, y1))] = extents else { return placed };
     let screen = |x_nm: i64, y_nm: i64| to_screen(Point { x_nm, y_nm });
     let center = Rect::from_points(&[screen(x0, y0), screen(x1, y1)]).center();
     if let Some(index) = edge.filter(|i| *i < points.len()) {

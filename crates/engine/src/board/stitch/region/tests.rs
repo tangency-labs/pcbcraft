@@ -429,6 +429,7 @@ fn a_truncated_design_report_refuses_stitching() {
             at,
             diameter_nm: 600_000,
             drill_nm: 300_000,
+            span: None,
             test_points: Default::default(),
         });
     }
@@ -538,8 +539,8 @@ fn browser_worker_isolation_matches_native_stitching() {
     while !job.step(16) {
         steps += 1;
         assert!(steps < 100_000);
-        if let Some(request) = job.browser_fill_request() {
-            let response = worker::execute(&request.unwrap());
+        if let Some(request) = job.next_browser_fill_request() {
+            let response = worker::execute(&request);
             job.accept_browser_fill(&response).unwrap();
             worker_round_trips += 1;
         }
@@ -888,6 +889,7 @@ fn waived_findings_at_listing_limit_do_not_truncate_stitching() {
             at,
             diameter_nm: 600_000,
             drill_nm: 300_000,
+            span: None,
             test_points: Default::default(),
         });
         if (index as usize) < MAX_WAIVERS {
@@ -921,4 +923,52 @@ fn waived_findings_at_listing_limit_do_not_truncate_stitching() {
     assert!(after.stale_waivers.is_empty());
     assert_eq!(after.counts.get(&Kind::OutsideBoard).copied().unwrap_or(0), 1);
     assert!(after.total <= snapshot_report.total, "stitching introduced new findings: {after:#?}");
+}
+
+/// Stitching succeeds on a board that combines circular copper arcs with an outer board relation
+/// naming a placed footprint, and also preserves `with_via_inspection()` when requested.
+#[test]
+fn stitching_succeeds_on_board_with_arc_track_and_outer_relation() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let layer = copper_layers(&s)[0];
+    let target = view(&s).target;
+    let fp = view(&s).footprints().next().unwrap().id.clone();
+    s.apply(
+        crate::board::relations::ADD,
+        &json!({
+            "board": target.board,
+            "expected_revision": s.revision(),
+            "kind": "horizontal",
+            "a": {"kind": "board_origin"},
+            "b": {"kind": "footprint_origin", "footprint": fp},
+        }),
+    )
+    .unwrap();
+    s.apply(
+        crate::board::arc::SET_ARCS,
+        &json!({
+            "board": target.board,
+            "expected_revision": s.revision(),
+            "arcs": [{
+                "id": Uuid::from_u128(0xabc1),
+                "layer": layer,
+                "width_nm": 250_000,
+                "center": {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                "start": {"x_nm": 22_000_000, "y_nm": 20_000_000},
+                "end": {"x_nm": 20_000_000, "y_nm": 22_000_000},
+                "direction": "clockwise",
+            }]
+        }),
+    )
+    .unwrap();
+
+    let params =
+        json!({"zones":zones,"board":target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(0xabc2)});
+    let mut job = s.synchronous_stitch_job(&params).unwrap().with_via_inspection();
+    while !job.step(128) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    let (inspection, report) = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+    let report = report.unwrap();
+    assert!(report["stitching"]["placed"].as_u64().unwrap() > 0, "{report:#}");
+    assert!(!inspection.vias.is_empty());
 }

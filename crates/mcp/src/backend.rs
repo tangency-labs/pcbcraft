@@ -1091,6 +1091,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE
                 | pcbcraft_engine::library::sources::CHECK_LAND_PATTERN_DEVIATION
                 | pcbcraft_engine::library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
+                | pcbcraft_engine::altium_import::IMPORT
                 | pcbcraft_engine::kicad_import::IMPORT
                 | pcbcraft_engine::library::check::CHECK
         )

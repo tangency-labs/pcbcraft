@@ -159,7 +159,14 @@ impl NetInspector {
     /// footprint without resizing the canvas or changing document history. Returns the net a
     /// row click asks to highlight: an endpoint and the sheet it is drawn on, which is the
     /// active sheet for a connected net and the clicked sheet for a sheet under Across sheets.
-    pub(super) fn show(&mut self, ui: &Ui, project: Option<Arc<Project>>, area: Rect) -> Option<(SheetTarget, WireEndpoint)> {
+    pub(super) fn show(
+        &mut self,
+        ui: &Ui,
+        project: Option<Arc<Project>>,
+        panel: &mut workspace::panels::Panel,
+        canvas: Rect,
+        dock: Rect,
+    ) -> Option<(SheetTarget, WireEndpoint)> {
         if !self.open {
             self.rect = Rect::NOTHING;
             return None;
@@ -183,10 +190,10 @@ impl NetInspector {
             self.overview_basis = None;
             self.overview = None;
         }
-        let width = if area.width() < 600. { area.width() } else { 260. };
+        let width = workspace::panels::card_width(canvas, true);
         let mut picked = None;
-        let (rect, collapse) =
-            workspace::floating_card_width(ui, ui.scope_id().with("net_inspector"), "Net Inspector", area, self.collapsed, true, width, |ui| {
+        let (rect, collapse, close) =
+            panel.show_resizable(ui, ui.scope_id().with("net_inspector"), "Net Inspector", canvas, dock, self.collapsed, width, |ui| {
                 properties::inspector_body(ui);
                 pcbcraft_chrome::controls::search(
                     ui,
@@ -290,6 +297,9 @@ impl NetInspector {
                 }
             });
         self.rect = rect;
+        if close {
+            self.open = false;
+        }
         if collapse {
             self.collapsed = !self.collapsed;
         }

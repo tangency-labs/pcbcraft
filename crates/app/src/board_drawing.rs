@@ -10,6 +10,7 @@ use pcbcraft_engine::{
         drawing::{
             Drawing,
             code::{Code, Rect as CodeSquare},
+            dimensions::Anchor,
         },
         setup::LayerPurpose,
         view::BoardView,
@@ -46,6 +47,7 @@ struct Edit {
     held: bool,
     handle: Option<Handle>,
     radial: Option<RadialDrag>,
+    resize: Option<SizeDrag>,
 }
 
 #[derive(Clone, Debug)]
@@ -54,11 +56,42 @@ struct RadialDrag {
     last: Option<(i64, Result<Drawing, String>)>,
 }
 
+/// A drag of an outer edge of an outline with arcs: it sets the size along the axis across the
+/// edge, so the opposite side and every radius stay.
+#[derive(Clone, Debug)]
+struct SizeDrag {
+    axis: usize,
+    anchor: Anchor,
+    size_nm: i64,
+    last: Option<(i64, Result<Drawing, String>)>,
+}
+
+impl SizeDrag {
+    /// The resize that dragging this edge starts; `None` for an edge that can't be dragged alone.
+    fn new(drawing: &Drawing, edge: usize) -> Option<Self> {
+        let (axis, anchor) = drawing.outer_edge(edge).filter(|_| !drawing.arcs.is_empty())?;
+        let (low, high) = drawing.extent(axis)?;
+        Some(Self { axis, anchor, size_nm: high - low, last: None })
+    }
+
+    /// Follow the pointer, solving once per changed size.
+    fn update(&mut self, view: BoardView<'_>, drawing: &Drawing, (dx, dy): (i64, i64)) {
+        let by = if self.axis == 0 { dx } else { dy };
+        let size = self.size_nm.saturating_add(if self.anchor == Anchor::Start { by } else { by.saturating_neg() });
+        if self.last.as_ref().map(|last| last.0) != Some(size) {
+            self.last = Some((size, view.preview_outline_size(drawing.id, self.axis, size, self.anchor).map_err(|error| error.to_string())));
+        }
+    }
+}
+
 impl Edit {
     /// Keep arc centers and endpoints together for both the paint pass and the final command.
     fn preview(&self) -> Result<Drawing, String> {
         if let Some(radial) = &self.radial {
             return radial.last.as_ref().map(|(_, result)| result.clone()).unwrap_or_else(|| Err("Choose a radius.".into()));
+        }
+        if let Some(resize) = &self.resize {
+            return resize.last.as_ref().map_or_else(|| Ok(self.drawing.clone()), |(_, result)| result.clone());
         }
         let mut candidate = self.drawing.clone();
         if !candidate.arcs.is_empty()
@@ -459,6 +492,12 @@ fn drag_target<'a>(
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
     let handle = |drawing: &'a Drawing| {
+        if !drawing.arcs.is_empty()
+            && !drawing.is_anchored()
+            && let Some(edge) = canvas.nearest_edge(pointer, path(drawing), |edge| drawing.outer_edge(edge).is_some())
+        {
+            return Some((drawing, Some(Handle::Edge(edge))));
+        }
         if drawing.is_anchored() || !drawing.arcs.is_empty() {
             return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
         }
@@ -521,6 +560,15 @@ pub(super) fn edge_choices(
         .rev()
         .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, view, drawing))
         .map(|drawing| drawing.id)
+}
+
+/// The closure hit is screen-space and takes priority over the snapped cursor.
+fn next_edge(points: &[Point], at: Point, distance_to_start: f32, split: bool) -> Option<(Point, bool)> {
+    if !split && points.len() >= 3 && distance_to_start <= 8. {
+        Some((points[0], true))
+    } else {
+        (points.len() < 256 && points.last() != Some(&at)).then_some((at, false))
+    }
 }
 
 /// Construct a rectangle from two clicked opposite corners, preserving arbitrary draw direction.
@@ -778,11 +826,15 @@ pub(super) fn interact(
                         }
                     }
                 } else {
-                    let close = !matches!(state.reshape, Some((_, Reshape::Split)))
-                        && draft.points.len() >= 3
-                        && camera.screen(draft.points[0], rect).distance(pointer) <= 8.;
-                    if !close && draft.points.last() != Some(&at) && draft.points.len() < 256 {
-                        draft.points.push(at);
+                    let edge = next_edge(
+                        &draft.points,
+                        at,
+                        camera.screen(draft.points[0], rect).distance(pointer),
+                        matches!(state.reshape, Some((_, Reshape::Split))),
+                    );
+                    let close = matches!(edge, Some((_, true)));
+                    if let Some((end, false)) = edge {
+                        draft.points.push(end);
                     }
                     if (close || response.double_clicked()) && draft.points.len() >= 2 {
                         out.command = create_path(
@@ -825,14 +877,19 @@ pub(super) fn interact(
             let radial = radial_center(view, drawing)
                 .filter(|center| !move_requested && camera.screen(*center, rect).distance(origin) > 6. && hit(origin, camera, rect, view, drawing))
                 .map(|center| RadialDrag { center, last: None });
+            let resize = match handle {
+                Some(Handle::Edge(edge)) => SizeDrag::new(drawing, edge),
+                _ => None,
+            };
             state.select(Some(drawing.id.to_string()));
             state.edit = Some(Edit {
                 source,
                 drawing: drawing.clone(),
-                drag: Drag::new(Canvas { camera, rect }, path(drawing), origin, handle),
+                drag: Drag::new(Canvas { camera, rect }, path(drawing), origin, handle.filter(|_| resize.is_none())),
                 held: !move_requested,
                 handle,
                 radial,
+                resize,
             });
         }
     }
@@ -854,6 +911,9 @@ pub(super) fn interact(
             let canvas = Canvas { camera, rect };
             let external = drawings.iter().filter(|drawing| drawing.id != edit.drawing.id).flat_map(|drawing| drawing.points.iter().copied());
             edit.drag.update(canvas, pointer, external, modifiers.alt);
+            if let Some(resize) = &mut edit.resize {
+                resize.update(view, &edit.drawing, edit.drag.moved());
+            }
         }
         let completed = if edit.held { response.drag_stopped_by(PointerButton::Primary) } else { response.clicked() && !move_requested };
         if completed {
@@ -933,12 +993,15 @@ fn paint_code(
     code: &Code,
     centre: Point,
     color: egui::Color32,
+    state: pcbcraft_chrome::board::PreviewState,
 ) {
     let cached = inks.entry(id).or_insert_with(|| (code.clone(), code.ink(Point { x_nm: 0, y_nm: 0 })));
     if cached.0 != *code {
         *cached = (code.clone(), code.ink(Point { x_nm: 0, y_nm: 0 }));
     }
-    crate::board_code::paint(painter, &cached.1, color, |at| camera.screen(Point { x_nm: centre.x_nm + at.x_nm, y_nm: centre.y_nm + at.y_nm }, rect));
+    crate::board_code::paint_with_state(painter, &cached.1, color, state, |at| {
+        camera.screen(Point { x_nm: centre.x_nm + at.x_nm, y_nm: centre.y_nm + at.y_nm }, rect)
+    });
 }
 
 /// Use the same screen tolerance and bounded sampling as rounded copper.
@@ -949,9 +1012,28 @@ pub(super) fn paint_arc(
     rect: Rect,
     stroke: egui::Stroke,
 ) {
+    paint_arc_ink(p, arc, camera, rect, stroke, false);
+}
+
+fn arc_color(layer: egui::Color32, selected: bool, hatched: bool) -> egui::Color32 {
+    if selected && !hatched { pcbcraft_chrome::canvas_scheme::active().selection } else { layer }
+}
+
+fn paint_arc_ink(
+    p: &egui::Painter,
+    arc: &pcbcraft_engine::board::arc::geometry::ArcGeometry,
+    camera: &Camera,
+    rect: Rect,
+    stroke: egui::Stroke,
+    hatch: bool,
+) {
     let tolerance = 0.25 * pcbcraft_engine::schematic::GRID_NM as f64 / f64::from(camera.unit_step());
-    let points = arc.display_points(tolerance).into_iter().map(|pt| camera.screen(pt, rect)).collect();
-    p.add(egui::Shape::line(points, stroke));
+    let points: Vec<_> = arc.display_points(tolerance).into_iter().map(|pt| camera.screen(pt, rect)).collect();
+    if hatch {
+        pcbcraft_chrome::preview_style::hatched_polyline(p, &points, false, stroke.width, stroke.color);
+    } else {
+        p.add(egui::Shape::line(points, stroke));
+    }
 }
 
 /// Paint only visible layer graphics and disposable previews; selected vertices are handles,
@@ -969,20 +1051,28 @@ pub(super) fn paint(
     hidden: &BTreeSet<String>,
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
+    hatch_unconfirmed_previews: bool,
+    preview_selection: bool,
 ) -> Option<Drawing> {
+    use pcbcraft_chrome::board::PreviewState;
     let layers = view.layers();
     let mut visible_fills = BTreeSet::new();
     let mut visible_codes = BTreeSet::new();
     let mut dimensioned = None;
     for mut drawing in state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())) {
+        let mut is_preview = false;
         if let Some(edit) = state.edit.as_ref().filter(|edit| edit.drawing.id == drawing.id) {
             if let Ok(candidate) = edit.preview() {
                 drawing = candidate;
+                is_preview = true;
             }
         } else if let Some(committed) = state.committed.as_ref().filter(|committed| committed.id == drawing.id) {
             drawing = committed.clone();
         }
         let selected = state.selected.as_ref() == Some(&drawing.id.to_string()) || state.selected_many.contains(&drawing.id);
+        is_preview |= preview_selection && selected;
+        let preview_state = PreviewState::commit(hatch_unconfirmed_previews && is_preview);
+        let drawing_preview = preview_state != PreviewState::Solid && is_preview;
         if !state.zone
             && ((drawing.closed && drawing.arcs.is_empty())
                 || (layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline)
@@ -1007,16 +1097,16 @@ pub(super) fn paint(
         });
         if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
             let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            let color = if selected && preview_state == PreviewState::Solid { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
             for path in view.drawing_text_paths(&drawing) {
                 let mut screen = path.into_iter().map(|point| camera.screen(point, rect));
                 if let Some(mut previous) = screen.next() {
                     let mut segments = screen.peekable();
                     if segments.peek().is_none() {
-                        pcbcraft_chrome::board::track(painter, [previous; 2], width, color, false, false);
+                        pcbcraft_chrome::board::track_with_state(painter, [previous; 2], width, color, false, false, preview_state);
                     }
                     for next in segments {
-                        pcbcraft_chrome::board::track(painter, [previous, next], width, color, false, false);
+                        pcbcraft_chrome::board::track_with_state(painter, [previous, next], width, color, false, false, preview_state);
                         previous = next;
                     }
                 }
@@ -1026,8 +1116,8 @@ pub(super) fn paint(
         if let (Some(code), Some(&centre)) = (&drawing.code, drawing.points.first()) {
             visible_codes.insert(drawing.id);
             let code = view.resolved_code(code, Some(centre));
-            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
-            paint_code(painter, rect, camera, &mut state.code_inks, drawing.id, &code, centre, color);
+            let color = if selected && preview_state == PreviewState::Solid { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            paint_code(painter, rect, camera, &mut state.code_inks, drawing.id, &code, centre, color, preview_state);
             continue;
         }
         if selected
@@ -1038,41 +1128,53 @@ pub(super) fn paint(
         }
         if let Some((center, radius)) = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing) {
             let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
-            painter.circle_stroke(
-                camera.screen(center, rect),
-                radius as f32 * scale,
-                egui::Stroke::new(drawing.stroke_nm.map_or(1., |w| w as f32 * scale).max(1.), color),
-            );
+            let (center, radius) = (camera.screen(center, rect), radius as f32 * scale);
+            let width = drawing.stroke_nm.map_or(1., |w| w as f32 * scale).max(1.);
+            if preview_state == PreviewState::CommitHatched {
+                // A moved or pasted circle the next click places: hatched in its layer color.
+                pcbcraft_chrome::preview_style::hatched_ring(painter, center, radius, width, color);
+            } else {
+                let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+                painter.circle_stroke(center, radius, egui::Stroke::new(width, color));
+            }
             continue;
         }
         if let Some(arc) = drawing.single_arc() {
             let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
-            paint_arc(painter, &arc, camera, rect, egui::Stroke::new((drawing.stroke_nm.unwrap_or_default() as f32 * scale).max(1.), color));
+            let color = arc_color(color, selected, drawing_preview);
+            paint_arc_ink(
+                painter,
+                &arc,
+                camera,
+                rect,
+                egui::Stroke::new((drawing.stroke_nm.unwrap_or_default() as f32 * scale).max(1.), color),
+                drawing_preview,
+            );
             continue;
         }
         if !drawing.arcs.is_empty() {
             let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            let color = arc_color(color, selected, drawing_preview);
             let stroke = egui::Stroke::new(drawing.stroke_nm.map_or(1.5, |w| w as f32 * scale).max(1.), color);
             for i in 0..drawing.points.len() - usize::from(!drawing.closed) {
                 if let Ok(j) = drawing.arcs.binary_search_by_key(&i, |a| a.edge) {
                     if let Ok(arc) = drawing.arc_geometry(&drawing.arcs[j]) {
-                        paint_arc(painter, &arc, camera, rect, stroke);
+                        paint_arc_ink(painter, &arc, camera, rect, stroke, drawing_preview);
                     }
                 } else {
-                    painter.line_segment(
-                        [camera.screen(drawing.points[i], rect), camera.screen(drawing.points[(i + 1) % drawing.points.len()], rect)],
-                        stroke,
-                    );
+                    let ends = [camera.screen(drawing.points[i], rect), camera.screen(drawing.points[(i + 1) % drawing.points.len()], rect)];
+                    if drawing_preview {
+                        pcbcraft_chrome::preview_style::hatched_segment(painter, ends, stroke.width, color);
+                    } else {
+                        painter.line_segment(ends, stroke);
+                    }
                 }
             }
             if selected {
                 pcbcraft_chrome::board::vertex_handles(
                     painter,
                     pcbcraft_engine::board::drawing::eligible_corners(&drawing).iter().map(|&i| camera.screen(drawing.points[i], rect)),
-                    color,
+                    pcbcraft_chrome::canvas_scheme::active().selection,
                 );
             }
             continue;
@@ -1089,7 +1191,7 @@ pub(super) fn paint(
                 .collect();
             pcbcraft_chrome::board::zone_hatch_with_holes(painter, &screen, &holes, color);
             for ring in holes {
-                pcbcraft_chrome::board::drawing(painter, ring, true, None, selected, false, color);
+                pcbcraft_chrome::board::drawing_with_state(painter, ring, true, None, selected, drawing_preview, color, preview_state);
             }
         }
         let stroke = drawing.stroke_nm.map(|width| width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32);
@@ -1106,13 +1208,17 @@ pub(super) fn paint(
                     cache.points.clone_from(&drawing.points);
                 }
                 if !cache.faces.is_empty() {
-                    let color = pcbcraft_chrome::board::copper_emphasis(color, selected.then_some(true));
-                    let mut mesh = egui::Mesh::default();
-                    for &point in &screen {
-                        mesh.colored_vertex(point, color);
+                    if preview_state == PreviewState::CommitHatched {
+                        pcbcraft_chrome::preview_style::hatched_polygon(painter, &screen, &[], Some(&cache.faces), color);
+                    } else {
+                        let color = pcbcraft_chrome::board::copper_emphasis(color, selected.then_some(true));
+                        let mut mesh = egui::Mesh::default();
+                        for &point in &screen {
+                            mesh.colored_vertex(point, color);
+                        }
+                        mesh.indices = cache.faces.iter().flatten().copied().collect();
+                        painter.add(egui::Shape::mesh(mesh));
                     }
-                    mesh.indices = cache.faces.iter().flatten().copied().collect();
-                    painter.add(egui::Shape::mesh(mesh));
                     filled = true;
                 }
             } else if !stroke.is_some_and(|width| rect.intersects(bounds.expand(width.max(1.) / 2. + 2.))) {
@@ -1120,7 +1226,7 @@ pub(super) fn paint(
             }
         }
         if !filled || stroke.is_some() {
-            pcbcraft_chrome::board::drawing(painter, screen, drawing.closed, stroke, selected, false, color);
+            pcbcraft_chrome::board::drawing_with_state(painter, screen, drawing.closed, stroke, selected, drawing_preview, color, preview_state);
         } else if selected {
             pcbcraft_chrome::board::drawing_vertices(painter, &screen, drawing.closed);
         }
@@ -1137,7 +1243,9 @@ pub(super) fn paint(
             .find(|layer| layer.id == placement.layer)
             .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer));
         let code = view.resolved_code(&placement.code, Some(snap.point));
-        paint_code(painter, rect, camera, &mut state.code_inks, uuid::Uuid::nil(), &code, snap.point, color.gamma_multiply(0.7));
+        let preview_state = PreviewState::commit(hatch_unconfirmed_previews);
+        let code_color = if hatch_unconfirmed_previews { color } else { color.gamma_multiply(0.7) };
+        paint_code(painter, rect, camera, &mut state.code_inks, uuid::Uuid::nil(), &code, snap.point, code_color, preview_state);
         (Canvas { camera, rect }).paint_guides(painter, snap);
     }
     state.code_inks.retain(|id, _| visible_codes.contains(id));
@@ -1150,14 +1258,20 @@ pub(super) fn paint(
         let visible: Vec<_> = state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())).collect();
         let snap = draft_snap(pointer, camera, rect, &visible, state, painter.ctx().input(|input| input.modifiers.alt));
         let at = snap.point;
+        let stroke = Some(width_nm as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32);
+        let color = view
+            .layers()
+            .iter()
+            .find(|layer| layer.id.to_string() == draft.layer)
+            .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer));
         if state.tool == Some(Tool::Arc) {
             let center = draft.points[0];
-            let stroke = egui::Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().selection);
+            let stroke = egui::Stroke::new(1.5, arc_color(color, true, hatch_unconfirmed_previews && draft.points.len() >= 2));
             if let Some(&start) = draft.points.get(1) {
                 if let Some((end, direction)) = crate::board_outline_dimensions::solver::arc(center, start, at)
                     && let Ok(arc) = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_stroke(center, start, end, direction, 100_000)
                 {
-                    paint_arc(painter, &arc, camera, rect, stroke);
+                    paint_arc_ink(painter, &arc, camera, rect, stroke, hatch_unconfirmed_previews);
                 }
             } else {
                 painter.line_segment([camera.screen(center, rect), camera.screen(at, rect)], stroke);
@@ -1166,8 +1280,40 @@ pub(super) fn paint(
         } else if state.tool == Some(Tool::Circle) {
             let center = camera.screen(draft.points[0], rect);
             let rim = camera.screen(at, rect);
-            painter.circle_stroke(center, center.distance(rim), egui::Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().selection));
+            if hatch_unconfirmed_previews {
+                pcbcraft_chrome::preview_style::hatched_ring(painter, center, center.distance(rim), 1.5, color);
+            } else {
+                painter.circle_stroke(center, center.distance(rim), egui::Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().selection));
+            }
             pcbcraft_chrome::board::drawing_target(painter, center);
+        } else if hatch_unconfirmed_previews {
+            if state.tool == Some(Tool::Rectangle) {
+                let points = rectangle(draft.points[0], at).unwrap_or_default();
+                let screen: Vec<_> = points.iter().map(|point| camera.screen(*point, rect)).collect();
+                pcbcraft_chrome::board::drawing_with_state(painter, screen, true, stroke, false, true, color, PreviewState::CommitHatched);
+            } else {
+                // Already-fixed segments of a multi-vertex drawing/zone polyline stay identical to OFF;
+                // only the unconfirmed segment leading to the cursor renders hatched.
+                if draft.points.len() >= 2 {
+                    let fixed: Vec<_> = draft.points.iter().map(|point| camera.screen(*point, rect)).collect();
+                    pcbcraft_chrome::board::drawing_with_state(painter, fixed, false, stroke, false, true, color, PreviewState::Solid);
+                }
+                if let Some(&last) = draft.points.last()
+                    && let Some((end, close)) = next_edge(
+                        &draft.points,
+                        at,
+                        camera.screen(draft.points[0], rect).distance(pointer),
+                        matches!(state.reshape, Some((_, Reshape::Split))),
+                    )
+                    && (!close
+                        || state.zone
+                        || draft.points.len() < pcbcraft_engine::board::track::MAX_PATH_POINTS
+                        || !layers.iter().any(|l| l.id.to_string() == draft.layer && l.purpose == LayerPurpose::Copper))
+                {
+                    let tail = vec![camera.screen(last, rect), camera.screen(end, rect)];
+                    pcbcraft_chrome::board::drawing_with_state(painter, tail, false, stroke, false, true, color, PreviewState::CommitHatched);
+                }
+            }
         } else {
             let points = if state.tool == Some(Tool::Rectangle) {
                 rectangle(draft.points[0], at).unwrap_or_else(|| vec![draft.points[0], at])
@@ -1180,13 +1326,10 @@ pub(super) fn paint(
                 painter,
                 points.iter().map(|point| camera.screen(*point, rect)).collect(),
                 state.tool == Some(Tool::Rectangle),
-                Some(width_nm as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32),
+                stroke,
                 false,
                 true,
-                view.layers()
-                    .iter()
-                    .find(|layer| layer.id.to_string() == draft.layer)
-                    .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer)),
+                color,
             );
         }
         (Canvas { camera, rect }).paint_guides(painter, snap);
@@ -1200,6 +1343,26 @@ mod tests {
     use super::*;
     use crate::tests::{click, click_canvas_at, harness};
     use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn arc_preview_uses_outline_ink_without_recoloring_solid_selection() {
+        let outline = egui::Color32::from_rgb(23, 167, 96);
+        let selection = pcbcraft_chrome::canvas_scheme::active().selection;
+        assert_ne!(outline, selection);
+        assert_eq!(arc_color(outline, true, true), outline, "draft or selected move/paste");
+        assert_eq!(arc_color(outline, true, false), selection, "OFF or selected placed arc");
+        assert_eq!(arc_color(outline, false, false), outline, "unselected placed arc");
+    }
+
+    #[test]
+    fn closure_uses_the_first_vertex_even_at_capacity() {
+        let points: Vec<_> = (0..256).map(|x_nm| Point { x_nm, y_nm: 0 }).collect();
+        let at = Point { x_nm: 0, y_nm: 1 };
+        assert_eq!(next_edge(&points, at, 7., false), Some((points[0], true)));
+        assert_eq!(next_edge(&points, at, 9., false), None);
+        assert_eq!(next_edge(&points, at, 7., true), None);
+        assert_eq!(next_edge(&points[..255], at, 9., false), Some((at, false)));
+    }
 
     #[test]
     fn fillet_picking_and_translation_follow_the_sweep() {
@@ -1242,7 +1405,7 @@ mod tests {
         }
         let source = h.state().views.active.input(h.state().session()).unwrap();
         let drag = Drag::new(Canvas { camera: &camera, rect }, path(drawing), rect.center(), None);
-        let mut edit = Edit { source, drawing: drawing.clone(), drag, held: true, handle: None, radial: None };
+        let mut edit = Edit { source, drawing: drawing.clone(), drag, held: true, handle: None, radial: None, resize: None };
         for dx in [5_000_000, 10_000_000] {
             for (p, original) in edit.drag.points.iter_mut().zip(&drawing.points) {
                 p.x_nm = original.x_nm + dx;

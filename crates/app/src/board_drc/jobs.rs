@@ -26,6 +26,12 @@ pub(crate) trait Work: Send + 'static {
     fn browser_request(&mut self) -> Option<Result<String, String>> {
         None
     }
+    /// A job that [`Self::browser_prepares`] can need more isolated work between its steps. This is
+    /// asked after each unfinished step, and the next step waits for the response.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_continues(&mut self) -> Option<String> {
+        None
+    }
     /// Some isolated work prepares a job that must subsequently resume incremental phases.
     #[cfg(target_arch = "wasm32")]
     fn browser_prepares(&self) -> bool {
@@ -166,22 +172,29 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     fn step(&mut self, budget: usize) -> bool {
         self.step(budget)
     }
+    /// Keep engine refusals in the completed output, distinct from worker failures.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+    /// A straightening fills zones in an isolated worker when its planning gets to them.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_continues(&mut self) -> Option<String> {
+        self.next_browser_fill_request()
+    }
+    /// A fan-out's zone fill runs in an isolated worker first; the planning then continues here.
+    /// A board that can't be encoded for the worker is filled here, as before.
     #[cfg(target_arch = "wasm32")]
     fn browser_request(&mut self) -> Option<Result<String, String>> {
-        self.browser_fill_request()
+        self.browser_fill_request().filter(Result::is_ok)
     }
     #[cfg(target_arch = "wasm32")]
     fn browser_prepares(&self) -> bool {
-        self.uses_browser_fill()
+        true
     }
     #[cfg(target_arch = "wasm32")]
     fn browser_response(&mut self, response: &str) -> Result<Option<Self::Output>, String> {
         self.accept_browser_fill(response)?;
         Ok(None)
-    }
-    /// Keep engine refusals in the completed output, distinct from worker failures.
-    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
-        Ok(self.take_result().transpose())
     }
     /// Share the job's own flag, so a host cancel also stops a fan-out's zone fill mid-step.
     fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
@@ -597,22 +610,16 @@ mod incremental {
 
             let request = self.request.as_mut()?;
             if !self.canceled && !request.job.step_reporting(J::BROWSER_BATCH, &mut |_| {}) {
-                #[cfg(target_arch = "wasm32")]
-                if self.worker.is_none()
-                    && self.failure.is_none()
-                    && let Some(req) = request.job.browser_request()
-                {
-                    match req {
-                        Ok(payload) => match super::browser_worker::start(&payload) {
-                            Ok(id) => self.worker = Some(id),
-                            Err(error) => self.failure = Some(error),
-                        },
-                        Err(error) => self.failure = Some(error),
-                    }
-                }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     self.run_ns = self.run_ns.saturating_add(duration_ns(batch_start.elapsed()));
+                }
+                #[cfg(target_arch = "wasm32")]
+                if let Some(payload) = request.job.browser_continues() {
+                    match super::browser_worker::start(&payload) {
+                        Ok(id) => self.worker = Some(id),
+                        Err(error) => self.failure = Some(error),
+                    }
                 }
                 return None;
             }
