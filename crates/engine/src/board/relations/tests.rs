@@ -2049,7 +2049,10 @@ fn a_eco_compat_exact_base_command_contracts() {
     // Assembly is absent from the frozen base. Check both current output contracts directly.
     let assembly = &current["commands"][crate::EXPORT_ASSEMBLY]["params"]["properties"];
     let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
-    assert_eq!(assembly.get("configuration").unwrap(), fabrication.get("configuration").unwrap());
+    let mut single_board = fabrication["configuration"].clone();
+    let fields = single_board["oneOf"][1]["properties"].as_object_mut().unwrap();
+    assert_eq!(fields.remove("panel"), Some(board::panel::schema()));
+    assert_eq!(assembly["configuration"], single_board);
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         without_graphics(&mut now);
