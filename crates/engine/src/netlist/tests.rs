@@ -624,3 +624,49 @@ fn replaced_port_connects_existing_child_wire_in_export() {
         assert_eq!(signal.terminals.len(), if offset < 0 { 1 } else { 2 }, "offset {offset}");
     }
 }
+
+/// A hierarchical label placed exactly on a pin connects that pin, as a local label does, and
+/// a part placed with its pin on an existing hierarchical label connects the same way. Undo
+/// leaves the pin unconnected again.
+#[test]
+fn hierarchical_label_on_a_pin_connects_it() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, CREATE_CHILD, json!({"name":"Child","x_nm":40_000_000,"y_nm":0}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut s, PLACE_RESISTOR, json!({"sheet":child.id(),"x_nm":5_080_000,"y_nm":0}));
+    let first = last_symbol(&s, child);
+    let WireEndpoint::Terminal(pin) = terminal(&s, child, &first, "1") else { unreachable!() };
+    let at = s.project().unwrap().for_sheet(child).unwrap().terminal_position(pin).unwrap();
+    // The port's net holds the pin it sits on, in the connectivity and in the export.
+    let connected = |s: &Session, pin: crate::schematic::Terminal, name: &str| {
+        let project = s.project().unwrap();
+        let graph = project.electrical_connectivity();
+        let Some(port) = project.for_sheet(child).unwrap().hierarchical_labels().iter().find(|label| label.name == name).map(|label| label.id) else {
+            return false;
+        };
+        let on_net = graph.net_index_for_endpoint(WireEndpoint::Label(port)).is_some_and(|net| graph.net_index_for(pin) == Some(net));
+        let part = project.for_sheet(child).unwrap().symbols().iter().find(|symbol| symbol.ordinal == pin.symbol).map(|symbol| symbol.component_id());
+        let exported = project.netlist().unwrap().netlist.nets.into_iter().find(|net| net.names == [name]);
+        let listed = exported.is_some_and(|net| net.terminals.iter().any(|t| Some(&t.part) == part.as_ref() && t.terminal == pin.number()));
+        assert_eq!(on_net, listed, "the export agrees for {name}");
+        on_net
+    };
+    assert!(!connected(&s, pin, "A"));
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"A","direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    assert!(connected(&s, pin, "A"), "a label added on the pin connects it");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(!connected(&s, pin, "A"), "undo removes the label and its contact");
+    assert!(s.project().unwrap().electrical_connectivity().unconnected.contains(&pin));
+
+    // A label first, then a part whose pin 1 lands on it.
+    let below = Point { x_nm: at.x_nm, y_nm: at.y_nm + 20_320_000 };
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"C","direction":"input","x_nm":below.x_nm,"y_nm":below.y_nm}));
+    apply(&mut s, PLACE_RESISTOR, json!({"sheet":child.id(),"x_nm":5_080_000,"y_nm":20_320_000}));
+    let second = last_symbol(&s, child);
+    let WireEndpoint::Terminal(placed) = terminal(&s, child, &second, "1") else { unreachable!() };
+    assert_eq!(s.project().unwrap().for_sheet(child).unwrap().terminal_position(placed), Some(below));
+    assert!(connected(&s, placed, "C"), "a pin placed on the label connects to it");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(!connected(&s, placed, "C"));
+}
