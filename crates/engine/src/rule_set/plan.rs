@@ -22,7 +22,8 @@ use uuid::Uuid;
 /// What an import may do beyond adding and changing records.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Options {
-    /// Remove classes and scoped rules the file does not have, in the sections the file has.
+    /// Remove classes and scoped rules the file does not have, in the sections the file has. A
+    /// scoped rule that limits something also needs `apply_looser_limits`.
     pub remove_missing: bool,
     /// Apply limits that are looser than the project's instead of keeping the project's.
     pub apply_looser_limits: bool,
@@ -355,7 +356,8 @@ fn merge_classes(
     Ok(next)
 }
 
-/// Combine the scoped rule lists as [`merge_classes`] combines classes.
+/// Combine the scoped rule lists as [`merge_classes`] combines classes, except that a missing rule
+/// that limits something is removed only with `loosen`.
 fn merge_rules(
     current: &[Arc<Rule>],
     file: &[ScopedRule],
@@ -366,11 +368,14 @@ fn merge_rules(
     let mut proposed: BTreeMap<Uuid, &ScopedRule> = file.iter().map(|rule| (rule.id, rule)).collect();
     let mut next = Vec::with_capacity(current.len().max(file.len()));
     for rule in current {
-        let mut record = Recorder { rows: &mut *rows, section: Section::ScopedRules, name: Some(&rule.name), id: rule.id, loosen };
+        let record = Recorder { rows: &mut *rows, section: Section::ScopedRules, name: Some(&rule.name), id: rule.id, loosen };
         match proposed.remove(&rule.id) {
             Some(file) => next.push(Arc::new(merge::rule(record, rule, file)?)),
-            None if remove_missing => record.push(Change::Removed, None, json!(ScopedRule::of(rule)), Value::Null, None),
-            None => next.push(Arc::clone(rule)),
+            None => {
+                if !remove_missing || merge::keep_missing_rule(record, rule) {
+                    next.push(Arc::clone(rule));
+                }
+            }
         }
     }
     for rule in proposed.into_values() {

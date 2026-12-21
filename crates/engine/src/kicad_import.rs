@@ -85,36 +85,7 @@ const PAPER_REPLACED: &str = "paper sizes other than A4 to A1 replaced by the sm
 /// The report line for a drawing that reaches past the paper the import could give it.
 const PAPER_SHORT: &str = "drawings reaching past the replacement paper";
 
-/// What an import left out or changed, by description, with how often.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Report {
-    notes: BTreeMap<String, usize>,
-}
-
-impl Report {
-    /// Count one more of `what`.
-    pub fn note(&mut self, what: &str) {
-        self.add(what, 1);
-    }
-
-    /// Count `count` more of `what`.
-    fn add(&mut self, what: &str, count: usize) {
-        if count > 0 {
-            let total = self.notes.entry(what.to_owned()).or_default();
-            *total = total.saturating_add(count);
-        }
-    }
-
-    /// Each description with its count, ordered by description.
-    pub fn notes(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.notes.iter().map(|(what, count)| (what.as_str(), *count))
-    }
-
-    /// The report as command output.
-    pub fn to_json(&self) -> Value {
-        Value::Array(self.notes().map(|(what, count)| json!({"what": what, "count": count})).collect())
-    }
-}
+pub use crate::import_report::Report;
 
 /// A finished import: the project and what it left out.
 #[derive(Debug, Clone)]
@@ -1116,13 +1087,13 @@ impl Builder {
             match existing {
                 Some(component) => {
                     let params = json!({"component": format!("component-{component}"), "unit": unit, "rotation": rotation,
-                        "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false});
+                        "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false, "connect_pins": false});
                     self.apply(PLACE_UNIT, params, &format!("placing {} unit {}", symbol.reference, symbol.unit))?;
                 }
                 None => {
                     let digest = self.digests.get(&c.id).cloned().unwrap_or(Value::Null);
                     let mut params = json!({"library": self.library, "definition": c.id, "definition_revision": 1, "definition_digest": digest,
-                        "unit": unit, "rotation": rotation, "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false});
+                        "unit": unit, "rotation": rotation, "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false, "connect_pins": false});
                     if let Some(value) = &native_value(symbol) {
                         params["value"] = json!(value);
                     }
@@ -1136,7 +1107,7 @@ impl Builder {
             if mirrored {
                 self.apply(
                     crate::MIRROR_SYMBOL,
-                    json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal"}),
+                    json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal", "connect_pins": false}),
                     "mirroring a symbol",
                 )?;
             }

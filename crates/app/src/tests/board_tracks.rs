@@ -442,9 +442,8 @@ fn canvas_routes_past_fixed_circular_copper() {
     }
 }
 
-/// The canvas names the teardrop recovery command and returns after the last intent is removed.
-#[test]
-fn teardrop_copper_explains_how_to_resume_board_editing() {
+/// A board with probeable pads, an outline and one unsupported via teardrop.
+fn teardrop_board<'a>() -> (Harness<'a, PcbApp>, Uuid) {
     use pcbcraft_engine::{
         ADD_DRAWING, ADD_TRACKS, ADD_VIA,
         board::{setup::LayerPurpose, teardrop::EDIT_TEARDROPS},
@@ -478,6 +477,56 @@ fn teardrop_copper_explains_how_to_resume_board_editing() {
         .unwrap();
     assert_eq!(report["teardrops"]["added"].as_array().unwrap().len(), 1, "{report}");
 
+    (h, id)
+}
+
+/// Live inspection distinguishes a valid pad probe from the emphasis actually rendered.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn render_workspace_reports_net_emphasis_separately_from_preview_readiness() {
+    use pcbcraft_engine::board::teardrop::EDIT_TEARDROPS;
+    for (keep_teardrop, expected) in [(true, "unavailable"), (false, "applied")] {
+        let (mut h, id) = teardrop_board();
+        let ctx = h.ctx.clone();
+        let session = &mut h.state_mut().session;
+        let target = session.project().unwrap().board_target().unwrap();
+        if !keep_teardrop {
+            session
+                .execute(EDIT_TEARDROPS, &json!({"board":target.board,"expected_revision":session.revision(),"edits":{"add":[],"remove":[id]}}))
+                .unwrap();
+        }
+        let footprint = session.project().unwrap().board_view(target).unwrap().footprints().next().unwrap();
+        let pad = footprint.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap();
+        let probe = json!({"kind":"pad","footprint":footprint.id,"pad":pad.number});
+        let revision = session.revision();
+        let opening = session.history_root_revision();
+        h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        let render = h.state().views.active.id();
+        let inspect = |app: &PcbApp| app.inspect_render(render, app.views.active.render.as_ref().unwrap());
+        let command = |target| json!({"view":render.0,"target":target,"expected_revision":revision,"history_root_revision":opening});
+        assert_eq!(inspect(h.state())["net_emphasis"], "off");
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(probe)).unwrap();
+        assert_eq!(inspect(h.state())["net_emphasis"], "pending");
+        crate::render_workspace::wait_for_preview(&mut h);
+        let state = inspect(h.state());
+        assert_eq!(state["status"], "ready", "{state}");
+        assert!(state["error"].is_null());
+        assert_eq!(state["inspection"]["net"], json!(pad.net_membership));
+        assert_eq!(state["net_emphasis"], expected);
+        if keep_teardrop {
+            h.get_by_label("3D net highlighting unavailable");
+        }
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &command(json!({"kind":"clear"}))).unwrap();
+        assert_eq!(inspect(h.state())["net_emphasis"], "off");
+    }
+}
+
+/// The canvas names the teardrop recovery command and returns after the last intent is removed.
+#[test]
+fn teardrop_copper_explains_how_to_resume_board_editing() {
+    use pcbcraft_engine::board::teardrop::EDIT_TEARDROPS;
+    let (mut h, id) = teardrop_board();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
     let notice = "Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.";
     h.run();
     h.get_by_label(notice);
@@ -2048,6 +2097,43 @@ fn preserving_preview_matches_the_committed_move() {
     for (original, moved) in before.iter().zip(tracks(&h)) {
         let drawn = preview.get(&original.id).copied().unwrap_or([original.start, original.end]);
         assert_eq!(drawn, [moved.start, moved.end], "preview and commit agree for {}", original.id);
+    }
+}
+
+#[test]
+fn via_moves_hatch_the_follower_but_not_stationary_copper() {
+    for drag in [false, true] {
+        let (mut h, _, _, far, joint) = via_track_board();
+        let control = [far, joint].map(|pt| Point { y_nm: pt.y_nm - 5_080_000, ..pt });
+        add_track(&mut h, control[0], control[1]);
+        let target = Point { x_nm: 6_350_000, y_nm: -5_080_000 };
+        if drag {
+            hold_drag(&mut h, joint, target);
+        } else {
+            let grab = at(&h, joint);
+            click_canvas_at(&mut h, grab);
+            h.hover_at(grab);
+            h.run();
+            h.key_press(Key::M);
+            h.run();
+            h.hover_at(at(&h, target));
+        }
+        h.run_steps(5);
+        assert!(stroke_between(&h, far, target));
+        h.state_mut().preferences.hatch_unconfirmed_previews = true;
+        h.run_steps(3);
+        let hatched = |a, b| {
+            let mid = at(&h, a).lerp(at(&h, b), 0.5);
+            h.output().shapes.iter().any(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01
+                        && points[0].lerp(points[1], 0.5).distance(mid) < 6.
+                }
+                _ => false,
+            })
+        };
+        assert!(hatched(far, target));
+        assert!(!hatched(control[0], control[1]));
     }
 }
 
@@ -10363,4 +10449,48 @@ fn opposite_silk_precedes_active_track() {
     };
     let silk = order(Point { x_nm: -400_000, y_nm: 650_000 }, Point { x_nm: 400_000, y_nm: 650_000 });
     assert!(silk < order(path[0], path[1]));
+}
+
+/// Check cross-probing and follow preferences across editors and a four-layer render without edits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn render_workspace_cross_probes_four_layer_net_without_editing() {
+    let mut h = routable_connected("resistor-0402", 10_160_000, &["1"], 4);
+    let ctx = h.ctx.clone();
+    let pcb = h.state().views.active.id();
+    let a = airwires(&h)[0].from.position;
+    let b = Point { x_nm: a.x_nm, y_nm: a.y_nm - 2_540_000 };
+    let layer = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[a,b],"expected_revision":revision}));
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    h.run_steps(3);
+    let render = h.state().views.active.id();
+    let revision = h.state().session.revision();
+    let opening = h.state().session.history_root_revision();
+    let track = h.state().session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+    let probe = |view, target| json!({"view":view,"target":target,"expected_revision":revision,"history_root_revision":opening});
+    let inspect = |h: &Harness<'_, PcbApp>| {
+        crate::window_commands::inspect_editor(h.state())["views"].as_array().unwrap().iter().find(|v| v["id"] == render.0).unwrap().clone()
+    };
+    assert_eq!(inspect(&h)["render"]["visible_copper_layers"].as_array().unwrap().len(), 2);
+    for source in [pcb, render] {
+        h.state_mut().run_window_command(&ctx, "view.highlight_net", &probe(source.0, json!({"kind":"copper","id":track}))).unwrap();
+        h.run_steps(3);
+        let state = inspect(&h);
+        assert_eq!(state["highlighted_net"]["source_view"], source.0);
+        assert!(state["render"]["inspection"]["net"].is_number());
+        assert_eq!(state["render"]["visible_copper_layers"].as_array().unwrap().len(), 4);
+        assert!(h.state().views.net_probe_for(pcb, &h.state().session).is_some());
+    }
+    h.state_mut().run_window_command(&ctx, "view.set_render_opacity", &json!({"view":render.0,"layer":layer,"percent":50})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.set_render_opacity", &json!({"view":render.0,"filter":"tracks","percent":40})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.highlight_net", &probe(render.0, json!({"kind":"clear"}))).unwrap();
+    h.run_steps(3);
+    let state = inspect(&h);
+    assert!(state["highlighted_net"].is_null());
+    assert_eq!(state["render"]["visible_copper_layers"].as_array().unwrap().len(), 2);
+    assert_eq!(state["render"]["inspection"]["opacity"]["tracks"], 40);
+    assert_eq!(state["render"]["inspection"]["layers"][layer.to_string()], 50);
+    assert_eq!(h.state().session.revision(), revision);
 }

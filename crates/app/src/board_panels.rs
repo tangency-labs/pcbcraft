@@ -25,31 +25,106 @@ pub(super) fn mark_property_edit(ui: &Ui) {
     ui.data_mut(|data| data.insert_temp(key, true));
 }
 
+/// What the board's side cards drew this frame.
+pub(super) struct Drawn {
+    /// Browser, Layers, Properties, Router Settings, Net Inspector and Comments, for hit exclusion.
+    pub(super) covered: [Rect; 6],
+    /// Each card's dock slot before Compact stacking, indexed like the view's panels.
+    pub(super) slots: [Rect; crate::workspace_panels::PANEL_COUNT],
+    /// Each card's shown rectangle, indexed like the view's panels. Pour Inspector and Selection
+    /// filters are drawn later by the workspace, so theirs are empty here.
+    pub(super) cards: [Rect; crate::workspace_panels::PANEL_COUNT],
+}
+
+impl Drawn {
+    fn nothing() -> Self {
+        Self {
+            covered: [Rect::NOTHING; 6],
+            slots: [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT],
+            cards: [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT],
+        }
+    }
+}
+
 impl PcbApp {
+    /// Render the same board tree at either end of a dock, preserving its identity and selection.
+    pub(super) fn board_browser(&mut self, ui: &Ui, area: Rect, browser_area: Rect) -> Rect {
+        let Some(project) = self.session.snapshot() else { return Rect::NOTHING };
+        let Some(target) = self.views.active.board.target else { return Rect::NOTHING };
+        let view_id = self.views.active.id();
+        let host = Id::unique(("board_panels", self.views.host));
+        let can_close_project = self.can_close_document();
+        let can_renumber = crate::board_renumber::source_available(&self.views.active);
+        let state = &mut self.views.active.board;
+        let browser_selection = state.probe_footprints();
+        let previous_hover = state.zones.browser_hover.take();
+        let mut pick = None;
+        let (browser, collapse, close) = if self.browser.open {
+            self.views.active.panels[crate::workspace_panels::BROWSER].show_browser(
+                ui,
+                host.with("browser"),
+                view_id.0,
+                area,
+                browser_area,
+                state.browser_collapsed,
+                |ui| {
+                    pick = self.browser.tree(
+                        ui,
+                        project,
+                        view_id,
+                        crate::editor_view::DocumentTarget::Board(target),
+                        &self.views.active.schematic.selection,
+                        &browser_selection,
+                        self.views.active.filters,
+                        &self.views.active.inspection,
+                        &state.hidden_layers,
+                        Some(&mut state.zones),
+                        can_close_project,
+                        can_renumber,
+                    );
+                },
+            )
+        } else {
+            (Rect::NOTHING, false, false)
+        };
+        if previous_hover != state.zones.browser_hover {
+            ui.ctx().request_repaint();
+        }
+        if close {
+            self.browser.open = false;
+        }
+        if collapse {
+            state.browser_collapsed = !state.browser_collapsed;
+        }
+        if let Some(action) = pick {
+            self.queue_view_action(ui.ctx(), view_id, crate::editor_windows::ViewAction::Browse(action));
+        }
+        browser
+    }
+
     /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
     /// Browsing explicitly selects and centers a placement; layer and collapse changes are local.
     /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
-    /// Dock slots keep Layers, Properties, Router Settings and Selection filters separate on either edge.
-    pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect) -> ([Rect; 4], Rect) {
+    /// Dock slots keep Layers, Properties, Router Settings, Net Inspector, Comments, Pour Inspector
+    /// and Selection filters separate on either edge, so opening one never replaces another.
+    pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect, defer_browser: bool) -> Drawn {
         self.views.active.board.editing_property = false;
         let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
         let Some(project) = self.session.snapshot() else {
-            return ([Rect::NOTHING; 4], Rect::NOTHING);
+            return Drawn::nothing();
         };
         let view_id = self.views.active.id();
         let input = self.views.active.input(&self.session);
         let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
-        let can_close_project = self.can_close_document();
         let comments_enabled = self.comments_enabled();
-        let can_renumber = crate::board_renumber::source_available(&self.views.active);
-        let state = &mut self.views.active.board;
-        let browser_selection = state.probe_footprints();
-        let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
-            return ([Rect::NOTHING; 4], Rect::NOTHING);
-        };
-        let host = Id::unique(("board_panels", self.views.host));
         let mut browser_area = area;
         browser_area.max.y = board::browser_bottom(area);
+        let browser = if defer_browser { Rect::NOTHING } else { self.board_browser(ui, area, browser_area) };
+        let state = &mut self.views.active.board;
+        let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
+            return Drawn::nothing();
+        };
+        let host = Id::unique(("board_panels", self.views.host));
         let mut color_pick = None;
         let mut net_color_pick = None;
         let mut setup_open = false;
@@ -57,50 +132,34 @@ impl PcbApp {
         let filters = self.views.active.filters;
         let preset_layers = ordered_layers(target);
         let (mut show_all, mut isolate) = (false, false);
-        let mut pick = None;
-        let (browser, collapse) = if self.browser.open {
-            workspace::browser_card(
-                ui,
-                host.with("browser"),
-                browser_area,
-                state.browser_collapsed,
-                &format!("browser:{}:collapse", view_id.0),
-                |ui| {
-                    pick = self.browser.tree(
-                        ui,
-                        project.clone(),
-                        view_id,
-                        crate::editor_view::DocumentTarget::Board(target.target),
-                        &self.views.active.schematic.selection,
-                        &browser_selection,
-                        self.views.active.filters,
-                        &self.views.active.inspection,
-                        &state.hidden_layers,
-                        can_close_project,
-                        can_renumber,
-                    );
-                },
-            )
+        let slot_panels = self.views.active.panels.clone();
+        // DRC, Reference Copper and Compare Boards share the space below the right dock.
+        let reserve = if state.drc.open { (area.height() / 3.).min(280.) } else { 0. };
+        // Reference Copper has layer and net selectors above its scrollable findings.
+        #[cfg(not(target_arch = "wasm32"))]
+        let reserve = if (state.reference_check.open || state.compare.open) && area.width() < crate::workspace_panels::WIDE_VERIFICATION {
+            (area.height() / 2.).min(520.)
         } else {
-            (Rect::NOTHING, false)
+            reserve
         };
-        if collapse {
-            state.browser_collapsed = !state.browser_collapsed;
-        }
-        // The Net Inspector or Comments takes a right-docked Properties slot while open, as in the schematic,
-        // so a floating Properties card neither gives it the whole canvas nor lets it overlap
-        // the cards below. The saved Properties position is untouched and returns when it closes.
-        let mut slot_panels = self.views.active.panels.clone();
-        if self.net_inspector.open || self.comments.open {
-            slot_panels[crate::workspace_panels::PROPERTIES] = workspace::panels::Panel::new(workspace::panels::Position::Right);
-        }
         let slots = crate::workspace_panels::areas(
             area,
-            browser,
+            if defer_browser { area } else { browser },
             &slot_panels,
-            [true, true, self.views.active.filters_open, state.router_settings_open],
+            [
+                !state.layers_panel_hidden,
+                !state.properties_panel_hidden,
+                self.views.active.filters_open,
+                state.router_settings_open,
+                self.net_inspector.open,
+                self.comments.open,
+                state.pour_inspector.open,
+            ],
             false,
+            reserve,
+            None,
         );
+        let mut cards = [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT];
         let compact = self.preferences.panel_style == workspace::PanelStyle::Compact;
         let can_isolate = state.active_layer.is_some();
         let mut ratsnest_visible = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
@@ -111,92 +170,101 @@ impl PcbApp {
         let width = workspace::panels::card_width(area, false);
         let panel = &mut self.views.active.panels[crate::workspace_panels::LAYERS];
         let toolbar_height = pcbcraft_chrome::board_setup::layer_actions_height(ui.ctx(), width, panel.position());
-        let (layers, collapse) = panel.show_with_toolbar(
-            ui,
-            host.with("layers"),
-            "Layers",
-            area,
-            slots[crate::workspace_panels::LAYERS],
-            state.layers_collapsed,
-            width,
-            toolbar_height,
-            |ui| {
-                layer_controls(
-                    ui,
-                    |ui| {
-                        let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
-                        pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
-                        setup_open = setup.clicked();
-                    },
-                    |ui| {
-                        preset_action = crate::board_view_presets::menu_button(
-                            ui,
-                            view_id,
-                            &self.view_presets,
-                            current_preset.as_deref(),
-                            &preset_layers,
-                            &self.keymap,
-                        );
-                    },
-                );
-                layer_controls(
-                    ui,
-                    |ui| {
-                        let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
-                        pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
-                        show_all = show.clicked();
-                    },
-                    |ui| {
-                        let isolate_layer = ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
-                        pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
-                        isolate = isolate_layer.clicked();
-                    },
-                );
-            },
-            |ui| {
-                layer_controls(
-                    ui,
-                    |ui| {
-                        pcbcraft_chrome::controls::named_checkbox(
-                            ui,
-                            &mut net_names_visible,
-                            "Net names",
-                            format!("board_layers:{}:net_names", view_id.0),
-                        );
-                    },
-                    |ui| {
-                        pcbcraft_chrome::controls::named_checkbox(
-                            ui,
-                            &mut net_colors_visible,
-                            "Net colors",
-                            format!("board_layers:{}:net_colors", view_id.0),
-                        );
-                    },
-                );
-                layer_controls(
-                    ui,
-                    |ui| {
-                        pcbcraft_chrome::controls::named_checkbox(
-                            ui,
-                            &mut dim_inactive,
-                            "Dim inactive layers",
-                            format!("board_layers:{}:dim_inactive", view_id.0),
-                        );
-                    },
-                    |ui| {
-                        if target.has_accepted_connectivity() {
-                            let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
-                            pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
-                        }
-                    },
-                );
-                ui.separator();
-                layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
-            },
-        );
+        let (layers, collapse, close) = if state.layers_panel_hidden {
+            (Rect::NOTHING, false, false)
+        } else {
+            panel.show_with_toolbar(
+                ui,
+                host.with("layers"),
+                "Layers",
+                area,
+                slots[crate::workspace_panels::LAYERS],
+                state.layers_collapsed,
+                width,
+                toolbar_height,
+                |ui| {
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            let setup = pcbcraft_chrome::board_setup::open_button(ui, settings_enabled);
+                            pcbcraft_chrome::automation::publish_enabled(ui, &setup, format!("board_layers:{}:setup", view_id.0), settings_enabled);
+                            setup_open = setup.clicked();
+                        },
+                        |ui| {
+                            preset_action = crate::board_view_presets::menu_button(
+                                ui,
+                                view_id,
+                                &self.view_presets,
+                                current_preset.as_deref(),
+                                &preset_layers,
+                                &self.keymap,
+                            );
+                        },
+                    );
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            let show = pcbcraft_chrome::controls::small_button(ui, "Show all");
+                            pcbcraft_chrome::automation::publish(ui, &show, format!("board_layers:{}:show_all", view_id.0));
+                            show_all = show.clicked();
+                        },
+                        |ui| {
+                            let isolate_layer =
+                                ui.add_enabled_ui(can_isolate, |ui| pcbcraft_chrome::controls::small_button(ui, "Isolate active")).inner;
+                            pcbcraft_chrome::automation::publish(ui, &isolate_layer, format!("board_layers:{}:isolate_active", view_id.0));
+                            isolate = isolate_layer.clicked();
+                        },
+                    );
+                },
+                |ui| {
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            pcbcraft_chrome::controls::named_checkbox(
+                                ui,
+                                &mut net_names_visible,
+                                "Net names",
+                                format!("board_layers:{}:net_names", view_id.0),
+                            );
+                        },
+                        |ui| {
+                            pcbcraft_chrome::controls::named_checkbox(
+                                ui,
+                                &mut net_colors_visible,
+                                "Net colors",
+                                format!("board_layers:{}:net_colors", view_id.0),
+                            );
+                        },
+                    );
+                    layer_controls(
+                        ui,
+                        |ui| {
+                            pcbcraft_chrome::controls::named_checkbox(
+                                ui,
+                                &mut dim_inactive,
+                                "Dim inactive layers",
+                                format!("board_layers:{}:dim_inactive", view_id.0),
+                            );
+                        },
+                        |ui| {
+                            if target.has_accepted_connectivity() {
+                                let ratsnest = pcbcraft_chrome::board::ratsnest_visibility(ui, &mut ratsnest_visible);
+                                pcbcraft_chrome::automation::publish(ui, &ratsnest, format!("board_layers:{}:ratsnest", view_id.0));
+                            }
+                        },
+                    );
+                    ui.separator();
+                    layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
+                },
+            )
+        };
+        if close {
+            state.layers_panel_hidden = true;
+        }
         if collapse {
             state.layers_collapsed = !state.layers_collapsed;
         }
+        cards[crate::workspace_panels::LAYERS] = layers;
         state.set_ratsnest_visibility(ratsnest_visible);
         state.set_net_names_visibility(net_names_visible);
         state.set_net_colors_visible(net_colors_visible);
@@ -212,20 +280,16 @@ impl PcbApp {
             || !state.tracks.selected.is_empty()
             || pad.is_some()
             || self.net_inspector.open;
-        let properties_dock = {
-            use crate::workspace_panels::{LAYERS, PROPERTIES, follow, on_side};
-            let side = slot_panels[PROPERTIES].position();
-            follow(slots[PROPERTIES], [on_side(&slot_panels, LAYERS, side, layers)], compact)
+        let dock = |index: usize, cards: &[Rect; crate::workspace_panels::PANEL_COUNT]| {
+            crate::workspace_panels::follow(slots[index], crate::workspace_panels::above(&slot_panels, index, cards), compact)
         };
+        let properties_dock = dock(crate::workspace_panels::PROPERTIES, &cards);
         let unit = self.preferences.units;
         let net_presentation = state.copper_connectivity(target, input, with_net_ids);
         let net_presentation = match net_presentation {
             Ok(value) => value,
             Err(error) => {
                 ui.label(error);
-                if let Some(action) = pick {
-                    self.queue_view_action(ui.ctx(), view_id, crate::editor_windows::ViewAction::Browse(action));
-                }
                 if let Some(layer) = color_pick {
                     self.begin_layer_color(view_id, layer);
                     self.repaint_editors(ui.ctx());
@@ -237,14 +301,14 @@ impl PcbApp {
                     self.begin_board_setup(view_id);
                 }
                 // Comments need no connectivity.
-                let mut comments = Rect::NOTHING;
-                if self.comments.open && !self.net_inspector.open {
-                    let author = &mut self.preferences.comment_author;
-                    self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
-                    comments = self.comments.rect;
-                }
-                let router = self.router_settings_panel(ui, area, slots[crate::workspace_panels::ROUTER]);
-                return ([browser, layers, comments, router], Rect::NOTHING);
+                use crate::workspace_panels::{COMMENTS, ROUTER};
+                let comments_dock = dock(COMMENTS, &cards);
+                let author = &mut self.preferences.comment_author;
+                self.comments.show(ui, view_id, &mut self.views.active.panels[COMMENTS], area, comments_dock, author, unit, comments_enabled);
+                cards[COMMENTS] = self.comments.rect;
+                let router_dock = dock(ROUTER, &cards);
+                cards[ROUTER] = self.router_settings_panel(ui, area, router_dock);
+                return Drawn { covered: [browser, layers, Rect::NOTHING, cards[ROUTER], Rect::NOTHING, cards[COMMENTS]], slots, cards };
             }
         };
         let names_pending = net_presentation.names_pending;
@@ -271,26 +335,8 @@ impl PcbApp {
         let mut via_net_pick = None;
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
         let mut decoupling_edit: Option<serde_json::Value> = None;
-        // The Net Inspector or Comments takes the Properties slot while open, as in the schematic.
-        let mut inspector_action = None;
-        let (properties, collapse) = if self.net_inspector.open {
-            inspector_action = self.net_inspector.show_board(
-                ui,
-                view_id,
-                target,
-                &net_presentation,
-                ratsnest.as_ref().filter(|_| target.has_accepted_connectivity()),
-                &state.ratsnest_nets,
-                &state.ratsnest_classes,
-                properties_dock,
-            );
-            (self.net_inspector.rect, false)
-        } else if self.comments.open {
-            let author = &mut self.preferences.comment_author;
-            self.comments.show(ui, view_id, properties_dock, author, unit, comments_enabled);
-            (self.comments.rect, false)
-        } else {
-            self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (properties, collapse, close) = if !state.properties_panel_hidden {
+            self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
                 ui,
                 host.with("properties"),
                 "Properties",
@@ -364,7 +410,7 @@ impl PcbApp {
                                         ui.disable();
                                     }
                                     copper_edit = properties::line_width(ui, &drawing, unit, view_id, revision, state.tracks.width_nm);
-                                    if drawing.closed && drawing.arcs.is_empty() {
+                                    if drawing.closed {
                                         copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision).or(copper_edit.take());
                                     }
                                 });
@@ -557,11 +603,43 @@ impl PcbApp {
                     }
                 },
             )
+        } else {
+            (Rect::NOTHING, false, false)
         };
+        if close {
+            state.properties_panel_hidden = true;
+        }
         let key = property_edit_key(ui);
         state.editing_property = ui.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or_default();
         if collapse {
             state.properties_collapsed = !state.properties_collapsed;
+        }
+        cards[crate::workspace_panels::PROPERTIES] = properties;
+        // Net Inspector and Comments stack in their own slots, beside Properties rather than in its place.
+        let inspector_action = {
+            use crate::workspace_panels::NETS;
+            let nets_dock = dock(NETS, &cards);
+            let action = self.net_inspector.show_board(
+                ui,
+                view_id,
+                target,
+                &net_presentation,
+                ratsnest.as_ref().filter(|_| target.has_accepted_connectivity()),
+                &state.ratsnest_nets,
+                &state.ratsnest_classes,
+                &mut self.views.active.panels[NETS],
+                area,
+                nets_dock,
+            );
+            cards[NETS] = self.net_inspector.rect;
+            action
+        };
+        {
+            use crate::workspace_panels::COMMENTS;
+            let comments_dock = dock(COMMENTS, &cards);
+            let author = &mut self.preferences.comment_author;
+            self.comments.show(ui, view_id, &mut self.views.active.panels[COMMENTS], area, comments_dock, author, unit, comments_enabled);
+            cards[COMMENTS] = self.comments.rect;
         }
         match inspector_action {
             Some(crate::net_inspector::BoardAction::Ratsnest(change)) => {
@@ -630,9 +708,6 @@ impl PcbApp {
             }
             self.repaint_editors(ui.ctx());
         }
-        if let Some(action) = pick {
-            self.queue_view_action(ui.ctx(), view_id, crate::editor_windows::ViewAction::Browse(action));
-        }
         if let Some(layer) = color_pick {
             self.begin_layer_color(view_id, layer);
             self.repaint_editors(ui.ctx());
@@ -650,21 +725,10 @@ impl PcbApp {
         if setup_open {
             self.begin_board_setup(view_id);
         }
-        use crate::workspace_panels::{FILTERS, LAYERS, PROPERTIES, ROUTER, follow, on_side};
-        let router_dock = {
-            let (panels, side) = (&slot_panels, slot_panels[ROUTER].position());
-            follow(slots[ROUTER], [on_side(panels, LAYERS, side, layers), on_side(panels, PROPERTIES, side, properties)], compact)
-        };
-        let router = self.router_settings_panel(ui, area, router_dock);
-        let filters = {
-            let (panels, side) = (&slot_panels, slot_panels[FILTERS].position());
-            follow(
-                slots[FILTERS],
-                [on_side(panels, LAYERS, side, layers), on_side(panels, PROPERTIES, side, properties), on_side(panels, ROUTER, side, router)],
-                compact,
-            )
-        };
-        ([browser, layers, properties, router], filters)
+        use crate::workspace_panels::{COMMENTS, NETS, ROUTER};
+        let router_dock = dock(ROUTER, &cards);
+        cards[ROUTER] = self.router_settings_panel(ui, area, router_dock);
+        Drawn { covered: [browser, layers, properties, cards[ROUTER], cards[NETS], cards[COMMENTS]], slots, cards }
     }
 }
 

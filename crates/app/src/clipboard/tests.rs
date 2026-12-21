@@ -437,3 +437,49 @@ fn paste_options_are_hosted_in_the_initiating_window() {
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(h.state().views.view(origin).unwrap().schematic.clipboard.active());
 }
+
+/// A paste that joins two nets finishes after its review as it does without one: the new part is selected
+/// and the preview is gone. Cancel keeps the earlier selection.
+#[test]
+fn a_reviewed_paste_selects_what_it_added() {
+    use pcbcraft_engine::{DRAW_WIRE, net_labels};
+    for accept in [false, true] {
+        let mut h = source();
+        // Pin 2 of the part is wired, and so is pin 1 of the copy through the copied wire.
+        for (number, x, y) in [(2, 4, -4), (1, -4, 4)] {
+            let pin = h.state().session.project().unwrap().symbols()[0].terminals()[number - 1];
+            let params = json!({"from":pin.inspect(),"to":{"x_nm":x * GRID_NM,"y_nm":y * GRID_NM},"bends":[],"expected_revision":h.state().session.revision()});
+            h.state_mut().session.apply(DRAW_WIRE, &params).unwrap();
+        }
+        for (name, x, y) in [("OUT", 4, -4), ("IN", -4, 4)] {
+            let params = json!({"name":name,"style":"local","x_nm":x * GRID_NM,"y_nm":y * GRID_NM,"expected_revision":h.state().session.revision()});
+            h.state_mut().session.apply(net_labels::ADD, &params).unwrap();
+        }
+        let project = h.state().session.snapshot().unwrap();
+        let original = project.symbols()[0].id();
+        let wires = project.wires().iter().map(|wire| wire.id()).collect();
+        h.state_mut().select(Selection { wires, ..Selection::one_symbol(original.clone()) });
+        h.run();
+        let text = copied_text(&mut h);
+        h.state_mut().select(Selection::one_symbol(original.clone()));
+        let anchor = pcbcraft_engine::clipboard::Fragment::from_text(&text).unwrap().anchor();
+        h.event(Event::Paste(text));
+        h.run();
+        let rect = h.get_by_label("Schematic canvas").rect();
+        let at = h.state().views.active.camera.screen(Point { x_nm: anchor.x_nm + 8 * GRID_NM, y_nm: anchor.y_nm }, rect);
+        crate::tests::click_canvas_at(&mut h, at);
+        assert!(matches!(h.state().dialog, Dialog::NetJoin(_)), "{:?}", h.state().message);
+        assert!(!h.state().views.active.schematic.clipboard.active());
+        click(&mut h, if accept { "Join Nets" } else { "Cancel" });
+        let project = h.state().session.snapshot().unwrap();
+        let selected = &h.state().views.active.schematic.selection;
+        if accept {
+            assert_eq!(project.symbols().len(), 2);
+            assert_eq!(selected.symbols, [project.symbols()[1].id()].into());
+            assert!(!selected.wires.is_empty());
+        } else {
+            assert_eq!(project.symbols().len(), 1);
+            assert_eq!(*selected, Selection::one_symbol(original));
+        }
+    }
+}

@@ -179,10 +179,38 @@ fn preview(draft: &Draft, pointer: Point) -> Option<SheetGraphic> {
     Some(SheetGraphic { id, shape, stroke_width_nm, style })
 }
 
+/// Paint one unconfirmed sheet drawing with screen-space diagonal hatching.
+fn stroke_hatched(painter: &egui::Painter, camera: &Camera, rect: Rect, graphic: &SheetGraphic, ink: egui::Color32) {
+    let [min, max] = graphic.extent();
+    if !Rect::from_two_pos(camera.screen(min, rect), camera.screen(max, rect)).intersects(rect) {
+        return;
+    }
+    let px_per_nm = camera.unit_step() / GRID_NM as f32;
+    let width = (graphic.stroke_width_nm as f32 * px_per_nm).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
+    match &graphic.shape {
+        Shape::Rectangle { start, end } => {
+            let bounds = Rect::from_two_pos(camera.screen(*start, rect), camera.screen(*end, rect));
+            if bounds.is_positive() {
+                let corners = [bounds.left_top(), bounds.right_top(), bounds.right_bottom(), bounds.left_bottom()];
+                pcbcraft_chrome::preview_style::hatched_polygon_with_stroke(painter, &corners, &[], None, egui::Stroke::new(width, ink));
+            } else {
+                let points: Vec<Pos2> = graphic.shape.outline().into_iter().map(|p| camera.screen(p, rect)).collect();
+                pcbcraft_chrome::preview_style::hatched_polyline(painter, &points, false, width, ink);
+            }
+        }
+        Shape::Line { points } => {
+            let points: Vec<Pos2> = points.iter().map(|p| camera.screen(*p, rect)).collect();
+            pcbcraft_chrome::preview_style::hatched_polyline(painter, &points, false, width, ink);
+        }
+    }
+}
+
 /// Paint drawings beneath the electrical objects, the selected one with handles on its
 /// editable points, and the active gesture's preview at the snapped pointer. The drawings share
 /// one [`FRAME_PIECES`] budget in sheet order, and the preview takes what they leave, so a
-/// moving preview never changes how the other drawings look.
+/// moving preview never changes how the other drawings look. With `hatch_unconfirmed_previews`,
+/// already-placed segments stay solid while unconfirmed draw/reshape/move previews hatch.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
     painter: &Painter,
     rect: Rect,
@@ -191,6 +219,8 @@ pub(crate) fn paint(
     tool: Option<&Tool>,
     pointer: Option<Point>,
     selected: &Selection,
+    hatch_unconfirmed_previews: bool,
+    preview_selection: bool,
 ) {
     let tokens = Tokens::drawing();
     let editing = match tool {
@@ -199,17 +229,52 @@ pub(crate) fn paint(
     };
     let mut budget = FRAME_PIECES;
     for graphic in project.graphics().iter().filter(|graphic| Some(graphic.id) != editing) {
-        let ink = if selected.graphics.contains(&graphic.object_id()) { tokens.accent } else { tokens.text };
-        stroke(painter, camera, rect, graphic, ink, &mut budget);
+        let is_selected = selected.graphics.contains(&graphic.object_id());
+        let ink = if is_selected { tokens.accent } else { tokens.text };
+        if hatch_unconfirmed_previews && preview_selection && is_selected {
+            stroke_hatched(painter, camera, rect, graphic, ink);
+        } else {
+            stroke(painter, camera, rect, graphic, ink, &mut budget);
+        }
     }
     if let Some(Tool::Graphic { draft, .. }) = tool {
-        let pending = match (draft, pointer) {
-            (_, Some(pointer)) => preview(draft, pointer),
-            (Draft::Handle { graphic, .. }, None) => Some(graphic.clone()),
-            (Draft::Draw { .. }, None) => None,
-        };
-        if let Some(graphic) = pending {
-            stroke(painter, camera, rect, &graphic, tokens.accent, &mut budget);
+        if hatch_unconfirmed_previews && let Some(pointer) = pointer {
+            match draft {
+                Draft::Draw { kind: Kind::Line, points } => {
+                    if let Some(&last) = points.last() {
+                        if points.len() >= 2 {
+                            let placed = SheetGraphic {
+                                id: 0,
+                                shape: Shape::Line { points: points.clone() },
+                                stroke_width_nm: engine::DEFAULT_STROKE_NM,
+                                style: LineStyle::Solid,
+                            };
+                            stroke(painter, camera, rect, &placed, tokens.accent, &mut budget);
+                        }
+                        let tail = SheetGraphic {
+                            id: 0,
+                            shape: Shape::Line { points: vec![last, pointer] },
+                            stroke_width_nm: engine::DEFAULT_STROKE_NM,
+                            style: LineStyle::Solid,
+                        };
+                        stroke_hatched(painter, camera, rect, &tail, tokens.accent);
+                    }
+                }
+                _ => {
+                    if let Some(graphic) = preview(draft, pointer) {
+                        stroke_hatched(painter, camera, rect, &graphic, tokens.accent);
+                    }
+                }
+            }
+        } else {
+            let pending = match (draft, pointer) {
+                (_, Some(pointer)) => preview(draft, pointer),
+                (Draft::Handle { graphic, .. }, None) => Some(graphic.clone()),
+                (Draft::Draw { .. }, None) => None,
+            };
+            if let Some(graphic) = pending {
+                stroke(painter, camera, rect, &graphic, tokens.accent, &mut budget);
+            }
         }
         if let (Draft::Draw { points, .. }, Some(pointer)) = (draft, pointer) {
             for point in points.iter().chain(std::iter::once(&pointer)) {
@@ -514,7 +579,7 @@ impl PcbApp {
         let enabled = matches!(self.dialog, crate::Dialog::None);
         let collapsed = self.views.active.schematic.properties.collapsed;
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
-        let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
             ui,
             egui::Id::unique(("selection_properties", self.views.host)),
             "Properties",
@@ -549,6 +614,9 @@ impl PcbApp {
                 }
             },
         );
+        if close {
+            self.properties_open = false;
+        }
         if collapse {
             self.views.active.schematic.properties.collapsed = !collapsed;
         }
@@ -731,5 +799,75 @@ mod tests {
         assert_eq!(distance(Pos2::new(5., 3.), a, b), 3.);
         assert_eq!(distance(Pos2::new(-4., 3.), a, b), 5.);
         assert_eq!(distance(Pos2::new(1., 1.), a, a), 2f32.sqrt());
+    }
+
+    /// With hatched previews on, an in-progress multi-vertex sheet line keeps already-clicked
+    /// segments solid in placed ink and hatches only the unconfirmed segment to the pointer, and a
+    /// sheet rectangle preview hatches; with hatched previews off, neither emits hatch strokes.
+    #[test]
+    fn sheet_graphic_draw_previews_hatch_only_unconfirmed_when_enabled() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let project = session.snapshot().unwrap();
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let step = 8 * GRID_NM;
+        let pt = |x, y| Point { x_nm: x * step, y_nm: y * step };
+        let tokens = Tokens::drawing();
+        assert_ne!(tokens.accent, tokens.text);
+        let render = |tool: &Tool, pointer: Point, hatch: bool| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint(&ui.painter_at(rect), rect, &camera, &project, Some(tool), Some(pointer), &Selection::default(), hatch, false);
+            });
+            output.textures_delta.clear();
+            output.shapes.into_iter().map(|clipped| clipped.shape).collect::<Vec<_>>()
+        };
+        let hatches = |shapes: &[egui::Shape]| -> Vec<Pos2> {
+            shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == tokens.accent && (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01 =>
+                    {
+                        Some(points[0].lerp(points[1], 0.5))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let line_tool = Tool::Graphic { draft: Draft::Draw { kind: Kind::Line, points: vec![pt(-2, 0), pt(-1, 0)] }, revision: session.revision() };
+        let line_off = render(&line_tool, pt(1, 0), false);
+        assert!(hatches(&line_off).is_empty(), "hatched previews off must emit no hatch strokes");
+        let line_on = render(&line_tool, pt(1, 0), true);
+        let pivot_x = camera.screen(pt(-1, 0), rect).x;
+        let line_hatches = hatches(&line_on);
+        assert!(!line_hatches.is_empty(), "unconfirmed sheet line leg must hatch when enabled");
+        assert!(
+            line_hatches.iter().all(|center| center.x >= pivot_x - 1.0),
+            "already-clicked sheet line segment must stay unhatched: {line_hatches:?}"
+        );
+        let has_solid_fixed = line_on.iter().any(|shape| match shape {
+            egui::Shape::LineSegment { points, stroke } => {
+                stroke.color == tokens.accent && points[0].x < pivot_x - 1.0 && (points[0].y - points[1].y).abs() < 0.01
+            }
+            egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(tokens.accent),
+            _ => false,
+        });
+        assert!(has_solid_fixed, "already-clicked sheet line segment must stay solid identically to OFF");
+        let has_recolored_text = line_on.iter().any(|shape| match shape {
+            egui::Shape::LineSegment { stroke, .. } => stroke.color == tokens.text,
+            egui::Shape::Path(path) => path.stroke.color == egui::epaint::ColorMode::Solid(tokens.text),
+            _ => false,
+        });
+        assert!(!has_recolored_text, "already-clicked sheet line segment must not recolor away from OFF");
+
+        let rect_tool = Tool::Graphic { draft: Draft::Draw { kind: Kind::Rectangle, points: vec![pt(-1, -1)] }, revision: session.revision() };
+        let rect_off = render(&rect_tool, pt(1, 1), false);
+        assert!(hatches(&rect_off).is_empty(), "sheet rectangle preview must not hatch when off");
+        let rect_on = render(&rect_tool, pt(1, 1), true);
+        assert!(!hatches(&rect_on).is_empty(), "sheet rectangle preview must hatch when enabled");
     }
 }

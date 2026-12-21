@@ -13,6 +13,7 @@
 //! are left alone and reported.
 use super::{
     chains::{Chain, Chains},
+    host_fill::HostFill,
     merge::PreparedMerge,
     *,
 };
@@ -785,22 +786,29 @@ fn still_joined(before: &Copper, after: &Copper) -> bool {
 
 /// Whether the zones, filled around the copper of `next`, join everything they join now. A board
 /// whose zones cannot be filled shows nothing, so it counts as a loss. `before` keeps the current
-/// fill for the next call.
+/// fill for the next call. `host` calculates the fills in the browser.
 ///
 /// # Errors
 /// `Unavailable` when the job is canceled, which the fill samples while it runs.
-fn zones_still_join(view: BoardView<'_>, next: &Project, before: &mut Option<Arc<Fill>>, canceled: &AtomicBool) -> Result<bool, CommandError> {
-    let fill = |view: BoardView<'_>| crate::board::fill::compute_cancellable(view, Some(canceled), &mut |_| {});
+async fn zones_still_join(
+    project: &Arc<Project>,
+    target: BoardTarget,
+    next: &Arc<Project>,
+    before: &mut Option<Arc<Fill>>,
+    canceled: &AtomicBool,
+    host: &HostFill,
+) -> Result<bool, CommandError> {
+    let fill = async |board: &Arc<Project>| match host.request(board).await {
+        Some(fill) => fill.ok(),
+        None => crate::board::fill::compute_cancellable(board.board_view(target)?, Some(canceled), &mut |_| {}).ok(),
+    };
     if before.is_none() {
-        *before = match view.filled_zones() {
+        *before = match project.board_view(target).and_then(BoardView::filled_zones) {
             Some(Ok(current)) => Some(current),
-            _ => fill(view).ok(),
+            _ => fill(project).await,
         };
     }
-    let after = match (&before, next.board_view(view.target)) {
-        (Some(_), Some(next)) => fill(next).ok(),
-        _ => None,
-    };
+    let after = if before.is_some() { fill(next).await } else { None };
     if canceled.load(Ordering::Acquire) {
         return Err(CommandError::Unavailable("Straightening was canceled.".into()));
     }
@@ -818,11 +826,12 @@ fn zones_still_join(view: BoardView<'_>, next: &Project, before: &mut Option<Arc
 /// `InvalidParams` for a selection that names no track, `Unavailable` when protected copper can't be
 /// resolved or the job is canceled, and `CapExceeded` when the report is too large.
 pub(super) async fn prepare(
-    project: &Project,
+    project: &Arc<Project>,
     target: BoardTarget,
     query: &ClearanceQuery,
     params: &Value,
     canceled: &AtomicBool,
+    host: &HostFill,
 ) -> Result<PreparedMerge, CommandError> {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let chains = super::chains::capture(query).await?;
@@ -893,7 +902,7 @@ pub(super) async fn prepare(
         if changed.is_empty() {
             break (edit, None);
         }
-        let next = edit.applied(project).await?;
+        let next = Arc::new(edit.applied(project).await?);
         let mut cutting = BTreeSet::new();
         for &index in changed.values() {
             yield_unit().await;
@@ -901,7 +910,7 @@ pub(super) async fn prepare(
                 cutting.insert(routes[index].unit);
             }
         }
-        if cutting.is_empty() || zones_still_join(view, &next, &mut before, canceled)? {
+        if cutting.is_empty() || zones_still_join(project, target, &next, &mut before, canceled, host).await? {
             break (edit, Some(next));
         }
         let (held, left): (BTreeSet<usize>, _) = selected.into_iter().partition(|&index| cutting.contains(&chains.owner[index]));
@@ -941,6 +950,7 @@ pub(super) async fn prepare(
     envelope.insert("revision".into(), json!(query.authority().revision()));
     envelope.insert("straighten_tracks".into(), report);
     let added = if candidate.is_some() { edit.kept.keys().copied().chain(fresh).collect() } else { BTreeSet::new() };
+    let candidate = candidate.map(Arc::unwrap_or_clone);
     Ok(PreparedMerge { candidate, added, report: Value::Object(envelope) })
 }
 

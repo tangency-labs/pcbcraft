@@ -911,6 +911,14 @@ fn board_cases(coverage: &mut Coverage) {
     let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
     let board = &state["project"]["boards"][0]["id"];
     let copper_stack: Vec<_> = s.project().unwrap().board_setup().unwrap().copper_stack().map(|facts| facts.layer).collect();
+    // Exercise a real through-to-blind edit without changing the two-layer cases below.
+    let mut multilayer = Session::default();
+    multilayer.execute("project.new", &json!({"create_board":true})).unwrap();
+    seed(&mut multilayer, "pcb.initialize_board_setup", json!({"copper_layers":4}));
+    let stack: Vec<_> = multilayer.project().unwrap().board_setup().unwrap().copper_stack().map(|facts| facts.layer).collect();
+    let placed = seed(&mut multilayer, "pcb.add_via", json!({"at":{"x_nm":5_000_000,"y_nm":5_000_000}}));
+    let via = &placed["project"]["boards"][0]["vias"][0]["id"];
+    coverage.run(&multilayer, &[("pcb.set_via_span", Edit, json!({"vias":[via],"span":{"start":stack[0],"end":stack[1]},"expected_revision":null}))]);
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
     coverage.run(
         &s,
@@ -1548,7 +1556,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
     (
         "headless-only commands: omitted from live discovery and refused by live editors",
-        &["library.check", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
+        &["library.check", "project.import_altium_schematic", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
     ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (
