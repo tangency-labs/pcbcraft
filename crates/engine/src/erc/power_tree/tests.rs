@@ -44,10 +44,12 @@ impl Harness {
             pad.number = "3".into();
             pad.center = Point { x_nm: 1_500_000, y_nm: 0 };
             fp.objects.insert(3, Primitive::Pad { pad: pad.clone() });
+            let mut editor = AuthoringSession::new(fp, false).unwrap();
             pad.number = "4".into();
             pad.center = Point { x_nm: 2_500_000, y_nm: 0 };
-            fp.objects.insert(4, Primitive::Pad { pad });
-            fp.allocation.object = fp.allocation.object.max(4);
+            let rev = editor.revision();
+            editor.execute(rev, Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+            fp = (*editor.snapshot()).clone();
         }
         let mut h = Self { session, documents, next_x: 0 };
         h.publish_item(fp);
@@ -77,8 +79,7 @@ impl Harness {
         symbol.name = name.into();
         let has_alternates = pins.iter().any(|pin| !pin.alternates.is_empty());
         symbol.objects.clear();
-        symbol.allocation.object = symbol.allocation.object.max(pins.len() as u64);
-        for (idx, pin) in pins.iter().enumerate() {
+        for (idx, pin) in pins.iter().enumerate().take(3) {
             let alternates = if has_alternates {
                 Vec::new()
             } else {
@@ -96,22 +97,44 @@ impl Harness {
                 },
             );
         }
-        if has_alternates {
+        if pins.len() > 3 || has_alternates {
             let mut editor = AuthoringSession::new(symbol, false).unwrap();
-            for (idx, pin) in pins.iter().enumerate() {
-                if !pin.alternates.is_empty() {
-                    let rev = editor.revision();
-                    let alternates =
-                        pin.alternates.iter().map(|(alt_name, et)| AlternatePinFunction { name: (*alt_name).into(), electrical_type: *et }).collect();
-                    let primitive = Primitive::Pin {
-                        number: pin.number.into(),
-                        name: Some(pin.name.into()),
-                        electrical_type: pin.electrical_type,
-                        alternates,
-                        at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
-                        appearance: Some(crate::schematic::PinAppearance::default()),
-                    };
-                    editor.execute(rev, Action::Replace { object: (idx + 1) as u64, primitive }).unwrap();
+            for (idx, pin) in pins.iter().enumerate().skip(3) {
+                let rev = editor.revision();
+                let alternates = if has_alternates {
+                    Vec::new()
+                } else {
+                    pin.alternates.iter().map(|(alt_name, et)| AlternatePinFunction { name: (*alt_name).into(), electrical_type: *et }).collect()
+                };
+                let primitive = Primitive::Pin {
+                    number: pin.number.into(),
+                    name: Some(pin.name.into()),
+                    electrical_type: pin.electrical_type,
+                    alternates,
+                    at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
+                    appearance: Some(crate::schematic::PinAppearance::default()),
+                };
+                editor.execute(rev, Action::Insert { primitive }).unwrap();
+            }
+            if has_alternates {
+                for (idx, pin) in pins.iter().enumerate() {
+                    if !pin.alternates.is_empty() {
+                        let rev = editor.revision();
+                        let alternates = pin
+                            .alternates
+                            .iter()
+                            .map(|(alt_name, et)| AlternatePinFunction { name: (*alt_name).into(), electrical_type: *et })
+                            .collect();
+                        let primitive = Primitive::Pin {
+                            number: pin.number.into(),
+                            name: Some(pin.name.into()),
+                            electrical_type: pin.electrical_type,
+                            alternates,
+                            at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
+                            appearance: Some(crate::schematic::PinAppearance::default()),
+                        };
+                        editor.execute(rev, Action::Replace { object: (idx + 1) as u64, primitive }).unwrap();
+                    }
                 }
             }
             symbol = (*editor.snapshot()).clone();
