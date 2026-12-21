@@ -1776,3 +1776,39 @@ fn named_head_blocker_is_reported_for_the_refusal() {
         assert!(blocker.starts_with(&id), "{mode:?}: the refusal names a pad of the footprint: {plan:?}");
     }
 }
+
+/// A front-only (SMD) pad is no obstacle on back copper. A back probe over its centre meets
+/// nothing of it while a front probe touches it, and a back route runs straight under it in every
+/// mode, also when the route continues from a via it has just placed.
+#[test]
+fn a_front_smd_pad_does_not_block_a_back_route_under_it() {
+    let s = board();
+    let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (footprint, smd) = view(&s)
+        .footprints()
+        .flat_map(|f| {
+            let id = f.id.clone();
+            f.pads.into_iter().map(move |pad| (id.clone(), pad))
+        })
+        .find(
+            |(_, pad)| matches!(&pad.copper_layers, Some(crate::board::view::CopperLayers::Resolved { layers, .. }) if layers.as_slice() == [front]),
+        )
+        .expect("the fixture has a front-only pad");
+    let q = query(&s);
+    let name = format!("{footprint}:{}", smd.number);
+    let at = Contour::capsule(smd.center, smd.center, WIDTH as f64 / 2.);
+    let back_hits = q.probe(&at, &[back], None).unwrap();
+    assert!(back_hits.decisions.iter().all(|d| q.objects()[d.second].name != name), "{name} is an obstacle on back copper");
+    let front_hits = q.probe(&at, &[front], None).unwrap();
+    assert!(front_hits.decisions.iter().any(|d| q.objects()[d.second].name == name && d.touches), "{name} is on front copper");
+    let (head, target) = (p(smd.center.x_nm - 1_000_000, smd.center.y_nm), p(smd.center.x_nm + 1_000_000, smd.center.y_nm));
+    for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+        for fixed in [Vec::new(), vec![FixedCopper::Via { at: head, diameter_nm: 600_000 }]] {
+            let vias = fixed.len();
+            let request = Request { mode, fixed, layer: back, ..request(&s, head, target) };
+            let plan = plan(&s, &request);
+            assert_eq!(plan.outcome, Outcome::Reached, "{mode:?} with {vias} via(s): {plan:?}");
+            assert_eq!(plan.points, [head, target], "{mode:?} with {vias} via(s) runs straight under {name}");
+        }
+    }
+}

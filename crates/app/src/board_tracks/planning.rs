@@ -1693,4 +1693,46 @@ mod tests {
         let Adoption { points, .. } = result.unwrap().unwrap();
         assert_eq!(points, expected);
     }
+
+    /// After a via the next section starts at the via on the new layer and, with nothing in the
+    /// way, runs the plain two-leg posture to the pointer: neither the earlier stub on the other
+    /// layer nor the via itself makes it detour. Its corner is the posture's, not the via.
+    #[test]
+    fn the_section_after_a_via_runs_the_posture_from_the_via() {
+        let (s, view, mut draft) = fixture();
+        let back = s
+            .project()
+            .unwrap()
+            .board_view(view.board.target.unwrap())
+            .unwrap()
+            .layers()
+            .into_iter()
+            .filter(|l| l.purpose == LayerPurpose::Copper)
+            .map(|l| l.id.to_string())
+            .find(|id| *id != draft.start)
+            .unwrap();
+        let via = pt(2_000_000, 0);
+        draft.points.push(via);
+        draft.changes.push((1, back.clone()));
+        draft.layer = back;
+        let sizes = (250_000, 600_000, 300_000);
+        let mut p = Planning::default();
+        for (target, tail) in [
+            (pt(6_000_000, 0), vec![pt(6_000_000, 0)]),
+            (pt(6_000_000, 3_000_000), vec![pt(3_000_000, 0), pt(6_000_000, 3_000_000)]),
+            (pt(4_000_000, -2_000_000), vec![pt(4_000_000, -2_000_000)]),
+        ] {
+            p.request(&draft, view.board.target.unwrap(), target, Bend::default(), sizes, None);
+            assert_eq!(p.wanted.as_ref().unwrap().key.request.head, via, "the section starts at the via");
+            for _ in 0..100 {
+                p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+                if p.current_ready() {
+                    break;
+                }
+            }
+            let expected: Vec<_> = [pt(0, 0), via].into_iter().chain(tail).collect();
+            assert_eq!(p.current_path(), Some(expected.clone()), "to {target:?}");
+            assert_eq!(p.preview(&draft, sizes.0).0, expected);
+        }
+    }
 }
