@@ -9,7 +9,8 @@
 //!
 //! The BOM counts physical part instances, so a multi-unit part is one row. It lists every part
 //! that belongs on the board (not `exclude_from_board`) and is not `exclude_from_bom`, placed or
-//! not. Do-not-populate parts stay in the per-part BOM marked `DNP` and are left out of the grouped
+//! not. Each BOM-only part attached to a component adds a row with its own quantity, whatever the
+//! component's exclusions, and follows its fitted state. Do-not-populate parts stay in the per-part BOM marked `DNP` and are left out of the grouped
 //! quantities and the placement file. The placement file lists the placed parts with a schematic
 //! owner that are populated and not `exclude_from_position_files`, in the generic
 //! `viewed_from_top` frame of [`super::origin::Frame::place`]. When the request names an

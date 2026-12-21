@@ -7,7 +7,7 @@ the project has a board and reflects schematic edits immediately without reopeni
 | Control | Does |
 | --- | --- |
 | **Build** | Base, or one [assembly variant](#assembly-variants) |
-| **Rows** | **Per part** (one row per physical part) or **Grouped** (equal fitted parts share a row with their quantity) |
+| **Rows** | **Per part** (one row per physical part and one per attached [BOM-only part](#bom-only-parts)) or **Grouped** (equal fitted parts share a row with their quantity) |
 | **Categories** | **By prefix** (rows grouped under designator-prefix headings such as `R`, `C`, `U` and a catch-all `Other` category, with counts and numeric sub-totals) or **Flat** |
 | Column headers | Sort the rows (within each category in **By prefix** mode), as in the component fields table; sorting never changes the files |
 | **Format** and **Export file** | Save the table as CSV, TSV, Excel (XLSX) or HTML |
@@ -61,8 +61,8 @@ project, its revision or its undo history.
 
 | File | Rows |
 | --- | --- |
-| `<project>-BOM.csv` | One per physical part, placed or not |
-| `<project>-BOM_Grouped.csv` | One per set of populated parts with equal cells |
+| `<project>-BOM.csv` | One per physical part, placed or not, and one per attached [BOM-only part](#bom-only-parts) |
+| `<project>-BOM_Grouped.csv` | One per set of populated parts, including attached BOM-only parts, with equal cells |
 | `<project>-Placement.csv` | One per placed, populated part |
 
 A variant export names its files `<project>-<variant>-BOM.csv` and so on.
@@ -80,7 +80,23 @@ the board. The component attributes decide the rest:
 | Exclude from pick-and-place files | Listed | Listed | Left out |
 | Exclude from board | Left out | Left out | Left out |
 
+The table is about the component itself. Its attached [BOM-only parts](#bom-only-parts)
+stay in both BOMs when it is excluded from the bill of materials or the board.
 Board-only placements, which have no schematic part, are not listed.
+
+### BOM-only parts
+
+Screws, standoffs and other hardware without a footprint can be attached to a component
+in the [**BOM-only parts** tab](../editor-guide.md#bom-only-parts) of its Symbol
+Properties, or with `bom_parts` in
+[`part.set_fields`](../automation/part-commands.md). Four M3
+screws on J1 add one row with quantity 4. They never enter the netlist or the placement
+file, and deleting J1 removes them.
+
+In the per-part BOM each attached part has its own row, after its component's row if that
+is listed, with the component's reference and component ID. Attached parts follow the
+component's fitted state in the chosen build: when it is not fitted, their rows are marked
+`DNP` and the grouped BOM leaves them out.
 
 ## Columns
 
@@ -90,7 +106,8 @@ for each further rank when any listed part has [alternate parts](../automation/p
 `Datasheet`, `Description`, `Tolerance` when any listed part states one,
 `Required Tolerance` when a part with a selected orderable has a tolerance
 requirement, one column per custom field name, then `DNP`, `Component ID` and
-`Quantity` (always 1). `Tolerance` shows the
+`Quantity` (1 for a component, the stored quantity for an attached
+[BOM-only part](#bom-only-parts)). `Tolerance` shows the
 [`pcbcraft:tolerance`](../libraries/part-schema.md#standard-tolerance-field) of
 the part to order as a percentage: the selected orderable's specification (empty
 when it states none), or for a part without a selected orderable its requirement
@@ -112,11 +129,19 @@ custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`,
 `Required Tolerance` or an alternate column when that column is present), is headed `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
 4,194,304 custom field cells (BOM parts times distinct custom field names) is refused.
 
+`BOM Only (attachment)` appears just before `Datasheet` when a component carries attached
+BOM-only parts, or when a custom field is named `BOM Only`. It says `Yes` on the rows of
+attached parts and is empty on component rows. Attached parts have no `Footprint`,
+alternate, tolerance or substitution cells.
+
 The grouped BOM has `References`, the same columns from `Value` through the custom
 fields, and `Quantity`. Parts share a row only when all those cells are equal, so
 parts with the same value get separate rows if their MPNs or alternates differ.
 `References` lists the parts of the row separated by commas. A part whose own reference
-has a comma gets a row of its own.
+has a comma gets a row of its own. `Quantity` is the number of components, or for attached
+BOM-only parts the sum of their quantities, with the components that carry them under
+`References`. An attached part whose component's reference has a comma or starts with a
+backslash also gets a row of its own, with one backslash added before the reference.
 
 The placement file defaults to `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
 `Rotation (deg)`, `Side` (`top` or `bottom`) and `Component ID`. A saved output recipe
@@ -301,8 +326,9 @@ then compare it with:
   semicolons or a byte order mark, is read too. Choosing a file needs the desktop app.
 
 Both sides are read as the grouped BOM lists them: only fitted parts, with equal parts on
-one line. If a fitted BOM part in either project build shares its reference with another
-part in the project, Compare names the reference and refuses the comparison. Duplicates
+one line, including attached [BOM-only parts](#bom-only-parts). If a fitted BOM part, or a
+fitted component with attached BOM-only parts, in either project build shares its reference
+with another part in the project, Compare names the reference and refuses the comparison. Duplicates
 left out of both builds do not block it. Each row is one difference:
 
 | Change | Meaning |
@@ -328,7 +354,9 @@ number. **Export file** saves the shown list in the chosen format as
 The BOM table says next to its row count when the BOM has problems. Set **Rows** to **Problems**
 to list them, most serious first, and click one to select its parts in the schematic. Only
 fitted parts of the chosen build count: do-not-populate parts and parts excluded from the BOM
-or the board are left out.
+or the board are left out. Attached [BOM-only parts](#bom-only-parts) are checked too, except
+for **Wrong footprint**, and are reported under their component's reference. They are left out
+when the component is not fitted, but not when it is only excluded from the BOM or the board.
 
 | Check | Level | Finds |
 | --- | --- | --- |
@@ -364,7 +392,7 @@ is saved. Other pending changes, such as net changes, are not checked. Apply
 ## MCP
 
 `project.bom` returns the BOM table: `columns` (the headers), `rows` (each a list
-of cell text, as described above), `categories` (designator-prefix groups and any
+of cell text, as described above, including attached BOM-only parts), `categories` (designator-prefix groups and any
 catch-all `Other` group, each with `category`, `catch_all`, `row_count`, `quantity`,
 `rows` indices and numeric custom-field `subtotals`), and `totals` (`row_count`,
 `quantity` and numeric custom-field `fields`), with `grouped` and `variant`

@@ -3,7 +3,9 @@
 //! and empty required fields. Nothing is edited.
 //!
 //! Only fitted parts count, so do-not-populate parts and parts kept off the BOM or the board are
-//! never reported. Parts that share a line of the grouped BOM share their findings.
+//! not checked themselves. BOM-only parts attached to a fitted component are checked, except for
+//! their footprint, and reported under that component, even when it is kept off the BOM or the
+//! board. Parts that share a line of the grouped BOM share their findings.
 use super::{
     super::{Part, reference_order},
     Tables, VARIANT,
@@ -32,7 +34,7 @@ const ALWAYS_FILLED: [&str; 4] = ["reference", "references", "component id", "qu
 pub(crate) const COMMAND: Command = Command {
     id: CHECK_BOM,
     title: "Check BOM",
-    summary: "List the parts of a build that cannot be ordered as the BOM states. Rules and their default severities: part_number.missing (warning) is a part without a manufacturer part number; part_number.conflict (error) is one number used with different values, footprints or manufacturers; package.mismatch (error) is a part whose footprint on the board is another one than the footprint assigned to it, because the board was not updated after the choice changed; field.required (error) is an empty cell in a column named by required_fields. severity replaces a rule's default, and off skips the rule. Do-not-populate parts and parts excluded from the BOM or the board are left out. Each finding has its rule, severity, message, and the references and component IDs of its parts; parts that share a grouped BOM line share their findings. unknown counts the fitted parts whose footprints could not be compared because the part has no assigned footprint or is not placed on the board. Edits nothing.",
+    summary: "List the parts of a build that cannot be ordered as the BOM states. Rules and their default severities: part_number.missing (warning) is a part without a manufacturer part number; part_number.conflict (error) is one number used with different values, footprints or manufacturers; package.mismatch (error) is a part whose footprint on the board is another one than the footprint assigned to it, because the board was not updated after the choice changed; field.required (error) is an empty cell in a column named by required_fields. severity replaces a rule's default, and off skips the rule. Do-not-populate parts and parts excluded from the BOM or the board are left out. BOM-only parts attached to a component are checked by every rule but package.mismatch and reported under its reference and component ID, even when the component is excluded from the BOM or the board; those of a component the build does not fit are left out. Each finding has its rule, severity, message, and the references and component IDs of its parts; parts that share a grouped BOM line share their findings. unknown counts the fitted parts whose footprints could not be compared because the part has no assigned footprint or is not placed on the board. Edits nothing.",
     params: &[
         VARIANT,
         Param {

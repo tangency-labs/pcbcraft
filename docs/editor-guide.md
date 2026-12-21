@@ -822,6 +822,30 @@ or the single selected component when the pointer is elsewhere. Opening a link
 changes neither the project nor undo history; text entry, dialogs and active tools
 retain their keyboard input. Local document paths remain plain field values.
 
+### BOM-only parts
+
+The **BOM-only parts** tab of the expanded form attaches hardware such as screws,
+standoffs and heatsinks to the component. It is listed in the
+[bill of materials](manufacturing/bom-and-placement.md#bom-only-parts) without a
+symbol or footprint of its own, and stays out of the netlist and the placement file.
+
+1. Choose **Add BOM-only part** and enter its **Value** and **Quantity**, such as
+   `M3 screw` and `4`. **Manufacturer**, **MPN**, **Datasheet** and **Description** are optional.
+2. Choose **Save BOM-only parts**. If you also edited **General**, then choose **OK** to
+   apply those edits; **OK** asks you to save or reset the BOM-only parts first.
+   If only the BOM-only parts changed, **OK** saves them by itself.
+
+A component holds up to 32 BOM-only parts, each with a whole quantity from 1 to 10,000.
+Identical entries are refused; increase the quantity instead. **Remove** drops an entry
+and **Reset BOM-only parts** restores the saved list. When an entry is refused, your
+entries stay in the form with the reason. Deleting the component removes its BOM-only
+parts, and Undo restores both. The compact **Properties** card shows a summary of the
+saved parts. Agents use `bom_parts` in
+[`part.set_fields`](automation/part-commands.md), which can also
+set custom fields on them.
+
+### Library data, field text and attributes
+
 Placing a native part, or choosing or clearing its orderable part, fills these
 fields from the pinned library records in the same undo step. See
 [library data in instance fields](libraries/part-schema.md#library-data-in-instance-fields).
@@ -849,7 +873,8 @@ Board
 exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
 its component. **Exclude from bill of materials** leaves the part out of both
-[BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
+[BOM files](manufacturing/bom-and-placement.md), though its attached
+[BOM-only parts](#bom-only-parts) stay listed, and **Exclude from pick-and-place files** out of
 the placement file only. **Exclude from simulation** leaves the part's model out of
 [Simulation](schematic/simulation.md) while its wires still define their nets. Power symbols
 such as GND and VCC still join their nets with this setting enabled, and GND can still set the
