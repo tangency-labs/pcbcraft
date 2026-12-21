@@ -11359,6 +11359,8 @@ impl Session {
                     // Edit only the waiver list, which never changes copper, so teardrops never block them.
                     | board::drc::waivers::WAIVE_FINDING
                     | board::drc::waivers::REMOVE_WAIVER
+                    // Edits only the removal limit, which never changes copper, so teardrops never block it.
+                    | SET_REMOVAL_LIMIT
             );
         if board::arc::lacks_support(id)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -13193,10 +13195,11 @@ impl Session {
     }
 
     /// The teardrop guard rejects all other board changes, because it cannot revalidate
-    /// existing teardrop geometry. Reference intent, the dimension follow setting, DRC waivers and
-    /// parallel run limits do not affect physical copper, so compare the complete candidate with
-    /// only those fields temporarily restored to their old values. Saving a first limit also
-    /// writes board defaults; they count as unchanged while they equal the built-in ones.
+    /// existing teardrop geometry. Reference intent, the dimension follow setting, the removal
+    /// limit, DRC waivers and parallel run limits do not affect physical copper, so compare the
+    /// complete candidate with only those fields temporarily restored to their old values. Saving
+    /// a first limit also writes board defaults; they count as unchanged while they equal the
+    /// built-in ones.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {

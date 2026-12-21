@@ -1739,3 +1739,69 @@ fn removal_safety_counts_each_part_in_a_selected_group() {
     assert_eq!(residual["removal_safety"]["parts"].as_array().unwrap().len(), 2);
     assert_eq!(session.project().unwrap().board.footprints().len(), 2);
 }
+
+/// Editing the removal limit changes no copper, so boards with arcs or teardrops accept it,
+/// preserve that geometry across save/reopen, and undo cleanly back to the original bytes.
+#[test]
+fn removal_limit_can_be_edited_on_boards_with_arcs_and_teardrops() {
+    use crate::board::{arc, setup, teardrop};
+    use crate::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, schematic::Point};
+
+    for arc in [true, false] {
+        let mut s = initialized();
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let layer = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+        if arc {
+            let track = arc::ArcTrack {
+                id: Uuid::from_u128(0xa11c),
+                layer,
+                width_nm: 250_000,
+                center: Point { x_nm: 0, y_nm: 0 },
+                start: Point { x_nm: 5_000_000, y_nm: 0 },
+                end: Point { x_nm: 0, y_nm: 5_000_000 },
+                direction: arc::Direction::Clockwise,
+            };
+            edit(&mut s, arc::SET_ARCS, json!({"board":board,"arcs":[track]}));
+            assert_eq!(s.project().unwrap().board.arcs.len(), 1);
+        } else {
+            let outline = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == setup::LayerPurpose::Outline).unwrap().id;
+            let raw = [(-5_000_000, -5_000_000), (5_000_000, -5_000_000), (5_000_000, 5_000_000), (-5_000_000, 5_000_000)];
+            let corners = raw.map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+            edit(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":corners,"closed":true,"stroke_nm":10_000}));
+            let via_at = Point { x_nm: 0, y_nm: 0 };
+            let end = Point { x_nm: 600_000, y_nm: 0 };
+            edit(&mut s, ADD_VIA, json!({"board":board,"at":via_at,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+            edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":layer,"width_nm":100_000,"points":[via_at,end]}));
+            let physical = s.project().unwrap().boards().next().unwrap();
+            let record = teardrop::Record {
+                id: Uuid::from_u128(0xd20f),
+                via: physical.vias()[0].id,
+                track: physical.tracks()[0].id,
+                parameters: teardrop::Parameters { length: teardrop::Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+            };
+            edit(&mut s, teardrop::EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[record],"remove":[]}}));
+            assert_eq!(s.project().unwrap().board.teardrops, vec![record]);
+        }
+
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        edit(&mut s, crate::SET_REMOVAL_LIMIT, json!({"board":board,"limit":4}));
+        assert_eq!(s.project().unwrap().board.removal_limit, Some(4), "arc {arc}");
+        if arc {
+            assert_eq!(s.project().unwrap().board.arcs.len(), 1);
+        } else {
+            assert_eq!(s.project().unwrap().board.teardrops.len(), 1);
+        }
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(reopened.board.removal_limit, Some(4), "arc {arc}");
+        if arc {
+            assert_eq!(reopened.board.arcs.len(), 1);
+        } else {
+            assert_eq!(reopened.board.teardrops.len(), 1);
+        }
+        assert_eq!(encode_documents(reopened).unwrap(), saved, "arc {arc}");
+
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before, "arc {arc}");
+    }
+}
