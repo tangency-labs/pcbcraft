@@ -130,6 +130,40 @@ fn legacy_grouped_overlapping_owners_preserve_attachment_role() {
     }
 }
 
+/// A literal reference can look exactly like another component's escaped attachment owner.
+#[test]
+fn custom_marker_with_literal_comma_and_backslash_references() {
+    const CUSTOM: &str = "6f9a2a3c-0c6b-4a55-9d2e-2b1d7f0c1a11";
+    for packaged in [true, false] {
+        let Schematic { mut s, parts: [r1, r2, r3] } = schematic();
+        let target = if packaged { r1 } else { r3 };
+        apply(
+            &mut s,
+            crate::part_instances::SET_FIELDS,
+            json!({"edits":[
+                {"component":r2,"reference":"J1,A"},
+                {"component":target,"reference":"\\J1,A","fields":{CUSTOM:{"name":"BOM Only","value":"Yes"}}}
+            ]}),
+        );
+        let export = saved(&mut s, "csv", true);
+        assert!(export.contains("BOM Only (attachment),Datasheet"), "{export}");
+        assert_eq!(changes(&mut s, json!({"before_bom":export}))["same"], json!(true));
+        apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":target,"fields":{CUSTOM:null}}]}));
+        let diff = changes(&mut s, json!({"before_bom":export}));
+        assert_eq!(diff["changes"].as_array().unwrap().len(), 1, "{diff}");
+        assert_eq!(diff["changes"][0]["before"]["references"], json!(["\\J1,A"]));
+        assert_eq!(diff["changes"][0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+    }
+    let legacy = concat!(
+        "References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n",
+        "\"J1,A\",Conn,,,,,1\n",
+        "\"\\J1,A\",Bracket,0402,,,Yes,1\n"
+    );
+    let side = side_of(read(legacy).unwrap()).unwrap();
+    assert!(side.parts.iter().all(|part| !part.bom_only));
+    assert_eq!(side.parts[1].reference, "\\J1,A");
+}
+
 /// Ordinary grouped custom `BOM Only = Yes` rows whose designators start with a literal
 /// backslash (such as `\J1` beside `J1`, or grouped `"\J1,\J2"` with quantity 2) stay in the
 /// ordinary matching pool on both unchanged and field-removal comparisons.

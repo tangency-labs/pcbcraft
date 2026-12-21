@@ -563,7 +563,7 @@ pub(crate) struct Tables<'a> {
     /// Whether a BOM part with a selected manufacturer part has a tolerance requirement, which
     /// adds the Required Tolerance column after Tolerance.
     required: bool,
-    /// Whether any listed component carries attached BOM-only parts, which adds the BOM Only column.
+    /// Include the attachment marker for hardware or to disambiguate a custom `BOM Only` column.
     bom_only: bool,
     /// Custom field columns: lower-case name to its header, the spelling first seen.
     custom: BTreeMap<String, String>,
@@ -603,7 +603,6 @@ impl<'a> Tables<'a> {
         let substituted = variant.is_some_and(|variant| {
             parts.iter().any(|part| !part.metadata.attributes.exclude_from_bom && variant.substitutions.contains_key(&part.ordinal))
         });
-        let bom_only = parts.iter().any(|part| !part.bom_parts.is_empty());
         let mut custom = BTreeMap::new();
         let mut bom_rows = 0usize;
         for part in &parts {
@@ -623,6 +622,8 @@ impl<'a> Tables<'a> {
             }
         }
         custom_cell_budget(bom_rows, custom.len())?;
+        // Even an empty marker before Datasheet identifies a later `BOM Only` as metadata.
+        let bom_only = custom.contains_key("bom only") || parts.iter().any(|part| !part.bom_parts.is_empty());
         let listed = || parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
         let tolerance = listed().any(|part| tolerance(part).is_some() || required_tolerance(part).is_some());
         let required =

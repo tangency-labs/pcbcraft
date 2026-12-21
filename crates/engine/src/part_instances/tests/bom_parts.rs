@@ -533,9 +533,9 @@ fn saved_bom_only_roles_survive_field_changes() {
     }
 }
 
-/// Without BOM-only parts, the attachment column is omitted.
+/// Ordinary projects without hardware or a `BOM Only` custom field omit the marker.
 #[test]
-fn bom_only_column_is_omitted_when_no_component_has_bom_parts() {
+fn bom_only_column_is_omitted_without_attachments_or_legacy_header_collision() {
     let s = fixture();
     let view = s.bom_view(&json!({"grouped":false})).unwrap();
     assert!(!view.columns.iter().any(|c| c == "BOM Only (attachment)"), "{:?}", view.columns);

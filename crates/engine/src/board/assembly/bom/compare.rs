@@ -455,7 +455,8 @@ fn escaped_owner(cell: &str, grouped: bool) -> Option<&str> {
 /// Earlier drafts used a plain `BOM Only` header, also legal custom metadata. Recognize it
 /// only with evidence of attachments in the file itself: more units than ordinary designators,
 /// a repeated ordinary owner across fitted rows, or an escaped single-owner form (`\\...` or
-/// `\...,...`) corroborated by an unmarked fitted owner. Ambiguous legacy text stays custom.
+/// `\...,...`) corroborated by an unmarked fitted owner. Literal references can look identical
+/// to escapes, but a marked footprint or a non-marker value rules out a generated column.
 fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
     let (Some(&marker), Some(&quantity)) = (index.get("bom only"), index.get("quantity")) else { return false };
     let Some(&reference) = index.get("reference").or_else(|| index.get("references")) else { return false };
@@ -464,9 +465,16 @@ fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
     let fitted = |row: &[String]| dnp.and_then(|col| row.get(col)).is_none_or(|mark| mark.trim().is_empty());
     let marked = |row: &[String]| row.get(marker).is_some_and(|cell| cell.trim().eq_ignore_ascii_case(BOM_ONLY_VALUE));
     let count_of = |row: &[String]| row.get(quantity).and_then(|cell| cell.trim().parse::<usize>().ok());
+    let footprint = index.get("footprint").copied();
     let mut unmarked = BTreeSet::new();
     for row in &grid.rows {
-        if !fitted(row) || marked(row) {
+        if row.get(marker).is_some_and(|value| !value.trim().is_empty()) {
+            if !marked(row) || footprint.and_then(|col| row.get(col)).is_some_and(|value| !value.trim().is_empty()) {
+                return false;
+            }
+            continue;
+        }
+        if !fitted(row) {
             continue;
         }
         let Some(cell) = row.get(reference) else { continue };
