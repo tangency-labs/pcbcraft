@@ -1,0 +1,117 @@
+"""Contract coverage and byte-for-byte regeneration for the MCP declarations."""
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import re
+import tempfile
+import unittest
+
+import generate_command_types as generator
+
+
+def snapshot(params, **entry):
+    return {
+        "command_api_version": 1,
+        "commands": {"example.run": {"params": params, **entry}},
+        "window_commands": {},
+    }
+
+
+class CommandTypes(unittest.TestCase):
+    def test_current_catalog(self):
+        source = generator.SCHEMAS / "command-contracts.json"
+        contracts = json.loads(source.read_text(encoding="utf-8"))
+        output = generator.generate(contracts)
+        names = re.findall(r'^  "([^"]+)"\(options: ', output, re.MULTILINE)
+        self.assertEqual(names, sorted([*contracts["commands"], *contracts["window_commands"]]))
+        self.assertEqual(generator.OUTPUT.read_bytes(), output.encode("utf-8"))
+
+    def test_check_rejects_missing_and_crlf_without_rewriting(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
+            path = Path(directory) / "commands.d.ts"
+            args = ["--output", str(path)]
+            self.assertEqual(generator.main([*args, "--check"]), 1)
+            self.assertEqual(generator.main(args), 0)
+            self.assertEqual(generator.main([*args, "--check"]), 0)
+            stale = path.read_bytes().replace(b"\n", b"\r\n")
+            path.write_bytes(stale)
+            self.assertEqual(generator.main([*args, "--check"]), 1)
+            self.assertEqual(path.read_bytes(), stale)
+
+    def test_references_nullable_fields_and_response(self):
+        params = {
+            "$defs": {"a/b": {"type": ["string", "null"]}},
+            "type": "object",
+            "properties": {
+                "optional": {"type": "integer"},
+                "required": {"$ref": "#/$defs/a~1b"},
+            },
+            "required": ["required"],
+        }
+        contracts = snapshot(params, response={"type": "array", "items": {"$ref": "#/$defs/status"}})
+        contracts["$defs"] = {"status": {"oneOf": [{"const": "ok"}, {"type": "null"}]}}
+        output = generator.generate(contracts)
+        self.assertIn('"required": SchemaRef1;', output)
+        self.assertIn('"optional"?: number;', output)
+        self.assertIn("type SchemaRef1 = (string | null);", output)
+        self.assertIn("): Array<SchemaRef2>;", output)
+        self.assertIn('type SchemaRef2 = ("ok" | null);', output)
+        params["properties"] = dict(reversed(params["properties"].items()))
+        self.assertEqual(output, generator.generate(contracts))
+
+    def test_recursive_result_and_dangling_pointer(self):
+        node = {"type": "object", "properties": {"child": {"$ref": "#"}}}
+        output = generator.generate(snapshot({"type": "object"}, result=node))
+        self.assertIn('type SchemaRef1 = OpenRecord<{\n  "child"?: SchemaRef1;', output)
+        with self.assertRaises(KeyError):
+            generator.generate(snapshot({"$ref": "#/$defs/missing"}))
+
+    def test_default_open_record_but_not_required_clause(self):
+        params = {"type": "object", "required": ["id"]}
+        output = generator.generate(snapshot(params))
+        self.assertIn('"id": unknown;', output)
+        self.assertIn("options: OpenRecord<{", output)
+        closed = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"id": {"type": "string"}},
+            "allOf": [{"required": ["id"]}],
+        }
+        self.assertNotIn("OpenRecord<{", generator.generate(snapshot(closed)))
+
+    def test_unconstrained_record_accepts_interfaces_but_maps_keep_value_types(self):
+        for additional, expected in (
+            (True, "object"),
+            (False, "Record<string, never>"),
+            ({"type": "string"}, "Record<string, string>"),
+        ):
+            params = {"type": "object", "additionalProperties": additional}
+            self.assertIn(f"(options: {expected}):", generator.generate(snapshot(params)))
+
+    def test_bare_object_guard_does_not_open_closed_branches(self):
+        branch = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        }
+        for keyword in ("oneOf", "anyOf", "allOf"):
+            with self.subTest(keyword=keyword):
+                output = generator.generate(snapshot({"type": "object", keyword: [branch]}))
+                self.assertIn('"id": string;', output)
+                self.assertIn("options: (object & {", output)
+                self.assertNotIn("OpenRecord<{", output)
+
+    def test_exclusive_required_keys_keep_their_types(self):
+        params = {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+            "oneOf": [{"required": ["a"]}, {"required": ["b"]}],
+        }
+        output = generator.generate(snapshot(params))
+        self.assertIn('"a"?: string;', output)
+        self.assertIn('"b"?: number;', output)
+        self.assertIn('"a": unknown;\n    "b"?: never;', output)
+        self.assertIn('"a"?: never;\n    "b": unknown;', output)
