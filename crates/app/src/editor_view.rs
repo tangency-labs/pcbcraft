@@ -709,7 +709,9 @@ fn incident_airwires(
 ) -> std::collections::BTreeMap<u64, Vec<(pcbcraft_engine::schematic::Point, pcbcraft_engine::schematic::Point)>> {
     let mut by_footprint = std::collections::BTreeMap::<u64, Vec<(pcbcraft_engine::schematic::Point, pcbcraft_engine::schematic::Point)>>::new();
     for line in &ratsnest.lines {
-        let (from, to) = (line.from.pad.footprint, line.to.pad.footprint);
+        let (Some(from), Some(to)) = (parse_footprint_id(&line.from.footprint), parse_footprint_id(&line.to.footprint)) else {
+            continue;
+        };
         if from == to {
             continue;
         }
@@ -1218,12 +1220,14 @@ impl BoardState {
         let mut needed = std::collections::BTreeSet::new();
         let mut excluded = std::collections::BTreeSet::new();
         for line in &ratsnest.lines {
-            if line.from.pad.footprint == line.to.pad.footprint {
+            let (Some(from), Some(to)) = (parse_footprint_id(&line.from.footprint), parse_footprint_id(&line.to.footprint)) else {
+                continue;
+            };
+            if from == to {
                 continue;
             }
-            for endpoint in [&line.from, &line.to] {
-                let id = endpoint.pad.footprint;
-                if self.is_moving_footprint(draft_footprint, &endpoint.footprint) {
+            for (id, footprint) in [(from, line.from.footprint.as_str()), (to, line.to.footprint.as_str())] {
+                if self.is_moving_footprint(draft_footprint, footprint) {
                     excluded.insert(id);
                 } else {
                     needed.insert(id);
