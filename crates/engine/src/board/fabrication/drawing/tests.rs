@@ -263,3 +263,30 @@ fn a_row_taller_than_a_column_continues() {
         assert!(words.contains(format!("{index:02}").as_str()), "ply {index} is printed");
     }
 }
+
+/// Blind and buried vias are drawn and listed under the tools of their own drill files, named by
+/// the copper layers they join.
+#[test]
+fn blind_and_buried_vias_have_rows_of_their_own() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": s.revision()})).unwrap();
+    outline(&mut s);
+    let stack = crate::board::track::copper_stack(s.project().unwrap());
+    for (index, span) in [None, Some([0, 1]), Some([1, 2])].into_iter().enumerate() {
+        let mut params = json!({"at": {"x_nm": 2_000_000 * index as i64, "y_nm": 0}, "expected_revision": s.revision()});
+        if let Some([start, end]) = span {
+            params["span"] = json!({"start": stack[start], "end": stack[end]});
+        }
+        s.apply(ADD_VIA, &params).unwrap();
+    }
+    let drawing = view(&s).fabrication_drawing().unwrap();
+    let size = |row: &[String]| row[1].clone();
+    let through = line(&drawing.bytes, "PTH T1");
+    assert_eq!(through[2..], ["Plated", "1", "0"], "{through:?}");
+    for (name, kind) in [("PTH L1-L2 T1", "Blind L1–L2"), ("PTH L2-L3 T1", "Buried L2–L3")] {
+        let row = line(&drawing.bytes, name);
+        assert_eq!(row, [name.to_owned(), size(&through), kind.to_owned(), "1".to_owned(), "0".to_owned()]);
+    }
+    assert_eq!(line(&drawing.bytes, "Total"), ["Total", "3", "0"]);
+}
