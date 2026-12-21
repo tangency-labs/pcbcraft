@@ -13,8 +13,16 @@ use craft_plugin::{HostError, PluginHost};
 use serde_json::{Map, Value, json};
 use web_time::Instant;
 
-use super::{COMMANDS, RunReport, SessionHost};
-use crate::{CommandError, EXPECTED_REVISION, Session, command, error_codes::ErrorCode};
+use super::{RunReport, SessionHost};
+use crate::{
+    CommandError, EXPECTED_REVISION, PLACE_SYMBOL, Session, annotation, command, error_codes::ErrorCode, schematic::sheet_inspect::INSPECT_SHEET,
+};
+
+/// Strict subset of [`super::COMMANDS`] allowed in `engine.execute_batch`.
+///
+/// `annotate.apply` is excluded because JSON batch steps have fixed arguments (no intra-batch
+/// token forwarding) and review tokens remain isolated to the disposable scratch session.
+pub const BATCH_COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW];
 
 /// Tool and journal command name (RFC `docs/RFC/plugin-host.md` §11 question 8).
 pub const EXECUTE_BATCH: &str = "engine.execute_batch";
@@ -64,6 +72,8 @@ pub struct BatchOutcome {
     pub steps: Vec<Value>,
     /// Net object counts, present only for previews.
     pub changes: Option<Value>,
+    /// Publication warnings (such as `model_not_embedded` notices) for newly pinned models.
+    pub warnings: Vec<Value>,
 }
 
 impl BatchOutcome {
@@ -161,6 +171,12 @@ fn execute_batch_inner(
     run_parsed(live, &request, timings, Arc::default(), after_step)
 }
 
+/// Execute a validated [`BatchRequest`] inside one [`SessionHost`] transaction.
+///
+/// Checks `expected_revision` at begin, tests cancellation before each step and before commit,
+/// enforces [`BATCH_COMMANDS`] (a strict subset of [`super::COMMANDS`]), sanitizes display-only
+/// `annotate.preview` results by dropping scratch-local tokens, rolls back on the first refused
+/// step or cancellation, and discards edits and review tokens when `dry_run` is true.
 fn run_parsed(
     live: Arc<Mutex<Session>>,
     request: &BatchRequest,
@@ -202,14 +218,19 @@ fn run_parsed(
         remaining_min = remaining_min.saturating_sub(min_step_bytes[index]);
         let step_args = prepare_step_args(&step.command, &step.args, host.scratch_revision());
         let step_start = timings.as_ref().map(|_| Instant::now());
-        let step_result = host.run_command(&step.command, &step_args);
+        let step_result = if BATCH_COMMANDS.contains(&step.command.as_str()) {
+            host.run_command(&step.command, &step_args)
+        } else {
+            Err(HostError::PermissionDenied { permission: format!("command {} is not exposed to batches", step.command) })
+        };
         if let (Some(t), Some(started)) = (&mut timings, step_start) {
             t.steps.push(BatchStepTiming { index, command: step.command.clone(), duration: started.elapsed(), ok: step_result.is_ok() });
         }
 
         let available = MAX_BATCH_REPLY_BYTES.saturating_sub(used_bytes.saturating_add(remaining_min));
         match step_result {
-            Ok(value) => {
+            Ok(mut value) => {
+                sanitize_batch_step_result(&step.command, &mut value);
                 let (entry, entry_bytes) = bounded_ok_entry(index, &step.command, value, available);
                 used_bytes = used_bytes.saturating_add(entry_bytes);
                 step_entries.push(entry);
@@ -240,7 +261,13 @@ fn run_parsed(
     match host.commit_transaction() {
         Ok(()) => {
             record_report(timings, host.report());
-            Ok(BatchOutcome { revision: host.outcome.revision, committed: host.outcome.committed, steps: step_entries, changes })
+            Ok(BatchOutcome {
+                revision: host.outcome.revision,
+                committed: host.outcome.committed,
+                steps: step_entries,
+                changes,
+                warnings: std::mem::take(&mut host.outcome.warnings),
+            })
         }
         Err(host_error) => {
             record_report(timings, host.report());
@@ -249,9 +276,21 @@ fn run_parsed(
     }
 }
 
+/// Strip scratch-local review tokens from `annotate.preview` results and mark them display-only,
+/// because the disposable scratch session cannot hand a usable token to an outer `annotate.apply`.
+fn sanitize_batch_step_result(cmd: &str, value: &mut Value) {
+    if cmd == annotation::PREVIEW
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.remove("token");
+        obj.insert("display_only".into(), Value::Bool(true));
+    }
+}
+
 /// Placement can heal wiring on the addressed sheet. Compare authored objects
 /// across all sheets by stable ID, not intermediate writes or derived caches.
 fn preview_changes(tx: &super::Transaction) -> Option<Value> {
+    /// Count created, changed and deleted authored objects by matching `before` and `after` by ID.
     fn counts<'a, K: Ord, T: PartialEq + 'a>(before: impl Iterator<Item = (K, &'a T)>, after: impl Iterator<Item = (K, &'a T)>) -> Value {
         let mut old: std::collections::BTreeMap<_, _> = before.collect();
         let (mut created, mut changed) = (0_usize, 0_usize);
@@ -354,7 +393,7 @@ fn parse(params: &Value) -> Result<BatchRequest, BatchFailure> {
 /// declares one when the step omitted it, keeping any caller-supplied value untouched.
 fn prepare_step_args(cmd: &str, args: &Value, scratch_revision: Option<u64>) -> Value {
     let mut prepared = args.clone();
-    if COMMANDS.contains(&cmd)
+    if BATCH_COMMANDS.contains(&cmd)
         && command(cmd).is_some_and(|entry| entry.params.iter().any(|param| param.name == EXPECTED_REVISION.name))
         && let Some(map) = prepared.as_object_mut()
         && !map.contains_key(EXPECTED_REVISION.name)
@@ -365,6 +404,7 @@ fn prepare_step_args(cmd: &str, args: &Value, scratch_revision: Option<u64>) -> 
     prepared
 }
 
+/// Copy phase durations from the host's [`RunReport`] into `timings` when timing is enabled.
 fn record_report(timings: Option<&mut BatchTimings>, report: RunReport) {
     if let Some(t) = timings {
         t.begin = report.begin;
@@ -377,6 +417,7 @@ fn json_byte_len(value: &Value) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
+/// Return the number of UTF-8 bytes `ch` occupies inside a JSON string literal, including escapes.
 fn json_char_len(ch: char) -> usize {
     match ch {
         '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
@@ -404,6 +445,8 @@ fn truncate_json_str(text: &str, max_json_bytes: usize) -> String {
     text[..end].to_owned()
 }
 
+/// Format a successful step entry within [`MAX_STEP_RESULT_BYTES`] and `available_bytes`,
+/// substituting `{"truncated": true, "bytes": N}` when either bound would be exceeded.
 fn bounded_ok_entry(index: usize, cmd: &str, value: Value, available_bytes: usize) -> (Value, usize) {
     let raw_bytes = json_byte_len(&value);
     if raw_bytes <= MAX_STEP_RESULT_BYTES {
@@ -418,6 +461,8 @@ fn bounded_ok_entry(index: usize, cmd: &str, value: Value, available_bytes: usiz
     (truncated, truncated_bytes)
 }
 
+/// Format a step error within `max_bytes.min(MAX_STEP_RESULT_BYTES)`, replacing oversized
+/// `details` with a truncation marker and trimming `message` to fit the remaining budget.
 fn bound_step_error(code: ErrorCode, message: &str, details: &Value, max_bytes: usize) -> Value {
     let cap = max_bytes.min(MAX_STEP_RESULT_BYTES);
     let candidate = json!({"code": code.as_str(), "message": message, "details": details});
@@ -465,6 +510,8 @@ fn stale_failure(current: u64, steps: Vec<Value>) -> BatchFailure {
     BatchFailure { code: ErrorCode::StaleRevision, message: CommandError::StaleRevision { current }.to_string(), details }
 }
 
+/// Build the outer [`BatchFailure`] for a rolled-back step refusal, attaching `failed_step`,
+/// `committed: false`, optional live `current_revision` for stale failures, and all step entries.
 fn step_failed(index: usize, cmd: &str, code: ErrorCode, message: &str, live_revision: Option<u64>, steps: Vec<Value>) -> BatchFailure {
     let mut details = Map::new();
     details.insert("committed".into(), Value::Bool(false));
@@ -477,6 +524,7 @@ fn step_failed(index: usize, cmd: &str, code: ErrorCode, message: &str, live_rev
     BatchFailure { code, message: format!("batch step {index} (`{cmd}`) failed: {summary}"), details }
 }
 
+/// Map a transaction-begin [`HostError`] to an `unavailable` [`BatchFailure`] with a bounded message.
 fn from_begin_error(error: HostError) -> BatchFailure {
     let mut details = Map::new();
     details.insert("committed".into(), Value::Bool(false));
@@ -495,6 +543,8 @@ fn cancelled_failure(stopped_at: usize, steps: Vec<Value>) -> BatchFailure {
     BatchFailure { code: ErrorCode::Cancelled, message: "batch cancelled".into(), details }
 }
 
+/// Map a commit/adoption [`HostError`] (`StaleRevision`, `Cancelled`, or other) to a [`BatchFailure`],
+/// preserving the completed step list and reporting `committed: false`.
 fn from_commit_error(error: HostError, steps: Vec<Value>) -> BatchFailure {
     match error {
         HostError::StaleRevision { actual, .. } => {
@@ -511,6 +561,8 @@ fn from_commit_error(error: HostError, steps: Vec<Value>) -> BatchFailure {
     }
 }
 
+/// Map a non-command [`HostError`] from step execution to `(ErrorCode, message, details)`,
+/// distinguishing unknown commands from known commands excluded from [`BATCH_COMMANDS`].
 fn map_host_error(cmd: &str, error: HostError) -> (ErrorCode, String, Value) {
     match error {
         HostError::PermissionDenied { .. } => {

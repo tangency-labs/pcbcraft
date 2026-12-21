@@ -153,7 +153,7 @@ impl Backend for Workspace {
         self.headless.supports_execute_batch()
     }
 
-    fn execute_batch(&mut self, params: Value, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Value, Failure> {
+    fn execute_batch(&mut self, params: Value, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
         self.last_timing = None;
         self.headless.execute_batch(params, cancelled)
     }

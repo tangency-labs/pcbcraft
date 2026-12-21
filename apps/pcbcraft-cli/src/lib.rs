@@ -667,7 +667,7 @@ impl Backend for CliHeadless {
         self.inner.supports_execute_batch()
     }
 
-    fn execute_batch(&mut self, params: Value, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<Value, Failure> {
+    fn execute_batch(&mut self, params: Value, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
         self.inner.execute_batch(params, cancelled)
     }
 

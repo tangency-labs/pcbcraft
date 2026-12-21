@@ -88,6 +88,9 @@ impl PhaseTotals {
 pub struct PhaseDetails {
     /// Stdio frame read time after the first byte arrived.
     pub stdio_read_ns: u64,
+    /// Headless stdio reader-to-dispatch queue wait in cancellable transport.
+    #[serde(default)]
+    pub stdio_queue_wait_ns: u64,
     /// Stdio frame write and flush time.
     pub stdio_write_ns: u64,
     /// Live loopback TCP connect and socket setup time.
@@ -142,7 +145,12 @@ impl PhaseDetails {
                 .saturating_add(self.authenticate_ns)
                 .saturating_add(self.send_ns)
                 .saturating_add(self.receive_ns),
-            dispatch_ns: self.parse_ns.saturating_add(self.check_args_ns).saturating_add(self.ui_wait_ns).saturating_add(self.editor_dispatch_ns),
+            dispatch_ns: self
+                .stdio_queue_wait_ns
+                .saturating_add(self.parse_ns)
+                .saturating_add(self.check_args_ns)
+                .saturating_add(self.ui_wait_ns)
+                .saturating_add(self.editor_dispatch_ns),
             command_execution_ns: self
                 .execute_ns
                 .saturating_add(self.batch_begin_ns)
@@ -161,6 +169,7 @@ impl PhaseDetails {
     /// Accumulate another [`PhaseDetails`] into `self`.
     pub fn add_assign(&mut self, other: Self) {
         self.stdio_read_ns = self.stdio_read_ns.saturating_add(other.stdio_read_ns);
+        self.stdio_queue_wait_ns = self.stdio_queue_wait_ns.saturating_add(other.stdio_queue_wait_ns);
         self.stdio_write_ns = self.stdio_write_ns.saturating_add(other.stdio_write_ns);
         self.connect_ns = self.connect_ns.saturating_add(other.connect_ns);
         self.authenticate_ns = self.authenticate_ns.saturating_add(other.authenticate_ns);
@@ -196,6 +205,7 @@ impl PhaseDetails {
             *value = u64::try_from(scaled).unwrap_or(budget_ns);
         };
         scale(&mut self.stdio_read_ns);
+        scale(&mut self.stdio_queue_wait_ns);
         scale(&mut self.stdio_write_ns);
         scale(&mut self.connect_ns);
         scale(&mut self.authenticate_ns);
@@ -703,13 +713,14 @@ pub fn format_summary(summary: &Summary) -> String {
         let _ = writeln!(&mut out, "| `{name}` | {} | {} |", format_ms(ns), format_pct(ns, summary.total_ns));
     }
 
-    let detail_rows: [(&str, u64); 20] = [
+    let detail_rows: [(&str, u64); 21] = [
         ("transport.stdio_read", summary.details.stdio_read_ns),
         ("transport.stdio_write", summary.details.stdio_write_ns),
         ("transport.connect", summary.details.connect_ns),
         ("transport.authenticate", summary.details.authenticate_ns),
         ("transport.send", summary.details.send_ns),
         ("transport.receive", summary.details.receive_ns),
+        ("dispatch.stdio_queue_wait", summary.details.stdio_queue_wait_ns),
         ("dispatch.parse", summary.details.parse_ns),
         ("dispatch.check_args", summary.details.check_args_ns),
         ("dispatch.ui_wait", summary.details.ui_wait_ns),

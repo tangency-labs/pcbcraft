@@ -1121,21 +1121,31 @@ this release; live editor sessions do not list it and return `unavailable`).
   wire healing and net reconciliation during placement. A retained net that
   becomes retired or a pair flagged for review counts as changed, not deleted.
   `committed` is false; revision, Undo and Redo stay intact.
-- **Cancellation:** Send `notifications/cancelled` on CLI stdio with
-  `params.requestId` matching the call ID. Cancellation is cooperative: the
-  current command can finish, but cancellation observed before publication
-  discards the batch. The `cancelled` error's `details` includes `committed: false`,
-  `steps` with the completed results and `not_run` suffix, and `stopped_at`
-  (first unrun zero-based index, or the step count at the publication boundary).
-  If another frame arrives while all four input queue slots are full, the
-  reader cancels outstanding batches before waiting for space, since it cannot
-  read further cancellation notices while blocked. Send calls sequentially to
-  avoid this overload cancellation. Replies remain in request order.
+- **Cancellation:** Send a JSON-RPC 2.0 `notifications/cancelled` notification
+  (`"jsonrpc": "2.0"`, no `id`) on CLI stdio with `params.requestId` matching
+  the call ID. Cancellation is cooperative: the current command can finish, but
+  cancellation observed before publication discards the batch. The `cancelled`
+  error's `details` includes `committed: false`, `steps` with the completed
+  results and `not_run` suffix, and `stopped_at` (first unrun zero-based index,
+  or the step count at the publication boundary). If another frame arrives while
+  all four input queue slots are full, the reader cancels outstanding batches
+  before waiting for space, since it cannot read further cancellation notices
+  while blocked. Send calls sequentially to avoid this overload cancellation.
+  Replies remain in request order.
+- **Annotation previews and warnings:** `annotate.apply` is excluded from batch
+  execution because steps carry fixed arguments and scratch review tokens do not
+  cross sessions. `annotate.preview` runs as a display-only preview inside a
+  batch (`display_only: true`, with its scratch-local `token` omitted); run
+  `annotate.preview` and `annotate.apply` through ordinary `execute` to review
+  and apply annotation changes. When a batch newly pins a 3D model in Embed mode
+  whose bytes cannot be embedded, the reply carries the same `model_not_embedded`
+  `warnings` second text part and `structuredContent.warnings` as `execute`.
 - **Bounded result:** `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`.
   Each step's `result` (or `error`) is capped at 4 KiB (`4096` bytes) and the
   total batch reply payload at 256 KiB (`262144` bytes); oversized step results
   become `{"truncated": true, "bytes": N}`.
 - **Timing:** When `PCBCRAFT_MCP_TIMING` is set, the record adds
-  `batch_begin_ns`, `batch_steps_ns` and `batch_commit_ns` under `details` and
-  per-step `{index, command, ns, ok}` entries under `steps` without altering any
-  reply byte.
+  `batch_begin_ns`, `batch_steps_ns` and `batch_commit_ns` (and separate
+  `stdio_queue_wait_ns` for queued frames on the cancellable transport) under
+  `details`, plus per-step `{index, command, ns, ok}` entries under `steps`,
+  without altering any reply byte.

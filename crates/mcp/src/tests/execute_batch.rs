@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 use super::{body, call, rpc, server};
 use crate::{Backend, EXECUTE_BATCH, Failure, MAX_BATCH_STEPS, Server, tool_definitions};
 use pcbcraft_engine::{
-    ADD_DRAWING, PLACE_SYMBOL, SET_DRAWING, error_codes::ErrorCode, plugin_host::COMMANDS, schematic::sheet_inspect::INSPECT_SHEET,
+    ADD_DRAWING, PLACE_SYMBOL, SET_DRAWING, annotation,
+    error_codes::ErrorCode,
+    plugin_host::{BATCH_COMMANDS, COMMANDS},
+    schematic::sheet_inspect::INSPECT_SHEET,
 };
 
 struct NonBatchBackend;
@@ -79,7 +82,7 @@ fn cancellation_reaches_in_flight_mcp_request_by_id() {
         fn supports_execute_batch(&self) -> bool {
             true
         }
-        fn execute_batch(&mut self, _: Value, flag: Arc<AtomicBool>) -> Result<Value, Failure> {
+        fn execute_batch(&mut self, _: Value, flag: Arc<AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
             self.0.send(()).unwrap();
             let start = std::time::Instant::now();
             while !flag.load(Ordering::Acquire) {
@@ -89,6 +92,7 @@ fn cancellation_reaches_in_flight_mcp_request_by_id() {
             Err(Failure::new(ErrorCode::Cancelled, "cancelled"))
         }
     }
+    /// Delays reading `self.1` until the backend signals that the batch request has started.
     struct AfterStart(mpsc::Receiver<()>, Cursor<Vec<u8>>);
     impl Read for AfterStart {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -116,7 +120,7 @@ fn cancellation_reaches_in_flight_mcp_request_by_id() {
             tail.push_str(&format!("{cancel}\n"));
             let input = Cursor::new(format!("{request}\n")).chain(AfterStart(recv, Cursor::new(tail.into_bytes())));
             let mut out = Vec::new();
-            s.serve_cancellable(BufReader::new(input), &mut out).unwrap();
+            s.serve_cancellable(BufReader::new(input), &mut out, || {}).unwrap();
             let mut replies = serde_json::Deserializer::from_slice(&out).into_iter::<Value>();
             let reply = replies.next().unwrap().unwrap();
             assert_eq!(reply["result"]["structuredContent"]["error"]["code"], "cancelled");
@@ -195,8 +199,282 @@ fn json_rpc_batch_commits_two_edits_as_one_undo_step_and_rolls_back_on_refusal()
 #[test]
 fn raw_checked_commands_stay_disjoint_from_batch_allowlist() {
     for raw_only in [pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP, pcbcraft_engine::nets::intent::SET, ADD_DRAWING, SET_DRAWING] {
-        assert!(!COMMANDS.contains(&raw_only), "raw-checked command `{raw_only}` must not enter the batch allowlist without raw-key validation");
+        assert!(!COMMANDS.contains(&raw_only), "raw-checked command `{raw_only}` must not enter the plugin-host allowlist without raw-key checks");
+        assert!(!BATCH_COMMANDS.contains(&raw_only), "raw-checked command `{raw_only}` must not enter the batch allowlist without raw-key checks");
     }
+}
+
+/// A `notifications/cancelled` notice with `"jsonrpc": "1.0"` does not set the cancellation flag,
+/// so an in-flight batch still commits its staged edits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn non_jsonrpc_2_0_cancellation_is_ignored_and_batch_commits() {
+    use std::{
+        io::{BufReader, Cursor, Read},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    /// Wraps a real [`crate::Headless`] backend and waits for the reader to ingest the bad
+    /// cancellation notice before running the batch so any erroneous cancellation would be observed.
+    struct SyncBatchBackend {
+        inner: crate::Headless,
+        started: mpsc::Sender<()>,
+        read_done: mpsc::Receiver<()>,
+    }
+
+    impl Backend for SyncBatchBackend {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+            self.inner.call(method, params)
+        }
+        fn supports_execute_batch(&self) -> bool {
+            true
+        }
+        fn execute_batch(&mut self, params: Value, flag: Arc<AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+            self.started.send(()).unwrap();
+            self.read_done.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!flag.load(Ordering::Acquire), "jsonrpc 1.0 cancellation must not set flag");
+            self.inner.execute_batch(params, flag)
+        }
+    }
+
+    /// Feeds the second frame after the batch starts and signals once the reader drains to EOF.
+    struct SequencedTail {
+        wait_start: mpsc::Receiver<()>,
+        done: Option<mpsc::Sender<()>>,
+        body: Cursor<Vec<u8>>,
+    }
+
+    impl Read for SequencedTail {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.body.position() == 0 {
+                self.wait_start.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            let n = self.body.read(buf)?;
+            if n == 0
+                && let Some(done) = self.done.take()
+            {
+                let _ = done.send(());
+            }
+            Ok(n)
+        }
+    }
+
+    let mut init = pcbcraft_engine::Session::default();
+    init.apply("project.new", &json!({"name": "Original"})).unwrap();
+    let project = init.snapshot().unwrap();
+    let (start_tx, start_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut s = Server::new(Box::new(SyncBatchBackend { inner: crate::Headless::with_project(project), started: start_tx, read_done: done_rx }));
+    let batch_req = json!({
+        "jsonrpc": "2.0",
+        "id": "b1",
+        "method": "tools/call",
+        "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": "project.rename", "args": {"name": "Committed"}}]}}
+    });
+    let bad_cancel = json!({"jsonrpc": "1.0", "method": "notifications/cancelled", "params": {"requestId": "b1"}});
+    let inspect = json!({"jsonrpc": "2.0", "id": "b2", "method": "tools/call", "params": {"name": "inspect_project", "arguments": {}}});
+    let tail = format!("{bad_cancel}\n{inspect}\n");
+    let tail_reader = SequencedTail { wait_start: start_rx, done: Some(done_tx), body: Cursor::new(tail.into_bytes()) };
+    let input = Cursor::new(format!("{batch_req}\n")).chain(tail_reader);
+    let mut out = Vec::new();
+    s.serve_cancellable(BufReader::new(input), &mut out, || {}).unwrap();
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter::<Value>().map(Result::unwrap).collect();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_ne!(replies[0]["result"]["isError"], true, "{}", replies[0]);
+    assert_eq!(body(&replies[0]["result"])["committed"], true, "{}", replies[0]);
+    assert_eq!(body(&replies[1]["result"])["project"]["name"], "Committed", "{}", replies[1]);
+}
+
+/// Pipelined frames queued while an earlier batch executes record their queue wait under
+/// `stdio_queue_wait_ns` rather than inflating `stdio_read_ns`, while keeping arrival-to-reply `total_ns`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pipelined_frame_timing_separates_queue_wait_from_stdio_read() {
+    use std::{
+        io::{BufReader, Cursor},
+        sync::Arc,
+        time::Duration,
+    };
+
+    /// Sleeps briefly during `execute_batch` so a pipelined `ping` sits in the reader queue.
+    struct SlowBatchBackend;
+    impl Backend for SlowBatchBackend {
+        fn describe(&self) -> String {
+            "slow batch".into()
+        }
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, Failure> {
+            Ok(json!({}))
+        }
+        fn supports_execute_batch(&self) -> bool {
+            true
+        }
+        fn execute_batch(&mut self, _: Value, _: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+            std::thread::sleep(Duration::from_millis(35));
+            Ok((json!({"revision": 1, "committed": false, "steps": []}), Vec::new()))
+        }
+    }
+
+    let (sink, captured) = crate::TimingSink::memory();
+    let mut s = Server::new(Box::new(SlowBatchBackend)).with_timing(sink);
+    let req1 = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": EXECUTE_BATCH, "arguments": {"steps": [{"command": INSPECT_SHEET}]}}
+    });
+    let req2 = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    let input = format!("{req1}\n{req2}\n");
+    let mut out = Vec::new();
+    s.serve_cancellable(BufReader::new(Cursor::new(input)), &mut out, || {}).unwrap();
+
+    let records = captured.lock().unwrap().clone();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let ping = &records[1];
+    assert_eq!(ping.method, "ping");
+    assert_eq!(ping.clamped_ns, 0, "phases overlapped: {ping:?}");
+    assert!(ping.phases.sum() <= ping.total_ns, "{ping:?}");
+    assert!(ping.details.stdio_queue_wait_ns >= 15_000_000, "expected queue wait on pipelined ping: {ping:?}");
+    assert!(ping.details.stdio_read_ns < ping.details.stdio_queue_wait_ns, "queue wait leaked into stdio_read_ns: {ping:?}");
+    assert!(ping.total_ns >= ping.details.stdio_queue_wait_ns, "end-to-end total lost arrival time: {ping:?}");
+}
+
+/// On an output write error, `serve_cancellable` invokes `on_shutdown` to unblock the pending
+/// input read and joins the reader thread so its owned input is dropped before returning.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn serve_cancellable_stops_and_joins_reader_on_output_error() {
+    use std::{
+        io::{self, BufReader, Read, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+    };
+
+    /// Interruptible channel-backed reader that flips `dropped` when dropped on reader exit.
+    struct ChannelReader {
+        recv: mpsc::Receiver<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for ChannelReader {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.buf.len() {
+                match self.recv.recv() {
+                    Ok(chunk) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    /// Output writer that fails with `BrokenPipe` on every write.
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "client closed stdout"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let ping = format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}));
+    tx.send(ping.into_bytes()).unwrap();
+    let reader = ChannelReader { recv: rx, buf: Vec::new(), pos: 0, dropped: Arc::clone(&dropped) };
+    let mut s = server();
+    let err = s.serve_cancellable(BufReader::new(reader), FailingWriter, move || drop(tx)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(dropped.load(Ordering::Acquire), "reader thread must be stopped and joined before serve_cancellable returns");
+}
+
+/// `engine.execute_batch` forwards publication warnings (such as `model_not_embedded`) in the
+/// same second text part and `structuredContent.warnings` envelope as `execute`.
+#[test]
+fn batch_forwards_model_not_embedded_warnings_in_mcp_envelope() {
+    struct WarnedBatchBackend(Vec<Value>);
+    impl Backend for WarnedBatchBackend {
+        fn describe(&self) -> String {
+            "warned batch".into()
+        }
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, Failure> {
+            Ok(json!({}))
+        }
+        fn supports_execute_batch(&self) -> bool {
+            true
+        }
+        fn execute_batch(&mut self, _: Value, _: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+            let reply = json!({
+                "revision": 2,
+                "committed": true,
+                "steps": [{"index": 0, "command": PLACE_SYMBOL, "ok": true, "result": {"revision": 2}}]
+            });
+            Ok((reply, self.0.clone()))
+        }
+    }
+
+    let warning = json!({
+        "code": "model_not_embedded",
+        "model": {"library": "parts-demo", "id": "resistor-body", "revision": 1},
+        "reason": "redistribution: not_allowed",
+        "message": "parts-demo/resistor-body@1 stays in Embed without its bytes (redistribution: not_allowed)."
+    });
+    let mut s = Server::new(Box::new(WarnedBatchBackend(vec![warning.clone()])));
+    let reply = call(&mut s, EXECUTE_BATCH, json!({"steps": [{"command": PLACE_SYMBOL}]}));
+    assert_ne!(reply["isError"], true, "{reply}");
+    let content = reply["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{reply}");
+    let first: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    let second: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(first["committed"], true);
+    assert_eq!(second, json!({"warnings": [warning.clone()]}));
+    assert_eq!(reply["structuredContent"]["result"], first);
+    assert_eq!(reply["structuredContent"]["warnings"], json!([warning]));
+}
+
+/// Through MCP `tools/call`, `annotate.preview` is marked display-only with no approval token,
+/// and `annotate.apply` is refused as not allowed in a batch.
+#[test]
+fn mcp_batch_marks_annotate_preview_display_only_and_refuses_annotate_apply() {
+    let mut s = server();
+    let _ = call(&mut s, "execute", json!({"command": "project.new", "params": {"name": "Annot"}}));
+    let preview = body(&call(&mut s, EXECUTE_BATCH, json!({"steps": [{"command": annotation::PREVIEW}]})));
+    assert_eq!(preview["committed"], false);
+    assert_eq!(preview["steps"][0]["ok"], true);
+    assert_eq!(preview["steps"][0]["result"]["display_only"], true, "{preview}");
+    assert!(preview["steps"][0]["result"].get("token").is_none(), "{preview}");
+
+    let apply = call(&mut s, EXECUTE_BATCH, json!({"steps": [{"command": annotation::APPLY, "args": {"token": "dead"}}]}));
+    assert_eq!(apply["isError"], true, "{apply}");
+    assert_eq!(apply["structuredContent"]["error"]["code"], "unavailable");
+    assert_eq!(apply["structuredContent"]["error"]["details"]["failed_step"], 0);
+    assert_eq!(apply["structuredContent"]["error"]["details"]["steps"][0]["error"]["details"]["reason"], "not_allowed_in_batch");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

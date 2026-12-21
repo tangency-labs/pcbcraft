@@ -96,8 +96,7 @@ fn cli_mcp_timing_env_and_timing_summary_subcommand() {
     assert!(!summary_text.contains("Clamped"), "{summary_text}");
 }
 
-/// Headless `pcbcraft-cli mcp` lists `engine.execute_batch`, commits two edits as one Undo step,
-/// and records disjoint batch phases without changing stdout.
+/// Recursively copy `src` into `dst`, creating missing directories and panicking on I/O errors.
 fn copy_dir_all(src: &Path, dst: &Path) {
     std::fs::create_dir_all(dst).unwrap();
     for entry in std::fs::read_dir(src).unwrap() {
@@ -111,6 +110,8 @@ fn copy_dir_all(src: &Path, dst: &Path) {
     }
 }
 
+/// Headless `pcbcraft-cli mcp` lists `engine.execute_batch`, commits two edits as one Undo step,
+/// and records disjoint batch phases without changing stdout.
 #[test]
 fn cli_mcp_execute_batch_lists_tool_and_commits_one_undo_step() {
     let dir = tempfile::tempdir().unwrap();

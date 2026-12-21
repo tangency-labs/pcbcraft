@@ -1010,8 +1010,9 @@ Each completed call appends one JSON object with:
   `deferred_queue_wait_ns` and `deferred_run_ns` values for deferred background
   jobs (`pcb.check_design`, prepared copper edits, footprint revisions, pair
   edits, `schematic.complete_packages` and `ui.screenshot`), plus
-  `batch_begin_ns`, `batch_steps_ns` and `batch_commit_ns` (and per-step
-  `steps` entries) for `engine.execute_batch`.
+  `batch_begin_ns`, `batch_steps_ns`, `batch_commit_ns` and
+  `stdio_queue_wait_ns` (plus per-step `steps` entries) for
+  `engine.execute_batch`.
 - `clamped_ns`: nanoseconds by which the measured sub-phases exceeded
   `total_ns` and were scaled down to fit. Phases are disjoint, so this is 0
   unless two of them overlapped; `timing-summary` reports any such calls.
@@ -1036,8 +1037,11 @@ through the shared plugin-host transaction adapter (`SessionHost`): edits adopt
 as one **Undo** / **Redo** step, a reads-only batch adds no history
 (`committed: false`), and the first refused step rolls back the entire batch and
 marks later steps `not_run`. Set `dry_run: true` to preview net changes by kind
-without publication. CLI stdio accepts `notifications/cancelled` for the request
+without publication. CLI stdio accepts JSON-RPC 2.0 `notifications/cancelled` for the request
 ID between commands and before publication, returning the stop index and steps.
+`annotate.preview` inside a batch is display-only (no approval token) and
+`annotate.apply` is excluded; any `model_not_embedded` publication warnings are
+carried in `warnings` just as in `execute`.
 Per-step results are bounded to 4 KiB and the total
 batch reply payload to 256 KiB. See
 [Ordered batches in Headless MCP](automation/headless-mcp.md#ordered-batches).

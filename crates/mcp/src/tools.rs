@@ -152,7 +152,7 @@ pub(crate) fn batch_tool_definition() -> Value {
     tool(
         EXECUTE_BATCH,
         "Run a command batch",
-        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). Set dry_run to preview net changes by kind without committing. MCP cancellation rolls back and reports stopped_at. Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`; each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`).",
+        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). `annotate.preview` is display-only (`display_only: true`, no approval token) and `annotate.apply` is excluded; run both via `execute` to apply annotation changes. Set dry_run to preview net changes by kind without committing. MCP cancellation rolls back and reports stopped_at. Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}` (plus `warnings` in a second text part and `structuredContent.warnings` when models cannot be embedded); each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`).",
         json!({
             "expected_revision": {"type": "integer", "minimum": 0},
             "dry_run": {"type": "boolean", "default": false},
@@ -410,6 +410,21 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
     json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
 }
 
+/// Format a successful tool result as MCP text content. When `warnings` is non-empty,
+/// append `{"warnings": [...]}` as a second text part and return
+/// `{"result": ..., "warnings": [...]}` as `structuredContent` (#860).
+fn text_with_warnings(result: &Value, warnings: Vec<Value>) -> Value {
+    if warnings.is_empty() {
+        return text(result);
+    }
+    let metadata = json!({"warnings": warnings});
+    let structured = json!({"result": result, "warnings": metadata["warnings"]});
+    json!({
+        "content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}],
+        "structuredContent": structured,
+    })
+}
+
 /// Run `execute` on the backend. A screenshot or headless board or sheet picture becomes image content.
 /// Otherwise the first text part is the command's result. A warned success appends
 /// `{"warnings": [...]}` as a second text part and returns `{"result": ..., "warnings": [...]}`
@@ -426,12 +441,7 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
     let executed = on_backend(backend, recorder, |backend| backend.execute(request));
     measure(recorder, serialize_slot, || match executed {
         Ok((result, warnings)) if picture => screenshot(result, warnings),
-        Ok((result, warnings)) if warnings.is_empty() => text(&result),
-        Ok((result, warnings)) => {
-            let metadata = json!({"warnings": warnings});
-            let structured = json!({"result": result, "warnings": metadata["warnings"]});
-            json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": structured})
-        }
+        Ok((result, warnings)) => text_with_warnings(&result, warnings),
         Err(error) => failure(&error),
     })
 }
@@ -590,6 +600,9 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, recorder: 
     call_tool_with_cancel(backend, name, args, recorder, None)
 }
 
+/// Dispatch a tool whose arguments have already passed [`check_arguments`], forwarding an
+/// optional request-scoped cancellation flag to `engine.execute_batch` (defaulting to an
+/// uncancelled flag when `None`). Unknown tool names return an `invalid_request` tool failure.
 pub(crate) fn call_tool_with_cancel(
     backend: &mut dyn Backend,
     name: &str,
@@ -606,7 +619,7 @@ pub(crate) fn call_tool_with_cancel(
         EXECUTE_BATCH => {
             let result = on_backend(backend, recorder, |backend| backend.execute_batch(args.clone(), cancelled.unwrap_or_default()));
             measure(recorder, serialize_slot, || match result {
-                Ok(value) => text(&value),
+                Ok((value, warnings)) => text_with_warnings(&value, warnings),
                 Err(error) => failure(&error),
             })
         }

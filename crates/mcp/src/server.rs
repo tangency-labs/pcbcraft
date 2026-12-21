@@ -343,6 +343,7 @@ impl Server {
         Ok(())
     }
 
+    /// Decode and dispatch one framed request without timing, writing any JSON-RPC reply to `output`.
     fn dispatch_frame(&mut self, frame: Frame, mut output: impl Write) -> std::io::Result<()> {
         let reply = match frame {
             Frame::Oversized => Some(error(Value::Null, INVALID_REQUEST, "request too large").to_string()),
@@ -361,7 +362,7 @@ impl Server {
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.timing.is_some() {
-            return self.handle_line_timed(line, CallStart::now(), 0, None).ok().flatten();
+            return self.handle_line_timed(line, CallStart::now(), 0, 0, None).ok().flatten();
         }
         self.handle_line_untimed(line)
     }
@@ -455,6 +456,7 @@ impl Server {
         })
     }
 
+    /// Bind the request-scoped cancellation flag registered for `id`, if this frame tracked one.
     fn select_flag(&mut self, id: &Value) {
         self.current_flag = self.batch_flags.iter().find(|(request, _)| request == id).map(|(_, flag)| flag.clone());
     }
@@ -519,14 +521,24 @@ impl Server {
     fn serve_timed(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
         while let Some(timed) = read_frame_timed(&mut input, MAX_LINE)? {
             let started = CallStart { instant: timed.started_at, wall: timed.started_wall };
-            self.dispatch_timed_frame(timed.frame, started, timed.payload_bytes, &mut output)?;
+            let stdio_read_ns = duration_ns(Instant::now().saturating_duration_since(started.instant));
+            self.dispatch_timed_frame(timed.frame, started, stdio_read_ns, 0, timed.payload_bytes, &mut output)?;
         }
         Ok(())
     }
 
+    /// Dispatch one timed stdio frame using the read duration captured when the frame finished
+    /// reading and any separate reader-to-dispatch queue wait, keeping `started` for end-to-end timing.
     #[cfg(not(target_arch = "wasm32"))]
-    fn dispatch_timed_frame(&mut self, frame: Frame, started: CallStart, payload_bytes: usize, mut output: impl Write) -> std::io::Result<()> {
-        let stdio_read_ns = duration_ns(Instant::now().saturating_duration_since(started.instant));
+    fn dispatch_timed_frame(
+        &mut self,
+        frame: Frame,
+        started: CallStart,
+        stdio_read_ns: u64,
+        stdio_queue_wait_ns: u64,
+        payload_bytes: usize,
+        mut output: impl Write,
+    ) -> std::io::Result<()> {
         match frame {
             Frame::Oversized => {
                 let serialize_start = Instant::now();
@@ -537,7 +549,7 @@ impl Server {
                 let stdio_write_ns = elapsed_ns(write_start);
                 let total_ns = elapsed_ns(started.instant);
                 if let Some(sink) = &self.timing {
-                    let details = PhaseDetails { stdio_read_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
+                    let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
                     sink.record(&CallRecord::new(
                         "<oversized>".to_owned(),
                         None,
@@ -554,7 +566,7 @@ impl Server {
             }
             Frame::Message(line) => match String::from_utf8(line) {
                 Ok(line) => {
-                    let _ = self.handle_line_timed(&line, started, stdio_read_ns, Some(&mut output))?;
+                    let _ = self.handle_line_timed(&line, started, stdio_read_ns, stdio_queue_wait_ns, Some(&mut output))?;
                 }
                 Err(_) => {
                     let serialize_start = Instant::now();
@@ -565,7 +577,7 @@ impl Server {
                     let stdio_write_ns = elapsed_ns(write_start);
                     let total_ns = elapsed_ns(started.instant);
                     if let Some(sink) = &self.timing {
-                        let details = PhaseDetails { stdio_read_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
+                        let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
                         sink.record(&CallRecord::new(
                             "<invalid_utf8>".to_owned(),
                             None,
@@ -593,6 +605,7 @@ impl Server {
         line: &str,
         started_at: CallStart,
         stdio_read_ns: u64,
+        stdio_queue_wait_ns: u64,
         output: Option<&mut dyn Write>,
     ) -> std::io::Result<Option<String>> {
         let request_bytes = line.len();
@@ -626,7 +639,7 @@ impl Server {
         };
 
         if line.len() > MAX_LINE {
-            let details = PhaseDetails { stdio_read_ns, ..PhaseDetails::default() };
+            let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, ..PhaseDetails::default() };
             return finish_single(
                 error(Value::Null, INVALID_REQUEST, "request too large"),
                 "<oversized>".to_owned(),
@@ -648,7 +661,7 @@ impl Server {
         let parse_ns = elapsed_ns(parse_start);
         match parsed {
             Ok(Value::Array(batch)) if batch.is_empty() => {
-                let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, parse_ns, ..PhaseDetails::default() };
                 finish_single(
                     error(Value::Null, INVALID_REQUEST, "empty batch"),
                     "<batch>".to_owned(),
@@ -661,7 +674,7 @@ impl Server {
                 )
             }
             Ok(Value::Array(batch)) if batch.len() > MAX_BATCH => {
-                let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, parse_ns, ..PhaseDetails::default() };
                 finish_single(
                     error(Value::Null, INVALID_REQUEST, "batch too large"),
                     "<batch>".to_owned(),
@@ -686,6 +699,7 @@ impl Server {
                         Err(e) => {
                             let details = PhaseDetails {
                                 stdio_read_ns,
+                                stdio_queue_wait_ns,
                                 parse_ns: parse_ns.saturating_add(elapsed_ns(raw_parse_start)),
                                 ..PhaseDetails::default()
                             };
@@ -769,12 +783,14 @@ impl Server {
                             // starts with the frame.
                             entry.started = started_at;
                             entry.details.stdio_read_ns = entry.details.stdio_read_ns.saturating_add(stdio_read_ns);
+                            entry.details.stdio_queue_wait_ns = entry.details.stdio_queue_wait_ns.saturating_add(stdio_queue_wait_ns);
                             entry.details.parse_ns = entry.details.parse_ns.saturating_add(frame_parse_ns);
                             entry.details.serialize_ns = entry.details.serialize_ns.saturating_add(serialize_ns);
                             entry.details.stdio_write_ns = entry.details.stdio_write_ns.saturating_add(stdio_write_ns);
                             entry.total_ns = entry
                                 .total_ns
                                 .saturating_add(stdio_read_ns)
+                                .saturating_add(stdio_queue_wait_ns)
                                 .saturating_add(frame_parse_ns)
                                 .saturating_add(serialize_ns)
                                 .saturating_add(stdio_write_ns);
@@ -804,7 +820,7 @@ impl Server {
             }
             Ok(msg) => {
                 let (method, tool, command) = call_labels(&msg);
-                let mut details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                let mut details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, parse_ns, ..PhaseDetails::default() };
                 let raw_start = Instant::now();
                 let raw_error = raw_duplicate_error(&msg, trimmed);
                 details.parse_ns = details.parse_ns.saturating_add(elapsed_ns(raw_start));
@@ -816,7 +832,7 @@ impl Server {
                 }
             }
             Err(e) => {
-                let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, parse_ns, ..PhaseDetails::default() };
                 finish_single(
                     error(Value::Null, PARSE_ERROR, format!("parse error: {e}")),
                     "<parse_error>".to_owned(),

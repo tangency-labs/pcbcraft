@@ -211,8 +211,9 @@ pub trait Backend {
     fn supports_execute_batch(&self) -> bool {
         false
     }
-    /// Run an ordered list of allowlisted commands as one transaction (`engine.execute_batch`).
-    fn execute_batch(&mut self, _params: Value, _cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<Value, Failure> {
+    /// Run an ordered list of allowlisted commands as one transaction (`engine.execute_batch`),
+    /// returning the batch outcome alongside any publication warnings (such as `model_not_embedded`).
+    fn execute_batch(&mut self, _params: Value, _cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
         Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) run only in headless sessions in this release"))
     }
     /// Enable or disable per-phase backend timing. Off by default.
@@ -840,14 +841,17 @@ impl Backend for Headless {
         cfg!(not(target_arch = "wasm32"))
     }
 
-    fn execute_batch(&mut self, params: Value, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<Value, Failure> {
+    fn execute_batch(&mut self, params: Value, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
         self.last_timing = None;
         self.last_step_timings.clear();
         #[cfg(not(target_arch = "wasm32"))]
         {
             use pcbcraft_engine::plugin_host::{self, BatchFailure, BatchOutcome, BatchTimings};
             let map_result = |res: Result<BatchOutcome, BatchFailure>| match res {
-                Ok(outcome) => Ok(outcome.to_json()),
+                Ok(outcome) => {
+                    let body = outcome.to_json();
+                    Ok((body, outcome.warnings))
+                }
                 Err(err) => Err(Failure::new(err.code, err.message).with_details(err.details)),
             };
             if self.timing_enabled {

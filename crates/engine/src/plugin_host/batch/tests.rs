@@ -128,10 +128,15 @@ fn preview_matches_real_steps_and_discards_changes_and_tokens() {
             "pair":{"created":0,"changed":0,"deleted":0}
         })
     );
-    let token = execute_batch(&mut session, &json!({"dry_run":true,"steps":[{"command":crate::annotation::PREVIEW}]})).unwrap();
-    assert!(token.steps[0]["result"]["token"].is_string());
-    assert!(session.annotation_preview.is_none());
-    before.assert_unchanged(&session);
+    for dry_run in [true, false] {
+        let preview_step = execute_batch(&mut session, &json!({"dry_run": dry_run, "steps": [{"command": crate::annotation::PREVIEW}]})).unwrap();
+        let result = &preview_step.steps[0]["result"];
+        assert!(result.get("token").is_none(), "batch annotate.preview must not expose a dead scratch token: {result}");
+        assert_eq!(result["display_only"], true, "{result}");
+        assert!(result["annotation_preview"].is_object(), "{result}");
+        assert!(session.annotation_preview.is_none());
+        before.assert_unchanged(&session);
+    }
     params["dry_run"] = json!(false);
     let applied = execute_batch(&mut session, &params).unwrap();
     assert_eq!(preview.steps, applied.steps);
@@ -720,4 +725,46 @@ fn batch_failure_replies_stay_within_reply_byte_cap() {
         let bytes = json_byte_len(&bounded);
         assert!(bytes <= cap, "bound_step_error exceeded cap {cap}: {bytes} bytes");
     }
+}
+
+#[test]
+fn annotate_apply_is_excluded_from_batches_and_preserves_live_tokens() {
+    for cmd in BATCH_COMMANDS {
+        assert!(super::super::COMMANDS.contains(cmd), "`{cmd}` must remain inside the plugin-host allowlist");
+    }
+    assert!(!BATCH_COMMANDS.contains(&crate::annotation::APPLY));
+
+    let mut session = open_session();
+    let rev = session.revision();
+    session.execute(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let live_preview = session.execute(crate::annotation::PREVIEW, &json!({})).unwrap();
+    let live_token = live_preview["token"].clone();
+    assert!(live_token.is_string());
+    let before = SnapshotState::capture(&session);
+
+    // Step 1 (`annotate.apply`) is refused as not allowed in a batch, rolling back step 0
+    // and marking step 2 `not_run` without touching the live session or its review token.
+    let err = execute_batch(
+        &mut session,
+        &json!({
+            "steps": [
+                {"command": "project.rename", "args": {"name": "RolledBack"}},
+                {"command": crate::annotation::APPLY, "args": {"token": live_token}},
+                {"command": INSPECT_SHEET}
+            ]
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.details["committed"], false);
+    assert_eq!(err.details["failed_step"], 1);
+    assert_eq!(err.details["steps"][0]["ok"], true);
+    assert_eq!(err.details["steps"][1]["ok"], false);
+    assert_eq!(err.details["steps"][1]["error"]["code"], "unavailable");
+    assert_eq!(err.details["steps"][1]["error"]["details"]["reason"], "not_allowed_in_batch");
+    assert_eq!(err.details["steps"][2]["not_run"], true);
+    before.assert_unchanged(&session);
+
+    // The live session's own annotation token remains intact and usable through ordinary execute.
+    session.execute(crate::annotation::APPLY, &json!({"token": live_token})).unwrap();
 }
