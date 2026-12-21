@@ -2183,3 +2183,97 @@ fn resumed_route_from_connected_curve_keeps_net_identity_and_override() {
         assert_eq!(view.arc_tracks().len(), 1, "the published connected arc must survive");
     }
 }
+
+/// Interactive Free Highlight drags propagate effective automatic, per-net, and modifier cleanup
+/// intent alongside `allow_copper_collisions` while keeping the engine loop-cleanup planner
+/// disabled: existing copper stays intact, no removal preview is shown, and the skipped-cleanup
+/// notice appears after placement if and only if cleanup was requested.
+#[test]
+fn free_drag_reports_skipped_cleanup_only_when_requested_and_preserves_copper() {
+    use crate::board_tracks::DragPolicy;
+
+    let TwoNetBoard { mut h, a: (a1, a2), nets: (net_a, _), .. } = two_net_board();
+    let board_target = h.state().views.active.board.target.unwrap();
+    let top = layer_named(&h, "Top");
+    let upper_y = a1.y_nm + 5_080_000;
+    let lower_y = a1.y_nm - 3_810_000;
+    let drag_x = a2.x_nm - 2_540_000;
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": 250_000,
+            "points": [a1, p(a1.x_nm, upper_y), p(a2.x_nm, upper_y), a2],
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let upper_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
+    assert_eq!(upper_ids.len(), 3);
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": 250_000,
+            "points": [a1, p(a1.x_nm, lower_y), p(drag_x, lower_y), p(drag_x, a2.y_nm)],
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+
+    let drag_mid = p(drag_x, (lower_y + a2.y_nm) / 2);
+    let target_mid = p(a2.x_nm, (lower_y + a2.y_nm) / 2);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let expected_notice = "Loop cleanup skipped: free Highlight drag allows copper collisions";
+
+    let cases = [
+        ("auto on", true, false, NetLoopOverride::Default, Modifiers::NONE, true),
+        ("auto off", false, false, NetLoopOverride::Default, Modifiers::NONE, false),
+        ("per-net allow loops", true, false, NetLoopOverride::AllowLoops, Modifiers::NONE, false),
+        ("per-net force remove", false, false, NetLoopOverride::RemoveLoops, Modifiers::NONE, true),
+        ("modifier held", false, true, NetLoopOverride::Default, Modifiers::ALT | Modifiers::SHIFT, true),
+        ("modifier not held", false, true, NetLoopOverride::Default, Modifiers::NONE, false),
+    ];
+
+    for (label, auto_remove_loops, modifier_loop_removal, net_override, drop_modifiers, expect_notice) in cases {
+        h.state_mut().views.active.board.tracks.drag_policy = DragPolicy::Free;
+        h.state_mut().preferences.routing.auto_remove_loops = auto_remove_loops;
+        h.state_mut().preferences.routing.modifier_loop_removal = modifier_loop_removal;
+        h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, net_override).unwrap();
+        h.state_mut().loop_notice = None;
+        h.run();
+
+        let rev0 = h.state().session.revision();
+        h.hover_at(at(&h, drag_mid));
+        h.run();
+        h.key_press(Key::D);
+        h.run_steps(6);
+        assert!(h.state().views.active.board.tracks.dragging(), "{label}: D starts free drag");
+
+        h.hover_at(at(&h, target_mid));
+        h.run_steps(40);
+        assert!(h.state().views.active.board.tracks.loop_removal_preview_for_test().is_none(), "{label}: free drag must never preview loop removals");
+        assert!(h.state().loop_notice.is_none(), "{label}: skip notice must not appear before placement");
+
+        cold_click(&mut h, target_mid, drop_modifiers);
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        super::board_tracks::settle_copper_release(&mut h, rev0);
+
+        assert_eq!(h.state().message, None, "{label}: unexpected error");
+        assert_eq!(h.state().session.revision(), rev0 + 1, "{label}: free drag should commit in 1 revision");
+        let after_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
+        for id in &upper_ids {
+            assert!(after_ids.contains(id), "{label}: free drag must preserve existing upper detour track {id}");
+        }
+        assert_eq!(h.state().loop_notice.as_deref(), expect_notice.then_some(expected_notice), "{label}: unexpected loop_notice");
+
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "{label}: undo must restore board");
+    }
+}

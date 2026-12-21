@@ -2147,7 +2147,7 @@ impl CopperEditJob {
                             || candidate.has_dimensional_net_classes()
                             || vias.iter().any(|v| v.net_assignment.is_some())
                             || has_placed_net_ties(candidate));
-                    let needs_loop_islands = loop_flags(self.command, &self.params).0 && self.loop_removal.is_none();
+                    let needs_loop_islands = self.needs_loop_removal();
                     if needs_class_islands {
                         let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
                         let ties = direct_pad_ties(candidate, self.context.source.target);
@@ -2451,7 +2451,7 @@ impl CopperEditJob {
                     self.work = 0;
                     return Ok(false);
                 }
-                if loop_flags(self.command, &self.params).0 && self.loop_removal.is_none() && self.start_loop_removal() {
+                if self.needs_loop_removal() && self.start_loop_removal() {
                     self.phase = PHASE_LOOP_REMOVAL;
                     self.work = 0;
                     return Ok(false);

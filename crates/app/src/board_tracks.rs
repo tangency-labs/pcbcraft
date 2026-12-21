@@ -2857,7 +2857,7 @@ pub(super) fn interact(
             return out;
         }
         let drop_requested = !segment.placing && (released || !segment.held && response.clicked_by(primary));
-        if !segment.placing && !segment.free {
+        if !segment.placing {
             let held = routing.remove_loops_modifier.matches(click_modifiers);
             let net_override = segment.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
             segment.drop_cleanup = effective_loop_removal(routing, net_override, held);
