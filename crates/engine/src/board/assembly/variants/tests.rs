@@ -925,6 +925,53 @@ mod substitution {
         assert!(error.contains("Missing pinned instance manufacturer."), "{error}");
     }
 
+    /// Removing the last matching pin makes a saved override stale for netlist export, but
+    /// `rename_channels` keeps working independently of part resolution and preserves the override
+    /// until the caller resets it.
+    #[test]
+    fn channel_rename_succeeds_with_stale_override_until_reset() {
+        use crate::instances::{ChannelLabel, ChannelNaming, DesignatorScheme, InstanceOverrides};
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let pin = s.project().unwrap().symbols().next().unwrap().terminals()[0];
+        let at = s.project().unwrap().terminal_position(pin).unwrap();
+        apply(&mut s, crate::net_labels::ADD, json!({"name":"SIGNAL","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        let p = s.project().unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+        let [first, second] = &records.component_instances[..] else { panic!() };
+        let definition = first.definition;
+        let pinned = p.components().next().unwrap().part.as_ref();
+        let mut stale_choice = InstanceOverrides::default();
+        stale_choice.set_part(pinned);
+        let edited = p.with_instance_overrides(&records, second.circuit_use, definition, stale_choice.clone()).unwrap();
+
+        apply(&mut s, crate::part_instances::SET_PART, json!({"component":component,"manufacturer":null}));
+        let p = s.project().unwrap();
+        let error = p.instance_netlist(&edited).unwrap_err();
+        assert!(error.contains("Missing pinned instance manufacturer."), "{error}");
+
+        let naming = ChannelNaming { designators: DesignatorScheme::Suffix, label: ChannelLabel::Alpha, separator: "_".into() };
+        let renamed = p.rename_channels(&edited, Some(naming)).unwrap();
+        assert_eq!(renamed.designators.len(), 1);
+        assert_eq!(renamed.designators[0].id, second.id);
+        assert_eq!(renamed.designators[0].from, "R2");
+        assert_eq!(renamed.designators[0].to, "R1_B");
+        assert_eq!(renamed.nets.len(), 1);
+        assert_eq!(renamed.nets[0].from, "SIGNAL");
+        assert_eq!(renamed.nets[0].to, "SIGNAL_B");
+        let renamed_row =
+            renamed.records.component_instances.iter().find(|row| row.circuit_use == second.circuit_use && row.definition == definition).unwrap();
+        assert_eq!(renamed_row.overrides, stale_choice);
+
+        let error = p.instance_netlist(&renamed.records).unwrap_err();
+        assert!(error.contains("Missing pinned instance manufacturer."), "{error}");
+
+        let recovered = p.with_instance_overrides(&renamed.records, second.circuit_use, definition, InstanceOverrides::default()).unwrap();
+        let netlist = p.instance_netlist(&recovered).unwrap();
+        assert_eq!(netlist.components.iter().map(|c| c.reference.as_str()).collect::<Vec<_>>(), ["R1", "R1_B"]);
+        assert_eq!(netlist.nets.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["SIGNAL", "SIGNAL_B"]);
+        assert_eq!(netlist.components[1].value, p.components().next().unwrap().value());
+    }
+
     /// The exact pinned request for a part of the demo library, with an optional MPN record.
     fn request(s: &Session, id: &str, manufacturer: Option<&str>) -> Value {
         let reference = Reference { library: "parts-demo".into(), id: id.into(), revision: 1 };

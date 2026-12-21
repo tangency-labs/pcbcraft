@@ -167,8 +167,9 @@ impl Project {
     /// Preview naming an existing expansion with another scheme, or with none. Uses,
     /// occurrences, part IDs and the channel order stay; only the designators and ordinals of
     /// parts in channels 2 and later and the names of local net copies are re-rendered, with the
-    /// same collision refusals as [`Project::repeat_sheet_named`]. Nothing is applied: the
-    /// caller adopts the returned records or discards them.
+    /// same collision refusals as [`Project::repeat_sheet_named`]. Per-instance overrides are
+    /// kept on their bindings without resolving them, so a stale override does not block
+    /// renaming. Nothing is applied: the caller adopts the returned records or discards them.
     pub fn rename_channels(&self, records: &Instances, naming: Option<ChannelNaming>) -> Result<ChannelRenames, String> {
         if let Some(naming) = &naming {
             naming.check()?;
@@ -197,8 +198,8 @@ impl Project {
         }
         designators.sort_by_key(|rename| rename.id);
         next.channel_naming = naming;
-        let before = self.instance_netlist(records)?;
-        let after = self.instance_netlist(&next)?;
+        let before = self.expand_instance_netlist(records, false)?;
+        let after = self.expand_instance_netlist(&next, false)?;
         if before.nets.len() != after.nets.len() || before.nets.iter().zip(&after.nets).any(|(old, new)| old.terminals != new.terminals) {
             return Err("Channel renaming changed the net structure.".into());
         }
@@ -417,6 +418,14 @@ impl Project {
     /// name that already exists or exceeds the net name limit is refused. An unnamed lone
     /// terminal keeps its shared placeholder name, which is not unique to begin with.
     pub fn instance_netlist(&self, records: &Instances) -> Result<Netlist, String> {
+        self.expand_instance_netlist(records, true)
+    }
+
+    /// Expand a channel model into its netlist. When `apply_overrides` is false, skip
+    /// per-instance override resolution so structural checks such as [`Project::rename_channels`]
+    /// stay independent of stale pinned-part overrides while still validating channel bindings,
+    /// connectivity, and generated net names.
+    fn expand_instance_netlist(&self, records: &Instances, apply_overrides: bool) -> Result<Netlist, String> {
         if records == &self.sheet_instances() {
             return Ok(self.netlist()?.netlist);
         }
@@ -511,7 +520,7 @@ impl Project {
         for part in &mut result.components {
             // Apply after expansion so an override on the original cannot leak into a copy.
             let row = order[&part.id];
-            if !row.overrides.is_empty() {
+            if apply_overrides && !row.overrides.is_empty() {
                 part.value = self.resolve_instance(row)?.value;
             }
             for (index, pin) in part.terminals.iter().enumerate() {
