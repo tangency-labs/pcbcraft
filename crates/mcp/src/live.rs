@@ -268,8 +268,8 @@ impl Remote {
     /// Follow the connection file before a request. A missing or unreadable file means no editor
     /// answers: the request is refused as `unavailable` and nothing is sent. A file that names
     /// another port or credential is a new editor session: the bridge switches to it, drops the
-    /// cached catalog and refuses everything but reads with `stale_revision` until
-    /// `project.inspect` or `editor.inspect` succeeds, because the client's view of the old session
+    /// cached catalog and refuses everything but reads that replace no pending review with
+    /// `stale_revision` until `project.inspect` or `editor.inspect` succeeds, because the client's view of the old session
     /// no longer holds. That refusal carries `session_changed` in its details and no
     /// `current_revision`: a revision of the old session means nothing in the new one. Returns
     /// whether this call switched sessions. A bridge started with an explicit port never changes
@@ -591,7 +591,7 @@ fn read_connection_file(path: &Path) -> Result<(u16, Token), String> {
 
 /// Whether a request only reads, so it may reach a new editor session before an inspection:
 /// catalog discovery, project and editor inspection, the pin and pad lookups, the ticketed design
-/// check and engine read commands.
+/// check and engine read commands, except the previews that replace a pending review.
 #[cfg(not(target_arch = "wasm32"))]
 fn reads_only(method: &str, params: &Value) -> bool {
     match method {
@@ -602,9 +602,21 @@ fn reads_only(method: &str, params: &Value) -> bool {
         | "project.resolve_counterparts"
         | "editor.inspect"
         | crate::design_check::METHOD => true,
-        "engine.execute" => params["command"].as_str().is_some_and(pcbcraft_engine::is_read_command),
+        "engine.execute" => {
+            params["command"].as_str().is_some_and(|command| pcbcraft_engine::is_read_command(command) && !replaces_pending_review(command))
+        }
         _ => false,
     }
+}
+
+/// Whether a read command replaces a review proposal the editor session holds for Apply: the
+/// Board Setup preview, the board update preview and the annotation preview. Sent for an earlier
+/// session, one of these would displace the proposal a reviewer is about to apply in the new
+/// one, so it waits for an inspection like an edit. The Cancel commands stay reads: they need the
+/// token of the proposal they cancel, which an earlier session never held.
+#[cfg(not(target_arch = "wasm32"))]
+fn replaces_pending_review(command: &str) -> bool {
+    matches!(command, pcbcraft_engine::PREVIEW_BOARD_SETUP | pcbcraft_engine::PREVIEW_UPDATE | pcbcraft_engine::annotation::PREVIEW)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

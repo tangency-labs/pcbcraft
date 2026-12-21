@@ -3849,6 +3849,31 @@ fn a_connection_file_requires_a_valid_port_and_keeps_contents_out_of_errors() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A fresh temporary directory for one bridge test, deleted when dropped, so a failed assertion
+/// leaves nothing behind.
+#[cfg(not(target_arch = "wasm32"))]
+struct TempDir(std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TempDir {
+    /// Create an empty directory that no other test or run shares.
+    fn new(label: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pcbcraft-mcp-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A synthetic editor for bridge tests: it answers every request with `{"result":{}}` and keeps
 /// the requests it received, until it is dropped.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3918,9 +3943,8 @@ impl Drop for SyntheticEditor {
 #[cfg(not(target_arch = "wasm32"))]
 fn a_connection_file_bridge_follows_the_editor_across_a_restart() {
     use crate::Backend;
-    let dir = std::env::temp_dir().join(format!("pcbcraft-mcp-restart-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("editor.json");
+    let dir = TempDir::new("restart-test");
+    let file = dir.0.join("editor.json");
     let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
     let (first_token, second_token) = ("a".repeat(64), "b".repeat(64));
     let rename = || json!({"command": "project.rename", "params": {"name": "Renamed"}});
@@ -3955,7 +3979,6 @@ fn a_connection_file_bridge_follows_the_editor_across_a_restart() {
     let methods: Vec<&str> = received.iter().map(|(method, _)| method.as_str()).collect();
     assert_eq!(methods, ["engine.execute", "project.inspect", "engine.execute"]);
     assert!(received.iter().all(|(_, token)| *token == second_token), "the new session's credential is used");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// After a restart every read-only tool still reaches the new session before an inspection, the
@@ -3965,9 +3988,8 @@ fn a_connection_file_bridge_follows_the_editor_across_a_restart() {
 #[cfg(not(target_arch = "wasm32"))]
 fn a_restarted_session_serves_every_read_and_gets_a_whole_catalog_discovery() {
     use crate::Backend;
-    let dir = std::env::temp_dir().join(format!("pcbcraft-mcp-restart-reads-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("editor.json");
+    let dir = TempDir::new("restart-reads-test");
+    let file = dir.0.join("editor.json");
     let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
 
     let first = SyntheticEditor::start();
@@ -3996,7 +4018,46 @@ fn a_restarted_session_serves_every_read_and_gets_a_whole_catalog_discovery() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(remote.execute(json!({"command": "project.rename", "params": {"name": "Renamed"}})).is_err(), "a read is not an inspection");
-    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A preview that replaces a pending review in the editor waits for an inspection of the new
+/// session like an edit: one prepared for the earlier session must not displace the proposal a
+/// reviewer is about to apply there.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_restarted_session_keeps_its_pending_reviews_until_an_inspection() {
+    use crate::Backend;
+    let dir = TempDir::new("restart-reviews-test");
+    let file = dir.0.join("editor.json");
+    let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
+    let previews = [pcbcraft_engine::PREVIEW_BOARD_SETUP, pcbcraft_engine::PREVIEW_UPDATE, pcbcraft_engine::annotation::PREVIEW];
+
+    let first = SyntheticEditor::start();
+    publish(first.port, &"a".repeat(64));
+    let mut remote = crate::live::Remote::from_connection_file(&file).unwrap();
+    remote.call("editor.inspect", json!({})).unwrap();
+    drop(first);
+    std::fs::remove_file(&file).unwrap();
+
+    let second = SyntheticEditor::start();
+    publish(second.port, &"b".repeat(64));
+    let mut wrong = Vec::new();
+    for preview in previews {
+        match remote.execute(json!({"command": preview, "params": {}})) {
+            Ok(_) => wrong.push(format!("`{preview}` reached the new session before an inspection")),
+            Err(failure) if failure.code() != "stale_revision" || failure.details() != &json!({"session_changed": true}) => {
+                wrong.push(format!("`{preview}` was refused with {}: {}", failure.code(), failure.details()));
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(second.received().is_empty(), "a preview reached the new session before an inspection");
+    remote.call("project.inspect", json!({})).unwrap();
+    for preview in previews {
+        remote.execute(json!({"command": preview, "params": {}})).unwrap();
+    }
+    assert_eq!(second.received().len(), 1 + previews.len());
 }
 
 /// Headless clients discover exact package metadata, assign without copper and place later
