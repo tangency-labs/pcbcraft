@@ -2092,3 +2092,272 @@ fn unroute_part_reserve_paths_yields_on_already_protected_anchors() {
     let kept_tracks = kept["tracks"].as_array().unwrap();
     assert!(chain.iter().all(|id| kept_tracks.contains(&json!(id))));
 }
+
+/// Net-tie bridge contact validation respects via spans: a locked unassigned L3-L4 blind via
+/// beneath an L1 bridge does not touch the bridge and allows unrouting its L4 feeder arm in
+/// preview and apply, while a through via touching the L1 bridge refuses both preview and apply.
+#[test]
+fn unroute_part_net_tie_validation_respects_via_span() {
+    use crate::board::{
+        definition::USER_ARTWORK_FORMAT,
+        pad_groups::Group,
+        rules::SET_RULES,
+        user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+    };
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+
+    for touching_bridge in [false, true] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": session.revision()})).unwrap();
+        let headers: Vec<_> = [(0, 0), (20_000_000, 0)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (x, y))| header(&mut session, index as i64, x, y))
+            .collect();
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({
+                    "from": {"symbol": headers[0].0, "terminal": "1"},
+                    "to": {"symbol": headers[1].0, "terminal": "1"},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut project = session.snapshot().unwrap();
+        let board_ref = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = board_ref.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board_ref.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+        definition.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+            shape: Graphic {
+                geometry: Geometry::Rectangle { min: point(2_000_000, -400_000), max: point(4_000_000, 400_000) },
+                stroke_nm: 0,
+                fill: Fill::Solid,
+            },
+        });
+        session.open_snapshot(project);
+
+        let board = view(&session).target.board;
+        let mut rules = view(&session).effective_rules().values;
+        rules.clearance_nm = 0;
+        session.apply(SET_RULES, &json!({"board": board, "rules": rules, "expected_revision": session.revision()})).unwrap();
+
+        let layers = copper_layers(&session);
+        assert_eq!(layers.len(), 4);
+        let [_, _, l3, l4] = [layers[0], layers[1], layers[2], layers[3]];
+
+        let (tie_fp, pad1) = {
+            let board_view = view(&session);
+            let fp = board_view.footprint(&headers[0].1).unwrap();
+            let pad1 = fp.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+            (fp.id, pad1)
+        };
+        let under_bridge = point(3_000_000, 0);
+        let mut add_via = json!({
+            "board": board,
+            "at": under_bridge,
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "expected_revision": session.revision(),
+        });
+        if !touching_bridge {
+            add_via["span"] = json!({"start": l3, "end": l4});
+        }
+        session.apply(ADD_VIA, &add_via).unwrap();
+        let locked_via = view(&session).vias()[0].id;
+        session
+            .apply(SET_COPPER_LOCKED, &json!({"board": board, "vias": [locked_via], "locked": true, "expected_revision": session.revision()}))
+            .unwrap();
+
+        let elbow = point(under_bridge.x_nm, pad1.y_nm);
+        route(&mut session, l4, &[pad1, elbow, under_bridge]).unwrap();
+        let mut arm_tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+        arm_tracks.sort_unstable();
+        assert_eq!(arm_tracks.len(), 2);
+
+        let before = session.snapshot().unwrap();
+        let before_bytes = encode_documents(before.clone()).unwrap();
+        let revision = session.revision();
+        let mut args = json!({"board": board, "footprint": tie_fp, "expected_revision": revision, "dry_run": true});
+
+        if touching_bridge {
+            for dry_run in [true, false] {
+                args["dry_run"] = json!(dry_run);
+                let error = session.execute(UNROUTE_PART, &args).unwrap_err();
+                assert!(error.to_string().contains("unauthorized contact with net tie"), "{error}");
+            }
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!(session.revision(), revision);
+        } else {
+            let preview = session.execute(UNROUTE_PART, &args).unwrap();
+            assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+            assert_eq!(session.revision(), revision);
+            let removed = preview["removed_by_net"].as_array().unwrap();
+            assert_eq!(removed.len(), 1);
+            assert_eq!(removed[0]["tracks"], json!(arm_tracks));
+            assert_eq!(removed[0]["vias"], json!([]));
+            let kept = preview["kept_by_net"].as_array().unwrap();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0]["tracks"], json!([]));
+            assert_eq!(kept[0]["vias"], json!([locked_via]));
+
+            args["dry_run"] = json!(false);
+            let applied = session.execute(UNROUTE_PART, &args).unwrap();
+            assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+            assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+            assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
+            assert!(view(&session).tracks().is_empty());
+            assert_eq!(view(&session).vias().len(), 1);
+            assert_eq!(view(&session).vias()[0].id, locked_via);
+
+            session.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+        }
+    }
+}
+
+/// At a single XY on a four-layer board, a locked L1-L2 blind via and a locked L4 track end
+/// are separate electrical contacts. When a shorter remote path reserves them, a longer bypass
+/// through the selected pad returning transversely at that XY on L4 must be preserved; with a
+/// through via at that XY joining both layers, the same bypass is cut as a single-junction arm.
+#[test]
+fn unroute_part_one_junction_respects_via_span_on_four_layer_bypass() {
+    use crate::board::rules::SET_RULES;
+
+    for through_control in [false, true] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": session.revision()})).unwrap();
+        let headers: Vec<_> = [(0, -25_000_000), (10_000_000, 20_000_000)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (x, y))| header(&mut session, index as i64, x, y))
+            .collect();
+        let board = view(&session).target.board;
+        // Face selected header's pin 1 toward the common junction without crossing pins 2..6.
+        session
+            .apply(
+                SET_FOOTPRINT_TRANSFORM,
+                &json!({"board": board, "footprint": headers[0].1, "x_nm": 0, "y_nm": -25_000_000, "rotation": 180, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({
+                    "from": {"symbol": headers[0].0, "terminal": "1"},
+                    "to": {"symbol": headers[1].0, "terminal": "1"},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+
+        let mut rules = view(&session).effective_rules().values;
+        rules.clearance_nm = 0;
+        session.apply(SET_RULES, &json!({"board": board, "rules": rules, "expected_revision": session.revision()})).unwrap();
+
+        let layers = copper_layers(&session);
+        assert_eq!(layers.len(), 4);
+        let [l1, l2, _, l4] = [layers[0], layers[1], layers[2], layers[3]];
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let sel_pad = view(&session).footprint(&headers[0].1).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+        let other_pad = view(&session).footprint(&headers[1].1).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+        let common = point(sel_pad.x_nm, 0);
+        let remote = point(other_pad.x_nm, 0);
+
+        // Locked via at `common`: L1-L2 blind via in the regression case, through via in control.
+        let mut add_common_via = json!({
+            "board": board,
+            "at": common,
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "expected_revision": session.revision(),
+        });
+        if !through_control {
+            add_common_via["span"] = json!({"start": l1, "end": l2});
+        }
+        session.apply(ADD_VIA, &add_common_via).unwrap();
+        let common_via = view(&session).vias()[0].id;
+
+        // Remote through via joining L1 and L4 on the shorter reserved path.
+        session
+            .apply(
+                ADD_VIA,
+                &json!({
+                    "board": board,
+                    "at": remote,
+                    "via_diameter_nm": 600_000,
+                    "via_drill_nm": 300_000,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+
+        // Shorter reserved path: other_pad -> remote (L1), remote -> common (L1), and locked remote -> common (L4).
+        route(&mut session, l1, &[other_pad, remote]).unwrap();
+        route(&mut session, l1, &[remote, common]).unwrap();
+        let before_l4: BTreeSet<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+        route(&mut session, l4, &[remote, common]).unwrap();
+        let locked_l4 = view(&session).tracks().iter().find(|t| !before_l4.contains(&t.id)).unwrap().id;
+        session
+            .apply(
+                SET_COPPER_LOCKED,
+                &json!({"board": board, "tracks": [locked_l4], "vias": [common_via], "locked": true, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+
+        let reserved_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+        let reserved_vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+
+        // Longer bypass through `sel_pad`, leaving `common` transversely on L1 and returning transversely on L4.
+        let bypass_y = -4_000_000;
+        let detour_x = common.x_nm - 4_000_000;
+        route(&mut session, l1, &[common, point(common.x_nm, bypass_y), point(detour_x, bypass_y), point(detour_x, sel_pad.y_nm), sel_pad]).unwrap();
+        route(&mut session, l4, &[sel_pad, common]).unwrap();
+
+        let mut bypass_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).filter(|id| !reserved_tracks.contains(id)).collect();
+        bypass_tracks.sort_unstable();
+        assert_eq!(bypass_tracks.len(), 5);
+
+        let before_bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+        let revision = session.revision();
+        let mut args = json!({"board": board, "footprint": headers[0].1, "expected_revision": revision, "dry_run": true});
+        let preview = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+        assert_eq!(session.revision(), revision);
+
+        args["dry_run"] = json!(false);
+        let applied = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+        assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+        assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
+
+        if through_control {
+            let removed = applied["removed_by_net"].as_array().unwrap();
+            assert_eq!(removed.len(), 1);
+            assert_eq!(removed[0]["tracks"], json!(bypass_tracks));
+            assert_eq!(removed[0]["vias"], json!([]));
+            let mut remaining_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+            remaining_tracks.sort_unstable();
+            let mut expected_reserved = reserved_tracks.clone();
+            expected_reserved.sort_unstable();
+            assert_eq!(remaining_tracks, expected_reserved);
+            assert_eq!(view(&session).vias().len(), reserved_vias.len());
+        } else {
+            assert_eq!(applied["removed_by_net"], json!([]));
+            let kept = applied["kept_by_net"].as_array().unwrap();
+            assert_eq!(kept.len(), 1);
+            let kept_tracks = kept[0]["tracks"].as_array().unwrap();
+            assert!(bypass_tracks.iter().all(|id| kept_tracks.contains(&json!(id))));
+            assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+        }
+    }
+}

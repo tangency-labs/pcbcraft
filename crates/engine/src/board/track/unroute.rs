@@ -605,7 +605,11 @@ async fn validate_unroute_tie_contacts<'a>(
             if node < pads || removed[node] {
                 continue;
             }
-            let shares_layer = if node < via_start { tracks[node - pads].layer == bridge.layer } else { copper_layers.contains(&bridge.layer) };
+            let shares_layer = if node < via_start {
+                tracks[node - pads].layer == bridge.layer
+            } else {
+                copper_layers.contains(&bridge.layer) && vias[node - via_start].reaches(bridge.layer)
+            };
             if !shares_layer {
                 continue;
             }
