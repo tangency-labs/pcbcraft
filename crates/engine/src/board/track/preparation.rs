@@ -901,11 +901,7 @@ impl CopperEditJob {
     /// A malformed, foreign or obsolete response, or no request.
     pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
         if self.command == crate::STITCH_ZONES {
-            return self
-                .stitch
-                .as_mut()
-                .ok_or_else(|| "No isolated copper edit fill work was requested.".to_owned())?
-                .accept_browser_fill(response);
+            return self.stitch.as_mut().ok_or_else(|| "No isolated copper edit fill work was requested.".to_owned())?.accept_browser_fill(response);
         }
         let mut job = self.fill_worker.take().ok_or("No isolated zone fill was requested.")?;
         let fill = job.accept_worker_fill(response)?;
