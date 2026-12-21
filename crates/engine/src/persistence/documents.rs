@@ -7677,6 +7677,16 @@ mod tests {
                 .id
         }
 
+        fn geometry_and_omitted_total(project: &Project) -> (usize, usize) {
+            let mut geometry = strip_like_clipboard(project);
+            geometry.net_registry = Arc::default();
+            let geom_docs = encode_documents(Arc::new(geometry.clone())).unwrap();
+            let geom_total: usize = geom_docs.values().map(Vec::len).sum();
+            let entry = omitted_entry_bytes(project, &geometry).unwrap();
+            let board = if project.board_target().is_some() { omitted_board_bytes(&project.board, &geometry.board).unwrap() } else { 0 };
+            (geom_total, entry + board)
+        }
+
         fn pad_folder_to(session: &Session, project: &Project, target_total: usize) -> Project {
             let mut pad_session = Session::default();
             pad_session.open_snapshot(Arc::new(project.clone()));
@@ -7703,8 +7713,8 @@ mod tests {
                 }
             }
             padded.numeric_id_high_water = Some(padded.allocation_high_water().max(next_id));
-            let base_docs = encode_documents(Arc::new(padded.clone())).unwrap();
-            let base_total: usize = base_docs.values().map(Vec::len).sum();
+            let (base_geom_total, omitted_total) = geometry_and_omitted_total(&padded);
+            let base_total = base_geom_total + omitted_total;
             assert!(base_total < target_total, "base_total {base_total} >= target_total {target_total}");
             let mut remaining = target_total - base_total;
             let payloads = Arc::make_mut(&mut padded.asset_payloads);
@@ -7904,8 +7914,9 @@ mod tests {
             ("combined", &rel_session, &combined),
         ] {
             let fits = pad_folder_to(base_session, candidate, MAX_DOCUMENTS_BYTES);
-            let saved_fits = encode_documents(Arc::new(fits.clone())).unwrap();
-            assert_eq!(saved_fits.values().map(Vec::len).sum::<usize>(), MAX_DOCUMENTS_BYTES, "{label}");
+            let (fits_geom, fits_omitted) = geometry_and_omitted_total(&fits);
+            assert!(fits_omitted > 0 && fits_geom < MAX_DOCUMENTS_BYTES, "{label}");
+            assert_eq!(fits_geom + fits_omitted, MAX_DOCUMENTS_BYTES, "{label}");
             let accepted = crate::clipboard::validate_candidate(fits).unwrap();
             assert_eq!(accepted.board.zones.len(), candidate.board.zones.len(), "{label}");
             assert_eq!(accepted.board.pour_keepouts.len(), candidate.board.pour_keepouts.len(), "{label}");
@@ -7914,6 +7925,9 @@ mod tests {
             assert_eq!(accepted.board.reference_intent, candidate.board.reference_intent, "{label}");
 
             let over = pad_folder_to(base_session, candidate, MAX_DOCUMENTS_BYTES + 1);
+            let (over_geom, over_omitted) = geometry_and_omitted_total(&over);
+            assert!(over_geom < MAX_DOCUMENTS_BYTES, "{label}: stripped geometry must sit below 48 MiB");
+            assert_eq!(over_geom + over_omitted, MAX_DOCUMENTS_BYTES + 1, "{label}");
             assert!(encode_documents(Arc::new(over.clone())).unwrap_err().contains("total size limit"), "{label}");
             let error = crate::clipboard::validate_candidate(over).unwrap_err();
             assert!(
@@ -7983,10 +7997,16 @@ mod tests {
         assert_eq!(assert_entry_delta_exact(&schem_comments) - plain_group_entry_delta, COMMENTS_FLAG_FIELD.len());
 
         let schem_fits = pad_folder_to(&schem, &schem_plain, MAX_DOCUMENTS_BYTES);
-        assert_eq!(encode_documents(Arc::new(schem_fits.clone())).unwrap().values().map(Vec::len).sum::<usize>(), MAX_DOCUMENTS_BYTES);
+        let (schem_fits_geom, schem_fits_omitted) = geometry_and_omitted_total(&schem_fits);
+        assert!(schem_fits_omitted > 0 && schem_fits_geom < MAX_DOCUMENTS_BYTES);
+        assert_eq!(schem_fits_geom + schem_fits_omitted, MAX_DOCUMENTS_BYTES);
         let validated_schem = crate::clipboard::validate_candidate(schem_fits).unwrap();
         assert_eq!(validated_schem.schematic_matching_groups().len(), 1);
         let schem_over = pad_folder_to(&schem, &schem_plain, MAX_DOCUMENTS_BYTES + 1);
+        let (schem_over_geom, schem_over_omitted) = geometry_and_omitted_total(&schem_over);
+        assert!(schem_over_geom < MAX_DOCUMENTS_BYTES);
+        assert_eq!(schem_over_geom + schem_over_omitted, MAX_DOCUMENTS_BYTES + 1);
+        assert!(encode_documents(Arc::new(schem_over.clone())).unwrap_err().contains("total size limit"));
         let schem_err = crate::clipboard::validate_candidate(schem_over).unwrap_err();
         assert!(
             matches!(&schem_err, CommandError::InvalidParams(message) if message.contains("total size limit")),
