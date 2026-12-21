@@ -196,7 +196,7 @@ fn two_edits_are_one_history_entry_and_one_recovery_snapshot() {
     let adopted = session.snapshot().unwrap();
     assert_eq!(adopted.name, "Guest");
     assert_eq!(adopted.symbols().len(), 1);
-    assert!(matches!(session.undo.as_slice(), [crate::HistoryEntry::Project(_)]));
+    assert!(matches!(session.undo.as_slice(), [crate::HistoryEntry::Project(..)]));
     {
         let records = recovery.0.lock().unwrap();
         assert_eq!(records.len(), 1);
