@@ -306,6 +306,111 @@ fn a_choice_over_the_work_bound_is_refused_before_anything_is_marked() {
     assert!(!marks(&session).is_empty());
 }
 
+/// The fewest comparisons with which a preview of the request succeeds.
+fn needed(session: &mut Session, purpose: &str, side: &str, extra: Value) -> u64 {
+    let mut params = request(session, purpose, side, extra);
+    params["dry_run"] = json!(true);
+    let (mut low, mut high) = (0, MAX_WORK);
+    while low < high {
+        let middle = (low + high) / 2;
+        match session.choose_test_points_within(&params, middle) {
+            Ok(_) => high = middle,
+            Err(error) => {
+                assert!(matches!(error, CommandError::CapExceeded(_)), "{error}");
+                low = middle + 1;
+            }
+        }
+    }
+    high
+}
+
+/// The number of placed pads on the net `member`.
+fn pads_on(session: &Session, member: usize) -> u64 {
+    view(session).footprints().flat_map(|footprint| footprint.pads).filter(|pad| pad.net_membership == Some(member)).count() as u64
+}
+
+/// The first two nets with several pads: membership and name.
+fn two_nets(session: &Session) -> [(usize, String); 2] {
+    let names = covered(view(session), &json!({})).unwrap();
+    let mut nets = names.into_iter();
+    [nets.next().unwrap(), nets.next().unwrap()]
+}
+
+/// A request for one net surveys only that net's pads and vias, fits a budget the request for
+/// every net does not, and chooses the same point for it.
+#[test]
+fn a_request_for_one_net_pays_only_for_that_net() {
+    let mut session = routed_fixture();
+    let [(member, name), _] = two_nets(&session);
+    let one = needed(&mut session, "fabrication", "top", json!({"nets":[name]}));
+    // A bare board has no parts: one comparison per pad, then the pick's pass over the picks and
+    // its first candidate.
+    assert_eq!(one, pads_on(&session, member) + 2);
+    let mut every = request(&session, "fabrication", "top", json!({"dry_run":true}));
+    assert!(matches!(session.choose_test_points_within(&every, one), Err(CommandError::CapExceeded(_))));
+    every["nets"] = json!([name]);
+    assert!(session.choose_test_points_within(&every, one).is_ok());
+
+    let all = choose(&mut session, "fabrication", "top", json!({"dry_run":true}));
+    let only = choose(&mut session, "fabrication", "top", json!({"nets":[name],"dry_run":true}));
+    let theirs: Vec<&Value> = all["added"].as_array().unwrap().iter().filter(|point| point["net"] == json!(name)).collect();
+    assert_eq!(only["added"], json!(theirs), "{all:#}");
+}
+
+/// A request for one net keeps the spacing to marks on other nets, on pads and on vias.
+#[test]
+fn a_request_for_one_net_keeps_clear_of_marks_on_other_nets() {
+    let mut session = routed_fixture();
+    let [(_, name), (other, _)] = two_nets(&session);
+    let (footprint, number, at) = view(&session)
+        .footprints()
+        .find_map(|footprint| {
+            let pad = footprint.pads.iter().find(|pad| pad.net_membership == Some(other))?;
+            Some((footprint.id.clone(), pad.number.clone(), pad.center))
+        })
+        .unwrap();
+    let board = view(&session).target.board;
+    let crowded = |session: &mut Session| {
+        let report = choose(session, "fabrication", "top", json!({"nets":[name],"spacing_nm":100_000_000,"dry_run":true}));
+        assert_eq!(report["added"], json!([]), "{report:#}");
+        assert!(report["short"][0]["refused"].as_array().unwrap().iter().any(|why| why["reason"] == "near_test_point"), "{report:#}");
+    };
+    let pad = json!({"kind":"pad","footprint":footprint,"pad":number});
+    session
+        .apply(SET_TEST_POINT, &json!({"board":board,"target":pad,"purpose":"fabrication","sides":"top","expected_revision":session.revision()}))
+        .unwrap();
+    crowded(&mut session);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(marks(&session).is_empty());
+
+    let via = json!({"kind":"via","via":open_via(&mut session, at)});
+    session
+        .apply(SET_TEST_POINT, &json!({"board":board,"target":via,"purpose":"fabrication","sides":"top","expected_revision":session.revision()}))
+        .unwrap();
+    crowded(&mut session);
+}
+
+/// On an assembled board a pad under its own part and a land too small for the probe cost one
+/// comparison each; only a pad or via measured against the parts pays for every part, and parts
+/// on other nets still refuse it.
+#[test]
+fn only_a_candidate_measured_against_the_parts_pays_for_them() {
+    let mut session = routed_fixture();
+    let [(member, name), _] = two_nets(&session);
+    let at = view(&session).footprints().flat_map(|footprint| footprint.pads).find(|pad| pad.net_membership == Some(member)).unwrap().center;
+    let parts = Request::parse(&request(&session, "assembly", "top", json!({}))).unwrap().parts(view(&session)).len() as u64;
+    assert!(parts > 1, "{parts}");
+    let pads = pads_on(&session, member);
+    // Each pad is under its own part, and the pick passes once over no picks.
+    assert_eq!(needed(&mut session, "assembly", "top", json!({"nets":[name]})), pads + 1);
+
+    open_via(&mut session, at);
+    assert_eq!(needed(&mut session, "assembly", "top", json!({"nets":[name],"land_nm":600_001})), pads + 1 + 1);
+    let report = choose(&mut session, "assembly", "top", json!({"nets":[name],"dry_run":true}));
+    assert!(report["short"][0]["refused"].as_array().unwrap().contains(&json!({"reason":"near_part","count":1})), "{report:#}");
+    assert_eq!(needed(&mut session, "assembly", "top", json!({"nets":[name]})), pads + 1 + parts + 1);
+}
+
 /// Unknown nets, missing limits and stale revisions are refused before anything changes.
 #[test]
 fn malformed_requests_are_refused() {

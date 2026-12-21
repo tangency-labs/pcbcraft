@@ -217,13 +217,14 @@ struct Survey {
 }
 
 impl Survey {
-    /// Sort every pad and via with a net into marks, candidates and refusals. Each pad or via
-    /// measured against the parts takes that many comparisons from `work`.
+    /// Sort every pad and via on a net in `wanted` into marks, candidates and refusals. Marks on
+    /// every net are collected as occupied, and every part stays an obstacle. Each candidate
+    /// takes comparisons from `work` as [`Net::offer`] measures it.
     ///
     /// # Errors
     /// `Unavailable` when the net of routed copper cannot be resolved, and `CapExceeded` when
     /// `work` runs out.
-    fn capture(view: BoardView<'_>, request: &Request, work: &Work) -> Result<Self, CommandError> {
+    fn capture(view: BoardView<'_>, request: &Request, wanted: &BTreeMap<usize, String>, work: &Work) -> Result<Self, CommandError> {
         let faces = view.setup().map_or([None; 2], aperture_copper_faces);
         let layer = faces[usize::from(request.side == Side::Back)];
         let probed = |side: Side| faces[usize::from(side == Side::Back)];
@@ -242,6 +243,9 @@ impl Survey {
                     survey.occupied.push(pad.center);
                 }
                 let (Some(membership), Some(target)) = (pad.net_membership, Pad::parse(&footprint.id, &pad.number)) else { continue };
+                if !wanted.contains_key(&membership) {
+                    continue;
+                }
                 let net = survey.nets.entry(membership).or_default();
                 let open = |side: Side| pad.solder_mask_opening(side, probed(side));
                 // A kept mark counts only where its copper is exposed. The request's land, spacing
@@ -273,8 +277,7 @@ impl Survey {
                 };
                 let land_nm = open_circle(pad.center, &[&opening, &copper]);
                 let candidate = Candidate { target: Target::Pad(target), at: pad.center, rank, land_nm };
-                work.spend(limits.parts.len() + 1)?;
-                net.offer(candidate, own, &copper, Some(&footprint.id), &limits);
+                net.offer(candidate, own, &copper, Some(&footprint.id), &limits, work)?;
             }
         }
         let members = view.copper_query_memberships(&view.project().board_intent_memberships()).map_err(CommandError::Unavailable)?;
@@ -283,7 +286,8 @@ impl Survey {
             if mark.is_some_and(|sides| covers(sides, request.side)) {
                 survey.occupied.push(via.at);
             }
-            // A via on copper that reaches no pad belongs to no net a fixture could test.
+            // A via on copper that reaches no pad belongs to no net a fixture could test, and a
+            // via of a net outside the request has no entry.
             let Some(net) = members.get(&via.id).and_then(|member| survey.nets.get_mut(member)) else { continue };
             let open = |side: Side| {
                 view.via_on_face(via, side == Side::Back)
@@ -299,8 +303,7 @@ impl Survey {
             }
             let candidate = Candidate { target: Target::Via(via.id), at: via.at, rank: Rank::Via, land_nm: via.diameter_nm };
             let copper = Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
-            work.spend(limits.parts.len() + 1)?;
-            net.offer(candidate, false, &copper, None, &limits);
+            net.offer(candidate, false, &copper, None, &limits, work)?;
         }
         for net in survey.nets.values_mut() {
             net.candidates.sort_by_key(|candidate| (candidate.rank, -candidate.land_nm, candidate.at.y_nm, candidate.at.x_nm));
@@ -437,21 +440,39 @@ impl Net {
     }
 
     /// Add a candidate, or count why it fails the request's limits. `own` is set for a pad whose
-    /// part covers the probed face; `footprint` is the part its pad belongs to.
-    fn offer(&mut self, candidate: Candidate, own: bool, copper: &Contour, footprint: Option<&str>, limits: &Limits<'_>) {
+    /// part covers the probed face; `footprint` is the part its pad belongs to. The candidate
+    /// takes one comparison from `work`, and one per part only when it is measured against them.
+    ///
+    /// # Errors
+    /// `CapExceeded` when `work` runs out.
+    fn offer(
+        &mut self,
+        candidate: Candidate,
+        own: bool,
+        copper: &Contour,
+        footprint: Option<&str>,
+        limits: &Limits<'_>,
+        work: &Work,
+    ) -> Result<(), CommandError> {
+        work.spend(1)?;
         let reason = if candidate.land_nm < limits.request.land_nm {
             Reason::LandTooSmall
         } else if own {
             Reason::UnderOwnPart
-        } else if limits.parts.iter().any(|part| Some(part.footprint.as_str()) != footprint && part.blocks(copper, limits.request.part_nm)) {
-            Reason::NearPart
-        } else if !limits.outline.allows_copper(copper, limits.request.edge_nm) {
-            Reason::NearEdge
         } else {
-            self.candidates.push(candidate);
-            return;
+            // The scan may stop at the first part in the way, so this charge is an upper bound.
+            work.spend(limits.parts.len())?;
+            if limits.parts.iter().any(|part| Some(part.footprint.as_str()) != footprint && part.blocks(copper, limits.request.part_nm)) {
+                Reason::NearPart
+            } else if !limits.outline.allows_copper(copper, limits.request.edge_nm) {
+                Reason::NearEdge
+            } else {
+                self.candidates.push(candidate);
+                return Ok(());
+            }
         };
         self.refuse(reason);
+        Ok(())
     }
 }
 
@@ -573,7 +594,7 @@ impl Session {
         let request = Request::parse(params)?;
         let names = covered(view, params)?;
         let work = Work(Cell::new(max_work));
-        let survey = Survey::capture(view, &request, &work)?;
+        let survey = Survey::capture(view, &request, &names, &work)?;
         let wanted: Vec<usize> = names.keys().copied().collect();
         let picks = survey.pick(&wanted, &request, &work)?;
         let report = report(&survey, &picks, &names, &request);
