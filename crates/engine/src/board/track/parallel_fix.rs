@@ -1139,7 +1139,7 @@ impl Planner {
         let gap_bands_len = search.gap_bands.len();
         let runs_len = search.sides[active.side_idx].runs.len();
         match &mut active.phase {
-            ActiveVerifyPhase::Contacts { candidate, contacts } => match contacts.step(view, env.query.geometry().lands, budget) {
+            ActiveVerifyPhase::Contacts { candidate, contacts } => match contacts.step(view, &env.query.geometry().lands, budget) {
                 Ok(false) => {
                     *env.completed = env.completed.saturating_add(budget);
                     Ok(VerifyStep::Pending)
@@ -1187,7 +1187,7 @@ impl Planner {
                     cand_view,
                     cand_query.geometry(),
                     cand_query.authority().class_rules(),
-                    env.source.effective.parallel_runs,
+                    &env.source.effective.parallel_runs,
                     budget,
                 ) else {
                     *env.completed = env.completed.saturating_add(budget);
@@ -1265,7 +1265,7 @@ impl Planner {
                     cand_view,
                     cand_query.geometry(),
                     cand_query.authority().class_rules(),
-                    env.source.effective.parallel_runs,
+                    &env.source.effective.parallel_runs,
                     budget,
                 ) else {
                     *env.completed = env.completed.saturating_add(budget);
@@ -1434,7 +1434,7 @@ impl Planner {
                     replace[key] = value.clone();
                 }
             }
-            let edit = match edit_candidate(env.source.snapshot, REPLACE_TRACK_PATH, &replace, None) {
+            let edit = match edit_candidate(&env.source.snapshot, REPLACE_TRACK_PATH, &replace, None) {
                 Ok(edit) => edit,
                 Err(error) => {
                     search.record_error(error);
