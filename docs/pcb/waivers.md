@@ -24,6 +24,7 @@ leaves only the stale waiver, with the status `resolved` or `object_missing`:
 | `worse` | The value is further from the limit than was accepted. |
 | `limit_changed` | The rule now has another limit. For a parallel run, either the length or the gap. |
 | `moved` | A finding without a measured value, such as a courtyard overlap, is in another place. |
+| `nets_changed` | The jumper's reported nets, terminals or pad assignments changed, or the old waiver lacks this information. |
 | `object_missing` | An object it names is no longer on the board. |
 | `resolved` | The board no longer has the finding. |
 | `not_checked` | Part of the check could not be done, so the finding may be missing for that reason. |
@@ -40,6 +41,15 @@ short or an unconnected via island names all copper of its island, so adding cop
 count again. A solder-mask bridge names every opening and exposed copper item of its merged opening
 in the same way, and like a courtyard overlap it has no measured value, so it is matched by position. Silkscreen clearance reports the first place where a drawing and a mask opening are too
 close, so its value is that of the first place.
+
+A jumper waiver checks the whole accepted net, not just the pins on the jumper. Before the first
+PCB update it checks live schematic membership instead; board-only pads use local net IDs.
+Changing a remote connection can require fresh approval even if the net name stays the same.
+Changing the source from live to accepted or renumbering a net can also require a new review. Waiving a jumper does not allow conflicting copper to be exported.
+
+Saving a jumper waiver requires `pcbcraft-board/100`. Running DRC alone does not change the
+board format. To return to an older build, remove **both active and stale** jumper waivers
+and save again. The board then uses the format required by its remaining features.
 
 ## What cannot be waived
 
