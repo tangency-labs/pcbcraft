@@ -1171,3 +1171,125 @@ fn rejects_closed_session_and_unknown_params() {
         })
     );
 }
+
+#[test]
+fn bare_stacked_power_contact_stays_disconnected_until_wired_or_named() {
+    let library_doc = json!({
+        "format": "pcbcraft-library/1",
+        "id": "stacked-test",
+        "name": "Stacked pin test",
+        "license": "MIT OR Apache-2.0"
+    });
+    let symbol_doc = json!({
+        "format": "pcbcraft-symbol/7",
+        "id": "quad-stacked-gnd",
+        "revision": 1,
+        "name": "Quad with stacked GND pins",
+        "reference_prefix": "U",
+        "default_value": "QUAD",
+        "terminals": [
+            {"id": "1", "name": "IN", "electrical_type": "input"},
+            {"id": "2", "name": "GND", "electrical_type": "power_in"},
+            {"id": "3", "name": "OUT", "electrical_type": "output"},
+            {"id": "4", "name": "GND", "electrical_type": "power_in"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-5_080_000, 0]},
+                {"terminal": "2", "at_nm": [0, 5_080_000]},
+                {"terminal": "3", "at_nm": [5_080_000, 0]},
+                {"terminal": "4", "at_nm": [0, 5_080_000]}
+            ]
+        }]
+    });
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    session
+        .execute(
+            "library.load_source",
+            &json!({
+                "source": "stacked-test",
+                "documents": {
+                    "library.json": serde_json::to_string(&library_doc).unwrap(),
+                    "symbols/quad-stacked-gnd.json": serde_json::to_string(&symbol_doc).unwrap()
+                }
+            }),
+        )
+        .unwrap();
+
+    let definition = session.libraries().symbol("stacked-test", "quad-stacked-gnd", 1).unwrap();
+    let rev = session.revision();
+    session
+        .apply(
+            crate::PLACE_SYMBOL,
+            &json!({
+                "library": "stacked-test",
+                "definition": "quad-stacked-gnd",
+                "definition_revision": 1,
+                "definition_digest": sources::symbol_digest(&definition).unwrap(),
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    // Bare v7 shared contact: internal contact only, no rail or load, both PowerIn pins disconnected.
+    let bare = session.project().unwrap().power_tree(session.revision()).unwrap();
+    assert_eq!(bare.summary.rails, 0);
+    assert_eq!(bare.summary.loads, 0);
+    let disconnected: Vec<_> = bare
+        .unresolved
+        .iter()
+        .filter(|item| item.kind == UnresolvedKind::DisconnectedPowerTerminal)
+        .filter_map(|item| item.terminal.as_deref())
+        .collect();
+    assert_eq!(disconnected, vec!["2", "4"]);
+
+    // Attaching a wire connects the shared contact into one rail and one load with both terminals.
+    let rev = session.revision();
+    session
+        .apply(
+            crate::DRAW_WIRE,
+            &json!({
+                "from": {"x_nm": 0, "y_nm": 5_080_000},
+                "to": {"x_nm": 2_540_000, "y_nm": 5_080_000},
+                "bends": [],
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let wired = session.project().unwrap().power_tree(session.revision()).unwrap();
+    assert_eq!(wired.summary.rails, 1);
+    assert_eq!(wired.summary.loads, 1);
+    let wired_terms: Vec<_> = wired.loads[0].terminals.iter().map(|t| t.terminal.as_str()).collect();
+    assert_eq!(wired_terms, vec!["2", "4"]);
+    assert!(!wired.unresolved.iter().any(|item| item.kind == UnresolvedKind::DisconnectedPowerTerminal));
+
+    // Undo the wire and instead attach a net label: naming the contact also forms one rail and load.
+    session.execute("edit.undo", &json!({})).unwrap();
+    let sheet = session.project().unwrap().sheet_target();
+    let rev = session.revision();
+    session
+        .apply(
+            net_labels::ADD,
+            &json!({
+                "sheet": sheet.id(),
+                "name": "GND_STACKED",
+                "style": "global",
+                "x_nm": 0,
+                "y_nm": 5_080_000,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let named = session.project().unwrap().power_tree(session.revision()).unwrap();
+    assert_eq!(named.summary.rails, 1);
+    assert_eq!(named.summary.loads, 1);
+    let named_terms: Vec<_> = named.loads[0].terminals.iter().map(|t| t.terminal.as_str()).collect();
+    assert_eq!(named_terms, vec!["2", "4"]);
+    assert!(!named.unresolved.iter().any(|item| item.kind == UnresolvedKind::DisconnectedPowerTerminal));
+}
