@@ -59,6 +59,100 @@ fn draw(h: &mut Harness<'_, PcbApp>, rectangle: bool) {
     h.key_press(Key::Escape);
     h.run();
 }
+/// Boards gain a Zones folder with their first outline and release its row on undo.
+#[test]
+fn zone_browser_folder_follows_the_first_outline() {
+    let mut h = fixture();
+    h.state_mut().browser.open = true;
+    h.run();
+    h.get_by_label("Collapse Footprints");
+    assert!(h.query_by_label("Expand Zones").is_none());
+
+    draw(&mut h, true);
+    h.get_by_label("Expand Zones");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    h.get_by_label("Collapse Footprints");
+    assert!(h.query_by_label("Expand Zones").is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    h.run();
+    h.get_by_label("Expand Zones");
+}
+
+/// A multilayer outline is one named Browser target. Previewing, selecting and framing
+/// it exercise the normal view selection and preserve the authored board.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn zone_browser_selects_one_multilayer_outline() {
+    use super::assembly_export::{command, live_click};
+    let mut h = fixture();
+    draw(&mut h, true);
+    let zone = zones(&h)[0].id;
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let target = board.target;
+    let layers: Vec<_> = board.setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":zone,"layers":layers}));
+    let before = h.state().session.snapshot().unwrap();
+    let board = before.board_view(target).unwrap();
+    let name = crate::board_net_choice::net_choices(&board.inspect_zone_nets().unwrap())
+        .into_iter()
+        .find(|item| item.id == Some(board.zones()[0].net))
+        .unwrap()
+        .label;
+    let label = format!("Zone 1 · {name} · Top, Bottom · Priority {}", board.zones()[0].options.priority);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    app.automation.observing = true;
+    app.browser.open = true;
+    app.views.active.board.properties_collapsed = false;
+    app.views.active.board.zones.select(None);
+    let view = app.views.active.id().0;
+    h.run();
+    click(&mut h, "Expand Zones");
+    let prefix = format!("browser:{view}:zone:{}:", target.board);
+    let handle = format!("{prefix}{zone}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+    let rows = handles["handles"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{handles}");
+    assert_eq!(rows[0]["name"], handle);
+    let point = h.get_by_label(&label).rect().center();
+    h.hover_at(point);
+    h.run();
+    assert_eq!(h.state().views.active.board.zones.browser_hover, Some(zone));
+    assert!(!h.state().views.active.board.zones.any_selected());
+    assert!(!crate::board_panels::pour_inspector::tests::painted_pour_highlights(&h).is_empty());
+    live_click(&mut h, &handle);
+    assert_eq!(h.state().views.active.board.zones.selection(), std::collections::BTreeSet::from([zone]));
+    h.get_by_role_and_label(Role::TextInput, "Priority");
+    let zoom = h.state().views.active.camera.zoom();
+    open_browser_row(&mut h, &label, "Zoom to Selection");
+    assert!(h.state().views.active.camera.zoom() > zoom);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Switching panes before the next Browser frame drops only the old preview, keeping selection.
+#[test]
+fn zone_browser_hover_expires_on_pane_switch() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let zone = zones(&h)[0].id;
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.split_editors(&ctx, true);
+    let owner = app.views.active.id();
+    let next = app.views.other_mut().id();
+    app.views.active.board.zones.select(Some(zone.to_string()));
+    app.views.active.board.zones.browser_hover = Some(zone);
+    app.activate_editor(&ctx, owner);
+    assert_eq!(app.views.active.board.zones.browser_hover, Some(zone));
+    app.activate_editor(&ctx, next);
+    assert_eq!(app.views.active.id(), next);
+    let previous = &app.views.view(owner).unwrap().board.zones;
+    assert_eq!(previous.browser_hover, None);
+    assert_eq!(previous.selection(), std::collections::BTreeSet::from([zone]));
+}
+
 /// Both shipped shapes create one transaction with promotion, preserve no-fill copper, and undo exactly.
 #[test]
 fn real_zone_rectangle_and_polygon_are_single_edits() {
@@ -938,9 +1032,9 @@ fn zone_unconnected_island_area_limit_clears_when_every_unconnected_island_is_re
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), limited);
 }
 
-/// The minimum width checkbox enables the option at 0.1 mm and its length field edits it. A
-/// width above the spoke width shows the spoke warning beside the field, and Undo restores the
-/// exact bytes, which never carry the option while it is off.
+/// A new zone has a 0.15 mm minimum width. The checkbox turns it off and on again at that value,
+/// and the length field edits it. A width above the spoke width shows the spoke warning beside
+/// the field, and Undo restores the exact bytes.
 #[test]
 fn zone_minimum_width_enables_edits_and_undoes() {
     let mut h = fixture();
@@ -952,26 +1046,28 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
     let width = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.min_width_nm;
-    assert_eq!(width(&h), 0);
+    assert_eq!(width(&h), 150_000);
     h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").scroll_to_me();
     h.run();
-    h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").click();
-    h.run();
-    assert_eq!(h.state().session.revision(), revision + 1);
-    assert_eq!(width(&h), 100_000);
+    for (step, expected) in [(1, 0), (2, 150_000)] {
+        h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").click();
+        h.run();
+        assert_eq!(h.state().session.revision(), revision + step);
+        assert_eq!(width(&h), expected);
+    }
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").scroll_to_me();
     h.run();
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").click();
     h.run();
-    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.15 mm");
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.2 mm");
     h.run();
     h.key_press(Key::Enter);
     h.run();
     assert_eq!(h.state().message, None);
-    assert_eq!(width(&h), 150_000);
-    assert_eq!(h.state().session.revision(), revision + 2);
+    assert_eq!(width(&h), 200_000);
+    assert_eq!(h.state().session.revision(), revision + 3);
     let warning = pcbcraft_engine::board::zones::SettingWarning::MinWidthExceedsSpokeWidth.message();
-    assert!(h.query_by_label(warning).is_none(), "0.15 mm keeps the 0.3 mm spokes");
+    assert!(h.query_by_label(warning).is_none(), "0.2 mm keeps the 0.3 mm spoke width");
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").click();
     h.run();
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.4 mm");
@@ -979,12 +1075,12 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     h.key_press(Key::Enter);
     h.run();
     assert_eq!(width(&h), 400_000);
-    assert!(h.query_by_label(warning).is_some(), "0.4 mm removes the 0.3 mm spokes");
-    for _ in 0..3 {
+    assert!(h.query_by_label(warning).is_some(), "0.4 mm draws the 0.3 mm spokes at 0.4 mm");
+    for _ in 0..4 {
         h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
         h.run();
     }
-    assert_eq!(width(&h), 0);
+    assert_eq!(width(&h), 150_000);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 

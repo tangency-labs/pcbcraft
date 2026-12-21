@@ -838,3 +838,24 @@ fn large_layout_menu_keeps_last_layout_and_new_action_reachable() {
         assert_eq!(h.state().session.inspect(), before);
     }
 }
+
+#[test]
+fn invalid_project_entry_recovers_earlier_layout_without_overwriting_it() {
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    save(&mut h, &dir.path().join("recover"), false);
+    let id = h.state().arrangements.active();
+    action(&mut h, Action::Rename { id, name: "Earlier setup".into() });
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let key = app.arrangements.key.clone().unwrap();
+    app.arrangements.legacy = app.arrangements.storage_text();
+    let rejected = json!({"version":999});
+    app.arrangements.store.projects.insert(key.clone(), rejected.clone());
+    app.arrangements.release_project();
+    app.sync_arrangements(&ctx);
+    assert!(app.arrangements.protected_record);
+    assert_eq!(app.arrangements.tabs(), vec![(id, "Earlier setup".to_owned())]);
+    app.checkpoint_arrangements();
+    assert_eq!(app.arrangements.store.projects[&key], rejected);
+}

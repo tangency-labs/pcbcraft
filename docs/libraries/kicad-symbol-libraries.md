@@ -1,13 +1,14 @@
 # KiCad symbol libraries
 
-PCBcraft can read KiCad symbol libraries and convert their symbols one at a
-time into native symbols. This is the first step of the read-only KiCad library
-connector ([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). It is
-an engine capability without UI or MCP commands so far. Registering a library as
-a source, browsing it in Parts Library and the Parts Catalog, and pinning a
-symbol when it is placed follow in later steps, as the
-[library sources model](../design/library-sources.md#kicad-libraries-and-vendor-downloads)
-describes.
+PCBcraft can read KiCad symbol libraries, index them for search, convert their
+symbols one at a time into native symbols and import chosen symbols into a
+writable native library
+([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). The import runs
+through the `app.library_import_kicad_symbols` command; see
+[importing symbols](#importing-symbols). Choosing symbols in an
+**Import from KiCad…** window follows in a later step. Persistent connections to
+external sources are left to a later connector framework; see the
+[library sources model](../design/library-sources.md#kicad-libraries-and-vendor-downloads).
 
 The original files are only read, never changed.
 
@@ -36,6 +37,29 @@ others:
 A packed library is refused as a whole only when its file is larger than
 64 MiB, isn't well-formed or isn't a symbol library. Either kind of library is
 refused when it holds more than 2,000,000 items.
+
+### Indexing a library for import
+
+`SymbolIndex` in `pcbcraft_kicad::symbol_library` reads a library once, with the
+same limits and notes as reading it whole, and keeps of each symbol only what a
+search shows: its name, the symbol it extends, its description (`Description`,
+or `ki_description` when that is blank), its keywords and its footprint, each at
+most 2,048 characters, and where it is written. It also keeps the library's text.
+A library therefore costs about its file size, however many symbols it has.
+
+`SymbolIndex::read` reads chosen symbols in full: each one and the symbols up
+its `extends` chain, and nothing else of the library. The result is exactly what
+reading the whole library gives for those symbols, content revision included.
+
+The index knows without reading a symbol whether its file can't be read or its
+`extends` chain is broken. Other refusals, such as a jumper pin group, show only
+when the symbol is converted.
+
+`KicadSymbolLibrary` in `pcbcraft_engine::kicad_import::symbol_library::import`
+holds an index and converts one symbol at a time, under the native IDs described
+under [converting a symbol](#converting-a-symbol). The size of the other symbols
+doesn't matter for converting one. `pcbcraft_storage::kicad::load_symbol_library`
+reads a library from disk into one, on a worker.
 
 ### Symbols that extend another
 
@@ -96,8 +120,10 @@ The footprint and the filters are candidates only. Nothing checks that a
 footprint's pads match the symbol's pins.
 
 The native ID is made from the symbol's name. Names that differ only in case or
-punctuation give the same ID; a caller converting several symbols must keep
-them distinct.
+punctuation give the same ID. `KicadSymbolLibrary` keeps them distinct: symbols
+whose names map to the same ID, such as `+3V3` and `-3V3`, each get `-` and six
+hex digits of the SHA-256 of their exact name, so the IDs don't depend on the
+order of the library.
 
 A symbol is refused, with a reason that names what stopped it, when:
 
@@ -114,6 +140,68 @@ A symbol is refused, with a reason that names what stopped it, when:
   [what refuses a file](../schematic/kicad-import.md#what-refuses-a-file):
   pins the native format can't hold, hidden power pins on ordinary symbols,
   alternate body styles that connect differently, or a symbol too large.
+
+## Importing symbols
+
+`app.library_import_kicad_symbols` imports chosen symbols of a KiCad library into
+a registered writable native library, in the desktop app:
+
+| Parameter | Value |
+| --- | --- |
+| `source` | The destination's source ID |
+| `path` | Absolute path of a `.kicad_sym` file or `.kicad_symdir` folder; a `.kicad_sym` file inside a `.kicad_symdir` folder selects the whole folder, so its symbols can extend symbols of the other files |
+| `symbols` | 1 to 500 symbols by KiCad name, each with an optional `copy_as` native ID |
+| `dry_run` | `true` reports what the import would do and writes nothing |
+
+The library is read and the symbols are converted and written on a worker. Each
+chosen symbol gets an entry in `library_editors.publication.kicad_import` with
+its `name`, its `status`, the native `id` where it has one, the record's `file`
+for a new symbol and the `reason` of a refusal, failed or unconfirmed write:
+
+| Status | Meaning |
+| --- | --- |
+| `new` | Dry run only: the import would publish it |
+| `imported` | Published as revision 1 of a new native symbol |
+| `available` | The destination already has a symbol with this ID and the same content |
+| `differs` | The destination has a symbol with this ID and other content; skipped |
+| `refused` | Not imported, with the `reason` |
+| `not_written` | Its write failed before it became visible, with the `reason`; the import went on |
+| `unconfirmed` | It may be visible, but its write isn't confirmed; the import stopped there |
+| `not_attempted` | Not tried: chosen after an `unconfirmed` symbol, or the app stopped waiting for the import |
+
+Each imported symbol is an ordinary native symbol in format
+`pcbcraft-symbol/9`. Its `source` record keeps where it came from: `kind` is
+`kicad-symbol`, `reference` the [content revision](#content-revision) and
+`locator` the KiCad file or folder name and the symbol's name, such as
+`Device.kicad_sym:R`. The path is never stored. Like every native symbol, it
+takes the destination library's license, so choose a destination whose license
+fits the KiCad library's.
+
+An existing symbol never gets a new revision from an import, so changes made to
+it after an earlier import are kept. Two symbols count as the same when only
+their published revision and their `source` record differ; a changed name or
+any other change makes them differ. To import a symbol that differs anyway,
+give it a `copy_as` ID that the destination doesn't use yet.
+
+A symbol is also refused when the KiCad library has no symbol of that name,
+when its `copy_as` isn't a valid native ID or is already used in the
+destination, and when another chosen symbol is imported under the same ID. So
+repeating an import that saved a symbol under `copy_as` refuses that choice,
+because the copy now uses the ID; it isn't reported as `available`.
+
+While a symbol is `unconfirmed`, the next call, with or without `dry_run`,
+verifies that symbol and imports nothing else, and other publications are
+refused until it is verified. Verifying never writes. The symbol is confirmed
+only when the destination's manifest still reads as it did and the symbol's file
+holds exactly what the import wrote; the symbol's file and its folders are then
+synced to disk. The manifest is compared, not synced. Otherwise, for
+example when the file is missing, was renamed or holds something else, the
+symbol is released and the destination is reloaded, so symbols saved earlier in
+the same import appear in the library. When the reload fails, the folder now
+holds another library or the library sources changed meanwhile, the notice asks
+you to refresh the source first. Import again to see what the library holds:
+saved symbols are reported as `available`. The summary is cleared when the
+verification starts; the notice reports its result.
 
 ## Coverage
 

@@ -116,6 +116,9 @@ impl PcbApp {
             }
             let registration =
                 self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Only registered folder libraries can be deleted")?.clone();
+            if registration.path.starts_with(git::PREFIX) {
+                return Err("Git connections are read-only; use Disconnect instead".into());
+            }
             let generation = self.session.libraries().generation();
             let (send, receive) = mpsc::channel();
             let ctx = ctx.clone();

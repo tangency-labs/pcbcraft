@@ -239,9 +239,19 @@ fn stated(nm: Option<i64>) -> String {
     nm.map_or_else(|| UNKNOWN.to_owned(), length)
 }
 
-/// A stated symmetric tolerance, or nothing when the value it belongs to has none.
+/// A stated symmetric tolerance, or [`UNKNOWN`].
 fn tolerance(nm: Option<i64>) -> String {
-    nm.map_or_else(String::new, |nm| format!("±{}", length(nm)))
+    nm.map_or_else(|| UNKNOWN.to_owned(), |nm| format!("±{}", length(nm)))
+}
+
+/// The finished thickness with its tolerance, saying which of them the board does not state. A
+/// tolerance without a thickness is left out.
+fn finished_thickness(thickness_nm: Option<i64>, tolerance_nm: Option<i64>) -> String {
+    match (thickness_nm, tolerance_nm) {
+        (Some(nm), Some(margin)) => format!("{} ±{}", length(nm), length(margin)),
+        (Some(nm), None) => format!("{}, tolerance not specified", length(nm)),
+        (None, _) => UNKNOWN.to_owned(),
+    }
 }
 
 /// The drill table: one row per tool, then the totals.
@@ -334,7 +344,7 @@ fn stackup_table(setup: Option<&BoardSetup>) -> Table {
         let mask = |side: Side, name: &str| {
             let mask = setup.solder_mask(side);
             let material = mask.and_then(|mask| mask.material.clone()).unwrap_or_else(|| UNKNOWN.to_owned());
-            vec![name.into(), material.into(), stated(mask.map(|mask| mask.thickness_nm)).into(), "".into()]
+            vec![name.into(), material.into(), stated(mask.map(|mask| mask.thickness_nm)).into(), UNKNOWN.into()]
         };
         rows.push(mask(Side::Front, "Top solder mask"));
         for stratum in &setup.stackup().strata {
@@ -364,10 +374,10 @@ fn stackup_table(setup: Option<&BoardSetup>) -> Table {
     Table {
         title: "Stackup, top to bottom",
         columns: vec![
-            ("Layer", 0.27, TextAlign::Start),
-            ("Material", 0.32, TextAlign::Start),
-            ("Thickness", 0.235, TextAlign::End),
-            ("Tolerance", 0.175, TextAlign::End),
+            ("Layer", 0.228, TextAlign::Start),
+            ("Material", 0.312, TextAlign::Start),
+            ("Thickness", 0.23, TextAlign::End),
+            ("Tolerance", 0.23, TextAlign::End),
         ],
         rows,
     }
@@ -377,12 +387,12 @@ fn stackup_table(setup: Option<&BoardSetup>) -> Table {
 fn board_table(setup: Option<&BoardSetup>, size: [i64; 2], recesses: usize) -> Table {
     let stack = setup.map(BoardSetup::stackup);
     let layers = setup.map_or_else(|| UNKNOWN.to_owned(), |setup| setup.copper_stack().count().to_string());
-    let finished = stack.and_then(|stack| stack.finished_thickness_nm);
-    let margin = tolerance(stack.and_then(|stack| stack.finished_thickness_tolerance_nm));
+    let finished =
+        stack.map_or_else(|| UNKNOWN.to_owned(), |stack| finished_thickness(stack.finished_thickness_nm, stack.finished_thickness_tolerance_nm));
     let mut rows: Vec<Vec<Cell>> = vec![
         vec!["Size".into(), format!("{} × {}", length(size[0]), length(size[1])).into()],
         vec!["Copper layers".into(), layers.into()],
-        vec!["Finished thickness".into(), format!("{} {margin}", stated(finished)).trim_end().into()],
+        vec!["Finished thickness".into(), finished.into()],
     ];
     if let Some(least) = stack.and_then(|stack| stack.declared_minimum_thickness_nm) {
         rows.push(vec!["Minimum thickness".into(), length(least).into()]);
@@ -727,6 +737,7 @@ impl BoardView<'_> {
     /// describes. Refuses a board without a closed Board Outline and one whose holes the drill
     /// files cannot hold.
     pub fn fabrication_drawing(self) -> Result<FabricationDrawing, CommandError> {
+        self.require_through_vias("The fabrication drawing").map_err(CommandError::Unavailable)?;
         let drawings = self.profile_drawings().map_err(CommandError::Unavailable)?;
         let outline: Vec<_> =
             drawings.iter().filter(|drawing| drawing.closed).map(Contour::new).collect::<Result<_, _>>().map_err(CommandError::Unavailable)?;

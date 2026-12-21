@@ -1083,22 +1083,37 @@ pub(crate) struct Chain<'r> {
 /// `name` or a parent is missing, or when the chain loops or takes more than [`MAX_EXTENDS`] steps.
 pub(crate) fn chain<'r>(name: &str, raw: &'r BTreeMap<String, RawLibSymbol>) -> Result<Chain<'r>, BrokenChain> {
     let own = raw.get(name).ok_or_else(|| BrokenChain::Missing(name.to_owned()))?;
+    let (up, end) = walk(name, |key| raw.get_key_value(key).map(|(key, raw)| (key.as_str(), raw.extends.as_deref())));
+    end?;
+    Ok(Chain { own, up: up.into_iter().filter_map(|key| raw.get_key_value(key)).map(|(key, raw)| (key.as_str(), raw)).collect() })
+}
+
+/// The names up the `extends` chain of the symbol named `name`, nearest first, as they are
+/// filed, and how the chain ends: at a symbol that extends none, or broken as [`chain`] says.
+/// A broken chain gives the names up to where it breaks, so a caller holding only those
+/// symbols reaches the same verdict. `lookup` gives a symbol's filed name and the name it
+/// extends, as written; `name` itself must be filed.
+///
+/// [`chain`] and a library index walk the same way, so both read a parent the same way: by its
+/// full name, or by its entry name within the same library (`Lib:Parent` for `Lib:Child`).
+pub(crate) fn walk<'r>(name: &str, lookup: impl Fn(&str) -> Option<(&'r str, Option<&'r str>)>) -> (Vec<&'r str>, Result<(), BrokenChain>) {
     let library = name.rsplit_once(':').map(|(library, _)| library);
     let mut up = Vec::new();
-    let mut drawn = own;
-    while let Some(parent) = &drawn.extends {
+    let Some((_, mut extends)) = lookup(name) else {
+        return (up, Err(BrokenChain::Missing(name.to_owned())));
+    };
+    while let Some(parent) = extends {
         if up.len() >= MAX_EXTENDS {
-            return Err(BrokenChain::TooLong);
+            return (up, Err(BrokenChain::TooLong));
         }
         let full = library.map(|library| format!("{library}:{parent}"));
-        let (name, next) = raw
-            .get_key_value(parent.as_str())
-            .or_else(|| full.and_then(|f| raw.get_key_value(&f)))
-            .ok_or_else(|| BrokenChain::Missing(parent.clone()))?;
-        up.push((name.as_str(), next));
-        drawn = next;
+        let Some((key, next)) = lookup(parent).or_else(|| full.and_then(|full| lookup(&full))) else {
+            return (up, Err(BrokenChain::Missing(parent.to_owned())));
+        };
+        up.push(key);
+        extends = next;
     }
-    Ok(Chain { own, up })
+    (up, Ok(()))
 }
 
 /// A library symbol from its [`chain`]: the drawing from the end of the chain, its own fields,

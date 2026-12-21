@@ -1,5 +1,7 @@
 # Library editor keyboard shortcuts
 
+See [platform defaults and delivery limits](../shortcut-platforms.md) for the native and browser keys.
+
 This page covers keyboard shortcuts in the **Symbol Editor**, **Footprint
 Editor**, and **Parts Library**.
 For the shared input gates and the application-level chord notation, see
