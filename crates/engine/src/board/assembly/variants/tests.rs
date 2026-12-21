@@ -773,6 +773,60 @@ mod substitution {
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     }
 
+    #[test]
+    fn channel_overrides_recover_when_multiple_bindings_become_stale() {
+        use crate::instances::InstanceOverrides;
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let p = s.project().unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 3).unwrap();
+        let [first, second, third] = &records.component_instances[..] else { panic!() };
+        let definition = first.definition;
+        let pinned = p.components().next().unwrap().part.as_ref();
+        let kept = InstanceOverrides { value: Some("220 Ohm".into()), ..Default::default() };
+        let edited = p.with_instance_overrides(&records, first.circuit_use, definition, kept).unwrap();
+        let mut stale_choice = InstanceOverrides::default();
+        stale_choice.set_part(pinned);
+        let edited = p.with_instance_overrides(&edited, second.circuit_use, definition, stale_choice.clone()).unwrap();
+        let edited = p.with_instance_overrides(&edited, third.circuit_use, definition, stale_choice).unwrap();
+        apply(&mut s, crate::part_instances::SET_PART, json!({"component":component,"manufacturer":null}));
+        let p = s.project().unwrap();
+        assert!(p.instance_netlist(&edited).unwrap_err().contains("Missing pinned instance manufacturer."));
+        assert_eq!(p.instance_properties(&edited, first.circuit_use, definition).unwrap().resolved.value(), "220 Ohm");
+        assert!(p.instance_properties(&edited, second.circuit_use, definition).unwrap_err().contains("Missing pinned instance manufacturer."));
+        assert!(p.instance_properties(&edited, third.circuit_use, definition).unwrap_err().contains("Missing pinned instance manufacturer."));
+        let after_second = p.with_instance_overrides(&edited, second.circuit_use, definition, InstanceOverrides::default()).unwrap();
+        assert!(p.instance_netlist(&after_second).unwrap_err().contains(&format!("component-{}", third.id)));
+        let updated = InstanceOverrides { value: Some("330 Ohm".into()), ..Default::default() };
+        let after_second = p.with_instance_overrides(&after_second, second.circuit_use, definition, updated).unwrap();
+        assert_eq!(p.instance_properties(&after_second, second.circuit_use, definition).unwrap().resolved.value(), "330 Ohm");
+        let bad = InstanceOverrides { value: Some("not a resistance".into()), ..Default::default() };
+        assert!(p.with_instance_overrides(&after_second, second.circuit_use, definition, bad).is_err());
+        let recovered = p.with_instance_overrides(&after_second, third.circuit_use, definition, InstanceOverrides::default()).unwrap();
+        let netlist = p.instance_netlist(&recovered).unwrap();
+        assert_eq!(netlist.components[0].value, "220 Ohm");
+        assert_eq!(netlist.components[1].value, "330 Ohm");
+        assert_eq!(netlist.components[2].value, p.components().next().unwrap().value());
+    }
+
+    #[test]
+    fn channel_overrides_reject_part_override_on_power_symbols() {
+        use crate::instances::InstanceOverrides;
+        let (mut s, _) = fixture();
+        let symbol = s.libraries.symbol("power", "gnd", 1).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        let place =
+            json!({"library":"power","definition":"gnd","definition_revision":1,"definition_digest":digest,"value":"VCC","x_nm":20_000_000,"y_nm":0});
+        apply(&mut s, crate::PLACE_SYMBOL, place);
+        let p = s.project().unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+        let power =
+            records.component_instances.iter().filter(|row| p.components[&row.definition].definition.power_terminal().is_some()).nth(1).unwrap();
+        let mut choice = InstanceOverrides::default();
+        choice.set_part(p.components().find_map(|c| c.part.as_ref()));
+        let error = p.with_instance_overrides(&records, power.circuit_use, power.definition, choice).unwrap_err();
+        assert!(error.contains("Power symbols"), "{error}");
+    }
+
     /// The exact pinned request for a part of the demo library, with an optional MPN record.
     fn request(s: &Session, id: &str, manufacturer: Option<&str>) -> Value {
         let reference = Reference { library: "parts-demo".into(), id: id.into(), revision: 1 };

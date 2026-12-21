@@ -305,7 +305,7 @@ impl Project {
     /// expansion must never fall back to the first occurrence of a definition. Designators of
     /// added parts must equal their naming scheme's rendering. Returns the channel sheet and
     /// the channel index of each added use that has parts.
-    fn validate_channels(&self, records: &Instances) -> Result<(SheetTarget, BTreeMap<Uuid, usize>), String> {
+    pub(super) fn validate_channels(&self, records: &Instances) -> Result<(SheetTarget, BTreeMap<Uuid, usize>), String> {
         let naming = records.channel_naming.as_ref();
         if let Some(naming) = naming {
             naming.check()?;

@@ -49,7 +49,7 @@ pub struct InstanceProperties {
 impl Project {
     /// Inspect by use and definition, independent of designator changes and row order.
     pub fn instance_properties(&self, records: &Instances, circuit_use: Uuid, definition: u64) -> Result<InstanceProperties, String> {
-        self.instance_netlist(records)?;
+        self.validate_channels(records)?;
         let row =
             records.component_instances.iter().find(|p| p.circuit_use == circuit_use && p.definition == definition).ok_or("Unknown instance.")?;
         Ok(InstanceProperties {
@@ -61,7 +61,8 @@ impl Project {
 
     /// Preview a replacement of one binding's explicit fields. Pass the inspected choices with
     /// one field changed to preserve the rest, or `Default::default()` to reset both. Validate
-    /// the result rather than the old choices so a stale selection can still be reset.
+    /// the channel structure and only this binding's new choices so simultaneously stale
+    /// bindings can still be reset one at a time.
     pub fn with_instance_overrides(
         &self,
         records: &Instances,
@@ -70,10 +71,13 @@ impl Project {
         overrides: InstanceOverrides,
     ) -> Result<Instances, String> {
         let mut next = records.clone();
-        let row =
-            next.component_instances.iter_mut().find(|p| p.circuit_use == circuit_use && p.definition == definition).ok_or("Unknown instance.")?;
-        row.overrides = overrides;
-        self.instance_netlist(&next)?;
+        let index =
+            next.component_instances.iter().position(|p| p.circuit_use == circuit_use && p.definition == definition).ok_or("Unknown instance.")?;
+        next.component_instances[index].overrides = overrides;
+        self.validate_channels(&next)?;
+        if !next.component_instances[index].overrides.is_empty() {
+            self.resolve_instance(&next.component_instances[index])?;
+        }
         Ok(next)
     }
 
@@ -85,6 +89,9 @@ impl Project {
         part.reference_number = row.reference_number;
         part.reference.clone_from(&row.reference);
         let apply = || -> Result<PartInstance, String> {
+            if !row.overrides.is_empty() && part.definition.power_terminal().is_some() {
+                return Err("Power symbols define electrical net connectivity and cannot be overridden per instance.".into());
+            }
             if let Some(record) = &row.overrides.part {
                 let selection = self.instance_selection(record)?;
                 if selection.resolved.schematic_symbol()? != &part.definition {

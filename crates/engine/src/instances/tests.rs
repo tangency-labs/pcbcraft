@@ -166,6 +166,39 @@ fn channel_overrides_follow_identity_and_reset_to_the_current_default() {
     assert!(p.instance_netlist(&invalid).unwrap_err().contains(&format!("component-{}", third.id)));
 }
 
+#[test]
+fn channel_overrides_reject_power_symbols() {
+    let mut s = channel_session(&["SIGNAL"]);
+    let symbol = s.libraries.symbol("power", "gnd", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&symbol).unwrap();
+    apply(
+        &mut s,
+        crate::PLACE_SYMBOL,
+        json!({"library":"power","definition":"gnd","definition_revision":1,"definition_digest":digest,"value":"VCC","x_nm":20_000_000,"y_nm":0}),
+    );
+    let p = s.project().unwrap();
+    let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+    let power_rows: Vec<_> =
+        records.component_instances.iter().filter(|row| p.components[&row.definition].definition.power_terminal().is_some()).collect();
+    assert_eq!(power_rows.len(), 2);
+    let resistor_row = records.component_instances.iter().find(|row| p.components[&row.definition].definition.power_terminal().is_none()).unwrap();
+    let override_value = InstanceOverrides { value: Some("GND".into()), ..Default::default() };
+    for row in &power_rows {
+        assert_eq!(p.instance_properties(&records, row.circuit_use, row.definition).unwrap().resolved.value(), "VCC");
+        let error = p.with_instance_overrides(&records, row.circuit_use, row.definition, override_value.clone()).unwrap_err();
+        assert!(error.contains("Power symbols"), "{error}");
+    }
+    let added = power_rows[1];
+    let mut tampered = records.clone();
+    tampered.component_instances.iter_mut().find(|row| row.id == added.id).unwrap().overrides = override_value;
+    assert!(p.instance_netlist(&tampered).unwrap_err().contains("Power symbols"));
+    assert!(p.instance_properties(&tampered, added.circuit_use, added.definition).unwrap_err().contains("Power symbols"));
+    assert_eq!(p.instance_properties(&tampered, resistor_row.circuit_use, resistor_row.definition).unwrap().resolved.ordinal, resistor_row.id);
+    let recovered = p.with_instance_overrides(&tampered, added.circuit_use, added.definition, InstanceOverrides::default()).unwrap();
+    let netlist = p.instance_netlist(&recovered).unwrap();
+    assert!(netlist.components.iter().filter(|c| c.kind == crate::netlist::ComponentKind::Power).all(|c| c.value == "VCC"));
+}
+
 /// A scheme with the given designators, label and separator.
 fn scheme(designators: DesignatorScheme, label: ChannelLabel, separator: &str) -> ChannelNaming {
     ChannelNaming { designators, label, separator: separator.into() }
