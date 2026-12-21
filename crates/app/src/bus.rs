@@ -636,7 +636,18 @@ mod tests {
                 let paper = pcbcraft_chrome::paper::Appearance { canvas: other, surround, paper: None };
                 let surface = |x_nm| crate::schematic_canvas::surface_at(project, Point { x_nm, y_nm: 0 }, paper);
                 assert_eq!([surface(0), surface(25_400_000)], [surround, other], "the bus crosses the page edge");
-                paint(&ui.painter_at(ui.max_rect()), ui.max_rect(), &Camera::default(), project, None, None, None, paper, false);
+                paint(
+                    &ui.painter_at(ui.max_rect()),
+                    ui.max_rect(),
+                    &Camera::default(),
+                    project,
+                    None,
+                    None,
+                    &Selection::default(),
+                    paper,
+                    false,
+                    false,
+                );
             });
             h.run();
             let lines = h.output().shapes.iter().filter_map(|shape| match &shape.shape {
@@ -698,7 +709,18 @@ mod tests {
         let tool = Tool::Bus { revision: session.revision(), points: vec![p(-2, 0), p(-1, 0)] };
         let render = |hatch: bool| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint(&ui.painter_at(rect), rect, &camera, &project, Some(&tool), Some(p(1, 0)), None, Default::default(), hatch);
+                paint(
+                    &ui.painter_at(rect),
+                    rect,
+                    &camera,
+                    &project,
+                    Some(&tool),
+                    Some(p(1, 0)),
+                    &Selection::default(),
+                    Default::default(),
+                    hatch,
+                    false,
+                );
             });
             output.textures_delta.clear();
             output.shapes.into_iter().map(|clipped| clipped.shape).collect::<Vec<_>>()
