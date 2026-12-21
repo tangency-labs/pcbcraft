@@ -475,7 +475,7 @@ selected instance now uses another symbol, and the draft stays open. Start a new
 copy from the symbol now placed.
 
 Apply pins a fresh immutable symbol under `project-<project-uuid>` at revision
-`1` in saved symbol format 12, with the origin's library, ID and revision recorded
+`1` in saved symbol format 13, with the origin's library, ID and revision recorded
 in `provenance.origin`. The origin licence comes from the pinned symbol, not
 editable draft metadata. For older shipped symbols whose simulation model was
 inferred from their library address, the copy saves that binding explicitly so

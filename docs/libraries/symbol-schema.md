@@ -66,7 +66,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–12 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–13 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -125,10 +125,11 @@ the draft to `pcbcraft-library-item/12` and exports version 9, an explicit
 unchanged. A new revision that changes the record is a structural change for
 project symbol updates, like a change of library attribution.
 
-Saved Project-only version 12 retains the version 11 geometry, optional `source`
-record and optional `simulation` binding, and requires `provenance.origin`. An
-independent copy made for standalone publication uses its ordinary version
-without the Project-only provenance envelope.
+Saved Project-only version 13 retains the version 11 geometry, optional `source`
+record, optional `simulation` binding and optional version 12 `swap_groups`, and
+requires `provenance.origin`. An independent copy made for standalone
+publication uses its ordinary version without the Project-only provenance
+envelope.
 
 A placed part instance also owns `designator_locked`, independently of its
 symbol definition and unit drawings. All placed units share that flag; unit
