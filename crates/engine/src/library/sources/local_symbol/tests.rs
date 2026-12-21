@@ -681,19 +681,15 @@ fn swap_group_symbol_forks_to_format_13_and_roundtrips() {
 
     let mut draft = Draft::from_symbol(&session.snapshot().unwrap().components[&ordinal].definition).unwrap();
     draft.name = "Swappable NPN Local".into();
-    let applied = session
-        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id.clone()], "item": draft, "expected_revision": session.revision()}))
-        .unwrap();
+    let applied =
+        session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id.clone()], "item": draft, "expected_revision": session.revision()})).unwrap();
     assert_eq!(applied["applied"], true);
 
     let after = session.snapshot().unwrap();
     let def = &after.components[&ordinal].definition;
     assert_eq!(def.format(), crate::library::SYMBOL_FORMAT_V13);
     assert_eq!(def.swap_groups().pins, vec![vec!["C".to_owned(), "E".to_owned()]]);
-    assert_eq!(
-        def.provenance.as_ref().unwrap().origin,
-        Some(Reference { library: "swap-demo".into(), id: "swappable-npn".into(), revision: 1 })
-    );
+    assert_eq!(def.provenance.as_ref().unwrap().origin, Some(Reference { library: "swap-demo".into(), id: "swappable-npn".into(), revision: 1 }));
 
     let saved = encode_documents(after).unwrap();
     let reopened = decode_documents(&saved).unwrap();
@@ -708,9 +704,8 @@ fn swap_group_symbol_forks_to_format_13_and_roundtrips() {
     // Re-editing the format-13 local copy keeps its swap groups as well.
     let mut second_draft = Draft::from_symbol(reopened_def).unwrap();
     second_draft.name = "Swappable NPN Local 2".into();
-    let second = session
-        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id], "item": second_draft, "expected_revision": session.revision()}))
-        .unwrap();
+    let second =
+        session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id], "item": second_draft, "expected_revision": session.revision()})).unwrap();
     assert_eq!(second["applied"], true);
     let final_def = &session.snapshot().unwrap().components[&ordinal].definition;
     assert_eq!(final_def.format(), crate::library::SYMBOL_FORMAT_V13);
@@ -734,9 +729,7 @@ fn older_retained_shipped_revision_keeps_shipped_license() {
     assert!(session.snapshot().unwrap().components[&ordinal].definition.provenance.is_none());
 
     let draft = forked_edited_symbol(&session, &id);
-    let applied = session
-        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id], "item": draft, "expected_revision": session.revision()}))
-        .unwrap();
+    let applied = session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id], "item": draft, "expected_revision": session.revision()})).unwrap();
     assert_eq!(applied["applied"], true);
     let after = session.snapshot().unwrap();
     let provenance = after.components[&ordinal].definition.provenance.as_ref().unwrap();
