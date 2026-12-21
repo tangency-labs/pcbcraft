@@ -22,7 +22,7 @@ icons, artwork, library assets or example project files informed the implementat
 | Reference | Documented feature | PCBcraft direction |
 | --- | --- | --- |
 | [KiCad 10 Schematic Editor](https://docs.kicad.org/10.0/en/eeschema/eeschema.html), Editing symbol properties / Properties Manager | A selection inspector complements a detailed properties dialog; compatible properties can be edited across a selection. | Keep the compact inspector and expanded form on the same command path. Add bulk editing only for explicitly supported common properties. |
-| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin tables can be previewed and validated, and creating pins from them remains later bounded work. |
+| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin tables can be previewed and validated, and a table that fits the [symbol generation limits](../capabilities/libraries.md) generates one symbol unit per table unit. Re-importing a changed table previews the differences against the current symbol by terminal number. |
 | [KiCad 10 PCB Editor](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html), Footprint editor / Footprint pads | Footprint authoring has its own canvas; pads have explicit numbers, geometry and technology. Repeated placement, pad tables, arrays and defaults assist larger packages. | Start with original SMD and plated-hole geometry supported by the native schema. Keep pad numbers distinct from positions and preserve mappings. Provide arrays with automatic unused numbers; leave bulk pad tables for a subsequent slice. |
 | Same manual, Checking footprints | Checks cover courtyard problems, holes/annuli, incompatible layers and copper or silkscreen collisions. | Report the checks actually implemented. A definition passing schema validation must not be presented as manufacturing-qualified or as passing full DRC. |
 | [Altium: Creating a Schematic Symbol](https://www.altium.com/documentation/altium-designer/components-libraries/creating-schematic-symbol) | Graphics and electrically active pin ends are separate; symbol-level and primitive-level properties are contextual. | Keep the selected primitive's inspector separate from definition metadata. Show connection points clearly while editing. |
@@ -85,7 +85,8 @@ history shared by its views. Selection, camera, panel visibility, ribbon tab and
 pending fields belong to individual panes. Closing a pane or non-last window
 retains the document and its unapplied fields; Review edits can recover fields
 from a closed pane. The last window and explicit Quit protect unsaved definitions
-before the ordinary project-close decision. Closing the original native window
+before the ordinary project-close decision. The item an editor creates when you
+first open it has nothing to save until you edit it. Closing the original native window
 preserves the remaining window's identity and services.
 
 Definition pane placements currently last for the application session. While
@@ -265,7 +266,8 @@ The editable JSON envelope has its own versions. Plain single-unit and multi-uni
 symbol drafts start at `pcbcraft-library-item/1` and `pcbcraft-library-item/2`,
 respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
-keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
+keeps that version. Symbols with [swap groups](symbol-schema.md#pin-and-gate-swap-groups) use
+`pcbcraft-library-item/20` and export `pcbcraft-symbol/12`. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, `pcbcraft-library-item/4` with
 plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 `pcbcraft-library-item/10` with format-14 extended footprint records, and
@@ -324,7 +326,8 @@ Workshop, not to J1 in this project*. The Publish dialog adds that projects load
 library can use the new revision while the part keeps the revision it pins. Placed
 footprints take a new revision after you review **Libraries → Updates**; placed symbols take
 only a new drawing, name or default value that way, and their pins must keep their connection
-points and names. Any other change is refused, and so is a redrawn symbol of a generic part; see
+points and names. Any other change is refused. A generic part follows the same rule for a redrawn
+revision of its own symbol; see
 [adopt compatible revisions](native-library-sources.md#adopt-compatible-revisions).
 Both cues disappear once the document is published as a copy under a new identity, and
 live clients read them from `opened_from` (reference, library, item ID and the revision

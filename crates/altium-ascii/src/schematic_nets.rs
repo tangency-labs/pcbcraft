@@ -11,6 +11,9 @@ use std::ops::Bound::Excluded;
 use crate::framing::{Dialect, FrameError, Limits, Record, Records};
 use crate::values::decode_integer;
 
+mod conversion;
+pub use conversion::{ConversionSheet, Part, TerminalPin, read_conversion_sheet};
+
 const MAX_RECORDS: usize = 100_000;
 const MAX_VERTICES: usize = 200_000;
 const MAX_WIRE_VERTICES: usize = 4_096;
@@ -120,13 +123,13 @@ impl Sheet {
         let line = record.line();
         match record.kind() {
             Some(b"1") => {
-                part(record)?;
+                part(record, 2)?;
                 self.parts.insert(index);
             }
-            Some(b"2") => self.pins.push(pin(record)?),
+            Some(b"2") => self.pins.push(pin(record, false)?),
             Some(b"17") => self.power.push((line, location(record)?, identifier(record, "TEXT")?)),
             Some(b"27") => {
-                let vertices = wire(record, MAX_VERTICES - self.vertex_count)?;
+                let vertices = wire(record, MAX_VERTICES - self.vertex_count, "wire vertex count is outside the reader limits")?;
                 self.vertex_count += vertices.len();
                 self.wires.push((line, vertices));
             }
@@ -261,7 +264,7 @@ fn location(record: &Record) -> Result<Point, NetReadError> {
 }
 
 /// Validate that a component stays within the verified single-unit, unmirrored, standard subset.
-fn part(record: &Record) -> Result<(), NetReadError> {
+fn part(record: &Record, max_orientation: i64) -> Result<(), NetReadError> {
     let line = record.line();
     reject_fractional_location(record)?;
     if integer(record, "PARTCOUNT")? != 2
@@ -274,7 +277,7 @@ fn part(record: &Record) -> Result<(), NetReadError> {
     if optional(record, "ISMIRRORED")?.is_some_and(|value| !value.eq_ignore_ascii_case(b"F") && !value.eq_ignore_ascii_case(b"FALSE")) {
         return Err(sheet_error(line, "mirrored components are unsupported"));
     }
-    if !(0..=2).contains(&optional_integer(record, "ORIENTATION")?.unwrap_or(0)) {
+    if !(0..=max_orientation).contains(&optional_integer(record, "ORIENTATION")?.unwrap_or(0)) {
         return Err(sheet_error(line, "component orientation is outside the verified subset"));
     }
     if optional_integer(record, "COMPONENTKIND")?.unwrap_or(0) != 0 {
@@ -284,7 +287,7 @@ fn part(record: &Record) -> Result<(), NetReadError> {
 }
 
 /// Work from the already-rotated sheet position and direction, not the symbol's body position.
-fn pin(record: &Record) -> Result<Pin, NetReadError> {
+fn pin(record: &Record, conversion: bool) -> Result<Pin, NetReadError> {
     let line = record.line();
     let (x, y) = location(record)?;
     if record.property("PINLENGTH_FRAC").is_some() {
@@ -301,13 +304,14 @@ fn pin(record: &Record) -> Result<Pin, NetReadError> {
     if integer(record, "OWNERPARTID")? != 1 || optional_integer(record, "OWNERPARTDISPLAYMODE")?.unwrap_or(0) != 0 || length <= 0 {
         return Err(sheet_error(line, "expected a pin of the active unit with positive length"));
     }
-    if optional_integer(record, "ELECTRICAL")?.unwrap_or(0) != PASSIVE_PIN_TYPE {
+    if !conversion && optional_integer(record, "ELECTRICAL")?.unwrap_or(0) != PASSIVE_PIN_TYPE {
         return Err(sheet_error(line, "only passive pins are supported"));
     }
     let end = match flags & 3 {
         0 => x.checked_add(length).map(|end| (end, y)),
         1 => y.checked_add(length).map(|end| (x, end)),
         2 => x.checked_sub(length).map(|end| (end, y)),
+        3 if conversion => y.checked_sub(length).map(|end| (x, end)),
         _ => return Err(sheet_error(line, "pin direction is outside the verified subset")),
     };
     Ok(Pin {
@@ -319,10 +323,14 @@ fn pin(record: &Record) -> Result<Pin, NetReadError> {
 }
 
 /// Read bounded, distinctly numbered orthogonal wire vertices in a single property pass.
-fn wire(record: &Record, remaining: usize) -> Result<Vec<Point>, NetReadError> {
+fn wire(record: &Record, remaining: usize, budget_error: &'static str) -> Result<Vec<Point>, NetReadError> {
     let line = record.line();
-    let count = usize::try_from(integer(record, "LOCATIONCOUNT")?).unwrap_or_default();
-    if !(2..=MAX_WIRE_VERTICES.min(remaining)).contains(&count) {
+    let raw = integer(record, "LOCATIONCOUNT")?;
+    if raw < 2 {
+        return Err(sheet_error(line, "wire vertex count is outside the reader limits"));
+    }
+    let count = usize::try_from(raw).ok().filter(|&count| count <= remaining).ok_or_else(|| sheet_error(line, budget_error))?;
+    if count > MAX_WIRE_VERTICES {
         return Err(sheet_error(line, "wire vertex count is outside the reader limits"));
     }
     let mut coords = vec![(None, None); count];

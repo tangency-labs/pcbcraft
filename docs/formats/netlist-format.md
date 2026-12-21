@@ -107,6 +107,9 @@ the display name and sorted authored names captured in the board's accepted
 baseline. Older baselines without a stored display name derive it from the
 smallest accepted authored name or a historical reference and terminal designator.
 Pending schematic renames do not supply accepted net names.
+A display name carries its sheet path only while another net has the same name. When the last label
+with that name leaves one sheet, the net on the other sheet therefore changes from `Main/B::CLK` to
+`CLK`, with the same `id` and `names`. Match nets between exports by `id`, not by `name`.
 
 `terminals` lists the joined part terminals as `{part, terminal}`, the same
 logical address that commands such as `schematic.set_no_connect` accept. Each
@@ -193,8 +196,11 @@ These are separate from the transport limits:
   snapshot. The engine's **8 MiB** limit on decoded netlist text still applies.
 
 The engine also refuses a comparison report that would exceed **16 MiB** of
-encoded JSON or **16,384** entries across `differences`, `notes` and `net_changes`. It checks
-this as it assembles the report; it does not return a truncated comparison.
+encoded JSON or **16,384** entries across `differences`, `notes`, `net_changes` and, in a full
+report, net rows. It counts the entries and their bytes as it assembles the
+report, then checks the complete encoded report against the 16 MiB limit
+before returning it, so a report that fits is never refused for its fixed
+framing. It does not return a truncated comparison.
 
 The reader rejects duplicate definitions or persistent net IDs, and repeated
 or unknown placements. An accepted-board file must place every defined
@@ -242,6 +248,101 @@ renamed or reordered therefore matches, with the renames as notes. Reordering th
 component, terminal, net or pad lists alone can leave both result lists empty while
 `identical` is false.
 
+### Comparing several netlists
+
+Instead of `netlist`, pass `inputs`: a list of 2 to 8 inputs, each `"open"` (the
+open project, as it exports now) or `{"netlist": text}`. Passing both, or
+neither, is refused. The first input is the reference and every other input is
+compared with it, so two files can be compared with no project open. `"open"`
+follows the first file's basis: the project netlist, or the accepted netlist of
+the board an accepted file names. Each text has the same 8 MiB limit, and all
+the comparisons together share the 16 MiB and 16,384-entry report limits.
+Fewer than 2 or more than 8 inputs are refused as invalid parameters.
+
+The `comparison` then has `matches` and `identical`, true only when they hold for
+every input, and `comparisons`: one entry per input after the first, in order,
+each with the fields above. In each entry the reference is the expected side
+and that input the found side.
+
+`report: "full"` (the default is `"summary"`) also returns `nets`, which a viewer
+can show as a tree, one row per net with its terminals. It is accepted with
+`netlist` as well, where the open project is the first input and the file the
+second. The reference's nets come first, in its order, then each other input's
+nets with no counterpart in the reference. These additions share a row if they
+have the same persistent ID or if both lack IDs and have exactly the same
+nonempty set of `(part, terminal)` pairs. A name alone never groups additions.
+Each row has the `name` of the net in
+the first input that has it, `indices` (the net's index in each input's `nets`,
+or null), `status` and `terminals`. Each terminal row has `part`, `terminal` and
+`status`. A net row lists the terminals that some input places on that net, so
+a terminal that no input lists on any net, such as one only in `unconnected`,
+has no terminal row: the full report is a list of nets, not of every pin.
+Every `status` list has one entry per input, in input order:
+
+- A net is `same` when both the reference and the input have it with identical
+  terminals, `differs` when the input has it but the reference lacks it or has
+  different terminals, and `missing` when the input lacks it. The reference's
+  own entry is `same` for its own nets and `missing` otherwise.
+- A terminal is `same` when the input agrees with the reference about it being
+  on this net, `missing` when only the reference lists it there, and `differs`
+  when only that input does. The reference's own entry is `same` when it lists
+  the terminal on the net, otherwise `missing`.
+
+Each net row is one entry toward the 16,384-entry limit, and its encoded bytes
+count toward the 16 MiB limit. Moving or flipping footprints alone does not
+change a board's accepted netlist export, because placement coordinates,
+rotation and board side are not recorded in the netlist. A mirrored layout of
+the same project and board therefore compares identical when project/board
+identities and other netlist fields are unchanged, and moving one terminal in
+that export lists only that pin change. Independently copied projects or boards
+with different IDs or metadata report those differences or notes even when
+connectivity matches.
+
+From a terminal, `pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]`
+(`--full` may come anywhere in the list) runs the
+same comparison without an editor. Each input is a netlist file, or a saved
+project: a folder, a `.pc` file or a file named `project.json`, opened read-only
+and compared through what it exports, as `"open"` is. It prints the
+`comparison` as JSON and exits 0 when every input is identical to the
+reference, 1 when any input differs, including a difference only in notes such
+as a renamed net, and 2, with the reason on stderr and nothing on stdout,
+when an input is refused. A saved project folder may be named as `.` or `..`.
+
+### Mirrored boards with different pin numbers
+
+Use `pcbcraft-cli compare --pin-map pins.json left.json right.json` with two
+netlist exports, or pass `pin_map` to `project.compare_netlist` with either
+`netlist` (comparing the open project against that export) or two `inputs`.
+For example, if the second board reverses a connector, list its corresponding
+pins using component IDs, not designators:
+
+```json
+[
+  {"reference":{"part":"component-1","terminal":"1"},"twin":{"part":"component-9","terminal":"2"}},
+  {"reference":{"part":"component-1","terminal":"2"},"twin":{"part":"component-9","terminal":"1"}}
+]
+```
+
+This mode checks only the declared pairs, in order; the pair check ignores
+board IDs and placement. With `netlist` or `"open"`, the open project still
+follows the file's basis and board, as above: against an accepted (board)
+export, it uses that same board's export and refuses the call when the board
+is not in the open project. To compare accepted exports of twin boards from
+different boards or projects, pass both exports as two `inputs`. It compares exact net display names across boards; an unlisted or
+unconnected pin has no net (`null`). Each board must have unique, nonempty
+net names. List 1 to 16,384 pairs and use each pin at most once per side.
+A pin is known when its component's `terminals` list it; a net that lists any
+other address does not make that address known.
+Unknown pins, more than two inputs, and `report: "full"` are refused. Each
+export has an 8 MiB limit, as does the CLI's map file; over MCP, `pin_map` is
+bounded by its 16,384 pairs and the request size limit. The report shares the
+16 MiB and 16,384-entry limits. The JSON result has `matches` and `differences`: only
+mismatched pairs appear, with `reference_net` and `twin_net` added. Over the
+CLI, `--pin-map` exits 0 when every mapped pair is on nets of the same name,
+even if the exports differ elsewhere, such as in unmapped pins, components or
+notes; 1 when a mapped pair differs; and 2 for refused input. Exit 0 in this
+mode therefore does not mean the exports are identical.
+
 ### Net membership changes
 
 Each `net_changes` entry describes one net that has a counterpart on both sides,
@@ -263,8 +364,8 @@ never change `matches`. They do not repeat net display names.
 
 Board copper connectivity and other file formats are not part of format 1 or format 2.
 
-`project.compare_netlist` always takes the open design as the expected side. Comparing
-two files with each other, or a project file with a board file, has no command.
+Comparison reads only PCBCraft netlist files and projects; netlists in other tools'
+formats are not compared.
 
 Each sheet appears in the hierarchy once, because the editor refuses repeated sheet
 instances, so each unit has one `occurrence` path. When repeated instances arrive, a
