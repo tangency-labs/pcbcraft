@@ -2856,7 +2856,7 @@ end SYNTH100;
     /// the compact summary and TSV identical while visibly changing their displayed assignments.
     #[test]
     fn loaded_bsdl_package_map_view_distinguishes_swapped_middle_terminals() {
-        let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 1200.0));
+        let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 1500.0));
         let pads: Vec<Value> = (1..=100)
             .enumerate()
             .map(|(index, number)| {
