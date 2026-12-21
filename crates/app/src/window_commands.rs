@@ -979,7 +979,7 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. Refresh with an explicit source needs no Library pane: omit view to reload that source's files from disk. Refresh reloads in the background and replies when it starts; with wait: true it replies when the source has reloaded (up to 10 minutes), with library_source {source,name,state,symbols,footprints,models,parts,problems}, or fails with the load error. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. Refresh with an explicit source needs no Library pane: omit view to reload that source's local folder from disk (a Git connection needs its pane). Refresh reloads in the background and replies when it starts; with wait: true it replies when the source has reloaded (up to 10 minutes), with library_source {source,name,state,symbols,footprints,models,parts,problems}, or fails with the load error. No project edits.",
             params: &[
                 Param {
                     name: "view",
@@ -1028,7 +1028,7 @@ mod live {
                 },
                 Param {
                     name: "wait",
-                    summary: "Refresh of a registered folder only: reply when the source has reloaded, with its counts or the load error, instead of when the reload starts",
+                    summary: "Refresh of a registered local folder only (not git, cancel_git or a Git connection): reply when the source has reloaded, with its counts or the load error, instead of when the reload starts",
                     required: false,
                     kind: Kind::Bool,
                 },
