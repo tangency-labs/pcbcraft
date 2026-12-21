@@ -840,6 +840,7 @@ impl PcbApp {
             Dialog::Mass(report) => Some(report.view),
             Dialog::FabricationCheck(edit) => Some(edit.view),
             Dialog::OutlinePreview { view, .. } => Some(*view),
+            Dialog::InsertBlock(draft) => Some(draft.source.view()),
             _ => None,
         };
         let owned = dialog_view.is_some_and(|view| self.views.owner(view) == Some(host));
@@ -855,6 +856,9 @@ impl PcbApp {
             draft.host = self.views.main;
         }
         if close_dialog || self.arrangement_dialog_host() == Some(host) {
+            if matches!(self.dialog, Dialog::InsertBlock(_)) {
+                self.reusable_block_files.cancel_job();
+            }
             self.dialog = Dialog::None;
         }
         self.windows.panels.remove(&host);

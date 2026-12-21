@@ -198,6 +198,7 @@ impl Drop for CancelJobOnDrop {
 }
 
 struct InsertCommit {
+    view: ViewId,
     sheet: SheetTarget,
     sheet_name: String,
     block_name: String,
@@ -272,6 +273,7 @@ impl Files {
                 .spawn(move || {
                     let outcome = job.run_cancellable(&worker_cancel);
                     let _ = tx.try_send(outcome);
+                    worker_ctx.request_repaint_of(egui::ViewportId::ROOT);
                     worker_ctx.request_repaint();
                 })
                 .map_err(|error| format!("Could not start reusable block worker: {error}"))?;
@@ -282,6 +284,7 @@ impl Files {
             let _ = tx.try_send(outcome);
         }
         self.job = Some(PendingBlockJob { generation, kind, _cancel: CancelJobOnDrop(cancel), rx });
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
         ctx.request_repaint();
         Ok(generation)
     }
@@ -317,16 +320,17 @@ impl Files {
         }
         #[cfg(all(not(target_arch = "wasm32"), not(test)))]
         {
-            let worker_ctx = ctx.clone();
+            let picker = crate::native_picker::NativePicker::start(ctx);
             std::thread::Builder::new()
                 .name("reusable-block-save".into())
                 .spawn(move || {
                     let result = native_save_dialog(&file_name, &bytes);
                     let _ = tx.send(result);
-                    worker_ctx.request_repaint();
+                    drop(picker);
                 })
                 .map_err(|error| format!("Could not start reusable block save worker: {error}"))?;
             self.pending = Some(PendingTransfer { kind: PendingKind::Save, rx });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
             ctx.request_repaint();
             Ok(())
         }
@@ -335,6 +339,7 @@ impl Files {
             let outcome = wasm_download(&file_name, &bytes);
             let _ = tx.send(outcome);
             self.pending = Some(PendingTransfer { kind: PendingKind::Save, rx });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
             ctx.request_repaint();
             Ok(())
         }
@@ -362,28 +367,32 @@ impl Files {
         }
         #[cfg(all(not(target_arch = "wasm32"), not(test)))]
         {
-            let worker_ctx = ctx.clone();
+            let picker = crate::native_picker::NativePicker::start(ctx);
             std::thread::Builder::new()
                 .name("reusable-block-open".into())
                 .spawn(move || {
                     let result = native_open_dialog();
                     let _ = tx.send(result);
-                    worker_ctx.request_repaint();
+                    drop(picker);
                 })
                 .map_err(|error| format!("Could not start reusable block open worker: {error}"))?;
             self.pending = Some(PendingTransfer { kind: PendingKind::Open { source, authority, sheet, at }, rx });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
             ctx.request_repaint();
             Ok(())
         }
         #[cfg(all(target_arch = "wasm32", not(test)))]
         {
             let worker_ctx = ctx.clone();
+            let picker = wasm_request_pick(MAX_BYTES as u32);
             wasm_bindgen_futures::spawn_local(async move {
-                let result = wasm_pick_block().await;
+                let result = wasm_pick_block(picker).await;
                 let _ = tx.send(result);
+                worker_ctx.request_repaint_of(egui::ViewportId::ROOT);
                 worker_ctx.request_repaint();
             });
             self.pending = Some(PendingTransfer { kind: PendingKind::Open { source, authority, sheet, at }, rx });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
             ctx.request_repaint();
             Ok(())
         }
@@ -580,8 +589,8 @@ fn wasm_download(name: &str, bytes: &[u8]) -> Result<Outcome, String> {
 
 /// Read a user-picked bounded `.pcblock` text file through the browser file input on wasm targets.
 #[cfg(all(target_arch = "wasm32", not(test)))]
-async fn wasm_pick_block() -> Result<Outcome, String> {
-    let value = wasm_bindgen_futures::JsFuture::from(wasm_request_pick(MAX_BYTES as u32))
+async fn wasm_pick_block(picker: js_sys::Promise) -> Result<Outcome, String> {
+    let value = wasm_bindgen_futures::JsFuture::from(picker)
         .await
         .map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))?;
     if value.is_null() || value.is_undefined() {
@@ -925,7 +934,7 @@ impl PcbApp {
                 }
             }
             PendingJobKind::InsertCommit(commit) => {
-                let InsertCommit { sheet, sheet_name, block_name, before, before_blocks } = *commit;
+                let InsertCommit { view, sheet, sheet_name, block_name, before, before_blocks } = *commit;
                 let mut committed = false;
                 if let Dialog::InsertBlock(draft) = &mut self.dialog
                     && draft.insert_job == Some(generation)
@@ -952,21 +961,29 @@ impl PcbApp {
                 if committed {
                     self.dialog = Dialog::None;
                     self.views.sync(&self.session);
-                    if self.views.active.snapshot(&self.session).is_some_and(|p| p.sheet_target() == sheet)
-                        && let Some(after) = self.views.active.snapshot(&self.session)
-                    {
-                        let selected = Selection {
-                            symbols: after.symbols().iter().map(|s| s.id()).filter(|id| !before.symbols.contains(id)).collect(),
-                            wires: after.wires().iter().map(|w| w.id()).filter(|id| !before.wires.contains(id)).collect(),
-                            net_labels: after.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
-                            texts: after.texts().iter().map(|t| t.object_id()).filter(|id| !before.texts.contains(id)).collect(),
-                            ..Default::default()
-                        };
-                        let new_block = after.sheet_symbols().iter().find(|s| !before_blocks.contains(&s.id)).map(|s| s.id);
-                        let flat_empty = selected.is_empty();
-                        self.select(selected);
-                        if flat_empty {
-                            self.views.active.schematic.selected_hierarchy = new_block.map(|id| (crate::hierarchy::Kind::Sheet, id));
+                    let previous = self.views.active.id();
+                    if self.views.view(view).is_some() {
+                        self.views.bind(view);
+                        if self.views.active.snapshot(&self.session).is_some_and(|p| p.sheet_target() == sheet)
+                            && let Some(after) = self.views.active.snapshot(&self.session)
+                        {
+                            let selected = Selection {
+                                symbols: after.symbols().iter().map(|s| s.id()).filter(|id| !before.symbols.contains(id)).collect(),
+                                wires: after.wires().iter().map(|w| w.id()).filter(|id| !before.wires.contains(id)).collect(),
+                                net_labels: after.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
+                                texts: after.texts().iter().map(|t| t.object_id()).filter(|id| !before.texts.contains(id)).collect(),
+                                graphics: after.graphics().iter().map(|g| g.object_id()).filter(|id| !before.graphics.contains(id)).collect(),
+                                ..Default::default()
+                            };
+                            let new_block = after.sheet_symbols().iter().find(|s| !before_blocks.contains(&s.id)).map(|s| s.id);
+                            let flat_empty = selected.is_empty();
+                            self.select(selected);
+                            if flat_empty {
+                                self.views.active.schematic.selected_hierarchy = new_block.map(|id| (crate::hierarchy::Kind::Sheet, id));
+                            }
+                        }
+                        if previous != view {
+                            self.views.bind(previous);
                         }
                     }
                     self.message = None;
@@ -1298,6 +1315,7 @@ impl PcbApp {
             wires: before_project.wires().iter().map(|w| w.id()).collect(),
             net_labels: before_project.net_labels().iter().map(|l| l.object_id()).collect(),
             texts: before_project.texts().iter().map(|t| t.object_id()).collect(),
+            graphics: before_project.graphics().iter().map(|g| g.object_id()).collect(),
             ..Default::default()
         };
         let before_blocks: BTreeSet<u64> = before_project.sheet_symbols().iter().map(|s| s.id).collect();
@@ -1312,6 +1330,7 @@ impl PcbApp {
         match self.session.prepare_insert_block(&params) {
             Ok(job) => {
                 let kind = PendingJobKind::InsertCommit(Box::new(InsertCommit {
+                    view: draft.source.view(),
                     sheet: draft.sheet,
                     sheet_name: draft.sheet_name.clone(),
                     block_name,

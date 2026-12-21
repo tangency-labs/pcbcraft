@@ -1013,3 +1013,74 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
         h.state().message
     );
 }
+
+/// Post-insert selection from a detached window selects into the originating detached view even
+/// when `frame_inner` polls with the main view active, and closing the detached host dismisses
+/// its `Dialog::InsertBlock` and cancels any in-flight block job.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn detached_insert_selection_targets_origin_and_close_dismisses_dialog() {
+    use pcbcraft_engine::clipboard::blocks::CAPTURE;
+
+    let mut source = harness_with_project("Detached source");
+    let source_sheet = {
+        let app = source.state_mut();
+        let sheet = populate_five_part_block(&mut app.session);
+        app.views.sync(&app.session);
+        sheet
+    };
+    let first_sym = source.state().session.project().unwrap().for_sheet(source_sheet).unwrap().symbols()[0].id();
+    let capture = source
+        .state_mut()
+        .session
+        .execute(CAPTURE, &json!({"sheet": source_sheet.id(), "name": "Single Part", "objects": [format!("symbol-{first_sym}")]}))
+        .unwrap();
+    let block_text = capture["block"]["text"].as_str().unwrap().to_owned();
+
+    // 1. Insert started from a detached window selects into that detached view even when the
+    // main window is active while `poll_reusable_block_job` finishes.
+    let mut dest = harness_with_project("Detached selection");
+    let main_host = dest.state().views.main;
+    let main_view = dest.state().views.active.id();
+    let detached_host = dest.state_mut().views.open_window(main_view).unwrap();
+    dest.state_mut().bind_editor_host(detached_host);
+    dest.run();
+    let detached_view = dest.state().views.active.id();
+    assert_ne!(detached_view, main_view);
+
+    let ctx = dest.ctx.clone();
+    dest.state_mut().begin_insert_block_active(&ctx, None);
+    dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text.clone() })).unwrap();
+    dest.step();
+    wait_for_block_job(&mut dest);
+    let target = dest.state().session.project().unwrap().sheet_target();
+    let ok_handle = format!("insert_block:{}:{}:ok", detached_view.0, target.id());
+    click_handle_step(&mut dest, &ok_handle);
+    // Simulate `frame_inner` polling while the main window's view is bound.
+    dest.state_mut().bind_editor_host(main_host);
+    assert_eq!(dest.state().views.active.id(), main_view);
+    wait_for_block_job(&mut dest);
+    assert_eq!(dest.state().views.active.id(), main_view, "polling must restore the previously bound view");
+    assert_eq!(
+        dest.state().views.view(detached_view).unwrap().schematic.selection.symbols.len(),
+        1,
+        "inserted symbol must be selected in the originating detached view"
+    );
+    assert!(
+        dest.state().views.view(main_view).unwrap().schematic.selection.is_empty(),
+        "main view selection must remain untouched by detached-window insert"
+    );
+
+    // 2. Closing a detached host while `Dialog::InsertBlock` is open dismisses the dialog and
+    // cancels any in-flight preview job.
+    dest.state_mut().bind_editor_host(detached_host);
+    dest.run();
+    let ctx = dest.ctx.clone();
+    dest.state_mut().begin_insert_block_active(&ctx, None);
+    dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text })).unwrap();
+    dest.step();
+    assert!(matches!(dest.state().dialog, Dialog::InsertBlock(_)));
+    dest.state_mut().close_editor_host(detached_host, &ctx);
+    assert!(matches!(dest.state().dialog, Dialog::None), "closing detached host must dismiss Dialog::InsertBlock");
+    assert!(!dest.state().reusable_block_files.job_busy(), "closing detached host must cancel any in-flight block job");
+}
