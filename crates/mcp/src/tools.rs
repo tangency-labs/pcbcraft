@@ -316,7 +316,7 @@ fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
     }
 
     let duplicated = message.is_some() || !warnings.is_empty();
-    let cost = |raw: &str| serde_json::to_string(raw).unwrap().len() + if duplicated { raw.len() } else { 0 };
+    let cost = |raw: &str| Value::String(raw.to_owned()).to_string().len() + if duplicated { raw.len() } else { 0 };
     let steps = if message.is_some() { body.pointer_mut("/error/details/steps") } else { body.get_mut("steps") };
     if let Some(steps) = steps.and_then(Value::as_array_mut) {
         for step in steps.iter_mut().rev() {
