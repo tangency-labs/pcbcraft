@@ -3934,9 +3934,8 @@ fn multi_shape_seam_and_circular_contact_keep_exact_zero_margin() {
     let (a, b) = ((130_000, -3_000_000), (-1_270_000, 3_000_000));
     item.objects.insert(2, polygon_courtyard([(-5_000_000, -3_000_000), a, b, (-5_000_000, 3_000_000)]));
     item.objects.insert(3, polygon_courtyard([a, (5_000_000, -3_000_000), (5_000_000, 3_000_000), b]));
-    let fab_circle = |x_nm, y_nm, radius_nm| {
-        artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm, y_nm }, radius_nm }, 100_000)
-    };
+    let fab_circle =
+        |x_nm, y_nm, radius_nm| artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm, y_nm }, radius_nm }, 100_000);
     item.objects.insert(4, fab_circle(-800_000, -70_000, 540_000));
     assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
     item.objects.insert(4, fab_circle(4_000_001, 0, 1_000_000));
