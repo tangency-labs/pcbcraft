@@ -260,8 +260,11 @@ command below. Both accept an optional `board` UUID and use board/1 coordinates
   external libraries. Missing or unbound models may be absent; `skipped_models`
   counts attempted placements skipped by the renderer, not all missing bindings.
 
-The read-only `pcbcraft_board_solid` library exposes `round_drills` for via,
-circular pad and non-plated hole centres before tessellation. Use the returned
+The read-only `pcbcraft_board_solid` library exposes `round_drills` for through via,
+circular pad and non-plated hole centres before tessellation. `depth_drills` lists
+the holes of blind and buried vias with the depths they run between, and
+`copper_depths_nm` the depth of each copper layer below the top face, which the 3D
+view and the exported board share. Use the returned
 board/1 XY coordinates with Z = 0 for the top face. `measure::Distance` reports
 the length between two points in nanometres or formatted millimetres (for
 example `20.000000 mm`). `measure::Path` reports individual legs and the total.

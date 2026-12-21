@@ -80,7 +80,7 @@ fn unconnected_findings_name_their_net() {
             .collect();
         terminals.sort();
         terminals.dedup();
-        assert_eq!(finding.nets, vec![ShortNet { net: line.net, name: name.clone(), terminals }]);
+        assert_eq!(finding.nets, vec![ShortNet { net: line.net, name: name.clone(), terminals, pads: Vec::new(), network: None }]);
         let shown = &json!(finding)["nets"][0];
         assert_eq!((shown["net"].as_u64(), shown["name"].as_str()), (Some(line.net as u64), Some(name.as_str())));
     }
