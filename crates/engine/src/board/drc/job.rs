@@ -253,9 +253,7 @@ impl CheckJob {
                 for footprint in &footprints {
                     silk.footprint(view, footprint);
                 }
-                if !self.source.effective.hole_spacing.is_empty() {
-                    self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
-                }
+                self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
                 self.lands.extend(lands_from_footprints(footprints.into_iter()));
                 self.work = self.work.saturating_add(budget.min(32));
                 if self.work < self.source.snapshot.board.footprints.len() {
