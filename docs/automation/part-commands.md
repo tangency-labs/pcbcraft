@@ -139,9 +139,11 @@ replaces the stored one; an empty list clears it.
 For example, `"bom_parts":[{"value":"M3 screw","quantity":4}]` adds one row of four
 screws to the BOM without placing them on the board. Quantities are integers from
 1 to 10,000. Deleting the component removes its attached parts. In a saved BOM,
-`BOM Only (attachment)` marks attached rows with `Yes`. A custom field named
-`BOM Only` remains ordinary metadata. Custom fields matching the attachment
-header gain a ` (custom field)` suffix even when no attachments are present.
+`BOM Only (attachment)` before `Datasheet` marks attached rows with `Yes`.
+Custom fields follow `Description`. When the marker is present, a custom field
+matching its name (including names with repeated ` (custom field)` suffixes)
+gains one ` (custom field)` suffix. Without the marker these names are literal.
+A custom field named `BOM Only` remains ordinary metadata.
 `footprint` takes the `library`, `definition`, `definition_revision`, `mapping`
 and optional `unconnected_pads` of `pcb.assign_footprint` and follows its rules,
 so changing a placed package still needs a reviewed board update. Reference,

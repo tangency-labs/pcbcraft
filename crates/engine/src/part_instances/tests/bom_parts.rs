@@ -132,7 +132,7 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
         // Export CSV agrees with BOM view at the same revision.
         let csv = s.execute(EXPORT_BOM, &json!({"format":"csv","grouped":grouped})).unwrap();
         let text = csv["file"]["contents"].as_str().unwrap();
-        assert!(text.contains("J1,M3 screw,,McMaster-Carr,91292A113,,M3x8 socket head screw,Yes,$0.05,"), "{text}");
+        assert!(text.contains("J1,M3 screw,,McMaster-Carr,91292A113,Yes,,M3x8 socket head screw,$0.05,"), "{text}");
         assert!(text.ends_with(",4\r\n"), "{text}");
     }
 
@@ -511,7 +511,13 @@ fn saved_bom_only_roles_survive_field_changes() {
             assert_eq!(diff["counts"]["changed"], 1, "{diff}");
             assert_eq!(diff["changes"].as_array().unwrap().len(), 1, "{diff}");
         }
-        run(&mut s, json!([{"component":id,"bom_parts":[]}]), false).unwrap();
+        for name in ["BOM Only (attachment)", "BOM Only (attachment) (custom field)"] {
+            run(&mut s, json!([{"component":id,"fields":{CUSTOM:{"name":name,"value":"Stock"}}}]), false).unwrap();
+            let saved = s.execute(EXPORT_BOM, &export).unwrap();
+            let before = json!({"before_bom":saved["file"]["contents"]});
+            assert_eq!(s.execute(COMPARE_BOM, &before).unwrap()["same"], json!(true));
+        }
+        run(&mut s, json!([{"component":id,"fields":{CUSTOM:field},"bom_parts":[]}]), false).unwrap();
         for name in ["BOM Only", "BOM Only (attachment)", "BOM Only (attachment) (custom field)"] {
             if name != "BOM Only" {
                 run(&mut s, json!([{"component":id,"fields":{CUSTOM:{"name":name,"value":"Yes"}}}]), false).unwrap();

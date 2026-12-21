@@ -289,7 +289,10 @@ impl Side {
             return Err(missing("Value"));
         }
         let (dnp, component) = (index.get("dnp").copied(), index.get("component id").copied());
-        let bom_only_col = index.get(&BOM_ONLY_HEADER.to_lowercase()).copied().filter(|&col| matches!(contents.get(col), Some(Contents::Generated)));
+        let bom_only_col = [BOM_ONLY_HEADER, "BOM Only"]
+            .iter()
+            .filter_map(|name| index.get(&name.to_lowercase()).copied())
+            .find(|&col| matches!(contents.get(col), Some(Contents::Generated)));
         let (kept, columns): (Vec<_>, Vec<_>) = contents
             .into_iter()
             .enumerate()
@@ -297,6 +300,7 @@ impl Side {
             .filter_map(|(column, contents)| {
                 let (name, custom) = match contents {
                     Contents::Note => return None,
+                    Contents::Generated if Some(column) == bom_only_col => (BOM_ONLY_HEADER.to_owned(), false),
                     Contents::Generated => (grid.header.get(column)?.trim().to_owned(), false),
                     Contents::Custom(name) => (name, true),
                 };
@@ -436,38 +440,27 @@ fn is_alternate(header: &str) -> bool {
     })
 }
 
-/// Earlier drafts used a plain `BOM Only` header, also legal custom metadata. Upgrade it
+/// Earlier drafts used a plain `BOM Only` header, also legal custom metadata. Recognize it
 /// only with evidence of attachments in the file itself: more units than owners, or the
 /// same owner on both a schematic and an attached row. Ambiguous legacy text stays custom.
-fn upgrade_attachment_header(grid: &mut Grid) -> Result<(), String> {
-    let index = positions(&grid.header)?;
-    let (Some(&marker), Some(&quantity)) = (index.get("bom only"), index.get("quantity")) else { return Ok(()) };
-    let Some(&reference) = index.get("reference").or_else(|| index.get("references")) else { return Ok(()) };
-    if index.contains_key(&BOM_ONLY_HEADER.to_lowercase()) {
-        return Ok(());
-    }
+fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
+    let (Some(&marker), Some(&quantity)) = (index.get("bom only"), index.get("quantity")) else { return false };
+    let Some(&reference) = index.get("reference").or_else(|| index.get("references")) else { return false };
     let grouped = !index.contains_key("reference");
     let marked = |row: &Vec<String>| row.get(marker).is_some_and(|cell| cell.trim().eq_ignore_ascii_case(BOM_ONLY_VALUE));
     let owners: BTreeSet<_> = grid.rows.iter().filter(|row| !marked(row)).filter_map(|row| row.get(reference)).collect();
-    if grid.rows.iter().filter(|row| marked(row)).any(|row| {
+    grid.rows.iter().filter(|row| marked(row)).any(|row| {
         let Some(owner) = row.get(reference) else { return false };
         let count = if grouped { owner.split(',').count() } else { 1 };
         owners.contains(owner) || row.get(quantity).and_then(|cell| cell.trim().parse::<usize>().ok()).is_some_and(|units| units > count)
-    }) {
-        grid.header[marker] = BOM_ONLY_HEADER.to_owned();
-        if let Some(&custom) = index.get(&format!("bom only{CUSTOM_FIELD_MARK}")) {
-            let header = &mut grid.header[custom];
-            header.truncate(header.trim_end().len() - CUSTOM_FIELD_MARK.len());
-        }
-    }
-    Ok(())
+    })
 }
 
 /// What each column of a saved BOM holds. `fields` has the lower-case names of the project's
 /// custom fields, and `substituted` says whether the project's own build has substitution notes.
 ///
 /// A BOM has some generated columns only when a part needs them, and a custom field with such a
-/// name gets [`CUSTOM_FIELD_MARK`] only beside them. Alternate columns are written before
+/// name gets [`CUSTOM_FIELD_MARK`] only beside them. Alternates and the attachment marker precede
 /// Datasheet and custom fields after it. For the others, a marked field tells the two apart, and
 /// without one the header is the project's field if it has one of that name. Fails when a header is
 /// written twice.
@@ -483,10 +476,13 @@ fn file_contents(grid: &Grid, fields: &BTreeSet<&str>, substituted: bool) -> Res
     let authored = !substituted && notes.iter().all(|name| fields.contains(name.as_str()));
     let has_notes = if authored { notes.iter().all(|name| index.contains_key(*name) && beside(name)) } else { holds_notes(grid, &index) };
     let datasheet = index.get("datasheet").copied();
+    let attachment = index.get(&BOM_ONLY_HEADER.to_lowercase()).is_some_and(|&column| datasheet.is_some_and(|end| column < end));
+    let legacy = !attachment && legacy_attachment(grid, &index);
     let optional = [TOLERANCE_HEADER, REQUIRED_TOLERANCE_HEADER].map(str::to_lowercase);
     let generated = |name: &str| {
         let Some(&position) = index.get(name) else { return false };
-        name.eq_ignore_ascii_case(BOM_ONLY_HEADER)
+        attachment && name.eq_ignore_ascii_case(BOM_ONLY_HEADER)
+            || legacy && name == "bom only"
             || FIXED.iter().any(|fixed| fixed.eq_ignore_ascii_case(name))
             || notes.iter().any(|note| *note == name) && has_notes
             || match datasheet {
@@ -503,7 +499,7 @@ fn file_contents(grid: &Grid, fields: &BTreeSet<&str>, substituted: bool) -> Res
             return Contents::Generated;
         }
         let root = name.trim_end_matches(mark);
-        if root.eq_ignore_ascii_case(BOM_ONLY_HEADER) {
+        if attachment && root.eq_ignore_ascii_case(BOM_ONLY_HEADER) {
             return Contents::Custom(header[..header.len() - mark.len()].to_owned());
         }
         let times = (name.len() - root.len()) / mark.len();
@@ -820,8 +816,7 @@ impl Session {
             Some(text) if text.len() > MAX_TEXT_BYTES => return Err(CommandError::InvalidParams("a BOM file is at most 8 MiB".into())),
             Some(text) => {
                 let fields = later.custom_names().collect();
-                let side = read(text).and_then(|mut grid| {
-                    upgrade_attachment_header(&mut grid)?;
+                let side = read(text).and_then(|grid| {
                     let contents = file_contents(&grid, &fields, later.substituted)?;
                     Side::new(grid, contents)
                 });

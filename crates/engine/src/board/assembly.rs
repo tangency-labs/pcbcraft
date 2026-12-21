@@ -640,12 +640,12 @@ impl<'a> Tables<'a> {
         if required {
             headers.insert(REQUIRED_TOLERANCE_HEADER.to_lowercase());
         }
-        // Reserve the attachment header even without attachments. Escape the entire family
-        // so a literal suffix can be decoded without consulting the current project's fields.
+        // Only escape this family alongside the marker before Datasheet. Without that
+        // structural signal, preserve legacy custom headers (including literal suffixes).
         let attachment = BOM_ONLY_HEADER.to_lowercase();
         headers.extend(alternates.iter().map(|header| header.to_lowercase()));
         for (name, header) in &mut custom {
-            if name.trim_end_matches(CUSTOM_FIELD_MARK) == attachment {
+            if bom_only && name.trim_end_matches(CUSTOM_FIELD_MARK) == attachment {
                 header.push_str(CUSTOM_FIELD_MARK);
             }
             while !headers.insert(cell(header).to_lowercase()) {
@@ -771,7 +771,7 @@ impl<'a> Tables<'a> {
     }
 
     /// Value, Footprint, Manufacturer, MPN, the alternates' manufacturer, MPN and note by rank,
-    /// then the named, tolerance and required tolerance (when the BOM has those columns) and
+    /// then the optional attachment marker, named fields, optional tolerance columns and
     /// custom field cells, then the substitution cells when the table has them.
     fn bom_part<'s>(&self, part: &'s PartInstance) -> Part<'s> {
         let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
@@ -787,15 +787,15 @@ impl<'a> Tables<'a> {
             .iter()
             .map(|alternate| [alternate.manufacturer.clone(), alternate.mpn.clone(), alternate.note.clone().unwrap_or_default()]);
         cells.extend(ranked.chain(std::iter::repeat_with(<[String; 3]>::default)).take(self.alternates.len() / 3).flatten());
+        if self.bom_only {
+            cells.push(String::new());
+        }
         cells.extend(NAMED.iter().map(|(id, _)| field(id)));
         if self.tolerance {
             cells.push(tolerance(part).unwrap_or_default());
         }
         if self.required {
             cells.push(required_tolerance(part).unwrap_or_default());
-        }
-        if self.bom_only {
-            cells.push(String::new());
         }
         cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
         if self.substituted {
@@ -806,7 +806,7 @@ impl<'a> Tables<'a> {
     }
 
     /// Cells for one BOM-only part attached to `part`: Value, empty Footprint, Manufacturer, MPN,
-    /// empty alternates, Datasheet, Description, empty tolerance columns, `BOM Only = Yes`, custom
+    /// empty alternates, attachment marker, Datasheet, Description, empty tolerance columns, custom
     /// fields from the BOM-only part, and empty substitution cells.
     fn attached_bom_part<'s>(&self, part: &'s PartInstance, attached: &crate::part_instances::bom_parts::BomPart) -> Part<'s> {
         let mut named = BTreeMap::new();
@@ -816,6 +816,7 @@ impl<'a> Tables<'a> {
         let mut cells =
             vec![attached.value.clone(), String::new(), attached.manufacturer.clone().unwrap_or_default(), attached.mpn.clone().unwrap_or_default()];
         cells.extend(std::iter::repeat_with(String::new).take(self.alternates.len()));
+        cells.push(BOM_ONLY_VALUE.to_owned());
         cells.push(attached.datasheet.clone().unwrap_or_default());
         cells.push(attached.description.clone().unwrap_or_default());
         if self.tolerance {
@@ -823,9 +824,6 @@ impl<'a> Tables<'a> {
         }
         if self.required {
             cells.push(String::new());
-        }
-        if self.bom_only {
-            cells.push(BOM_ONLY_VALUE.to_owned());
         }
         cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
         if self.substituted {
@@ -846,10 +844,10 @@ impl<'a> Tables<'a> {
         ["Value", "Footprint", "Manufacturer", "MPN"]
             .into_iter()
             .chain(self.alternates.iter().map(String::as_str))
+            .chain(self.bom_only.then_some(BOM_ONLY_HEADER))
             .chain(NAMED.iter().map(|(_, header)| *header))
             .chain(self.tolerance.then_some(TOLERANCE_HEADER))
             .chain(self.required.then_some(REQUIRED_TOLERANCE_HEADER))
-            .chain(self.bom_only.then_some(BOM_ONLY_HEADER))
             .chain(self.custom.values().map(String::as_str))
             .chain(SUBSTITUTION_COLUMNS.into_iter().filter(|_| self.substituted))
     }

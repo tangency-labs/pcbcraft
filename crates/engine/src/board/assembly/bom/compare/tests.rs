@@ -38,6 +38,38 @@ fn side_of(grid: Grid) -> Result<Side, String> {
     Side::new(grid, contents)
 }
 
+/// A legacy attachment and a literal custom header can share the new marker's spelling
+/// after normalization. Keep both columns and their matching pools distinct.
+#[test]
+fn legacy_attachment_beside_custom_attachment_header() {
+    for reference in ["Reference", "References"] {
+        let old = format!(
+            "{reference},Value,Datasheet,Description,BOM Only,BOM Only (attachment),Quantity\nJ1,Connector,,,,Stock,1\nJ1,M3 screw,,,Yes,,4\n"
+        );
+        let new = format!(
+            "{reference},Value,BOM Only (attachment),Datasheet,Description,BOM Only (attachment) (custom field),Quantity\nJ1,Connector,,,,Stock,1\nJ1,M3 screw,Yes,,,,4\n"
+        );
+        let before = side_of(read(&old).unwrap()).unwrap();
+        assert!(!before.parts[0].bom_only);
+        assert!(before.parts[1].bom_only);
+        assert_eq!(before.parts[1].quantity, 4);
+        let after = side_of(read(&new).unwrap()).unwrap();
+        assert!(compare(before, after).unwrap().changes.is_empty());
+
+        for name in ["BOM Only (attachment)", "BOM Only (attachment) (custom field)"] {
+            let custom = format!("{reference},Value,Datasheet,Description,{name},Quantity\nJ1,Connector,,,Yes,1\n");
+            let plain = format!("{reference},Value,Datasheet,Description,Quantity\nJ1,Connector,,,1\n");
+            let before = side_of(read(&custom).unwrap()).unwrap();
+            assert!(!before.parts[0].bom_only);
+            let diff = compare(before, side_of(read(&plain).unwrap()).unwrap()).unwrap();
+            let changes = diff.reply().1;
+            assert_eq!(changes.as_array().unwrap().len(), 1);
+            assert_eq!(changes[0]["kind"], "changed");
+            assert_eq!(changes[0]["fields"], json!([{"column":name,"before":"Yes","after":""}]));
+        }
+    }
+}
+
 /// Two per-part CSV texts compared without a project.
 fn texts(before: &str, after: &str) -> Vec<(String, String, String)> {
     let side = |text| side_of(read(text).unwrap()).unwrap();
