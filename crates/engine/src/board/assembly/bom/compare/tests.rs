@@ -70,6 +70,59 @@ fn legacy_attachment_beside_custom_attachment_header() {
     }
 }
 
+/// Legacy grouped exports decode individual designators (including escaped single owners)
+/// when detecting repeated owners, while unrelated custom `BOM Only = Yes` rows stay ordinary.
+#[test]
+fn legacy_grouped_overlapping_owners_preserve_attachment_role() {
+    let old = "References,Value,Datasheet,Description,BOM Only,Quantity\n\"J1,J2\",Connector,,,,2\nJ1,M3 screw,,,Yes,1\n";
+    let new = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,J2\",Connector,,,,2\nJ1,M3 screw,Yes,,,1\n";
+    let before = side_of(read(old).unwrap()).unwrap();
+    assert_eq!(before.parts.len(), 3);
+    assert!(!before.parts[0].bom_only && !before.parts[1].bom_only);
+    assert!(before.parts[2].bom_only && before.parts[2].reference == "J1" && before.parts[2].quantity == 1);
+    let after = side_of(read(new).unwrap()).unwrap();
+    assert!(compare(before, after).unwrap().changes.is_empty());
+
+    // Reverse overlap (distinct schematic rows, shared attachment row) and escaped comma designator.
+    let old_reverse = "References,Value,Datasheet,Description,BOM Only,Quantity\nJ1,Conn A,,,,1\nJ2,Conn B,,,,1\n\"J1,J2\",M3 screw,,,Yes,2\n";
+    let new_reverse =
+        "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\nJ1,Conn A,,,,1\nJ2,Conn B,,,,1\n\"J1,J2\",M3 screw,Yes,,,2\n";
+    assert!(compare(side_of(read(old_reverse).unwrap()).unwrap(), side_of(read(new_reverse).unwrap()).unwrap()).unwrap().changes.is_empty());
+
+    let old_escaped = "References,Value,Datasheet,Description,BOM Only,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,,,Yes,1\n";
+    let new_escaped = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,Yes,,,1\n";
+    let before_escaped = side_of(read(old_escaped).unwrap()).unwrap();
+    assert!(!before_escaped.parts[0].bom_only && before_escaped.parts[1].bom_only);
+    assert_eq!(before_escaped.parts[1].reference, "J1,A");
+    assert!(compare(before_escaped, side_of(read(new_escaped).unwrap()).unwrap()).unwrap().changes.is_empty());
+
+    // Unrelated custom `BOM Only = Yes` rows stay ordinary metadata.
+    let custom = concat!(
+        "References,Value,Datasheet,Description,BOM Only,Quantity\n",
+        "\"J1,J2\",Connector,,,,2\n",
+        "J3,Bracket,,,Yes,1\n",
+        "\"J4,J5\",Washer,,,Yes,2\n",
+        "\"J6,A\",Spacer,,,Yes,1\n",
+    );
+    let plain = concat!(
+        "References,Value,Datasheet,Description,Quantity\n",
+        "\"J1,J2\",Connector,,,2\n",
+        "J3,Bracket,,,1\n",
+        "\"J4,J5\",Washer,,,2\n",
+        "\"J6,A\",Spacer,,,1\n",
+    );
+    let before_custom = side_of(read(custom).unwrap()).unwrap();
+    assert!(before_custom.parts.iter().all(|part| !part.bom_only));
+    let diff = compare(before_custom, side_of(read(plain).unwrap()).unwrap()).unwrap();
+    let changes = diff.reply().1;
+    let list = changes.as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    for change in list {
+        assert_eq!(change["kind"], "changed");
+        assert_eq!(change["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+    }
+}
+
 /// Two per-part CSV texts compared without a project.
 fn texts(before: &str, after: &str) -> Vec<(String, String, String)> {
     let side = |text| side_of(read(text).unwrap()).unwrap();

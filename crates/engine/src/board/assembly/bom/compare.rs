@@ -326,11 +326,7 @@ impl Side {
                 return Err(TOO_LARGE.into());
             }
             row.resize(grid.header.len(), String::new());
-            let references: Vec<_> = if several {
-                row[reference].split(',').map(str::trim).collect()
-            } else {
-                vec![super::single_owner(&row[reference], grouped, is_bom_only).unwrap_or(&row[reference]).trim()]
-            };
+            let references = row_references(&row[reference], count, grouped, is_bom_only);
             let component = component.map(|column| row[column].trim().to_owned()).unwrap_or_default();
             let cells: Vec<_> = kept.iter().map(|column| row[*column].clone()).collect();
             if is_bom_only {
@@ -440,20 +436,47 @@ fn is_alternate(header: &str) -> bool {
     })
 }
 
+/// Decode individual designators from a `Reference` or `References` cell using the same
+/// grouped-quantity and escaped single-owner rules on both import and legacy detection.
+fn row_references(cell: &str, count: Option<usize>, grouped: bool, bom_only: bool) -> Vec<&str> {
+    if let Some(owner) = super::single_owner(cell, grouped, bom_only) {
+        return vec![owner.trim()];
+    }
+    if grouped && count != Some(1) { cell.split(',').map(str::trim).collect() } else { vec![cell.trim()] }
+}
+
 /// Earlier drafts used a plain `BOM Only` header, also legal custom metadata. Recognize it
-/// only with evidence of attachments in the file itself: more units than owners, or the
-/// same owner on both a schematic and an attached row. Ambiguous legacy text stays custom.
+/// only with evidence of attachments in the file itself: more units than owners, or a
+/// repeated owner across fitted rows (such as a schematic row and an attached row, or
+/// multiple attachments on the same owner). Ambiguous legacy text stays custom.
 fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
     let (Some(&marker), Some(&quantity)) = (index.get("bom only"), index.get("quantity")) else { return false };
     let Some(&reference) = index.get("reference").or_else(|| index.get("references")) else { return false };
+    let dnp = index.get("dnp").copied();
     let grouped = !index.contains_key("reference");
-    let marked = |row: &Vec<String>| row.get(marker).is_some_and(|cell| cell.trim().eq_ignore_ascii_case(BOM_ONLY_VALUE));
-    let owners: BTreeSet<_> = grid.rows.iter().filter(|row| !marked(row)).filter_map(|row| row.get(reference)).collect();
-    grid.rows.iter().filter(|row| marked(row)).any(|row| {
-        let Some(owner) = row.get(reference) else { return false };
-        let count = if grouped { owner.split(',').count() } else { 1 };
-        owners.contains(owner) || row.get(quantity).and_then(|cell| cell.trim().parse::<usize>().ok()).is_some_and(|units| units > count)
-    })
+    let fitted = |row: &[String]| dnp.and_then(|col| row.get(col)).is_none_or(|mark| mark.trim().is_empty());
+    let marked = |row: &[String]| row.get(marker).is_some_and(|cell| cell.trim().eq_ignore_ascii_case(BOM_ONLY_VALUE));
+    let count_of = |row: &[String]| row.get(quantity).and_then(|cell| cell.trim().parse::<usize>().ok());
+    let mut owners = BTreeSet::new();
+    for row in &grid.rows {
+        if !fitted(row) || marked(row) {
+            continue;
+        }
+        let Some(cell) = row.get(reference) else { continue };
+        owners.extend(row_references(cell, count_of(row), grouped, false).into_iter().filter(|owner| !owner.is_empty()));
+    }
+    for row in &grid.rows {
+        if !fitted(row) || !marked(row) {
+            continue;
+        }
+        let Some(cell) = row.get(reference) else { continue };
+        let count = count_of(row);
+        let refs = row_references(cell, count, grouped, true);
+        if count.is_some_and(|units| units > refs.len()) || refs.iter().any(|owner| !owner.is_empty() && !owners.insert(*owner)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// What each column of a saved BOM holds. `fields` has the lower-case names of the project's
