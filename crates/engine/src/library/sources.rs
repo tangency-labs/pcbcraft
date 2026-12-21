@@ -367,6 +367,24 @@ pub(super) async fn same_part_cooperative(a: &PartDefinition, b: &PartDefinition
         return true;
     }
     meter.charge(1).await;
+    let PartDefinition {
+        format: _,
+        library: _,
+        id: _,
+        revision: _,
+        name: _,
+        license: _,
+        source: _,
+        symbol: _,
+        category: _,
+        fixed_parameters: _,
+        packages: _,
+        terminal_ratings: _,
+        capacitor_polarity: _,
+        description: _,
+        keywords: _,
+        links: _,
+    } = a;
     if a.library != b.library
         || a.id != b.id
         || (!adoption && (a.format != b.format || a.revision != b.revision || a.name != b.name || a.symbol != b.symbol))
@@ -377,6 +395,7 @@ pub(super) async fn same_part_cooperative(a: &PartDefinition, b: &PartDefinition
         || a.keywords != b.keywords
         || a.links != b.links
         || a.fixed_parameters != b.fixed_parameters
+        || a.capacitor_polarity != b.capacitor_polarity
         || a.terminal_ratings.len() != b.terminal_ratings.len()
         || a.packages.len() != b.packages.len()
     {

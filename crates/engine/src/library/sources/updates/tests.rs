@@ -2015,3 +2015,168 @@ fn opening_or_creating_a_project_clears_pending_adoption_preview() {
         session.execute(APPLY_ADOPTION, &json!({"instances":[id],"expected_revision":session.revision(),"preview":preview["preview"]})).unwrap_err();
     assert!(matches!(err, CommandError::InvalidParams(_)) && err.to_string().contains("no review is pending in this session"), "{err}");
 }
+
+/// A polarity-only swap on a polarized `pcbcraft-part/8` part is never treated as unchanged:
+/// `same_part_cooperative` rejects it in both strict (`adoption = false`) and adoption
+/// (`adoption = true`) modes, inventory flags a same-revision polarity swap as a conflict,
+/// adoption refuses a polarity-only revision update, and stale preview refusal blocks applying
+/// a preview whose source revision later swapped polarity.
+#[test]
+fn adoption_and_stale_preview_catch_capacitor_polarity_swap() {
+    use crate::{
+        library::{
+            parts::PartDefinition,
+            sources::{WorkMeter, part_digest, same_part_cooperative},
+        },
+        part_instances::PLACE_PART,
+    };
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    let poll_same_part = |a: &PartDefinition, b: &PartDefinition, adoption: bool, cooperative: bool| -> bool {
+        let meter = if cooperative { WorkMeter::default() } else { WorkMeter::unlimited() };
+        let mut future = std::pin::pin!(same_part_cooperative(a, b, adoption, &meter));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if cooperative {
+                meter.set_budget(1);
+            }
+            if let Poll::Ready(same) = future.as_mut().poll(&mut cx) {
+                return same;
+            }
+        }
+    };
+
+    let base_documents: Documents = [
+        ("library.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/library.json"))),
+        ("symbols/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/symbols/resistor.json"))),
+        (
+            "footprints/resistor-0603.json",
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/footprints/resistor-0603.json")),
+        ),
+        ("categories/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/categories/resistor.json"))),
+        ("parts/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/parts/resistor.json"))),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text.into()))
+    .collect();
+
+    let mut part_r1: Value = serde_json::from_str(&base_documents["parts/resistor.json"]).unwrap();
+    part_r1["format"] = json!("pcbcraft-part/8");
+    part_r1["capacitor_polarity"] = json!({"kind": "terminals", "positive": "1", "negative": "2"});
+
+    let mut part_r1_swapped = part_r1.clone();
+    part_r1_swapped["capacitor_polarity"] = json!({"kind": "terminals", "positive": "2", "negative": "1"});
+
+    let mut part_r2_swapped = part_r1_swapped.clone();
+    part_r2_swapped["revision"] = json!(2);
+
+    let mut part_r2_renamed = part_r1.clone();
+    part_r2_renamed["revision"] = json!(2);
+    part_r2_renamed["name"] = json!("Renamed polarized part");
+
+    let mut part_r2_renamed_swapped = part_r2_renamed.clone();
+    part_r2_renamed_swapped["capacitor_polarity"] = json!({"kind": "terminals", "positive": "2", "negative": "1"});
+
+    // Direct check of same_part_cooperative in strict (adoption = false) and adoption (adoption = true)
+    // modes under both unlimited and bounded cooperative work meters.
+    let def_r1 = PartDefinition::read(&part_r1.to_string()).unwrap();
+    let def_r1_clone = def_r1.clone();
+    let def_r1_swapped = PartDefinition::read(&part_r1_swapped.to_string()).unwrap();
+    let def_r2_swapped = PartDefinition::read(&part_r2_swapped.to_string()).unwrap();
+    for adoption in [false, true] {
+        for cooperative in [false, true] {
+            assert!(poll_same_part(&def_r1, &def_r1_clone, adoption, cooperative));
+            assert!(!poll_same_part(&def_r1, &def_r1_swapped, adoption, cooperative));
+            assert!(!poll_same_part(&def_r1, &def_r2_swapped, adoption, cooperative));
+        }
+    }
+
+    // Place a polarized r1 part instance in a fresh session.
+    let mut docs_r1 = base_documents.clone();
+    docs_r1.insert("parts/resistor.json".into(), part_r1.to_string());
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source": "native-parts", "documents": docs_r1})).unwrap();
+    let r1_ref = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = part_digest(session.libraries().resolve_part(&r1_ref).unwrap());
+    session
+        .apply(
+            PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": session.revision()
+            }),
+        )
+        .unwrap();
+    let instance = session.snapshot().unwrap().components().next().unwrap().id();
+
+    // 1. Strict/inventory mode (adoption = false): a same-revision polarity swap is a Conflict.
+    let mut docs_r1_conflict = base_documents.clone();
+    docs_r1_conflict.insert("parts/resistor.json".into(), part_r1_swapped.to_string());
+    session.install_library_source("native-parts", Arc::new(NativeSource::load(&docs_r1_conflict).unwrap())).unwrap();
+    let conflict_report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(conflict_report["outdated_instances"], json!([]));
+    let part_row = conflict_report["instances"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["pinned"]["kind"] == "part")
+        .unwrap();
+    assert_eq!(part_row["status"], "Conflict", "{part_row}");
+
+    // 2. Adoption mode (adoption = true): a polarity-only revision update r1 -> r2 is refused
+    // both synchronously and through cooperative preparation.
+    let mut docs_r2_swapped = docs_r1.clone();
+    docs_r2_swapped.insert("parts/resistor-r2.json".into(), part_r2_swapped.to_string());
+    session.install_library_source("native-parts", Arc::new(NativeSource::load(&docs_r2_swapped).unwrap())).unwrap();
+    let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(report["outdated_instances"], json!([instance]));
+
+    let state = AdoptionState::capture(&session);
+    let preview_params = json!({"instances": [instance], "expected_revision": session.revision()});
+    let sync_err = session.execute(PREVIEW_ADOPTION, &preview_params).unwrap_err();
+    assert!(sync_err.to_string().contains("changes part semantics or exact dependencies"), "{sync_err}");
+    state.assert_unchanged(&session);
+
+    let mut job = session.prepare_library_adoption(PREVIEW_ADOPTION, preview_params.clone()).unwrap().into_preparation();
+    let cancel = AtomicBool::new(false);
+    let coop_err = loop {
+        match job.step(1, &cancel) {
+            Poll::Pending => continue,
+            Poll::Ready(result) => break result.unwrap_err(),
+        }
+    };
+    assert!(coop_err.to_string().contains("changes part semantics or exact dependencies"), "{coop_err}");
+    state.assert_unchanged(&session);
+
+    // 3. Stale preview refusal: preview a valid name-only r2, then reload r2 with swapped polarity.
+    // Applying the earlier preview is refused as stale, and re-previewing refuses the polarity swap.
+    let mut docs_r2_renamed = docs_r1.clone();
+    docs_r2_renamed.insert("parts/resistor-r2.json".into(), part_r2_renamed.to_string());
+    session.install_library_source("native-parts", Arc::new(NativeSource::load(&docs_r2_renamed).unwrap())).unwrap();
+    let preview = session.execute(PREVIEW_ADOPTION, &preview_params).unwrap();
+    assert_eq!(preview["changes"][0]["to"]["revision"], 2);
+
+    let mut docs_r2_renamed_swapped = docs_r1;
+    docs_r2_renamed_swapped.insert("parts/resistor-r2.json".into(), part_r2_renamed_swapped.to_string());
+    session.install_library_source("native-parts", Arc::new(NativeSource::load(&docs_r2_renamed_swapped).unwrap())).unwrap();
+
+    let before_apply = AdoptionState::capture(&session);
+    let stale_err = session
+        .execute(APPLY_ADOPTION, &json!({"instances": [instance], "expected_revision": session.revision(), "preview": preview["preview"]}))
+        .unwrap_err();
+    assert!(matches!(stale_err, CommandError::StaleRevision { .. }) || stale_err.to_string().contains("changed"), "{stale_err}");
+    before_apply.assert_unchanged(&session);
+
+    let repreview_err = session.execute(PREVIEW_ADOPTION, &preview_params).unwrap_err();
+    assert!(repreview_err.to_string().contains("changes part semantics or exact dependencies"), "{repreview_err}");
+    before_apply.assert_unchanged(&session);
+}
