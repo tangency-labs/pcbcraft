@@ -455,6 +455,61 @@ pad test-point marks or board-local pad overrides, and placements whose pinned p
 with the current assignment or accepted baseline must be unlocked, cleared, or
 reconciled before previewing or applying a local variant.
 
+## Project-only symbol variants
+
+To customize the schematic symbol of some part instances without changing any
+external library or the other instances, right-click a placed symbol on the
+schematic and choose **Edit Symbol in This Project…** (also in the symbol's
+Properties). It opens a copy in the Symbol Editor, targeted at that part instance,
+or at every selected part instance when all of them share the same symbol. Edit
+the drawing, pin names and pin appearance; electrical types, connection points
+and the terminals of each unit cannot change. Choose **Apply to part instance**
+in the Symbol Editor's Library menu or Library ribbon tab, or run
+`app.library_apply_local_symbol` in live MCP. `library.preview_local_symbol` and
+`library.apply_local_symbol` take the same `instances` set and authoring `item`
+in headless or live MCP. Closing the draft without applying it changes nothing.
+
+The copy records the exact source library, symbol ID and revision in the
+`forked_symbol` field of the draft. Preview and Apply require `forked_symbol` to
+match the symbol pinned on every selected instance and refuse detached drafts or
+stale drafts whose instances now use another symbol, leaving the draft open.
+Start a new copy from the symbol now placed. Saving a standalone draft with
+**Save Library Copy…** or **Download Library Item…** omits `forked_symbol` so
+saved `.pcitem.json` drafts stay readable by older editors under their existing
+`pcbcraft-library-item/*` formats; reopening a saved file never recreates a
+project apply target, and direct MCP Preview/Apply refuse that detached copy.
+
+Apply pins a fresh immutable symbol under `project-<project-uuid>` at revision
+`1` in saved symbol format 13, with the origin's library, ID and revision recorded
+in `provenance.origin`. The origin licence comes from the pinned symbol, not
+editable draft metadata; legacy symbols without a recorded licence can still be
+customized in-project (retaining their pinned attribution and inferred simulation
+model), while standalone exports still require a recorded licence. For older
+shipped symbols whose simulation model was inferred from their library address,
+the copy saves that binding explicitly so later edits still simulate offline;
+Preview and Apply refuse drafts that add, remove or change the pinned symbol's
+effective simulation model. Apply updates the selected instances and their placed
+units in one project undo step, and returns to the schematic. A symbol-only
+instance with a footprint keeps its terminal map, which must still cover the
+copy. For native part instances, an orderable manufacturer part selection names
+the original part and must be cleared first; an edit that renames a terminal in a
+way that breaks an existing assembly variant substitution is also refused until
+that substitution is cleared or updated. Apply then derives one Project-only
+generic part revision per original part that keeps the category, fixed
+parameters, package footprints and terminal mappings while pointing the part's
+symbol reference to the local symbol. Both records appear under **Project-only**
+in the Library browser, survive offline folder and archive round trips, and
+cannot be published back to external `project-*` destinations. Any refusal leaves
+the project unchanged.
+
+**Format compatibility:** Saving a project after applying a Project-only symbol
+variant writes `pcbcraft-symbol/13` for the pinned variant, so builds that stop
+at symbol format 12 refuse to open the saved project (including unaffected sheets
+and instances) rather than discarding provenance. There is no downgrade path for
+a saved format-13 project: if an older build must take over later, keep a
+pre-edit project copy before saving (restoring that copy will not include later
+edits) or open the project with a build that supports symbol format 13.
+
 ## Adopt compatible revisions
 
 With a project open, choose **Project → Updates** on the Parts Library ribbon, or
@@ -974,7 +1029,11 @@ It takes the destination `documents` (including `library.json`, as for
   accuracy can [still be refused](../design/geometry-kernel.md#known-limits-and-open-work).
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
-  revision, or `allow_older`. Content identical to the latest revision is refused
+  revision, or `allow_older`. Without either, the import is refused with an
+  error that names the latest revision, the `base_revision` to pass and the
+  revision the import would become; `app.library_import_model` refuses it
+  before starting its worker, against the loaded catalog, so the call itself
+  fails. Content identical to the latest revision is refused
   as already published; older revisions are not compared.
 - **Result.** `address`, the record in `documents` under its generated path
   (`models/<stem>-r<N>.json`; a later revision keeps the existing record's

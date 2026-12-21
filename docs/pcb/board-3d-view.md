@@ -46,6 +46,11 @@ Press `0` for the isometric view and `2` to inspect the two parts underneath.
 [![Six resistors on the top face of a routed board](../book/images/board-3d-components.png)](../book/images/board-3d-components.png)
 [![R7 and R8 on the underside of the same board](../book/images/board-3d-components-bottom.png)](../book/images/board-3d-components-bottom.png)
 
+To check how quickly a large populated board appears and rotates, see the
+[3D board view diagnostics](../testing/performance-testing.md#3d-board-view-diagnostics).
+The offscreen probe times the first complete frame and camera orbit. A separate
+CPU report breaks down the work before upload.
+
 Unbound parts and packages marked as having no body leave the board visible.
 Use `pcb.inspect_model_states` to check missing records, unavailable files,
 hash mismatches or STEP reader failures. To bound memory, the viewer limits

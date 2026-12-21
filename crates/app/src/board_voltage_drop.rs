@@ -510,7 +510,22 @@ struct EdgeWire {
 }
 
 #[derive(Debug, Deserialize)]
+struct Island {
+    #[serde(default)]
+    source: bool,
+    pins: Vec<String>,
+    objects: Vec<Uuid>,
+}
+
+/// Match the numbered legend to the board without changing selection or layer colors.
+fn island_color(index: usize) -> egui::Color32 {
+    egui::ecolor::Hsva::new((0.9 + index as f32 * 0.618_034).fract(), 0.8, 1., 1.).into()
+}
+
+#[derive(Debug, Deserialize)]
 struct WireReport {
+    #[serde(default)]
+    islands: Vec<Island>,
     version: u8,
     board: BoardTarget,
     net: Net,
@@ -544,6 +559,7 @@ struct ObjectRow {
 
 #[derive(Debug)]
 struct Report {
+    islands: Vec<Island>,
     revision: u64,
     status: Status,
     reasons: Vec<String>,
@@ -579,6 +595,7 @@ impl Report {
         Ok(Self {
             revision,
             status: report.status,
+            islands: report.islands,
             reasons: report.reasons,
             budget,
             uniform_plating_scenarios_only: report.uniform_plating_scenarios_only,
@@ -695,6 +712,83 @@ impl TrackRows<'_> {
 }
 
 impl Card {
+    /// Never project a previous opening's or revision's connectivity onto live copper.
+    fn current_islands(&self, board: BoardTarget, root: u64, revision: u64) -> &[Island] {
+        if self.open
+            && self.draft.as_ref().is_some_and(|draft| draft.opening == Opening { board, root })
+            && let Some(report) = &self.report
+            && report.status == Status::Unsupported
+            && report.revision == revision
+        {
+            &report.islands
+        } else {
+            &[]
+        }
+    }
+
+    /// Draw on the owning Layout pane only, using its camera and visibility filters.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_islands(
+        &self,
+        p: &egui::Painter,
+        rect: Rect,
+        camera: &crate::canvas_camera::Camera,
+        board: BoardView<'_>,
+        hidden: &BTreeSet<String>,
+        root: u64,
+        revision: u64,
+    ) {
+        let islands = self.current_islands(board.target, root, revision);
+        if islands.is_empty() {
+            return;
+        }
+        let mut objects = BTreeMap::new();
+        let mut pins = BTreeMap::new();
+        let mut owners = BTreeSet::new();
+        for (index, island) in islands.iter().enumerate() {
+            let color = island_color(index);
+            objects.extend(island.objects.iter().map(|id| (*id, color)));
+            for pin in &island.pins {
+                if let Some((owner, number)) = pin.split_once(':') {
+                    owners.insert(owner.to_owned());
+                    pins.insert((owner, number), color);
+                }
+            }
+        }
+        // The Layout trial context excludes boards with arcs and nets with zones.
+        for track in board.tracks() {
+            if let Some(&color) = objects.get(&track.id)
+                && !hidden.contains(&track.layer.to_string())
+            {
+                p.line_segment([camera.screen(track.start, rect), camera.screen(track.end, rect)], (4., color));
+            }
+        }
+        let visible_copper: Vec<_> = board
+            .layers()
+            .iter()
+            .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()))
+            .map(|layer| layer.id)
+            .collect();
+        if !visible_copper.is_empty() {
+            for via in board.vias() {
+                if let Some(&color) = objects.get(&via.id)
+                    && visible_copper.iter().any(|&layer| via.reaches(layer))
+                {
+                    p.circle_stroke(camera.screen(via.at, rect), 6., (3., color));
+                }
+            }
+        }
+        for footprint in board.footprints_for_ids(&owners) {
+            for pad in &footprint.pads {
+                if let Some(&color) = pins.get(&(footprint.id.as_str(), pad.number.as_str()))
+                    && crate::board_canvas::pad_visible(pad, board, hidden)
+                {
+                    p.circle_stroke(camera.screen(pad.center, rect), 10., (3., color));
+                }
+            }
+        }
+    }
+
     /// Discard the whole trial when its physical board or opening changes.
     fn retain(&mut self, opening: Opening) {
         if self.draft.as_ref().is_some_and(|draft| draft.opening != opening) {
@@ -976,6 +1070,21 @@ fn results(
         });
         for reason in &report.reasons {
             ui.label(reason);
+        }
+        if !report.islands.is_empty() {
+            ui.strong(format!("Islands: {}", report.islands.len()));
+            pager(ui, page, report.islands.len(), scope);
+            for (index, island) in report.islands.iter().enumerate().skip(*page * PAGE).take(PAGE) {
+                let source = if island.source { " (source)" } else { "" };
+                let label = format!("Island {}{source} · {} pin(s) · {} object(s)", index + 1, island.pins.len(), island.objects.len());
+                ui.colored_label(island_color(index), label).on_hover_ui(|ui| {
+                    for pin in &island.pins {
+                        if let Some((footprint, pad)) = pin.split_once(':') {
+                            ui.label(draft.pad_label(&PadAddress { footprint: footprint.into(), pad: pad.into() }));
+                        }
+                    }
+                });
+            }
         }
         return None;
     }
