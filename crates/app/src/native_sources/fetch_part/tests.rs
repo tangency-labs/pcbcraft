@@ -786,7 +786,7 @@ fn fast_forward_refresh(split: bool) {
             .unwrap();
         assert!(problems.is_empty(), "{source_id} still has problems: {problems:?}");
     }
-    let resolved2 = h.state().session.execute("library.resolve_part", &params).unwrap();
+    let resolved2 = h.state_mut().session.execute("library.resolve_part", &params).unwrap();
     assert_ne!(resolved2["digest"], resolved1["digest"]);
     h.run();
     click(&mut h, "Native Parts Demo");
@@ -999,7 +999,7 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     // must be a no-op (no new revision or undo step) even though reviewed_digest is not persisted.
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let mut reopened = Session::default();
-    reopened.open_project_documents(decode_documents(&saved).unwrap()).unwrap();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
     run_fetch(&mut manager, &reopened, false);
     manager.fetch.part = 1;
     manager.accept_part(&mut reopened).unwrap();
