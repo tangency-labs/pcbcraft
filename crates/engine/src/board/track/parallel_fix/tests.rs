@@ -1009,8 +1009,9 @@ fn resolve_request_tracks_uses_direct_lookup_and_honors_cancellation() {
 fn net_violations_excluding_cancels_during_initial_board_scan_batch() {
     let mut s = fixture(2);
     let front = copper_layers(&s)[0];
+    let pad = left_pad(&s, 5);
     let mut prev = Point { x_nm: 8 * MM, y_nm: 5 * MM };
-    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [left_pad(&s, 5), prev]}));
+    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [pad, prev]}));
     let total_segments = (drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH * 2 + 100) as i64;
     let mut i = 1_i64;
     while i <= total_segments {
