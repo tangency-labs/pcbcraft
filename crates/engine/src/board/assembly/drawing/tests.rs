@@ -1097,7 +1097,10 @@ fn a_far_origin_stays_on_the_page() {
         let (arrow, closed) = pdf_paths(&upper_objects, page).pop().unwrap();
         assert!(!closed && arrow.len() == 5);
         for pt in arrow {
-            assert!((0.0..=PAPER[0]).contains(&pt[0]) && (0.0..=PAPER[1] - MARGIN - TITLE_LINE - TITLE / 2.).contains(&pt[1]), "clear of title: {pt:?}");
+            assert!(
+                (0.0..=PAPER[0]).contains(&pt[0]) && (0.0..=PAPER[1] - MARGIN - TITLE_LINE - TITLE / 2.).contains(&pt[1]),
+                "clear of title: {pt:?}"
+            );
         }
     }
 }
