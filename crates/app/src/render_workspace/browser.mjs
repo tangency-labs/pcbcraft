@@ -26,14 +26,14 @@ function createWorker() {
         let ready = false;
         const read = (hash, bytes) => readStep(${JSON.stringify(step.href)}, hash, bytes);
         function publish(mesh) {
-            self.postMessage({partial: mesh}, [mesh[1].buffer]);
+            self.postMessage({partial: mesh}, [mesh[1].buffer, mesh[3].buffer]);
         }
         self.onmessage = async ({data}) => {
             try {
                 if (!ready) initSync({module: data.module});
                 ready = true;
                 const mesh = await pcbcraft_board_preview(data.project, data.options, publish, read);
-                self.postMessage({mesh}, [mesh[1].buffer]);
+                self.postMessage({mesh}, [mesh[1].buffer, mesh[3].buffer]);
             } catch (e) { self.postMessage({error: String(e)}); }
         };`;
     const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));

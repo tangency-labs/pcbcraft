@@ -216,6 +216,7 @@ pub(super) fn pad_faces(
     pass: CopperPass,
     visible_layers: u128,
     visibility: Visibility,
+    inspection: &super::inspection::Inspection,
     ids: &BTreeSet<String>,
 ) -> Vec<PadFace> {
     if stock.is_empty() || ids.is_empty() || (!visibility.smd && !visibility.through_hole) {
@@ -227,7 +228,7 @@ pub(super) fn pad_faces(
         CopperPass::Raster => super::copper::RASTER_OFFSET_MM,
         CopperPass::Traced => super::copper::RAYTRACE_OFFSET_MM,
     };
-    let visible = super::copper::visible_faces(&stack, thickness_nm, offset, visible_layers);
+    let visible = super::copper::visible_faces(board, &stack, thickness_nm, offset, visible_layers);
     if !stack.is_empty() && visible.is_empty() {
         return Vec::new();
     }
@@ -249,16 +250,21 @@ pub(super) fn pad_faces(
             if !shown {
                 continue;
             }
+            // Pad identities are carried by the tag itself, including during net isolation.
+            let painted = |layer| inspection.color(super::inspection::Tag::pad(pad), layer, [255; 4], None)[3] != 0;
             match &pad.copper_layers {
                 Some(CopperLayers::Resolved { layers, .. }) => {
                     for &layer_id in layers {
                         let Some(&face) = visible.get(&layer_id) else { continue };
+                        if !painted(Some(layer_id)) {
+                            continue;
+                        }
                         let Some(land) = pad.copper_land_on(layer_id) else { continue };
                         let z = stock.max.z + face.z - center.z;
                         push_face(&mut faces, number, z, land);
                     }
                 }
-                Some(CopperLayers::Unconfigured { binding }) if stack.is_empty() => {
+                Some(CopperLayers::Unconfigured { binding }) if stack.is_empty() && painted(None) => {
                     let Some(land) = pad.default_copper_land() else { continue };
                     match binding {
                         CopperBinding::AllCopper => {

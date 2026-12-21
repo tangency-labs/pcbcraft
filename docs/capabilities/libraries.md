@@ -288,6 +288,12 @@ writable native library on a worker thread, and the model then appears in
 `library.search` as a `model` item; see
 [importing a 3D model](../libraries/native-library-sources.md#importing-a-3d-model).
 
+In the desktop app, `app.library_import_kicad_symbols` imports chosen symbols of
+a KiCad symbol library (`.kicad_sym` or `.kicad_symdir`) by path into a writable
+native library on a worker thread. Each new symbol records its KiCad origin;
+symbols the destination already holds are reported and never replaced; see
+[importing symbols](../libraries/kicad-symbol-libraries.md#importing-symbols).
+
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt
 and undo an exact assessment through shared commands; inspecting an adopted

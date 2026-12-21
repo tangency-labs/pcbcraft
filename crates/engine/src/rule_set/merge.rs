@@ -265,7 +265,9 @@ fn covers_ids(wider: Option<&Vec<Uuid>>, narrower: Option<&Vec<Uuid>>) -> bool {
 
 /// Whether `wider` applies to every object `narrower` applies to.
 fn covers_scope(wider: &Scope, narrower: &Scope) -> bool {
-    covers_ids(wider.boards.as_ref(), narrower.boards.as_ref()) && covers_ids(wider.net_classes.as_ref(), narrower.net_classes.as_ref())
+    covers_ids(wider.boards.as_ref(), narrower.boards.as_ref())
+        && covers_ids(wider.net_classes.as_ref(), narrower.net_classes.as_ref())
+        && covers_ids(wider.nets.as_ref(), narrower.nets.as_ref())
 }
 
 /// Combine one scoped rule with the file's version of it, listing each changed field. A rule that

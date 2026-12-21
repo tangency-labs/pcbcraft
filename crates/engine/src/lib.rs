@@ -692,6 +692,8 @@ enum ParamKind {
     ClassTarget,
     /// The authored fields of a design rule.
     DesignRuleDraft,
+    /// A unary rule lookup on one board object.
+    DesignRuleQuery,
     /// A design rule UUID from inspection.
     DesignRuleId,
     IntentVersion,
@@ -1190,6 +1192,7 @@ impl ParamKind {
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::DesignRuleDraft => design_rules::draft_schema(),
+            Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
@@ -2026,6 +2029,7 @@ impl ParamKind {
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
+            Self::DesignRuleQuery => design_rules::parse_query(value).map(|_| ()).map_err(|_| "must identify a board, optional net, kind and mode"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
                 .filter(|id| !id.is_nil())
@@ -2986,7 +2990,7 @@ const EXPECTED_REVISION: Param =
 const RULE_SET: Param = Param {
     required: true,
     name: "document",
-    summary: "A complete pcbcraft-rule-set/1 document, or pcbcraft-rule-set/2 with drill or slot limits",
+    summary: "A complete pcbcraft-rule-set/1 document, /2 with drill or slot limits, or /3 with net scopes",
     kind: ParamKind::RuleSet,
 };
 const RULE_SET_REMOVE_MISSING: Param = Param {
@@ -6635,13 +6639,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
-        summary: "List the project's design rules. Returns the revision without changing history.",
-        params: &[],
+        summary: "List or resolve project design rules. Returns the revision and either all rules or the winner, level, contributors and conflicts without changing history.",
+        params: &[Param {
+            name: "resolve",
+            kind: ParamKind::DesignRuleQuery,
+            required: false,
+            summary: "Board UUID, optional persistent net UUID, kind and live/full mode",
+        }],
     },
     Command {
         id: rule_set::EXPORT,
         title: "Export Rule Set",
-        summary: "Return a board's limits, the net classes and the scoped rules as one pcbcraft-rule-set/1 document (/2 with drill or slot limits) to reuse on another project. Leaves out which nets are in a class. Edits nothing.",
+        summary: "Return board limits, net classes and scoped rules as pcbcraft-rule-set/1 (/2 with drill or slot limits, /3 with net scopes). Net scopes retain persistent IDs. Leaves out class memberships. Edits nothing.",
         params: &[
             BOARD,
             Param { name: "name", required: false, summary: "Name of the rule set; the project's name when omitted", kind: ParamKind::Text },
@@ -8485,7 +8494,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::matching_groups::CREATE,
         title: "Create Matching Group",
-        summary: "Create a board length-matching group. Uses persistent nets, signal paths or differential pairs, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
+        summary: "Create a length-matching group, on the board or, before there is one, for the schematic. Uses persistent nets, signal paths or differential pairs, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -8516,13 +8525,13 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::matching_groups::REMOVE,
         title: "Remove Matching Group",
-        summary: "Remove one matching group from a board in one undo step, or validate the removal without changing the board.",
+        summary: "Remove one matching group in one undo step, or validate the removal without changing the project.",
         params: &[BOARD, EXPECTED_REVISION, MATCHING_GROUP_ID, MATCHING_GROUP_DRY_RUN],
     },
     Command {
         id: board::matching_groups::INSPECT,
         title: "Inspect Matching Groups",
-        summary: "Read a board's matching groups, or one group, with members whose nets are no longer current; nothing is measured or evaluated.",
+        summary: "Read the matching groups of the board or, before there is one, of the schematic, or one group, with members whose nets are no longer current; nothing is measured or evaluated.",
         params: &[
             BOARD,
             Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to list every group" },
@@ -9954,13 +9963,13 @@ impl Session {
             | board::clipboard::PASTE
             | board::movement::MOVE_ITEMS
             | board::clipboard::DELETE
-            | DELETE_ITEMS => self.project.is_some(),
-            // Matching groups belong to a board, so a schematic-only project does not offer them.
-            board::matching_groups::CREATE
+            | board::matching_groups::CREATE
             | board::matching_groups::UPDATE
             | board::matching_groups::REMOVE
             | board::matching_groups::INSPECT
-            | board::matching_groups::report::REPORT
+            | DELETE_ITEMS => self.project.is_some(),
+            // Lengths are routed on a board, so a schematic-only project has no report.
+            board::matching_groups::report::REPORT
             // A rule set belongs to one board as well.
             | rule_set::EXPORT
             | rule_set::PREVIEW
@@ -10005,7 +10014,8 @@ impl Session {
     /// The board's `footprint_outline` contains footprint-owned paths projected into board
     /// coordinates. Editable board drawings and the assembled fabrication profile are separate.
     /// A board with matching groups lists them under `matching_groups`, as
-    /// `matching_groups.inspect` reports them; the key is absent otherwise.
+    /// `matching_groups.inspect` reports them; the key is absent otherwise. A project without a
+    /// board lists them under its own `matching_groups`.
     /// Each board's `tracks`, `arcs` and `vias` report their resolved `net`, `net_status` and
     /// `connected_to_pad` from one shared copper island pass; see `BoardView::inspect_routed`.
     /// Placed footprints appear under the `project.board` compatibility view; see
@@ -10084,6 +10094,7 @@ impl Session {
             if !p.decoupling.is_empty() { inspected["decoupling"] = json!(p.decoupling()); }
             if !p.rating_rules.is_empty() { inspected["rating_rules"] = json!(p.rating_rules); }
             if !p.erc_waivers.is_empty() { inspected["erc_waivers"] = json!(p.erc_waivers); }
+            if !p.schematic_matching_groups().is_empty() { inspected["matching_groups"] = json!(p.inspect_matching_groups()); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
@@ -10601,7 +10612,7 @@ impl Session {
         }
         if id == design_rules::INSPECT {
             self.validate_project_command(id, params)?;
-            return self.design_rule_query();
+            return self.design_rule_query(params);
         }
         if id == rule_set::EXPORT {
             self.validate_project_command(id, params)?;
@@ -12084,7 +12095,7 @@ impl Session {
                 self.open_project()?;
             }
             design_rules::INSPECT => {
-                self.design_rule_query()?;
+                self.design_rule_query(params)?;
             }
             rule_set::EXPORT => {
                 self.export_rule_set(params)?;
@@ -12693,6 +12704,7 @@ impl Session {
         {
             return Ok(());
         }
+        let names_changed = component.reference != reference || (component.value != value && component.definition.power_terminal().is_some());
         let mut component = component.clone();
         component.reference = reference;
         component.value = value;
@@ -12704,9 +12716,9 @@ impl Session {
         // the name it ends up with.
         let mut valued = project.clone();
         Arc::make_mut(&mut valued.components).insert(component.ordinal, component);
-        // Only the review of a new pose reads nets before the edit is applied, so other edits keep
-        // the nets they share with the project before them.
-        if position != original_position || project.symbols[index].rotation != rotation {
+        // Landing review needs fresh names before the edit commits. Otherwise let wire healing
+        // reuse the original connectivity when moving a part leaves its connections unchanged.
+        if names_changed && (position != original_position || project.symbols[index].rotation != rotation) {
             valued.named_graph = Arc::default();
             valued.sheet_mut().connectivity = Arc::default();
         }

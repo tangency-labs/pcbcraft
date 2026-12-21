@@ -845,8 +845,8 @@ const GIT_RESTORE_ROUNDS: usize = 2;
 /// most D passes. One pass stages at most `GIT_RESTORE_CHECKS * D` libraries and makes at most
 /// `GIT_RESTORE_CHECKS * D` `validate_git` calls: each library is staged and validated at most
 /// [`GIT_RESTORE_ROUNDS`] times in the batch of step 1, once alone in step 2, and at most
-/// [`GIT_RESTORE_ROUNDS`] times when the libraries picked in step 2 are published together.
-const GIT_RESTORE_CHECKS: usize = 2 * GIT_RESTORE_ROUNDS + 1;
+/// [`GIT_RESTORE_ROUNDS`] times each for the step 2 picks and the two step 3 priority orders.
+const GIT_RESTORE_CHECKS: usize = 4 * GIT_RESTORE_ROUNDS + 1;
 
 /// The work of one offline restore pass, counted against [`GIT_RESTORE_CHECKS`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -1375,6 +1375,19 @@ impl Catalog {
         let external = self.observed.values().filter_map(|history| history.range::<Key, _>(range).next_back().map(|(key, _)| key));
         let bundled = self.builtin.iter().filter_map(|id| self.sources.get(id)).flat_map(|source| source.items.iter().map(|item| &item.key));
         external.chain(bundled.filter(|key| key.library == library && key.kind == kind && key.id == id)).map(|key| key.revision).max().unwrap_or(0)
+    }
+    /// The highest observed revision of every item of `kind` in `library`, by ID, as
+    /// [`Self::highest_revision`] gives it for one ID: omitted and quarantined copies count. An
+    /// ID the catalog has never seen is absent.
+    pub fn highest_revisions(&self, library: &str, kind: Kind) -> BTreeMap<String, u32> {
+        let external = self.observed.values().flat_map(|history| history.keys());
+        let bundled = self.builtin.iter().filter_map(|id| self.sources.get(id)).flat_map(|source| source.items.iter().map(|item| &item.key));
+        let mut highest = BTreeMap::new();
+        for key in external.chain(bundled).filter(|key| key.library == library && key.kind == kind) {
+            let revision: &mut u32 = highest.entry(key.id.clone()).or_default();
+            *revision = (*revision).max(key.revision);
+        }
+        highest
     }
     /// Resolve an exact item, refusing missing, conflicting and unavailable definitions without fallback.
     fn exact(&self, reference: &Reference, kind: Kind) -> Result<&Item, String> {
@@ -2222,8 +2235,7 @@ impl Session {
         Arc::make_mut(&mut self.libraries).install(id, source)
     }
 
-    /// Restore cached Git libraries that did not load on their own, with one fixed rule that never
-    /// chooses between libraries that dispute each other:
+    /// Restore cached Git libraries that did not load on their own. Prefer uncontested progress:
     ///
     /// 1. All of them are tried together as one batch on the live catalog. A library that breaks a
     ///    part, symbol category or manufacturer record that already resolves is taken out. When
@@ -2233,8 +2245,10 @@ impl Session {
     ///    dispute each other, either both stay or both leave, so the batch never chooses one of them.
     /// 2. Each library still left is tried alone on the resulting catalog. It is installed when it
     ///    validates alone and no other library that validates alone in the same pass disputes it.
-    ///    Two such libraries that dispute each other both stay out.
-    /// 3. Passes repeat while one installs anything, so a provider restored in one pass lets its
+    /// 3. If neither step installed anything, greedily keep non-disputing libraries in ascending
+    ///    source ID order and try that batch. If nothing installs, try descending order instead.
+    ///    This is not a maximum-set search. Both orders use the same validation as step 1.
+    /// 4. Passes repeat while one installs anything, so a provider restored in one pass lets its
     ///    dependents restore in the next pass of the same call.
     ///
     /// Every library that is not installed stays in `deferred`, and the result says why. Only fully
@@ -2270,10 +2284,11 @@ impl Session {
             let mut alone_errors = BTreeMap::new();
             let batch = self.restore_git_batch(deferred, &mut batch_errors, &mut work);
             let alone = self.restore_git_alone(deferred, &mut alone_errors, &mut work);
+            let progress = batch || alone || self.restore_git_rivals(deferred, &mut work);
             debug_assert!(work.stagings.max(work.validations) <= GIT_RESTORE_CHECKS * libraries, "{work:?}");
             busiest.stagings = busiest.stagings.max(work.stagings);
             busiest.validations = busiest.validations.max(work.validations);
-            if !(batch || alone) || deferred.is_empty() {
+            if !progress || deferred.is_empty() {
                 for id in deferred.keys() {
                     let message = match (batch_errors.remove(id), alone_errors.remove(id)) {
                         (Some(joint), Some(alone)) if joint.starts_with("Conflicting") && !alone.starts_with("Conflicting") => {
@@ -2385,6 +2400,31 @@ impl Session {
         // The second round failed too: the libraries that validated in it stay deferred.
         for id in ids {
             errors.insert(id, format!("Not restored: cached library {beside} failed beside it. Refresh or remove one of them."));
+        }
+        false
+    }
+
+    /// Only break ties after ordinary restore stalls. Each order visits each pair at most once,
+    /// checking both directions. Keep the original diagnostics on failure; after publication the
+    /// next pass explains exclusions against the actual winners, not a hypothetical subset.
+    fn restore_git_rivals(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>, work: &mut RestoreWork) -> bool {
+        let mut order: Vec<_> = deferred.keys().cloned().collect();
+        for _ in 0..2 {
+            let mut picks: Vec<String> = Vec::new();
+            for id in &order {
+                let source = &deferred[id];
+                let dispute = source.git_dispute();
+                if !picks.iter().any(|peer| dispute(&deferred[peer]).is_some() || deferred[peer].git_dispute()(source).is_some()) {
+                    picks.push(id.clone());
+                }
+            }
+            if picks.len() == order.len() {
+                return false; // No disputes: step 1 already tried this set.
+            }
+            if self.restore_git_together(picks, deferred, &mut BTreeMap::new(), work) {
+                return true;
+            }
+            order.reverse();
         }
         false
     }
