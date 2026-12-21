@@ -934,7 +934,8 @@ impl PcbApp {
                             None => "Not mapped".to_owned(),
                         };
                         let handle = format!("{scope}:bsdl:package:{}:footprint", package.name);
-                        let choice_response = controls::Choice::from_label(format!("Footprint for {}", package.name))
+                        let choice_label = format!("Footprint for {}", package.name);
+                        let choice_response = controls::Choice::from_label(&choice_label)
                             .selected_text(selected_text)
                             .width(BSDL_FOOTPRINT_WIDTH)
                             .show_ui(ui, |ui| {
