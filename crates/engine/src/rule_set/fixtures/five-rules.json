@@ -1,0 +1,144 @@
+{
+  "format": "pcbcraft-rule-set/1",
+  "name": "Five rules, two classes",
+  "source_board": "b0000000-0000-4000-8000-000000000001",
+  "board": {
+    "values": {
+      "clearance_nm": 150000,
+      "min_track_width_nm": 120000,
+      "edge_clearance_nm": 300000,
+      "min_annular_ring_nm": 100000,
+      "min_via_diameter_nm": 400000,
+      "max_via_diameter_nm": 1200000,
+      "min_via_drill_nm": 200000,
+      "max_via_drill_nm": 800000,
+      "preferred_track_width_nm": 200000,
+      "preferred_via_diameter_nm": 600000,
+      "preferred_via_drill_nm": 300000
+    },
+    "hole_spacing": {
+      "hole_to_hole_nm": 250000,
+      "hole_to_copper_nm": 200000
+    },
+    "solder_mask": {
+      "min_mask_sliver_nm": 100000
+    },
+    "parallel_runs": [
+      {
+        "classes": [
+          "c0000000-0000-4000-8000-000000000002",
+          null
+        ],
+        "layers": "same",
+        "gap_nm": 300000,
+        "length_nm": 20000000
+      }
+    ]
+  },
+  "net_classes": [
+    {
+      "id": "c0000000-0000-4000-8000-000000000001",
+      "name": "Power",
+      "rules": {
+        "clearance_nm": 200000,
+        "min_track_width_nm": 300000,
+        "preferred_track_width_nm": 500000
+      },
+      "clearance_to": {
+        "c0000000-0000-4000-8000-000000000002": 400000
+      },
+      "thermal": {
+        "connection": "solid"
+      }
+    },
+    {
+      "id": "c0000000-0000-4000-8000-000000000002",
+      "name": "High speed",
+      "rules": {
+        "max_via_drill_nm": 300000
+      }
+    }
+  ],
+  "scoped_rules": [
+    {
+      "id": "d0000000-0000-4000-8000-000000000001",
+      "name": "Everywhere",
+      "kind": "clearance_nm",
+      "scope": {},
+      "value_nm": 150000,
+      "priority": 0,
+      "enabled": {
+        "live": true,
+        "full": true
+      }
+    },
+    {
+      "id": "d0000000-0000-4000-8000-000000000002",
+      "name": "This board",
+      "kind": "edge_clearance_nm",
+      "scope": {
+        "boards": [
+          "b0000000-0000-4000-8000-000000000001"
+        ]
+      },
+      "value_nm": 500000,
+      "priority": 1,
+      "enabled": {
+        "live": true,
+        "full": true
+      }
+    },
+    {
+      "id": "d0000000-0000-4000-8000-000000000003",
+      "name": "Power tracks",
+      "kind": "min_track_width_nm",
+      "scope": {
+        "net_classes": [
+          "c0000000-0000-4000-8000-000000000001"
+        ]
+      },
+      "value_nm": 400000,
+      "priority": 2,
+      "enabled": {
+        "live": true,
+        "full": true
+      }
+    },
+    {
+      "id": "d0000000-0000-4000-8000-000000000004",
+      "name": "Both classes on this board",
+      "kind": "clearance_nm",
+      "scope": {
+        "boards": [
+          "b0000000-0000-4000-8000-000000000001"
+        ],
+        "net_classes": [
+          "c0000000-0000-4000-8000-000000000001",
+          "c0000000-0000-4000-8000-000000000002"
+        ]
+      },
+      "value_nm": 250000,
+      "priority": 3,
+      "enabled": {
+        "live": false,
+        "full": true
+      }
+    },
+    {
+      "id": "d0000000-0000-4000-8000-000000000005",
+      "name": "High speed vias",
+      "kind": "max_via_drill_nm",
+      "scope": {
+        "net_classes": [
+          "c0000000-0000-4000-8000-000000000002"
+        ]
+      },
+      "value_nm": 250000,
+      "priority": 0,
+      "enabled": {
+        "live": true,
+        "full": false
+      }
+    }
+  ]
+}

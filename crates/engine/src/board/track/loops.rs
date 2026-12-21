@@ -1042,7 +1042,7 @@ impl PourScan {
 
     /// Old (not `added`) island tracks and vias whose copper touches the outline of a zone that
     /// may carry this island's net. A track is checked against zones on its own layer; a via
-    /// against every zone. A zone is skipped only when the island's net is known and differs
+    /// against the zones on the layers it reaches, which is every zone for a through via. A zone is skipped only when the island's net is known and differs
     /// from the zone's net; an outline or contact error counts as touching. Yields every
     /// [`WORK_CHUNK`] item-zone checks; a board without zones returns at once.
     async fn old_items_in_pours_async(
@@ -1059,14 +1059,14 @@ impl PourScan {
         if zones.is_empty() {
             return touching;
         }
-        let tracks = island_tracks.iter().map(|strand| (strand.id(), Some(strand.layer()), strand.contour()));
+        let tracks = island_tracks.iter().map(|strand| (strand.id(), Some(vec![strand.layer()]), strand.contour()));
         let vias = island_vias
             .iter()
             .filter_map(|&vi| project.board.vias.get(vi))
-            .map(|via| (via.id, None, PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)));
+            .map(|via| (via.id, via.span_layers(), PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)));
         let mut island_net: Option<Option<Uuid>> = None;
         let mut steps = 0usize;
-        for (id, layer, contour) in tracks.chain(vias) {
+        for (id, layers, contour) in tracks.chain(vias) {
             steps = steps.saturating_add(1);
             if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
@@ -1080,7 +1080,9 @@ impl PourScan {
                 if steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if layer.is_some_and(|layer| !zone.on_layer(layer)) || !self.touches(index, zone, &contour, bounds) {
+                if layers.as_ref().is_some_and(|layers| !layers.iter().any(|layer| zone.on_layer(*layer)))
+                    || !self.touches(index, zone, &contour, bounds)
+                {
                     continue;
                 }
                 let net = match island_net {
@@ -1217,7 +1219,7 @@ impl IslandContext<'_> {
                 let contour = PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
                 bounds.push(contour.bounds());
                 contours.push(contour);
-                layers.push(None);
+                layers.push(via.span_layers());
                 via_is_added.push(added_vias.contains(&via.id));
                 via_is_displaced.push(displaced_vias.contains(&via.id));
             }
@@ -4445,8 +4447,9 @@ async fn verify_split_tails_clear_external_copper_async(
         if !boxes_overlap(eb, union_bounds) {
             continue;
         }
+        let via_layers = via.span_layers();
         if external_touches_any_tail_async(
-            None,
+            via_layers.as_deref(),
             eb,
             ExternalContour::Via { at: via.at, radius },
             &tail_contours,

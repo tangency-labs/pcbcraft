@@ -211,8 +211,8 @@ ribbon's planned entries and the editor guide have a stated destination.
   straight-via teardrops in the same transaction, and browser copper edits refuse
   active teardrops. Teardrop rendering, manufacturing output and board DRC remain
   separate work.
-- **Blind, buried and micro vias** need layer spans checked against the stackup
-  and drill pairs in the Excellon output.
+- **Blind and buried vias** have layer spans under #254, set through MCP. They need editor
+  controls, 3D display, and drill pairs in the Excellon output. Microvias are not distinguished.
 - **Board text** on copper and silkscreen needs independently
   authored text records with physical font metrics from the silkscreen settings.
 - **Locking** for tracks and vias is implemented under #249 through per-object

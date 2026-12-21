@@ -33,7 +33,7 @@ test('a failed preview preserves the bare board and invalidates the retained sna
     const second = start([]);
     assert.equal(current, original);
     assert.equal(current.project.length, 0);
-    const bare = [new Float64Array(8), new Uint8Array([42])];
+    const bare = [new Float64Array(9), new Uint8Array([42])];
     current.onmessage({data: {partial: bare}});
     assert.deepEqual(frames, [bare]);
     current.onerror({message: 'kernel trap'});
