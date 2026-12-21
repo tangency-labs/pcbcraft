@@ -8,7 +8,7 @@
 //! Openings that overlap or touch are one opening and leave no strip, and a gap whose
 //! middle another opening covers is open there too. Candidates come from a per-face bounds
 //! index, never an all-pairs scan.
-use super::{Findings, Kind, Point, Violation, mm, silkscreen::Openings, silkscreen::Shape};
+use super::{Findings, Kind, Point, Violation, silkscreen::Openings, silkscreen::Shape};
 use crate::board::{clearance::index::Tree, rules::SolderMask};
 use std::{collections::BTreeMap, vec::IntoIter};
 
@@ -190,7 +190,10 @@ impl SliverCheck {
         let side = if self.face == 0 { "Front" } else { "Back" };
         Some(Violation {
             kind: Kind::MaskSliver,
-            message: format!("{side} solder mask sliver {} is below the {} rule", crate::board::gap_text::millimetres(sliver.gap), mm(limit)),
+            message: {
+                let (gap, rule) = crate::board::gap_text::gap_and_rule_mm(sliver.gap, limit);
+                format!("{side} solder mask sliver {gap} is below the {rule} rule")
+            },
             at: sliver.at,
             items: names(sliver.openings),
             clearance: None,

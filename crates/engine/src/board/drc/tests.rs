@@ -200,6 +200,29 @@ fn a_gap_just_below_the_clearance_never_reads_as_the_rule() {
     assert!(!messages.iter().any(|m| m.contains("Clearance 0.200 mm")), "{messages:#?}");
 }
 
+/// A 199 100 nm gap against a 199 400 nm rule reads `0.1991 mm` against `0.1994 mm`: the rule
+/// keeps its exact value and the gap gains the decimal it needs, instead of both reading
+/// `0.199 mm` (#1871). The track sits 24 100 nm off centre, so the gaps are 199 100 nm and
+/// 150 900 nm.
+#[test]
+fn a_rule_between_micrometres_reads_exactly_beside_the_gap() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let front = copper_layers(&s)[0];
+    let (a, b) = two_net_pads(&s);
+    let x = (a.x_nm + b.x_nm) / 2 + (b.x_nm - a.x_nm).signum() * 24_100;
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":x,"y_nm":a.y_nm - 2_000_000},{"x_nm":x,"y_nm":a.y_nm + 2_000_000}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let report = view(&s).check_design(Rules { clearance_nm: 199_400, ..Rules::default() });
+    let messages: Vec<_> = report.violations.iter().filter(|v| v.kind == Kind::Clearance).map(|v| v.message.as_str()).collect();
+    assert!(messages.iter().any(|m| m.starts_with("Clearance 0.1991 mm is below the 0.1994 mm rule")), "{messages:#?}");
+    assert!(messages.iter().any(|m| m.starts_with("Clearance 0.1509 mm is below the 0.1994 mm rule")), "{messages:#?}");
+    assert!(!messages.iter().any(|m| m.contains("0.199 mm")), "{messages:#?}");
+}
+
 /// A routed connection between pads of one net is not a clearance finding, and routing it
 /// removes its unconnected item.
 #[test]
