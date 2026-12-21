@@ -172,7 +172,10 @@ Meaningful unnamed nets use neutral names such as **Net-0001**. The number belon
 to the persistent net identity, rather than a component or pin. Renaming or deleting
 its representative component does not rename a surviving net. An authored signal
 name takes precedence, while the saved number remains available if that name is
-removed. Bare unused pins and unnamed one-pin/orphan stubs remain unconnected.
+removed. Bare unused pins and unnamed one-pin/orphan stubs remain unconnected:
+the netlist export lists a pin with only a dangling wire under `unconnected`, and
+schematic inspection marks its wire group `placeholder`, so its **Unconnected**
+status text is never confused with an authored net of that name.
 
 New or changed electrical networks receive numbers in the same shared transaction
 that reconciles their identities. Continuations keep their number; a split keeps
