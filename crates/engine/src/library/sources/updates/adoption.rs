@@ -480,8 +480,6 @@ fn update_prefix(index: usize, instance: &str) -> String {
     format!("Update {} ({instance}): ", index + 1)
 }
 
-/// `error` with `prefix` before its message, keeping its kind, so a batch refusal names the
-/// update that caused it. Kinds without a free message are returned unchanged.
 /// A batch's relation refusal from finalization, named as the first update whose replaced
 /// footprint (from `replaced`, in update order) one of its rows references, or as the only
 /// update. Its reason, rows and error code are kept; any other error is returned unchanged.
@@ -514,6 +512,8 @@ fn referenced_footprints(value: &Value, found: &mut BTreeSet<u64>) {
     }
 }
 
+/// `error` with `prefix` before its message, keeping its kind, so a batch refusal names the
+/// update that caused it. Kinds without a free message are returned unchanged.
 fn in_update(error: CommandError, prefix: &str) -> CommandError {
     match error {
         CommandError::InvalidParams(message) => CommandError::InvalidParams(format!("{prefix}{message}")),
