@@ -194,9 +194,10 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
 /// The union of `parts`, each a shape and its envelope in board nanometres. When the geometry
 /// kernel refuses the whole batch for its size, such as a pour read back as thousands of
 /// trapezoids, the batch is split in two at the median centre along the longer side of its
-/// envelope, each half is united the same way, and the halves are joined in one Boolean, which
-/// the kernel limits by its result rather than by its inputs. A result too large for the kernel,
-/// and any other refusal, is returned as the error. Reorders `parts`.
+/// envelope, each half is united the same way, and the halves are joined (see [`join`]). If the
+/// kernel cannot join the halves for any reason but size, the batch is split once more across
+/// the other side, which puts the seam between the halves elsewhere. A result too large for the
+/// kernel, and any other refusal, is returned as the error. Reorders `parts`.
 fn united(parts: &mut [(&Regions, [f64; 4])]) -> pcbcraft_geometry::Result<Regions> {
     if let [(only, _)] = parts {
         return Ok((*only).clone());
@@ -207,12 +208,32 @@ fn united(parts: &mut [(&Regions, [f64; 4])]) -> pcbcraft_geometry::Result<Regio
         result => return result,
     }
     let envelope = envelope(parts);
-    let axis = usize::from(envelope[3] - envelope[1] > envelope[2] - envelope[0]);
+    let longer = usize::from(envelope[3] - envelope[1] > envelope[2] - envelope[0]);
+    match halves(parts, longer)? {
+        Err(error) if !error.is_size_limit() => halves(parts, 1 - longer)?,
+        joined => joined,
+    }
+}
+
+/// Split `parts` at the median centre along `axis` (0 for x, 1 for y) and unite each half with
+/// [`united`]. The outer error is a half that could not be united; the inner result is the
+/// [`join`] of the two halves.
+fn halves(parts: &mut [(&Regions, [f64; 4])], axis: usize) -> pcbcraft_geometry::Result<pcbcraft_geometry::Result<Regions>> {
     let middle = parts.len() / 2;
     parts.select_nth_unstable_by(middle, |(_, a), (_, b)| (a[axis] + a[axis + 2]).total_cmp(&(b[axis] + b[axis + 2])));
     let (low, high) = parts.split_at_mut(middle);
-    let low = united(low)?;
-    low.boolean(&united(high)?, Operation::Union)
+    let pair = [united(low)?, united(high)?];
+    Ok(join(&pair))
+}
+
+/// Join two united halves. A batch union is tried first, since it falls back to a second kernel
+/// method when its first one fails; when the two outlines together are more than it may take,
+/// one Boolean joins them, which the kernel limits by its result rather than by its inputs.
+fn join(pair: &[Regions; 2]) -> pcbcraft_geometry::Result<Regions> {
+    match Regions::union_all(pair) {
+        Err(error) if error.is_size_limit() => pair[0].boolean(&pair[1], Operation::Union),
+        result => result,
+    }
 }
 
 /// The smallest box holding every envelope of `parts`; inverted infinities when it is empty.
