@@ -1409,3 +1409,85 @@ fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
     assert_eq!(a2_reviews[0].rail.as_deref(), Some(a2_id.to_string().as_str()));
     assert_eq!(a2_reviews[0].reasons, vec!["net_split".to_owned()]);
 }
+
+#[test]
+fn self_loop_converter_does_not_mask_larger_power_cycle() {
+    fn has_cycle_node(node: &PowerTreeNode) -> bool {
+        node.cycle || node.converters.iter().any(|c| c.cycle || c.outputs.iter().any(has_cycle_node))
+    }
+
+    // Topology: self-loop converter takes inputs A and B and drives A;
+    // the second converter takes input A and drives B, forming A -> C2 -> B -> C1 -> A.
+    // Test both converter reference orderings so the self-loop converter sorts first in one
+    // run and second in the other.
+    for (self_loop_ref, bridge_ref) in [("U1", "U2"), ("U2", "U1")] {
+        let mut h = Harness::new();
+        h.register_part(
+            "dual-in-conv",
+            "Dual-In Converter",
+            &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerIn), pin("3", ElectricalType::PowerOut)],
+        );
+        h.register_part("conv", "Converter", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerOut)]);
+
+        let self_loop = h.place_part("dual-in-conv", self_loop_ref, "SELF_LOOP");
+        let bridge = h.place_part("conv", bridge_ref, "BRIDGE");
+
+        // Rail A connects self_loop.1 (PowerIn), self_loop.3 (PowerOut), and bridge.1 (PowerIn).
+        h.connect(&self_loop, "1", &self_loop, "3");
+        h.connect(&self_loop, "3", &bridge, "1");
+        h.label_pin(&self_loop, "1", "A");
+        // Rail B connects bridge.2 (PowerOut) and self_loop.2 (PowerIn).
+        h.connect(&bridge, "2", &self_loop, "2");
+        h.label_pin(&bridge, "2", "B");
+
+        let first = h.session.execute(POWER_TREE, &json!({})).unwrap();
+        let second = h.session.execute(POWER_TREE, &json!({})).unwrap();
+        assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+
+        let tree = h.session.project().unwrap().power_tree(0).unwrap();
+        assert_eq!(tree.summary.rails, 2, "ordering ({self_loop_ref}, {bridge_ref})");
+        assert_eq!(tree.summary.converters, 2, "ordering ({self_loop_ref}, {bridge_ref})");
+        assert!(
+            tree.unresolved.iter().any(|item| {
+                item.kind == UnresolvedKind::SelfLoopConverter
+                    && item.reference.as_deref() == Some(self_loop_ref)
+                    && item.rail_name.as_deref() == Some("A")
+            }),
+            "direct self-loop finding must remain for ordering ({self_loop_ref}, {bridge_ref}): {:?}",
+            tree.unresolved
+        );
+        assert!(
+            tree.unresolved
+                .iter()
+                .any(|item| item.kind == UnresolvedKind::PowerCycle && item.reference.as_deref() == Some(self_loop_ref)),
+            "larger cycle A -> {bridge_ref} -> B -> {self_loop_ref} -> A must be reported for ordering ({self_loop_ref}, {bridge_ref}): {:?}",
+            tree.unresolved
+        );
+        assert!(tree.roots.iter().any(has_cycle_node), "hierarchy cycle flag must be set for ordering ({self_loop_ref}, {bridge_ref})");
+    }
+
+    // Control: a direct self-loop without any multi-rail feedback loop must report only
+    // SelfLoopConverter and must not emit PowerCycle or hierarchy cycle flags.
+    let mut h = Harness::new();
+    h.register_part("src", "Source", &[pin("1", ElectricalType::PowerOut)]);
+    h.register_part(
+        "dual-in-conv",
+        "Dual-In Converter",
+        &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerIn), pin("3", ElectricalType::PowerOut)],
+    );
+    let j1 = h.place_part("src", "J1", "SRC");
+    let u1 = h.place_part("dual-in-conv", "U1", "SELF_ONLY");
+    h.connect(&j1, "1", &u1, "1");
+    h.label_pin(&j1, "1", "A");
+    h.connect(&u1, "2", &u1, "3");
+    h.label_pin(&u1, "3", "B");
+
+    let tree = h.session.project().unwrap().power_tree(0).unwrap();
+    assert_eq!(tree.summary.rails, 2);
+    assert_eq!(tree.summary.converters, 1);
+    assert!(tree.unresolved.iter().any(|item| {
+        item.kind == UnresolvedKind::SelfLoopConverter && item.reference.as_deref() == Some("U1") && item.rail_name.as_deref() == Some("B")
+    }));
+    assert!(!tree.unresolved.iter().any(|item| item.kind == UnresolvedKind::PowerCycle), "unexpected PowerCycle: {:?}", tree.unresolved);
+    assert!(!tree.roots.iter().any(has_cycle_node), "direct self-loop alone must not set hierarchy cycle flags");
+}

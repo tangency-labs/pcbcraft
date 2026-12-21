@@ -1164,13 +1164,117 @@ enum VisitState {
     Finished,
 }
 
+#[derive(Clone, Copy)]
+enum SccRailOutputs {
+    One(usize),
+    Multiple,
+}
+
 struct PowerCycles {
     conv_to_rail: BTreeSet<(u64, usize)>,
     rail_to_conv: BTreeSet<(usize, u64)>,
 }
 
-/// Detect directed cycles on the full rail/converter bipartite graph independently of
-/// presentation depth truncation or one-time converter expansion.
+/// Partition the complete rail/converter bipartite graph into strongly connected components
+/// (retaining direct self-loop edges) and return each vertex's SCC id plus the set of SCCs
+/// containing at least two distinct rails.
+fn compute_multi_rail_sccs(
+    ordered_rails: &[usize],
+    has_upstream_converter: &BTreeSet<usize>,
+    rail_converters_out: &BTreeMap<usize, Vec<u64>>,
+    converter_data: &BTreeMap<u64, ConverterEdges>,
+) -> (BTreeMap<BipartiteVertex, usize>, BTreeSet<usize>) {
+    let mut next_index = 0usize;
+    let mut index_of = BTreeMap::<BipartiteVertex, usize>::new();
+    let mut lowlink = BTreeMap::<BipartiteVertex, usize>::new();
+    let mut on_stack = BTreeSet::<BipartiteVertex>::new();
+    let mut tarjan_stack = Vec::<BipartiteVertex>::new();
+    let mut scc_of = BTreeMap::<BipartiteVertex, usize>::new();
+    let mut multi_rail_sccs = BTreeSet::<usize>::new();
+    let mut next_scc_id = 0usize;
+
+    let start_order = ordered_rails
+        .iter()
+        .copied()
+        .filter(|r| !has_upstream_converter.contains(r))
+        .chain(ordered_rails.iter().copied().filter(|r| has_upstream_converter.contains(r)));
+
+    for start_rail in start_order {
+        let root = BipartiteVertex::Rail(start_rail);
+        if index_of.contains_key(&root) {
+            continue;
+        }
+        let idx = next_index;
+        next_index += 1;
+        index_of.insert(root, idx);
+        lowlink.insert(root, idx);
+        tarjan_stack.push(root);
+        on_stack.insert(root);
+        let mut call_stack: Vec<(BipartiteVertex, usize)> = vec![(root, 0)];
+
+        while let Some((vertex, next_edge)) = call_stack.last_mut() {
+            let vertex = *vertex;
+            let edge_idx = *next_edge;
+            let next_v = match vertex {
+                BipartiteVertex::Rail(rail_idx) => {
+                    rail_converters_out.get(&rail_idx).and_then(|v| v.get(edge_idx)).copied().map(BipartiteVertex::Converter)
+                }
+                BipartiteVertex::Converter(conv_ord) => {
+                    converter_data.get(&conv_ord).and_then(|e| e.out_rails.get(edge_idx)).copied().map(BipartiteVertex::Rail)
+                }
+            };
+
+            if let Some(next_v) = next_v {
+                *next_edge += 1;
+                if !index_of.contains_key(&next_v) {
+                    let next_idx = next_index;
+                    next_index += 1;
+                    index_of.insert(next_v, next_idx);
+                    lowlink.insert(next_v, next_idx);
+                    tarjan_stack.push(next_v);
+                    on_stack.insert(next_v);
+                    call_stack.push((next_v, 0));
+                } else if on_stack.contains(&next_v) {
+                    let next_idx = index_of[&next_v];
+                    if let Some(low) = lowlink.get_mut(&vertex) {
+                        *low = (*low).min(next_idx);
+                    }
+                }
+            } else {
+                call_stack.pop();
+                let v_low = lowlink[&vertex];
+                if let Some(&(parent, _)) = call_stack.last()
+                    && let Some(p_low) = lowlink.get_mut(&parent)
+                {
+                    *p_low = (*p_low).min(v_low);
+                }
+                if v_low == index_of[&vertex] {
+                    let scc_id = next_scc_id;
+                    next_scc_id += 1;
+                    let mut rail_count = 0usize;
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack.remove(&w);
+                        scc_of.insert(w, scc_id);
+                        if matches!(w, BipartiteVertex::Rail(_)) {
+                            rail_count += 1;
+                        }
+                        if w == vertex {
+                            break;
+                        }
+                    }
+                    if rail_count >= 2 {
+                        multi_rail_sccs.insert(scc_id);
+                    }
+                }
+            }
+        }
+    }
+
+    (scc_of, multi_rail_sccs)
+}
+
+/// Detect directed multi-rail cycles on the full rail/converter bipartite graph
+/// independently of presentation depth truncation, converter ordering, or direct self-loops.
 fn detect_power_cycles(
     project: &Project,
     nets: &[NetInfo],
@@ -1180,9 +1284,49 @@ fn detect_power_cycles(
     converter_data: &BTreeMap<u64, ConverterEdges>,
     unresolved: &mut Vec<UnresolvedItem>,
 ) -> PowerCycles {
-    let mut state = BTreeMap::<BipartiteVertex, VisitState>::new();
     let mut cycle_conv_to_rail = BTreeSet::<(u64, usize)>::new();
     let mut cycle_rail_to_conv = BTreeSet::<(usize, u64)>::new();
+
+    let (scc_of, multi_rail_sccs) = compute_multi_rail_sccs(ordered_rails, has_upstream_converter, rail_converters_out, converter_data);
+    if multi_rail_sccs.is_empty() {
+        return PowerCycles { conv_to_rail: cycle_conv_to_rail, rail_to_conv: cycle_rail_to_conv };
+    }
+
+    let mut conv_scc_outputs = BTreeMap::<u64, SccRailOutputs>::new();
+    for (&conv_ord, edges) in converter_data {
+        let Some(&conv_scc) = scc_of.get(&BipartiteVertex::Converter(conv_ord)) else { continue };
+        if !multi_rail_sccs.contains(&conv_scc) {
+            continue;
+        }
+        for &out_idx in &edges.out_rails {
+            if scc_of.get(&BipartiteVertex::Rail(out_idx)) == Some(&conv_scc) {
+                conv_scc_outputs
+                    .entry(conv_ord)
+                    .and_modify(|existing| {
+                        if matches!(*existing, SccRailOutputs::One(first) if first != out_idx) {
+                            *existing = SccRailOutputs::Multiple;
+                        }
+                    })
+                    .or_insert(SccRailOutputs::One(out_idx));
+            }
+        }
+    }
+
+    let same_multi_rail_scc = |u: BipartiteVertex, v: BipartiteVertex| -> bool {
+        match (scc_of.get(&u), scc_of.get(&v)) {
+            (Some(&su), Some(&sv)) => su == sv && multi_rail_sccs.contains(&su),
+            _ => false,
+        }
+    };
+    let conv_reaches_other_rail_in_scc = |conv_ord: u64, rail_idx: usize| -> bool {
+        match conv_scc_outputs.get(&conv_ord) {
+            Some(SccRailOutputs::Multiple) => true,
+            Some(SccRailOutputs::One(first)) => *first != rail_idx,
+            None => false,
+        }
+    };
+
+    let mut state = BTreeMap::<BipartiteVertex, VisitState>::new();
 
     let start_order = ordered_rails
         .iter()
@@ -1209,23 +1353,26 @@ fn detect_power_cycles(
                     if let Some(&conv_ord) = neighbors.get(edge_idx) {
                         let next_v = BipartiteVertex::Converter(conv_ord);
                         match state.get(&next_v) {
-                            Some(VisitState::Active) => {
-                                cycle_rail_to_conv.insert((rail_idx, conv_ord));
-                                if let Some(part) = project.components.get(&conv_ord) {
-                                    let net = &nets[rail_idx];
-                                    unresolved.push(UnresolvedItem {
-                                        kind: UnresolvedKind::PowerCycle,
-                                        rail: Some(net.rail_key.clone()),
-                                        rail_name: Some(net.name.clone()),
-                                        component: Some(part.id()),
-                                        reference: Some(part.reference().to_owned()),
-                                        terminal: None,
-                                        reasons: Vec::new(),
-                                        detail: format!("Converter {} closes a power cycle through {}.", part.reference(), net.name),
-                                    });
+                            Some(VisitState::Active) | Some(VisitState::Finished) => {
+                                // Only edges inside a multi-rail SCC whose converter can reach another
+                                // rail in that SCC close a multi-rail cycle (not a direct self-loop).
+                                if same_multi_rail_scc(vertex, next_v) && conv_reaches_other_rail_in_scc(conv_ord, rail_idx) {
+                                    cycle_rail_to_conv.insert((rail_idx, conv_ord));
+                                    if let Some(part) = project.components.get(&conv_ord) {
+                                        let net = &nets[rail_idx];
+                                        unresolved.push(UnresolvedItem {
+                                            kind: UnresolvedKind::PowerCycle,
+                                            rail: Some(net.rail_key.clone()),
+                                            rail_name: Some(net.name.clone()),
+                                            component: Some(part.id()),
+                                            reference: Some(part.reference().to_owned()),
+                                            terminal: None,
+                                            reasons: Vec::new(),
+                                            detail: format!("Converter {} closes a power cycle through {}.", part.reference(), net.name),
+                                        });
+                                    }
                                 }
                             }
-                            Some(VisitState::Finished) => {}
                             None => {
                                 state.insert(next_v, VisitState::Active);
                                 stack.push((next_v, Some(rail_idx), 0));
@@ -1245,29 +1392,30 @@ fn detect_power_cycles(
                         }
                         let next_v = BipartiteVertex::Rail(out_idx);
                         match state.get(&next_v) {
-                            Some(VisitState::Active) => {
-                                cycle_conv_to_rail.insert((conv_ord, out_idx));
-                                if let Some(part) = project.components.get(&conv_ord) {
-                                    let target = &nets[out_idx];
-                                    let from_name = parent_rail.map_or("", |r| nets[r].name.as_str());
-                                    unresolved.push(UnresolvedItem {
-                                        kind: UnresolvedKind::PowerCycle,
-                                        rail: Some(target.rail_key.clone()),
-                                        rail_name: Some(target.name.clone()),
-                                        component: Some(part.id()),
-                                        reference: Some(part.reference().to_owned()),
-                                        terminal: None,
-                                        reasons: Vec::new(),
-                                        detail: format!(
-                                            "Converter {} creates a power cycle from {} back to {}.",
-                                            part.reference(),
-                                            from_name,
-                                            target.name
-                                        ),
-                                    });
+                            Some(VisitState::Active) | Some(VisitState::Finished) => {
+                                if same_multi_rail_scc(vertex, next_v) {
+                                    cycle_conv_to_rail.insert((conv_ord, out_idx));
+                                    if let Some(part) = project.components.get(&conv_ord) {
+                                        let target = &nets[out_idx];
+                                        let from_name = parent_rail.map_or("", |r| nets[r].name.as_str());
+                                        unresolved.push(UnresolvedItem {
+                                            kind: UnresolvedKind::PowerCycle,
+                                            rail: Some(target.rail_key.clone()),
+                                            rail_name: Some(target.name.clone()),
+                                            component: Some(part.id()),
+                                            reference: Some(part.reference().to_owned()),
+                                            terminal: None,
+                                            reasons: Vec::new(),
+                                            detail: format!(
+                                                "Converter {} creates a power cycle from {} back to {}.",
+                                                part.reference(),
+                                                from_name,
+                                                target.name
+                                            ),
+                                        });
+                                    }
                                 }
                             }
-                            Some(VisitState::Finished) => {}
                             None => {
                                 state.insert(next_v, VisitState::Active);
                                 stack.push((next_v, None, 0));
