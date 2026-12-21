@@ -880,6 +880,75 @@ mod tests {
         assert_eq!(h.state().session.revision(), rev);
         assert!(h.query_by_label(notice.as_str()).is_none());
 
+        // 4b. Selecting a multi-unit symbol before a warned placement keeps Properties open with
+        //     both the earlier selection and the advisory at the same revision; clicking "Place
+        //     unit b" in Properties (or arming PlaceSymbol with component: Some(_)) must clear the
+        //     advisory and show the Place unit tool hint instead.
+        h.set_size(egui::vec2(1200.0, 900.0));
+        h.state_mut().parts.open = false;
+        h.state_mut().properties_open = true;
+        h.state_mut()
+            .session
+            .execute(
+                LOAD,
+                &json!({
+                    "source": "units",
+                    "documents": {
+                        "library.json": include_str!("../../../examples/native-parts/library.json"),
+                        "symbols/dual.json": include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+                    },
+                }),
+            )
+            .unwrap();
+        let dual_def = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+        let dual_rev = h.state().session.revision();
+        h.state_mut().place_catalog_symbol(&dual_def, json!({"x_nm": 0, "y_nm": 40_640_000, "expected_revision": dual_rev}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        let (dual_symbol, dual_component) = {
+            let project = h.state().session.project().unwrap();
+            let symbol = project.symbols().last().unwrap();
+            (symbol.id(), symbol.component_id().to_owned())
+        };
+        h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(dual_symbol));
+        h.run();
+        let (rev, notice) = place_warned(&mut h, false, 0.0);
+        assert_eq!(h.state().views.active.schematic.selection.len(), 1);
+        click(&mut h, "Place unit b");
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(matches!(
+            &h.state().views.active.schematic.tool,
+            Some(crate::Tool::PlaceSymbol { component: Some(component), unit, .. }) if *component == dual_component && unit == "b"
+        ));
+        assert!(h.state().placement_notice.is_none());
+        h.get_by_label("Place Illustrative dual amplifier · R rotate · Esc to cancel");
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none());
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        h.state_mut().select(pcbcraft_engine::selection::Selection::default());
+        h.run();
+
+        let (rev, notice) = place_warned(&mut h, false, -160.0);
+        h.state_mut().views.active.schematic.tool = Some(crate::Tool::PlaceSymbol {
+            definition: dual_def,
+            unit: "b".into(),
+            component: Some(dual_component),
+            part: None,
+            value: "Dual amplifier".into(),
+            revision: rev,
+            turns: 0,
+        });
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().placement_notice.is_none());
+        h.get_by_label("Place Illustrative dual amplifier · R rotate · Esc to cancel");
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        h.state_mut().views.active.schematic.tool = None;
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.query_by_label(notice.as_str()).is_none());
+
         // 5. While a file operation is in progress at the same revision, status_bar prefers
         //    "File operation in progress" over placement_notice even if placement_notice is set.
         #[cfg(not(target_arch = "wasm32"))]

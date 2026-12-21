@@ -2515,7 +2515,7 @@ impl PcbApp {
     fn status(&mut self, ui: &mut Ui) {
         // Any other schematic tool retires a placement advisory, including tools that a canvas
         // drag starts, so ending that tool without an edit does not bring the advisory back.
-        if self.views.active.schematic.tool.as_ref().is_some_and(|tool| !matches!(tool, Tool::PlaceSymbol { .. })) {
+        if self.views.active.schematic.tool.as_ref().is_some_and(|tool| !matches!(tool, Tool::PlaceSymbol { component: None, .. })) {
             self.placement_notice = None;
         }
         let name = self.session.project().map_or("No project open", |p| p.name.as_str()).to_owned();
@@ -2760,7 +2760,7 @@ impl PcbApp {
                 } else if let Some(status) = self.bus_status() {
                     ui.label(dim(status));
                 } else if let Some(tool) = &self.views.active.schematic.tool {
-                    if matches!(tool, Tool::PlaceSymbol { .. })
+                    if matches!(tool, Tool::PlaceSymbol { component: None, .. })
                         && !self.files.busy()
                         && let Some(notice) = placement_notice.take()
                     {

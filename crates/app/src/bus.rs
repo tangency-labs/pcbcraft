@@ -501,6 +501,7 @@ impl PcbApp {
                 if self.keymap.consume_schematic_delete(ctx) {
                     self.delete_bus_item(item);
                 } else if key(Key::Escape) {
+                    self.placement_notice = None;
                     self.views.active.schematic.selected_bus = None;
                 } else if let Item::Entry(id) = item {
                     if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_ROTATE) {
