@@ -2137,7 +2137,7 @@ fn unroute_part_net_tie_validation_respects_via_span() {
         definition.layer_artwork.push(Artwork::Shape {
             layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
             shape: Graphic {
-                geometry: Geometry::Rectangle { min: point(2_000_000, -400_000), max: point(4_000_000, 400_000) },
+                geometry: Geometry::Rectangle { min: point(-100_000, -5_600_000), max: point(3_500_000, -4_560_000) },
                 stroke_nm: 0,
                 fill: Fill::Solid,
             },
@@ -2159,7 +2159,7 @@ fn unroute_part_net_tie_validation_respects_via_span() {
             let pad1 = fp.pads.iter().find(|pad| pad.number == "1").unwrap().center;
             (fp.id, pad1)
         };
-        let under_bridge = point(3_000_000, 0);
+        let under_bridge = point(3_000_000, -5_080_000);
         let mut add_via = json!({
             "board": board,
             "at": under_bridge,
