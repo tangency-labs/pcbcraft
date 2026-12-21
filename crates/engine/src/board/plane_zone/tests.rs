@@ -1782,29 +1782,42 @@ fn tied_plane_allows_complete_move_with_footprint_owned_exterior() {
 
     let (mut s, layer, _, _) = fixture();
     let mut project = s.project().unwrap().clone();
-    let board = Arc::make_mut(&mut project.board);
-    assert!(board.drawings.is_none());
-    let owner = 0usize;
-    let other = 1usize;
-    let owner_fp = &board.footprints()[owner];
-    let owner_pos = Point { x_nm: owner_fp.x_nm, y_nm: owner_fp.y_nm };
-    let owner_id = format!("footprint-{}", owner_fp.id);
-    let other_id = format!("footprint-{}", board.footprints()[other].id);
+    assert!(project.board.drawings.is_none());
+    let other_id = format!("footprint-{}", project.board.footprints()[0].id);
+    let owner_num = project.allocation_high_water() + 1;
+    let owner_pos = Point { x_nm: 10_000_000, y_nm: 15_000_000 };
+    let mut owner_fp = project.board.footprints()[0].clone();
     let base_key = owner_fp.key().unwrap();
-    let mut owned_def = (**board.definitions.get(&base_key).unwrap()).clone();
+    let mut owned_def = (**project.board.definitions.get(&base_key).unwrap()).clone();
     owned_def.id = "exterior-owner".to_owned();
     owned_def.format = USER_ARTWORK_FORMAT.to_owned();
-    // Split a 30x40 mm closed exterior around the owner footprint into two open outline_segments.
+    // Split a 30x40 mm closed exterior around the board-only housing footprint into two open outline_segments.
     let local = |x: i64, y: i64| Point { x_nm: x - owner_pos.x_nm, y_nm: y - owner_pos.y_nm };
     owned_def.outline_segments = vec![
         vec![local(-5_000_000, -5_000_000), local(25_000_000, -5_000_000), local(25_000_000, 35_000_000)],
         vec![local(25_000_000, 35_000_000), local(-5_000_000, 35_000_000), local(-5_000_000, -5_000_000)],
     ];
+    owner_fp.id = owner_num;
+    owner_fp.component = 0;
+    owner_fp.board_reference = Some("H1".into());
+    owner_fp.definition = owned_def.id.clone();
+    owner_fp.mapping = Some(Default::default());
+    owner_fp.unconnected_pads = owned_def.pads.iter().map(|pad| pad.number.clone()).collect();
+    owner_fp.pad_overrides.clear();
+    owner_fp.x_nm = owner_pos.x_nm;
+    owner_fp.y_nm = owner_pos.y_nm;
+    let owner_id = format!("footprint-{owner_num}");
     let new_key = owned_def.key();
-    board.definitions.insert(new_key, Arc::new(owned_def));
-    board.footprints[owner].definition = "exterior-owner".to_owned();
+    {
+        let board = Arc::make_mut(&mut project.board);
+        board.definitions.insert(new_key, Arc::new(owned_def));
+        board.append_saved(owner_fp).unwrap();
+    }
+    project.numeric_id_high_water = Some(owner_num);
+    let owner = project.board.footprints().iter().position(|fp| fp.id == owner_num).unwrap();
     s.open_snapshot(Arc::new(project));
     assert!(view(&s).authored_outline().is_empty());
+    assert!(encode_documents(s.snapshot().unwrap()).is_ok());
 
     let mut args = params(&s, layer, Options::default());
     args["pullback_nm"] = json!(500_000);
