@@ -983,6 +983,27 @@ fn fanout_keeps_hole_to_copper_spacing_from_a_blind_via() {
     assert!(gap >= 600_000., "{moved:?} leaves {gap} nm from the blind hole");
 }
 
+/// Fan-out holds hole-to-copper spacing strictly: a spot 1 nm short of the rule moves, although
+/// the design check's whole-nanometre rounding slack would not report it (#1909).
+#[test]
+fn fanout_hole_to_copper_spacing_is_strict_below_the_rounding_slack() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
+    let fan = |s: &mut Session| {
+        run(s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}))["fanout"]["fanned"][0]["via"].clone()
+    };
+    let plain = fan(&mut s);
+    let spot: Point = serde_json::from_value(plain["at"].clone()).unwrap();
+    let radius = plain["diameter_nm"].as_i64().unwrap() / 2;
+    // The blind via's hole stands 0.475 mm from the new via's land, as above.
+    let beside = Point { x_nm: spot.x_nm, y_nm: spot.y_nm + radius + 150_000 + 400_000 };
+    span_via_on(&mut s, "3V3", beside, [2, 3], 300_000, 150_000);
+    let (target, rules) = (view(&s).target.board, view(&s).effective_rules().values);
+    run(&mut s, crate::board::rules::SET_RULES, json!({"board":target,"rules":rules,"hole_spacing":{"hole_to_copper_nm":475_001}}));
+    assert_ne!(fan(&mut s)["at"], plain["at"], "a 1 nm shortfall still blocks the spot");
+}
+
 /// Signal escape plans on a board with a blind via, where it used to be refused as a whole.
 #[test]
 fn escape_pads_works_on_a_board_with_a_blind_via() {

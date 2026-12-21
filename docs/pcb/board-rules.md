@@ -46,8 +46,9 @@ hole or hole to copper gap within 3 nm of its rule passes, and so do two
 courtyards that overlap by at most 3 nm. A finding still
 reports the measured gap. Contact and crossing are not covered by the slack:
 touching copper, copper crossing the Board Outline and touching holes are
-reported as before. Interactive routing keeps the exact copper rule, so it
-never accepts spacing that the check would report.
+reported as before. Interactive routing keeps the exact copper rule, fan-out
+and escape keep the exact drill-spacing rules, and placement tools refuse any
+courtyard overlap, so none of them accepts spacing that the check would report.
 
 ## Drill spacing
 

@@ -1,6 +1,7 @@
 //! Placement checks for one footprint where it stands: courtyard overlaps with other
-//! placements on its side, footprint rule areas and the board outline. They use the same
-//! courtyard decisions as DRC, so a spot that passes here adds no courtyard finding there.
+//! placements on its side, footprint rule areas and the board outline. They use DRC's courtyard
+//! decisions without its rounding slack, so a spot that passes here adds no courtyard finding
+//! there.
 use super::{BoardView, CopperKeepouts, Findings, Restriction, courtyard::Courtyard, edge_gap};
 use crate::{
     board::{geometry::Contour, view::FootprintView},
@@ -29,7 +30,8 @@ impl BoardView<'_> {
     /// same-side courtyard overlaps with other placements (in board order); footprint rule areas
     /// forbidding footprints that its courtyard enters; other courtyards (in board order) that
     /// its own rule areas now cover; footprint rule areas that cannot be resolved; then a spot
-    /// that leaves the closed board outline. Touching courtyards pass, as in DRC. A footprint
+    /// that leaves the closed board outline. Touching courtyards pass, as in DRC; any deeper
+    /// overlap conflicts, even one within DRC's rounding slack. A footprint
     /// without a courtyard is not checked for courtyard overlaps or entered rule areas; its own
     /// rule areas and unresolved areas still count, and its effective pad copper bounds
     /// ([`copper_bounds`]) stand in for the outline check (skipped when it has no pads either).
@@ -44,7 +46,7 @@ impl BoardView<'_> {
         let mut reasons: Vec<String> = match &courtyard {
             Some(courtyard) => others
                 .iter()
-                .filter(|(theirs, _)| courtyard.overlap(theirs).is_some())
+                .filter(|(theirs, _)| courtyard.overlaps_strictly(theirs))
                 .map(|(_, other)| format!("courtyard overlaps {other}"))
                 .collect(),
             None => Vec::new(),

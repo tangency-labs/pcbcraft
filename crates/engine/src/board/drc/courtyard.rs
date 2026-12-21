@@ -32,9 +32,11 @@ use std::cmp::Ordering;
 /// `[min_x, min_y, max_x, max_y]` in board nanometers.
 type Bounds = [i64; 4];
 
-/// Scale applied to both outlines before one is shrunk to measure an overlap's depth, so
-/// rounding a shrunk corner to the scaled grid moves it at most 1/16 nm.
-const SHRINK_SCALE: i64 = 16;
+/// Scale applied to both outlines before one is shrunk to measure an overlap's depth. A shrunk
+/// corner is rounded to the scaled grid, so the shrink adds one scaled unit (1/1024 nm) to the
+/// depth: rounding moves a corner less than that, and every edge still moves at least the full
+/// depth inward.
+const SHRINK_SCALE: i64 = 1_024;
 
 /// Message for an exact interior overlap; kept stable for existing clients.
 const OVERLAP: &str = "Footprint courtyards overlap";
@@ -198,10 +200,23 @@ impl Courtyard {
         }
     }
 
-    /// Report the pair when same-side courtyards overlap. An exact interior overlap of
-    /// supported polygons wins; otherwise unsupported bounds are compared conservatively
-    /// against the other footprint's whole courtyard. Items keep `self` before `other`.
+    /// Report the pair when same-side courtyards overlap by more than [`ROUNDING_SLACK_NM`], as
+    /// the design check does. See [`Self::overlap_beyond`].
     pub(super) fn overlap(&self, other: &Self) -> Option<Violation> {
+        self.overlap_beyond(other, ROUNDING_SLACK_NM)
+    }
+
+    /// Whether same-side courtyards overlap at all, without the rounding slack. Placement tools
+    /// decide legality with this, so a spot they accept never adds a design-check finding.
+    pub(super) fn overlaps_strictly(&self, other: &Self) -> bool {
+        self.overlap_beyond(other, 0.).is_some()
+    }
+
+    /// Report the pair when same-side courtyards overlap. An exact interior overlap of
+    /// supported polygons deeper than `slack_nm` wins (any overlap at zero slack); otherwise
+    /// unsupported bounds are compared conservatively against the other footprint's whole
+    /// courtyard. Items keep `self` before `other`.
+    fn overlap_beyond(&self, other: &Self, slack_nm: f64) -> Option<Violation> {
         if self.bottom != other.bottom || !bounds_overlap(self.bounds, other.bounds) {
             return None;
         }
@@ -210,7 +225,7 @@ impl Courtyard {
             .iter()
             .flat_map(|a| other.polygons.iter().map(move |b| (a, b)))
             .filter(|(a, b)| a.height.meets(b.height) && bounds_overlap(a.bounds, b.bounds))
-            .find_map(|(a, b)| a.significant_overlap(b).map(|at| (at, a.height, b.height, a.height_explicit || b.height_explicit)));
+            .find_map(|(a, b)| a.overlap_beyond(b, slack_nm).map(|at| (at, a.height, b.height, a.height_explicit || b.height_explicit)));
         let (message, at, heights, explicit) = match exact {
             Some((at, a, b, explicit)) => (OVERLAP, at, (a, b), explicit),
             None => {
@@ -431,25 +446,37 @@ impl Polygon {
 
     /// A board point inside both interiors when they overlap by more than
     /// [`ROUNDING_SLACK_NM`], or `None` when they are disjoint, only touch, or cross only by
-    /// the rounding of their corners to whole nanometres.
+    /// the rounding of their corners to whole nanometres, as the design check decides.
+    #[cfg(test)]
     fn significant_overlap(&self, other: &Self) -> Option<Point> {
-        let at = self.overlap_witness(other)?;
-        self.overlaps_deeper_than(other, ROUNDING_SLACK_NM).then_some(at)
+        self.overlap_beyond(other, ROUNDING_SLACK_NM)
     }
 
-    /// Whether two overlapping polygons still overlap when either is shrunk inward by
-    /// `depth_nm`. A thin sliver along a shared edge vanishes; containment, a crossing and a
-    /// narrow arm reaching into the other outline remain. A polygon too small or too detailed
-    /// to shrink cleanly is compared through the other one alone; when neither shrinks, or
-    /// the outlines are too far out to scale, the overlap counts, so the check never hides
-    /// one it cannot measure.
+    /// A board point inside both interiors when they overlap by more than `slack_nm`; a slack
+    /// of zero or less is the exact [`Self::overlap_witness`].
+    fn overlap_beyond(&self, other: &Self, slack_nm: f64) -> Option<Point> {
+        let at = self.overlap_witness(other)?;
+        (slack_nm <= 0. || self.overlaps_deeper_than(other, slack_nm)).then_some(at)
+    }
+
+    /// Whether two overlapping polygons still overlap when either is shrunk inward by more
+    /// than `depth_nm`. A thin sliver along a shared edge vanishes; containment, a crossing and
+    /// a narrow arm reaching into the other outline remain. A polygon too small or too detailed
+    /// to shrink cleanly is compared through the other one alone, and still counts when every
+    /// corner of it lies strictly inside the other outline, as a contained thin outline does.
+    /// When neither shrinks, or the outlines are too far out to scale, the overlap counts, so
+    /// the check never hides one it cannot measure.
     fn overlaps_deeper_than(&self, other: &Self, depth_nm: f64) -> bool {
         let (Some(a), Some(b)) = (self.scaled(), other.scaled()) else { return true };
-        let depth = depth_nm * SHRINK_SCALE as f64;
+        // One scaled unit more than the depth covers rounding the shrunk corners.
+        let depth = depth_nm * SHRINK_SCALE as f64 + 1.;
+        let inside = |thin: &Self, around: &Self| thin.points.iter().all(|&v| around.locate(v) == Location::Inside);
         match (a.shrunk(depth), b.shrunk(depth)) {
             (None, None) => true,
             (inner_a, inner_b) => {
-                inner_a.is_some_and(|inner| inner.overlap_witness(&b).is_some()) || inner_b.is_some_and(|inner| a.overlap_witness(&inner).is_some())
+                let deep_a = inner_a.map_or_else(|| inside(self, other), |inner| inner.overlap_witness(&b).is_some());
+                let deep_b = inner_b.map_or_else(|| inside(other, self), |inner| a.overlap_witness(&inner).is_some());
+                deep_a || deep_b
             }
         }
     }
