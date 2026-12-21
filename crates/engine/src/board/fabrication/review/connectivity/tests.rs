@@ -270,6 +270,7 @@ fn a_rotated_rounded_pad_joins_the_track_leaving_its_centre() {
 fn a_one_nanometre_strip_keeps_its_width() {
     assert_eq!(strip_offset(at(0, 0), at(1_000_000, 0), 1), [0, 1]);
     assert_eq!(strip_offset(at(0, 0), at(1_000_000, 0), 2), [0, 1]);
+}
 
 /// A blind via's drill joins only the copper layers its file names. Over a pad on Top and a pad of
 /// another net on Bottom, a through drill is a short and a blind drill from Top to Inner 1 is not.
