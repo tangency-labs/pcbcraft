@@ -335,8 +335,8 @@ fn channel_net_names_refuse_collisions_and_overlong_names() {
     assert!(p.repeat_sheet_named(p.sheet_target(), 2, Some(scheme(DesignatorScheme::NextFree, ChannelLabel::Alpha, ""))).is_ok());
 }
 
-/// Unnamed lone terminals keep their shared placeholder net name, and a suffixed designator's
-/// unshown ordinal never blocks a later channel's designator with the same text.
+/// Unnamed lone terminals with wire stubs stay unconnected in every channel, and a suffixed
+/// designator's unshown ordinal never blocks a later channel's designator with the same text.
 #[test]
 fn channel_naming_skips_placeholder_nets_and_unshown_ordinals() {
     let mut s = Session::default();
@@ -350,12 +350,15 @@ fn channel_naming_skips_placeholder_nets_and_unshown_ordinals() {
     }
     let p = s.project().unwrap();
     let root = p.sheet_target();
-    assert_eq!(net_names(&p.netlist().unwrap().netlist), ["Unconnected", "Unconnected"]);
+    let netlist = p.netlist().unwrap().netlist;
+    assert!(net_names(&netlist).is_empty());
+    assert_eq!(netlist.unconnected.len(), 2);
     let naming = scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_");
     let records = p.repeat_sheet_named(root, 3, Some(naming.clone())).unwrap();
     let resolved = p.instance_netlist(&records).unwrap();
     assert_eq!(references(&resolved), ["R1", "R1_B", "R1_C"]);
-    assert_eq!(net_names(&resolved), ["Unconnected"; 6]);
+    assert!(net_names(&resolved).is_empty());
+    assert_eq!(resolved.unconnected.len(), 6);
     assert!(p.rename_channels(&p.repeat_sheet(root, 3).unwrap(), Some(naming)).unwrap().nets.is_empty());
 
     let s = channel_session(&["SIGNAL", "SIGNAL"]);
