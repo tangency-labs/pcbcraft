@@ -37,8 +37,8 @@ const PARALLEL_SINE: f64 = 1e-6;
 /// against the other.
 const ENDS_ROUNDING_NM: f64 = 2.0;
 /// A new arc may come this much closer than the replaced corner did: integer centres and
-/// tangent points each round by up to about a nanometre. The same slack design checks allow.
-const CLEARANCE_SLACK_NM: f64 = super::clearance::ROUNDING_SLACK_NM;
+/// tangent points each round by up to about a nanometre.
+const CLEARANCE_SLACK_NM: f64 = 2.0;
 /// Endpoint overlap tolerance after rounding a single tangent point to whole nanometres.
 const MIN_REMAINING_NM: f64 = 2.0;
 /// Base overlap tolerance when both ends of the segment were rounded.

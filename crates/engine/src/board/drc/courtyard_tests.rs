@@ -92,13 +92,13 @@ fn courtyards_edge_to_edge_stay_clear_at_every_rotation() {
     assert!(crossed_by_rounding > 0, "rounding never made the outlines cross; the sweep tests nothing");
 }
 
-/// The slack covers only rounding: unrotated outlines crossing by 3 nm overlap, by 2 nm do not,
+/// The slack covers only rounding: unrotated outlines crossing by 4 nm overlap, by 3 nm do not,
 /// and containment, a crossing and a narrow arm reaching into the other outline still count.
 #[test]
 fn courtyard_overlap_beyond_the_rounding_slack_is_reported() {
     let square = rect(0, 0, 1_000_000, 1_000_000);
-    assert!(square.significant_overlap(&rect(999_997, 0, 2_000_000, 1_000_000)).is_some(), "3 nm");
-    assert!(square.significant_overlap(&rect(999_998, 0, 2_000_000, 1_000_000)).is_none(), "2 nm");
+    assert!(square.significant_overlap(&rect(999_996, 0, 2_000_000, 1_000_000)).is_some(), "4 nm");
+    assert!(square.significant_overlap(&rect(999_997, 0, 2_000_000, 1_000_000)).is_none(), "3 nm");
     assert!(square.significant_overlap(&rect(1_000_000, 0, 2_000_000, 1_000_000)).is_none(), "shared edge");
     assert!(square.significant_overlap(&rect(400_000, 400_000, 600_000, 600_000)).is_some(), "containment");
     assert!(square.significant_overlap(&rect(-100_000, 400_000, 1_100_000, 600_000)).is_some(), "crossing bar");

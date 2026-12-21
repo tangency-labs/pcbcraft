@@ -1591,9 +1591,10 @@ impl ClearanceQuery {
 /// How far a measured gap may fall short of a spacing rule and still meet it, in nanometres.
 /// Board coordinates are whole nanometres, so a rotated pad's corners, an arc's centre or a
 /// track's end each round by up to about 0.7 nm; two such contours set exactly at the rule can
-/// measure up to about 1.4 nm closer. Design checks treat a gap within this slack of the rule as
-/// meeting it. Track-corner rounding uses the same slack for the arcs it places.
-pub(crate) const ROUNDING_SLACK_NM: f64 = 2.0;
+/// measure up to about 1.4 nm closer. A rounded-rectangle pad's core is derived from its rounded
+/// corners and rounded again, so two of them can measure up to about 2.83 nm closer; the slack is
+/// 3 nm. Design checks treat a gap within this slack of the rule as meeting it.
+pub(crate) const ROUNDING_SLACK_NM: f64 = 3.0;
 
 /// Whether `gap_nm` breaks a minimum spacing of `required_nm` for a design-check finding.
 /// Equality passes, and so does a gap within [`ROUNDING_SLACK_NM`] of the rule. Contact or

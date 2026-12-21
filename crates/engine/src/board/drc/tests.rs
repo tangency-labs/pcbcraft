@@ -1854,12 +1854,12 @@ fn circular_copper_arc_checked_against_curved_board_outline() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 
     // 1 nm below required clearance (gap = 299_999 nm) is within the whole-nanometre rounding
-    // slack and passes; 3 nm below (gap = 299_997 nm) fails EdgeClearance, not crossing.
+    // slack and passes; 4 nm below (gap = 299_996 nm) fails EdgeClearance, not crossing.
     set_left_semicircle(&mut s, 28_399_999);
     for report in [check(&s), job_report(&s)] {
         assert_eq!(report.total, 0, "{report:#?}");
     }
-    set_left_semicircle(&mut s, 28_399_997);
+    set_left_semicircle(&mut s, 28_399_996);
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");

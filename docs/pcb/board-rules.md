@@ -38,11 +38,12 @@ width/via limits. Obstacle clearance enforcement while routing remains separate 
 ## Rounding slack
 
 Board coordinates are whole nanometres, so a rotated pad's corners, an arc's
-centre or a track's end each round by up to about 0.7 nm. Two objects designed
-exactly at a spacing rule can therefore measure a nanometre or two closer at
-some rotations. The design check allows 2 nm for this: a copper clearance,
-board edge clearance, hole to hole or hole to copper gap within 2 nm of its rule
-passes, and so do two courtyards that overlap by at most 2 nm. A finding still
+centre or a track's end each round by up to about 0.7 nm, and a rounded
+rectangle pad is rounded twice. Two objects designed exactly at a spacing rule
+can therefore measure up to about 2.8 nm closer at some rotations. The design
+check allows 3 nm for this: a copper clearance, board edge clearance, hole to
+hole or hole to copper gap within 3 nm of its rule passes, and so do two
+courtyards that overlap by at most 3 nm. A finding still
 reports the measured gap. Contact and crossing are not covered by the slack:
 touching copper, copper crossing the Board Outline and touching holes are
 reported as before. Interactive routing keeps the exact copper rule, so it
