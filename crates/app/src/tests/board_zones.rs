@@ -59,6 +59,26 @@ fn draw(h: &mut Harness<'_, PcbApp>, rectangle: bool) {
     h.key_press(Key::Escape);
     h.run();
 }
+/// Boards gain a Zones folder with their first outline and release its row on undo.
+#[test]
+fn zone_browser_folder_follows_the_first_outline() {
+    let mut h = fixture();
+    h.state_mut().browser.open = true;
+    h.run();
+    h.get_by_label("Collapse Footprints");
+    assert!(h.query_by_label("Expand Zones").is_none());
+
+    draw(&mut h, true);
+    h.get_by_label("Expand Zones");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    h.get_by_label("Collapse Footprints");
+    assert!(h.query_by_label("Expand Zones").is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    h.run();
+    h.get_by_label("Expand Zones");
+}
+
 /// A multilayer outline is one named Browser target. Previewing, selecting and framing
 /// it exercise the normal view selection and preserve the authored board.
 #[cfg(not(target_arch = "wasm32"))]
