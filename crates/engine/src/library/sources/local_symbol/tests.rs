@@ -938,11 +938,12 @@ fn simulation_model_changes_are_refused() {
     let before = session.snapshot().unwrap();
     let rev = session.revision();
     let mut replaced = forked_edited_symbol(&session, &first);
-    replaced.format = "pcbcraft-library-item/14".into();
     replaced.simulation =
         Some(SimulationBinding { model: SimulationModel::Capacitor, terminals: vec!["1".into(), "2".into()], parameters: Default::default() });
+    let mut replaced_json = serde_json::to_value(&replaced).unwrap();
+    replaced_json["format"] = json!("pcbcraft-library-item/14");
     for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
-        let err = session.execute(command, &json!({"instances": [first], "item": &replaced, "expected_revision": rev})).unwrap_err();
+        let err = session.execute(command, &json!({"instances": [first], "item": &replaced_json, "expected_revision": rev})).unwrap_err();
         assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("simulation model")), "{command}: {err:?}");
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }
