@@ -329,9 +329,11 @@ The check covers the file set PCBcraft writes. It does not verify the board mode
 ([#937](https://github.com/tangency-labs/pcbcraft/issues/937) tracks profile-clipped
 pad-to-via connectivity there), package provenance or check freshness
 ([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
-inner layers carry no `.P` attribute and are reported as missing. A board with
-blind or buried vias is refused before any file is written, and back-drilling is not modelled:
-every plated hole is a through hole.
+inner layers carry no `.P` attribute and are reported as missing. A blind or buried via's
+drill joins only the copper layers its [drill file](drill-files.md#blind-and-buried-vias)
+names. The check is `incomplete` when a drill file the board needs is missing, through or
+for a pair of layers, and `out_of_sync` when a drill file spans layers the board does not
+have. Back-drilling is not modelled. IPC-2581 export still refuses blind and buried vias.
 
 In the Manufacturing workspace, **Review → Package → Check connectivity**
 (`toolbar:Package:Check connectivity`) runs the same checker on the package open in

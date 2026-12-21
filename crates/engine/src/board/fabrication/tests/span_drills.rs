@@ -96,6 +96,27 @@ fn a_layer_pair_file_does_not_verify_test_netlist_holes() {
     );
 }
 
+/// A via protection schedule finds a blind via's hit only in the layer-pair file whose name
+/// gives the span its header names: renamed to another pair, the file no longer counts.
+#[test]
+fn via_protection_reads_a_layer_pair_file_only_under_its_own_name() {
+    let mut s = span_board();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    s.apply(
+        crate::board::via_protection::SET_VIA_PROTECTION,
+        &json!({"board": board, "board_default": true, "protection": "filled", "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let files = s.export_fabrication(&json!({})).unwrap();
+    assert!(files.iter().any(|file| file.name.ends_with(crate::board::fabrication::via_schedule::SUFFIX)));
+    review::Package::read(&zip(&files).unwrap()).unwrap();
+    let mut renamed = files.clone();
+    let span = renamed.iter_mut().find(|file| file.name.ends_with("-PTH-L1-L2.drl")).unwrap();
+    span.name = span.name.replace("-PTH-L1-L2.drl", "-PTH-L1-L3.drl");
+    let error = review::Package::read(&zip(&renamed).unwrap()).unwrap_err();
+    assert!(error.contains("Via protection schedule references a via absent"), "{error}");
+}
+
 /// IPC-2581 writes one drill layer through the board, so it still stops at a blind or buried via.
 #[test]
 fn ipc_2581_still_refuses_blind_and_buried_vias() {
