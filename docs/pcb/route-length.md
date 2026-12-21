@@ -185,8 +185,6 @@ positive conductor runs outside.
 - a side's status, positive side first, when it is not measured
   (`not_connected`, `ambiguous`, `unsupported` or `unavailable`), with that
   side's reasons prefixed by `positive:` or `negative:`.
-- `unsupported` also when a side's path has more than 1000 objects, so its
-  bends are not walked.
 
 A pair that needs review is still measured, and `reasons` says so. The report
 changes nothing, and the `conventions` gain a `pair_bends` entry stating these
