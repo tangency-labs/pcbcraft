@@ -1030,12 +1030,21 @@ fn detached_insert_selection_targets_origin_and_close_dismisses_dialog() {
         sheet
     };
     let first_sym = source.state().session.project().unwrap().for_sheet(source_sheet).unwrap().symbols()[0].id();
+    let source_rev = source.state().session.revision();
     let capture = source
         .state_mut()
         .session
-        .execute(CAPTURE, &json!({"sheet": source_sheet.id(), "name": "Single Part", "items": Selection::one_symbol(first_sym)}))
+        .execute(
+            CAPTURE,
+            &json!({
+                "sheet": source_sheet.id(),
+                "name": "Single Part",
+                "items": Selection::one_symbol(first_sym),
+                "expected_revision": source_rev,
+            }),
+        )
         .unwrap();
-    let block_text = capture["block"]["text"].as_str().unwrap().to_owned();
+    let block_text = capture["block"].as_str().unwrap().to_owned();
 
     // 1. Insert started from a detached window selects into that detached view even when the
     // main window is active while `poll_reusable_block_job` finishes.
