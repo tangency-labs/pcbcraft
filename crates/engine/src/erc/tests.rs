@@ -20,7 +20,14 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(
         ids,
         [
-            "no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating", "capacitor_polarity",
+            "no_connect",
+            "bus",
+            "hierarchy_pairing",
+            "undriven_input",
+            "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "capacitor_polarity",
             "boundary_direction",
         ]
     );
