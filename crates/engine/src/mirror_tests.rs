@@ -519,6 +519,28 @@ fn turning_or_mirroring_a_part_keeps_labels_on_its_following_wires() {
     }
 }
 
+/// Mirroring a part back, or turning it full circle, restores the following wire's route through
+/// the label instead of stacking a leg to each earlier pin place on it.
+#[test]
+fn mirroring_back_or_turning_full_circle_restores_a_kept_route() {
+    for (command, axis, times) in [(MIRROR_SYMBOL, Some("horizontal"), 2), (MIRROR_ITEMS, Some("horizontal"), 2), (ROTATE_SYMBOL, None, 4)] {
+        let (mut session, transistor) = label_on_followed_wire();
+        let before = session.snapshot().unwrap();
+        let route = before.wire_path(&before.wires()[0]);
+        for _ in 0..times {
+            let mut params =
+                if command == MIRROR_ITEMS { json!({"items":{"symbols":[transistor],"wires":[]}}) } else { json!({"symbol":transistor}) };
+            if let Some(axis) = axis {
+                params["axis"] = json!(axis);
+            }
+            apply(&mut session, command, params);
+        }
+        let after = session.snapshot().unwrap();
+        assert_eq!(after.wire_path(&after.wires()[0]), route, "{command}");
+        assert_eq!(before.inspect_schematic()["netlist"], after.inspect_schematic()["netlist"], "{command}");
+    }
+}
+
 /// The reported case in the bundled two-LED example: D1's anode wire from R1 carries LED_A partway
 /// along. Turning D1 in place keeps that wire on LED_A, so R1 pin 2 and D1 pin 1 stay on LED_A.
 #[test]
