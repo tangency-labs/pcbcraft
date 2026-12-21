@@ -264,12 +264,8 @@ fn clears_copper_and_clears_open_edges_enforce_open_outline_paths() {
 
     let mut board = outline(vec![circle(p(0, 0), 20_000_000)]);
     let open_line = OutlineEdge { drawing: Uuid::nil(), closed: false, start: p(-5_000_000, 0), end: p(5_000_000, 0), arc: None };
-    let open_arc = ArcEdge {
-        center: p(0, 10_000_000),
-        start: p(-3_000_000, 10_000_000),
-        end: p(3_000_000, 10_000_000),
-        direction: Direction::Clockwise,
-    };
+    let open_arc =
+        ArcEdge { center: p(0, 10_000_000), start: p(-3_000_000, 10_000_000), end: p(3_000_000, 10_000_000), direction: Direction::Clockwise };
     board.edges.push(open_line);
     board.edges.push(OutlineEdge { drawing: Uuid::nil(), closed: false, start: open_arc.start, end: open_arc.end, arc: Some(open_arc) });
     assert!(board.has_open_edges());

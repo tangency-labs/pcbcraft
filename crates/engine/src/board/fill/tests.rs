@@ -501,11 +501,8 @@ fn open_outline_path_keeps_clearance_in_fill_drc_and_export() {
         s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":open_line,"closed":false,"expected_revision":s.revision()})).unwrap();
         let open_arc_pts = [Point { x_nm: 13_000_000, y_nm: 24_000_000 }, Point { x_nm: 17_000_000, y_nm: 24_000_000 }];
         let open_arc = [DrawingArc { edge: 0, center: Point { x_nm: 15_000_000, y_nm: 24_000_000 }, direction: Direction::Clockwise }];
-        s.apply(
-            ADD_DRAWING,
-            &json!({"layer":outline_layer,"points":open_arc_pts,"closed":false,"arcs":open_arc,"expected_revision":s.revision()}),
-        )
-        .unwrap();
+        s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":open_arc_pts,"closed":false,"arcs":open_arc,"expected_revision":s.revision()}))
+            .unwrap();
 
         let ready = s.execute(REFILL_ZONES, &json!({})).unwrap();
         assert_eq!(ready["zone_fill"]["result"]["state"], "ready", "curved={curved_board}: {ready:#}");

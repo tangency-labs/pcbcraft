@@ -774,8 +774,7 @@ fn pours_export_refuses_copper_violating_an_open_board_outline_path() {
             let center = at(19_500_000, 29_500_000);
             let points = [at(17 * MM, 29_500_000), at(22 * MM, 29_500_000)];
             let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
-            s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()}))
-                .unwrap();
+            s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
         }
         // Open straight Board Outline path inside the board at x = 8 mm, y in [18, 24] mm.
         let open = [at(8 * MM, 18 * MM), at(8 * MM, 24 * MM)];

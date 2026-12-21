@@ -389,12 +389,10 @@ impl OutlineGuard {
         if outline.has_curved_contours() {
             outline.check_cutouts()?;
             if outline.has_ambiguous_contours() {
-                return Err(
-                    "Cannot export copper pours on a curved board whose closed Board Outline drawings meet or cross: \
+                return Err("Cannot export copper pours on a curved board whose closed Board Outline drawings meet or cross: \
                      the Profile file keeps the individual loops, so Manufacturing cannot reconstruct board stock from it. \
                      Redraw the Board Outline as non-crossing closed loops before exporting. No fabrication files were generated."
-                        .into(),
-                );
+                    .into());
             }
             return Ok(Self::Curved { outline, clearance_nm });
         }
@@ -416,8 +414,9 @@ impl OutlineGuard {
         match self {
             Self::Straight { cut_outs, open_edges, clearance_nm } => {
                 if !cut_outs.is_empty() {
-                    let inside =
-                        island.boolean(cut_outs, Operation::Intersection).map_err(|error| PourRefusal { reason: error.to_string(), at: at(island) })?;
+                    let inside = island
+                        .boolean(cut_outs, Operation::Intersection)
+                        .map_err(|error| PourRefusal { reason: error.to_string(), at: at(island) })?;
                     if !inside.is_empty() {
                         return Err(PourRefusal {
                             reason: "Its fill reaches a board cut-out or comes closer to it than the edge clearance.".into(),
