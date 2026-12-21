@@ -5507,7 +5507,7 @@ export interface CommandSignatures {
         "y_nm": number;
       };
       "items": Array<string>;
-      "kind": ("zone_disconnected" | "thermal_spokes" | "short" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "plated_drill" | "plated_slot_width" | "non_plated_drill" | "non_plated_slot_width" | "annular_ring" | "hole_to_hole" | "hole_to_copper" | "unconnected" | "outside_board" | "edge_clearance" | "courtyard_overlap" | "silkscreen_clearance" | "solder_mask_bridge" | "mask_sliver" | "parallel_run" | "decoupling_distance" | "rule_area");
+      "kind": ("zone_disconnected" | "thermal_spokes" | "short" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "plated_drill" | "plated_slot_width" | "non_plated_drill" | "non_plated_slot_width" | "annular_ring" | "hole_to_hole" | "hole_to_copper" | "unconnected" | "outside_board" | "edge_clearance" | "courtyard_overlap" | "silkscreen_clearance" | "solder_mask_bridge" | "mask_sliver" | "parallel_run" | "decoupling_distance" | "rule_area" | "jumper_nets");
       "measure"?: {
         "crosses"?: boolean;
         "gap_limit"?: number;
