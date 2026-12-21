@@ -89,7 +89,8 @@ From the first saved comment on, `project.json` owns the `comments` folder witho
 comments. `pcbcraft-project/79` implies ownership. While a net class overrides a plated drill or
 slot width limit, the project uses `pcbcraft-project/84`. With matching groups and no board it uses
 `pcbcraft-project/85`. While a net class sets a maximum via count it uses `pcbcraft-project/86`.
-Clearing an override or a limit selects the format that the remaining data needs: `/85` while
+The project stays in `/86` while any class sets a via limit. Clearing the last via limit, or
+another override, selects the format that the remaining data needs: `/85` while
 the matching groups remain, `/84` while a class drill or slot limit remains, and otherwise, for
 a project that owns comments, `pcbcraft-project/79`, `/80` with decoupling data, `/81` with
 voltage rating rules, `/82` with ERC waivers, or `/83` with custom placement columns.

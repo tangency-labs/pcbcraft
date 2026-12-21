@@ -110,6 +110,8 @@ impl ViaCountCheck {
         let graph = accepted.is_none().then(|| project.electrical_connectivity());
 
         let mut by_membership = BTreeMap::<usize, BTreeSet<Uuid>>::new();
+        // Classified terminals found in each accepted membership.
+        let mut mapped = BTreeMap::<usize, usize>::new();
         let mut without_membership = BTreeSet::<Uuid>::new();
         for ((component, terminal), persistent_id) in classified_terminals {
             let membership = if let Some(accepted) = &accepted {
@@ -120,6 +122,7 @@ impl ViaCountCheck {
             match membership {
                 Some(membership) => {
                     by_membership.entry(membership).or_default().insert(persistent_id);
+                    *mapped.entry(membership).or_default() += 1;
                 }
                 // A board-excluded component never reaches the board, so its terminal is not missing.
                 None if project.component_is_board_eligible(component) => {
@@ -197,9 +200,12 @@ impl ViaCountCheck {
                 .cloned()
                 .or_else(|| view.net_membership_name(membership))
                 .unwrap_or_else(|| format!("net {}", membership + 1));
+            // An accepted net that the schematic has since split holds copper and vias of another
+            // net: it carries several current nets, or accepted terminals that left this net.
+            let split = accepted.is_some() && (persistent_ids.len() > 1 || mapped.get(&membership).copied().unwrap_or(0) != terminals.len());
             // A terminal added after acceptance is not on the board's copper yet: measuring the
             // accepted terminals alone would pass a net that is not complete.
-            if !persistent_ids.is_disjoint(&without_membership) {
+            if split || !persistent_ids.is_disjoint(&without_membership) {
                 unaccepted.push(Self::not_accepted(&name));
                 continue;
             }

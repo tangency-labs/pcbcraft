@@ -723,6 +723,47 @@ fn limited_net_joining_two_accepted_nets_is_not_measured() {
     assert_eq!(json!(job.take_report().unwrap()), report);
 }
 
+/// A limited net is not measured while the board still accepts it together with a terminal that
+/// the schematic has since moved to another net: the accepted copper tree, with the via on the
+/// other branch, is not the net that carries the limit.
+#[test]
+fn limited_net_split_from_its_accepted_net_is_not_measured() {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let (from, to, target, net, _) = two_pad_net(&s);
+    // A pad of another net, joined below to the limited net by copper with one via.
+    let (moved, at) = {
+        let rats = view(&s).ratsnest().unwrap();
+        let line = rats.lines.iter().find(|line| line.net != net).expect("fixture needs two distinct nets");
+        (TerminalKey { component: line.from.terminal.component, terminal: line.from.terminal.terminal.clone() }, line.from.position)
+    };
+    route_with_vias(&mut s, from, to, from.y_nm.max(to.y_nm) + 3_000_000, 0);
+    let class_id = create_class(&mut s, "NoVias", Some(0));
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
+
+    // Accept that pad's terminal as part of the limited net, as if the schematic split it off afterwards.
+    let mut pending = s.snapshot().unwrap().as_ref().clone();
+    let board = std::sync::Arc::make_mut(&mut pending.board);
+    let baseline = std::sync::Arc::make_mut(board.baseline.as_mut().unwrap());
+    for accepted in &mut baseline.nets {
+        accepted.terminals.retain(|terminal| *terminal != moved);
+    }
+    baseline.nets[net].terminals.push(moved);
+    baseline.nets[net].terminals.sort();
+    s.open_snapshot(std::sync::Arc::new(pending));
+    route_with_vias(&mut s, at, from, from.y_nm.min(at.y_nm) - 3_000_000, 1);
+
+    let report = s.check_design(&json!({})).unwrap();
+    assert!(findings(&report, "via_count").is_empty(), "{report}");
+    let unavailable = findings(&report, "via_count_unavailable");
+    assert_eq!(unavailable.len(), 1, "{report}");
+    assert!(unavailable[0]["message"].as_str().unwrap().contains("accepted connectivity"), "{report}");
+
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(5) {}
+    assert_eq!(json!(job.take_report().unwrap()), report);
+}
+
 /// Via count findings on nets with many vias keep the page cursor bounded: each cursor stays
 /// within the limit and parses again, and paging one finding at a time lists every finding in
 /// the order of the full report.

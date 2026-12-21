@@ -1369,7 +1369,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/76`, `/78`–`/86`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
 | `assets/<sha256>.step` | Exact STEP bytes (for a packaged footprint body or with model storage in `project.json` format `pcbcraft-project/72`–`/76`, `/78`–`/86`) | Embedded geometry. See [3D model storage](#3d-model-storage) |
 | `library/project-items.json` | `pcbcraft-project-library/1` | Optional project-owned KiCad library revisions and linked model sizes. |
-| `library/lifecycle.json` | No own `format` field; optional, and accepted with `project.json` formats `pcbcraft-project/68`–`/76` and `/78`–`/85` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
+| `library/lifecycle.json` | No own `format` field; optional, and accepted with `project.json` formats `pcbcraft-project/68`–`/76` and `/78`–`/86` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
 UUID must agree. Version 6 supports 1–64 ordered sheets with non-nil,
@@ -1418,7 +1418,7 @@ desktop byte reuse. Removing the last adopted assessment (for example by undoing
 the first adoption) omits `library/lifecycle.json` and restores the exact prior
 documents.
 
-A lifecycle document is accepted with `pcbcraft-project/68`–`/76`, `/78`–`/85`;
+A lifecycle document is accepted with `pcbcraft-project/68`–`/76`, `/78`–`/86`;
 every earlier project header refuses it, and an empty document (no assessment or policy) is
 refused. Older builds do not know the document and refuse it as an unexpected
 project document rather than discarding it. Alternate pin functions, designator
