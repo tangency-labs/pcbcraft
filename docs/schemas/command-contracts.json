@@ -9647,6 +9647,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "span": {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "start": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
           "target": {
             "oneOf": [
               {
@@ -9826,6 +9844,24 @@
             "maximum": 987300000,
             "minimum": 1,
             "type": "integer"
+          },
+          "span": {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "start": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
           },
           "step": {
             "additionalProperties": false,
@@ -31056,6 +31092,58 @@
         "type": "object"
       }
     },
+    "pcb.set_via_span": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "span": {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "start": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "expected_revision",
+          "vias",
+          "span"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_via_stitch_group": {
       "params": {
         "additionalProperties": false,
@@ -32661,7 +32749,8 @@
                   "mask_sliver",
                   "parallel_run",
                   "decoupling_distance",
-                  "rule_area"
+                  "rule_area",
+                  "jumper_nets"
                 ]
               },
               "measure": {
@@ -41201,6 +41290,58 @@
       },
       "scope": "window"
     },
+    "app.library_import_kicad_symbols": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "symbols": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "copy_as": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "source",
+          "symbols"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.library_import_model": {
       "params": {
         "additionalProperties": false,
@@ -44480,6 +44621,46 @@
           "view",
           "card",
           "collapsed"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_render_opacity": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "filter": {
+            "enum": [
+              "substrate",
+              "tracks",
+              "pours",
+              "smd",
+              "through_hole",
+              "vias",
+              "plating",
+              "components"
+            ],
+            "type": "string"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "percent": {
+            "maximum": 100,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "percent"
         ],
         "type": "object"
       },

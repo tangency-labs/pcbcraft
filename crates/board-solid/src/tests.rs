@@ -940,3 +940,82 @@ fn section_tilt_refused_out_of_range() {
     let negative = Plane::new(Axis::Z, 0, 0.0, Keep::Negative).unwrap();
     assert!(negative.keeps([0.0, 0.0, -1.0]) && negative.keeps([0.0, 0.0, 0.0]) && !negative.keeps([0.0, 0.0, 1.0]));
 }
+
+/// Only vias through the whole board drill it; a blind one leaves the solid closed.
+#[test]
+fn a_blind_via_does_not_drill_through_the_board() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    let project = session.project().unwrap();
+    let stack: Vec<_> = project.board_setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
+    apply(&mut session, "pcb.add_via", json!({"at":{"x_nm":0,"y_nm":0}}));
+    apply(&mut session, "pcb.add_via", json!({"at":{"x_nm":5_000_000,"y_nm":0},"span":{"start":stack[0],"end":stack[1]}}));
+    let board = session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.vias().len(), 2);
+    assert_eq!(round_drills(board).iter().map(|drill| drill.center).collect::<Vec<_>>(), [board1_point(Point { x_nm: 0, y_nm: 0 })]);
+}
+
+/// A four-layer board with a blind via from the top to the first inner layer at x = 10 mm and a
+/// buried via between the inner layers at x = 20 mm.
+fn stacked_vias() -> (Session, Vec<uuid::Uuid>) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    add_rectangle(&mut session);
+    let stack: Vec<_> = view(&session).setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
+    for (x_nm, [start, end]) in [(10_000_000, [0, 1]), (20_000_000, [1, 2])] {
+        apply(&mut session, "pcb.add_via", json!({"at":{"x_nm":x_nm,"y_nm":10_000_000},"span":{"start":stack[start],"end":stack[end]}}));
+    }
+    (session, stack)
+}
+
+/// Inner layers lie at the middle of their copper by the stackup's thicknesses, scaled so that the
+/// outer layers lie on the faces, and evenly spaced while a thickness is unknown.
+#[test]
+fn copper_depths_follow_the_stackup() {
+    let (mut session, stack) = stacked_vias();
+    let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+    let strata = setup["stackup"]["strata"].as_array_mut().unwrap();
+    assert_eq!(strata.len(), 7);
+    for (stratum, nm) in strata.iter_mut().zip([35_000, 100_000, 35_000, 1_000_000, 35_000, 100_000, 35_000]) {
+        stratum["thickness_nm"] = json!(nm);
+    }
+    apply(&mut session, SET_BOARD_SETUP, json!({"setup":setup.clone()}));
+    let depths = copper_depths_nm(view(&session), 1_305_000);
+    assert_eq!(depths, vec![(stack[0], 0), (stack[1], 135_000), (stack[2], 1_170_000), (stack[3], 1_305_000)]);
+    setup["stackup"]["strata"][3].as_object_mut().unwrap().remove("thickness_nm");
+    apply(&mut session, SET_BOARD_SETUP, json!({"setup":setup}));
+    let depths = copper_depths_nm(view(&session), 1_500_000);
+    assert_eq!(depths, vec![(stack[0], 0), (stack[1], 500_000), (stack[2], 1_000_000), (stack[3], 1_500_000)]);
+}
+
+/// A blind via's hole opens on the top face and stops at its inner layer; a buried via's hole is
+/// closed inside the board. Both are in the exported solid and the 3D view's mesh.
+#[test]
+fn blind_and_buried_via_holes_stop_at_their_layers() {
+    let (session, stack) = stacked_vias();
+    let board = view(&session);
+    let thickness = BoardSolid::build(board).map(|solid| solid.thickness.nm());
+    if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+        assert_eq!(thickness.unwrap_err().code(), ErrorCode::KernelUnavailable);
+        return;
+    }
+    let thickness = thickness.unwrap();
+    let depths = copper_depths_nm(board, thickness);
+    let holes = depth_drills(board, thickness);
+    let depth = |index: usize| depths.iter().find(|(layer, _)| *layer == stack[index]).unwrap().1;
+    // Via IDs are random, so the holes come in no fixed order.
+    let mut spans: Vec<_> = holes.iter().map(|hole| (hole.top_nm, hole.bottom_nm)).collect();
+    spans.sort_unstable();
+    assert_eq!(spans, [(0, depth(1)), (depth(1), depth(2))]);
+    let (mesh, _) = display_board(board, 5_000).unwrap();
+    let [blind, buried] = [10_000_000, 20_000_000].map(|x| board1_xy(Point { x_nm: x, y_nm: 10_000_000 }));
+    assert_eq!(surface_hits(&mesh, blind, thickness), [true, false], "the blind hole opens the top face only");
+    assert_eq!(surface_hits(&mesh, buried, thickness), [true, true], "the buried hole opens no face");
+    for z in [-depth(1), -depth(2)] {
+        assert!(mesh.positions_nm.iter().any(|point| point[2] == z), "a hole ends at {z}");
+    }
+    let step = write_step("Stacked vias", &[BoardSolid::build(board).unwrap().body]).unwrap();
+    assert!(String::from_utf8(step).unwrap().contains("CYLINDRICAL_SURFACE"));
+}
