@@ -336,6 +336,13 @@ fn unresolved_competitor_in_ready_fill_is_not_a_modeled_absence() {
     assert!(row.get("geometry").is_none());
     let params = manual(&s, json!({"above":{"layer":layers[0],"net":competitor}}));
     assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("ambiguous")));
+
+    // A drawing export needs the fill of its own layers only.
+    add_zone(&mut s, layers[0], expected);
+    s.execute(crate::REFILL_ZONES, &json!({})).unwrap();
+    assert!(s.execute(crate::board::dxf::EXPORT_DXF, &json!({"layers":[layers[0]]})).is_ok());
+    let refused = s.execute(crate::board::dxf::EXPORT_DXF, &json!({"layers":[layers[3]]})).unwrap_err().to_string();
+    assert!(refused.contains("has no fill"), "{refused}");
 }
 
 /// Teardrop intent blocks the side that would need a pour, not independent proof that the
@@ -497,6 +504,28 @@ fn board_is_resolved_by_uuid_value_not_spelling() {
     params["track"] = json!(track);
     params["board"] = json!(uuid::Uuid::from_u128(0x1149));
     assert!(matches!(s.execute(CHECK, &params), Err(CommandError::NotFound(_))));
+}
+
+/// A hatched zone of the reference net is never judged as a plane; one of another net changes
+/// nothing about the answer.
+#[test]
+fn a_hatched_reference_is_reported_as_not_modelled() {
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    add_zone(&mut s, layers[3], nets[0]);
+    let params = |s: &Session| manual(s, json!({"below":{"layer":layers[3],"net":nets[0]}}));
+    let row = |s: &mut Session, params: Value| s.execute(CHECK, &params).unwrap()["reference_copper"]["references"][0].clone();
+    let solid = params(&s);
+    assert_eq!(row(&mut s, solid)["status"], "pending");
+    let zone = view(&s).zones()[0].clone();
+    let options = Options { hatch: Some(crate::board::zones::Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..zone.options };
+    edit(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone.id,"options":options}));
+    let current = params(&s);
+    let hatched = row(&mut s, current);
+    assert_eq!(hatched["status"], "unavailable", "{hatched}");
+    assert!(hatched["reason"].as_str().unwrap().contains("hatched zone"), "{hatched}");
+    let other = manual(&s, json!({"below":{"layer":layers[3],"net":nets[1]}}));
+    assert_eq!(row(&mut s, other)["status"], "pending");
 }
 
 /// Request-local `minimum_edge_margin_nm` extends `pcb.check_reference_copper` for both manual
@@ -1025,7 +1054,7 @@ fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
     duplicate.id = Uuid::from_u128(0x239a);
     vias.push(duplicate);
     let reason = return_via::transitions(&vias, board_view.tracks(), signal).unwrap_err();
-    assert!(reason.contains("More than one through via"));
+    assert!(reason.contains("More than one via"));
 
     // Retire the destination layer's saved reference net -> unavailable.
     let vcc = nets[1];

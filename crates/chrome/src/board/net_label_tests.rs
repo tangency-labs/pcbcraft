@@ -230,7 +230,7 @@ fn plated_pad_labels_keep_contrast_across_openings() {
             for copper in [Color32::RED, Color32::from_rgb(128, 212, 132)] {
                 let labels = text_shapes(|p| {
                     crate::theme::apply(p.ctx(), dark);
-                    land_opening(p, p, &pad, corners, copper);
+                    land_opening(p, p, &pad, corners, copper, PreviewState::Solid);
                 });
                 assert_eq!(labels.len(), 5);
                 let (foreground, halo) = labels.split_last().unwrap();

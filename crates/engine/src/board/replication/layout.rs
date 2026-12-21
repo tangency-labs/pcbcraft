@@ -289,13 +289,14 @@ impl Session {
     /// dimensions move along with the paired ones are in `moved` and also listed in `followed`
     /// with their references, so a client can show them before the copy. Refuses parts that differ,
     /// nets that do not correspond, locked parts and routing, and copper that would join two nets
-    /// or lie on the wrong one.
+    /// or lie on the wrong one, and a board with blind or buried vias.
     pub(crate) fn copied_block_layout(&self, params: &Value) -> Result<(PlannedMove, Value), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        view.require_through_vias("Copying a block layout").map_err(CommandError::Unavailable)?;
         let items = BoardSelection::parse(&params["items"]).ok_or_else(|| invalid("items must name placed objects of the board"))?;
         let source: BTreeSet<u64> = items.footprints.iter().filter_map(|id| parse_id(id, "footprint-")).collect();
         if source.iter().any(|&id| project.board.placement(id).is_none())

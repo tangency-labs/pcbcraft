@@ -90,6 +90,9 @@ impl Geometry {
     }
 }
 
+/// Most vertices read from one filled custom-pad polygon.
+const MAX_FILLED_VERTICES: usize = 256;
+
 /// Decode the complete record. An unsupported option or primitive prevents partial conversion.
 pub(super) fn read(node: &Node<'_>) -> Option<Geometry> {
     if ["chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some()) {
@@ -191,15 +194,27 @@ fn primitive(node: &Node<'_>) -> Option<Primitive> {
         }
         "gr_poly" if fields == 2 => {
             let vertices = unique(node, "pts").ok()??.args();
-            if !(3..=32).contains(&vertices.len()) {
+            // Filled outlines carry plotted corner arcs as many short edges. The engine cuts the
+            // longer ones into native pieces; an unfilled outline has to fit one piece.
+            let most = if filled { MAX_FILLED_VERTICES } else { 32 };
+            // One more record may repeat the first corner to close the ring.
+            if !(3..=most + 1).contains(&vertices.len()) {
                 return None;
             }
-            Shape::Polygon(
-                vertices
-                    .iter()
-                    .map(|point_node| (point_node.head() == Some("xy") && point_node.args().len() == 2).then(|| point(point_node)).flatten())
-                    .collect::<Option<Vec<_>>>()?,
-            )
+            let mut points = vertices
+                .iter()
+                .map(|point_node| (point_node.head() == Some("xy") && point_node.args().len() == 2).then(|| point(point_node)).flatten())
+                .collect::<Option<Vec<_>>>()?;
+            // Some tools write the first corner again to close the ring. A repeated neighbour adds
+            // no edge, so dropping it leaves the copper unchanged.
+            points.dedup();
+            while points.len() > 1 && points.first() == points.last() {
+                points.pop();
+            }
+            if !(3..=most).contains(&points.len()) {
+                return None;
+            }
+            Shape::Polygon(points)
         }
         _ => return None,
     };
@@ -224,5 +239,21 @@ mod tests {
         assert!(geometry.circle_land().is_none());
         geometry.primitives[0].shape = Shape::Circle { center: Point { x_nm: -300_000, y_nm: -400_000 }, end: Point { x_nm: 0, y_nm: 0 } };
         assert_eq!(geometry.circle_land().unwrap().diameter_nm, 1_000_000);
+    }
+
+    /// The corner limit counts the ring itself, so a repeated closing corner is free.
+    #[test]
+    fn a_repeated_closing_corner_does_not_count_towards_the_limit() {
+        let read = |corners: usize, closed: bool, fill: &str| {
+            let ring = (0..corners).map(|i| format!("(xy {i} {})", i * i)).chain(closed.then(|| "(xy 0 0)".to_owned()));
+            let source = format!("(gr_poly (pts {}) (width 0.1) (fill {fill}))", ring.collect::<Vec<_>>().join(" "));
+            let source = format!("(kicad_pcb {source})");
+            let (mut reader, _) = crate::sexp::Reader::open(&source).unwrap();
+            primitive(&reader.next_item().unwrap().unwrap()).is_some()
+        };
+        for (most, fill) in [(MAX_FILLED_VERTICES, "yes"), (32, "no")] {
+            assert!(read(most, false, fill) && read(most, true, fill));
+            assert!(!read(most + 1, false, fill) && !read(most + 1, true, fill));
+        }
     }
 }

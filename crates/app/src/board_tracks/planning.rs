@@ -55,6 +55,13 @@ struct Ready {
     plan: Plan,
 }
 impl Ready {
+    fn first_section_key(&self) -> Key {
+        let mut key = self.key.clone();
+        key.request.target = self.plan.points[1];
+        key.request.previous = self.plan.points[..2].to_vec();
+        key
+    }
+
     /// Extend the fixed prefix with this plan, omitting its duplicate route head.
     fn points(&self) -> Vec<Point> {
         let mut points = self.key.prefix.clone();
@@ -84,6 +91,9 @@ pub(super) struct Planning {
     ready: Option<Ready>,
     /// Last drawable legal path survives a blocked/exhausted replacement under the same source.
     visible: Option<Ready>,
+    // Display only: never substitute this probe for the validated click request.
+    first_probe: Option<PlanningJob>,
+    first_result: Option<Option<Plan>>,
     generation: u64,
     /// Generation whose displayed geometry was submitted for full command preparation.
     prepared_generation: Option<u64>,
@@ -105,6 +115,8 @@ impl Planning {
         self.wanted = None;
         self.ready = None;
         self.visible = None;
+        self.first_probe = None;
+        self.first_result = None;
         self.prepared_generation = None;
         self.submitted = false;
         self.error = None;
@@ -410,6 +422,50 @@ impl Planning {
     pub(super) fn displacements<'a>(&'a self, draft: &'a Draft, width: i64) -> (&'a [Replacement], &'a [ViaMove]) {
         self.displayed(draft, width).map_or((&draft.replacements, &draft.via_moves), |plan| (&plan.replacements, &plan.via_moves))
     }
+    /// Probe the same retargeted request as a next-section click, at most one inline
+    /// planning slice per frame. While pending, never advertise a tail shove as current.
+    pub(super) fn probe_first(&mut self) -> bool {
+        let Some(ready) = &self.visible else { return false };
+        if self.first_result.is_some() || ready.plan.points.len() < 3 || !ready.key.request.mode.shoves() {
+            return false;
+        }
+        if self.first_probe.is_none() {
+            let Some(context) = &self.context else { return false };
+            let request = ready.first_section_key().request;
+            match context.try_prepare_cached(request, ready.key.request.mode.default_probe_budget()) {
+                Ok(Some(job)) => self.first_probe = Some(job),
+                Ok(None) => return true,
+                Err(_) => {
+                    self.first_result = Some(None);
+                    return false;
+                }
+            }
+        }
+        let Some(job) = &mut self.first_probe else { return false };
+        if !job.step(8) {
+            return true;
+        }
+        self.first_result = Some(
+            job.take_result()
+                .ok()
+                .flatten()
+                .filter(|plan| plan.points.len() == 2 && (plan.outcome == Outcome::Reached || plan.adjusted_target.is_some())),
+        );
+        self.first_probe = None;
+        false
+    }
+
+    pub(super) fn immediate<'a>(&'a self, draft: &'a Draft, width: i64, first_only: bool) -> (&'a [Replacement], &'a [ViaMove]) {
+        if first_only && self.displayed(draft, width).is_some_and(|plan| plan.points.len() >= 3) {
+            return self
+                .first_result
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map_or((&draft.replacements, &draft.via_moves), |plan| (&plan.replacements, &plan.via_moves));
+        }
+        self.displacements(draft, width)
+    }
+
     /// Consume only completed read-only results before paint, preserving input cancellation
     /// priority over placement. No candidate is adopted and no project mutation occurs here.
     pub(super) fn poll_preview(&mut self, session: &Session, source: Option<ViewInput>, layer: Option<&str>, sizes: (i64, i64, i64)) {
@@ -444,6 +500,8 @@ impl Planning {
                 let draws_leg = ready.plan.points.len() >= 2 && matches!(ready.plan.outcome, Outcome::Reached | Outcome::Blocked { .. });
                 let clear_highlight = ready.key.request.mode == Mode::Highlight && ready.plan.outcome == Outcome::Reached;
                 if draws_leg || clear_highlight {
+                    self.first_probe = None;
+                    self.first_result = None;
                     self.visible = Some(ready.clone());
                 }
                 self.ready = Some(ready);
@@ -497,12 +555,8 @@ impl Planning {
                 if ready.plan.points.len() >= 3 {
                     // Re-plan and validate only the first previewed leg so later sections, their
                     // displacements and any subsequent via/layer changes are never committed.
-                    let head = ready.plan.points[0];
-                    let next = ready.plan.points[1];
                     let finish = wanted.finish_requested;
-                    let mut next_key = wanted.key.clone();
-                    next_key.request.target = next;
-                    next_key.request.previous = vec![head, next];
+                    let next_key = ready.first_section_key();
                     self.queue.cancel();
                     self.generation = self.generation.wrapping_add(1);
                     self.wanted = Some(Wanted {
@@ -993,6 +1047,42 @@ mod tests {
         assert_eq!(adopted.replacements, validation_replacements);
         assert!(matches!(adopted.action, Action::Via(layer) if layer == next));
         assert!(p.current_path().is_none());
+    }
+
+    #[test]
+    fn first_section_probe_distinguishes_vias_on_each_leg() {
+        use pcbcraft_chrome::board::PreviewState;
+        let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+        for (at, first) in [(pt(3_000_000, -300_000), true), (pt(6_300_000, 3_000_000), false)] {
+            let (mut s, view, mut draft) = fixture();
+            s.apply(pcbcraft_engine::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}))
+                .unwrap();
+            draft.source = view.input(&s).unwrap();
+            draft.mode = Mode::ShoveVias;
+            let mut p = Planning::default();
+            let sizes = (250_000, 600_000, 300_000);
+            let goal = pt(6_000_000, 6_000_000);
+            p.request(&draft, view.board.target.unwrap(), goal, Bend { posture: Posture::Orthogonal, flipped: false }, sizes, None);
+            for _ in 0..1000 {
+                p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+                if p.current_ready() {
+                    break;
+                }
+            }
+            assert_eq!(p.current_path().unwrap(), [draft.points[0], pt(6_000_000, 0), goal]);
+            for _ in 0..1000 {
+                if !p.probe_first() {
+                    break;
+                }
+            }
+            assert!(matches!(p.first_result, Some(Some(_))));
+            let full = p.immediate(&draft, sizes.0, false).1;
+            let now = p.immediate(&draft, sizes.0, true).1;
+            assert_eq!(full.len(), 1);
+            assert_eq!(now.len(), usize::from(first));
+            let ink = shove_ink(full, now, &[], |m| m.via, true);
+            assert_eq!(ink[&full[0].via].last().unwrap().1, if first { PreviewState::CommitHatched } else { PreviewState::DeferredDimmed });
+        }
     }
 
     /// NextSection on a multi-section preview retargets to only the first leg, discards

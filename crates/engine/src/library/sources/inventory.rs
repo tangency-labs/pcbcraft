@@ -68,6 +68,8 @@ impl Inventory {
                     documents: Default::default(),
                     reference_images: Default::default(),
                     model_reader: None,
+                    git: None,
+                    git_history: Default::default(),
                 }),
             );
         }
@@ -98,6 +100,7 @@ impl Inventory {
             meter.charge(1).await;
             inventory.imported_collections.insert(library.to_owned(), "KiCad import");
         }
+        let categories = project.local_library.categories();
         for component in project.components() {
             meter.charge(1).await;
             let used_by = component.reference();
@@ -120,6 +123,11 @@ impl Inventory {
                 if let Some(manufacturer) = &selection.manufacturer {
                     inventory.insert_cooperative(Definition::ManufacturerPart(manufacturer.clone()), used_by, meter).await?;
                 }
+            } else if let Some(binding) = &component.definition.category
+                && let Some(category) = categories.get(&binding.definition)
+                && binding.validate_category(category).is_ok()
+            {
+                inventory.insert(Definition::Category(category.clone()), used_by)?;
             }
         }
         for (assignments, definitions) in [
@@ -161,6 +169,7 @@ impl Inventory {
 
     fn with_browser_records(self, project: &Project) -> Result<Self, String> {
         let mut inventory = self;
+        inventory.validate_git_pins(&project.local_library)?;
         let mut library = "kicad-import".to_owned();
         let mut suffix = 0;
         while inventory.entries.keys().any(|key| key.library == library) {

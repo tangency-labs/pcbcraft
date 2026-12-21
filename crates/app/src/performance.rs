@@ -14,6 +14,7 @@ mod fixture;
 pub mod pointer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project;
+mod proposal;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
 pub mod rendered;
@@ -376,6 +377,9 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
             bga::measure(&mut samples)?;
         }
     }
+    if artifact.project_sha256 == proposal::PROJECT {
+        proposal::measure(&artifact, iterations, &mut samples)?;
+    }
     Ok(Report {
         schema: "pcbcraft-performance-report/1".into(),
         environment,
@@ -459,6 +463,15 @@ mod tests {
             assert!(report.metrics.iter().any(|m| m.id == id), "missing boundary {id}");
         }
         assert!(!report.unmeasured.is_empty());
+    }
+
+    #[test]
+    fn saved_reference_checks_proposal_publication_and_assigned_via() {
+        let artifact = include_str!("../../../tools/performance/fixtures/reference-v1.json");
+        let report = run(artifact, environment(), 1).unwrap();
+        for id in ["overlay", "drc", "apply", "assigned_overlay", "assigned_drc"] {
+            assert!(report.metrics.iter().any(|m| m.id == format!("proposal.{id}") && m.samples_ms.len() == 1));
+        }
     }
 
     /// Extend the retained recipe using only shared commands, preserving its trace and copper.

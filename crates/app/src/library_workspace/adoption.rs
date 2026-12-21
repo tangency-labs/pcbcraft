@@ -146,7 +146,7 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
         review.start(app, ui.ctx(), PendingKind::Discover, Value::Null);
     }
     if let Some(review) = state.as_mut() {
-        review.show(ui, app);
+        egui::ScrollArea::vertical().id_salt("library-adoption-review").show(ui, |ui| review.show(ui, app));
     }
     if state.as_ref().is_some_and(Review::is_empty) {
         *state = None;
@@ -373,6 +373,12 @@ fn change_view(report: Value) -> ChangeView {
     }
 }
 
+#[cfg(test)]
+pub(super) fn show_report(ui: &mut egui::Ui, report: &Value) {
+    let mut page = 0;
+    show_changes(ui, "library-adoption-preview-rows", report, &mut page);
+}
+
 // Rows have variable height because notes and field values wrap. Directly index a fixed-size
 // page instead of laying out every change (including full notes) on each repaint.
 const CHANGES_PER_PAGE: usize = 8;
@@ -415,7 +421,12 @@ fn show_changes(ui: &mut egui::Ui, id_salt: &str, report: &Value, page: &mut usi
             show_publisher_notes(ui, report, row);
             for field in row["fields"].as_array().into_iter().flatten() {
                 let text = |key: &str| field[key].as_str().unwrap_or_default();
-                ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+                // A part can have several packages, each with its own 3D model.
+                let name = match (text("field"), field["package"].as_str()) {
+                    ("model", Some(package)) => format!("3D model, package {package}"),
+                    (name, _) => name.to_owned(),
+                };
+                ui.label(format!("{name}: {} → {}", text("before"), text("after")));
             }
         }
     });

@@ -1,9 +1,10 @@
 //! Prepare one all-or-nothing edit for a selection of library updates that keep every connection.
 use super::{
-    super::{WorkMeter, same_definition_cooperative, same_footprint_cooperative, same_part_cooperative, same_saved_symbol_cooperative},
+    super::{WorkMeter, same_definition_cooperative, same_footprint_cooperative, same_part_cooperative},
     Catalog, Inventory, Key, Kind, RootReport, inspect_cooperative, inspect_revision_cooperative,
 };
-use crate::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION};
+use crate::library::parts::{ModelBinding, Reference};
+use crate::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION, ResolvedPart, symbol_digest};
 use crate::{
     CommandError, ParamKind, Project, Session, board::assignment::parse_component_id, part_instances::Selection, schematic::SymbolDefinition,
 };
@@ -25,9 +26,10 @@ use std::{
 /// than bare checkpoint counts.
 pub const WORK_BUDGET: usize = 2_048;
 
-/// A generic part keeps its exact dependency closure; a plain symbol replaces its drawing pin.
+/// A generic part keeps its exact dependency closure, and also replaces the drawing pin when its
+/// new revision names a redrawn symbol; a plain symbol replaces its drawing pin.
 enum Replacement {
-    Part(Selection),
+    Part(Selection, Option<Arc<SymbolDefinition>>),
     Symbol(Arc<SymbolDefinition>),
 }
 
@@ -71,7 +73,7 @@ impl Preview {
 
 /// Explain a stale review without presenting an updated plan as the reviewed one.
 fn stale(reason: &str) -> CommandError {
-    CommandError::InvalidParams(format!("Stale library adoption preview: {reason}; preview again."))
+    CommandError::InvalidParams(format!("Stale library adoption preview: {reason}; adoption no longer matches the reviewed changes; preview again."))
 }
 
 /// A captured session and proposal. Creating it does not visit any project or catalog records.
@@ -96,7 +98,7 @@ pub struct PreparedAdoption {
 enum Update {
     Discover,
     Review(Arc<Preview>),
-    Edit(Arc<Project>),
+    Edit(Arc<Project>, Vec<(Reference, String)>),
 }
 
 type PreparationFuture = Pin<Box<dyn Future<Output = Result<PreparedAdoption, CommandError>> + Send>>;
@@ -109,6 +111,12 @@ pub struct AdoptionPreparation {
 }
 
 impl AdoptionPreparation {
+    /// Whether the current suspension is inside validation of the replacement project's pins.
+    #[cfg(test)]
+    pub(super) fn checking_candidate_pins(&self) -> bool {
+        self.meter.candidate_inventory.load(Ordering::Relaxed)
+    }
+
     /// Poll with a work-unit budget, not a time limit. An indivisible operation such as an
     /// imported catalog rebuild can exceed the budget. Cancellation prevents publication.
     pub fn step(&mut self, budget: usize, cancel: &AtomicBool) -> Poll<Result<PreparedAdoption, CommandError>> {
@@ -204,7 +212,8 @@ impl Session {
         match prepared.update {
             Update::Discover => {}
             Update::Review(review) => self.adoption_preview = Some(review),
-            Update::Edit(project) => {
+            Update::Edit(project, refused) => {
+                *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = refused;
                 // No numeric identity was introduced; the source revision already covers them.
                 self.publish_change(project, job.revision);
                 self.adoption_preview = None;
@@ -227,6 +236,16 @@ impl PreparedAdoption {
     /// Inspect the proposed transport response before granting publication.
     pub fn report(&self) -> &Value {
         &self.report
+    }
+
+    /// Derive the `model_not_embedded` warnings this edit would emit on publication.
+    pub fn model_notices(&self) -> Vec<Value> {
+        match &self.update {
+            Update::Edit(project, refused) => {
+                crate::part_instances::model_storage::notices(self.job.project.as_deref(), Some(project.as_ref()), refused)
+            }
+            Update::Discover | Update::Review(_) => Vec::new(),
+        }
     }
 }
 
@@ -298,14 +317,14 @@ impl AdoptionJob {
         } else {
             None
         };
-        let (candidate, changes, notes, content) =
+        let (candidate, changes, notes, content, refused) =
             prepare_project(project, &self.catalog, &ids, &meter).await.map_err(CommandError::InvalidParams)?;
         meter.charge(1).await;
         let (token, update, revision) = if let Some(preview) = reviewed {
             if preview.content != content {
                 return Err(stale("candidate content changed after review"));
             }
-            (preview.token.clone(), Update::Edit(candidate), self.revision + 1)
+            (preview.token.clone(), Update::Edit(candidate, refused), self.revision + 1)
         } else {
             let token = format!("{:x}", Sha256::digest(crate::fresh_id()?.as_bytes()));
             let preview =
@@ -330,11 +349,12 @@ impl AdoptionJob {
 /// post-edit project would exceed native save document-count or byte limits.
 async fn prepare_project(
     project: &Project,
-    catalog: &Catalog,
+    registered: &Catalog,
     ids: &[u64],
     meter: &WorkMeter,
-) -> Result<(Arc<Project>, Vec<Value>, Vec<Value>, String), String> {
-    let (inventory, overlay) = project.review_inputs(catalog, meter).await?;
+) -> Result<(Arc<Project>, Vec<Value>, Vec<Value>, String, Vec<(Reference, String)>), String> {
+    let (inventory, overlay) = project.review_inputs(registered, meter).await?;
+    let pinned_models = project.pinned_models();
     let catalog = overlay.as_ref();
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::with_capacity(ids.len());
@@ -388,12 +408,10 @@ async fn prepare_project(
                 None => catalog.resolve_part_cooperative(&part.reference(), meter).await?,
             };
             let old = &selection.resolved;
-            let same_part = same_part_cooperative(&part, &old.definition, true, meter).await;
-            let same_symbol = match (&resolved.symbol, &old.symbol) {
-                (None, None) => true,
-                (Some(a), Some(b)) => same_saved_symbol_cooperative(a, b, true, meter).await,
-                _ => false,
-            };
+            let resolved = &keep_pinned_models(old, resolved);
+            meter.charge(old.symbol.iter().chain(&resolved.symbol).map(|s| s.pins.len()).sum()).await;
+            let symbol = redrawn_symbol(old, resolved).map_err(|reason| invalid(&reason))?;
+            let same_part = same_part_cooperative(&resolved.definition, &old.definition, true, meter).await;
             let same_category = resolved.category == old.category;
             let mut same_footprints = resolved.footprints.len() == old.footprints.len();
             if same_footprints {
@@ -404,16 +422,25 @@ async fn prepare_project(
                     }
                 }
             }
-            if !same_part || !same_symbol || !same_category || !same_footprints || resolved.models != old.models {
-                return Err(invalid("The update changes part semantics or exact dependencies; only a name change is supported."));
+            if !same_part || !same_category || !same_footprints {
+                return Err(invalid(
+                    "The update changes part semantics or exact dependencies; only the name, a redrawn symbol and the packages' 3D models may change.",
+                ));
             }
+            let models = changed_models(old, resolved).map_err(|reason| invalid(&reason))?;
             if selection.manufacturer.is_some() {
                 return Err(invalid("The orderable selection names the old exact generic part revision; it cannot be carried forward."));
             }
             let mut next = selection.clone();
             next.resolved = Arc::new(resolved.clone());
             next.validate().map_err(|reason| invalid(&reason))?;
-            (Replacement::Part(next), changed_text([("name", &old.definition.name, &part.name)]))
+            let mut fields = changed_text([("name", &old.definition.name, &part.name)]);
+            fields.extend(models);
+            if let Some(symbol) = &symbol {
+                let before = &instance.definition;
+                fields.extend(changed_text([("symbol_name", &before.name, &symbol.name), ("default_value", &before.value, &symbol.value)]));
+            }
+            (Replacement::Part(next, symbol), fields)
         } else {
             let next = loaded.symbol().ok_or("The candidate is not a symbol.")?;
             let old = &instance.definition;
@@ -427,13 +454,39 @@ async fn prepare_project(
             let fields = changed_text([("name", &old.name, &next.name), ("default_value", &old.value, &next.value)]);
             (Replacement::Symbol(next), fields)
         };
-        let drawing_changed = matches!(&replacement, Replacement::Symbol(next) if drawing_changed(&instance.definition, next));
+        let drawing_changed = matches!(&replacement, Replacement::Symbol(next) | Replacement::Part(_, Some(next))
+            if drawing_changed(&instance.definition, next));
         let index = histories.len();
         let (history, earliest) = histories.entry(target).or_insert((index, key.clone()));
         earliest.revision = earliest.revision.min(key.revision);
         let target_change = (!inventory.is_imported_library(&target.library)).then(|| catalog.publisher_change(target)).flatten();
-        let change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,"history":*history,
+        let mut change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,"history":*history,
             "digest":discovery.value["latest_digest"],"fields":fields,"change":target_change,"drawing_changed":drawing_changed});
+        if let Replacement::Part(_, Some(symbol)) = &replacement {
+            // The part digest covers only the part document. Binding the redrawn symbol's content
+            // into the preview makes Apply refuse a different drawing loaded at the same address.
+            change["symbol_digest"] = json!(symbol_digest(symbol)?);
+        }
+        if let Replacement::Part(next, _) = &replacement {
+            // The same holds for the content of a model record that this update newly pins.
+            let pinned = instance.part.as_ref().map(|part| &part.resolved.models);
+            let records: Vec<_> =
+                next.resolved.models.iter().filter(|(reference, _)| pinned.is_none_or(|pinned| !pinned.contains_key(*reference))).collect();
+            // Another part may pin that address with other content. The model storage compares addresses
+            // only, so it would keep the old record's choices and bytes even if this edit releases it.
+            if let Some((model, _)) =
+                records.iter().find(|(reference, record)| pinned_models.get(*reference).is_some_and(|pinned| pinned.as_ref() != record.as_ref()))
+            {
+                return Err(invalid(&format!(
+                    "The project already uses a different 3D model at {}/{} r{}.",
+                    model.library, model.id, model.revision
+                )));
+            }
+            if !records.is_empty() {
+                let records: Vec<_> = records.into_iter().map(|(_, record)| record.as_ref()).collect();
+                change["models_digest"] = json!(format!("{:x}", Sha256::digest(json!(records).to_string())));
+            }
+        }
         if !changes.is_empty() {
             digest.update(b",");
         }
@@ -467,7 +520,6 @@ async fn prepare_project(
         notes[slot] = Value::Array(history);
         digest.update(b"]");
     }
-    let content = format!("{:x}", digest.finalize());
 
     // An adoption can only change definitions whose placements, terminal bindings and exact
     // electrical dependencies were proven equal above. No board, zone, teardrop, group, marker,
@@ -480,7 +532,13 @@ async fn prepare_project(
         meter.charge(1).await;
         let mut component = original.clone();
         match replacements.remove(&id) {
-            Some(Replacement::Part(selection)) => component.part = Some(selection),
+            Some(Replacement::Part(selection, symbol)) => {
+                component.part = Some(selection);
+                if let Some(symbol) = symbol {
+                    component.definition = symbol.clone();
+                    drawings.insert(id, symbol);
+                }
+            }
             Some(Replacement::Symbol(symbol)) => {
                 component.definition = symbol.clone();
                 drawings.insert(id, symbol);
@@ -516,6 +574,14 @@ async fn prepare_project(
         candidate.sheets = Arc::new(sheets);
     }
     drop(inventory);
+    // As in ordinary edits, capture provenance and embed newly pinned model bytes before
+    // testing save limits. Keep any warnings private until the edit is authorized.
+    meter.charge(usize::MAX).await;
+    registered.pin_git(Some(project), &mut candidate, true)?;
+    digest.update(candidate.local_library.encode()?);
+    let content = format!("{:x}", digest.finalize());
+    meter.charge(usize::MAX).await;
+    let refused = crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, registered);
     let candidate = Arc::new(candidate);
     if let Err(mut reason) = validate_candidate(&candidate, meter).await {
         // The entire selection failed, not one instance. Identify each distinct noted target once.
@@ -533,14 +599,18 @@ async fn prepare_project(
         }
         return Err(reason);
     }
-    Ok((candidate, changes, notes, content))
+    Ok((candidate, changes, notes, content, refused))
 }
 
 async fn validate_candidate(candidate: &Arc<Project>, meter: &WorkMeter) -> Result<(), String> {
+    #[cfg(test)]
+    meter.candidate_inventory.store(true, Ordering::Relaxed);
     Inventory::collect_cooperative(candidate, meter).await?;
+    #[cfg(test)]
+    meter.candidate_inventory.store(false, Ordering::Relaxed);
     // Verify native save limits (MAX_DOCUMENTS, MAX_DOCUMENT_BYTES and MAX_DOCUMENTS_BYTES)
     // incrementally so Preview and Apply agree and never publish an unsavable project.
-    let mut encoder = crate::persistence::DocumentsEncoder::new(candidate.clone());
+    let mut encoder = crate::persistence::DocumentsEncoder::validate_save(candidate.clone());
     loop {
         let (finished, delta_bytes) = encoder.step_metered()?;
         meter.charge(1 + delta_bytes / 64).await;
@@ -548,6 +618,93 @@ async fn validate_candidate(candidate: &Arc<Project>, meter: &WorkMeter) -> Resu
             return Ok(());
         }
     }
+}
+
+/// The candidate with every model record the old part already pins. A model address names one
+/// immutable record, so an update neither swaps it for another one loaded at that address nor
+/// drops it when no library holds it any more. Records the candidate does not bind stay out.
+fn keep_pinned_models(old: &ResolvedPart, next: &ResolvedPart) -> ResolvedPart {
+    let mut kept = next.clone();
+    for reference in next.definition.packages.values().filter_map(|package| package.model.as_ref().and_then(ModelBinding::definition)) {
+        if let Some(record) = old.models.get(reference) {
+            kept.models.insert(reference.clone(), record.clone());
+        }
+    }
+    kept
+}
+
+/// The before/after text of every package whose 3D model or its alignment differs, or whose unchanged
+/// model was not loaded when the part was placed and now is, so that the part gains its body. Refuses a
+/// changed binding whose model record is neither pinned nor loaded: the project could not pin
+/// that record, so the part would lose its body.
+fn changed_models(old: &ResolvedPart, next: &ResolvedPart) -> Result<Vec<Value>, String> {
+    let mut changes = Vec::new();
+    for (id, package) in &next.definition.packages {
+        let before = old.definition.packages.get(id).and_then(|package| package.model.as_ref());
+        let model = package.model.as_ref().and_then(ModelBinding::definition);
+        if before == package.model.as_ref() {
+            if model.is_some_and(|model| next.models.contains_key(model) && !old.models.contains_key(model)) {
+                let text = model_text(before);
+                changes.push(json!({"field":"model","package":id,"before":format!("{text} (not loaded)"),"after":text}));
+            }
+            continue;
+        }
+        if let Some(model) = model
+            && !next.models.contains_key(model)
+        {
+            return Err(format!("The update's 3D model for package {id} is not loaded: {}/{} r{}.", model.library, model.id, model.revision));
+        }
+        changes.push(json!({"field":"model","package":id,"before":model_text(before),"after":model_text(package.model.as_ref())}));
+    }
+    Ok(changes)
+}
+
+/// A package's 3D model as review text: its exact revision, with the alignment when it has one.
+fn model_text(model: Option<&ModelBinding>) -> String {
+    match model {
+        None => "none".into(),
+        Some(ModelBinding::NoBody {}) => "no body".into(),
+        Some(ModelBinding::Library { definition, alignment }) => {
+            let mut text = format!("{}/{} r{}", definition.library, definition.id, definition.revision);
+            let Some(alignment) = alignment else { return text };
+            if let Some(offset) = alignment.offset {
+                let [x, y, z] = [offset.x_nm, offset.y_nm, offset.z_nm].map(|nm| nm as f64 / 1e6);
+                text.push_str(&format!(", offset {x}, {y}, {z} mm"));
+            }
+            if let Some(rotation) = alignment.rotation_mdeg {
+                let [x, y, z] = [rotation.x, rotation.y, rotation.z].map(|mdeg| f64::from(mdeg) / 1e3);
+                text.push_str(&format!(", rotation {x}, {y}, {z}°"));
+            }
+            text
+        }
+    }
+}
+
+/// The symbol a newer part revision brings when it names a newer revision of the same symbol
+/// that only redraws it, `None` when both revisions name the same exact symbol, or why the
+/// symbol change can't be adopted. A redrawn
+/// symbol must keep every connection and all metadata, exactly as a symbol-only update must; the
+/// caller still checks the rest of the part with [`same_part_cooperative`] and the dependency comparisons.
+fn redrawn_symbol(old: &ResolvedPart, next: &ResolvedPart) -> Result<Option<Arc<SymbolDefinition>>, String> {
+    let (Some(before), Some(after)) = (&old.symbol, &next.symbol) else {
+        return if old.symbol == next.symbol { Ok(None) } else { Err("The update adds or removes the part's symbol.".into()) };
+    };
+    if before == after {
+        return Ok(None);
+    }
+    if before.library != after.library || before.id != after.id {
+        return Err("The update replaces the part's symbol with a different one.".into());
+    }
+    if after.revision() <= before.revision() {
+        return Err("The update returns the part's symbol to an older revision.".into());
+    }
+    if let Some(reason) = before.connection_change(after) {
+        return Err(format!("The update changes connections: {reason}."));
+    }
+    if let Some(part) = metadata_change(before, after) {
+        return Err(format!("The update changes {part}; only the drawing, name and default value may change."));
+    }
+    Ok(Some(after.clone()))
 }
 
 /// Which part of the definition outside its connections and drawing differs, or `None` when only
@@ -561,6 +718,7 @@ fn metadata_change(old: &SymbolDefinition, next: &SymbolDefinition) -> Option<&'
         (old.reference_prefix == next.reference_prefix, "the reference prefix"),
         (old.defaults == next.defaults, "the default fields"),
         (old.category == next.category, "the category"),
+        (old.swap_groups == next.swap_groups, "the swap groups"),
         (old.simulation == next.simulation, "the simulation model"),
         (old.provenance == next.provenance && old.source == next.source, "the attribution"),
     ];

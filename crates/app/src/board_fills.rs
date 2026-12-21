@@ -19,7 +19,6 @@ use std::collections::BTreeSet;
 
 /// PCB and 3D panes share the board's existing fill owner and worker.
 fn fill_target(view: &crate::editor_view::EditorView) -> Option<BoardTarget> {
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(render) = &view.render {
         return render.target();
     }
@@ -274,16 +273,21 @@ impl crate::PcbApp {
 /// One fill paint pass relative to the view's active layer. With `on_active` it covers only
 /// zones on `active`; otherwise only the others, which is every zone when the view has no active
 /// layer. With `dim_inactive` and an active layer, the zones off it are dimmed like other
-/// inactive copper.
+/// inactive copper. When `highlighted` names a `(zone, layer)` pair from the Pour Inspector,
+/// that pour is emphasized (and drawn even if its layer is hidden) while other visible fills
+/// step back.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Pass {
     pub(super) active: Option<uuid::Uuid>,
     pub(super) on_active: bool,
     pub(super) dim_inactive: bool,
+    pub(super) highlighted: Option<(uuid::Uuid, uuid::Uuid)>,
 }
 
 /// Paint only a ready fill of this exact source. Mesher triangles carry no electrical
-/// authority and hidden copper layers do not leak fill into the visible canvas.
+/// authority; non-highlighted zones on hidden copper layers do not leak fill into the visible
+/// canvas, while an explicitly highlighted pour from the Pour Inspector is temporarily shown
+/// over the hidden-layer filter.
 ///
 /// The canvas calls this once per side of the active layer so active copper is painted last;
 /// see [`Pass`] for which zones each call paints and when they are dimmed.
@@ -298,17 +302,22 @@ pub(super) fn paint(
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
     pass: Pass,
 ) {
-    let Pass { active, on_active, dim_inactive } = pass;
+    let Pass { active, on_active, dim_inactive, highlighted } = pass;
     let Some(Ok(fill)) = view.filled_zones() else { return };
     let layers = view.layers();
     for zone in &fill.zones {
         let on = Some(zone.layer) == active;
-        if on != on_active || hidden.contains(&zone.layer.to_string()) {
+        let is_highlighted = highlighted == Some((zone.id, zone.layer));
+        if on != on_active || (!is_highlighted && hidden.contains(&zone.layer.to_string())) {
             continue;
         }
         let Some(layer) = layers.iter().find(|l| l.id == zone.layer) else { continue };
-        let color = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer)).gamma_multiply(0.32);
-        let color = pcbcraft_chrome::board::copper_emphasis(color, (dim_inactive && !on && active.is_some()).then_some(false));
+        let base = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer));
+        let color = match highlighted {
+            Some(_) if is_highlighted => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
+            Some(_) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
+            None => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), (dim_inactive && !on && active.is_some()).then_some(false)),
+        };
         for island in &zone.islands {
             let mut mesh = egui::Mesh::default();
             mesh.vertices = island

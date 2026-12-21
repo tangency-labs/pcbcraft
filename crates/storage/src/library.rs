@@ -7,6 +7,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 pub mod deletion;
+pub mod git;
 pub mod model_assets;
 pub mod publishing;
 

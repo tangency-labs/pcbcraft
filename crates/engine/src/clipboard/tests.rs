@@ -4,8 +4,13 @@ use serde_json::json;
 
 /// Original fixtures use shared commands and discover IDs rather than editing native documents.
 fn fixture() -> Session {
+    schematic_fixture(false)
+}
+
+/// Optionally include a board for board-scoped project metadata.
+fn schematic_fixture(create_board: bool) -> Session {
     let mut session = Session::default();
-    session.apply("project.new", &json!({"name":"Clipboard source"})).unwrap();
+    session.apply("project.new", &json!({"name":"Clipboard source","create_board":create_board})).unwrap();
     for x in [0, 20 * GRID_NM] {
         session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
@@ -58,6 +63,23 @@ fn portable_copy_paste_is_atomic_and_offline() {
     crate::assert_same_content(&before, &target.snapshot().unwrap());
     target.apply("edit.redo", &Value::Null).unwrap();
     crate::assert_same_content(&after, &target.snapshot().unwrap());
+}
+
+/// Rules stay with the project, even when a clipboard sender injects a valid native rule.
+#[test]
+fn design_rules_do_not_travel_with_schematic_selections() {
+    let mut source = schematic_fixture(true);
+    crate::design_rules::tests::add_scoped_rules(&mut source);
+    let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap();
+    assert!(!text.contains("design_rules"));
+    let mut fragment = Fragment::from_text(text).unwrap();
+    let mut sender = Session::default();
+    sender.open_snapshot(fragment.project.clone());
+    crate::design_rules::tests::add_project_rule(&mut sender);
+    fragment.project = sender.snapshot().unwrap();
+    let error = Fragment::from_text(&fragment.to_text().unwrap()).unwrap_err();
+    assert!(error.to_string().contains("clipboard cannot transfer project-owned design rules"), "{error}");
 }
 
 /// Group catalogs and memberships stay project-owned for both selected and unrelated parts;

@@ -66,6 +66,8 @@ pub const SEEDED_USAGE_ORDER: &[&str] = &[
     "pcb.move_items",
     "pcb.align_footprints",
     "pcb.placement_report",
+    "pcb.board_statistics",
+    "pcb.board_mass",
     "pcb.plan_route",
     "pcb.add_tracks",
     "pcb.add_via",
