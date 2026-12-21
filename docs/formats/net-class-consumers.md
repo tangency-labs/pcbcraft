@@ -36,8 +36,8 @@ board or its saved defaults change. A later unclassified pickup restores only
 dimensions still using defaults. Every completed candidate is validated
 against its actual membership. Starting in free space and ending on a classified
 net does not silently resize a route; an insufficient width is refused.
-The halo displays the source-net requirement; obstacle-specific pair spacing is
-available from queries and DRC rather than a walkaround router.
+The halo displays the source-net requirement. The router checks each obstacle
+using the same pair spacing as clearance queries and DRC.
 
 Changed classified tracks must satisfy effective minimum width; changed classified
 vias must satisfy diameter, drill and annular-ring bounds. Explicit sizes may
@@ -62,9 +62,13 @@ Undo/Redo, reopening or another session invalidate prepared publication authorit
 
 ## Spacing and DRC provenance
 
-Each object's applicable minimum is resolved independently; pair clearance is the
-larger of the two. Conservative candidate enumeration expands by the maximum
-captured requirement, then exact contour decisions use their actual pair threshold.
+Each object's applicable minimum is resolved independently. Routing, zone refill,
+clearance queries and DRC use the largest of those two minimums and any
+[class-to-class clearance](net-classes.md#class-to-class-clearance) specified
+between their classes in either direction. Conservative candidate enumeration
+expands by the maximum captured requirement, including the largest active
+`clearance_to` entry. Exact contour decisions use only the threshold for the
+pair being checked.
 Tangency remains contact, and a gap exactly equal to the required clearance passes.
 Known same-net and physical-island exemptions retain the query's existing semantics;
 unknown membership does not establish a same-net exemption.
@@ -88,6 +92,7 @@ authored board-default restrictions still apply before class resolution.
 
 This slice changes no saved vocabulary or project version and adds no class-editor
 controls. [#303](https://github.com/tangency-labs/pcbcraft/issues/303) owns that
-workflow; repeated-instance/board-transfer qualification, pours/thermals,
-relationship/electrical intent, impedance and walkaround/shove routing remain in
+workflow; zone fill consumes [class thermal settings](net-classes.md#class-thermal-settings);
+repeated-instance/board-transfer qualification, required/prohibited pours,
+relationship/electrical intent and impedance remain in
 their respective follow-on issues.

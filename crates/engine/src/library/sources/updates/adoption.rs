@@ -32,14 +32,21 @@ pub(crate) const COMMAND: Command = Command {
     ],
 };
 
+/// The acceptance digest authorizes the footprint revision, not a relation loss or remap.
+pub(crate) const WOULD_LOSE: &str = "This footprint revision would lose board relation references. \
+    Delete the relations listed in the details, apply the revision, then add them again.";
+pub(crate) const REMAP_REQUIRED: &str = "This footprint revision changes the definition that board relations reference. \
+    Delete the relations listed in the details, apply the revision, then add them again.";
+
 /// Work against one immutable project and catalog. The editor captures this job without
 /// resolving library inventory, copying the board, or running a save encoder.
 pub struct FootprintRevisionJob {
     source: Source,
     catalog: Arc<Catalog>,
     defer_net_reconciliation: bool,
+    relation_stage: crate::board::relations::RelationStage,
     params: Value,
-    pending: Option<(Arc<Project>, u64, DocumentsEncoder)>,
+    pending: Option<(Arc<Project>, u64, DocumentsEncoder, ModelRefusals)>,
     result: Option<Result<PreparedFootprintRevision, CommandError>>,
     done: bool,
 }
@@ -51,7 +58,11 @@ pub struct PreparedFootprintRevision {
     candidate: Arc<Project>,
     highest: u64,
     params: Value,
+    /// Why models the revision newly pins could not be embedded, for the published edit's warnings.
+    model_refusals: ModelRefusals,
 }
+
+type ModelRefusals = Vec<(crate::library::parts::Reference, String)>;
 
 impl Session {
     /// Check session scope and shared command parameters, then capture immutable authority for
@@ -81,6 +92,7 @@ impl Session {
             snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("The resolved board is unavailable.".into()))?.effective_rules();
         let source = Source {
             fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
             snapshot,
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),
@@ -92,6 +104,7 @@ impl Session {
             source,
             catalog: self.libraries.clone(),
             defer_net_reconciliation: self.defer_net_reconciliation,
+            relation_stage: self.relation_stage,
             params: params.clone(),
             pending: None,
             result: None,
@@ -107,6 +120,8 @@ impl Session {
         if !Arc::ptr_eq(&edit.catalog, &self.libraries) {
             return Err(invalid("Library catalog changed during footprint preparation; preview again."));
         }
+        // Only a published revision reports its refusals; a canceled job never reaches here.
+        *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = edit.model_refusals.clone();
         self.publish_change(edit.candidate.clone(), edit.highest);
         Ok(())
     }
@@ -164,11 +179,11 @@ impl FootprintRevisionJob {
 
     /// Yield before the first encode batch and return a candidate only after the final batch.
     fn advance(&mut self, budget: usize) -> Result<Option<PreparedFootprintRevision>, CommandError> {
-        if let Some((_, _, encoder)) = &mut self.pending {
+        if let Some((_, _, encoder, _)) = &mut self.pending {
             if encoder.step(budget).map_err(CommandError::InvalidParams)?.is_none() {
                 return Ok(None);
             }
-            let (candidate, highest, _) =
+            let (candidate, highest, _, model_refusals) =
                 self.pending.take().ok_or_else(|| CommandError::Unavailable("The encoded footprint candidate is unavailable.".into()))?;
             return Ok(Some(PreparedFootprintRevision {
                 source: self.source.clone(),
@@ -176,21 +191,34 @@ impl FootprintRevisionJob {
                 candidate,
                 highest,
                 params: std::mem::take(&mut self.params),
+                model_refusals,
             }));
         }
         let project = &self.source.snapshot;
-        let candidate = self.candidate(project, &self.params)?;
-        let (candidate, highest) = Session::prepare_snapshot_change(Some(project), self.defer_net_reconciliation, candidate)?;
+        let (candidate, model_refusals) = self.candidate(project, &self.params)?;
+        // Finalize relation references on the worker, as ordinary edits do, before the exact
+        // encoder sees the candidate. No review here can accept a staged loss or remap.
+        let (mut candidate, highest) = Session::prepare_change_from_snapshot(
+            Some(project),
+            self.source.revision(),
+            self.defer_net_reconciliation,
+            self.relation_stage,
+            candidate,
+            Project::reconcile_nets,
+            |disclosure| disclosure.refuse_decisions(WOULD_LOSE, REMAP_REQUIRED),
+        )?;
+        self.catalog.pin_git(Some(project), &mut candidate, true).map_err(CommandError::InvalidParams)?;
         let candidate = Project::with_allocation_watermark(Arc::new(candidate), project.numeric_id_high_water);
-        self.pending = Some((candidate.clone(), highest, DocumentsEncoder::new(candidate)));
+        self.pending = Some((candidate.clone(), highest, DocumentsEncoder::new(candidate), model_refusals));
         Ok(None)
     }
 
     /// Resolve review, select the package and validate its candidate mapping against the captured project.
-    fn candidate(&self, project: &Project, params: &Value) -> Result<Project, CommandError> {
-        let update = footprint_update(project, &self.catalog, params)?;
+    fn candidate(&self, project: &Project, params: &Value) -> Result<(Project, ModelRefusals), CommandError> {
+        let catalog = &*project.library_updates(&self.catalog).map_err(CommandError::InvalidParams)?;
+        let update = footprint_update(project, catalog, params)?;
         let delta = super::footprint_delta::compare(&project.board, update.placement, update.pinned, &update.candidate, None)?;
-        if params["acceptance"].as_str() != Some(update.acceptance(project, &self.catalog, self.source.revision(), &delta).as_str()) {
+        if params["acceptance"].as_str() != Some(update.acceptance(project, catalog, self.source.revision(), &delta).as_str()) {
             return Err(invalid("Footprint preview is stale or does not match this target; preview again."));
         }
         if update.placement.locked {
@@ -213,18 +241,22 @@ impl FootprintRevisionJob {
         let assignment = Assignment { component: update.instance.ordinal, library, definition, definition_revision, mapping, unconnected_pads };
         let selection = native_selection(&update, &assignment)?;
         let mut candidate = project.clone();
+        let mut model_refusals = Vec::new();
+        catalog.pin_reference_images(&mut candidate, &update.candidate).map_err(CommandError::InvalidParams)?;
         if let Some(selection) = selection {
             Arc::make_mut(&mut candidate.components)
                 .get_mut(&assignment.component)
                 .ok_or_else(|| CommandError::NotFound("The reviewed part instance is no longer present.".into()))?
                 .part = Some(selection);
+            // A revision can pin another model; embed it from the captured catalog, as edits do.
+            model_refusals = crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, catalog);
         }
         Arc::make_mut(&mut candidate.board).replace_reviewed_footprint(assignment, update.candidate).map_err(CommandError::InvalidParams)?;
         if let Some(baseline) = &candidate.board.baseline {
             baseline.validate_assets(&candidate).map_err(CommandError::InvalidParams)?;
         }
         storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
-        Ok(candidate)
+        Ok((candidate, model_refusals))
     }
 }
 

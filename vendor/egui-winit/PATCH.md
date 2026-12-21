@@ -5,8 +5,29 @@ This is egui-winit 0.37.0 from crates.io, upstream egui commit
 with its MIT and Apache-2.0 notices (LICENSE-APACHE / LICENSE-MIT, carried over —
 the published package references them from the repository root). The package
 manifest retains registry dependency versions; no dependency is fetched from a
-moving Git branch. The local changes are in `src/lib.rs` and `src/clipboard.rs`,
-plus this file.
+moving Git branch. The local changes are in `src/lib.rs`, `src/canvas_shortcut.rs` and
+`src/clipboard.rs`, plus this file.
+
+## Native canvas standalone-via shortcut
+
+After AltGraph handling, Command/Ctrl+Shift+X on the canvas bypasses Cut
+and follows the same tracked press and release path as other keys. The adapter
+uses its latest modifier state, including pending changes. Unmapped non-Latin
+characters fall back to physical X; mapped letters retain their layout meaning.
+Text widgets and Windows Shift+Delete retain native clipboard handling.
+
+## AltGraph text
+
+Track named AltGraph (also physical Right Alt on Windows) until release or
+focus loss. Printable characters go to Text before clipboard and physical-key
+fallback, so e.g. Polish ź cannot trigger X. Track dispatched keys by physical
+identity until release or focus loss: each press dispatches its own logical key,
+updates the stored key for release pairing, and releases any previous logical key
+for that physical key if Shift or a layout change altered it while held, while a
+change in AltGraph state neither strands a key nor turns a text-only press into a
+key release. Recheck against the app's
+`native_alt_graph_text_reaches_the_field_without_physical_shortcuts` and
+`native_repeats_dispatch_updated_logical_key_and_pair_release` tests on updates.
 
 ## What changed and why
 
@@ -57,6 +78,12 @@ owned window, and PCBcraft sets no owner. This is a compile fix only; no window
 attribute changes.
 
 ## Maintenance
+
+The SolidCraft v0.61.0 migration carries its `TitlebarButtonsHidden` viewport
+command handler from `vendor/egui/crates/egui-winit/src/lib.rs` at
+`4779e45a4dc7e81bded1b43a708281fc55cd3988` (MIT OR Apache-2.0). It delegates
+to the pinned winit macOS extension and is a no-op on other platforms. The
+clipboard completion change and test seams above remain local patches.
 
 Keep this dependency patch separate from document and workspace models. Reassess
 it when updating egui-winit, comparing `src/lib.rs` and `src/clipboard.rs` with

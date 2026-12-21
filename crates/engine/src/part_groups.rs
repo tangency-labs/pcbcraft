@@ -1,11 +1,15 @@
 //! Project-owned part groups: named sets of part instances addressed by UUID, with explicit
 //! membership stored by part-instance identity in the project's instance home.
 
+mod candidates;
 mod commands;
+mod rebind;
+pub use rebind::{GroupRebindJob, PreparedGroupRebind, is_rebind};
 #[cfg(test)]
 mod tests;
 
 use crate::Project;
+pub(crate) use candidates::{MAX_FIELD_NAME_CHARS, validate_field};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
@@ -14,7 +18,7 @@ use uuid::Uuid;
 pub const CREATE: &str = "part_groups.create";
 /// Rename a part group, retaining its identity and membership.
 pub const UPDATE: &str = "part_groups.update";
-/// Remove a part group that no part instance belongs to.
+/// Remove an unused part group, or explicitly rebind its memberships to another group.
 pub const REMOVE: &str = "part_groups.remove";
 /// Inspect the part-group catalog without reading membership or connectivity.
 pub const INSPECT: &str = "part_groups.inspect";
@@ -22,6 +26,8 @@ pub const INSPECT: &str = "part_groups.inspect";
 pub const SET_GROUPS: &str = "part_instances.set_groups";
 /// Inspect the group memberships of one part instance, or of every grouped part instance.
 pub const INSPECT_GROUPS: &str = "part_instances.inspect_groups";
+/// List part instances whose named part field matches a value pattern, without editing anything.
+pub const FIND_GROUP_CANDIDATES: &str = "part_instances.find_group_candidates";
 /// Saved catalog version; later property vocabularies arrive under a new version.
 pub const FORMAT: &str = "pcbcraft-part-groups/1";
 /// A project holds at most this many part groups, the same bound as net classes.
@@ -181,6 +187,11 @@ impl Memberships {
         self.by_part_instance.is_empty()
     }
 
+    /// The grouped row at a stable index for the incremental folder writer.
+    pub(crate) fn grouped_row(&self, index: usize) -> Option<(PartInstanceKey, &[Uuid])> {
+        self.by_part_instance.get(index).map(|(part_instance, groups)| (*part_instance, groups.as_ref()))
+    }
+
     /// Every grouped part instance, in key order.
     pub fn part_instances(&self) -> impl Iterator<Item = PartInstanceKey> + '_ {
         self.by_part_instance.iter().map(|(part_instance, _)| *part_instance)
@@ -192,6 +203,48 @@ impl Memberships {
             Ok(index) => &self.by_part_instance[index].1,
             Err(_) => &[],
         }
+    }
+
+    /// Probe each sorted instance set once, without flattening all memberships. Returned keys
+    /// retain index order and each instance appears at most once.
+    pub(crate) fn referencing_parts(&self, group: Uuid) -> impl Iterator<Item = PartInstanceKey> + '_ {
+        self.by_part_instance.iter().filter_map(move |(key, groups)| groups.binary_search(&group).ok().map(|_| *key))
+    }
+
+    /// Move every membership of a removed group to its replacement, merging duplicate entries.
+    /// Untouched per-instance sets remain shared with Undo; only changed sets are allocated.
+    fn rebind(&mut self, old: Uuid, replacement: Uuid, mut cancelled: impl FnMut() -> bool) -> bool {
+        for (_, groups) in &mut self.by_part_instance {
+            if cancelled() {
+                return false;
+            }
+            if let Ok(position) = groups.binary_search(&old) {
+                let mut rebound = groups.to_vec();
+                rebound.remove(position);
+                if let Err(position) = rebound.binary_search(&replacement) {
+                    rebound.insert(position, replacement);
+                }
+                *groups = rebound.into();
+            }
+        }
+        true
+    }
+
+    /// Bytes this index retains that `next` does not share: the index allocation (24 bytes per
+    /// allocated entry) plus the UUID payload of every per-instance set whose allocation is not
+    /// the one `next` keeps for the same part instance. A set shared under another key counts
+    /// again, so the sum never undercounts. One merge walk over both sorted indexes, at most
+    /// 4,096 + 4,096 steps; allocator and Arc headers are not counted.
+    pub(crate) fn unshared_bytes(&self, next: &Self) -> usize {
+        let mut bytes = self.by_part_instance.capacity() * size_of::<(PartInstanceKey, Arc<[Uuid]>)>();
+        let mut later = next.by_part_instance.iter().peekable();
+        for (key, groups) in &self.by_part_instance {
+            while later.next_if(|(other, _)| other < key).is_some() {}
+            if !later.peek().is_some_and(|(other, shared)| other == key && Arc::ptr_eq(shared, groups)) {
+                bytes += groups.len() * size_of::<Uuid>();
+            }
+        }
+        bytes
     }
 
     /// The shared set of one part instance, if it is grouped.

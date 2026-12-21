@@ -1,4 +1,9 @@
-//! Stable identities for the existing single-use sheet hierarchy, independent of storage home.
+//! Stable sheet and component identities, independent of storage home.
+
+mod naming;
+mod repeat;
+pub use naming::{ChannelLabel, ChannelNaming, DesignatorScheme};
+pub use repeat::{ChannelRenames, ComponentInstance, DesignatorRename, NetRename};
 
 use crate::{CommandError, Project, SheetTarget, sheets::SchematicSheet};
 use serde::{Deserialize, Serialize};
@@ -7,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// One use shared by every ordinary sheet in the current single-use project model.
+/// One use shared by the ordinary sheets of a circuit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CircuitUse {
@@ -23,7 +28,7 @@ pub struct SheetOccurrence {
     pub id: Uuid,
     /// Existing sheet definition UUID, independent of its name and file path.
     pub definition: Uuid,
-    /// The project's sole circuit use; distinct uses of a definition remain unsupported.
+    /// The use that resolves this definition's symbols to component instances.
     pub circuit_use: Uuid,
     /// Parent occurrence, or explicit null for a root.
     #[serde(deserialize_with = "nullable")]
@@ -37,10 +42,18 @@ pub struct SheetOccurrence {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Instances {
-    /// Exactly one circuit use until repeated-instance editing is implemented.
+    /// The native single use, or the uses of an expanded channel model.
     pub circuit_uses: Vec<CircuitUse>,
-    /// Exactly one occurrence per sheet, serialized in occurrence UUID order.
+    /// Occurrences in UUID order. A repeated definition is addressed by occurrence, not sheet alone.
     pub sheet_occurrences: Vec<SheetOccurrence>,
+    /// Explicit use/definition bindings in an expanded model. Native single-use documents
+    /// retain their implicit identity mapping and omit this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub component_instances: Vec<ComponentInstance>,
+    /// How the added channels of an expanded model name their parts and local nets. Absent
+    /// keeps next-free designators and the original net names; native documents omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_naming: Option<ChannelNaming>,
     /// Sparse persistent identities, absent until the first record is authored.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "registry_value")]
     pub net_registry: Option<crate::nets::Registry>,
@@ -129,11 +142,18 @@ impl Project {
             })
             .collect();
         sheet_occurrences.sort_by_key(|record| record.id);
-        Instances { circuit_uses: vec![CircuitUse { id: circuit_use }], sheet_occurrences, net_registry: None, part_group_memberships: None }
+        Instances {
+            circuit_uses: vec![CircuitUse { id: circuit_use }],
+            sheet_occurrences,
+            component_instances: Vec::new(),
+            channel_naming: None,
+            net_registry: None,
+            part_group_memberships: None,
+        }
     }
 
     /// Return a sheet's stored ID or its deterministic compatibility ID before first Save.
-    fn occurrence_id(&self, sheet: &SchematicSheet) -> Uuid {
+    pub(crate) fn occurrence_id(&self, sheet: &SchematicSheet) -> Uuid {
         sheet.occurrence_id.unwrap_or_else(|| legacy_id(b"pcbcraft:legacy-sheet-occurrence:1\0", self.id, Some(sheet.sheet_id)))
     }
 
@@ -154,7 +174,11 @@ impl Project {
     /// An optional net registry is validated against the installed occurrences before adoption,
     /// and optional part-group memberships against the project's part instances and groups.
     pub(crate) fn install_sheet_instances(&mut self, records: Instances) -> Result<(), String> {
-        if records.circuit_uses.len() != 1 || records.sheet_occurrences.len() != self.sheets.len() {
+        if records.circuit_uses.len() != 1
+            || records.sheet_occurrences.len() != self.sheets.len()
+            || !records.component_instances.is_empty()
+            || records.channel_naming.is_some()
+        {
             return Err("Instance records require one circuit use and one occurrence per sheet.".into());
         }
         let circuit_use = records.circuit_uses[0].id;

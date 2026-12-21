@@ -1,0 +1,479 @@
+use super::*;
+use crate::{
+    ADD_DRAWING, ADD_TRACKS, ADD_VIA, REFILL_ZONES,
+    board::{
+        track::tests::{copper_layers, routed_fixture, view},
+        zones,
+    },
+};
+use std::sync::Arc;
+
+/// One drawn object as read back from the file: its type, layer and group codes.
+#[derive(Debug)]
+struct Entity {
+    kind: String,
+    layer: String,
+    codes: Vec<(i32, String)>,
+}
+
+impl Entity {
+    fn values(&self, code: i32) -> Vec<f64> {
+        self.codes.iter().filter(|(found, _)| *found == code).map(|(_, value)| value.parse().unwrap()).collect()
+    }
+
+    /// The area a closed polyline or circle encloses, with its bulges.
+    fn area(&self) -> f64 {
+        if self.kind == "CIRCLE" {
+            return PI * self.values(40)[0].powi(2);
+        }
+        let vertices = self.vertices();
+        let mut area = 0.;
+        for (index, [x, y, bulge]) in vertices.iter().enumerate() {
+            let [next_x, next_y, _] = vertices[(index + 1) % vertices.len()];
+            area += (x * next_y - next_x * y) / 2.;
+            let (sweep, chord) = (4. * bulge.atan(), (next_x - x).hypot(next_y - y));
+            if sweep != 0. {
+                let radius = chord / 2. / (sweep / 2.).sin();
+                area += radius * radius / 2. * (sweep - sweep.sin());
+            }
+        }
+        area.abs()
+    }
+
+    /// The X, Y and bulge of each vertex in file order. A vertex without a bulge has zero; a
+    /// coordinate that is missing or is no number fails the test.
+    fn vertices(&self) -> Vec<[f64; 3]> {
+        let mut vertices: Vec<[f64; 3]> = Vec::new();
+        for (code, value) in &self.codes {
+            let number = || value.trim().parse::<f64>().unwrap_or_else(|_| panic!("code {code} holds {value:?}"));
+            match code {
+                10 => vertices.push([number(), f64::NAN, 0.]),
+                20 => vertices.last_mut().unwrap()[1] = number(),
+                42 => vertices.last_mut().unwrap()[2] = number(),
+                _ => {}
+            }
+        }
+        assert!(vertices.iter().all(|vertex| vertex[1].is_finite()), "a vertex has no Y");
+        vertices
+    }
+}
+
+/// Read the file as code and value pairs and return its entities. Every handle is checked to be
+/// used once.
+fn entities(text: &str) -> Vec<Entity> {
+    let lines: Vec<_> = text.lines().collect();
+    assert!(text.is_ascii() && lines.len().is_multiple_of(2));
+    let pairs: Vec<(i32, String)> = lines.chunks(2).map(|pair| (pair[0].trim().parse().unwrap(), pair[1].to_owned())).collect();
+    let mut handles = BTreeSet::new();
+    let mut section = "";
+    let mut found: Vec<Entity> = Vec::new();
+    for (index, (code, value)) in pairs.iter().enumerate() {
+        if *code == 2 && pairs[index - 1] == (0, "SECTION".into()) {
+            section = value;
+        }
+        if matches!(code, 5 | 105) && section != "HEADER" {
+            assert!(handles.insert(value.clone()), "handle {value} is used twice");
+        }
+        if section != "ENTITIES" {
+            continue;
+        }
+        if *code == 0 {
+            found.push(Entity { kind: value.clone(), layer: String::new(), codes: Vec::new() });
+        } else if let Some(entity) = found.last_mut() {
+            if *code == 8 {
+                entity.layer.clone_from(value);
+            }
+            entity.codes.push((*code, value.clone()));
+        }
+    }
+    // The end of the section and the start of the next one are not entities.
+    found.retain(|entity| !matches!(entity.kind.as_str(), "ENDSEC" | "SECTION"));
+    found
+}
+
+fn edit(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.apply(command, &params).unwrap();
+}
+
+/// The layer with this purpose, on the front where each side has one. The catalog is sorted by
+/// random layer IDs, so its order says nothing about the side.
+fn layer(s: &Session, purpose: LayerPurpose) -> Layer {
+    view(s).layers().into_iter().find(|layer| layer.purpose == purpose && layer.side != Some(Side::Back)).unwrap()
+}
+
+fn export(s: &Session, params: Value) -> Value {
+    s.dxf_report(&params).unwrap()["dxf"].clone()
+}
+
+fn only(s: &Session, params: Value) -> Vec<Entity> {
+    let reply = export(s, params);
+    assert_eq!(reply["files"].as_array().unwrap().len(), 1);
+    entities(reply["files"][0]["contents"].as_str().unwrap())
+}
+
+/// Draw a 20 × 10 mm slot-shaped outline: two straight sides and two half circles.
+fn rounded_outline(s: &mut Session) {
+    let outline = layer(s, LayerPurpose::Outline).id;
+    let ids: Vec<_> = view(s).drawings().iter().filter(|drawing| drawing.layer == outline).map(|drawing| drawing.id).collect();
+    for drawing in ids {
+        edit(s, crate::DELETE_DRAWING, json!({"drawing":drawing}));
+    }
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
+    edit(
+        s,
+        ADD_DRAWING,
+        json!({"layer":outline,"closed":true,"points":[point(-5,-5),point(5,-5),point(5,5),point(-5,5)],
+            "arcs":[{"edge":1,"center":point(5,0),"direction":"clockwise"},{"edge":3,"center":point(-5,0),"direction":"clockwise"}]}),
+    );
+}
+
+/// The outline is one closed path with its exact arcs, holes keep their diameters, and each
+/// copper layer is a drawing layer of its own.
+#[test]
+fn outline_holes_and_copper_are_exact_and_apart() {
+    let mut s = routed_fixture();
+    rounded_outline(&mut s);
+    edit(&mut s, ADD_VIA, json!({"at":{"x_nm":4_000_000,"y_nm":3_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_001}));
+    let copper = copper_layers(&s);
+    let outline = layer(&s, LayerPurpose::Outline);
+    let found = only(&s, json!({"layers":[outline.id, copper[0], copper[1]]}));
+
+    let edge: Vec<_> = found.iter().filter(|entity| entity.layer == outline.name).collect();
+    let [edge] = edge.as_slice() else { panic!("{edge:?}") };
+    assert_eq!((edge.kind.as_str(), edge.values(70)), ("LWPOLYLINE", vec![1.]));
+    assert!((edge.area() - (100. + PI * 25.)).abs() < 1e-6, "{}", edge.area());
+    // The drawing's extent reaches the far side of both arcs.
+    let text = export(&s, json!({"layers":[outline.id],"holes":false}))["files"][0]["contents"].as_str().unwrap().to_owned();
+    assert!(text.contains("$EXTMIN\n 10\n-10.0\n 20\n-5.0\n") && text.contains("$EXTMAX\n 10\n10.0\n 20\n5.0\n"), "{}", &text[..400]);
+    // The drawing's Y points up: the arc on the right side bows out to +X.
+    assert!(edge.vertices().iter().any(|[x, _, bulge]| *x == 5. && bulge.abs() == 1.));
+
+    let via = found.iter().find(|entity| entity.layer == PLATED_HOLES && entity.values(40) == [0.1500005]).unwrap();
+    assert_eq!((via.values(10), via.values(20)), (vec![4.], vec![-3.]));
+    let names: BTreeSet<_> = found.iter().map(|entity| entity.layer.clone()).collect();
+    for id in copper.iter().take(2) {
+        assert!(names.contains(&view(&s).layers().iter().find(|layer| layer.id == *id).unwrap().name), "{names:?}");
+    }
+}
+
+/// Shapes that touch are joined, so the area of the drawing is the area of the copper.
+#[test]
+fn overlapping_copper_is_joined() {
+    let s = routed_fixture();
+    let copper = copper_layers(&s)[0];
+    let before: f64 = only(&s, json!({"layers":[copper],"holes":false})).iter().map(Entity::area).sum();
+    let at = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    let mut free = routed_fixture();
+    let copper_again = copper_layers(&free)[0];
+    edit(
+        &mut free,
+        ADD_TRACKS,
+        json!({"layer":copper_again,"width_nm":200_000,"points":[at(20_000_000,20_000_000),at(22_000_000,20_000_000),at(22_000_000,22_000_000)]}),
+    );
+    let found = only(&free, json!({"layers":[copper_again],"holes":false}));
+    let after: f64 = found.iter().map(Entity::area).sum();
+    // Two 2 mm strokes of 0.2 mm share a corner square; their round ends add a disc and, outside
+    // the corner, a quarter of one.
+    let strokes = 2. * (2. * 0.2) - 0.01 + PI * 0.01 * 1.25;
+    assert!((after - before - strokes).abs() < 1e-3, "{} of {strokes}", after - before);
+    assert_eq!(found.len(), only(&s, json!({"layers":[copper],"holes":false})).len() + 1);
+}
+
+/// A filled zone is written from the current fill, and refused while there is none.
+#[test]
+fn zones_need_a_current_fill() {
+    let mut s = routed_fixture();
+    let outline = layer(&s, LayerPurpose::Outline).id;
+    let at = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
+    if view(&s).drawings().iter().all(|drawing| drawing.layer != outline) {
+        edit(&mut s, ADD_DRAWING, json!({"layer":outline,"closed":true,"points":[at(-40,-40),at(40,-40),at(40,40),at(-40,40)]}));
+    }
+    let copper = copper_layers(&s)[0];
+    let key = view(&s).footprints().find_map(|f| f.pads.iter().find(|pad| pad.net.is_some()).map(|pad| format!("{}:{}", f.id, pad.number))).unwrap();
+    let target = view(&s).net_class_target_for_copper(&key).unwrap().unwrap();
+    edit(
+        &mut s,
+        zones::ADD_ZONE,
+        json!({"target":target,"layer":copper,"points":[at(-30,-30),at(30,-30),at(30,30),at(-30,30)],"options":zones::Options::default()}),
+    );
+    let refused = s.execute(EXPORT_DXF, &json!({"layers":[copper]})).unwrap_err().to_string();
+    assert!(refused.contains("not poured") && refused.contains("Pour copper"), "{refused}");
+    // Other layers do not need the fill.
+    assert!(s.execute(EXPORT_DXF, &json!({"layers":[outline]})).is_ok());
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let found = only(&s, json!({"layers":[copper],"holes":false}));
+    assert!(found.iter().map(Entity::area).fold(0., f64::max) > 3_000., "{}", found.len());
+}
+
+/// Inches, another origin and files per layer change the numbers and files, never the shapes.
+#[test]
+fn units_origin_and_separate_files_follow_the_request() {
+    let mut s = routed_fixture();
+    rounded_outline(&mut s);
+    let outline = layer(&s, LayerPurpose::Outline);
+    let params = json!({"layers":[outline.id],"holes":false,"units":"inch","origin":{"kind":"point","x_nm":-10_000_000,"y_nm":5_000_000}});
+    let reply = export(&s, params.clone());
+    let text = reply["files"][0]["contents"].as_str().unwrap();
+    assert!(text.contains("  9\n$INSUNITS\n 70\n1\n  9\n$MEASUREMENT\n 70\n0\n"), "inch header");
+    let found = entities(text);
+    // The board's (-5, -5), (5, -5), (5, 5) and (-5, 5) mm from an origin at (-10, 5) mm, with Y up.
+    let corners = found[0].vertices();
+    assert_eq!(corners.len(), 4);
+    for (vertex, [x, y]) in corners.iter().zip([[5., 10.], [15., 10.], [15., 0.], [5., 0.]]) {
+        assert!((vertex[0] * 25.4 - x).abs() < 1e-6 && (vertex[1] * 25.4 - y).abs() < 1e-6, "{corners:?}");
+    }
+    assert_eq!(export(&s, params)["files"], reply["files"], "the same board gives the same text");
+
+    edit(&mut s, ADD_VIA, json!({"at":{"x_nm":4_000_000,"y_nm":3_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let copper = copper_layers(&s)[0];
+    let reply = export(&s, json!({"layers":[outline.id, copper],"separate_files":true}));
+    let names: Vec<_> = reply["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names.iter().any(|name| name.ends_with("-Holes.dxf")) && names.iter().all(|name| name.ends_with(".dxf")));
+    assert!(reply["layers"].as_array().unwrap().iter().all(|layer| names.iter().any(|name| layer["file"] == json!(name))));
+}
+
+/// Teardrops keep only the copper layer they are on from being written.
+#[test]
+fn teardrops_refuse_their_own_copper_layer() {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+    let mut s = routed_fixture();
+    let outline = layer(&s, LayerPurpose::Outline).id;
+    let corners = [(-5, -5), (25, -5), (25, 45), (-5, 45)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    edit(&mut s, ADD_DRAWING, json!({"layer":outline,"closed":true,"points":corners}));
+    let copper = copper_layers(&s);
+    let (center, end) = (Point { x_nm: 0, y_nm: 20_000_000 }, Point { x_nm: 600_000, y_nm: 20_000_000 });
+    edit(&mut s, ADD_VIA, json!({"at":center,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+    edit(&mut s, ADD_TRACKS, json!({"layer":copper[1],"width_nm":100_000,"points":[center,end]}));
+    let via = view(&s).vias().iter().find(|via| via.at == center).unwrap().id;
+    let track = view(&s).tracks().iter().find(|track| track.layer == copper[1]).unwrap().id;
+    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+    let record = Record { id: Uuid::from_u128(7), via, track, parameters };
+    let board = view(&s).target.board;
+    let params = json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]},"dry_run":false});
+    let reply = s.execute(EDIT_TEARDROPS, &params).unwrap();
+    assert_eq!(view(&s).teardrops().len(), 1, "{reply}");
+    let refused = s.execute(EXPORT_DXF, &json!({"layers":[copper[1]]})).unwrap_err().to_string();
+    assert!(refused.contains("teardrop"), "{refused}");
+    assert!(!only(&s, json!({"layers":[copper[0]],"holes":false})).is_empty());
+}
+
+/// Many strokes on top of each other are one shape, and a stroke too small to have a length is a dot.
+#[test]
+fn coincident_and_tiny_strokes_keep_their_ink() {
+    let mut strokes = Vec::new();
+    let at = |x| Point { x_nm: x, y_nm: 0 };
+    for _ in 0..40 {
+        artwork_with_arcs(&mut strokes, &[at(0), at(1_000_000), at(0)], false, false, Some(200_000), &[]);
+    }
+    artwork_with_arcs(&mut strokes, &[at(5_000_000); 9], false, false, Some(200_000), &[]);
+    let placer = Placer(Frame::BOARD_ZERO);
+    let shapes = merged(placer, strokes.iter().map(|stroke| material(stroke).unwrap()).collect()).unwrap();
+    assert_eq!(shapes.len(), 2);
+    assert!(placer.path(&[at(1); 4], false, &[]).is_none(), "a line without length is left out");
+}
+
+/// Every supported layer exports by default, and a paste layer, an unknown layer and an empty
+/// choice are refused by name.
+#[test]
+fn layers_are_checked_before_anything_is_written() {
+    let mut s = routed_fixture();
+    rounded_outline(&mut s);
+    let reply = export(&s, json!({}));
+    let written = reply["layers"].as_array().unwrap().iter().filter(|layer| !layer["layer"].is_null()).count();
+    assert_eq!(written, view(&s).layers().iter().filter(|layer| supports_layer(layer)).count());
+    let paste = layer(&s, LayerPurpose::Paste);
+    let mut refusal = |params: Value| s.execute(EXPORT_DXF, &params).unwrap_err().to_string();
+    assert!(refusal(json!({"layers":[paste.id]})).contains(&paste.name));
+    assert!(refusal(json!({"layers":[Uuid::from_u128(5)]})).contains("not on this board"));
+    assert!(refusal(json!({"layers":[],"holes":false})).contains("Choose at least one layer"));
+    assert!(refusal(json!({"units":"mil"})).contains("mm or inch"));
+    let id = paste.id.to_string();
+    assert!(refusal(json!({"layers":[id.to_uppercase()]})).contains("lowercase"));
+
+    let mut empty = Session::default();
+    empty.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut empty, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    for apart in [false, true] {
+        let refused = empty.execute(EXPORT_DXF, &json!({"layers":[],"separate_files":apart})).unwrap_err().to_string();
+        assert!(refused.contains("no holes"), "{refused}");
+    }
+}
+
+/// Add a layer like `like` with another name, and return its ID.
+fn add_layer(s: &mut Session, like: &Layer) -> Uuid {
+    let mut setup = serde_json::to_value(view(s).setup().unwrap()).unwrap();
+    let id = Uuid::from_u128(0x1315);
+    setup["layers"].as_array_mut().unwrap().push(json!(Layer { id, name: "Second".into(), ..like.clone() }));
+    edit(s, crate::SET_BOARD_SETUP, json!({"setup":setup,"resolve_existing_footprints":true}));
+    id
+}
+
+/// Two layers with one purpose each export what is drawn on them, and an outline made of
+/// separate lines is written as drawn.
+#[test]
+fn layers_with_one_purpose_stay_apart() {
+    let at = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
+    let mut s = routed_fixture();
+    rounded_outline(&mut s);
+    let outline = layer(&s, LayerPurpose::Outline);
+    let second = add_layer(&mut s, &outline);
+    let corners = [at(30, 0), at(40, 0), at(40, 10), at(30, 10)];
+    for index in 0..4 {
+        edit(&mut s, ADD_DRAWING, json!({"layer":second,"closed":false,"points":[corners[index], corners[(index + 1) % 4]]}));
+    }
+    assert_eq!(only(&s, json!({"layers":[outline.id],"holes":false})).len(), 1);
+    let lines = only(&s, json!({"layers":[second],"holes":false}));
+    assert_eq!((lines.len(), lines.iter().all(|line| line.values(70) == [0.])), (4, true));
+
+    // The openings of the pads belong to every mask layer on their side.
+    let mut s = Session::default();
+    s.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../../../examples/dual-led.pc")).unwrap().project);
+    let mask = layer(&s, LayerPurpose::Mask);
+    let before = only(&s, json!({"layers":[mask.id],"holes":false})).len();
+    assert!(before > 0);
+    let second = add_layer(&mut s, &mask);
+    edit(&mut s, ADD_DRAWING, json!({"layer":second,"closed":false,"stroke_nm":200_000,"points":[at(300, 300), at(305, 300)]}));
+    assert_eq!(only(&s, json!({"layers":[mask.id],"holes":false})).len(), before);
+    assert_eq!(only(&s, json!({"layers":[second],"holes":false})).len(), before + 1);
+}
+
+/// A footprint can close an outline that is drawn on two layers. Each layer still exports only
+/// its own paths, not the joined contour.
+#[test]
+fn a_footprint_path_leaves_outline_layers_apart() {
+    let mut s = routed_fixture();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let drawn: Vec<_> = view(&s).drawings().iter().filter(|drawing| drawing.layer == outline.id).map(|drawing| drawing.id).collect();
+    for drawing in drawn {
+        edit(&mut s, crate::DELETE_DRAWING, json!({"drawing":drawing}));
+    }
+    let second = add_layer(&mut s, &outline);
+    // The fixture's three parts stand 8 mm apart and share a definition, so their lines chain.
+    let ends = [Point { x_nm: 0, y_nm: 10_000_000 }, Point { x_nm: 8_000_000, y_nm: 10_000_000 }];
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    definition.outline_segments = vec![ends.to_vec()];
+    s.open_snapshot(Arc::new(project));
+    let lines: Vec<_> = view(&s).footprint_outline().flat_map(|line| line.points).collect();
+    let a = *lines.iter().min_by_key(|at| at.x_nm).unwrap();
+    let b = *lines.iter().max_by_key(|at| at.x_nm).unwrap();
+    let far = |at: Point| Point { y_nm: at.y_nm + 10_000_000, ..at };
+    // The board gives the lines of footprints to the first of its outline layers.
+    let first = view(&s).footprint_outline().next().unwrap().layer;
+    let other = if first == second { outline.id } else { second };
+    for (layer, points) in [(first, vec![b, far(b)]), (other, vec![far(b), far(a), a])] {
+        edit(&mut s, ADD_DRAWING, json!({"layer":layer,"closed":false,"points":points}));
+    }
+    let paths = |layer: Uuid| -> Vec<(usize, Vec<f64>)> {
+        only(&s, json!({"layers":[layer],"holes":false})).iter().map(|path| (path.vertices().len(), path.values(70))).collect()
+    };
+    assert_eq!(paths(first), vec![(2, vec![0.]); 4], "its own line and those of the three parts");
+    assert_eq!(paths(other), [(3, vec![0.])]);
+}
+
+/// A QR code is written as its printed squares, not as the dot of its anchor.
+#[test]
+fn a_code_is_written_as_printed() {
+    let mut s = routed_fixture();
+    let silk = layer(&s, LayerPurpose::Silkscreen).id;
+    let area = |s: &Session| only(s, json!({"layers":[silk],"holes":false})).iter().map(Entity::area).fold(0., f64::max);
+    let before = only(&s, json!({"layers":[silk],"holes":false})).len();
+    edit(
+        &mut s,
+        ADD_DRAWING,
+        json!({"layer":silk,"closed":false,"points":[{"x_nm":60_000_000,"y_nm":60_000_000}],
+            "code":{"symbology":"qr","content":"A1","module_nm":300_000}}),
+    );
+    assert!(only(&s, json!({"layers":[silk],"holes":false})).len() > before + 10);
+    // The outside of a finder pattern is 7 × 7 modules.
+    assert!(area(&s) >= 2.1 * 2.1 - 1e-6, "{}", area(&s));
+}
+
+/// Circles and arcs of a footprint keep their exact radius, as lines and as printed ink.
+#[test]
+fn footprint_curves_stay_curves() {
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+    let placer = Placer(Frame::BOARD_ZERO);
+    let center = Point { x_nm: 1_000_000, y_nm: 2_000_000 };
+    let graphic = |geometry| Graphic { geometry, stroke_nm: 200_000, fill: Fill::None };
+    let circle = graphic(Geometry::Circle { center, radius_nm: 1_500_000 });
+    let (curve, points) = (circle.curve().unwrap(), circle.paths().remove(0));
+    let disc = |radius| Shape::Circle { center: [1e6, -2e6], radius };
+    assert_eq!(placer.curve(curve, &points), Some(disc(1.5e6)));
+    let ink = |filled| {
+        let contours = curve_ink(curve, &points, filled, 200_000).unwrap();
+        merged(placer, contours.iter().map(material).collect::<Result<_, _>>().unwrap()).unwrap()
+    };
+    assert_eq!(ink(true), [disc(1.6e6)]);
+    let ring = ink(false);
+    let radii: Vec<_> = ring.iter().map(|shape| if let Shape::Circle { radius, .. } = shape { *radius } else { 0. }).collect();
+    assert!(ring.len() == 2 && (radii[0] - 1.6e6).abs() < 0.5 && (radii[1] - 1.4e6).abs() < 0.5, "{ring:?}");
+
+    let arc = graphic(Geometry::Arc { center, radius_nm: 1_500_000, start_degrees: 0, sweep_degrees: -90 });
+    let (curve, points) = (arc.curve().unwrap(), arc.paths().remove(0));
+    let Some(Shape::Path { vertices, closed: false }) = placer.curve(curve, &points) else { panic!("{points:?}") };
+    let [from, to] = vertices.as_slice() else { panic!("{vertices:?}") };
+    // Y points up in the drawing, so the quarter turn runs counterclockwise there.
+    assert!((from.bulge - (PI / 8.).tan()).abs() < 1e-9, "{from:?}");
+    assert!((to.at[0] - 1e6).abs() < 1. && (to.at[1] + 5e5).abs() < 1., "{to:?}");
+    assert_eq!(curve_ink(curve, &points, false, 200_000).map(|ink| ink.len()), Some(1));
+
+    // The first points of a tiny arc round to one place, which says nothing about its direction.
+    let tiny = graphic(Geometry::Arc { center, radius_nm: 1_000, start_degrees: 0, sweep_degrees: -1 });
+    let (curve, points) = (tiny.curve().unwrap(), tiny.paths().remove(0));
+    assert_eq!(points[0], points[1]);
+    assert_eq!(curve_sweep(curve, &points), Some(-1f64.to_radians()));
+    assert_eq!(curve_sweep(curve, &points[..2]), None);
+}
+
+/// A circle that a footprint opens in the solder mask is exported as that circle.
+#[test]
+fn a_footprint_mask_circle_stays_a_circle() {
+    use crate::{
+        board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let mut s = routed_fixture();
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    // Far from the pads, and smaller than the parts are apart, so that nothing joins it.
+    let circle = Geometry::Circle { center: Point { x_nm: 0, y_nm: 50_000_000 }, radius_nm: 150_000 };
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Mask, side: LocalSide::Mounting },
+        shape: Graphic { geometry: circle, stroke_nm: 0, fill: Fill::Solid },
+    });
+    s.open_snapshot(Arc::new(project));
+    let placed = s.project().unwrap().board.footprints().iter().filter(|footprint| footprint.key().as_ref() == Some(&key)).count();
+    let mask = layer(&s, LayerPurpose::Mask);
+    let entities = only(&s, json!({"layers":[mask.id],"holes":false}));
+    let circles = entities.iter().filter(|entity| entity.kind == "CIRCLE" && (entity.values(40)[0] - 0.15).abs() < 1e-6).count();
+    let found: Vec<_> = entities.iter().map(|entity| (&entity.kind, entity.values(40))).collect();
+    assert_eq!(circles, placed, "{found:?}");
+}
+
+/// A long project name is shortened, and the layer's name and number stay.
+#[test]
+fn file_names_fit_a_file_system() {
+    let tail = format!("-{}_2.dxf", "b".repeat(80));
+    let name = file_name(&"a".repeat(200), &tail);
+    assert!(name.len() == 255 && name.starts_with("aaa") && name.ends_with(&tail), "{name}");
+    assert_eq!(file_name("board", ".dxf"), "board.dxf");
+}
+
+/// Names keep to what a DXF layer may hold and stay apart ignoring case.
+#[test]
+fn layer_names_are_valid_and_distinct() {
+    let mut taken = vec!["0".to_owned()];
+    let names = ["Top", "top", "a/b:c", "0", "", "Översida", "a😀", "a_"].map(|name| writer::layer_name(name, &mut taken));
+    assert_eq!(names, ["Top", "top_2", "a_b_c", "Layer", "Layer_2", "Översida", "a_", "a__2"]);
+    let text = writer::write(&[writer::Layer { name: "Översida".into(), color: 1, shapes: Vec::new() }], Unit::Mm);
+    assert!(text.contains("\n\\U+00D6versida\n") && text.is_ascii());
+}

@@ -1,7 +1,7 @@
 use super::*;
 
 /// Place a native naming terminal with the ordinary placement command and exact source digest.
-fn power(s: &mut Session, at: Point) -> WireEndpoint {
+pub(super) fn power(s: &mut Session, at: Point) -> WireEndpoint {
     let d = s.libraries().latest_symbol("power", "gnd").unwrap();
     run(
         s,
@@ -90,7 +90,7 @@ fn unmarked_coincident_pins_remain_atomic_refusals() {
         for auto_heal in [false, true] {
             let mut s = session();
             for x in [6, 14] {
-                run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x,8).x_nm,"y_nm":p(x,8).y_nm}));
+                run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x,8).x_nm,"y_nm":p(x,8).y_nm,"connect_pins":false}));
             }
             draw(&mut s, p(0, 0), p(10, 0));
             let wire = s.project().unwrap().wires[0].clone();
@@ -124,7 +124,7 @@ fn declared_contacts_without_one_unique_component_pin_keep_the_marker_identity()
             let mut s = session();
             if physical_pins == 2 {
                 for x in [6, 14] {
-                    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x,8).x_nm,"y_nm":p(x,8).y_nm}));
+                    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x,8).x_nm,"y_nm":p(x,8).y_nm,"connect_pins":false}));
                 }
             }
             let marker = power(&mut s, p(10, 8));
@@ -142,11 +142,12 @@ fn declared_contacts_without_one_unique_component_pin_keep_the_marker_identity()
 
 /// A marker already connects an interior route to its coincident pin. An explicit drop can
 /// use that contact without splitting or changing either endpoint of the existing route.
+/// The route stops short of the resistor's other pin, which it would otherwise connect.
 #[test]
 fn marked_interior_contacts_preserve_the_existing_wire() {
     for auto_heal in [false, true] {
         let (mut s, pin, _) = marked_pin();
-        draw(&mut s, p(0, 8), p(20, 8));
+        draw(&mut s, p(0, 8), p(16, 8));
         let target = s.project().unwrap().wires[0].clone();
         draw(&mut s, p(10, -8), p(10, 0));
         let source = s.project().unwrap().wires.last().unwrap().clone();
@@ -157,4 +158,42 @@ fn marked_interior_contacts_preserve_the_existing_wire() {
         assert_eq!(project.wires.iter().find(|w| w.id() == target.id()).unwrap(), &target);
         assert_eq!(project.wires.iter().find(|w| w.id() == source.id()).unwrap().endpoints[1], pin);
     }
+}
+
+/// The long route is the only connection to the port. Healing a connected move
+/// must keep it even when a shorter two-wire path joins the same resistor pins.
+#[test]
+fn connected_move_keeps_the_only_route_through_a_port() {
+    let mut s = session();
+    for x in [0, 24] {
+        run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x,0).x_nm,"y_nm":0}));
+    }
+    let symbols = s.project().unwrap().symbols();
+    let a = symbols[0].terminals()[1];
+    let b = symbols[1].terminals()[0];
+    run(&mut s, DRAW_WIRE, json!({"from":a.inspect(),"to":b.inspect(),"bends":[p(4,10),p(20,10)],"auto_heal":false}));
+    run(&mut s, DRAW_WIRE, json!({"from":a.inspect(),"to":p(12,0),"bends":[],"auto_heal":false}));
+    let junction = s.project().unwrap().wires()[1].endpoints()[1];
+    run(&mut s, DRAW_WIRE, json!({"from":junction.inspect(),"to":b.inspect(),"bends":[],"auto_heal":false}));
+    run(&mut s, crate::hierarchy::ADD_LABEL, json!({"name":"PORT","direction":"input","x_nm":p(12,10).x_nm,"y_nm":p(12,10).y_nm}));
+    let before = s.snapshot().unwrap();
+    let port = WireEndpoint::Label(before.hierarchical_labels()[0].id);
+    let connected = |project: &Project| {
+        let graph = project.electrical_connectivity();
+        let net = graph.net_index_for_endpoint(port).unwrap();
+        assert_eq!(graph.net_index_for(a), Some(net));
+        assert_eq!(graph.net_index_for(b), Some(net));
+    };
+    connected(&before);
+    run(&mut s, MOVE_SYMBOL, json!({"symbol":before.symbols()[0].id(),"x_nm":p(-2,0).x_nm,"y_nm":0,"auto_heal":true}));
+    connected(s.project().unwrap());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+
+    // With a distinct port on each branch, neither route is redundant.
+    run(&mut s, crate::hierarchy::ADD_LABEL, json!({"name":"SECOND","direction":"input","x_nm":p(16,0).x_nm,"y_nm":0}));
+    let both = s.snapshot().unwrap();
+    let params = json!({"symbol":both.symbols()[0].id(),"x_nm":p(-2,0).x_nm,"y_nm":0,"auto_heal":true,"expected_revision":s.revision()});
+    assert!(matches!(s.apply(MOVE_SYMBOL, &params), Err(CommandError::InvalidParams(message)) if message.contains("wire loop")));
+    assert!(Arc::ptr_eq(&both, &s.snapshot().unwrap()));
 }

@@ -47,6 +47,10 @@ impl Applied {
             max_via_diameter_nm: value(MaxViaDiameterNm, baseline.max_via_diameter_nm),
             min_via_drill_nm: value(MinViaDrillNm, baseline.min_via_drill_nm),
             max_via_drill_nm: value(MaxViaDrillNm, baseline.max_via_drill_nm),
+            min_plated_drill_nm: value(MinPlatedDrillNm, baseline.min_plated_drill_nm),
+            max_plated_drill_nm: value(MaxPlatedDrillNm, baseline.max_plated_drill_nm),
+            min_plated_slot_width_nm: value(MinPlatedSlotWidthNm, baseline.min_plated_slot_width_nm),
+            max_plated_slot_width_nm: value(MaxPlatedSlotWidthNm, baseline.max_plated_slot_width_nm),
             ..baseline
         }
     }
@@ -120,6 +124,103 @@ impl Applied {
         }
         Ok((diameter, drill))
     }
+
+    /// One via size that every policy accepts, for vias placed side by side on several nets. The
+    /// omitted operands start from the largest preference among the policies, also where a policy's
+    /// own two preferences do not fit together, and are moved into the limits they share, a larger
+    /// diameter before a smaller drill. A given operand is never changed. Refused when the policies
+    /// have no size in common, when a given operand breaks a limit, or when classes of equal
+    /// precedence prefer different sizes. `None` without policies.
+    pub(crate) fn shared_via_sizes(policies: &[Self], diameter: Option<i64>, drill: Option<i64>) -> Result<Option<(i64, i64)>, CommandError> {
+        use Property::*;
+        if policies.is_empty() {
+            return Ok(None);
+        }
+        for policy in policies {
+            policy.require(&[MinViaDiameterNm, MaxViaDiameterNm, MinViaDrillNm, MaxViaDrillNm, MinAnnularRingNm])?;
+        }
+        let values = |property| policies.iter().map(|policy| policy.value(property)).collect::<Result<Vec<_>, _>>();
+        let largest = |property| values(property).map(|values| values.into_iter().max().unwrap_or_default());
+        let smallest = |property| values(property).map(|values| values.into_iter().min().unwrap_or_default());
+        let (diameters, drills) = ((largest(MinViaDiameterNm)?, smallest(MaxViaDiameterNm)?), (largest(MinViaDrillNm)?, smallest(MaxViaDrillNm)?));
+        // Without a ring the drill must still be smaller than the via.
+        let ring = (2 * largest(MinAnnularRingNm)?).max(1);
+        let unshared = |what: &str, (least, most): (i64, i64)| {
+            CommandError::InvalidParams(format!(
+                "the net classes of these nets share no via {what}: one needs at least {least} nm and another allows at most {most} nm"
+            ))
+        };
+        if diameters.0 > diameters.1 {
+            return Err(unshared("diameter", diameters));
+        }
+        if drills.0 > drills.1 {
+            return Err(unshared("drill", drills));
+        }
+        let preferred = |property: Property| {
+            let values = policies.iter().map(|policy| {
+                policy
+                    .resolution
+                    .unambiguous_preference(property)
+                    .ok_or_else(|| CommandError::Unavailable(format!("Net-class conflict leaves {} unresolved.", property.as_str())))
+            });
+            values.collect::<Result<Vec<_>, _>>().map(|values| values.into_iter().max().unwrap_or_default())
+        };
+        let chosen_diameter = diameter.map_or_else(|| preferred(PreferredViaDiameterNm).map(|value| value.clamp(diameters.0, diameters.1)), Ok)?;
+        let chosen_drill = drill.map_or_else(|| preferred(PreferredViaDrillNm).map(|value| value.clamp(drills.0, drills.1)), Ok)?;
+        let chosen_diameter = if diameter.is_none() { chosen_diameter.max(chosen_drill + ring).min(diameters.1) } else { chosen_diameter };
+        let chosen_drill = if drill.is_none() { chosen_drill.min(chosen_diameter - ring).max(drills.0) } else { chosen_drill };
+        for policy in policies {
+            policy.via_sizes(Some(chosen_diameter), Some(chosen_drill))?;
+        }
+        Ok(Some((chosen_diameter, chosen_drill)))
+    }
+}
+
+/// Sparse, symmetric copper minima. Retain the stronger entry when both classes name each other.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PairRules(std::sync::Arc<BTreeMap<(Uuid, Uuid), i64>>);
+
+impl PairRules {
+    pub(super) fn new(project: &Project) -> Self {
+        let mut entries = BTreeMap::new();
+        for class in &project.net_classes().definitions {
+            for (&other, &value) in &class.clearance_to {
+                let key = (class.id.min(other), class.id.max(other));
+                let floor = entries.entry(key).or_insert(value);
+                *floor = (*floor).max(value);
+            }
+        }
+        Self(std::sync::Arc::new(entries))
+    }
+
+    pub(super) fn between(&self, left: &[Uuid], right: &[Uuid], mut floor: i64) -> i64 {
+        if !self.0.is_empty() {
+            for &a in left {
+                for &b in right {
+                    if let Some(&value) = self.0.get(&(a.min(b), a.max(b))) {
+                        floor = floor.max(value);
+                    }
+                }
+            }
+        }
+        floor
+    }
+
+    fn maximum(&self, baseline: i64) -> i64 {
+        self.0.values().copied().fold(baseline, i64::max)
+    }
+}
+
+/// Persistent clearance minimum and deduplicated class IDs for one active zone net, resolved
+/// directly from the net registry even when the net has no projected PCB membership.
+pub(super) fn zone_clearance_rules(view: BoardView<'_>, net: Uuid) -> Result<(i64, Vec<Uuid>), CommandError> {
+    let project = view.project();
+    let classes: BTreeSet<_> =
+        project.net_registry.record(net).into_iter().flat_map(|record| record.class_bindings.iter().map(|binding| binding.class)).collect();
+    let classes: Vec<_> = classes.into_iter().collect();
+    let resolved = project.resolve_net_classes(&classes, Some(view.target))?;
+    let minimum = resolved.values[&Property::ClearanceNm].unwrap_or(view.effective_rules().values.clearance_nm);
+    Ok((minimum, classes))
 }
 
 /// Deduplicated object policies explain each finding/query without copying complete rule
@@ -130,6 +231,11 @@ pub struct Context {
     pub objects: BTreeMap<String, usize>,
     #[serde(skip)]
     pub(crate) by_object: Vec<Option<usize>>,
+    /// Bridge spacing inherits member minima without treating the bridge as a net.
+    #[serde(skip)]
+    bridge_clearance: BTreeMap<usize, (i64, Vec<Uuid>)>,
+    #[serde(skip)]
+    pairs: PairRules,
 }
 
 impl Context {
@@ -149,13 +255,24 @@ impl Context {
     /// Broad-phase expansion covers every captured class requirement; narrow-phase decisions
     /// still use the independent requirements of their actual pair.
     pub(crate) fn max_clearance(&self, baseline: i64) -> i64 {
-        self.policies.iter().filter_map(|policy| policy.value(Property::ClearanceNm).ok()).fold(baseline, net_classes::pair_clearance)
+        self.policies
+            .iter()
+            .filter_map(|policy| policy.value(Property::ClearanceNm).ok())
+            .chain(self.bridge_clearance.values().map(|entry| entry.0))
+            .fold(self.pairs.maximum(baseline), net_classes::pair_clearance)
     }
 
     /// The same symmetric spacing rule as #300, without resolving unrelated route preferences.
     pub(crate) fn clearance(&self, left: Option<usize>, right: usize, baseline: i64) -> i64 {
-        let value = |index| self.object(index).and_then(|policy| policy.value(Property::ClearanceNm).ok()).unwrap_or(baseline);
-        net_classes::pair_clearance(left.map_or(baseline, value), value(right))
+        let spacing = |index| {
+            if let Some((value, classes)) = self.bridge_clearance.get(&index) {
+                return (*value, classes.as_slice());
+            }
+            self.object(index).map_or((baseline, &[][..]), |policy| (policy.clearance_nm().unwrap_or(baseline), policy.resolution.classes.as_slice()))
+        };
+        let (a, first) = left.map_or((baseline, &[][..]), spacing);
+        let (b, second) = spacing(right);
+        self.pairs.between(first, second, baseline.max(a).max(b))
     }
 }
 
@@ -163,9 +280,10 @@ impl BoardView<'_> {
     /// Resolve an exact selected pad/track/via address to current class-assignment authority.
     /// Unknown objects fail, unknown membership returns None, and conflicting physical islands
     /// or pending splits refuse assignment. No class/net name or arbitrary first member is used.
+    /// Circular arcs join copper by their exact sweep. An invalid arc and stored teardrops are refused.
     pub fn net_class_target_for_copper(self, object: &str) -> Result<Option<crate::nets::ClassTarget>, CommandError> {
-        self.require_linear_copper().map_err(CommandError::Unavailable)?;
-        let geometry = BoardGeometry::new(self);
+        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        let geometry = BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?;
         let index = geometry
             .items
             .iter()
@@ -191,28 +309,62 @@ impl BoardView<'_> {
     /// Resolve classes of copper actually touching a point on an addressed copper layer. No
     /// assignments means no geometry preparation. Unknown free space has board defaults only;
     /// through-via queries omit the layer and combine contacts across all copper layers.
+    /// Circular arcs contribute their exact swept contact; an invalid arc or stored teardrop
+    /// intents refuse rather than omitting copper.
     pub fn route_rules_at(self, at: crate::schematic::Point, layer: Option<Uuid>) -> Result<Option<Applied>, CommandError> {
-        self.require_linear_copper().map_err(CommandError::Unavailable)?;
-        if !crate::wire::valid_point(&at) {
+        self.route_rules_for_points(&[at], layer).map(|mut results| results.pop().flatten())
+    }
+
+    /// As [`Self::route_rules_at`] for a via with `span`, or through the whole board without one.
+    /// Copper on layers the via does not reach is ignored.
+    pub(crate) fn via_rules_at(self, at: crate::schematic::Point, span: Option<&super::via_span::ViaSpan>) -> Result<Option<Applied>, CommandError> {
+        let layers = span.map(super::via_span::ViaSpan::layers);
+        self.contact_rules(&[at], layers.as_deref()).map(|mut results| results.pop().flatten())
+    }
+
+    /// Resolve a group of contacts in input order using one geometry snapshot and rule resolver.
+    /// Invalid points and query errors reject the batch. A successful batch can include
+    /// unresolved preferences in an Applied result. Check each requested dimension separately.
+    pub fn route_rules_for_points(self, points: &[crate::schematic::Point], layer: Option<Uuid>) -> Result<Vec<Option<Applied>>, CommandError> {
+        self.contact_rules(points, layer.as_ref().map(std::slice::from_ref))
+    }
+
+    /// Resolve the classes of the copper at each point, on `layers` or on every copper layer.
+    fn contact_rules(self, points: &[crate::schematic::Point], layers: Option<&[Uuid]>) -> Result<Vec<Option<Applied>>, CommandError> {
+        if points.iter().any(|at| !crate::wire::valid_point(at)) {
             return Err(CommandError::InvalidParams("Route contact is out of range.".into()));
         }
-        if let Some(layer) = layer
-            && !self.layers().iter().any(|record| record.id == layer && record.purpose == super::setup::LayerPurpose::Copper)
-        {
-            return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
+        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        if let Some(layers) = layers {
+            let copper: BTreeSet<_> =
+                self.layers().into_iter().filter(|record| record.purpose == super::setup::LayerPurpose::Copper).map(|record| record.id).collect();
+            if layers.iter().any(|layer| !copper.contains(layer)) {
+                return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
+            }
         }
-        let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(None) };
-        let geometry = BoardGeometry::new(self);
-        let contact = super::geometry::Contour::capsule(at, at, 0.);
-        let members: Vec<_> = geometry
-            .items
+        let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(vec![None; points.len()]) };
+        let geometry = if self.arc_tracks().is_empty() {
+            BoardGeometry::new(self)
+        } else {
+            BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?
+        };
+        points
             .iter()
-            .filter(|item| layer.is_none_or(|layer| item.layers.contains(&layer)) && item.contour.gap(&contact) <= 0.)
-            .flat_map(|item| item.intended_nets.iter().copied())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        rules.resolve(self.project(), &members)
+            .map(|&at| {
+                let contact = super::geometry::Contour::capsule(at, at, 0.);
+                let members: Vec<_> = geometry
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        layers.is_none_or(|layers| item.layers.iter().any(|layer| layers.contains(layer))) && item.contour.gap(&contact) <= 0.
+                    })
+                    .flat_map(|item| item.intended_nets.iter().copied())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                rules.resolve(self.project(), &members)
+            })
+            .collect()
     }
 }
 
@@ -242,16 +394,30 @@ impl crate::Session {
 pub(crate) struct NetRules {
     baseline: rules::Effective,
     by_membership: BTreeMap<usize, BTreeSet<Uuid>>,
-    clearances: BTreeMap<usize, i64>,
+    clearances: BTreeMap<usize, (i64, Vec<Uuid>)>,
+    pairs: PairRules,
 }
+
+#[cfg(test)]
+thread_local! { pub(super) static VIA_TARGETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl NetRules {
     /// Unclassified snapshots skip graph/policy construction. Accepted physical membership
     /// remains authoritative while pending schematic changes retain their current class intent.
     pub(crate) fn new(view: BoardView<'_>, baseline: rules::Effective) -> Result<Option<Self>, CommandError> {
+        Self::with_via_assignments(view, baseline, view.vias().iter().filter_map(|via| via.net_assignment))
+    }
+
+    /// Prepare rules from the assigned vias already enumerated by a resumable caller.
+    pub(super) fn with_via_assignments(
+        view: BoardView<'_>,
+        baseline: rules::Effective,
+        assigned: impl Iterator<Item = NetAddress>,
+    ) -> Result<Option<Self>, CommandError> {
         let project = view.project();
         let terminals = project.classified_terminals()?;
-        if terminals.is_empty() && !view.vias().iter().any(|v| v.net_assignment.is_some()) {
+        let mut assigned = assigned.peekable();
+        if terminals.is_empty() && assigned.peek().is_none() {
             return Ok(None);
         }
         let accepted = project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
@@ -267,9 +433,15 @@ impl NetRules {
                 by_membership.entry(membership).or_default().insert(id);
             }
         }
-        let intent = project.board_intent_memberships();
-        for via in view.vias() {
-            if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) == "active")
+        // The caller can supply the first assignment before the board contains any vias.
+        // Resolve its synthetic membership exactly as the candidate geometry will.
+        let intent = if assigned.peek().is_some() { project.accepted_net_memberships() } else { Default::default() };
+        for address in assigned {
+            #[cfg(test)]
+            VIA_TARGETS.set(VIA_TARGETS.get() + 1);
+            // The projection contains only active identities with a resolved primary.
+            if address.project == project.id
+                && address.scope == project.net_scope()
                 && let Some(member) = intent.ids.get(&address.net)
             {
                 by_membership.entry(*member).or_default().insert(address.net);
@@ -278,18 +450,65 @@ impl NetRules {
         if by_membership.is_empty() {
             return Ok(None);
         }
-        let mut result = Self { baseline, by_membership, clearances: BTreeMap::new() };
+        let mut result = Self { baseline, by_membership, clearances: BTreeMap::new(), pairs: PairRules::new(project) };
         for (&member, ids) in &result.by_membership {
             let ids: Vec<_> = ids.iter().copied().collect();
             let policy = result.resolve_ids(project, &ids)?.ok_or_else(|| CommandError::InvalidParams("Missing net rule policy.".into()))?;
-            result.clearances.insert(member, policy.value(Property::ClearanceNm)?);
+            result.clearances.insert(member, (policy.clearance_nm()?, policy.resolution.classes));
+        }
+        // Unassigned classes cannot occur on a probe or obstacle in this projection.
+        if result.has_pairs() {
+            let active: BTreeSet<_> = result.clearances.values().flat_map(|entry| entry.1.iter().copied()).collect();
+            std::sync::Arc::make_mut(&mut result.pairs.0).retain(|(a, b), _| active.contains(a) && active.contains(b));
         }
         Ok(Some(result))
     }
 
+    pub(super) fn has_pairs(&self) -> bool {
+        !self.pairs.0.is_empty()
+    }
+
     /// Resolve only spacing for probe/overlay memberships without recomputing all dimensions.
     pub(crate) fn clearance(&self, members: &[usize]) -> i64 {
-        members.iter().filter_map(|member| self.clearances.get(member).copied()).fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
+        members
+            .iter()
+            .filter_map(|member| self.clearances.get(member).map(|entry| entry.0))
+            .fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
+    }
+
+    /// Bridge and pour obstacles inherit all classes, not only the strongest unary rule.
+    pub(super) fn classes(&self, members: &[usize]) -> Vec<Uuid> {
+        members.iter().filter_map(|member| self.clearances.get(member)).flat_map(|entry| entry.1.iter().copied()).collect()
+    }
+
+    pub(super) fn between(&self, left: &[usize], right: &[usize]) -> i64 {
+        let mut floor = self.clearance(left).max(self.clearance(right));
+        if self.has_pairs() {
+            for (_, a) in left.iter().filter_map(|member| self.clearances.get(member)) {
+                for (_, b) in right.iter().filter_map(|member| self.clearances.get(member)) {
+                    floor = self.pairs.between(a, b, floor);
+                }
+            }
+        }
+        floor
+    }
+
+    /// Conservative broad phase, including pairs stronger than either unary minimum.
+    pub(super) fn max_clearance(&self) -> i64 {
+        self.clearances.values().map(|entry| entry.0).fold(self.pairs.maximum(self.baseline.values.clearance_nm), i64::max)
+    }
+
+    /// Free at most `budget` captured memberships, returning the unused budget. A long-running
+    /// job calls this after its last query, so finishing it releases no whole table at once.
+    pub(super) fn release(&mut self, mut budget: usize) -> usize {
+        while budget > 0
+            && (self.by_membership.pop_first().is_some()
+                || self.clearances.pop_first().is_some()
+                || std::sync::Arc::get_mut(&mut self.pairs.0).is_some_and(|pairs| pairs.pop_first().is_some()))
+        {
+            budget -= 1;
+        }
+        budget
     }
 
     /// Class sources follow stable terminal membership, including unions on conflicting copper
@@ -326,7 +545,12 @@ impl NetRules {
 
     /// Snapshot object indices refer to deduplicated policies in the result, not saved net IDs.
     pub(super) fn capture(&self, view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Context, CommandError> {
-        self.capture_named(view.project(), geometry.items.iter().map(|item| (item.name.clone(), item)))
+        let mut context = self.capture_named(view.project(), geometry.items.iter().map(|item| (item.name.clone(), item)))?;
+        for index in (0..geometry.items.len()).filter(|&index| geometry.is_tie_bridge(index)) {
+            let members = geometry.spacing_memberships(index);
+            context.bridge_clearance.insert(index, (self.clearance(members), self.classes(members)));
+        }
+        Ok(context)
     }
 
     /// Overlay identities remain separate from source geometry while sharing the same canonical
@@ -336,7 +560,7 @@ impl NetRules {
         project: &Project,
         items: impl IntoIterator<Item = (String, &'a super::clearance::Object)>,
     ) -> Result<Context, CommandError> {
-        let mut context = Context::default();
+        let mut context = Context { pairs: self.pairs.clone(), ..Context::default() };
         let mut unique = BTreeMap::new();
         for (name, item) in items {
             let ids = self.ids(&item.intended_nets);

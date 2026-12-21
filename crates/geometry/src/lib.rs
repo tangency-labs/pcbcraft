@@ -19,6 +19,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// Whether this build includes the solid-body and STEP kernel.
+pub const HAS_STEP_KERNEL: bool = cfg!(any(not(target_arch = "wasm32"), feature = "wasm-kernel"));
+
 mod guard;
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
 mod kernel;
@@ -81,12 +84,18 @@ impl fmt::Display for ErrorCode {
 pub struct GeometryError {
     code: ErrorCode,
     message: String,
+    size_limit: bool,
 }
 
 impl GeometryError {
     /// An error with its code and a message that names the reason.
-    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), size_limit: false }
+    }
+
+    /// An error caused by exceeding an internal planar segment or comparison limit.
+    pub(crate) fn size_limit(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), size_limit: true }
     }
 
     /// The stable code clients branch on.
@@ -97,6 +106,11 @@ impl GeometryError {
     /// The human-readable explanation. Its wording may change between releases.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Whether the operation stopped because an internal size or work limit was reached.
+    pub fn is_size_limit(&self) -> bool {
+        self.size_limit
     }
 }
 
@@ -360,8 +374,21 @@ impl StepRead {
 /// [`ErrorCode::KernelUnavailable`] without a kernel;
 /// [`ErrorCode::KernelInternal`] if a reader panic unwinds.
 pub fn read_step(bytes: &[u8]) -> Result<StepRead> {
+    read_step_impl(bytes, false)
+}
+
+/// Read display geometry, allowing fitted edge trims within the STEP reader's tolerance.
+///
+/// # Errors
+/// As for [`read_step`]. Use that exact reader for further modelling and export.
+pub fn read_step_preview(bytes: &[u8]) -> Result<StepRead> {
+    read_step_impl(bytes, true)
+}
+
+/// Keep assembly placement and error handling identical for both readers.
+fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
     let text = std::str::from_utf8(bytes).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, format!("STEP text is not UTF-8: {e}")))?;
-    let read = kernel::read(text)?;
+    let read = kernel::read(text, preview)?;
     let bodies = read.bodies.into_iter().map(|(name, solid)| Body { name, solid }).collect();
     let placements = read
         .placements

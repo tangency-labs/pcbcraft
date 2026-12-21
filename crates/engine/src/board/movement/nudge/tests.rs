@@ -52,6 +52,63 @@ fn fixture() -> (Session, Uuid) {
     (s, front)
 }
 
+/// Different widths at a selected joint share an anchor when either end is
+/// held by a via or rail. Without an anchor both ends translate together.
+#[test]
+fn a_fixed_contact_anchors_all_selected_ends_at_the_same_joint() {
+    let (mut s, layer) = fixture();
+    let (start, joint, end) = (p(30_000_000, 30_000_000), p(35_000_000, 30_000_000), p(40_000_000, 30_000_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":150_000,"points":[start,joint]}));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":600_000,"points":[joint,end]}));
+    let tracks = view(&s).tracks();
+    let a = tracks.iter().find(|track| track.end == joint).unwrap().id;
+    let b = tracks.iter().find(|track| track.start == joint).unwrap().id;
+    let selected = BTreeSet::from([a, b]);
+    let offset = (0, -1_000_000);
+    let translated = |point: Point| p(point.x_nm, point.y_nm + offset.1);
+    let propose = |s: &Session| TrackDrag::capture(view(s), &selected, a).unwrap().at(offset).unwrap();
+    assert_eq!(propose(&s), [(a, translated(start), translated(joint)), (b, translated(joint), translated(end))]);
+
+    let via = p(joint.x_nm, joint.y_nm + 500_000);
+    edit(&mut s, ADD_VIA, json!({"at":via,"via_diameter_nm":600_000,"via_drill_nm":DEFAULT_VIA_DRILL_NM}));
+    let held = [(a, translated(start), joint), (b, joint, translated(end))];
+    assert_eq!(propose(&s), held);
+
+    edit(&mut s, "edit.undo", json!({}));
+    let rail_x = joint.x_nm + 500_000;
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":600_000,"points":[p(rail_x,27_000_000),p(rail_x,33_000_000)]}));
+    assert_eq!(propose(&s), held);
+
+    let back = copper_layers(&s)[1];
+    edit(&mut s, ADD_TRACKS, json!({"layer":back,"width_nm":150_000,"points":[start,joint]}));
+    let back_track = view(&s).tracks().iter().find(|track| track.layer == back).unwrap().id;
+    let ends = TrackDrag::capture(view(&s), &BTreeSet::from([a, b, back_track]), a).unwrap().at(offset).unwrap();
+    assert!(ends.contains(&(back_track, translated(start), translated(joint))));
+}
+
+/// An overflowing corner intersection or expected joint preserves the
+/// ordinary endpoints. An in-range offset still slides along the adjoining leg.
+#[test]
+fn slide_retains_endpoint_motion_when_a_corner_would_overflow() {
+    let (mut s, layer) = fixture();
+    let (joint, run, neighbor) = (p(30_000_000, -1_000_000), p(33_000_000, -1_000_000), p(30_000_000, 2_000_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[neighbor,joint,run]}));
+    let grabbed = view(&s).tracks().iter().find(|track| track.end == run).unwrap().id;
+    let drag = TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap();
+    assert_eq!(drag.corners.len(), 1);
+    assert_eq!(slide_joint(joint, run, neighbor, (0, i64::MIN)), None);
+    for offset in [(0, i64::MIN), (i64::MAX, -300_000)] {
+        assert_eq!(drag.slide(offset).unwrap(), drag.at(offset).unwrap());
+    }
+    let ends = drag.slide((200_000, -300_000)).unwrap();
+    assert_eq!(ends[0], (grabbed, p(joint.x_nm, joint.y_nm - 300_000), p(run.x_nm + 200_000, run.y_nm - 300_000)));
+    assert_eq!(ends[1].2, ends[0].1);
+
+    let group = view(&s).tracks().iter().map(|track| track.id).collect();
+    let drag = TrackDrag::capture(view(&s), &group, grabbed).unwrap();
+    assert!(drag.paths_at((0, i64::MIN), true, joint).is_err());
+}
+
 fn params(s: &Session, items: Value, dx: i64, dy: i64) -> Value {
     json!({"board":view(s).target.board,"items":items,"dx_nm":dx,"dy_nm":dy,"preserve_contacts":true,"expected_revision":s.revision()})
 }
@@ -63,6 +120,81 @@ fn refused(s: &mut Session, params: &Value) -> String {
     assert_eq!(s.revision(), revision);
     assert!(s.snapshot().is_some_and(|live| Arc::ptr_eq(&snapshot, &live)), "a refused move leaves the project untouched");
     error.to_string()
+}
+
+/// A contact-preserving group move of 4,096 selected and 4,096 stationary tracks, with one
+/// selected via holding a stationary track end: the plan's preview indexes the stationary
+/// tracks once for every pointer step, and the canvas preview captures its neighbours once
+/// and then answers each offset from them without an index query or a board scan.
+#[test]
+fn contact_previews_index_once_per_gesture() {
+    const SELECTED: usize = 4_096;
+    let (s, layer) = fixture();
+    let target = view(&s).target;
+    let mut project = s.snapshot().unwrap_or_else(|| panic!("missing fixture project"));
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let origin = |i: usize| p(30_000_000 + (i % 64) as i64 * 2_000_000, 30_000_000 + (i / 64) as i64 * 2_000_000);
+    let id = |i: usize| Uuid::from_u128(i as u128 + 1);
+    let track = |i, start, end| Track { id: id(i), locked: false, layer, width_nm: 100_000, start, end };
+    board.tracks.extend((0..SELECTED).map(|i| track(i, origin(i), p(origin(i).x_nm + 500_000, origin(i).y_nm))));
+    board.tracks.extend((0..SELECTED).map(|i| track(i + SELECTED, origin(i), p(origin(i).x_nm, origin(i).y_nm - 500_000))));
+    let via_at = p(origin(0).x_nm - 1_000_000, origin(0).y_nm - 500_000);
+    let via = crate::board::track::Via {
+        id: id(2 * SELECTED),
+        net_assignment: None,
+        locked: false,
+        stitch_group: None,
+        protection: None,
+        span: None,
+        at: via_at,
+        diameter_nm: DEFAULT_VIA_DIAMETER_NM,
+        drill_nm: DEFAULT_VIA_DRILL_NM,
+        test_points: Default::default(),
+    };
+    board.vias.push(via.clone());
+    let attached = track(2 * SELECTED + 1, via_at, p(via_at.x_nm - 500_000, via_at.y_nm));
+    board.tracks.push(attached.clone());
+    let tracks = board.tracks.clone();
+    let selected: BTreeSet<Uuid> = (0..SELECTED).map(id).chain([via.id]).collect();
+    let items = super::super::BoardSelection { tracks: (0..SELECTED).map(id).collect(), vias: BTreeSet::from([via.id]), ..Default::default() };
+    let plan = MovePlan::new(project.clone(), target, items.clone()).unwrap_or_else(|error| panic!("move plan: {error}"));
+    INDEX_WORK.set(Some(IndexWork::default()));
+    for step in 1..=8 {
+        plan.connected_at(p(0, step * 254_000)).unwrap_or_else(|error| panic!("preview {step}: {error}"));
+    }
+    let work = INDEX_WORK.replace(None).unwrap();
+    assert_eq!((work.builds, work.indexed), (1, SELECTED + 1), "one index for every pointer step");
+    assert_eq!(work.candidates, 8 * SELECTED, "each selected track meets one local neighbour");
+
+    INDEX_WORK.set(Some(IndexWork::default()));
+    let preview = ContactPreview::capture(&tracks, std::slice::from_ref(&via), &selected).unwrap().unwrap();
+    assert_eq!(
+        INDEX_WORK.replace(Some(IndexWork::default())),
+        Some(IndexWork { builds: 1, indexed: SELECTED + 1, queries: SELECTED, candidates: SELECTED })
+    );
+    for step in 1..=8 {
+        let offset = (0, step * 254_000);
+        let ends = preview.ends(offset);
+        assert_eq!(ends.len(), 2 * SELECTED + 1, "every leg, its follower and the via's track move");
+        assert_eq!(ends[&attached.id][0], p(via_at.x_nm, via_at.y_nm + offset.1), "the via's track end follows it");
+    }
+    assert_eq!(INDEX_WORK.replace(None), Some(IndexWork::default()), "offsets reuse the captured neighbours");
+
+    // The release commits the same move once; it succeeds at this scale and matches the preview.
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let offset = (0, 254_000);
+    let params =
+        json!({"board":target.board,"items":items,"dx_nm":offset.0,"dy_nm":offset.1,"preserve_contacts":true,"expected_revision":session.revision()});
+    let started = std::time::Instant::now();
+    session.apply(super::super::MOVE_ITEMS, &params).unwrap_or_else(|error| panic!("release: {error}"));
+    eprintln!("contact-preserving release of {} tracks: {:?}", tracks.len(), started.elapsed());
+    let ends = preview.ends(offset);
+    for track in &session.project().unwrap().board.tracks {
+        if let Some(drawn) = ends.get(&track.id) {
+            assert_eq!(*drawn, [track.start, track.end], "preview and commit agree for {}", track.id);
+        }
+    }
 }
 
 /// Exercise the real nudge reshape on 1,000 selected and 9,000 stationary tracks. Each selected
@@ -224,6 +356,81 @@ fn refusing_to_detach_fixed_pad_or_via_is_atomic() {
     assert!(message.contains("detach"), "{message}");
 }
 
+/// A contact-preserving move of tracks and vias only is prepared like other copper edits, so the
+/// canvas can validate it off the input path. The synchronous command, a drained prepared job
+/// and `apply` publish byte-identical documents with one undo entry each, and refuse a short
+/// with the same message, no revision and no history. Footprint or rigid moves stay synchronous.
+#[test]
+fn prepared_contact_move_matches_the_synchronous_command() {
+    use super::super::{MOVE_ITEMS, is_copper_contact_move};
+    use crate::board::track::preparation::can_prepare_copper_edit;
+    use crate::persistence::encode_documents;
+    let (mut s, _) = fixture();
+    let (a, b, layer) = {
+        let footprint = view(&s)
+            .footprints()
+            .find(|f| f.pads.len() == 2 && f.pads.iter().all(|pad| pad.net.is_some()) && f.pads[0].net != f.pads[1].net)
+            .unwrap_or_else(|| panic!("fixture footprint with two nets missing"));
+        let Some(crate::board::view::CopperLayers::Resolved { layers, .. }) = &footprint.pads[0].copper_layers else {
+            panic!("fixture pad unresolved")
+        };
+        (footprint.pads[0].center, footprint.pads[1].center, layers[0])
+    };
+    let down = |c: Point| p(c.x_nm, c.y_nm + 10_000_000);
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[a, down(a)]}));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[b, down(b)]}));
+    edit(&mut s, ADD_VIA, json!({"at":down(a),"via_diameter_nm":DEFAULT_VIA_DIAMETER_NM,"via_drill_nm":DEFAULT_VIA_DRILL_NM}));
+    let via = view(&s).vias()[0].id;
+    let footprint = view(&s).footprints().next().unwrap_or_else(|| panic!("fixture footprint missing")).id.clone();
+    let mv = params(&s, json!({"vias":[via]}), 0, 2_540_000);
+    assert!(is_copper_contact_move(MOVE_ITEMS, &mv) && can_prepare_copper_edit(MOVE_ITEMS, &mv));
+    let mut rigid = mv.clone();
+    rigid["preserve_contacts"] = json!(false);
+    let mixed = params(&s, json!({"vias":[via],"footprints":[footprint]}), 0, 2_540_000);
+    assert!(!can_prepare_copper_edit(MOVE_ITEMS, &rigid) && !can_prepare_copper_edit(MOVE_ITEMS, &mixed));
+
+    let base = s.snapshot().unwrap_or_else(|| panic!("missing project"));
+    let original = encode_documents(base.clone()).unwrap_or_else(|e| panic!("{e}"));
+    let gap = (down(b).x_nm - down(a).x_nm, down(b).y_nm - down(a).y_nm);
+    for (dx, dy) in [(0, 2_540_000), gap] {
+        let outcomes: Vec<_> = (0..3)
+            .map(|path| {
+                // Each path starts from the same snapshot and revision in its own session.
+                let mut s = Session::default();
+                s.open_snapshot(base.clone());
+                let (revision, undo) = (s.revision(), s.undo.len());
+                let mv = params(&s, json!({"vias":[via]}), dx, dy);
+                let result = match path {
+                    0 => s.move_board_items(&mv),
+                    1 => s.prepare_copper_edit(MOVE_ITEMS, &mv).and_then(|mut job| {
+                        while !job.step(64) {}
+                        let prepared = job.take_result()?.unwrap_or_else(|| panic!("no prepared move"));
+                        s.commit_copper_edit(prepared).map(|_| ())
+                    }),
+                    _ => s.apply(MOVE_ITEMS, &mv).map(|_| ()),
+                };
+                let documents = encode_documents(s.snapshot().unwrap_or_else(|| panic!("missing project"))).unwrap_or_else(|e| panic!("{e}"));
+                (result.map_err(|error| error.to_string()), s.revision() - revision, s.undo.len() - undo, documents)
+            })
+            .collect();
+        assert!(
+            outcomes.iter().all(|outcome| *outcome == outcomes[0]),
+            "paths disagree for ({dx}, {dy}): {:?}",
+            outcomes.iter().map(|o| (&o.0, o.1, o.2)).collect::<Vec<_>>()
+        );
+        let (result, revisions, undo, documents) = &outcomes[0];
+        if (dx, dy) == gap {
+            assert!(result.as_ref().is_err_and(|message| message.contains("connect nets")), "{result:?}");
+            assert_eq!((*revisions, *undo), (0, 0), "a refused move publishes nothing");
+            assert_eq!(*documents, original);
+        } else {
+            assert_eq!(*result, Ok(()));
+            assert_eq!((*revisions, *undo), (1, 1), "one move is one edit and one undo entry");
+            assert_ne!(*documents, original);
+        }
+    }
+}
+
 /// Each remaining refusal of the reshape leaves the project untouched. A junction asked to follow
 /// a pivoting leg and a moving via at once has no single answer; a selected leg's end held by
 /// the middle of an unselected rail cannot follow the via or pad that moves under it.
@@ -351,4 +558,256 @@ fn opposite_pivots_round_an_off_center_shared_point_the_same_way_in_both_directi
         let tie = if step > 0 { 1_588 } else { -1_588 };
         assert_eq!(ends(stub), (p(crossing.x_nm, crossing.y_nm + tie), far), "{step}");
     }
+}
+
+/// Encode the displayed source paths with the shared command's reshape parameters.
+fn reshape_rows(paths: &[Replacement]) -> Vec<Value> {
+    paths
+        .iter()
+        .map(|path| {
+            let [start, bends @ .., end] = path.points.as_slice() else { panic!("expected a source path") };
+            json!({"track":path.track,"start":start,"end":end,"bends":bends})
+        })
+        .collect()
+}
+
+/// A fixed via keeps its center while a swept diagonal meets the translated
+/// pickup and rejoins the original stationary continuation through an octilinear path.
+#[test]
+fn local_drag_keeps_the_pickup_with_one_fixed_end_and_two_neighbor_legs() {
+    let (mut s, layer) = fixture();
+    let (via, joint, far, remote) = (p(30_000_000, 30_000_000), p(36_000_000, 36_000_000), p(40_000_000, 36_000_000), p(44_000_000, 40_000_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[via,joint,far,remote]}));
+    edit(&mut s, ADD_VIA, json!({"at":via,"via_diameter_nm":DEFAULT_VIA_DIAMETER_NM,"via_drill_nm":DEFAULT_VIA_DRILL_NM}));
+    let board = view(&s);
+    let id = |start, end| board.tracks().iter().find(|t| [t.start, t.end] == [start, end]).expect("fixture track").id;
+    let (primary, follower, continuation) = (id(via, joint), id(joint, far), id(far, remote));
+    let drag = TrackDrag::capture(board, &BTreeSet::from([primary]), primary).unwrap();
+    let pick = p(32_000_000, 32_000_000);
+
+    for offset in [2_000_000, 5_000_000] {
+        let paths = drag.paths_at((0, offset), false, pick).unwrap();
+        let wanted = p(pick.x_nm, pick.y_nm + offset);
+        assert_eq!(paths.iter().map(|path| path.track).collect::<Vec<_>>(), [primary, follower]);
+        assert!(paths.iter().all(|path| path.track != continuation));
+        let [bend, follow] = paths.as_slice() else { panic!("expected two source paths") };
+        assert_eq!(bend.points.first(), Some(&via));
+        assert_eq!(bend.points.last(), follow.points.first());
+        assert_eq!(follow.points.last(), Some(&far));
+        assert!(bend.points.windows(2).any(|pair| {
+            pair[0].x_nm <= wanted.x_nm
+                && wanted.x_nm <= pair[1].x_nm
+                && wanted.x_nm - pair[0].x_nm == wanted.y_nm - pair[0].y_nm
+                && pair[1].x_nm - pair[0].x_nm == pair[1].y_nm - pair[0].y_nm
+        }));
+        assert!(paths.iter().flat_map(|path| path.points.windows(2)).all(|pair| Posture::Diagonal.allows(pair[0], pair[1])));
+    }
+
+    // In this direction both the anchored source and its follower need a return.
+    let paths = drag.paths_at((0, -5_000_000), false, pick).unwrap();
+    assert!(paths.iter().all(|path| path.points.len() > 2));
+    let rows = reshape_rows(&paths);
+    let via_id = board.vias()[0].id;
+    let revision = s.revision();
+    let original = s.snapshot().unwrap();
+    let bytes = crate::persistence::encode_documents(original.clone()).unwrap();
+    let mut job = s
+        .prepare_copper_edit(crate::RESHAPE_TRACKS, &json!({"board":board.target.board,"mode":"shove","tracks":rows,"expected_revision":revision}))
+        .unwrap();
+    for _ in 0..10_000 {
+        if job.step(256) {
+            break;
+        }
+    }
+    let prepared = job.take_result().unwrap_or_else(|e| panic!("shove refused {paths:?}: {e:?}")).expect("shove preparation finished");
+    assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    s.commit_copper_edit(prepared).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+
+    let board = view(&s);
+    assert_eq!(board.vias()[0].at, via);
+    let copper = board.copper().unwrap();
+    let island = copper.vias[&via_id];
+    for path in &paths {
+        for pair in path.points.windows(2) {
+            let leg = board.tracks().iter().find(|track| [track.start, track.end] == pair).expect("published each preview leg");
+            assert_eq!(copper.tracks[&leg.id], island);
+        }
+    }
+    let stationary = board.tracks().iter().find(|track| track.id == continuation).unwrap();
+    assert_eq!([stationary.start, stationary.end], [far, remote]);
+    assert_eq!(copper.tracks[&continuation], island);
+    edit(&mut s, "edit.undo", json!({}));
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Dragging past a short follower's far joint trades its shrinking leg for an
+/// elbow while the farther continuation stays fixed.
+#[test]
+fn local_drag_changes_corners_past_the_neighbor_joint() {
+    let (mut s, layer) = fixture();
+    let (far, joint, tail, remote) = (p(27_000_000, 30_000_000), p(30_000_000, 30_000_000), p(40_000_000, 40_000_000), p(23_000_000, 34_000_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[remote,far,joint,tail]}));
+    let board = view(&s);
+    let primary = board.tracks().iter().find(|t| t.start == joint && t.end == tail).unwrap().id;
+    let drag = TrackDrag::capture(board, &BTreeSet::from([primary]), primary).unwrap();
+    let pick = p(35_000_000, 35_000_000);
+
+    let near = drag.paths_at((0, 2_000_000), false, pick).unwrap();
+    assert_eq!(near[0].points[0], p(28_000_000, 30_000_000));
+    assert_eq!(near[1].points, [far, near[0].points[0]]);
+
+    let past = drag.paths_at((0, 4_000_000), false, pick).unwrap();
+    assert_eq!(past[0].points[0], p(30_000_000, 34_000_000));
+    assert_eq!(past[1].points.len(), 3);
+    assert_eq!(past[1].points.first(), Some(&far));
+    assert_eq!(past[1].points.last(), past[0].points.first());
+    assert!(past.iter().flat_map(|path| path.points.windows(2)).all(|pair| Posture::Diagonal.allows(pair[0], pair[1])));
+}
+
+/// Dragging a deliberately oblique source preserves its straight geometry.
+#[test]
+fn local_drag_keeps_an_intentional_any_angle_pickup() {
+    let (mut s, layer) = fixture();
+    let (a, b) = (p(30_000_000, 30_000_000), p(33_000_000, 36_000_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[a,b]}));
+    let board = view(&s);
+    let primary = board.tracks()[0].id;
+    let drag = TrackDrag::capture(board, &BTreeSet::from([primary]), primary).unwrap();
+    let paths = drag.paths_at((0, 2_000_000), false, a).unwrap();
+    assert_eq!(paths[0].points, [p(30_000_000, 32_000_000), p(33_000_000, 38_000_000)]);
+}
+
+/// A diagonal between a horizontal and an oblique leg keeps its pickup while
+/// the horizontal joint slides and the oblique remote bearing stays in place.
+#[test]
+fn local_drag_slides_with_a_mixed_angle_follower() {
+    let (mut s, layer) = fixture();
+    let (left, a, b, right) = (p(24_000_000, 30_000_000), p(30_000_000, 30_000_000), p(36_000_000, 36_000_000), p(33_000_000, 42_000_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[left,a,b,right]}));
+    let board = view(&s);
+    let id = |start, end| board.tracks().iter().find(|t| [t.start, t.end] == [start, end]).unwrap().id;
+    let primary = id(a, b);
+    let drag = TrackDrag::capture(board, &BTreeSet::from([primary]), primary).unwrap();
+    let pick = p(33_000_000, 33_000_000);
+    let paths_at = |dy| drag.paths_at((0, dy), false, pick).unwrap();
+    let forward = paths_at(2_000_000);
+    assert!(paths_at(0).is_empty(), "returning to pickup needs no edit");
+    assert_eq!(paths_at(2_000_000), forward, "preview uses the same captured geometry");
+    for (dy, paths) in [(2_000_000, forward.clone()), (-2_000_000, paths_at(-2_000_000))] {
+        let [start, end] = paths[0].points.as_slice() else { panic!("expected the sliding diagonal span") };
+        assert_eq!(*start, p(a.x_nm - dy, a.y_nm));
+        let wanted = p(pick.x_nm, pick.y_nm + dy);
+        assert!((start.x_nm..=end.x_nm).contains(&wanted.x_nm) && on_drag_line(*start, *end, wanted));
+        let horizontal = paths.iter().find(|path| path.track == id(left, a)).unwrap();
+        assert_eq!(horizontal.points, [left, *start]);
+        let oblique = paths.iter().find(|path| path.track == id(b, right)).unwrap();
+        assert_eq!(oblique.points.first(), Some(end));
+        assert_eq!(oblique.points.last(), Some(&right));
+        let bearing = oblique.points[oblique.points.len() - 2];
+        assert_ne!(bearing, right);
+        assert!(on_drag_line(b, right, bearing));
+        assert!(!Posture::Diagonal.allows(bearing, right));
+    }
+
+    let integral = paths_at(3_000_000);
+    let oblique = integral.iter().find(|path| path.track == id(b, right)).unwrap();
+    assert_eq!(oblique.points, [p(35_000_000, 38_000_000), right]);
+
+    let target = board.target.board;
+    let revision = s.revision();
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    edit(&mut s, crate::RESHAPE_TRACKS, json!({"board":target,"mode":"shove","tracks":reshape_rows(&forward)}));
+    assert_eq!(s.revision(), revision + 1);
+    let board = view(&s);
+    let copper = board.copper().unwrap();
+    let island = copper.tracks[&primary];
+    for pair in forward.iter().flat_map(|path| path.points.windows(2)) {
+        let leg = board.tracks().iter().find(|track| [track.start, track.end] == pair).expect("published each mixed-angle preview leg");
+        assert_eq!(copper.tracks[&leg.id], island);
+    }
+    edit(&mut s, "edit.undo", json!({}));
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A compound selection translates as a group while its single unselected
+/// octilinear follower adds a return to the fixed far end.
+#[test]
+fn local_drag_keeps_a_compound_selection_and_reroutes_its_boundary() {
+    let (mut s, layer) = fixture();
+    let (far, a, b, c) = (p(27_000_000, 30_000_000), p(30_000_000, 30_000_000), p(35_000_000, 30_000_000), p(40_000_000, 35_000_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":100_000,"points":[far,a,b,c]}));
+    let board = view(&s);
+    let id = |start, end| board.tracks().iter().find(|t| [t.start, t.end] == [start, end]).unwrap().id;
+    let (primary, other, follower) = (id(a, b), id(b, c), id(far, a));
+    let geometry = TrackDrag::capture(board, &BTreeSet::from([primary, other]), primary).unwrap();
+    let paths = geometry.paths_at((0, 2_000_000), false, p(32_000_000, 30_000_000)).unwrap();
+    assert_eq!(paths.iter().map(|row| row.track).collect::<Vec<_>>(), [primary, other, follower]);
+    assert_eq!(paths[0].points, [p(30_000_000, 32_000_000), p(35_000_000, 32_000_000)]);
+    assert_eq!(paths[1].points, [paths[0].points[1], p(40_000_000, 37_000_000)]);
+    assert_eq!(paths[2].points.len(), 3);
+    assert_eq!(paths[2].points.first(), Some(&far));
+    assert_eq!(paths[2].points.last(), paths[0].points.first());
+    assert!(paths[2].points.windows(2).all(|pair| Posture::Diagonal.allows(pair[0], pair[1])));
+}
+
+/// A horizontal drag beside a fixed obstacle must not preserve a temporary
+/// return shoulder when the attained lane joins the original fixed via directly.
+#[test]
+fn local_drag_shove_trims_a_fixed_via_return_dip() {
+    use crate::board::track::preparation::ShoveCursor;
+
+    let (mut s, layer) = fixture();
+    let (via, left, right, terminal) = (p(30_000_000, 30_000_000), p(30_109_708, 30_109_708), p(32_962_037, 30_109_708), p(33_792_037, 30_939_708));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[via,left,right,terminal]}));
+    for at in [via, terminal] {
+        edit(&mut s, ADD_VIA, json!({"at":at,"via_diameter_nm":800_000,"via_drill_nm":400_000}));
+    }
+    let (rail_from, rail_to) = (p(30_825_000, 30_680_000), p(32_500_000, 30_680_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[rail_from,rail_to]}));
+    let board = view(&s);
+    let id = |start, end| board.tracks().iter().find(|t| [t.start, t.end] == [start, end]).unwrap().id;
+    let (primary, rail, target) = (id(left, right), id(rail_from, rail_to), board.target);
+    edit(&mut s, SET_COPPER_LOCKED, json!({"board":target.board,"tracks":[rail],"locked":true}));
+
+    let board = view(&s);
+    let geometry = Arc::new(TrackDrag::capture(board, &BTreeSet::from([primary]), primary).unwrap());
+    let pickup = p(31_650_000, left.y_nm);
+    let offset = (0, 220_000);
+    let paths = geometry.paths_at(offset, false, pickup).unwrap();
+    let shoulder = p(left.x_nm + 220_000, left.y_nm + 220_000);
+    assert!(paths[0].points.contains(&shoulder));
+    let revision = s.revision();
+    let bytes = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let context = s.copper_preparation(target).unwrap();
+    let cursor = ShoveCursor { geometry, pickup, slide: false, target: offset, previous_clear: (0, 0), pixel_nm: 10_000 };
+    let params = json!({"board":target.board,"mode":"shove","tracks":reshape_rows(&paths),"expected_revision":revision});
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    for _ in 0..10_000 {
+        if job.step(256) {
+            break;
+        }
+    }
+    let prepared = job.take_result().expect("interactive Shove should reach the stitched lane").expect("Shove preparation finished");
+    assert!(prepared.shove_landing().is_none(), "the requested offset should pass without cursor retreat");
+    let reshaped = prepared.drag_replacements().iter().find(|path| path.track == primary).expect("prepared primary return");
+    assert!(!reshaped.points.contains(&shoulder), "the preview should omit the return dip");
+    assert_eq!(s.revision(), revision);
+    s.commit_copper_edit(prepared).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+
+    let board = view(&s);
+    let copper = board.copper().unwrap();
+    let island = copper.tracks[&primary];
+    for at in [via, terminal] {
+        let contact = board.vias().iter().find(|via| via.at == at).expect("fixed via");
+        assert_eq!(copper.vias[&contact.id], island);
+    }
+    assert_eq!(board.tracks().iter().find(|track| track.id == rail).map(|track| [track.start, track.end]), Some([rail_from, rail_to]));
+    assert!(!board.tracks().iter().any(|track| [track.start, track.end].contains(&shoulder)), "the blocked-via return's shoulder should be gone");
+    let query = s.clearance_query_with_rules(target, &json!({})).unwrap();
+    assert!(!query.exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    edit(&mut s, "edit.undo", json!({}));
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }

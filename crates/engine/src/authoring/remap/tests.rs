@@ -163,7 +163,7 @@ fn add_ballast(project: &mut crate::Session, sheet: crate::SheetTarget, target: 
         let clipboard = project
             .execute(crate::clipboard::COPY, &json!({"sheet":sheet.id(),"expected_revision":project.revision(),"items":{"symbols":ids,"wires":[]}}))
             .unwrap();
-        edit(project, crate::clipboard::PASTE, json!({"sheet":sheet.id(),"text":clipboard["clipboard"],"x_nm":0,"y_nm":0}));
+        edit(project, crate::clipboard::PASTE, json!({"sheet":sheet.id(),"text":clipboard["clipboard"],"x_nm":0,"y_nm":0,"connect_pins":false}));
         assert_eq!(project.project().unwrap().for_sheet(sheet).unwrap().symbols().len(), count + ids.len());
     }
 }
@@ -179,6 +179,7 @@ fn graph_marker_fixture(project: &Project, target: crate::SheetTarget, at: crate
                 id: 20_000 + index as u64,
                 name: format!("BALLAST-{index}"),
                 style: crate::net_labels::Style::Local,
+                shape: None,
                 at,
                 rotation: 0,
                 text: None,
@@ -256,6 +257,7 @@ fn graph_route_fixture(project: &Project, target: crate::SheetTarget, count: i64
             ordinal: start + 2,
             endpoints: [WireEndpoint::Junction(start), WireEndpoint::Junction(start + 1)],
             bends: Some((1..=64).map(point).collect()),
+            locked: false,
         });
     }
     snapshot
@@ -627,7 +629,7 @@ fn pin_remap_review_budget_bounds_expanded_rows_before_work() {
         let symbols: Vec<_> = project.project().unwrap().symbols().iter().take(added).map(|symbol| symbol.id()).collect();
         let copied =
             project.execute(crate::clipboard::COPY, &json!({"items":{"symbols":symbols,"wires":[]},"expected_revision":project.revision()})).unwrap();
-        edit(&mut project, crate::clipboard::PASTE, json!({"text":copied["clipboard"],"x_nm":0,"y_nm":0}));
+        edit(&mut project, crate::clipboard::PASTE, json!({"text":copied["clipboard"],"x_nm":0,"y_nm":0,"connect_pins":false}));
         assert_eq!(project.project().unwrap().components().count(), count + added);
     }
     let before = project.snapshot().unwrap();
@@ -790,4 +792,29 @@ fn pin_remap_never_guesses_a_different_revision() {
         assert_eq!(report["instances"][0]["pins"][0]["status"], "different_revision");
         assert_eq!(report["instances"][0]["pins"][0]["current_nets"], json!([]));
     }
+}
+
+/// Model roles follow the original logical pins through swaps and fresh numbers.
+#[test]
+fn pin_remap_updates_simulation_terminal_order() {
+    let definition = crate::library::parse_symbol(include_str!("../../../../../libraries/simulation/symbols/npn.json")).unwrap();
+    let mut item = Item::from_symbol(&definition).unwrap();
+    let pins = item
+        .objects
+        .iter()
+        .filter_map(|(object, primitive)| {
+            let Primitive::Pin { number, .. } = primitive else { return None };
+            let next = match number.as_str() {
+                "C" => "E",
+                "B" => "BIAS",
+                "E" => "C",
+                _ => return None,
+            };
+            Some(PinRemap { unit: item.unit.clone(), object: *object, number: next.into() })
+        })
+        .collect();
+    let mut editor = Session::new(item.clone(), true).unwrap();
+    editor.execute(0, Action::RemapPins { pins }).unwrap();
+    item = editor.snapshot().as_ref().clone();
+    assert_eq!(item.simulation.unwrap().terminals, ["E", "BIAS", "C"]);
 }

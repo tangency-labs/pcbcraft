@@ -70,13 +70,22 @@ pub(super) enum Item {
     },
     Tool {
         id: String,
-        title: String,
+        title: ToolTitle,
         status: Option<ToolStatus>,
         input: Option<Value>,
         output: Option<String>,
     },
     Plan(Vec<(String, String)>),
+    /// A confirmed local edit, distinct from messages supplied by the agent.
+    Edit(String),
     Notice(String),
+}
+
+/// Keep the original title and identify calls whose name comes from PCBcraft's tool catalog.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ToolTitle {
+    pub(super) raw: String,
+    pub(super) pcbcraft: Option<String>,
 }
 
 /// A question waiting for the person: the agent's own permission request, or a tool call the
@@ -101,9 +110,19 @@ impl std::fmt::Debug for Approval {
 pub(crate) enum Source {
     /// The agent asked before running something of its own; answered with one of its options.
     Agent { key: u64, options: Vec<PermissionOption> },
-    /// A request from the chat's endpoint, held until allowed or denied. `command` names it for
-    /// "always allow".
-    Tool { request: Request, command: String },
+    /// A request from the chat's endpoint, held until allowed or denied. `command` names the
+    /// command in notices and denials; `scope` is the key remembered for "always allow".
+    Tool { request: Request, command: String, scope: String },
+}
+
+/// Remembered approval scope for `part_groups.remove` when it rebinds memberships to another
+/// group, kept apart from plain removal so an older "Always allow" for `part_groups.remove`
+/// cannot silently authorize a bulk membership rewrite.
+pub(crate) const PART_GROUP_REBIND_APPROVAL: &str = "part_groups.remove#rebind";
+
+/// The remembered-approval key for an `engine.execute` command and its `params`.
+pub(crate) fn approval_scope<'a>(command: &'a str, params: &Value) -> &'a str {
+    if pcbcraft_engine::part_groups::is_rebind(command, params) { PART_GROUP_REBIND_APPROVAL } else { command }
 }
 
 /// The person's answer to an approval.
@@ -125,17 +144,18 @@ pub(crate) enum Verdict {
 
 /// Decide whether a live request from the chat runs at once or waits for the person. Reading
 /// always runs. Under Ask every command waits; under Edits project and view commands run while
-/// saving, replacing the project and closing windows wait; All runs everything. A command the
+/// saving, replacing the project and closing windows wait; All runs everything. A scope the
 /// person always allowed for this agent runs too, as does a headless-only command, which the
 /// editor refuses at once rather than after asking. The editor's own refusals still apply after.
-pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl Fn(&str) -> bool) -> Verdict {
+pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, params: &Value, always: impl Fn(&str) -> bool) -> Verdict {
     let Some(command) = command.filter(|_| method == "engine.execute") else {
         return Verdict::Run;
     };
-    if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.cancel") {
+    if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.screenshot" | "ui.cancel") {
         return Verdict::Run;
     }
-    if always(command) || pcbcraft_engine::headless_only(command) {
+    let scope = approval_scope(command, params);
+    if always(scope) || pcbcraft_engine::headless_only(command) {
         return Verdict::Run;
     }
     match mode {
@@ -212,6 +232,12 @@ impl Chat {
     /// or a model endpoint that PCBCraft talks to itself with its stored key. The bridge needs
     /// `pcbcraft-cli` beside the app; without it the agent can talk but not reach the project.
     pub(super) fn connect(&mut self, ctx: &egui::Context, entry: Entry) {
+        // A failed key lookup or working-directory setup can leave the report
+        // open without ever starting an endpoint or attaching a backend.
+        if let Err(error) = crate::diagnostics::revoke_pending_clear() {
+            self.state = State::Failed(error.to_string());
+            return;
+        }
         self.disconnect();
         let key = match (entry.kind.is_api() && entry.key).then(|| super::host::endpoint_key(&entry.id, &entry.base_url)) {
             None => None,
@@ -232,7 +258,14 @@ impl Chat {
                 return;
             }
         };
-        let control = LiveControl::start_with_wait(ctx, Duration::from_secs(acp::ENDPOINT_WAIT_S)).ok();
+        let control = match LiveControl::start_with_wait(ctx, Duration::from_secs(acp::ENDPOINT_WAIT_S)) {
+            // Even chat without project access must stay offline during deletion.
+            Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+                self.state = State::Failed(error.to_string());
+                return;
+            }
+            result => result.ok(),
+        };
         let token = control.as_ref().map(|control| (control.port(), write_token_file(control.port(), control.secret())));
         // A fresh random part per connection, so no other MCP server can share the bridge's name.
         let name = craft_control::loopback::Token::generate().ok().and_then(|nonce| nonce.secret().get(..12).map(acp::bridge_name));
@@ -351,7 +384,7 @@ impl Chat {
     /// Clear the conversation; a connected agent starts a fresh session.
     pub(super) fn new_conversation(&mut self) {
         self.items.clear();
-        self.close_turn();
+        self.close_turn("A new chat started.");
         self.deny_all("A new chat started.");
         if let Some(backend) = self.backend.as_mut() {
             backend.new_session();
@@ -376,7 +409,7 @@ impl Chat {
     /// Stop the message being answered. Held tool calls are denied with it, and calls still on
     /// their way are refused when they arrive (see [`Self::turn_open`]).
     pub(super) fn stop(&mut self) {
-        self.close_turn();
+        self.close_turn("Stopped.");
         if let Some(backend) = self.backend.as_mut() {
             backend.cancel();
         }
@@ -413,11 +446,21 @@ impl Chat {
         self.control.as_ref().map(|control| control.automation_owner(true, generation))
     }
 
-    /// End the turn and revoke every request that arrived in it, wherever it is on its way.
-    fn close_turn(&mut self) {
+    /// End the turn and revoke queued or held tool requests. Agent-owned permission questions
+    /// are separate; explicit Stop and New Chat still dismiss those through `deny_all`.
+    fn close_turn(&mut self, reason: &str) {
         self.turn_open = false;
         if let Some(control) = &self.control {
             control.next_generation();
+        }
+        let mut pending = std::mem::take(&mut self.approvals);
+        for approval in pending.drain(..) {
+            match approval.source {
+                Source::Tool { request, .. } => {
+                    request.answer(Err(pcbcraft_mcp::Failure::new(pcbcraft_engine::error_codes::ErrorCode::Cancelled, reason)));
+                }
+                Source::Agent { .. } => self.approvals.push(approval),
+            }
         }
     }
 
@@ -470,10 +513,11 @@ impl Chat {
     }
 
     /// Hold a request until the person answers. `title` and `detail` describe it.
-    pub(super) fn hold(&mut self, request: Request, command: String, detail: String) {
+    pub(super) fn hold(&mut self, request: Request, command: String, scope: String, detail: String) {
         let id = self.next_id();
         let since = Instant::now();
-        self.approvals.push(Approval { id, title: format!("Allow `{command}`?"), detail, source: Source::Tool { request, command }, since });
+        let title = if scope == PART_GROUP_REBIND_APPROVAL { format!("Allow `{command}` (rebind members)?") } else { format!("Allow `{command}`?") };
+        self.approvals.push(Approval { id, title, detail, source: Source::Tool { request, command, scope }, since });
     }
 
     /// Take the approval answered with `id`, for the editor to act on.
@@ -503,7 +547,7 @@ impl Chat {
             .map(|approval| approval.id)
             .collect();
         for id in overdue {
-            if let Some(Approval { source: Source::Tool { request, command }, .. }) = self.take_approval(id) {
+            if let Some(Approval { source: Source::Tool { request, command, .. }, .. }) = self.take_approval(id) {
                 let minutes = APPROVAL_WAIT.as_secs() / 60;
                 request.answer(Err(pcbcraft_mcp::Failure::new(
                     pcbcraft_engine::error_codes::ErrorCode::Cancelled,
@@ -552,7 +596,9 @@ impl Chat {
                 self.state = State::Ready;
             }
             Event::Text { thought, text } => self.stream(thought, &text),
-            Event::Tool { id, title, kind: _, status, input, output } => self.tool(id, title, status, input, output),
+            Event::Tool { id, title, kind, status, input, output } => {
+                self.tool(id, title, kind.as_deref(), status, input, output);
+            }
             Event::Plan(entries) => match self.items.last_mut() {
                 Some(Item::Plan(plan)) => *plan = entries,
                 _ => self.push(Item::Plan(entries)),
@@ -569,7 +615,7 @@ impl Chat {
                 }
             }
             Event::AuthRequired { methods } => {
-                self.close_turn();
+                self.close_turn("The chat needs sign-in.");
                 self.state = State::SignIn(methods);
             }
             Event::AuthStatus(status) => self.push(Item::Notice(status)),
@@ -593,7 +639,7 @@ impl Chat {
                 if !reason.is_empty() && reason != "end_turn" {
                     self.push(Item::Notice(format!("Stopped: {reason}")));
                 }
-                self.close_turn();
+                self.close_turn("The chat turn ended.");
                 if self.state == State::Running {
                     self.state = State::Ready;
                 }
@@ -631,8 +677,28 @@ impl Chat {
         self.push(Item::Agent { thought, text: part.to_owned(), parsed: Default::default(), cut });
     }
 
-    /// Record a new tool call or update one already shown.
-    fn tool(&mut self, id: String, title: Option<String>, status: Option<ToolStatus>, input: Option<Value>, output: Option<String>) {
+    /// Record or update a tool call, keeping the original title and its origin for display.
+    fn tool(
+        &mut self,
+        id: String,
+        title: Option<String>,
+        kind: Option<&str>,
+        status: Option<ToolStatus>,
+        input: Option<Value>,
+        output: Option<String>,
+    ) {
+        let title = title.map(|raw| {
+            let pcbcraft = if self.agent.as_ref().is_some_and(|entry| entry.kind.protocol().is_some()) {
+                Some(raw.clone())
+            } else {
+                self.bridge_name
+                    .as_deref()
+                    .filter(|server| acp::is_bridge_tool(&raw, kind, server))
+                    .and_then(|server| raw.strip_prefix("mcp__")?.strip_prefix(server)?.strip_prefix("__"))
+                    .map(str::to_owned)
+            };
+            ToolTitle { raw, pcbcraft }
+        });
         let existing = self.items.iter_mut().rev().find_map(|item| match item {
             Item::Tool { id: current, title, status, input, output } if *current == id => Some((title, status, input, output)),
             _ => None,
@@ -654,7 +720,8 @@ impl Chat {
             }
             None => {
                 let output = output.map(|output| capped(&output, MAX_TEXT).0.to_owned());
-                self.push(Item::Tool { title: title.unwrap_or_else(|| id.clone()), id, status, input, output });
+                let title = title.unwrap_or_else(|| ToolTitle { raw: id.clone(), pcbcraft: None });
+                self.push(Item::Tool { title, id, status, input, output });
             }
         }
     }
@@ -662,7 +729,7 @@ impl Chat {
     /// Add an item, dropping the oldest beyond the limit.
     pub(super) fn push(&mut self, mut item: Item) {
         // Notices carry agent and endpoint messages; they are bounded like replies.
-        if let Item::Notice(text) | Item::User(text) = &mut item {
+        if let Item::Notice(text) | Item::Edit(text) | Item::User(text) = &mut item {
             let (part, short) = capped(text, MAX_TEXT);
             if short {
                 *text = format!("{part}…");
@@ -696,11 +763,11 @@ impl Chat {
 /// reads it with `--token-file`, so the credential never goes in the agent's session, arguments
 /// or environment. Only the user may read it: on Unix the folder is `0700` and the file `0600`;
 /// on Windows the file's inherited permissions are replaced by one entry for the user
-/// ([`restrict_to_user`]) while it is still empty, since the temporary folder may be shared.
+/// ([`crate::live_control::restrict_to_user`]) while it is still empty, since the temporary folder may be shared.
 /// Dropping the folder removes both.
 fn write_token_file(port: u16, secret: &str) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf)> {
     #[cfg(windows)]
-    let restrict = restrict_to_user;
+    let restrict = crate::live_control::restrict_to_user;
     #[cfg(not(windows))]
     let restrict = |_: &std::path::Path| Ok(());
     write_token_file_with(port, secret, restrict)
@@ -734,47 +801,6 @@ fn write_token_file_with(
     file.write_all(b"\n")?;
     file.sync_all()?;
     Ok((dir, path))
-}
-
-/// How long `icacls` may take. It finishes at once, but on some computers security software
-/// leaves the new process suspended, and waiting without a limit would freeze the window.
-#[cfg(windows)]
-const ICACLS_LIMIT: Duration = Duration::from_secs(5);
-
-/// Windows: drop the file's inherited entries and grant only the current user full access, with
-/// the system's own `icacls` (by full path, so nothing on PATH stands in for it). As SolidCraft's
-/// token file does, but failing closed: an `icacls` that fails or doesn't finish in time leaves
-/// no token, since nothing is known about who else may read the temporary folder.
-#[cfg(windows)]
-fn restrict_to_user(path: &std::path::Path) -> std::io::Result<()> {
-    use std::{io::Error, os::windows::process::CommandExt};
-    let user = std::env::var("USERNAME").map_err(|_| Error::other("USERNAME is not set"))?;
-    let who = match std::env::var("USERDOMAIN").ok().filter(|domain| !domain.is_empty()) {
-        Some(domain) => format!("{domain}\\{user}"),
-        None => user,
-    };
-    let system = std::env::var_os("SystemRoot").ok_or_else(|| Error::other("SystemRoot is not set"))?;
-    let icacls = std::path::Path::new(&system).join("System32").join("icacls.exe");
-    let mut child = std::process::Command::new(icacls)
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &format!("{who}:F")])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000)
-        .spawn()?;
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait()? {
-            Some(status) if status.success() => return Ok(()),
-            Some(_) => return Err(Error::other(format!("icacls could not restrict {}", path.display()))),
-            None if start.elapsed() >= ICACLS_LIMIT => {
-                let _ = child.kill();
-                return Err(Error::new(std::io::ErrorKind::TimedOut, "icacls did not finish in time"));
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
 }
 
 /// Remove the agent's working folder `dir` and anything the agent left in it. The agent and the
@@ -827,6 +853,40 @@ fn cli_path() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    /// Retain the current bridge identity and leave unrelated ACP titles alone even after disconnect.
+    #[test]
+    fn tool_titles_only_identify_calls_from_this_bridge() {
+        let server = acp::bridge_name("0123456789ab");
+        let own = format!("mcp__{server}__execute");
+        let other = format!("mcp__{}__execute", acp::bridge_name("abcdef012345"));
+        let mut chat = Chat::default();
+        chat.bridge_name = Some(server);
+        for (index, (title, expected)) in [("execute", None), (&other, None), (&own, Some("execute"))].into_iter().enumerate() {
+            chat.tool(index.to_string(), Some(title.to_owned()), Some("other"), None, None, None);
+            assert!(matches!(
+                chat.items.last(),
+                Some(Item::Tool { title: actual, .. }) if actual.raw == title && actual.pcbcraft.as_deref() == expected
+            ));
+        }
+        chat.disconnect();
+        assert!(matches!(chat.items.last(), Some(Item::Tool { title, .. }) if title.pcbcraft.as_deref() == Some("execute")));
+    }
+
+    /// A normal turn end clears held tool requests without dismissing the agent's own questions.
+    #[test]
+    fn ended_turn_releases_held_tool_requests() {
+        let mut chat = Chat::default();
+        chat.turn_open = true;
+        let (request, reply) = crate::live_control::Request::local(serde_json::Value::Null, Instant::now() + APPROVAL_WAIT, 0);
+        chat.hold(request, pcbcraft_engine::SET_BOARD_SETUP.into(), pcbcraft_engine::SET_BOARD_SETUP.into(), String::new());
+        chat.event(Event::TurnEnded { reason: "end_turn".into() }, Mode::Ask, true);
+        assert!(!chat.turn_open());
+        assert!(chat.approvals.is_empty());
+        let answer = reply.try_recv().unwrap();
+        assert_eq!(answer["code"], "cancelled");
+        assert_eq!(answer["error"], "The chat turn ended.");
+    }
+
     /// Windows: open `path` so nobody can delete it, as a process running in the folder holds it.
     #[cfg(windows)]
     fn hold_open(path: &std::path::Path) -> Option<std::fs::File> {
@@ -875,10 +935,11 @@ mod tests {
     #[test]
     fn the_gate_follows_the_permission_mode() {
         let never = |_: &str| false;
+        let empty = Value::Null;
         for method in ["project.inspect", "editor.inspect", "engine.commands", "project.cross_probe"] {
-            assert_eq!(gate(Mode::Ask, method, None, never), Verdict::Run, "{method}");
+            assert_eq!(gate(Mode::Ask, method, None, &empty, never), Verdict::Run, "{method}");
         }
-        let run = |mode, command| gate(mode, "engine.execute", Some(command), never);
+        let run = |mode, command| gate(mode, "engine.execute", Some(command), &empty, never);
         for command in ["schematic.delete_wire", "edit.undo", "view.split", "app.set_preferences", "project.rename"] {
             assert_eq!(run(Mode::Edits, command), Verdict::Run, "{command}");
             assert_eq!(run(Mode::Ask, command), Verdict::Ask, "{command}");
@@ -899,13 +960,61 @@ mod tests {
             assert_eq!(run(Mode::Edits, command), Verdict::Ask, "{command}");
             assert_eq!(run(Mode::All, command), Verdict::Run, "{command}");
         }
-        assert_eq!(gate(Mode::Ask, "engine.execute", Some("file.save"), |command| command == "file.save"), Verdict::Run);
-        for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.window", "ui.cancel"] {
+        assert_eq!(gate(Mode::Ask, "engine.execute", Some("file.save"), &empty, |scope| scope == "file.save"), Verdict::Run);
+        for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.window", "ui.screenshot", "ui.cancel"] {
             assert_eq!(run(Mode::Ask, command), Verdict::Run);
         }
         // The editor refuses a headless-only command at once; asking first would be for nothing.
         for mode in [Mode::Ask, Mode::Edits] {
             assert_eq!(run(mode, pcbcraft_engine::kicad_import::IMPORT), Verdict::Run);
+        }
+    }
+
+    /// A remembered plain `part_groups.remove` grant does not authorize a bulk membership rebind
+    /// under Ask, and a remembered rebind grant does not authorize plain removal.
+    #[test]
+    fn part_group_rebind_has_its_own_approval_scope() {
+        use pcbcraft_engine::part_groups::REMOVE;
+        use serde_json::json;
+
+        let plain = json!({"group": "00000000-0000-4000-8000-000000000001", "expected_revision": 1});
+        let preview = json!({"group": "00000000-0000-4000-8000-000000000001", "dry_run": true, "expected_revision": 1});
+        let preview_rebind = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "dry_run": true,
+            "expected_revision": 1,
+        });
+        let rebind = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "expected_revision": 1,
+        });
+        let rebind_dry_false = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "dry_run": false,
+            "expected_revision": 1,
+        });
+        let rebind_null = json!({"group": "00000000-0000-4000-8000-000000000001", "rebind": null, "expected_revision": 1});
+        let rebind_bad_dry = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "dry_run": "true",
+            "expected_revision": 1,
+        });
+
+        for params in [&plain, &preview, &preview_rebind] {
+            assert_eq!(approval_scope(REMOVE, params), REMOVE);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == REMOVE), Verdict::Run);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == PART_GROUP_REBIND_APPROVAL), Verdict::Ask);
+        }
+        for params in [&rebind, &rebind_dry_false, &rebind_null, &rebind_bad_dry] {
+            assert_eq!(approval_scope(REMOVE, params), PART_GROUP_REBIND_APPROVAL);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == REMOVE), Verdict::Ask);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == PART_GROUP_REBIND_APPROVAL), Verdict::Run);
+            assert_eq!(gate(Mode::Edits, "engine.execute", Some(REMOVE), params, |_| false), Verdict::Run);
+            assert_eq!(gate(Mode::All, "engine.execute", Some(REMOVE), params, |_| false), Verdict::Run);
         }
     }
 
@@ -962,6 +1071,19 @@ mod tests {
         listed.sort_unstable();
         served.sort_unstable();
         assert_eq!(listed, served);
+    }
+
+    /// The assistant note points to the workflow guide the MCP server lists as a resource.
+    #[test]
+    fn the_assistant_note_points_to_the_served_workflow_guide() {
+        let mut server = pcbcraft_mcp::Server::new(Box::new(pcbcraft_mcp::Headless::default()));
+        let listed = server.handle(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})).unwrap_or_default();
+        let guide = listed["result"]["resources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|r| r["uri"].as_str().filter(|uri| uri.starts_with("pcbcraft://guides/")));
+        assert!(guide.is_some_and(|uri| acp::SYSTEM_NOTE.contains(uri)), "{listed}");
     }
 
     /// The token file holds the secret, is the user's alone and goes when its folder is dropped.

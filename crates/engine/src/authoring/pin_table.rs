@@ -1,9 +1,12 @@
 //! Pin-table parsing, column mapping, per-row validation and layout preview for symbol authoring.
 //!
 //! This module owns the shared domain model used by both the Symbol Editor's pin-table preview
-//! dialog and the read-only `library.preview_pin_table` command. It never creates pins, mutates a
-//! symbol document or allocates undo history; staging a valid preview produces an [`ImportPlan`]
-//! for symbol generation in units and re-import difference, the next slices of #78.
+//! dialog and the read-only `library.preview_pin_table` command. Parsing and preview never create
+//! pins, mutate a symbol document or allocate undo history. Staging a valid preview produces an
+//! [`ImportPlan`]; [`layout_units`] turns its pins into symbol units, which the authoring
+//! `generate_from_pin_table` action applies as one undo step and the read-only
+//! `library.generate_symbol_from_pin_table` command returns as a draft. [`diff_pins`] and
+//! [`Preview::diff_against`] compare a re-import against an existing symbol without editing it.
 
 use crate::{
     library::{MAX_DRAWING_NM, MAX_TERMINALS},
@@ -13,12 +16,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod diff;
+mod generate;
+pub use diff::{ExistingPinRef, PinChange, PinChangeKind, PinFieldChange, PinState, SymbolDiff, UnitChange, diff_pins};
+pub use generate::{GeneratedPin, GeneratedUnit, MAX_PINS, MAX_PINS_PER_LONE_SIDE, MAX_PINS_PER_SIDE, generate_from_params, layout_units};
+
 /// Maximum UTF-8 byte length accepted for a pasted or loaded pin table.
 pub const MAX_BYTES: usize = 256 * 1024;
 /// Hard parse ceiling on logical data rows before terminal-count validation runs.
 pub const MAX_ROWS: usize = 4096;
 /// Maximum number of columns tracked in one table.
 pub const MAX_COLUMNS: usize = 64;
+/// Maximum number of columns joined into one composed pin number.
+pub const MAX_COMPOSED_NUMBER_COLUMNS: usize = 8;
+/// Maximum character count accepted for a composed pin-number separator.
+pub const MAX_NUMBER_SEPARATOR_CHARS: usize = 8;
 /// Maximum distinct units supported by native multi-unit symbol definitions.
 pub const MAX_UNITS: usize = 32;
 /// Maximum character count of a terminal display name, matching native symbol validation.
@@ -150,10 +162,20 @@ impl PinSide {
             Self::Bottom => PinOrientation::Up,
         }
     }
+
+    /// Which body edge a pin attaches to, from the direction its lead points into the body.
+    pub const fn from_lead_orientation(orientation: PinOrientation) -> Self {
+        match orientation {
+            PinOrientation::Right => Self::Left,
+            PinOrientation::Left => Self::Right,
+            PinOrientation::Down => Self::Top,
+            PinOrientation::Up => Self::Bottom,
+        }
+    }
 }
 
 /// Logical role that a source table column can be mapped to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColumnRole {
     Number,
@@ -176,11 +198,93 @@ impl ColumnRole {
     }
 }
 
+/// Column assignment for the pin number field: one column or multiple columns joined in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NumberMapping {
+    /// A single zero-based column index.
+    Single(usize),
+    /// Two or more zero-based column indices joined in order with `number_separator`.
+    Composed(Vec<usize>),
+}
+
+impl NumberMapping {
+    /// Build a pin-number mapping from one or more zero-based column indices.
+    /// A one-element list normalizes to [`Self::Single`]; an empty list returns `None`.
+    pub fn from_columns(columns: Vec<usize>) -> Option<Self> {
+        match columns.len() {
+            0 => None,
+            1 => columns.into_iter().next().map(Self::Single),
+            _ => Some(Self::Composed(columns)),
+        }
+    }
+
+    /// Return the single zero-based column index when `number` is not composed.
+    pub fn single(&self) -> Option<usize> {
+        match self {
+            Self::Single(index) => Some(*index),
+            Self::Composed(_) => None,
+        }
+    }
+
+    /// Return the ordered zero-based column indices contributing to the pin number.
+    pub fn columns(&self) -> &[usize] {
+        match self {
+            Self::Single(index) => std::slice::from_ref(index),
+            Self::Composed(columns) => columns.as_slice(),
+        }
+    }
+
+    /// Keep this mapping only when every referenced column index is within `0..column_count`.
+    pub fn clamped(self, column_count: usize) -> Option<Self> {
+        match self {
+            Self::Single(index) => (index < column_count).then_some(Self::Single(index)),
+            Self::Composed(columns) => (!columns.is_empty() && columns.iter().all(|&index| index < column_count)).then_some(Self::Composed(columns)),
+        }
+    }
+}
+
+impl Serialize for NumberMapping {
+    /// Serialize a single column as an integer and a composed mapping as an array of integers.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Single(index) => index.serialize(serializer),
+            Self::Composed(columns) => columns.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NumberMapping {
+    /// Deserialize either one column index or a non-empty list of column indices.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Single(usize),
+            Composed(Vec<usize>),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Single(index) => Ok(Self::Single(index)),
+            Wire::Composed(columns) => Self::from_columns(columns).ok_or_else(|| serde::de::Error::custom("number column list must not be empty")),
+        }
+    }
+}
+
+/// One column assignment inferred by automatic mapping so clients can inspect and override it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuessedColumn {
+    /// Zero-based column index chosen by auto-detection.
+    pub column: usize,
+    /// Trimmed header text of the column when `has_header` is true and present.
+    pub header: Option<String>,
+}
+
 /// Zero-based column indices assigned to each logical pin field.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnMapping {
-    pub number: Option<usize>,
+    pub number: Option<NumberMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_separator: Option<String>,
     pub name: Option<usize>,
     pub electrical_type: Option<usize>,
     pub unit: Option<usize>,
@@ -188,19 +292,37 @@ pub struct ColumnMapping {
 }
 
 impl ColumnMapping {
+    /// Separator placed between composed pin-number columns (empty string when omitted).
+    pub fn number_separator_str(&self) -> &str {
+        self.number_separator.as_deref().unwrap_or("")
+    }
+
+    /// Return the single pin-number column index when `number` maps to one column.
+    pub fn single_number(&self) -> Option<usize> {
+        self.number.as_ref().and_then(NumberMapping::single)
+    }
+
     /// Infer assignments from recognized header names, or use positional defaults for a headerless table.
     /// A declared header with no recognized names leaves every column unmapped.
     pub fn auto_detect(headers: &[String], column_count: usize, has_header: bool) -> Self {
+        Self::auto_detect_records(headers, &[], column_count, has_header)
+    }
+
+    /// Infer assignments from recognized header names and parsed data rows. The first explicit
+    /// `Unit` or `Subpart` header always takes `unit`, whatever its values and wherever it is;
+    /// without one, an ambiguous unit alias maps only when [`looks_like_unit_column`] accepts it.
+    fn auto_detect_records(headers: &[String], data_records: &[ParsedRecord], column_count: usize, has_header: bool) -> Self {
         if !has_header {
             return Self::positional(column_count);
         }
+        let explicit_unit = headers.iter().position(|header| matches!(normalize_header(header).as_str(), "unit" | "subpart"));
         let mut mapping = Self::default();
         for (index, header) in headers.iter().enumerate() {
             let norm = normalize_header(header);
             if mapping.number.is_none()
                 && matches!(norm.as_str(), "number" | "pin" | "pin number" | "pin no" | "pin num" | "designator" | "num" | "no" | "#" | "terminal")
             {
-                mapping.number = Some(index);
+                mapping.number = Some(NumberMapping::Single(index));
             } else if mapping.name.is_none()
                 && matches!(norm.as_str(), "name" | "pin name" | "signal" | "signal name" | "label" | "display name" | "function")
             {
@@ -212,7 +334,12 @@ impl ColumnMapping {
                 )
             {
                 mapping.electrical_type = Some(index);
-            } else if mapping.unit.is_none() && matches!(norm.as_str(), "unit" | "part" | "section" | "bank" | "subpart" | "group") {
+            } else if mapping.unit.is_none()
+                && match explicit_unit {
+                    Some(explicit) => index == explicit,
+                    None => matches!(norm.as_str(), "part" | "section" | "bank" | "group") && looks_like_unit_column(&norm, data_records, index),
+                }
+            {
                 mapping.unit = Some(index);
             } else if mapping.side.is_none() && matches!(norm.as_str(), "side" | "edge" | "position" | "orientation" | "location") {
                 mapping.side = Some(index);
@@ -224,7 +351,8 @@ impl ColumnMapping {
     /// Assign columns in canonical order: number, name, electrical type, unit, side.
     pub fn positional(column_count: usize) -> Self {
         Self {
-            number: (column_count > 0).then_some(0),
+            number: (column_count > 0).then_some(NumberMapping::Single(0)),
+            number_separator: None,
             name: (column_count > 1).then_some(1),
             electrical_type: (column_count > 2).then_some(2),
             unit: (column_count > 3).then_some(3),
@@ -233,16 +361,83 @@ impl ColumnMapping {
     }
 
     /// Drop any column index outside `0..column_count` so edits to source text never index out of bounds.
+    /// A composed pin-number mapping is dropped as a whole when any component index is past the last column.
     pub fn clamped(self, column_count: usize) -> Self {
         let keep = |col: Option<usize>| col.filter(|&index| index < column_count);
         Self {
-            number: keep(self.number),
+            number: self.number.and_then(|spec| spec.clamped(column_count)),
+            number_separator: self.number_separator,
             name: keep(self.name),
             electrical_type: keep(self.electrical_type),
             unit: keep(self.unit),
             side: keep(self.side),
         }
     }
+}
+
+/// Whether an ambiguous unit-alias column (`Bank`, `Part`, `Section`, `Group`) maps to the unit
+/// field: its sampled values must look like symbol unit names, or, except for `Bank`, small 1-based
+/// contiguous unit counts (`1..=k`). A numeric `Bank` column never maps, since it holds I/O banks.
+fn looks_like_unit_column(header_norm: &str, data_records: &[ParsedRecord], column: usize) -> bool {
+    let mut saw_value = false;
+    let mut all_have_letter = true;
+    let mut any_valid_unit_id = false;
+    let mut all_positive_small_ints = true;
+    let mut numeric_values = BTreeSet::new();
+
+    for record in data_records.iter().take(MAX_ROWS) {
+        let value = record.fields.get(column).map(|cell| cell.trim()).unwrap_or("");
+        if value.is_empty() {
+            continue;
+        }
+        saw_value = true;
+        if !value.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+            all_have_letter = false;
+        }
+        if normalize_unit_id(value).is_some() {
+            any_valid_unit_id = true;
+        }
+        if all_positive_small_ints {
+            let parsed = (!value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| value.parse::<usize>().ok())
+                .flatten()
+                .filter(|&n| (1..=MAX_UNITS).contains(&n));
+            match parsed {
+                Some(n) => {
+                    numeric_values.insert(n);
+                }
+                None => all_positive_small_ints = false,
+            }
+        }
+    }
+
+    if !saw_value {
+        return false;
+    }
+    if all_have_letter && any_valid_unit_id {
+        return true;
+    }
+    if header_norm == "bank" {
+        return false;
+    }
+    all_positive_small_ints && numeric_values.first().copied() == Some(1) && numeric_values.last().copied() == Some(numeric_values.len())
+}
+
+/// Build the per-field guessed-column report from an auto-detected mapping and header list.
+fn guessed_columns_from_mapping(mapping: &ColumnMapping, headers: &[String], has_header: bool) -> BTreeMap<ColumnRole, GuessedColumn> {
+    let mut guessed = BTreeMap::new();
+    let mut insert = |role: ColumnRole, column: Option<usize>| {
+        if let Some(column) = column {
+            let header = has_header.then(|| headers.get(column).cloned()).flatten();
+            guessed.insert(role, GuessedColumn { column, header });
+        }
+    };
+    insert(ColumnRole::Number, mapping.single_number());
+    insert(ColumnRole::Name, mapping.name);
+    insert(ColumnRole::ElectricalType, mapping.electrical_type);
+    insert(ColumnRole::Unit, mapping.unit);
+    insert(ColumnRole::Side, mapping.side);
+    guessed
 }
 
 /// Classification of a validation finding reported by pin-table preview.
@@ -361,6 +556,7 @@ pub struct Preview {
     pub headers: Vec<String>,
     pub column_count: usize,
     pub mapping: ColumnMapping,
+    pub guessed_columns: BTreeMap<ColumnRole, GuessedColumn>,
     pub rows: Vec<PreviewRow>,
     pub findings: Vec<Finding>,
     pub units: Vec<UnitSummary>,
@@ -406,31 +602,73 @@ impl Preview {
 
     /// Serialize the preview as the canonical JSON reply for `library.preview_pin_table`.
     pub fn to_json(&self) -> Value {
+        self.to_json_with_diff(None)
+    }
+
+    /// Serialize the preview as the canonical JSON reply for `library.preview_pin_table`,
+    /// including an optional re-import diff against an existing symbol.
+    pub fn to_json_with_diff(&self, diff: Option<&SymbolDiff>) -> Value {
+        let generation_error = self.generation_error();
         json!({
             "delimiter": self.delimiter.as_str(),
             "has_header": self.has_header,
             "headers": self.headers,
             "column_count": self.column_count,
             "mapping": self.mapping,
+            "guessed_columns": self.guessed_columns,
             "rows": self.rows,
             "findings": self.findings,
             "units": self.units,
             "valid_row_count": self.valid_row_count,
             "can_accept": self.can_accept(),
+            "can_generate": self.can_accept() && generation_error.is_none(),
+            "generation_error": generation_error,
+            "diff": diff,
             "created": false,
             "saved": false,
         })
     }
 }
 
-/// One validated pin ready for symbol generation in units or re-import difference (next slices of #78).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One validated pin, as staged from a preview and as accepted by symbol generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlannedPin {
     pub number: String,
     pub name: Option<String>,
     pub electrical_type: ElectricalType,
     pub unit: String,
     pub side: PinSide,
+}
+
+impl<'de> Deserialize<'de> for PlannedPin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PlannedPinObject {
+            number: String,
+            name: Option<String>,
+            electrical_type: ElectricalType,
+            unit: String,
+            side: PinSide,
+        }
+
+        struct PlannedPinVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PlannedPinVisitor {
+            type Value = PlannedPin;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a planned pin object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let raw = PlannedPinObject::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(PlannedPin { number: raw.number, name: raw.name, electrical_type: raw.electrical_type, unit: raw.unit, side: raw.side })
+            }
+        }
+
+        deserializer.deserialize_map(PlannedPinVisitor)
+    }
 }
 
 /// Validated, immutable hand-off produced when a user stages a clean pin-table preview.
@@ -495,10 +733,10 @@ pub const fn electrical_type_label(kind: ElectricalType) -> &'static str {
 /// plan: the detected preview then carries a blocking [`FindingKind::AmbiguousDelimiter`].
 pub fn preview(text: &str, delimiter: Delimiter, has_header: bool, mapping_override: Option<ColumnMapping>) -> Preview {
     if delimiter != Delimiter::Auto {
-        return preview_resolved(text, delimiter, has_header, mapping_override);
+        return preview_resolved(text, delimiter, has_header, mapping_override.as_ref());
     }
     let resolved = detect_delimiter(text);
-    let mut detected = preview_resolved(text, resolved, has_header, mapping_override);
+    let mut detected = preview_resolved(text, resolved, has_header, mapping_override.as_ref());
     let Ok(plan) = detected.into_import_plan(0) else {
         return detected;
     };
@@ -506,7 +744,7 @@ pub fn preview(text: &str, delimiter: Delimiter, has_header: bool, mapping_overr
         .into_iter()
         .filter(|&candidate| {
             candidate != resolved
-                && preview_resolved(text, candidate, has_header, mapping_override).into_import_plan(0).is_ok_and(|other| other != plan)
+                && preview_resolved(text, candidate, has_header, mapping_override.as_ref()).into_import_plan(0).is_ok_and(|other| other != plan)
         })
         .map(Delimiter::label)
         .collect();
@@ -527,7 +765,7 @@ pub fn preview(text: &str, delimiter: Delimiter, has_header: bool, mapping_overr
 }
 
 /// [`preview`] with a concrete delimiter.
-fn preview_resolved(text: &str, resolved: Delimiter, has_header: bool, mapping_override: Option<ColumnMapping>) -> Preview {
+fn preview_resolved(text: &str, resolved: Delimiter, has_header: bool, mapping_override: Option<&ColumnMapping>) -> Preview {
     if text.len() > MAX_BYTES {
         return Preview {
             delimiter: resolved,
@@ -535,6 +773,7 @@ fn preview_resolved(text: &str, resolved: Delimiter, has_header: bool, mapping_o
             headers: Vec::new(),
             column_count: 0,
             mapping: ColumnMapping::default(),
+            guessed_columns: BTreeMap::new(),
             rows: Vec::new(),
             findings: vec![Finding {
                 row: None,
@@ -549,7 +788,7 @@ fn preview_resolved(text: &str, resolved: Delimiter, has_header: bool, mapping_o
     }
 
     let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let parsed = parse_records(cleaned, resolved.byte());
+    let parsed = parse_records(cleaned, resolved.byte(), MAX_ROWS);
     let mut findings = Vec::new();
     if let Some(line) = parsed.unclosed_quote_line {
         findings.push(Finding {
@@ -580,9 +819,13 @@ fn preview_resolved(text: &str, resolved: Delimiter, has_header: bool, mapping_o
         (Vec::new(), parsed.records.as_slice())
     };
 
-    let mapping = match mapping_override {
-        Some(custom) => custom.clamped(column_count),
-        None => ColumnMapping::auto_detect(&headers, column_count, has_header),
+    let (mapping, guessed_columns) = match mapping_override {
+        Some(custom) => (custom.clone().clamped(column_count), BTreeMap::new()),
+        None => {
+            let detected = ColumnMapping::auto_detect_records(&headers, data_records, column_count, has_header);
+            let guessed = guessed_columns_from_mapping(&detected, &headers, has_header);
+            (detected, guessed)
+        }
     };
     let unrecognized_header = has_header && mapping_override.is_none() && mapping == ColumnMapping::default();
     if unrecognized_header && let Some(first) = parsed.records.first() {
@@ -611,6 +854,7 @@ fn preview_resolved(text: &str, resolved: Delimiter, has_header: bool, mapping_o
             headers,
             column_count,
             mapping,
+            guessed_columns,
             rows: Vec::new(),
             findings,
             units: Vec::new(),
@@ -660,10 +904,10 @@ fn preview_resolved(text: &str, resolved: Delimiter, has_header: bool, mapping_o
         let mut row_findings = Vec::new();
 
         // Pin number
-        let raw_number = cell(mapping.number).to_owned();
+        let (raw_number, missing_number) = extract_pin_number(record, &mapping);
         let number = if mapping.number.is_none() {
             None
-        } else if raw_number.is_empty() {
+        } else if missing_number {
             let idx = findings.len();
             findings.push(Finding {
                 row: Some(row_index),
@@ -889,7 +1133,36 @@ fn preview_resolved(text: &str, resolved: Delimiter, has_header: bool, mapping_o
 
     let valid_row_count = rows.iter().filter(|row| row.is_valid()).count();
 
-    Preview { delimiter: resolved, has_header, headers, column_count, mapping, rows, findings, units, valid_row_count }
+    Preview { delimiter: resolved, has_header, headers, column_count, mapping, guessed_columns, rows, findings, units, valid_row_count }
+}
+
+/// Extract the raw pin number for one row from either a single or composed column mapping.
+/// Returns `(raw_display, missing_component)` where `missing_component` is true whenever any
+/// mapped pin-number column cell is empty on this row.
+fn extract_pin_number(record: &ParsedRecord, mapping: &ColumnMapping) -> (String, bool) {
+    let Some(spec) = &mapping.number else {
+        return (String::new(), false);
+    };
+    let columns = spec.columns();
+    if columns.len() == 1 {
+        let raw = record.fields.get(columns[0]).map(|value| value.trim()).unwrap_or("");
+        return (raw.to_owned(), raw.is_empty());
+    }
+    let separator = mapping.number_separator_str();
+    let mut raw = String::new();
+    let mut missing_component = false;
+    for (position, &column) in columns.iter().enumerate() {
+        if position > 0 {
+            raw.push_str(separator);
+        }
+        let part = record.fields.get(column).map(|value| value.trim()).unwrap_or("");
+        if part.is_empty() {
+            missing_component = true;
+        } else {
+            raw.push_str(part);
+        }
+    }
+    (raw, missing_component)
 }
 
 /// Compute the minimum grid-aligned body rectangle (width, height) in nanometres for one unit.
@@ -916,17 +1189,56 @@ pub fn delimiter_schema() -> Value {
 /// JSON Schema for the optional `mapping` parameter of `library.preview_pin_table`.
 pub fn mapping_schema() -> Value {
     let col = json!({"type": "integer", "minimum": 0, "maximum": MAX_COLUMNS - 1});
+    let number = json!({
+        "oneOf": [
+            col,
+            {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_COMPOSED_NUMBER_COLUMNS,
+                "items": col,
+            }
+        ]
+    });
     json!({
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "number": col,
+            "number": number,
+            "number_separator": {"type": "string", "maxLength": MAX_NUMBER_SEPARATOR_CHARS},
             "name": col,
             "electrical_type": col,
             "unit": col,
             "side": col,
         }
     })
+}
+
+/// Parse one zero-based column index within `0..MAX_COLUMNS`.
+fn parse_column_index(raw: &Value) -> Option<usize> {
+    raw.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n < MAX_COLUMNS)
+}
+
+/// Parse a `number` mapping value: either one column index or a non-empty list of up to
+/// [`MAX_COMPOSED_NUMBER_COLUMNS`] indices joined in order.
+fn parse_number_mapping(raw: &Value) -> Result<NumberMapping, &'static str> {
+    if let Some(index) = parse_column_index(raw) {
+        return Ok(NumberMapping::Single(index));
+    }
+    let Some(items) = raw.as_array() else {
+        return Err("number must be a column index from 0 to 63 or a list of 1 to 8 column indices");
+    };
+    if items.is_empty() || items.len() > MAX_COMPOSED_NUMBER_COLUMNS {
+        return Err("number column list must contain 1 to 8 indices from 0 to 63");
+    }
+    let mut columns = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(index) = parse_column_index(item) else {
+            return Err("column index must be an integer from 0 to 63");
+        };
+        columns.push(index);
+    }
+    NumberMapping::from_columns(columns).ok_or("number column list must contain 1 to 8 indices from 0 to 63")
 }
 
 /// Validate a JSON `mapping` parameter value against [`ColumnMapping`] bounds. The value is a
@@ -938,16 +1250,27 @@ pub fn validate_mapping_value(value: &Value) -> Result<ColumnMapping, &'static s
     };
     let mut mapping = ColumnMapping::default();
     for (key, raw) in object {
-        let Some(index) = raw.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n < MAX_COLUMNS) else {
-            return Err("column index must be an integer from 0 to 63");
-        };
         match key.as_str() {
-            "number" => mapping.number = Some(index),
-            "name" => mapping.name = Some(index),
-            "electrical_type" => mapping.electrical_type = Some(index),
-            "unit" => mapping.unit = Some(index),
-            "side" => mapping.side = Some(index),
-            _ => return Err("mapping keys must be number, name, electrical_type, unit or side"),
+            "number" => mapping.number = Some(parse_number_mapping(raw)?),
+            "number_separator" => {
+                let Some(separator) = raw.as_str().filter(|s| s.chars().count() <= MAX_NUMBER_SEPARATOR_CHARS) else {
+                    return Err("number_separator must be a string of at most 8 characters");
+                };
+                mapping.number_separator = Some(separator.to_owned());
+            }
+            "name" | "electrical_type" | "unit" | "side" => {
+                let Some(index) = parse_column_index(raw) else {
+                    return Err("column index must be an integer from 0 to 63");
+                };
+                match key.as_str() {
+                    "name" => mapping.name = Some(index),
+                    "electrical_type" => mapping.electrical_type = Some(index),
+                    "unit" => mapping.unit = Some(index),
+                    "side" => mapping.side = Some(index),
+                    _ => {}
+                }
+            }
+            _ => return Err("mapping keys must be number, number_separator, name, electrical_type, unit or side"),
         }
     }
     Ok(mapping)
@@ -955,6 +1278,25 @@ pub fn validate_mapping_value(value: &Value) -> Result<ColumnMapping, &'static s
 
 /// Execute `library.preview_pin_table` from validated command parameters without mutating state.
 pub fn preview_from_params(params: &Value) -> Result<Value, String> {
+    let result = preview_params(params)?;
+    let diff = match params.get("item") {
+        Some(value) if !value.is_null() => {
+            let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+            let item = crate::authoring::Item::decode(&bytes)?;
+            if item.kind != crate::authoring::Kind::Symbol {
+                return Err("Pin-table re-import diff requires a symbol document.".into());
+            }
+            result.diff_against(&item)?
+        }
+        _ => None,
+    };
+    Ok(result.to_json_with_diff(diff.as_ref()))
+}
+
+/// Read the `text`, `delimiter`, `has_header` and `mapping` parameters that
+/// `library.preview_pin_table` and `library.generate_symbol_from_pin_table` share, and preview
+/// the table they describe.
+fn preview_params(params: &Value) -> Result<Preview, String> {
     let text = params.get("text").and_then(Value::as_str).ok_or("Pin table `text` is required.")?;
     let delimiter = match params.get("delimiter").and_then(Value::as_str) {
         Some(raw) => Delimiter::parse(raw).ok_or("Delimiter must be auto, comma, tab or semicolon.")?,
@@ -965,7 +1307,7 @@ pub fn preview_from_params(params: &Value) -> Result<Value, String> {
         Some(value) if !value.is_null() => Some(validate_mapping_value(value).map_err(str::to_owned)?),
         _ => None,
     };
-    Ok(preview(text, delimiter, has_header, mapping).to_json())
+    Ok(preview(text, delimiter, has_header, mapping))
 }
 
 /// Normalize a unit cell to a portable lowercase identifier matching native symbol rules, or
@@ -1131,22 +1473,26 @@ fn detect_delimiter(text: &str) -> Delimiter {
     choose_delimiter(&tab, &comma, &semi)
 }
 
-struct ParsedRecord {
-    line_number: usize,
-    fields: Vec<String>,
+/// One record of a delimited text and the 1-based line it starts on.
+pub(crate) struct ParsedRecord {
+    pub(crate) line_number: usize,
+    pub(crate) fields: Vec<String>,
 }
 
-struct ParsedTable {
-    records: Vec<ParsedRecord>,
-    unclosed_quote_line: Option<usize>,
+/// The records of a delimited text and where it is malformed, if it is.
+pub(crate) struct ParsedTable {
+    pub(crate) records: Vec<ParsedRecord>,
+    pub(crate) unclosed_quote_line: Option<usize>,
     /// First line where non-whitespace data follows a quoted field's closing quote.
-    data_after_quote_line: Option<usize>,
-    truncated: bool,
+    pub(crate) data_after_quote_line: Option<usize>,
+    pub(crate) truncated: bool,
 }
 
 /// Parse RFC 4180 delimited records with `""` escape handling and 1-based line tracking.
 /// Blank lines are skipped, but an explicitly quoted empty field still forms a record.
-fn parse_records(text: &str, separator: u8) -> ParsedTable {
+/// Records past `max_rows` data rows (after one header) are not read, which sets `truncated`;
+/// blank lines at the end don't count as records.
+pub(crate) fn parse_records(text: &str, separator: u8, max_rows: usize) -> ParsedTable {
     let bytes = text.as_bytes();
     let mut records = Vec::new();
     let mut fields = Vec::new();
@@ -1212,8 +1558,8 @@ fn parse_records(text: &str, separator: u8) -> ParsedTable {
             quote_closed = false;
             line_number = line_number.saturating_add(1);
             record_start_line = line_number;
-            if records.len() > MAX_ROWS {
-                if bytes.get(index..).is_some_and(|rest| rest.iter().any(|b| !b.is_ascii_whitespace())) {
+            if records.len() > max_rows {
+                if bytes.get(index..).is_some_and(|rest| rest.iter().any(|b| !b.is_ascii_whitespace() || *b == separator)) {
                     truncated = true;
                 }
                 break;
@@ -1241,6 +1587,13 @@ fn parse_records(text: &str, separator: u8) -> ParsedTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A last record of empty cells is past the row limit too, while blank lines are not.
+    #[test]
+    fn empty_cells_past_the_row_limit_count_as_a_record() {
+        assert!(parse_records("a\tb\n1\t2\n\t\n", b'\t', 1).truncated);
+        assert!(!parse_records("a\tb\n1\t2\n\n  \n", b'\t', 1).truncated);
+    }
     use crate::{Session, library::sources};
 
     /// Done test: a synthetic 256-pin CSV with 2 duplicate pin numbers previews 256 rows and 2
@@ -1348,7 +1701,7 @@ mod tests {
 
         let explicit = preview(csv, Delimiter::Comma, true, None);
         assert!(explicit.findings.is_empty(), "{:?}", explicit.findings);
-        assert_eq!((explicit.mapping.number, explicit.mapping.electrical_type), (Some(2), Some(3)));
+        assert_eq!((explicit.mapping.single_number(), explicit.mapping.electrical_type), (Some(2), Some(3)));
         let plan = explicit.into_import_plan(0).unwrap();
         assert_eq!(plan.pins.len(), 1);
         assert_eq!((plan.pins[0].number.as_str(), plan.pins[0].electrical_type), ("1", ElectricalType::PowerIn));
@@ -1416,7 +1769,7 @@ mod tests {
         let tsv = "\u{feff}Signal\tPin\tDir\tEdge\n\"TXD, \"\"alt\"\"\"\tA1\tOutput\tRight\nRXD, A, B, C\tA2\tInput\tLeft\n";
         let auto = preview(tsv, Delimiter::Auto, true, None);
         assert_eq!(auto.delimiter, Delimiter::Tab);
-        assert_eq!(auto.mapping.number, Some(1));
+        assert_eq!(auto.mapping.single_number(), Some(1));
         assert_eq!(auto.mapping.name, Some(0));
         assert_eq!(auto.mapping.electrical_type, Some(2));
         assert_eq!(auto.mapping.side, Some(3));
@@ -1427,7 +1780,7 @@ mod tests {
         assert_eq!(auto.rows[1].name.as_deref(), Some("RXD, A, B, C"));
 
         // Overriding mapping to drop the number column produces MissingNumberColumn.
-        let no_num = preview(tsv, Delimiter::Tab, true, Some(ColumnMapping { number: None, ..auto.mapping }));
+        let no_num = preview(tsv, Delimiter::Tab, true, Some(ColumnMapping { number: None, ..auto.mapping.clone() }));
         assert!(!no_num.can_accept());
         assert_eq!(no_num.table_finding_count(), 1);
         assert!(no_num.findings.iter().any(|finding| finding.kind == FindingKind::MissingNumberColumn));
@@ -1666,5 +2019,217 @@ mod tests {
         let past_end = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": text, "mapping": {"number": 0, "side": 9}})).unwrap();
         assert_eq!(past_end["mapping"], json!({"number": 0, "name": null, "electrical_type": null, "unit": null, "side": null}));
         assert_eq!(past_end["can_accept"], true);
+    }
+
+    /// Repro + red test for #916 slice 1: auto-detection skips numeric bank columns, reports
+    /// guessed columns with index and header, and lets clients override with explicit mappings.
+    #[test]
+    fn unit_auto_detect_skips_numeric_bank_and_reports_guessed_columns() {
+        let mut session = Session::default();
+        let tsv = "Conn\tPin\tName\tBank\nA\t1\tGND\t0\nA\t2\tIO_1\t3\nB\t1\tGND\t0\n";
+        let reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": tsv, "has_header": true})).unwrap();
+
+        let tsv_no_pin = "Conn\tContact\tName\tBank\nA\t1\tGND\t0\nA\t2\tIO_1\t3\nB\t1\tGND\t0\n";
+        let reply_no_pin = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": tsv_no_pin, "has_header": true})).unwrap();
+
+        assert_eq!(reply["mapping"]["unit"], Value::Null, "numeric Bank column must not map to unit");
+        assert_eq!(reply["rows"][0]["unit"], "main");
+        assert_eq!(reply["rows"][1]["unit"], "main");
+        assert_eq!(
+            reply["guessed_columns"],
+            json!({
+                "number": {"column": 1, "header": "Pin"},
+                "name": {"column": 2, "header": "Name"},
+            })
+        );
+
+        assert_eq!(reply_no_pin["mapping"]["unit"], Value::Null);
+        assert_eq!(reply_no_pin["mapping"]["number"], Value::Null);
+        assert_eq!(reply_no_pin["guessed_columns"], json!({"name": {"column": 2, "header": "Name"}}));
+        assert!(reply_no_pin["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "missing_number_column"));
+
+        // Numeric Bank 1, 2, 3 is still an I/O bank number, not a unit.
+        let bank_123 = "Pin\tName\tBank\n1\tIO_1\t1\n2\tIO_2\t2\n3\tIO_3\t3\n";
+        let bank_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": bank_123, "has_header": true})).unwrap();
+        assert_eq!(bank_reply["mapping"]["unit"], Value::Null);
+        assert!(bank_reply["guessed_columns"].get("unit").is_none());
+
+        // Unit column with small 1-based contiguous counts (1, 2) maps to unit.
+        let unit_counts = "Pin\tName\tUnit\n1\tIO_1\t1\n2\tIO_2\t2\n";
+        let counts_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": unit_counts, "has_header": true})).unwrap();
+        assert_eq!(counts_reply["mapping"]["unit"], 2);
+        assert_eq!(counts_reply["guessed_columns"]["unit"], json!({"column": 2, "header": "Unit"}));
+
+        // An ambiguous Group column with 0-based or gapped/large numbers does not map to unit.
+        let group_zero = "Pin\tName\tGroup\n1\tIO_1\t0\n2\tIO_2\t3\n";
+        let zero_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": group_zero, "has_header": true})).unwrap();
+        assert_eq!(zero_reply["mapping"]["unit"], Value::Null);
+
+        let group_large = "Pin\tName\tGroup\n1\tIO_1\t34\n2\tIO_2\t35\n";
+        let large_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": group_large, "has_header": true})).unwrap();
+        assert_eq!(large_reply["mapping"]["unit"], Value::Null);
+
+        let group_counts = "Pin\tName\tGroup\n1\tIO_1\t1\n2\tIO_2\t2\n";
+        let group_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": group_counts, "has_header": true})).unwrap();
+        assert_eq!(group_reply["mapping"]["unit"], 2);
+
+        // Skipping numeric Bank lets a later valid Unit column win auto-detection.
+        let bank_then_unit = "Pin\tName\tBank\tUnit\n1\tVCC\t0\tpower\n2\tIO_1\t3\tio\n";
+        let later_unit = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": bank_then_unit, "has_header": true})).unwrap();
+        assert_eq!(later_unit["mapping"]["unit"], 3);
+        assert_eq!(later_unit["guessed_columns"]["unit"], json!({"column": 3, "header": "Unit"}));
+
+        // Named Bank values still map to unit.
+        let named_bank = "Pin\tName\tBank\n1\tVCC\tpower\n2\tIO_1\tio\n";
+        let named_reply = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": named_bank, "has_header": true})).unwrap();
+        assert_eq!(named_reply["mapping"]["unit"], 2);
+        assert_eq!(named_reply["guessed_columns"]["unit"], json!({"column": 2, "header": "Bank"}));
+
+        // Headerless positional guesses report null headers; explicit mapping reports no guesses.
+        let headerless = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": "1,VCC,power_in\n", "has_header": false})).unwrap();
+        assert_eq!(
+            headerless["guessed_columns"],
+            json!({
+                "number": {"column": 0, "header": null},
+                "name": {"column": 1, "header": null},
+                "electrical_type": {"column": 2, "header": null},
+            })
+        );
+        let explicit = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": unit_counts, "mapping": {"number": 0, "name": 1}})).unwrap();
+        assert_eq!(explicit["guessed_columns"], json!({}));
+    }
+
+    /// Explicit `Unit` and `Subpart` headers always map, whatever their values: mixed valid unit
+    /// IDs keep their units, numeric IDs are normalized, and malformed cells keep a blocking finding.
+    #[test]
+    fn explicit_unit_headers_always_map_and_keep_unit_findings() {
+        let mut session = Session::default();
+        let preview = |session: &mut Session, text: &str| {
+            session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": text, "delimiter": "comma", "has_header": true})).unwrap()
+        };
+
+        let mixed = preview(&mut session, "Pin,Name,Unit\n1,IN,1\n2,OUT,B\n");
+        assert_eq!(mixed["mapping"]["unit"], 2);
+        assert_eq!(mixed["guessed_columns"]["unit"], json!({"column": 2, "header": "Unit"}));
+        assert_eq!(mixed["rows"][0]["unit"], "1");
+        assert_eq!(mixed["rows"][1]["unit"], "b");
+
+        for (text, units) in [("Pin,Name,Unit\n1,IO_1,0\n2,IO_2,3\n", ["0", "3"]), ("Pin,Name,Unit\n1,IO_1,34\n2,IO_2,35\n", ["34", "35"])] {
+            let reply = preview(&mut session, text);
+            assert_eq!(reply["mapping"]["unit"], 2, "{text}");
+            assert_eq!([reply["rows"][0]["unit"].clone(), reply["rows"][1]["unit"].clone()], units.map(Value::from), "{text}");
+        }
+
+        for header in ["Unit", "Subpart"] {
+            let reply = preview(&mut session, &format!("Number,{header}\n1,A\n2,/\n"));
+            assert_eq!(reply["mapping"]["unit"], 1, "{header}");
+            assert_eq!(reply["rows"][0]["unit"], "a", "{header}");
+            assert_eq!(reply["can_accept"], false, "{header}");
+            assert!(reply["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "invalid_unit_name"), "{header}: {}", reply["findings"]);
+        }
+
+        // An explicit header wins over an earlier ambiguous column whose values also look like units.
+        for header in ["Unit", "Subpart"] {
+            let reply = preview(&mut session, &format!("Pin,Name,Part,{header}\n1,IO_1,1,A\n2,IO_2,2,/\n"));
+            assert_eq!(reply["mapping"]["unit"], 3, "{header}");
+            assert_eq!(reply["guessed_columns"]["unit"], json!({"column": 3, "header": header}));
+            assert!(reply["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "invalid_unit_name"), "{header}: {}", reply["findings"]);
+        }
+    }
+
+    /// Repro + red test for #916 slice 1: composed pin numbers combine multiple columns with an
+    /// optional separator and reuse all single-column validation findings.
+    #[test]
+    fn composed_pin_number_combines_columns_and_validates_like_single_column() {
+        let mut session = Session::default();
+        let tsv = "Conn\tPin\tName\tBank\nA\t1\tGND\t0\nA\t2\tIO_1\t3\nB\t1\tGND\t0\n";
+        let attempt =
+            session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": tsv, "has_header": true, "mapping": {"number": [0, 1], "name": 2}}));
+        let composed = attempt.unwrap();
+        assert_eq!(composed["can_accept"], true);
+        assert_eq!(composed["findings"], json!([]));
+        assert_eq!(composed["mapping"], json!({"number": [0, 1], "name": 2, "electrical_type": null, "unit": null, "side": null}));
+        assert_eq!(composed["guessed_columns"], json!({}));
+        assert_eq!(composed["rows"][0]["number"], "A1");
+        assert_eq!(composed["rows"][1]["number"], "A2");
+        assert_eq!(composed["rows"][2]["number"], "B1");
+
+        // Explicit separator joins composed parts.
+        let hyphen = session
+            .execute(
+                sources::PREVIEW_PIN_TABLE,
+                &json!({"text": tsv, "has_header": true, "mapping": {"number": [0, 1], "number_separator": "-", "name": 2}}),
+            )
+            .unwrap();
+        assert_eq!(hyphen["can_accept"], true);
+        assert_eq!(hyphen["mapping"]["number"], json!([0, 1]));
+        assert_eq!(hyphen["mapping"]["number_separator"], "-");
+        assert_eq!(hyphen["rows"][0]["number"], "A-1");
+        assert_eq!(hyphen["rows"][2]["number"], "B-1");
+
+        // Duplicate composed pin numbers (both exact and boundary-colliding) report duplicate_pin_number.
+        let dup_tsv = "Conn\tPin\tName\nA\t12\tS1\nA1\t2\tS2\n";
+        let dup = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": dup_tsv, "mapping": {"number": [0, 1], "name": 2}})).unwrap();
+        assert_eq!(dup["can_accept"], false);
+        assert_eq!(dup["findings"][0]["kind"], "duplicate_pin_number");
+        assert_eq!(dup["findings"][0]["row"], 2);
+        let sep_distinct = session
+            .execute(sources::PREVIEW_PIN_TABLE, &json!({"text": dup_tsv, "mapping": {"number": [0, 1], "number_separator": "-", "name": 2}}))
+            .unwrap();
+        assert_eq!(sep_distinct["can_accept"], true);
+        assert_eq!(sep_distinct["rows"][0]["number"], "A-12");
+        assert_eq!(sep_distinct["rows"][1]["number"], "A1-2");
+
+        // Missing value in any composed component column reports missing_pin_number.
+        let empty_part = "Conn\tPin\tName\nA\t\tGND\n\t2\tIO_1\n";
+        let missing = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": empty_part, "mapping": {"number": [0, 1], "name": 2}})).unwrap();
+        assert_eq!(missing["can_accept"], false);
+        assert_eq!(missing["findings"].as_array().unwrap().len(), 2);
+        assert_eq!(missing["findings"][0]["kind"], "missing_pin_number");
+        assert_eq!(missing["findings"][0]["row"], 1);
+        assert_eq!(missing["findings"][1]["kind"], "missing_pin_number");
+        assert_eq!(missing["findings"][1]["row"], 2);
+
+        // Invalid composed number (too long or disallowed separator) reports invalid_pin_number.
+        let bad_sep = session
+            .execute(sources::PREVIEW_PIN_TABLE, &json!({"text": tsv, "mapping": {"number": [0, 1], "number_separator": "/", "name": 2}}))
+            .unwrap();
+        assert_eq!(bad_sep["can_accept"], false);
+        assert_eq!(bad_sep["findings"][0]["kind"], "invalid_pin_number");
+
+        // Out-of-range index in composed number (within 0..64, past table width) reports missing_number_column.
+        let past_end = session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": tsv, "mapping": {"number": [0, 9], "name": 2}})).unwrap();
+        assert_eq!(past_end["can_accept"], false);
+        assert_eq!(past_end["mapping"]["number"], Value::Null);
+        assert!(past_end["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "missing_number_column"));
+
+        // A one-element number list behaves like a single column, and 3-part composition works.
+        let one_item = session
+            .execute(sources::PREVIEW_PIN_TABLE, &json!({"text": "Pin\tName\n1\tVCC\n2\tGND\n", "mapping": {"number": [0], "name": 1}}))
+            .unwrap();
+        assert_eq!(one_item["can_accept"], true);
+        assert_eq!(one_item["mapping"]["number"], 0);
+        assert_eq!(one_item["rows"][0]["number"], "1");
+
+        let three_parts = session
+            .execute(
+                sources::PREVIEW_PIN_TABLE,
+                &json!({
+                    "text": "Side\tRow\tCol\tName\nJ\t1\tA\tCLK\n",
+                    "mapping": {"number": [0, 1, 2], "number_separator": "-", "name": 3}
+                }),
+            )
+            .unwrap();
+        assert_eq!(three_parts["can_accept"], true);
+        assert_eq!(three_parts["rows"][0]["number"], "J-1-A");
+
+        // Invalid parameter shapes are rejected as InvalidParams.
+        assert!(session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": tsv, "mapping": {"number": []}})).is_err());
+        assert!(session.execute(sources::PREVIEW_PIN_TABLE, &json!({"text": tsv, "mapping": {"number": [0, 99]}})).is_err());
+        assert!(
+            session
+                .execute(sources::PREVIEW_PIN_TABLE, &json!({"text": tsv, "mapping": {"number": [0, 1], "number_separator": "123456789"}}))
+                .is_err()
+        );
     }
 }
