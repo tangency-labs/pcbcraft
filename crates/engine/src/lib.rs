@@ -2815,6 +2815,8 @@ impl Command {
             ]);
             // A measured span names both pads or neither.
             schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
+            schema["if"] = at_most_guard();
+            schema["then"] = json!({"required": ["add_length_nm"]});
         }
         if self.id == TUNE_PAIR_LENGTH {
             // An added length, a target for the pair's mean length, or a matching group with the
@@ -2826,9 +2828,18 @@ impl Command {
                 {"required": ["target_length_nm"], "not": {"anyOf": [&group[0], &group[1], &add]}},
                 {"required": ["group", "member"], "not": {"anyOf": [&target, &add]}}
             ]);
+            schema["if"] = at_most_guard();
+            schema["then"] = json!({"required": ["add_length_nm"]});
         }
         schema
     }
+}
+
+/// The guard of the tune commands' `if`/`then`: `at_most: true` caps an added length, so with it
+/// the `then` requires `add_length_nm`, which the `oneOf` keeps apart from a target or a group,
+/// as the handlers refuse it. `at_most: false` (or absent) stays valid with every form.
+fn at_most_guard() -> Value {
+    json!({"required": ["at_most"], "properties": {"at_most": {"const": true}}})
 }
 
 const INTENT_VERSION: Param =

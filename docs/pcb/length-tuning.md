@@ -47,7 +47,8 @@ commands from the canvas.
   `from_nm` to `to_nm` range) cannot hold it within `amplitude_max_nm`, the meander adds the most
   it holds, as many bumps as fit, each `amplitude_max_nm` high, instead of being refused. The
   report's `requested_added_nm` is then that capped length. With a target or a group it is
-  refused, since they set the length.
+  refused, since they set the length; the command's parameter schema says so too, and
+  `at_most: false` is accepted with every form.
 - `layout` is `spread` (default) or `packed`; see [Geometry](#geometry).
 - `spacing_nm` is the edge-to-edge gap between parallel parts of the meander. Omitted, it is
   the larger of the clearance the rules require between the track's net and itself and three
@@ -274,17 +275,19 @@ gets, in one undo step.
 
 1. Start the tool. Straight, unlocked tracks on the active layer highlight under the pointer.
    On a saved [differential pair](route-planning.md#differential-pairs), the track of the other
-   net that runs beside it, parallel, on the same layer and at the same width, along at least a
+   net that runs beside it, parallel as `pcb.tune_pair_length` requires (both ends within 2 nm
+   of one distance from the positive track's line), on the same layer and at the same width, along at least a
    quarter of its length and no further away than a coupled pair allows (the gap
    `pcb.tune_pair_length` accepts, below), highlights too, and both are tuned together. A short
    stub of the other net beside one end does not count. Without such a track the hovered track
    is tuned by itself, as for skew matching within the pair. A track stays the target while the pointer moves away from it,
-   until the pointer is over another track.
+   until the pointer is over another track or another layer becomes active.
 2. Move along the track and to one side of it. The meander is previewed on that side. Its
    height is the pointer's distance from the track (for a pair, from its centerline), in steps
    of 10 µm, up to what the target needs.
    The preview takes the place of the straight track it replaces.
-3. Click to add it, as one undo step. The tool stays active for the next track. **Esc** leaves
+3. Click to add it, as one undo step. The meander placed is the one for the pointer's position
+   at the click, once its check has passed. The tool stays active for the next track. **Esc** leaves
    it.
 
 A label at the pointer shows the net or pair, its length before and after, and what remains to

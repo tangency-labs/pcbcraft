@@ -69,6 +69,26 @@ pub fn widest_coupled_gap_nm(width_nm: i64) -> i64 {
     MAX_GAP_WIDTHS.saturating_mul(width_nm).max(MIN_UNCOUPLED_GAP_NM)
 }
 
+/// How far `negative`'s start and end lie to the left of `positive`'s line, in nanometres,
+/// negative to the right. A zero-length `positive` has no line and gives `(0, 0)`.
+fn across_nm(positive: &Track, negative: &Track) -> (f64, f64) {
+    let normal = geometry::left_normal(geometry::direction(positive.start, positive.end));
+    let relative = |point: Point| ((point.x_nm - positive.start.x_nm) as f64, (point.y_nm - positive.start.y_nm) as f64);
+    (geometry::dot(relative(negative.start), normal), geometry::dot(relative(negative.end), normal))
+}
+
+/// Whether `pcb.tune_pair_length` accepts `positive` and `negative` as parallel: both ends of
+/// `negative` lie within [`PARALLEL_TOLERANCE_NM`] of one distance from `positive`'s line. False
+/// when `positive` has no length. Clients picking a pair's tracks apply the same rule, so they
+/// never offer a pair the command refuses as not parallel.
+pub fn tracks_run_parallel(positive: &Track, negative: &Track) -> bool {
+    if positive.start == positive.end {
+        return false;
+    }
+    let (across_start, across_end) = across_nm(positive, negative);
+    (across_start - across_end).abs() <= PARALLEL_TOLERANCE_NM
+}
+
 /// One track of the pair as the tuner resolves it.
 struct Lane {
     /// `positive` or `negative`, for refusals and the report.
@@ -238,7 +258,7 @@ fn coupled_run(positive: &Track, negative: &Track) -> Result<Run, CommandError> 
     let direction = geometry::direction(positive.start, positive.end);
     let normal = geometry::left_normal(direction);
     let relative = |point: Point| ((point.x_nm - positive.start.x_nm) as f64, (point.y_nm - positive.start.y_nm) as f64);
-    let (across_start, across_end) = (geometry::dot(relative(negative.start), normal), geometry::dot(relative(negative.end), normal));
+    let (across_start, across_end) = across_nm(positive, negative);
     if (across_start - across_end).abs() > PARALLEL_TOLERANCE_NM {
         return Err(CommandError::InvalidParams(format!(
             "the tracks are not parallel: the negative track is {:.0} nm from the positive track's line at its start and {:.0} nm at its end",

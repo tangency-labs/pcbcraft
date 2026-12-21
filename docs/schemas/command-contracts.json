@@ -31925,6 +31925,16 @@
     "pcb.tune_pair_length": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "properties": {
+            "at_most": {
+              "const": true
+            }
+          },
+          "required": [
+            "at_most"
+          ]
+        },
         "oneOf": [
           {
             "not": {
@@ -32112,6 +32122,11 @@
           "negative_track",
           "amplitude_max_nm"
         ],
+        "then": {
+          "required": [
+            "add_length_nm"
+          ]
+        },
         "type": "object"
       }
     },
@@ -32124,6 +32139,16 @@
           ],
           "to": [
             "from"
+          ]
+        },
+        "if": {
+          "properties": {
+            "at_most": {
+              "const": true
+            }
+          },
+          "required": [
+            "at_most"
           ]
         },
         "oneOf": [
@@ -32541,6 +32566,11 @@
           "track",
           "amplitude_max_nm"
         ],
+        "then": {
+          "required": [
+            "add_length_nm"
+          ]
+        },
         "type": "object"
       }
     },

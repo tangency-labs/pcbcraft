@@ -527,10 +527,13 @@ impl PcbApp {
                 self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 ctx.request_repaint();
             }
-            let awaiting_preview =
-                (tracks.segment.is_some() || tracks.planning.validation_current() || tracks.pair.routing() || tracks.bundle.routing())
-                    && !tracks.preparation.ready()
-                    && tracks.preparation.refusal().is_none();
+            let awaiting_preview = (tracks.segment.is_some()
+                || tracks.planning.validation_current()
+                || tracks.pair.routing()
+                || tracks.bundle.routing()
+                || tracks.tune.awaiting_preview())
+                && !tracks.preparation.ready()
+                && tracks.preparation.refusal().is_none();
             let pair_commit = tracks.pair.routing()
                 && tracks.preparation.wanted.as_ref().is_some_and(|wanted| {
                     wanted.commit && wanted.key.command == pcbcraft_engine::board::track::ROUTE_PAIR && Some(wanted.key.source) == source

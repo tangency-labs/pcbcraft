@@ -25,7 +25,7 @@ use crate::board_appearance::Connectivity;
 use pcbcraft_chrome::units::Unit;
 use pcbcraft_engine::board::{
     matching_groups::Member,
-    track::{PairRole, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, pair_for_membership, widest_coupled_gap_nm},
+    track::{PairRole, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, pair_for_membership, tracks_run_parallel, widest_coupled_gap_nm},
 };
 use serde_json::Value;
 
@@ -36,9 +36,6 @@ const MOST_ADDED_NM: i64 = 987_300_000;
 /// The meander's height follows the pointer in steps this big, 10 µm, so small pointer motion
 /// does not ask the worker for a new plan.
 pub(crate) const HEIGHT_STEP_NM: i64 = 10_000;
-
-/// Two tracks count as parallel when the sine of the angle between them is at most this.
-const PARALLEL_SINE: f64 = 1e-3;
 
 /// A pair track's partner must run beside at least this share of its length, so a short pad
 /// stub of the other net next to one end does not stand in for the partner of a long track.
@@ -122,6 +119,13 @@ pub(crate) struct TuneTool {
     shown: Option<Shown>,
     /// A click held until the dry run of exactly this request answers.
     pending: Option<Value>,
+    /// A click on the canvas this frame, which [`prepare_preview`] latches onto the request it
+    /// builds at the click's position, so a pointer that moved in the same frame does not place
+    /// the previous frame's meander.
+    click: bool,
+    /// A dry run was requested that the preview has not adopted yet, so the host repaints once it
+    /// answers even while the pointer is still.
+    awaiting: bool,
     /// The meander's edge-to-edge spacing; `None` leaves it to the rules.
     pub(crate) spacing_nm: Option<i64>,
     /// Bumps alternate on both sides instead of following the pointer's side.
@@ -157,6 +161,14 @@ impl TuneTool {
         self.requested = None;
         self.shown = None;
         self.pending = None;
+        self.click = false;
+        self.awaiting = false;
+    }
+
+    /// Whether the armed tool waits for a dry run it has not shown yet, for the host's repaint
+    /// test: the answer must be painted even when no input arrives to cause a frame.
+    pub(super) fn awaiting_preview(&self) -> bool {
+        self.tool && self.awaiting
     }
 
     /// Escape leaves the tool. Returns false when it was not armed.
@@ -302,11 +314,14 @@ pub(crate) fn side(offset_nm: f64, both: bool) -> &'static str {
     }
 }
 
-/// The track of `candidates` that runs beside `track` as the other half of a pair: same layer and
-/// width, parallel, beside at least [`MIN_OVERLAP_SHARE`] of `track`'s length, no further apart
-/// edge to edge than a coupled pair allows ([`widest_coupled_gap_nm`], the limit
-/// `pcb.tune_pair_length` applies), and nearest to it. `None` when none does.
-pub(crate) fn partner_track<'a>(track: &Track, candidates: impl IntoIterator<Item = &'a Track>) -> Option<&'a Track> {
+/// The track of `candidates` that runs beside `track`, which plays `role` in its pair, as the
+/// other half of the pair: same layer and width, parallel as `pcb.tune_pair_length` requires
+/// ([`tracks_run_parallel`], with the positive track's line as the reference), beside at least
+/// [`MIN_OVERLAP_SHARE`] of `track`'s length, no further apart edge to edge than a coupled pair
+/// allows ([`widest_coupled_gap_nm`]), and nearest to it. Candidates the command would refuse are
+/// left out before the nearest is chosen, so a nearer one that is not quite parallel cannot hide
+/// one that is. `None` when none qualifies.
+pub(crate) fn partner_track<'a>(track: &Track, role: PairRole, candidates: impl IntoIterator<Item = &'a Track>) -> Option<&'a Track> {
     let (dx, dy) = ((track.end.x_nm - track.start.x_nm) as f64, (track.end.y_nm - track.start.y_nm) as f64);
     let length = dx.hypot(dy);
     if length == 0. {
@@ -317,13 +332,12 @@ pub(crate) fn partner_track<'a>(track: &Track, candidates: impl IntoIterator<Ite
     let along = |p: Point| (p.x_nm - track.start.x_nm) as f64 * ux + (p.y_nm - track.start.y_nm) as f64 * uy;
     candidates
         .into_iter()
-        .filter(|other| other.id != track.id && other.layer == track.layer && other.width_nm == track.width_nm)
+        .filter(|other| other.id != track.id && other.layer == track.layer && other.width_nm == track.width_nm && other.start != other.end)
+        .filter(|other| match role {
+            PairRole::Positive => tracks_run_parallel(track, other),
+            PairRole::Negative => tracks_run_parallel(other, track),
+        })
         .filter_map(|other| {
-            let (ox, oy) = ((other.end.x_nm - other.start.x_nm) as f64, (other.end.y_nm - other.start.y_nm) as f64);
-            let other_length = ox.hypot(oy);
-            if other_length == 0. || ((ux * oy - uy * ox) / other_length).abs() > PARALLEL_SINE {
-                return None;
-            }
             let (a, b) = (along(other.start), along(other.end));
             let overlap = a.max(b).min(length) - a.min(b).max(0.);
             let apart = left_of((track.start, track.end), track.start, other.start).abs();
@@ -365,7 +379,7 @@ fn resolve(view: BoardView<'_>, connectivity: Option<&Connectivity>, track: &Tra
     if let Some((pair, role)) = pair_for_membership(view, membership)? {
         let other = pair.partner(role);
         let candidates = view.tracks().iter().filter(|candidate| connectivity.and_then(|c| c.copper_membership(&candidate.id)) == Some(other));
-        if let Some(partner) = partner_track(track, candidates) {
+        if let Some(partner) = partner_track(track, role, candidates) {
             return pair_target(source, track, partner, role, &pair.name, pair.id, &inspected);
         }
     }
@@ -611,11 +625,12 @@ fn tune_menu(ui: &mut Ui, groups: usize) -> Option<TuneAction> {
     MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(TuneAction::Cancel)
 }
 
-/// Tune-tool input on the active copper layer. A click adds the previewed meander: it waits for
-/// the dry run of exactly the shown request and then submits the same command, or does nothing
-/// when that dry run is refused. The canvas menu's Next matching group steps the group as G does,
-/// and its Cancel leaves the tool. A changed revision or view drops the target without editing;
-/// a pending commit owns input until it is published or refused.
+/// Tune-tool input on the active copper layer. A click adds the meander at its position: the
+/// preview builds that request later in the frame ([`prepare_preview`]), the click waits for the
+/// dry run of exactly that request and then submits the same command with its
+/// `expected_revision`, or does nothing when that dry run is refused. The canvas menu's Next
+/// matching group steps the group as G does, and its Cancel leaves the tool. A changed revision, view or active layer drops the target
+/// without editing ([`stale`]); a pending commit owns input until it is published or refused.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
     ui: &mut Ui,
@@ -637,8 +652,10 @@ pub(super) fn interact(
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
     }
     let tune = &mut state.tune;
+    // A click not latched by the previous frame's preview is not carried into this one.
+    tune.click = false;
     tune.source = source.filter(|_| enabled || popup_suspended);
-    if tune.target.as_ref().is_some_and(|target| Some(target.source) != tune.source) && !state.preparation.committing() {
+    if tune.target.as_ref().is_some_and(|target| stale(target, tune.source, active)) && !state.preparation.committing() {
         state.preparation.cancel();
         state.tune.drop_target();
     }
@@ -672,16 +689,21 @@ pub(super) fn interact(
         }
         return out;
     }
-    if response.clicked()
-        && let Some(requested) = state.tune.requested.clone()
-    {
-        state.tune.pending = Some(requested);
-        settle_click(state, &mut out);
-        if state.tune.pending.is_some() {
-            ui.ctx().request_repaint();
-        }
+    if response.clicked() && state.tune.target.is_some() {
+        // The preview builds the request at the click's position later this frame and latches it;
+        // the next frame settles it.
+        state.tune.click = true;
+        ui.ctx().request_repaint();
     }
     out
+}
+
+/// Whether `target` no longer applies: it was picked for another view input than `source` (a
+/// changed revision or view), or its copper is not on the `active` layer any more, so a click
+/// could tune copper on a layer that is not being routed.
+fn stale(target: &Target, source: Option<ViewInput>, active: Option<&str>) -> bool {
+    let layer = target.copper.tracks().first().map(|track| track.layer);
+    Some(target.source) != source || layer.is_none_or(|layer| active.and_then(|active| Uuid::parse_str(active).ok()) != Some(layer))
 }
 
 /// Submit the pending click's meander once the copper worker's dry run of exactly that request has
@@ -705,10 +727,12 @@ fn settle_click(state: &mut State, out: &mut Interaction) {
 }
 
 /// Pick the target under the pointer and request the dry run for the pointer's height and side on
-/// the view's copper worker, adopting the preview once it answers the latest request. A pointer
-/// outside the canvas keeps the last request; nothing new is requested while a click waits or a
-/// commit is pending. `connectivity` names the nets of tracks; without it a track is tuned by
-/// itself, without a pair or groups.
+/// the view's copper worker, adopting the preview once it answers the latest request. A click
+/// this frame (set by [`interact`]) is latched onto the request built here, at the click's
+/// position, and is dropped when there is none (the pointer on the track itself, or outside the
+/// canvas). A pointer outside the canvas keeps the last request; nothing new is requested while a
+/// click waits or a commit is pending. `connectivity` names the nets of tracks; without it a track
+/// is tuned by itself, without a pair or groups.
 pub(super) fn prepare_preview(
     response: &Response,
     camera: &Camera,
@@ -718,6 +742,7 @@ pub(super) fn prepare_preview(
     connectivity: Option<&Connectivity>,
 ) {
     let rect = response.rect;
+    let click = std::mem::take(&mut state.tune.click);
     if state.preparation.committing() || state.tune.pending.is_some() {
         return;
     }
@@ -751,6 +776,7 @@ pub(super) fn prepare_preview(
         tune.off = None;
     }
     let Some(target) = &tune.target else {
+        tune.awaiting = false;
         if tune.requested.take().is_some() {
             state.preparation.cancel();
         }
@@ -764,6 +790,7 @@ pub(super) fn prepare_preview(
     let Some(params) =
         request(&copper, member.as_ref(), offset, (tune.spacing_nm, tune.both_sides), group, (view.target.board, target.source.revision), true)
     else {
+        tune.awaiting = false;
         if tune.requested.take().is_some() {
             state.preparation.cancel();
         }
@@ -775,6 +802,11 @@ pub(super) fn prepare_preview(
     }
     let tune = &mut state.tune;
     tune.requested = Some(params.clone());
+    tune.awaiting = true;
+    if click {
+        // Committed by `settle_click` once the dry run of exactly this request passes.
+        tune.pending = Some(params.clone());
+    }
     let Some(target) = &tune.target else { return };
     let key = if command == TUNE_PAIR_LENGTH { "tune_pair_length" } else { "tune_track_length" };
     if let Some(report) = state.preparation.ready_report().map(|report| &report[key]) {
@@ -788,6 +820,7 @@ pub(super) fn prepare_preview(
         let group = chosen(&target.groups, tune.choice).map(|group| group.name.as_str());
         let label = label(&target.name, report, group, tune.unit);
         tune.shown = Some(Shown { params, paths, width_nm, label });
+        tune.awaiting = false;
     }
 }
 

@@ -69,9 +69,9 @@ fn the_pair_partner_is_the_nearest_parallel_track_beside_it() {
     narrow.width_nm = 100_000;
     let other_layer = track(fresh_id(), p(0, 300_000), p(10_000_000, 300_000));
     let candidates = [far.clone(), crossing, beyond.clone(), narrow, other_layer, near.clone()];
-    assert_eq!(partner_track(&own, &candidates).map(|t| t.id), Some(near.id));
-    assert_eq!(partner_track(&own, [&far, &beyond]).map(|t| t.id), Some(far.id));
-    assert!(partner_track(&own, [&beyond]).is_none());
+    assert_eq!(partner_track(&own, PairRole::Positive, &candidates).map(|t| t.id), Some(near.id));
+    assert_eq!(partner_track(&own, PairRole::Positive, [&far, &beyond]).map(|t| t.id), Some(far.id));
+    assert!(partner_track(&own, PairRole::Positive, [&beyond]).is_none());
 }
 
 /// A short stub of the other net beside one end of a long track is not its partner, even when it
@@ -82,10 +82,27 @@ fn a_short_stub_beside_one_end_is_not_the_partner() {
     let own = track(layer, p(0, 0), p(20_000_000, 0));
     let stub = track(layer, p(0, 300_000), p(1_500_000, 300_000));
     let beside = track(layer, p(0, 600_000), p(20_000_000, 600_000));
-    assert_eq!(partner_track(&own, [&stub, &beside]).map(|t| t.id), Some(beside.id));
-    assert!(partner_track(&own, [&stub]).is_none());
+    assert_eq!(partner_track(&own, PairRole::Positive, [&stub, &beside]).map(|t| t.id), Some(beside.id));
+    assert!(partner_track(&own, PairRole::Positive, [&stub]).is_none());
     // Hovering the stub, the long track beside all of it is its partner.
-    assert_eq!(partner_track(&stub, [&own]).map(|t| t.id), Some(own.id));
+    assert_eq!(partner_track(&stub, PairRole::Positive, [&own]).map(|t| t.id), Some(own.id));
+}
+
+/// A partner must be parallel as `pcb.tune_pair_length` requires, both ends within 2 nm of one
+/// distance from the positive track's line. A nearer track that drifts 5 nm over its length,
+/// within a small angle but refused by the command, does not hide an exactly parallel one
+/// further out; alone it gives no partner, so the hovered track is tuned by itself.
+#[test]
+fn a_drifting_track_is_not_the_partner() {
+    let layer = fresh_id();
+    let own = track(layer, p(0, 0), p(10_000_000, 0));
+    let drifted = track(layer, p(0, 300_000), p(10_000_000, 300_005));
+    let exact = track(layer, p(0, 600_000), p(10_000_000, 600_000));
+    assert_eq!(partner_track(&own, PairRole::Positive, [&drifted, &exact]).map(|t| t.id), Some(exact.id));
+    assert!(partner_track(&own, PairRole::Positive, [&drifted]).is_none());
+    // Hovering the negative track, the candidate is the positive one and its line is the reference.
+    assert_eq!(partner_track(&own, PairRole::Negative, [&drifted, &exact]).map(|t| t.id), Some(exact.id));
+    assert!(partner_track(&own, PairRole::Negative, [&drifted]).is_none());
 }
 
 /// A partner must lie within the edge-to-edge gap a coupled pair allows, as `pcb.tune_pair_length`
@@ -96,18 +113,18 @@ fn a_distant_track_of_the_other_net_is_not_the_partner() {
     let layer = fresh_id();
     let own = track(layer, p(0, 0), p(20_000_000, 0));
     let distant = track(layer, p(0, -4_500_000), p(20_000_000, -4_500_000));
-    assert!(partner_track(&own, [&distant]).is_none());
+    assert!(partner_track(&own, PairRole::Positive, [&distant]).is_none());
     // 1 mm edge to edge is still coupled; just beyond it is not.
     let edge = track(layer, p(0, 1_200_000), p(20_000_000, 1_200_000));
     let beyond = track(layer, p(0, -1_210_000), p(20_000_000, -1_210_000));
-    assert_eq!(partner_track(&own, [&edge, &distant]).map(|t| t.id), Some(edge.id));
-    assert!(partner_track(&own, [&beyond]).is_none());
+    assert_eq!(partner_track(&own, PairRole::Positive, [&edge, &distant]).map(|t| t.id), Some(edge.id));
+    assert!(partner_track(&own, PairRole::Positive, [&beyond]).is_none());
     // Wide tracks allow four widths: 0.5 mm tracks 2 mm apart edge to edge stay coupled.
     let mut wide = track(layer, p(0, 0), p(20_000_000, 0));
     wide.width_nm = 500_000;
     let mut wide_partner = track(layer, p(0, 2_500_000), p(20_000_000, 2_500_000));
     wide_partner.width_nm = 500_000;
-    assert_eq!(partner_track(&wide, [&wide_partner]).map(|t| t.id), Some(wide_partner.id));
+    assert_eq!(partner_track(&wide, PairRole::Positive, [&wide_partner]).map(|t| t.id), Some(wide_partner.id));
 }
 
 /// The groups listing a member, in order, and the choice that G steps wraps around them.
@@ -277,4 +294,33 @@ fn the_spacing_field_takes_auto_or_a_length() {
     assert_eq!(tool.spacing_label(Unit::Mm), "Auto");
     tool.select_spacing("0.25", Unit::Mm).unwrap();
     assert_eq!(tool.spacing_nm, Some(250_000));
+}
+
+/// A target stays only for the view input and active layer it was picked on: switching the active
+/// layer drops it, so a later click cannot tune copper on a layer that is not being routed.
+#[test]
+fn a_target_is_dropped_when_its_layer_is_not_active() {
+    let (layer, other) = (fresh_id(), fresh_id());
+    let source = ViewInput::picture(BoardTarget { project: fresh_id(), board: fresh_id() });
+    let target =
+        Target { source, copper: Copper::Track(track(layer, p(0, 0), p(10_000_000, 0))), name: "RXD2".into(), groups: Vec::new(), member: None };
+    let (active, switched) = (layer.to_string(), other.to_string());
+    assert!(!stale(&target, Some(source), Some(&active)));
+    assert!(stale(&target, Some(source), Some(&switched)), "another active layer");
+    assert!(stale(&target, Some(source), None), "no active layer");
+    assert!(stale(&target, None, Some(&active)), "no view input");
+}
+
+/// A dry run the preview has not adopted keeps the host repainting until it answers, and only
+/// while the tool is armed; dropping the target, or the tool, forgets it with any unlatched click.
+#[test]
+fn an_unadopted_dry_run_waits_for_a_repaint() {
+    let mut tool = TuneTool { tool: true, awaiting: true, click: true, ..TuneTool::default() };
+    assert!(tool.awaiting_preview());
+    tool.drop_target();
+    assert!(!tool.awaiting_preview());
+    assert!(!tool.click);
+    tool.awaiting = true;
+    tool.cancel();
+    assert!(!tool.awaiting_preview(), "a disarmed tool waits for nothing");
 }
