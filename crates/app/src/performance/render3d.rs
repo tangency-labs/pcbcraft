@@ -273,8 +273,8 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
     // Fill the tessellation directory once, as an earlier session would have.
     let (reference, _) = workload.first_frame(Tessellation::Cached)?;
     let cached = workload.cached_tessellations();
-    if cached == 0 {
-        return Err("no STEP tessellation was stored for reuse".into());
+    if cached != embedded.len() {
+        return Err(format!("cached {cached} of {} STEP tessellations", embedded.len()));
     }
     let scene_sha256 = reference.scene_sha256();
     let expected = reference.bodies().ok_or("the scene built no component bodies")?;

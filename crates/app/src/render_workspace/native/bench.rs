@@ -169,7 +169,7 @@ impl Workload {
     /// the substrate, the board passes and the component bodies, and pack the complete scene.
     pub(crate) fn first_frame(&mut self, tessellation: Tessellation) -> Result<(Frame, Cache), String> {
         let directory = self.directory(tessellation);
-        let mut cache = gpu::PreviewCache::new(&self.input.project, self.board()?, self.request.revision)?;
+        let mut cache = gpu::PreviewCache::without_mesh_cache(&self.input.project, self.board()?, self.request.revision)?;
         cache.meshes = Some(MeshCache(directory));
         let mut cache = Some(cache);
         let mesh = build_progressive(&self.input, self.request, &mut cache, None)?;
