@@ -190,7 +190,7 @@ impl SliverCheck {
         let side = if self.face == 0 { "Front" } else { "Back" };
         Some(Violation {
             kind: Kind::MaskSliver,
-            message: format!("{side} solder mask sliver {} is below the {} rule", mm(sliver.gap), mm(limit)),
+            message: format!("{side} solder mask sliver {} is below the {} rule", crate::board::gap_text::millimetres(sliver.gap), mm(limit)),
             at: sliver.at,
             items: names(sliver.openings),
             clearance: None,

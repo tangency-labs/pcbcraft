@@ -229,7 +229,7 @@ impl HoleCheck {
         let message = if gap <= 0. {
             format!("Drilled holes overlap or touch; distance {} is below the {} rule", mm(0.), mm(limit as f64))
         } else {
-            format!("Hole-to-hole distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            format!("Hole-to-hole distance {} is below the {} rule", crate::board::gap_text::millimetres(gap), mm(limit as f64))
         };
         Some(violation(Kind::HoleToHole, message, super::Measure::new(gap, limit), (&hole.name, &hole.contour), (&near.name, &near.contour)))
     }
@@ -304,7 +304,7 @@ impl HoleCheck {
         let message = if gap <= 0. {
             format!("Drilled hole touches copper of another net; distance {} is below the {} rule", mm(0.), mm(limit as f64))
         } else {
-            format!("Hole-to-copper distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            format!("Hole-to-copper distance {} is below the {} rule", crate::board::gap_text::millimetres(gap), mm(limit as f64))
         };
         violation(
             Kind::HoleToCopper,
