@@ -413,6 +413,7 @@ impl Drc {
         let report = &ran.report;
         let back = keymap.consume(ctx, crate::keymap::BOARD_PREVIOUS_FINDING);
         if back || keymap.consume(ctx, crate::keymap::BOARD_NEXT_FINDING) {
+            self.restoring = false;
             self.destination = step_index(self.focus, report.offset, report.violations.len(), report.total, !back);
         }
     }
@@ -443,11 +444,13 @@ impl Drc {
     pub(super) fn turn_page(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>) -> Result<(), String> {
         let Some(ran) = self.result.as_ref().filter(|ran| ran.current(session, Some(target))) else {
             self.destination = None;
+            self.restoring = false;
             return Err(OUT_OF_DATE.into());
         };
         let result = self.request(session, target, trail, ran.report.filter.clone());
         if result.is_err() {
             self.destination = None;
+            self.restoring = false;
         }
         result
     }
@@ -507,6 +510,7 @@ impl Drc {
             self.focus = None;
             self.clear_focus_hints();
             if !self.waiting {
+                self.restoring = false;
                 self.notice = Some(OUT_OF_DATE.into());
             }
         }
@@ -520,40 +524,52 @@ impl Drc {
         if let Some(completion) = completion
             && completion.id == self.generation
         {
-            self.waiting = false;
-            self.focus = None;
-            self.clear_focus_hints();
-            let destination = self.destination.take();
-            if Some(completion.source.target()) != target || !completion.source.is_current(session) {
-                self.notice = Some("Board changed; check discarded".into());
-            } else {
-                match completion.report {
-                    Ok(Some(report)) => {
-                        self.destination = destination.filter(|&index| index < report.total);
-                        if self.restoring {
-                            self.destination = self.bookmark.as_ref().and_then(|b| b.find(&report));
-                            if self.destination.is_some() || report.next.is_none() {
-                                self.restoring = false;
-                                if self.destination.is_none() {
-                                    self.bookmark = None;
-                                    self.destination = (report.total > 0).then_some(report.offset);
-                                }
-                            } else {
-                                // Continue through the existing page action, one job at a time.
-                                self.destination = report.next_offset;
+            self.finish_completion(session, target, completion);
+        }
+        self.queue.busy() || changed
+    }
+
+    /// Apply a terminal completion matching the current generation.
+    fn finish_completion(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>, completion: jobs::Completion) {
+        self.waiting = false;
+        self.focus = None;
+        self.clear_focus_hints();
+        let destination = self.destination.take();
+        if Some(completion.source.target()) != target || !completion.source.is_current(session) {
+            self.restoring = false;
+            self.notice = Some("Board changed; check discarded".into());
+        } else {
+            match completion.report {
+                Ok(Some(report)) => {
+                    self.destination = destination.filter(|&index| index < report.total);
+                    if self.restoring {
+                        self.destination = self.bookmark.as_ref().and_then(|b| b.find(&report));
+                        if self.destination.is_some() || report.next.is_none() || report.next_offset.is_none() {
+                            self.restoring = false;
+                            if self.destination.is_none() {
+                                self.bookmark = None;
+                                self.destination = (report.total > 0).then_some(report.offset);
                             }
+                        } else {
+                            // Continue through the existing page action, one job at a time.
+                            self.destination = report.next_offset;
                         }
-                        self.reset_scroll = true;
-                        let trail = std::mem::take(&mut self.requested);
-                        self.result = Some(Ran { source: completion.source, report, trail });
-                        self.notice = None;
                     }
-                    Ok(None) => self.notice = Some("Check canceled".into()),
-                    Err(error) => self.notice = Some(error),
+                    self.reset_scroll = true;
+                    let trail = std::mem::take(&mut self.requested);
+                    self.result = Some(Ran { source: completion.source, report, trail });
+                    self.notice = None;
+                }
+                Ok(None) => {
+                    self.restoring = false;
+                    self.notice = Some("Check canceled".into());
+                }
+                Err(error) => {
+                    self.restoring = false;
+                    self.notice = Some(error);
                 }
             }
         }
-        self.queue.busy() || changed
     }
 
     /// Discard any read-only focus cues (hidden-layer warning and deferred-frame hint).
@@ -884,6 +900,8 @@ impl Drc {
                             format!("board_drc:{}:page:previous", view.0),
                         );
                         if previous.clicked() {
+                            self.restoring = false;
+                            self.destination = None;
                             let mut trail = ran.trail.clone();
                             trail.pop();
                             action = Action::Page { trail };
@@ -897,6 +915,8 @@ impl Drc {
                         if next.clicked()
                             && let Some(cursor) = &report.next
                         {
+                            self.restoring = false;
+                            self.destination = None;
                             action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
                         }
                     });
@@ -923,6 +943,7 @@ impl Drc {
                             if !back && !forward {
                                 return None;
                             }
+                            self.restoring = false;
                             step_index(self.focus, report.offset, report.violations.len(), report.total, !back)
                         });
                         let Some(index) = target else { return };
@@ -965,6 +986,7 @@ impl Drc {
                             row.scroll_to_me(Some(egui::Align::Center));
                         }
                         if row.clicked() && !self.waiting {
+                            self.restoring = false;
                             self.destination = None;
                             self.focus = Some(index);
                             self.waiver = None;
@@ -984,6 +1006,7 @@ impl Drc {
                     if picked.is_some() || self.waiver != before {
                         self.focus = None;
                         self.bookmark = None;
+                        self.restoring = false;
                     }
                     if let Some(picked) = picked {
                         action = picked;
@@ -2059,5 +2082,165 @@ mod tests {
         assert!(drc.invalidate_stale_deferred_frame(&session, Some(target)));
         assert!(!drc.has_deferred_frame_hint());
         assert!(!drc.invalidate_stale_deferred_frame(&session, Some(target)));
+    }
+
+    /// An aborted or failed page during multi-page bookmark restoration must clear `restoring`
+    /// so later manual page turns and cross-page keyboard steps are not hijacked by the stale
+    /// bookmark scan.
+    #[test]
+    fn drc_aborted_multi_page_restore_does_not_hijack_subsequent_navigation() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let bottom =
+            session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Bottom").unwrap().id.to_string();
+        for row in 0..3 {
+            let y_nm = row * 2_000_000;
+            let points = [Point { x_nm: 0, y_nm }, Point { x_nm: 5_000_000, y_nm }];
+            session
+                .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+                .unwrap();
+        }
+
+        let poll_done = |drc: &mut Drc, session: &Session| {
+            for _ in 0..200 {
+                drc.poll(session, Some(target));
+                if !drc.pending() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(!drc.pending());
+        };
+
+        let mut drc = Drc::default();
+        drc.page_limit = Some(1);
+        drc.run(&session, target).unwrap();
+        poll_done(&mut drc, &session);
+        let page0 = drc.result.as_ref().expect("expected page 0");
+        assert_eq!(page0.report.offset, 0);
+        assert!(page0.report.total >= 3);
+        let page0_next = page0.report.next.clone().expect("expected page 1 cursor");
+        let page0_source = page0.source.clone();
+
+        drc.turn_page(&session, target, vec![page0_next.clone()]).unwrap();
+        poll_done(&mut drc, &session);
+        let page1_next = drc.result.as_ref().expect("expected page 1").report.next.clone().expect("expected page 2 cursor");
+        let page2_trail = vec![page0_next.clone(), page1_next];
+
+        drc.turn_page(&session, target, page2_trail.clone()).unwrap();
+        poll_done(&mut drc, &session);
+        assert_eq!(drc.result.as_ref().unwrap().report.offset, 2);
+        drc.set_focus_hints(2, None, &BTreeSet::new(), false);
+
+        // 1. Worker error on page 1 during multi-page restore clears `restoring` so manual page
+        //    turns and cross-page keyboard steps are honored.
+        drc.run(&session, target).unwrap();
+        assert!(drc.restoring);
+        poll_done(&mut drc, &session);
+        assert!(drc.restoring);
+        assert_eq!(drc.destination, Some(1));
+
+        drc.waiting = true;
+        drc.finish_completion(
+            &session,
+            Some(target),
+            jobs::Completion {
+                id: drc.generation,
+                source: page0_source.clone(),
+                report: Err("worker disconnected".into()),
+                schedule_failure: None,
+                queue_wait_ns: 0,
+                run_ns: 0,
+            },
+        );
+        assert!(!drc.waiting);
+        assert!(!drc.restoring);
+        assert_eq!(drc.destination, None);
+        assert_eq!(drc.notice.as_deref(), Some("worker disconnected"));
+
+        drc.turn_page(&session, target, vec![page0_next.clone()]).unwrap();
+        poll_done(&mut drc, &session);
+        assert_eq!(drc.result.as_ref().unwrap().report.offset, 1);
+        assert!(!drc.restoring);
+        assert_eq!(drc.destination, None);
+
+        drc.destination = Some(0);
+        drc.turn_page(&session, target, Vec::new()).unwrap();
+        poll_done(&mut drc, &session);
+        assert_eq!(drc.result.as_ref().unwrap().report.offset, 0);
+        assert!(!drc.restoring);
+        assert_eq!(drc.destination, Some(0));
+
+        // 2. Internal cancellation (`Ok(None)`) during multi-page restore also clears `restoring`.
+        drc.turn_page(&session, target, page2_trail).unwrap();
+        poll_done(&mut drc, &session);
+        drc.set_focus_hints(2, None, &BTreeSet::new(), false);
+        drc.run(&session, target).unwrap();
+        poll_done(&mut drc, &session);
+        assert!(drc.restoring);
+        assert_eq!(drc.destination, Some(1));
+
+        drc.waiting = true;
+        drc.finish_completion(
+            &session,
+            Some(target),
+            jobs::Completion {
+                id: drc.generation,
+                source: page0_source.clone(),
+                report: Ok(None),
+                schedule_failure: None,
+                queue_wait_ns: 0,
+                run_ns: 0,
+            },
+        );
+        assert!(!drc.waiting);
+        assert!(!drc.restoring);
+        assert_eq!(drc.destination, None);
+        assert_eq!(drc.notice.as_deref(), Some("Check canceled"));
+
+        drc.turn_page(&session, target, vec![page0_next]).unwrap();
+        poll_done(&mut drc, &session);
+        assert_eq!(drc.result.as_ref().unwrap().report.offset, 1);
+        assert!(!drc.restoring);
+        assert_eq!(drc.destination, None);
+
+        // 3. Stale completion, `turn_page` error, and obsolete report while idle all clear
+        //    `restoring`.
+        drc.restoring = true;
+        drc.waiting = true;
+        drc.destination = Some(1);
+        drc.finish_completion(
+            &session,
+            None,
+            jobs::Completion {
+                id: drc.generation,
+                source: page0_source,
+                report: Ok(None),
+                schedule_failure: None,
+                queue_wait_ns: 0,
+                run_ns: 0,
+            },
+        );
+        assert!(!drc.restoring);
+        assert_eq!(drc.destination, None);
+
+        let extra = [Point { x_nm: 0, y_nm: 6_000_000 }, Point { x_nm: 5_000_000, y_nm: 6_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":50_000,"points":extra,"expected_revision":session.revision()}))
+            .unwrap();
+        drc.restoring = true;
+        drc.destination = Some(1);
+        assert!(drc.turn_page(&session, target, Vec::new()).is_err());
+        assert!(!drc.restoring);
+        assert_eq!(drc.destination, None);
+
+        drc.restoring = true;
+        drc.destination = Some(1);
+        drc.poll(&session, Some(target));
+        assert!(!drc.restoring);
+        assert_eq!(drc.destination, None);
+        assert!(drc.result.is_none());
     }
 }
