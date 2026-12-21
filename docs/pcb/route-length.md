@@ -80,10 +80,11 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
   short pieces there measures the same as one track: the path reaches the land
   at the free end of those pieces. A piece inside both a pad and a via in that
   pad counts once. A track that ends on the middle of a piece inside a land
-  reaches the land along both halves of it, so that path is `ambiguous`. A
-  track that passes straight through a land, with copper arriving on both sides
-  and no free end inside, reaches it at the deepest end of a track arriving
-  from outside, however the piece inside the land is split. A track end counts
+  reaches the land along both halves of it, so that path is `ambiguous`, and so
+  does a track that crosses the middle of such a piece without ending inside the
+  land. A route that passes straight through a land, with copper arriving on
+  both sides and no free end inside, reaches it at the point of its copper
+  nearest the land's centre, however its tracks are split. A track end counts
   as inside a land when the track's copper around it reaches the land, so a
   joint drawn on or just past a pad's edge measures like one just inside it.
 - **Junctions.** Tracks split where another track meets them, so a T-junction

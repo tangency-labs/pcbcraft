@@ -364,51 +364,95 @@ fn a_track_ending_on_a_piece_inside_a_via_is_ambiguous() {
     assert!(path["reasons"][0].as_str().unwrap().contains("parallel"), "{path}");
 }
 
+/// The pass-through fixture: the session, the measured target, the from and to pad
+/// addresses and the two pad centres.
+type PassThrough = (Session, Value, Value, Value, Point, Point);
+
+/// A route from the first net pad to the third through a 1 mm via 3 mm below the first pad,
+/// down to the back layer and up again through a 0.5 mm via under the third pad. `top` gives
+/// the top-layer polylines from the first pad to the first via from the first pad's centre
+/// and the via's centre; they are added before the rest of the route.
+fn pass_through_fixture(top: &dyn Fn(Point, Point) -> Vec<Vec<Point>>) -> PassThrough {
+    let mut session = routed_fixture();
+    let board = view(&session).target.board;
+    let layers = copper_layers(&session);
+    known_thickness(&mut session, board);
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let (mid_a, mid_b) = (Point { x_nm: a.x_nm, y_nm: a.y_nm - 3_000_000 }, Point { x_nm: b.x_nm, y_nm: a.y_nm - 3_000_000 });
+    for (at, diameter) in [(mid_a, 1_000_000), (mid_b, 500_000)] {
+        session
+            .apply(ADD_VIA, &json!({"board":board,"at":at,"via_diameter_nm":diameter,"via_drill_nm":300_000,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    for points in top(a, mid_a) {
+        route(&mut session, layers[0], &points);
+    }
+    route(&mut session, layers[1], &[mid_a, mid_b]);
+    route(&mut session, layers[0], &[mid_b, b]);
+    (session, target, from, to, a, b)
+}
+
 /// A track passing straight through a via's land, with copper arriving on both sides and no
-/// free end inside, reaches the via at the deeper of the two ends arriving from outside,
-/// whether or not the piece inside the land is split at the via's centre. The top route
-/// enters the first via's 0.5 mm land 0.3 mm before the centre, the inner piece ends
-/// 0.25 mm past it, and a 0.75 mm stub leaves from there: the deeper entry is the inner
-/// piece's far end, so the path counts the whole 0.55 mm piece in both drawings. The land is
-/// wide enough that no two of the 0.2 mm tracks' copper touches except at shared ends, so
-/// the pieces meet only where they are drawn to meet.
+/// free end inside, reaches the via at the point of its copper nearest the via's centre,
+/// however the drawn copper is split. The top route enters the 0.5 mm land 0.25 mm before
+/// the centre, leaves it 0.3 mm past the centre and goes on 0.7 mm as a stub. Drawn whole,
+/// with the inner piece split at the centre, with the incoming track split 0.48 mm before
+/// the centre inside the land, or both, the path reaches the via at its centre: 3 mm on top,
+/// and the 1 mm from the centre to the stub's end is the stub. Joining at the deeper end of
+/// a track arriving from outside would instead depend on where the incoming track is split.
+/// Every piece is longer than the 0.2 mm track width, so pieces meet only where they are
+/// drawn to meet.
 #[test]
 fn a_track_through_a_via_land_measures_the_same_when_split() {
-    let measured = |split: bool| {
-        let mut session = routed_fixture();
-        let board = view(&session).target.board;
-        let layers = copper_layers(&session);
-        known_thickness(&mut session, board);
-        let (_, pads, target) = net_pads(&session);
-        let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
-        let (a, b) = (center(&session, &from), center(&session, &to));
-        let (mid_a, mid_b) = (Point { x_nm: a.x_nm, y_nm: a.y_nm - 3_000_000 }, Point { x_nm: b.x_nm, y_nm: a.y_nm - 3_000_000 });
-        for (at, diameter) in [(mid_a, 1_000_000), (mid_b, 500_000)] {
-            session
-                .apply(
-                    ADD_VIA,
-                    &json!({"board":board,"at":at,"via_diameter_nm":diameter,"via_drill_nm":300_000,"expected_revision":session.revision()}),
-                )
-                .unwrap();
-        }
-        let enter = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm + 300_000 };
-        let leave = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm - 250_000 };
-        let stub_end = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm - 1_000_000 };
-        let top: Vec<Point> = if split { vec![a, enter, mid_a, leave, stub_end] } else { vec![a, enter, leave, stub_end] };
-        route(&mut session, layers[0], &top);
-        route(&mut session, layers[1], &[mid_a, mid_b]);
-        route(&mut session, layers[0], &[mid_b, b]);
+    let measured = |split_inner: bool, split_incoming: bool| {
+        let (mut session, target, from, to, a, b) = pass_through_fixture(&|a, mid_a| {
+            let at = |offset: i64| Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm + offset };
+            let mut top = vec![a];
+            if split_incoming {
+                top.push(at(480_000));
+            }
+            top.push(at(250_000));
+            if split_inner {
+                top.push(mid_a);
+            }
+            top.extend([at(-300_000), at(-1_000_000)]);
+            vec![top]
+        });
         let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
         let path = reply["route_length"]["path"].clone();
-        assert_eq!(path["status"], "measured", "split {split}, reasons: {}", path["reasons"]);
-        assert_eq!(path["stub_total"], 1, "split {split}: {}", path["stubs"]);
-        assert_eq!(nm(&path["stubs"][0]["length_nm"]), 750_000, "split {split}");
-        (nm(&path["length_nm"]), 6_250_000 + (b.x_nm - a.x_nm))
+        let case = format!("inner split {split_inner}, incoming split {split_incoming}");
+        assert_eq!(path["status"], "measured", "{case}, reasons: {}", path["reasons"]);
+        assert_eq!(path["stub_total"], 1, "{case}: {}", path["stubs"]);
+        assert_eq!(nm(&path["stubs"][0]["length_nm"]), 1_000_000, "{case}: the stub runs from the via centre");
+        assert_eq!(nm(&path["length_nm"]), 6_000_000 + (b.x_nm - a.x_nm), "{case}: the path reaches the via at its centre");
     };
-    let (whole, expected) = measured(false);
-    let (split, _) = measured(true);
-    assert_eq!(whole, expected, "the path reaches the via at the deeper entry");
-    assert_eq!(split, whole, "splitting the piece inside the land must not move the join");
+    for (split_inner, split_incoming) in [(false, false), (true, false), (false, true), (true, true)] {
+        measured(split_inner, split_incoming);
+    }
+}
+
+/// A piece drawn wholly inside a via's land and crossed in its middle by a track that passes
+/// through the land without ending inside it reaches the land along both halves, as a track
+/// ending on the piece's middle does: the crossing track joins the via at the via's centre,
+/// 0.2 mm past the crossing, so each half of the piece closes a loop beside the path and the
+/// routed length is not unique.
+#[test]
+fn a_track_crossing_a_piece_inside_a_via_is_ambiguous() {
+    // The piece runs across the land 0.2 mm before the centre; the top track runs from the
+    // first pad straight through the via's centre and on 1 mm past it.
+    let (mut session, target, from, to, _, _) = pass_through_fixture(&|a, mid_a| {
+        let piece_y = mid_a.y_nm + 200_000;
+        vec![
+            vec![Point { x_nm: mid_a.x_nm - 300_000, y_nm: piece_y }, Point { x_nm: mid_a.x_nm + 200_000, y_nm: piece_y }],
+            vec![a, Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm - 1_000_000 }],
+        ]
+    });
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let path = &reply["route_length"]["path"];
+    assert_eq!(path["status"], "ambiguous", "{path}");
+    assert!(path["reasons"][0].as_str().unwrap().contains("parallel"), "{path}");
 }
 
 /// An arc route counts its swept length, in the path, the totals and the record's own length.
