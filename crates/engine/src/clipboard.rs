@@ -5,6 +5,7 @@ use crate::{
     schematic::{Point, Terminal, WireEndpoint},
     selection::Selection,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -27,6 +28,8 @@ const NPTH_FORMAT: &str = "pcbcraft-clipboard/6";
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/7";
 const RATED_PART_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/10";
+const BINARY_STEP_FORMAT: &str = "pcbcraft-clipboard/16";
+const SWAP_GROUP_FORMAT: &str = "pcbcraft-clipboard/17";
 
 /// Capability of the copied footprint definitions, ordered by the envelope they require.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -35,10 +38,16 @@ pub(crate) enum HoleContent {
     Npth,
     Slot,
 }
+pub mod blocks;
 mod hierarchy;
 mod preview;
 pub(crate) use hierarchy::hierarchy_objects;
 pub use preview::SchematicPastePreview;
+
+/// Whether a captured part pins a symbol with authored pin or gate exchange groups.
+pub(crate) fn has_swap_groups(project: &crate::Project) -> bool {
+    project.components.values().any(|part| !part.definition.swap_groups().is_empty())
+}
 
 /// Wire format uses the native codecs for definition qualification and whole-fragment validation.
 #[derive(Serialize, Deserialize)]
@@ -48,6 +57,10 @@ struct Envelope {
     kind: String,
     anchor: Point,
     documents: BTreeMap<String, String>,
+    /// Only non-UTF-8 STEP payloads need a binary transport. Ordinary fragments
+    /// keep the original text representation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    binary_steps: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_sheet: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -90,9 +103,13 @@ fn invalid(message: impl ToString) -> CommandError {
 }
 
 /// Allocate only inside a disposable candidate. The session reserves the high water on commit.
+/// Every ID up to the maximum can be handed out; `cursor` then passes it and the next call fails.
 pub(crate) fn allocate(cursor: &mut u64) -> Result<u64, CommandError> {
     let id = *cursor;
-    *cursor = cursor.checked_add(1).filter(|next| *next <= crate::MAX_OBJECT_ID).ok_or_else(|| invalid("clipboard exhausts object IDs"))?;
+    if id > crate::MAX_OBJECT_ID {
+        return Err(invalid("clipboard exhausts object IDs"));
+    }
+    *cursor = id + 1;
     Ok(id)
 }
 
@@ -117,6 +134,13 @@ pub(crate) fn transform_text(text: &mut crate::sheet_text::Text, anchor: Point, 
     text.validate().map_err(invalid)
 }
 
+/// Move and turn one pasted drawing with the whole-group transform and check it again. The
+/// committed paste and its preview both use this, so they place drawings by the same rule.
+pub(crate) fn transform_graphic(graphic: &mut crate::sheet_graphics::SheetGraphic, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
+    graphic.shape = graphic.shape.mapped(|point| transformed(point, anchor, at, turns))?;
+    graphic.validate().map_err(invalid)
+}
+
 impl Fragment {
     /// Capture exactly the selected objects. Unselected endpoints become independent free endpoints;
     /// selected wire routes retain their full geometry and shared endpoint identities.
@@ -134,11 +158,17 @@ impl Fragment {
         if items.is_empty() || &found != items {
             return Err(invalid("copy needs existing selected objects"));
         }
-        let mut sheet = crate::sheets::SchematicSheet::empty(project.sheet_target().id(), "Clipboard".into());
+        let source_sheet = &project.sheets[project.sheet_index];
+        let mut sheet = crate::sheets::SchematicSheet::empty(source_sheet.sheet_id, source_sheet.sheet_name.clone());
+        if !source_sheet.parameters.is_empty() {
+            sheet.page = source_sheet.page;
+            sheet.parameters = source_sheet.parameters.clone();
+        }
         sheet.occurrence_id = project.sheet_occurrence(project.sheet_target()).map(|record| record.id);
         sheet.symbols = Arc::new(project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).cloned().collect());
         sheet.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
         sheet.texts = Arc::new(project.texts().iter().filter(|t| items.texts.contains(&t.object_id())).cloned().collect());
+        sheet.graphics = Arc::new(project.graphics().iter().filter(|g| items.graphics.contains(&g.object_id())).cloned().collect());
         let symbols: BTreeSet<_> = sheet.symbols.iter().map(|s| s.ordinal).collect();
         let labels: BTreeSet<_> = sheet.net_labels.iter().map(|l| l.id).collect();
         let mut detached = BTreeMap::new();
@@ -169,7 +199,7 @@ impl Fragment {
         }
         sheet.no_connect_ends =
             Arc::new(project.no_connect_ends.iter().filter_map(|id| detached.get(&WireEndpoint::Junction(*id)).copied()).collect());
-        Self::captured(project, vec![sheet], cursor, false, intent_scope)
+        Self::captured(project, vec![sheet], cursor, false, intent_scope, None)
     }
 
     /// Keep only captured sheets, their live components and exact package intent. This shared
@@ -177,20 +207,33 @@ impl Fragment {
     /// Persistent net IDs and project-owned part groups stay with the source; pasted named
     /// networks receive destination IDs and duplicated parts start without group membership.
     /// Internal sheet remapping retains intent already qualified by the enclosing capture.
+    /// Only whole-sheet blocks may supply an origin for otherwise anchorless bus drawings.
     fn captured(
         project: &Project,
         sheets: Vec<crate::sheets::SchematicSheet>,
         cursor: u64,
         cut_sheets: bool,
         intent_scope: IntentScope,
+        fallback_anchor: Option<Point>,
     ) -> Result<Self, CommandError> {
         let components: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.component)).collect();
         let symbols: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.ordinal)).collect();
         let mut fragment = project.clone();
+        // A clipboard fragment owns selected pins, never the project's revision history.
+        fragment.local_library = Arc::default();
+        fragment.linked_steps = Arc::default();
         fragment.net_registry = Arc::default();
+        fragment.design_rules = Arc::default();
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
+        fragment.decoupling = Arc::new(project.decoupling.within(&components));
+        fragment.rating_rules = Arc::default();
+        fragment.erc_waivers = Arc::default();
+        fragment.simulation_setups = Arc::default();
+        fragment.review_comments = Arc::default();
+        fragment.owns_comments = false;
+        fragment.page_reference_settings = None;
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
         Arc::make_mut(&mut fragment.components).retain(|id, _| components.contains(id));
@@ -245,6 +288,8 @@ impl Fragment {
             .or_else(|| fragment.hierarchical_labels().first().map(|l| l.at))
             .or_else(|| fragment.sheet_symbols().first().map(|s| s.at))
             .or_else(|| fragment.texts().first().map(|t| t.at))
+            .or_else(|| fragment.graphics().first().and_then(|g| g.shape.points().first().copied()))
+            .or(fallback_anchor)
             .ok_or_else(|| invalid("nothing to copy"))?;
         Ok(Self { project: Arc::new(fragment), anchor, cut_sheets })
     }
@@ -252,29 +297,49 @@ impl Fragment {
     /// Decode bounded native text: version 1 is flat; version 2 contains a closed hierarchy tree
     /// or root interfaces. Version 3 requires locked parts; version 6 requires pinned non-plated
     /// holes, version 7 plated slots, version 8 device supply ranges, and version 10 both supply
-    /// ranges and slots. These feature envelopes permit locks and use flat scope when
-    /// `root_sheet` is omitted or null. All versions reject board owners, orphan scope and
-    /// invalid records before destination edits or identity allocation.
+    /// ranges and slots. Version 17 requires pinned swap groups without binary STEP payloads.
+    /// These feature envelopes permit locks and use flat scope when `root_sheet` is omitted or
+    /// null. All versions reject board owners, orphan scope and invalid records before edits.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
         }
         let envelope: Envelope =
             serde_json::from_str(text).map_err(|_| invalid("Clipboard does not contain a supported PCBcraft design fragment."))?;
-        let lock_capable =
-            matches!(envelope.format.as_str(), DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT);
+        let lock_capable = matches!(
+            envelope.format.as_str(),
+            DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT | BINARY_STEP_FORMAT | SWAP_GROUP_FORMAT
+        );
         if !(lock_capable || matches!(envelope.format.as_str(), FORMAT | HIERARCHY_FORMAT))
             || envelope.kind != "schematic"
             || !crate::wire::valid_point(&envelope.anchor)
         {
             return Err(invalid("Unsupported clipboard format or editor kind."));
         }
-        let documents = envelope.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
+        let binary = envelope.format == BINARY_STEP_FORMAT;
+        if binary == envelope.binary_steps.is_empty() {
+            return Err(invalid("Binary STEP payloads require clipboard format 16."));
+        }
+        let mut documents: BTreeMap<_, _> = envelope.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
+        for (path, encoded) in envelope.binary_steps {
+            if !crate::persistence::assets::is_model_asset_path(&path) || documents.contains_key(&path) {
+                return Err(invalid("Invalid or duplicate clipboard STEP path"));
+            }
+            let bytes = STANDARD.decode(encoded).map_err(invalid)?;
+            if std::str::from_utf8(&bytes).is_ok() {
+                return Err(invalid("Text STEP payloads belong in clipboard documents."));
+            }
+            documents.insert(path, bytes);
+        }
         let project = crate::persistence::decode_documents(&documents).map_err(invalid)?;
+        let grouped = envelope.format == SWAP_GROUP_FORMAT;
+        if !binary && grouped != has_swap_groups(&project) {
+            return Err(invalid("clipboard swap-group format must match its pinned symbols"));
+        }
         let has_locks = project.components.values().any(|part| part.designator_locked);
         if (envelope.format == DESIGNATOR_LOCK_FORMAT && !has_locks) || (has_locks && !lock_capable) {
             return Err(invalid(
-                "Designator locks require clipboard format 3, 6, 7, 8 or 10, and format 3 requires at least one locked part instance.",
+                "Designator locks require clipboard format 3, 6, 7, 8, 10, 16 or 17, and format 3 requires at least one locked part instance.",
             ));
         }
         let hierarchical = envelope.format == HIERARCHY_FORMAT || (lock_capable && envelope.root_sheet.is_some());
@@ -293,20 +358,24 @@ impl Fragment {
             project
         };
         let fragment = Self { project, anchor: envelope.anchor, cut_sheets: envelope.cut_sheets };
-        if envelope.format != fragment.native_format(hierarchical) {
+        if !binary && envelope.format != fragment.native_format(hierarchical) {
             return Err(invalid("clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         fragment.validate_scope(hierarchical)?;
         Ok(fragment)
     }
 
+    fn retained_footprints(&self) -> impl Iterator<Item = &Arc<crate::board::definition::FootprintDefinition>> {
+        let assigned = self.project.schematic_packages.definitions.values();
+        let variants = self.project.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.footprints.values());
+        assigned.chain(variants)
+    }
+
     /// Include assigned footprints and the exact closure of selected native parts, even
     /// when a hole belongs to an unselected package variant retained for offline paste.
     pub(crate) fn hole_content(&self) -> HoleContent {
-        let assigned = self.project.schematic_packages.definitions.values();
-        let variants = self.project.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.footprints.values());
         let mut content = HoleContent::Legacy;
-        for footprint in assigned.chain(variants) {
+        for footprint in self.retained_footprints() {
             if footprint.has_plated_slots() {
                 return HoleContent::Slot;
             }
@@ -317,8 +386,16 @@ impl Fragment {
         content
     }
 
-    /// Use the schematic envelope for the copied ratings, holes, locks and hierarchy.
+    /// Determine whether a copied circuit contains explicit swap groups on pinned symbols.
+    pub(crate) fn has_swap_groups(&self) -> bool {
+        has_swap_groups(&self.project)
+    }
+
+    /// Use the schematic envelope for the copied swap groups, ratings, holes, locks and hierarchy.
     fn native_format(&self, hierarchical: bool) -> &'static str {
+        if self.has_swap_groups() {
+            return SWAP_GROUP_FORMAT;
+        }
         match (self.has_rated_parts(), self.hole_content()) {
             (true, HoleContent::Slot) => RATED_SLOT_FORMAT,
             (true, _) => RATED_PART_FORMAT,
@@ -331,18 +408,27 @@ impl Fragment {
     }
 
     /// Serialize just the fragment; no paths, credentials, unused definitions or source files travel.
-    /// Feature envelopes preserve ratings and hole definitions, including their combination.
+    /// Feature envelopes preserve swap groups, ratings and hole definitions, including combinations.
     pub fn to_text(&self) -> Result<String, CommandError> {
-        let documents = crate::persistence::encode_documents(self.project.clone())
-            .map_err(invalid)?
-            .into_iter()
-            .map(|(path, bytes)| String::from_utf8(bytes).map(|text| (path, text)).map_err(invalid))
-            .collect::<Result<_, _>>()?;
+        let mut documents = BTreeMap::new();
+        let mut binary_steps = BTreeMap::new();
+        for (path, bytes) in crate::persistence::encode_documents(self.project.clone()).map_err(invalid)? {
+            match String::from_utf8(bytes) {
+                Ok(text) => {
+                    documents.insert(path, text);
+                }
+                Err(error) if crate::persistence::assets::is_model_asset_path(&path) => {
+                    binary_steps.insert(path, STANDARD.encode(error.as_bytes()));
+                }
+                Err(error) => return Err(invalid(error)),
+            }
+        }
         let text = serde_json::to_string(&Envelope {
-            format: self.native_format(self.has_hierarchy()).into(),
+            format: if binary_steps.is_empty() { self.native_format(self.has_hierarchy()) } else { BINARY_STEP_FORMAT }.into(),
             kind: "schematic".into(),
             anchor: self.anchor,
             documents,
+            binary_steps,
             cut_sheets: self.cut_sheets,
             root_sheet: self.has_hierarchy().then(|| self.project.sheet_target().id()),
         })
@@ -376,11 +462,20 @@ impl Fragment {
     }
 
     /// Build a cancellable placement candidate and its new selection. Copied connectivity remains
-    /// separate from existing geometry except for explicitly retained named-net semantics.
+    /// separate from existing geometry except for explicitly retained named-net semantics;
+    /// the paste command connects touching pins afterwards.
     /// A newly copied locked part adopts its required storage metadata in the candidate.
     pub fn placed(&self, destination: &Project, at: Point, first_id: u64, options: &PasteOptions) -> Result<(Project, Selection), CommandError> {
+        if !options.net_name_suffix.is_empty() {
+            // A suffix cannot rename a bus: `D[0..7]_A` breaks the grammar, and no spelling
+            // could rename its members `D0_A`..`D7_A`.
+            let mut buses = self.project.sheets.iter().flat_map(|sheet| sheet.net_labels.iter());
+            if let Some(bus) = buses.find(|label| label.style == crate::net_labels::Style::Bus) {
+                return Err(invalid(format!("A net-name suffix cannot rename bus label {}; paste without a suffix, then rename the bus", bus.name)));
+            }
+        }
         if self.has_hierarchy() {
-            return self.placed_hierarchy(destination, at, first_id, options);
+            return self.placed_hierarchy(destination, at, first_id, options, false);
         }
         let (mut next, selected, introduced_lock) = self.placed_with_parts(destination, at, first_id, options, &mut BTreeMap::new())?;
         if introduced_lock {
@@ -390,7 +485,11 @@ impl Fragment {
     }
 
     /// A hierarchy paste shares the remap across sheets so a multi-unit part is copied once.
+    /// Enforces project-wide symbol and wire caps alongside per-sheet net-label and text limits
+    /// on the addressed destination sheet, returning `CapExceeded` before mutating state. The
+    /// error names the first limit exceeded, its scope, the present count and the pasted count.
     /// Report whether this placement inserted any locked owners, excluding reused owners.
+    /// Decoupling ties of capacitors already in `shared_parts` keep their current state here.
     fn placed_with_parts(
         &self,
         destination: &Project,
@@ -403,12 +502,23 @@ impl Fragment {
             return Err(invalid("flat fragments have no child sheets to relocate"));
         }
 
-        if destination.all_symbols().count() + self.project.all_symbols().count() > crate::schematic::MAX_SYMBOLS
-            || destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>() + self.project.wires().len() > crate::schematic::wiring::MAX_WIRES
-            || destination.sheets.iter().map(|s| s.net_labels.len()).sum::<usize>() + self.project.net_labels().len() > crate::net_labels::MAX_LABELS
-            || destination.texts().len() + self.project.texts().len() > crate::sheet_text::MAX_TEXTS
-        {
-            return Err(CommandError::CapExceeded("pasted objects exceed project limits".into()));
+        let limits = [
+            ("symbols", "project", destination.all_symbols().count(), self.project.all_symbols().count(), crate::schematic::MAX_SYMBOLS),
+            (
+                "wires",
+                "project",
+                destination.sheets.iter().map(|s| s.wires.len()).sum::<usize>(),
+                self.project.wires().len(),
+                crate::schematic::wiring::MAX_WIRES,
+            ),
+            ("named labels", "sheet", destination.net_labels().len(), self.project.net_labels().len(), crate::net_labels::MAX_LABELS),
+            ("text notes", "sheet", destination.texts().len(), self.project.texts().len(), crate::sheet_text::MAX_TEXTS),
+            ("drawings", "sheet", destination.graphics().len(), self.project.graphics().len(), crate::sheet_graphics::MAX_GRAPHICS),
+        ];
+        if let Some((items, scope, present, added, max)) = limits.into_iter().find(|&(_, _, present, added, max)| present + added > max) {
+            return Err(CommandError::CapExceeded(format!(
+                "paste exceeds the limit of {max} {items} per {scope}: the {scope} has {present} and the paste adds {added}"
+            )));
         }
         if options.net_name_suffix.len() > 200 || options.net_name_suffix.chars().any(char::is_control) {
             return Err(invalid("invalid net-name suffix"));
@@ -422,11 +532,16 @@ impl Fragment {
         let mut labels = BTreeMap::new();
         let mut used_references: BTreeSet<_> = destination.components.values().map(|c| c.reference.clone()).collect();
         let mut next_references = BTreeMap::<String, usize>::new();
+        let mut used_numbers = BTreeMap::<String, BTreeSet<usize>>::new();
         let mut pinned = BTreeMap::new();
         for component in destination.components.values() {
             let prefix = component.definition.reference_prefix.clone();
-            let maximum = next_references.entry(prefix).or_default();
-            *maximum = (*maximum).max(component.reference_number);
+            if options.preserve_references {
+                used_numbers.entry(prefix).or_default().insert(component.reference_number);
+            } else {
+                let maximum = next_references.entry(prefix).or_default();
+                *maximum = (*maximum).max(component.reference_number);
+            }
             let d = &component.definition;
             pinned.insert((d.library.clone(), d.id.clone(), d.revision()), d);
         }
@@ -450,12 +565,25 @@ impl Fragment {
             shared_parts.insert(component.ordinal, id);
             let mut copy = component.clone();
             copy.ordinal = id;
+            let prefix = &copy.definition.reference_prefix;
             if options.preserve_references {
                 if !used_references.insert(copy.reference.clone()) {
                     return Err(invalid(format!("reference {} already exists", copy.reference)));
                 }
+                // Display-only annotation decouples shown references from internal numbers;
+                // allocate a free destination-local number without changing the copied reference.
+                let used = used_numbers.entry(prefix.clone()).or_default();
+                let number = next_references.entry(prefix.clone()).or_default();
+                *number += 1;
+                while used.contains(number) {
+                    *number += 1;
+                }
+                if *number > crate::MAX_REFERENCE_NUMBER {
+                    return Err(invalid("no unused references remain"));
+                }
+                used.insert(*number);
+                copy.reference_number = *number;
             } else {
-                let prefix = &copy.definition.reference_prefix;
                 let number = next_references.entry(prefix.clone()).or_default();
                 *number += 1;
                 while used_references.contains(&format!("{prefix}{number}")) {
@@ -476,6 +604,19 @@ impl Fragment {
             Arc::make_mut(&mut next.components).insert(id, copy);
             if let Some(choices) = self.project.pin_functions.owner(component.ordinal) {
                 Arc::make_mut(&mut next.pin_functions).replace(id, choices.clone()).map_err(invalid)?;
+            }
+        }
+        if !self.project.decoupling.ties.is_empty() {
+            let pasted = Arc::make_mut(&mut next.decoupling);
+            pasted.paste(&self.project.decoupling, &components, &retained_parts);
+            pasted.validate().map_err(invalid)?;
+        }
+        for definition in self.retained_footprints() {
+            for asset in crate::persistence::assets::footprint_models(definition) {
+                if let Some(bytes) = self.project.asset_payloads.get(&asset.path) {
+                    crate::persistence::assets::insert_model(Arc::make_mut(&mut next.asset_payloads), &asset.sha256, bytes.clone())
+                        .map_err(invalid)?;
+                }
             }
         }
         for assignment in self.project.schematic_packages.assignments.values() {
@@ -503,6 +644,7 @@ impl Fragment {
         let mut new_labels = Vec::new();
         let mut new_wires = Vec::new();
         let mut new_texts = Vec::new();
+        let mut new_graphics = Vec::new();
         for source in self.project.symbols() {
             let mut copy = source.clone();
             copy.ordinal = allocate(&mut cursor)?;
@@ -539,6 +681,13 @@ impl Fragment {
             selected.texts.insert(copy.object_id());
             new_texts.push(copy);
         }
+        for source in self.project.graphics() {
+            let mut copy = source.clone();
+            copy.id = allocate(&mut cursor)?;
+            transform_graphic(&mut copy, self.anchor, at, options.quarter_turns)?;
+            selected.graphics.insert(copy.object_id());
+            new_graphics.push(copy);
+        }
         for source in self.project.wires() {
             let mut copy = source.clone();
             copy.ordinal = allocate(&mut cursor)?;
@@ -570,12 +719,57 @@ impl Fragment {
         Arc::make_mut(&mut sheet.net_labels).extend(new_labels);
         Arc::make_mut(&mut sheet.wires).extend(new_wires);
         Arc::make_mut(&mut sheet.texts).extend(new_texts);
+        Arc::make_mut(&mut sheet.graphics).extend(new_graphics);
         Arc::make_mut(&mut sheet.no_connect_ends).extend(self.project.no_connect_ends.iter().filter_map(|id| junctions.get(id).copied()));
         sheet.connectivity = Arc::default();
         next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
         next.named_graph = Arc::default();
         Ok((next, selected, introduced_lock))
     }
+}
+
+/// Turn every end of an unselected wire that `removed` matches into a free endpoint at the same
+/// place, so the route outlives the object it touched. Wire ends that shared one removed pin or
+/// anchor share one new free endpoint and stay connected to each other. `cursor` advances past
+/// every allocated ID; the caller records the high water. Wires in `selected` are skipped because
+/// the caller removes them. Fails without a usable result when IDs run out or an endpoint has no
+/// position in `project` that can be stored as a junction; callers then discard `next`.
+pub(crate) fn detach_wire_ends(
+    project: &Project,
+    next: &mut Project,
+    selected: &BTreeSet<String>,
+    cursor: &mut u64,
+    removed: impl Fn(&WireEndpoint) -> bool,
+) -> Result<(), CommandError> {
+    let mut detached = BTreeMap::new();
+    for wire in Arc::make_mut(&mut next.sheet_mut().wires) {
+        if selected.contains(&wire.id()) {
+            continue;
+        }
+        for endpoint in &mut wire.endpoints {
+            if removed(endpoint) {
+                let original = *endpoint;
+                let id = if let Some(id) = detached.get(&original) {
+                    *id
+                } else {
+                    let id = allocate(cursor)?;
+                    detached.insert(original, id);
+                    id
+                };
+                *endpoint = WireEndpoint::Junction(id);
+            }
+        }
+    }
+    for (endpoint, id) in detached {
+        let point = project.endpoint_position(endpoint).ok_or_else(|| invalid("missing endpoint"))?;
+        if !crate::wire::valid_point(&point) {
+            return Err(invalid(
+                "Keeping this wire would leave an endpoint outside the schematic bounds. Move the symbol inward or include the wire in the selection.",
+            ));
+        }
+        Arc::make_mut(&mut next.sheet_mut().junctions).insert(id, point);
+    }
+    Ok(())
 }
 
 impl Session {
@@ -607,38 +801,16 @@ impl Session {
         let removed_symbols: BTreeSet<_> = project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).map(|s| s.ordinal).collect();
         let mut next = project.clone();
         let mut cursor = self.next_object_id()?;
-        let mut detached = BTreeMap::new();
-        for wire in Arc::make_mut(&mut next.sheet_mut().wires) {
-            if items.wires.contains(&wire.id()) {
-                continue;
-            }
-            for endpoint in &mut wire.endpoints {
-                let remove = match *endpoint {
-                    WireEndpoint::Terminal(pin) => removed_symbols.contains(&pin.symbol),
-                    WireEndpoint::NetLabel(id) => items.net_labels.contains(&format!("net-label-{id}")),
-                    _ => false,
-                };
-                if remove {
-                    let original = *endpoint;
-                    let id = if let Some(id) = detached.get(&original) {
-                        *id
-                    } else {
-                        let id = allocate(&mut cursor)?;
-                        detached.insert(original, id);
-                        id
-                    };
-                    *endpoint = WireEndpoint::Junction(id);
-                }
-            }
-        }
-        for (endpoint, id) in detached {
-            Arc::make_mut(&mut next.sheet_mut().junctions)
-                .insert(id, project.endpoint_position(endpoint).ok_or_else(|| invalid("missing endpoint"))?);
-        }
+        detach_wire_ends(project, &mut next, &items.wires, &mut cursor, |endpoint| match *endpoint {
+            WireEndpoint::Terminal(pin) => removed_symbols.contains(&pin.symbol),
+            WireEndpoint::NetLabel(id) => items.net_labels.contains(&format!("net-label-{id}")),
+            _ => false,
+        })?;
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|w| !items.wires.contains(&w.id()));
         Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !items.symbols.contains(&s.id()));
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));
         Arc::make_mut(&mut next.sheet_mut().texts).retain(|t| !items.texts.contains(&t.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().graphics).retain(|g| !items.graphics.contains(&g.object_id()));
         Arc::make_mut(&mut next.units).retain(|_, s| !removed_symbols.contains(s));
         let removed: BTreeSet<_> = project
             .symbols()
@@ -657,6 +829,8 @@ impl Session {
 
     /// Validate and publish one complete paste against the captured revision; failed validation
     /// consumes neither IDs nor undo history. Native codecs check the whole resulting project.
+    /// Pasted pins that touch pins already on the sheet connect to them as `connect_pins` and
+    /// `join_nets` say.
     pub(crate) fn paste_schematic(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let fragment = Fragment::from_text(params["text"].as_str().unwrap_or_default())?;
@@ -667,8 +841,9 @@ impl Session {
             reuse_sheets: params["reuse_sheets"].as_bool().unwrap_or(false),
         };
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let (next, _) = fragment.placed(self.open_project()?, at, self.next_object_id()?, &options)?;
-        let next = validate_candidate(next)?;
+        let project = self.open_project()?;
+        let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
+        let next = validate_candidate(next.landed(project, crate::wire::Landing::from_params(params))?)?;
         self.change(next)?;
         Ok(())
     }
@@ -680,13 +855,24 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
+/// Matching groups and design rules can also name registry nets, so omit both from the geometry check.
+/// The rules' exact saved bytes still count against the document limits; their scopes are not
+/// checked against the temporary registry. Like the writer, an expanded membership encoding that
+/// exceeds a limit with those bytes restarts with compact memberships, at most once in total.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
+    let rule_bytes = crate::persistence::design_rules_entry(&project.design_rules).map_err(invalid)?.len();
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
-    Arc::make_mut(&mut geometry.board).zones.clear();
-    let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
+    geometry.design_rules = Arc::default();
+    let board = Arc::make_mut(&mut geometry.board);
+    board.zones.clear();
+    board.pour_keepouts.clear();
+    board.matching_groups = Arc::default();
+    // The outer transaction validates the retained relations after reconciliation.
+    board.relations = None;
+    let documents = crate::persistence::encode_documents_with_omitted_entry_bytes(Arc::new(geometry), rule_bytes).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)
 }

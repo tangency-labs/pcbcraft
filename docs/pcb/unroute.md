@@ -9,6 +9,9 @@ via anchors the group. An explicitly assigned via on the arm itself is kept
 with the copper beyond it; the cut stops before it. Already isolated copper is
 unchanged.
 
+For pads with different lands by layer, contact follows the resolved copper on
+each layer. A plated barrel still connects layers where the pad has no land.
+
 Use `dry_run` to preview the removal and its effect on ratsnest edges from
 authored copper without making an edit. After a commit, zone fill can reconnect
 those pads. Applying the removal is one Undo step and changes no storage format. If a locked object would have

@@ -8,6 +8,7 @@ use crate::{
     },
     board::{
         definition::{CURRENT_FORMAT, CopperBinding, PadShape, RectPad},
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
         setup::{BoardSetup, LayerPurpose, Side},
         slot::PlatedSlot,
         track::Track,
@@ -27,12 +28,12 @@ fn fixture(edit_pad: impl FnOnce(&mut RectPad), owned_part: bool) -> (Session, D
 
 /// Author both versions when the change also needs a non-default starting shape.
 fn fixture_with_original(original: impl FnOnce(&mut RectPad), edit_pad: impl FnOnce(&mut RectPad), owned_part: bool) -> (Session, Documents, Value) {
-    build_package_fixture(original, edit_pad, owned_part, false)
+    build_package_fixture(original, edit_pad, owned_part, false, load)
 }
 
 /// Optionally add pad 9 only to the candidate; use the default original land geometry.
 fn package_fixture(edit_pad: impl FnOnce(&mut RectPad), owned_part: bool, add_pad_nine: bool) -> (Session, Documents, Value) {
-    build_package_fixture(|_| {}, edit_pad, owned_part, add_pad_nine)
+    build_package_fixture(|_| {}, edit_pad, owned_part, add_pad_nine, load)
 }
 
 /// Author both source revisions and place the original; a new pad and its native mapping belong only to the candidate.
@@ -41,6 +42,7 @@ fn build_package_fixture(
     edit_pad: impl FnOnce(&mut RectPad),
     owned_part: bool,
     add_pad_nine: bool,
+    load: impl FnOnce(&mut Session, &Documents),
 ) -> (Session, Documents, Value) {
     let manifest = new_library("preview-test", "Preview test", "MIT OR Apache-2.0").unwrap();
     let symbol = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
@@ -376,6 +378,116 @@ fn footprint_preview_reports_plated_slot_only_changes() {
     assert_eq!(pad["loose_ends"], json!([]));
 }
 
+/// Toggling castellation on a circular plated through-hole pad reports only a `castellated`
+/// change with no loose ends.
+#[test]
+fn footprint_preview_reports_castellation_only_changes() {
+    for (initial, updated) in [(false, true), (true, false)] {
+        let (mut session, _, params) = fixture_with_original(
+            |pad| {
+                pad.width_nm = 1_500_000;
+                pad.height_nm = 1_500_000;
+                pad.shape = PadShape::Circle;
+                pad.corner_radius_nm = 0;
+                pad.copper = CopperBinding::AllCopper;
+                pad.drill_nm = Some(800_000);
+                pad.castellated = initial;
+            },
+            |pad| pad.castellated = updated,
+            false,
+        );
+        let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+        let pad = &report["delta"]["pads"][0];
+        assert_eq!(pad["number"], "2");
+        assert_eq!(pad["changes"], json!(["castellated"]));
+        assert_eq!(pad["loose_ends"], json!([]));
+        assert_eq!(pad["before"]["geometry"].get("castellated").and_then(Value::as_bool).unwrap_or(false), initial);
+        assert_eq!(pad["after"]["geometry"].get("castellated").and_then(Value::as_bool).unwrap_or(false), updated);
+    }
+}
+
+/// A smaller centred aperture, used as a process-opening or copper override in a pad stack.
+fn inset_feature() -> LayerFeature {
+    let geometry = LandGeometry { width_nm: 300_000, height_nm: 300_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    LayerFeature::Shape { land: OffsetLand { geometry, offset: crate::schematic::Point { x_nm: 0, y_nm: 0 } } }
+}
+
+/// A surface pad that only gains a paste override keeps its copper, so the review reports a
+/// paste change with no contact check instead of refusing it as layer-specific copper (#839).
+/// Closing the mask opening on the same pad likewise reports only the mask face it removed.
+#[test]
+fn footprint_preview_reviews_paste_and_mask_only_overrides_on_surface_pads() {
+    let (mut session, _, params) =
+        fixture(|pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(inset_feature()), ..PadStack::default() })), false);
+    let front = layer(&session, Side::Front);
+    edit(
+        &mut session,
+        ADD_TRACKS,
+        json!({"layer":front,"width_nm":100_000,
+        "points":[{"x_nm":100_000,"y_nm":0},{"x_nm":500_000,"y_nm":0}]}),
+    );
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+    let pad = &report["delta"]["pads"][0];
+    assert_eq!(pad["number"], "2");
+    assert_eq!(pad["changes"], json!(["paste"]));
+    assert_eq!(pad["before"]["paste_sides"], json!(["front"]));
+    assert_eq!(pad["after"]["paste_sides"], json!(["front"]));
+    assert_eq!(pad["after"]["mask_sides"], json!(["front"]));
+    assert_eq!(pad["after"]["geometry"]["pad_stack"]["mounting_paste"]["land"]["geometry"]["width_nm"], 300_000);
+    assert_eq!(pad["loose_ends"], json!([]));
+
+    let (mut session, _, params) =
+        fixture(|pad| pad.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() })), false);
+    let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+    let pad = &report["delta"]["pads"][0];
+    assert_eq!(pad["changes"], json!(["mask"]));
+    assert_eq!(pad["after"]["mask_sides"], json!([]));
+    assert_eq!(pad["after"]["paste_sides"], json!(["front"]));
+}
+
+/// A legacy board without Board Setup cannot hold a placed pad stack, so a paste-only revision
+/// is refused by the review before any acceptance token is issued, and Apply refuses it with the
+/// same prerequisite instead of failing while the project is encoded (#839).
+#[test]
+fn footprint_revision_with_a_pad_stack_needs_board_setup() {
+    let (mut session, _, mut params) =
+        fixture(|pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(inset_feature()), ..PadStack::default() })), false);
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).setup = None;
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let needs_setup = |error: crate::CommandError| {
+        assert_eq!(error.code(), crate::error_codes::ErrorCode::Unavailable, "{error}");
+        assert!(error.to_string().contains("Initialize Board Setup"), "{error}");
+    };
+    needs_setup(session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap_err());
+    params["acceptance"] = json!("0".repeat(64));
+    params["expected_revision"] = json!(revision);
+    params["mapping"] = json!({"1":"1","2":"2"});
+    needs_setup(session.execute(crate::APPLY_FOOTPRINT_REVISION, &params).unwrap_err());
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+}
+
+/// A pad stack with a copper entry still changes copper by layer, so the review refuses it and
+/// names layer-specific copper rather than plated pads.
+#[test]
+fn footprint_preview_refuses_pad_stack_copper_overrides() {
+    let (mut session, _, params) = fixture(
+        |pad| {
+            pad.pad_stack = Some(Box::new(PadStack {
+                copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: inset_feature() }],
+                ..PadStack::default()
+            }))
+        },
+        false,
+    );
+    let before = session.snapshot().unwrap();
+    let error = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap_err();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::Unavailable);
+    assert!(error.to_string().contains("pads with layer-specific copper"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
 /// Rounded rotated bounds do not change a circle at angles that are not quarter turns, whether the
 /// pad turns 0 to 30 degrees on a square placement or 0 to 90 degrees on a 23-degree placement.
 /// A tangent track cap stays attached, as no opening or contact check changes.
@@ -459,6 +571,26 @@ fn footprint_preview_bounds_dense_single_pad_replies() {
     assert!(whole.to_string().contains("request one pad by number"));
     assert!(single.to_string().contains("inspect its copper in the board editor"));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// A revision whose only change is a pad's list of separate paste openings is refused by name,
+/// not reported as an unchanged pad that Apply would accept.
+#[test]
+fn footprint_preview_refuses_a_revision_that_changes_only_paste_windows() {
+    use crate::board::padstack::{LandGeometry, OffsetLand, PadStack};
+    let opening = |x_nm| OffsetLand {
+        geometry: LandGeometry { width_nm: 100_000, height_nm: 100_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        offset: crate::schematic::Point { x_nm, y_nm: 0 },
+    };
+    let (mut session, _, params) = fixture(
+        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: vec![opening(-100_000), opening(100_000)], ..PadStack::default() })),
+        false,
+    );
+    let revision = session.revision();
+    let error = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap_err();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::Unavailable);
+    assert!(error.to_string().contains("separate paste openings"), "{error}");
+    assert_eq!(session.revision(), revision);
 }
 
 /// Target errors, unavailable catalog content, and a conflicting latest revision never substitute

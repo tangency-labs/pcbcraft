@@ -187,3 +187,135 @@ fn abandoned_open_workers_are_bounded() {
     let _sixth = app.files.stall("open", Some("/stalled"), 0);
     assert!(app.files.abandon(None).unwrap_err().contains("Too many"), "the Close Project wait obeys the limit too");
 }
+
+/// A finished KiCad import report blocks every other live command. `file.close_import_report`
+/// closes it through the window catalog, which needs no UI input and so no window focus, and
+/// leaves the imported project, revision and history as they were.
+#[test]
+fn live_import_report_closes_without_ui_input() {
+    let (_dir, root) = project_directory();
+    let path = root.join("Divider.kicad_sch");
+    std::fs::write(&path, include_str!("../../../../kicad/tests/fixtures/divider.kicad_sch")).unwrap();
+    let mut h = harness();
+    let (port, token) = connect(&mut h);
+    let connection = (port, token.as_str());
+    window(&mut h, connection, "file.import_kicad", json!({"path": path}));
+    finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))), "{:?}", h.state().dialog);
+
+    let inspected = payload(tool(&mut h, connection, "inspect_editor", json!({})));
+    assert_eq!(inspected["dialog"]["close_command"], "file.close_import_report", "{}", inspected["dialog"]);
+    let refused = tool(&mut h, connection, "execute", json!({"command": "project.rename", "params": {"name": "X"}}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("file.close_import_report"), "{refused}");
+
+    let before = document(&h);
+    window(&mut h, connection, "file.close_import_report", json!({}));
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    assert_eq!(document(&h), before);
+
+    let again = tool(&mut h, connection, "execute", json!({"command": "file.close_import_report", "params": {}}));
+    assert_eq!(again["isError"], true, "{again}");
+    assert!(again.to_string().contains("No KiCad import report is open"), "{again}");
+}
+
+/// Run the process-wide logger in isolation so parallel tests cannot contaminate the log.
+/// Exercise real live MCP calls, the editor's file workers and the JSON-RPC reply parser.
+#[test]
+fn diagnostics_live_rename_and_save() {
+    const CHILD: &str = "PCBCRAFT_TEST_DIAGNOSTICS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_dir, root) = project_directory();
+        std::fs::create_dir(root.join("diagnostics")).unwrap();
+        std::fs::write(root.join("diagnostics/desktop.log"), "1 INFO session=1-1 sensitive history\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, &root)
+            .env("PCBCRAFT_LOG_FILE", "trace")
+            .env("PCBCRAFT_LOG_STDERR", "trace")
+            .output()
+            .unwrap();
+        let console = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{console}");
+        let log = std::fs::read_to_string(root.join("diagnostics/desktop.log")).unwrap();
+        assert!(log.contains("project.rename request=") && log.contains("success=true"), "{log}");
+        assert!(log.contains("mcp.save request=") && log.contains("operation=1 outcome=pending"), "{log}");
+        assert!(log.contains("file.save operation=1") && log.contains("outcome=succeeded"), "{log}");
+        assert!(log.contains("file.save operation=2") && log.contains("outcome=failed"), "{log}");
+        assert!(log.contains("ui_wait_us=") && log.contains("session.shutdown"), "{log}");
+        assert!(log.contains("desktop.startup_failed") && !console.contains("sensitive"));
+        let timeouts: Vec<_> = log.lines().filter(|line| line.contains("mcp.timeout outcome=unknown")).collect();
+        assert_eq!(timeouts.len(), 2, "{log}");
+        for timeout in timeouts {
+            let request = timeout.split_whitespace().find(|field| field.starts_with("request=")).unwrap();
+            assert_eq!(log.matches(&format!("mcp.cancelled outcome=cancelled {request} ")).count(), 1, "{log}");
+        }
+        let buffered: std::collections::HashSet<_> = log
+            .lines()
+            .filter(|line| line.contains("mcp.cancelled outcome=cancelled") && line.contains("command=unknown "))
+            .map(|line| line.split_whitespace().find(|field| field.starts_with("request=")).unwrap())
+            .collect();
+        assert_eq!(buffered.len(), 2, "{log}");
+        assert_eq!(log.matches("mcp.cancelled outcome=cancelled").count(), 4, "{log}");
+        assert_eq!(log.matches("command=unknown code=cancelled").count(), 1, "{log}");
+        for (operation, status) in [
+            ("save operation=2", "failed"),
+            ("save operation=3", "succeeded"),
+            ("archive_cleanup operation=3", "failed"),
+            ("save operation=4", "unknown"),
+        ] {
+            assert!(log.lines().any(|line| line.contains(&format!("file.{operation} ")) && line.ends_with(&format!("outcome={status}"))), "{log}");
+        }
+        assert!(!log.lines().any(|line| line.contains("file.save operation=3 ") && line.ends_with("outcome=failed")));
+        assert!(log.contains("TRACE") && console.contains("TRACE"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("session="));
+        assert!(!log.contains("sensitive") && !log.contains(&*root.to_string_lossy()));
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+    let _guard = crate::live_control::timing_tests::start_diagnostic_test(root.clone());
+    let mut h = harness();
+    h.state_mut().print_startup_failure("sensitive startup path");
+    wiring_project(&mut h);
+    let (port, token) = connect(&mut h);
+    let connection = (port, token.as_str());
+    let revision = h.state().session().revision();
+    window(&mut h, connection, "project.rename", json!({"name":"sensitive title"}));
+    assert_eq!(h.state().session().revision(), revision + 1);
+    window(&mut h, connection, "file.save_as", json!({"path":root.join("sensitive folder"),"format":"folder"}));
+    finish_file(&mut h);
+    std::fs::write(root.join("sensitive.pc"), "sensitive data").unwrap();
+    window(&mut h, connection, "file.save_as", json!({"path":root.join("sensitive"),"format":"archive"}));
+    finish_file(&mut h);
+    assert_eq!(window_commands::inspect_editor(h.state())["file"]["last"]["status"], "failed");
+    // Untracked contents block Trash after the archive has been verified.
+    std::fs::write(root.join("sensitive folder/extra.txt"), "sensitive").unwrap();
+    window(&mut h, connection, "file.archive_folder", json!({"path":root.join("kept.pc"),"trash_source":true}));
+    finish_file(&mut h);
+    assert!(root.join("kept.pc").is_file() && root.join("sensitive folder/extra.txt").is_file());
+    assert_eq!(window_commands::inspect_editor(h.state())["file"]["last"]["status"], "failed");
+    let result = tool(&mut h, connection, "execute", json!({"command":"sensitive.unknown","params":{"prompt":"sensitive prompt"}}));
+    assert_eq!(result["isError"], true);
+
+    h.set_size(egui::vec2(1100.0, 950.0));
+    h.state_mut().open_report();
+    h.run();
+    crate::ui_automation::exercise_diagnostic_controls(&mut h);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while h.query_by_label("Export log").is_none_or(|node| node.accesskit_node().is_disabled()) {
+        assert!(Instant::now() < deadline, "review did not finish");
+        h.step();
+    }
+    assert!(h.get_by_label("Clear…").accesskit_node().is_disabled());
+    click(&mut h, "Export log");
+    let Dialog::Report(draft) = &h.state().dialog else { panic!("export closed the report") };
+    let exported = draft.saved_text.as_deref().unwrap();
+    assert!(exported.contains("outcome=failed") && !exported.contains("sensitive") && !exported.contains(&token));
+    assert!(!draft.text().contains("session="));
+
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.files.use_stand_in();
+    app.files.save(&app.session, None, &ctx).unwrap();
+    eframe::App::on_exit(app);
+}

@@ -6,8 +6,8 @@ with its MIT and Apache-2.0 notices. PCBcraft's existing 0.36.2 changes were
 compared with the original crates.io package before being carried forward.
 The package manifest retains registry dependency versions; no dependency is fetched
 from a moving Git branch. The local changes are in `src/epi.rs`,
-`src/native/epi_integration.rs`, `src/native/canvas_shortcut.rs`, `src/native/wgpu_integration.rs`,
-`src/native/glow_integration.rs` and `src/web/events.rs`, plus local license
+`src/native/epi_integration.rs`, `src/native/winit_integration.rs`, `src/native/wgpu_integration.rs`,
+`src/native/glow_integration.rs`, `src/lib.rs`, `src/web_shortcuts.rs` and `src/web/events.rs`, plus local license
 paths in `Cargo.toml`.
 
 PCBcraft uses immediate viewports sharing one application/session. Upstream eframe
@@ -60,6 +60,13 @@ application tests cover modal cancellation, failed saves, outstanding file jobs
 and stale view addresses. Resource creation failure retains the native root when
 no immediate child exists; the public request documents this precondition.
 
+## Browser shortcut delivery
+
+`web_shortcuts` separates browser-owned keys from cancellable app chords and
+leaves AltGraph text to the text input path before physical-key fallback. The
+app uses `delivered` (reserved keys plus printable Ctrl+Alt text) for its hints. Recheck these policies
+against the registry test `platform_defaults_and_browser_policy_agree` on updates.
+
 ## Clipboard read completion
 
 The native WGPU and Glow menu `RequestPaste` handlers and browser paste-event
@@ -75,15 +82,23 @@ by application regressions. Reassess this change when updating eframe.
 
 # Native canvas standalone-via shortcut
 
-The local native input integration also preserves Command/Ctrl+Shift+X as a key
-event when no widget owns keyboard input. egui-winit 0.37 otherwise converts
-it to Cut and drops the key. Pending modifier events take precedence over the
-previous frame. Unmapped non-Latin characters fall back to physical X before
-Cut conversion, while mapped logical letters retain their layout meaning.
-Text widgets and Windows Shift+Delete retain native clipboard handling. Plain V
-while routing is unchanged. The shortcut predicate has Windows/macOS modifier,
-non-Latin fallback and text-focus regression coverage. This original patch adds
-no dependency or external source.
+Command/Ctrl+Shift+X now goes through the vendored egui-winit translation
+instead of a separate eframe interceptor. See `vendor/egui-winit/PATCH.md`:
+press and release must share the adapter's physical-key tracking.
+
+## Restored minimized window
+
+The native WGPU and Glow `Occluded` handlers record occlusion through
+`winit_integration::record_occlusion`, which also records `minimized = false`
+when the window is no longer occluded: a window shown on screen is not
+minimized. On macOS egui-winit 0.37 reads `minimized` only when a window is
+created (its runtime query can deadlock there), so a window minimized with
+`ViewportCommand::Minimized(true)`, as PCBcraft's title bar does, and restored
+from the Dock kept `minimized = true`. `ViewportInfo::visible()` then stayed
+false and the window was never painted again while input still arrived
+(PCBcraft #1006). Other platforms read `minimized` at runtime and are unchanged.
+A unit test covers the minimize, occlude and restore sequence. Reassess this
+change when updating eframe or egui-winit.
 
 ## Browser shutdown event
 

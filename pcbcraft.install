@@ -1,0 +1,20 @@
+post_install() {
+    echo ""
+    echo "==> pcbcraft installed."
+    echo "    pcbcraft          start the editor"
+    echo "    pcbcraft-cli mcp  run the MCP server without a window"
+    echo ""
+    echo "==> Needs a working Vulkan or GL driver (vulkan-radeon, vulkan-intel or nvidia-utils)."
+    echo "    Uninstall: sudo pacman -R pcbcraft   (project files are not touched)"
+    echo ""
+}
+
+post_upgrade() {
+    post_install
+    echo "==> Open editors keep the old build until you restart them."
+    echo ""
+}
+
+pre_remove() {
+    echo "==> Removing pcbcraft. Your projects and settings are kept."
+}

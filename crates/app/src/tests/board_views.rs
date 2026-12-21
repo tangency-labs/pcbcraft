@@ -5,7 +5,7 @@ use pcbcraft_engine::{persistence::encode_documents, schematic::Point};
 
 /// Create a resolved starter placement through the same engine commands as MCP. Panels are
 /// closed so point clicks exercise the canvas instead of an overlaid card.
-pub(super) fn board_harness<'a>() -> Harness<'a, PcbApp> {
+pub(crate) fn board_harness<'a>() -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400.0, 900.0));
     resistor_with_board_at_origin(&mut h);
@@ -225,7 +225,7 @@ fn mixed_panes_highlight_both_ways_without_granting_schematic_edit_authority() {
     click_canvas_at(&mut h, at);
     assert!(h.state().views.board_highlight_for(ViewId(2), &h.state().session).contains("footprint-3"));
     let board_rect = h.get_by_label("PCB canvas 3").rect();
-    assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && board_rect.contains(text.pos) && text.fallback_color==pcbcraft_chrome::board::copper_emphasis(Tokens::get().board_ink, Some(true)))));
+    assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && board_rect.contains(text.pos) && text.fallback_color==pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().text, Some(true)))));
     h.key_press(Key::Escape);
     h.run();
     click_canvas_at(&mut h, board_rect.center());
@@ -655,13 +655,16 @@ fn board_canvas_and_ribbon_remain_distinct_from_schematic() {
         h.get_by_label("Layout");
         assert!(h.query_by_label("Capture").is_none());
         let rect = h.get_by_label("PCB canvas").rect();
+        // Following the interface: Classic with the dark interface, Light with the light one.
+        let expected = if theme == crate::preferences::ThemeChoice::Dark {
+            pcbcraft_chrome::canvas_scheme::classic()
+        } else {
+            pcbcraft_chrome::canvas_scheme::light()
+        };
         assert!(
-            h.output()
-                .shapes
-                .iter()
-                .any(|shape| matches!(&shape.shape,egui::Shape::Rect(fill) if fill.rect==rect && fill.fill==Tokens::get().board_canvas))
+            h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Rect(fill) if fill.rect==rect && fill.fill==expected.background))
         );
-        assert!(h.output().shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && rect.contains(text.pos) && text.fallback_color==Tokens::get().board_ink)));
+        assert!(h.output().shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text=="R1" && rect.contains(text.pos) && text.fallback_color==expected.text)));
         h.state_mut().preferences.grid_opacity_percent = 0;
         h.run();
         assert_eq!(h.state().session.inspect(), before);
@@ -725,6 +728,14 @@ fn workspace_keyboard_navigation_reaches_board_and_placement_actions() {
         h.key_press(Key::Enter);
         h.run();
     }
+    if !crate::IN_BROWSER {
+        assert_eq!(h.state().workspace_key(), "simulate");
+        click(&mut h, "Choose workspace");
+        h.key_press(Key::ArrowDown);
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+    }
     assert!(h.state().library_editors.active.is_none());
     assert_eq!(h.state().workspace_key(), "schematic");
     assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
@@ -770,6 +781,9 @@ fn mixed_pane_close_buttons_preserve_the_surviving_view() {
                 let camera = h.state().views.view(remaining).unwrap().camera.screen(origin, egui::Rect::ZERO);
                 let before = h.state().session.inspect();
                 let path = h.state().views.view(closed).unwrap().sheet_path(&h.state().session).unwrap();
+                let header = h.get_by_label(&path).rect();
+                h.hover_at(header.center());
+                h.run();
                 click(&mut h, &format!("Close view {path}"));
                 assert!(h.state().views.view(closed).is_none(), "size={size:?} focused={focused:?} closed={closed:?}");
                 assert_eq!(h.state().views.active.id(), remaining);
@@ -811,7 +825,7 @@ fn pcb_grid_preferences_are_shared_display_settings() {
     let schematic_marks = marks(&h, Tokens::get().canvas_grid);
     assert!(schematic_marks.0 > 0);
     assert_eq!(h.state().preferences.board_grid_style, Style::Off);
-    assert_eq!(marks(&h, Tokens::get().board_grid), (0, 0));
+    assert_eq!(marks(&h, pcbcraft_chrome::canvas_scheme::active().grid), (0, 0));
     h.get_by_label("Grid 10 mil");
 
     for (label, style) in [("Dots", Style::Dots), ("Lines", Style::Lines), ("Off", Style::Off)] {
@@ -823,7 +837,7 @@ fn pcb_grid_preferences_are_shared_display_settings() {
         assert_eq!(h.state().preferences.board_grid_style, remembered);
         assert_eq!(h.state().preferences.grid_visible(true), style != Style::Off);
         assert_eq!(crate::preferences::Preferences::parse(&h.state().preferences.to_text()), h.state().preferences);
-        let (dots, lines) = marks(&h, Tokens::get().board_grid);
+        let (dots, lines) = marks(&h, pcbcraft_chrome::canvas_scheme::active().grid);
         match style {
             Style::Dots => {
                 assert!(dots > 0);
@@ -870,7 +884,7 @@ fn pcb_grid_preferences_restore_hidden_grid() {
         h.state_mut().preferences.board_grid_visible = false;
         h.state_mut().preferences.grid_opacity_percent = opacity;
         h.run();
-        let hidden = h.state().preferences;
+        let hidden = h.state().preferences.clone();
         let before = h.state().session.snapshot().unwrap();
         let canvas = h.get_by_label("PCB canvas").rect();
         assert!(super::split_editors::painted_grid_dots(&h, canvas).is_empty());
@@ -951,7 +965,7 @@ fn footprint_rotation_follows_the_screen_in_both_board_views() {
             h.run();
             assert_eq!(placement(&h)["rotation"], 0, "Shift+R reverses R");
             assert!((pad_direction(&h) - initial).length() < 0.01);
-            click(&mut h, "Rotate selected footprint or text counterclockwise");
+            click(&mut h, "Rotate selected footprint, text or circular tracks counterclockwise");
             assert_eq!(placement(&h)["rotation"], if flipped { 270 } else { 90 });
             let before_move = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
             h.hover_at(origin);
@@ -1155,7 +1169,7 @@ fn footprint_hotkeys_and_ribbon_preserve_exact_quarter_turns() {
     assert_eq!(changed["y_nm"], 1_270_000);
     assert_eq!(changed["rotation"], 90);
     for _ in 0..3 {
-        click(&mut h, "Rotate selected footprint or text counterclockwise");
+        click(&mut h, "Rotate selected footprint, text or circular tracks counterclockwise");
     }
     assert_eq!(placement(&h)["rotation"], 0);
     let center = board_point(&h, Point { x_nm: -2_540_000, y_nm: 1_270_000 });
@@ -1692,13 +1706,13 @@ fn smd_pads_render_physical_geometry_and_respect_layer_visibility() {
     let count = |h: &Harness<'_, PcbApp>, color| {
         h.output().shapes.iter().filter(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.fill==color && path.points.len()>=4)).count()
     };
-    assert_eq!(count(&h, Tokens::get().board_front), 2);
+    assert_eq!(count(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 2);
     h.state_mut().views.active.board.active_layer = Some(bottom);
     h.run();
-    assert_eq!(count(&h, Tokens::get().board_front), 2);
+    assert_eq!(count(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 2);
     h.state_mut().views.active.board.hidden_layers.insert(top.clone());
     h.run();
-    assert_eq!(count(&h, Tokens::get().board_front), 0, "inner/back copper cannot expose component-side SMD pads");
+    assert_eq!(count(&h, pcbcraft_chrome::canvas_scheme::active().copper_front), 0, "inner/back copper cannot expose component-side SMD pads");
     h.state_mut().views.active.board.hidden_layers.remove(&top);
     h.run();
     let rect = h.get_by_label("PCB canvas").rect();
@@ -1711,7 +1725,7 @@ fn smd_pads_render_physical_geometry_and_respect_layer_visibility() {
     assert_eq!(footprint.rotation, 90);
     for pad in footprint.pads {
         let expected = pad.copper.unwrap().map(|point| h.state().views.active.camera.screen(point, rect));
-        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.fill==pcbcraft_chrome::board::copper_emphasis(Tokens::get().board_front, Some(true)) && {
+        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.fill==pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::canvas_scheme::active().copper_front, Some(true)) && {
             let bounds = path.points.iter().fold(egui::Rect::NOTHING, |rect, p| rect.union(egui::Rect::from_pos(*p)));
             let expected = expected.into_iter().fold(egui::Rect::NOTHING, |rect, p| rect.union(egui::Rect::from_pos(p)));
             bounds.min.distance(expected.min) < 0.01 && bounds.max.distance(expected.max) < 0.01
@@ -1753,7 +1767,7 @@ fn physical_demo_labels_drills_and_detail_visibility() {
             })
             .collect()
     };
-    let lands = copper_bounds(&h, Tokens::get().board_front);
+    let lands = copper_bounds(&h, pcbcraft_chrome::canvas_scheme::active().copper_front);
     assert_eq!(lands.len(), 30, "surface and plated lands use their front copper layer color");
     // Each plated label groups its foreground and its outline in one paint item.
     let labels: Vec<_> = h
@@ -1787,7 +1801,11 @@ fn physical_demo_labels_drills_and_detail_visibility() {
         assert_eq!(label.fallback_color, egui::Color32::WHITE);
     }
     assert_eq!(
-        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Circle(c) if c.fill == Tokens::get().board_canvas)).count(),
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Circle(c) if c.fill == pcbcraft_chrome::canvas_scheme::active().background))
+            .count(),
         15
     );
     let target = h.state().session.project().unwrap().board_target().unwrap();
@@ -1804,11 +1822,11 @@ fn physical_demo_labels_drills_and_detail_visibility() {
     assert!(details.iter().all(|id| h.state().views.active.board.hidden_layers.contains(id)));
     h.state_mut().views.active.board.hidden_layers.insert(top.clone());
     h.run();
-    assert!(copper_bounds(&h, Tokens::get().board_front).is_empty());
-    assert_eq!(copper_bounds(&h, Tokens::get().board_back).len(), 4);
+    assert!(copper_bounds(&h, pcbcraft_chrome::canvas_scheme::active().copper_front).is_empty());
+    assert_eq!(copper_bounds(&h, pcbcraft_chrome::canvas_scheme::active().copper_back).len(), 4);
     h.state_mut().views.active.board.hidden_layers.insert(bottom);
     h.run();
-    assert!(copper_bounds(&h, Tokens::get().board_back).is_empty());
+    assert!(copper_bounds(&h, pcbcraft_chrome::canvas_scheme::active().copper_back).is_empty());
     h.state_mut().views.active.board.hidden_layers.remove(&top);
     h.state_mut().views.active.board.hidden_layers.remove(&details[0]);
     h.run();
@@ -2123,7 +2141,7 @@ fn pcb_box_selection_direction_modifiers_and_delete() {
         let original = h.state().session.inspect();
         board_box(&mut h, from, to, button, Modifiers::NONE, false);
         assert!(h.state().views.active.board.box_drag.is_some());
-        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text()=="Window · 1 items" && text.fallback_color==Tokens::get().board_ink)));
+        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text()=="Window · 1 items" && text.fallback_color==pcbcraft_chrome::canvas_scheme::active().text)));
         board_box_release(&mut h, to, button, Modifiers::NONE);
         assert_eq!(h.state().views.active.board.selection.len(), 1);
         assert_eq!(h.state().session.inspect(), original);
@@ -2264,4 +2282,95 @@ fn pcb_box_selection_cancels_and_respects_filters() {
     );
     board_box_release(&mut h, to, Primary, Modifiers::NONE);
     assert!(h.state().views.active.board.selection.is_empty());
+}
+
+/// The legacy reference has no local text turn or Gerber ink. Its Layout baseline should
+/// match the assembly page when enabled, and return to the horizontal UI label when disabled.
+#[test]
+fn editor_reference_follows_assembly_reading_direction() {
+    use pcbcraft_engine::board::silkscreen::{Settings, TextReadability};
+    let mut h = board_harness();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let footprint = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+    assert!(!footprint.physical_reference);
+    let (id, text) = (footprint.id.clone(), footprint.reference.to_string());
+    for (side, mirrored) in [("front", false), ("back", true)] {
+        h.state_mut().views.active.camera.set_mirrored(mirrored);
+        for rotation in [90, 180] {
+            let revision = h.state().session.revision();
+            h.state_mut().run(
+                pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+                &json!({"footprint":id,"x_nm":0,"y_nm":0,"rotation":rotation,"side":side,"expected_revision":revision}),
+            );
+            for (text_readability, vertical) in [(TextReadability::BottomOrRight, -1), (TextReadability::BottomOrLeft, 1), (TextReadability::Off, 0)]
+            {
+                let revision = h.state().session.revision();
+                let settings = Settings { text_readability, ..Default::default() };
+                h.state_mut().run(pcbcraft_engine::SET_SILKSCREEN, &json!({"settings":settings,"expected_revision":revision}));
+                h.run();
+                let canvas = h.get_by_label("PCB canvas").rect();
+                let angle = h
+                    .output()
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if shape.clip_rect == canvas && t.galley.text() == text => Some(t.angle),
+                        _ => None,
+                    })
+                    .expect("editor reference on the PCB canvas");
+                let expected = if rotation == 90 && vertical != 0 { (0, vertical) } else { (1, 0) };
+                assert_eq!((angle.cos().round() as i32, angle.sin().round() as i32), expected, "{side} {rotation} {text_readability:?}");
+            }
+        }
+    }
+}
+
+/// The editor-only reference grows with zoom, and the visibility cull uses that grown size: a
+/// footprint pushed just below the canvas still paints the part of its label that reaches in.
+#[test]
+fn zoomed_editor_reference_grows_and_stays_painted_at_the_canvas_edge() {
+    let mut h = board_harness();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let footprint = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+    assert!(!footprint.physical_reference, "the fixture must use the editor-only reference label");
+    let (text, position) = (footprint.reference.to_string(), footprint.position);
+    let label = |h: &Harness<'_, PcbApp>| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let rects: Vec<egui::Rect> = h
+            .output()
+            .shapes
+            .iter()
+            .filter(|shape| shape.clip_rect == canvas)
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            })
+            .collect();
+        assert!(rects.len() <= 1, "one editor reference label, found {rects:?}");
+        rects.first().copied()
+    };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(position);
+    h.run();
+    let far = label(&h).expect("the label is painted at far zoom");
+    h.state_mut().views.active.camera.set_zoom(6.0);
+    h.state_mut().views.active.camera.center_on(position);
+    h.run();
+    let near = label(&h).expect("the label is painted at close zoom");
+    assert!(near.height() > far.height() * 1.5, "close zoom must enlarge the label: {far:?} -> {near:?}");
+
+    // Move the view so the label's bottom sits 60% of its height below the canvas: the body is
+    // off-canvas and only the label's upper part reaches in. A cull using the far-zoom size
+    // would skip this footprint.
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let down = canvas.bottom() + near.height() * 0.6 - near.bottom();
+    let scale = h.state().views.active.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    let center = h.state().views.active.camera.center();
+    h.state_mut().views.active.camera.center_on(Point { x_nm: center.x_nm, y_nm: center.y_nm - (down / scale).round() as i64 });
+    h.run();
+    let edge = label(&h).expect("a label reaching into the canvas must be painted");
+    assert!(edge.top() < canvas.bottom() && edge.bottom() > canvas.bottom(), "the label straddles the canvas edge: {edge:?} vs {canvas:?}");
+    assert!((edge.height() - near.height()).abs() < 0.01, "panning keeps the zoomed size");
 }

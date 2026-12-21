@@ -1,15 +1,16 @@
 # Snapshot copper queries
 
-The engine's `board::geometry::Contour` represents current supported copper as
-an integer convex core expanded by a floating radius. Rectangular and rounded
-rectangular pads retain their resolved cores; circles, ovals, round-ended tracks
-and through vias use point or segment cores. Connectivity, DRC copper separation,
-disposable query probes and DRC board-edge distances share this representation.
-[Exact circular copper records](circular-copper-records.md) can be saved, but
-query preparation explicitly refuses a board containing them. Circular contours,
-connectivity and query integration remain follow-up work in
-[#259](https://github.com/tangency-labs/pcbcraft/issues/259); arcs are never queried
-as straight endpoint chords.
+The engine's `board::geometry::Contour` represents convex copper as an integer
+core expanded by a floating radius. Rectangular and rounded rectangular pads
+retain their resolved cores. Circles, ovals, round-ended straight tracks and
+through vias use point or segment cores. [Native circular tracks](circular-copper-records.md)
+use their validated sweep and round ends. Shared queries evaluate that sweep
+analytically against the other copper and through holes. Only DRC also checks
+Board Outline edges (straight and circular-arc). A caller can build the same
+contour for a disposable probe with `Contour::circular` and supply its intended
+copper layers to the query. A probe checks only copper and through-hole
+obstacles on those layers, so a clean probe result does not show that the
+contour clears the Board Outline.
 
 `Session::clearance_query(BoardTarget, clearance_nm)` captures an immutable
 project snapshot, explicit board, session identity, opening, revision and effective
@@ -25,7 +26,7 @@ apply at commit. No new worker, persisted membership graph or saved format is in
 engine API. [Assigned net classes](../formats/net-class-consumers.md) supply per-object
 requirements and inspectable provenance to pairs, probes, overlays and DRC.
 
-`objects()` supplies source copper in pad/track/via order with resolved copper
+`objects()` supplies source copper in pad/straight-track/via/arc order with resolved copper
 layers, contours, item references and intended membership. A mapped pad retains
 its own intended membership; routed copper inherits the sorted membership set of
 its connectivity island. Membership comes from the accepted board baseline when
@@ -53,6 +54,68 @@ predicate decides the result. DRC streams its candidates and skips its existing
 same-island and known same-net clearance exemptions before evaluating distances,
 so it does not allocate an intermediate all-pairs decision table.
 
+`DirtyRegion::between_geometry_edits` identifies a local geometry neighborhood,
+not a complete DRC recheck set. It includes added and modified objects and
+neighbors on common copper layers within the captured maximum clearance of an
+old or new footprint, and reports removed object labels. An edit to board rules,
+net classes or intended net membership requires separate invalidation or a full
+check. A copper edit that merges or splits physical islands can also change
+checks outside this neighborhood. An empty region does not prove that existing
+findings are still valid. The helper does not change the current DRC run path.
+
+An `EditDelta` is bound to the after query it was built from: the same snapshot,
+session, revision, prepared objects and rule capture. `DirtyRegion::from_delta`
+refuses any other query, even one at the same board and revision, such as a query
+from another session or one with a smaller diagnostic clearance. Build a new delta
+for a different query. Pad drill and plated slot edits that leave the land contour
+unchanged are not compared; only via drill sizes are.
+
+`board::drc::CopperCheck` retains the clearance and short findings from one open
+board. For straight-track and via edits with unchanged electrical and rule
+inputs, it looks at both old and new neighborhoods and expands them to whole
+contact islands. This lets it discard a vacated clearance or a split-island
+short even if the previous marker lies far from the edit. It recomputes indexed
+pairs and shorts only where findings can have changed. The snapshot still
+prepares complete contact geometry. If the old detail page was truncated or
+the check cannot reuse its findings (for example, after a rule change), it
+runs a full copper check. Construction and updates need complete, canonical
+queries; disposable routing and teardrop projections are refused even if they
+refer to the current revision. A refused update keeps the previous report and
+its authority. Boards with zones, circular copper or teardrops remain on the
+ordinary design-check path. The report is capped separately
+from other DRC checks; consumers must validate its snapshot authority before
+showing it as current. This engine API does not schedule jobs or add a command.
+
+`board::drc::PlacementCheck` does the same for courtyard overlaps, silkscreen
+clearance (including openings it could not measure) and the optional
+hole-to-hole and hole-to-copper rules. After every update its findings equal
+the findings of those kinds in a full design check of the same snapshot and
+rules. Each update captures the courtyards, legend ink, mask openings and holes
+of the whole board again, which takes time at least linear in the board
+(index builds are n log n); each changed courtyard queries same-face
+courtyards with intersecting bounds, and any copper change repeats every
+hole's copper window query, though not its measurements. The pair and gap
+decisions are made again only where one of their inputs changed:
+
+- A pair of courtyards is decided again only if one of them changed, appeared
+  or moved.
+- A legend object keeps its findings while its strokes, face and the clearance
+  stay the same and no mask opening that changed, before or after, lies within
+  the clearance of a stroke's bounds.
+- A pair of holes is decided again only if one of them changed.
+- A hole keeps its hole-to-copper findings while no copper in its window, of its
+  own object or named by those findings changed. A change to copper counts for
+  its whole old and new contact islands.
+
+If captured order or drill-spacing rules change, that family is checked in
+full. `report()` returns the default first capped page with exact totals, and
+`report_page(Page)` reads later pages over the cached findings by `next`
+cursor or `next_offset` without re-running the check. Courtyard rule-area
+findings stay with the ordinary design check. The same refusals apply as for
+`CopperCheck`: another board, session or opening, an earlier revision, or a
+projection. A refused update keeps the previous report. Zones and circular
+copper are accepted, because none of these checks read zone fill.
+
 `probe()` replaces one source object when `intended_from` is given, or starts
 with unknown membership otherwise. It combines the intended memberships of all
 contacted obstacles before evaluating the result, so an initially unnamed probe
@@ -76,8 +139,9 @@ to query preparation rather than the first lookup. Current rules remain separate
 captured inputs, and the existing revision-checked command path owns publication.
 
 The [index comparison](../../tools/performance/baselines/issue244/README.md) records
-the selection evidence and its limits. Curve bounds in that simulation are
-synthetic; native curved copper and curve routing are not introduced here.
+the selection evidence and its limits. Native arcs use bounds that enclose the
+actual sweep, including the authored round end. The DRC candidate walk also
+uses the diagonal projections of the sweep.
 
 Copper contact includes exact tangency (`gap <= 0`), independently of a strict
 clearance violation (`gap < clearance`). Equality with required clearance passes.
@@ -85,8 +149,10 @@ Containment may return zero rather than penetration depth. Degenerate query
 segments represent round points; authored zero-length tracks remain rejected.
 Rotated pad cores retain their existing nearest-nanometer projection, while odd
 track widths and circle/via diameters retain half-nanometer radii. The existing
-floating distance and integer orientation predicates are retained without a new
-epsilon, exact-integer rewrite or coordinate restriction. DRC continues to report
+floating distance and integer orientation predicates still govern linear pairs.
+For pairs that include an arc, a difference within `1e-6` nm of tangency or
+the required clearance counts as equality, consistent with the arc contact
+tolerance. DRC continues to report
 conflicting intended nets per physical island independently of clearance, and
 its board-edge check distinguishes tangency from interior penetration.
 
@@ -95,8 +161,17 @@ exhaustive shared-layer pairs on original command-built fixtures. They cover all
 supported pad shapes, rotations/reflections, fractional radii, equality and nearby
 values, through vias, differing layers, equal-name distinct nets, connected copper,
 conflicting islands, unset membership, long diagonals, coordinate limits and stale
-source authority. Existing DRC contour and scoped short-rejection regressions
-remain part of the same board suite. The tests run natively and as WebAssembly
+source authority. A live-versus-full DRC equivalence harness runs `CopperCheck`
+and `PlacementCheck` together across scripted and randomized board-edit sequences
+(including moves, rotations, flips, drawings, via protection, via nets, net
+classes, multi-layer copper, zones, circular arcs, multi-page over-cap reports,
+rule edits, and undo/redo). After each accepted edit or query change, the harness
+compares supported live reports with the corresponding findings and metadata from
+synchronous full DRC. With zones or circular arcs it checks copper refusal and
+preservation of the prior report while placement stays live. At selected steps it
+also compares the resumable and synchronous checks’ fingerprints and ordered
+findings for the seven live kinds. Existing DRC contour and scoped short-rejection
+regressions remain part of the same board suite. The tests run natively and as WebAssembly
 under WASI; the browser target is checked separately. This does not establish
 browser interaction performance or native-window endurance.
 

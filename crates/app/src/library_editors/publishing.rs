@@ -6,7 +6,7 @@ use pcbcraft_engine::{
     library::sources,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+pub(super) mod tests;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     Arc,
@@ -22,6 +22,10 @@ use pcbcraft_engine::authoring::publishing::Publication;
 pub(crate) enum Capture {
     Drawing(engine::Prepared),
     Part(Arc<pcbcraft_engine::part_authoring::Prepared>),
+    /// A model import, owned by no editor document; its request uses document 0.
+    Model(Arc<pcbcraft_engine::library::model_import::Prepared>),
+    /// One symbol of a KiCad symbol import, owned by no editor document; document 0.
+    KicadSymbol(Arc<pcbcraft_engine::kicad_import::symbol_library::import::publication::Prepared>),
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Publication for Capture {
@@ -29,30 +33,48 @@ impl Publication for Capture {
         match self {
             Self::Drawing(p) => p.documents(),
             Self::Part(p) => p.documents(),
+            Self::Model(p) => p.documents(),
+            Self::KicadSymbol(p) => p.documents(),
         }
     }
     fn manifest(&self) -> &str {
         match self {
             Self::Drawing(p) => p.manifest(),
             Self::Part(p) => p.manifest(),
+            Self::Model(p) => p.manifest(),
+            Self::KicadSymbol(p) => p.manifest(),
         }
     }
     fn latest(&self) -> u32 {
         match self {
             Self::Drawing(p) => p.latest(),
             Self::Part(p) => p.latest(),
+            Self::Model(p) => p.latest(),
+            Self::KicadSymbol(p) => p.latest(),
         }
     }
     fn reference(&self) -> pcbcraft_engine::library::parts::Reference {
         match self {
             Self::Drawing(p) => p.reference(),
             Self::Part(p) => p.reference(),
+            Self::Model(p) => p.reference(),
+            Self::KicadSymbol(p) => p.reference(),
         }
     }
     fn kind(&self) -> sources::Kind {
         match self {
             Self::Drawing(p) => p.kind(),
             Self::Part(p) => p.kind(),
+            Self::Model(p) => p.kind(),
+            Self::KicadSymbol(p) => p.kind(),
+        }
+    }
+    fn asset(&self) -> Option<(&str, &[u8])> {
+        match self {
+            Self::Drawing(p) => p.asset(),
+            Self::Part(p) => p.asset(),
+            Self::Model(p) => p.asset(),
+            Self::KicadSymbol(p) => p.asset(),
         }
     }
 }
@@ -68,7 +90,8 @@ pub(crate) struct Draft {
     pub(crate) error: Option<String>,
 }
 
-/// Native library creation asks for portable metadata before invoking the host folder picker.
+/// Native library creation asks for portable metadata before invoking the host folder picker,
+/// or before writing into a folder already chosen through Add library.
 #[derive(Debug)]
 pub(crate) struct NewLibrary {
     id: String,
@@ -76,17 +99,36 @@ pub(crate) struct NewLibrary {
     pub(crate) license: String,
     error: Option<String>,
     pub(crate) return_to: Option<Box<Draft>>,
+    /// An empty folder chosen through Add library (#728). When set, confirming creates the
+    /// library in exactly this folder without opening a picker.
+    pub(crate) folder: Option<String>,
 }
 impl NewLibrary {
     /// Return the newly created destination to either kind of captured publication dialog.
     pub(crate) fn returning(license: String, draft: Draft) -> Self {
         Self { license, return_to: Some(Box::new(draft)), ..Default::default() }
     }
+
+    /// **Create a library here** for an empty folder picked through Add library. The name
+    /// starts as the folder's name and the ID follows it until edited; nothing is written
+    /// until the person confirms.
+    pub(crate) fn in_folder(folder: String) -> Self {
+        let mut draft = Self::default();
+        if let Some(name) = std::path::Path::new(&folder).file_name().and_then(|name| name.to_str()).filter(|name| !name.trim().is_empty()) {
+            let id = collection_id(name);
+            if !id.is_empty() {
+                draft.name = name.to_owned();
+                draft.id = id;
+            }
+        }
+        draft.folder = Some(folder);
+        draft
+    }
 }
 impl Default for NewLibrary {
     /// Original libraries start with the application's native authoring license, editable by the user.
     fn default() -> Self {
-        Self { id: "my-library".into(), name: "My library".into(), license: "MIT OR Apache-2.0".into(), error: None, return_to: None }
+        Self { id: "my-library".into(), name: "My library".into(), license: "MIT OR Apache-2.0".into(), error: None, return_to: None, folder: None }
     }
 }
 
@@ -105,8 +147,85 @@ pub(crate) enum Completion {
     NotWritten(String),
     Published(Request, Result<Arc<sources::NativeSource>, String>),
     Unconfirmed(Request, String),
-    Created { source: String, path: String, parsed: Arc<sources::NativeSource>, generation: u64, return_to: Option<Box<Draft>> },
+    Created {
+        source: String,
+        path: String,
+        parsed: Arc<sources::NativeSource>,
+        generation: u64,
+        return_to: Option<Box<Draft>>,
+    },
     Cancelled(Option<Box<Draft>>),
+    /// The person picked a STEP file to import; the form asks for its library and metadata.
+    ModelPicked(std::path::PathBuf),
+    /// A KiCad symbol import ended: what became of each chosen symbol, the reloaded destination
+    /// when a symbol was written, and the symbol left unconfirmed, if any.
+    KicadImported {
+        target: KicadTarget,
+        symbols: Vec<Value>,
+        refresh: Option<Result<Arc<sources::NativeSource>, String>>,
+        unconfirmed: Option<(Request, String)>,
+    },
+    /// An unconfirmed KiCad symbol couldn't be confirmed, for `error`, and is no longer held;
+    /// the destination reloaded, with what earlier symbols of its import saved.
+    KicadReleased {
+        request: Request,
+        error: String,
+        refresh: Result<Arc<sources::NativeSource>, String>,
+    },
+}
+
+/// Where a KiCad symbol import writes, and whether it only checks.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(crate) struct KicadTarget {
+    /// The destination's registered source ID.
+    source: String,
+    /// The destination's registered folder.
+    path: String,
+    /// The destination's library ID; a reload of a folder that holds another library isn't adopted.
+    library: String,
+    /// The catalog generation when the import started; a later one refuses adopting the result.
+    generation: u64,
+    /// Report what the import would do and write nothing.
+    dry_run: bool,
+}
+
+/// Capture the originating draft before opening the native file picker.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PackageTarget {
+    document: u64,
+    revision: u64,
+    package: Option<String>,
+}
+
+/// The Import 3D model form: a picked STEP file, its destination and the record metadata that
+/// `app.library_import_model` needs. The record stores only the file name, never the path.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct ModelImport {
+    package: Option<PackageTarget>,
+    path: std::path::PathBuf,
+    source: String,
+    name: String,
+    license: String,
+    /// Empty until the person chooses: redistribution records a decision and has no default.
+    redistribution: String,
+    origin: String,
+    error: Option<String>,
+}
+
+/// Preserve Unicode path components and escape non-UTF-8 bytes for display in
+/// the import form, without relying on a font's replacement-character glyph.
+/// This text never replaces the original path used for validation or file I/O.
+#[cfg(not(target_arch = "wasm32"))]
+fn model_path_text(component: Option<&std::ffi::OsStr>) -> String {
+    component
+        .map(|value| match value.to_str() {
+            Some(text) => text.to_owned(),
+            None => value.as_encoded_bytes().escape_ascii().to_string(),
+        })
+        .unwrap_or_default()
 }
 
 /// Progress captures retry authority before any write; a final result releases the worker slot.
@@ -126,6 +245,17 @@ pub(crate) struct Publisher {
     pub(crate) recovery: Option<Request>,
     #[cfg(not(target_arch = "wasm32"))]
     resume: Option<Box<Draft>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    package: Option<PackageTarget>,
+    /// Held separately so other picker jobs cannot consume a pending assignment.
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery_target: Option<PackageTarget>,
+    /// A model form whose file was picked while another dialog was open.
+    #[cfg(not(target_arch = "wasm32"))]
+    resume_model: Option<Box<ModelImport>>,
+    /// The summary of the last KiCad symbol import, until the next one starts.
+    #[cfg(not(target_arch = "wasm32"))]
+    kicad_import: Option<Value>,
 }
 impl Publisher {
     /// Live inspection exposes retry ownership and portable addresses, never host filesystem paths.
@@ -133,7 +263,7 @@ impl Publisher {
     pub(super) fn inspect(&self) -> Value {
         json!({"busy":self.busy(),"unconfirmed":self.recovery.as_ref().map(|request| json!({
             "document":request.document,"source":request.source,"address":{"library":request.prepared.reference().library,"id":request.prepared.reference().id,"revision":request.prepared.reference().revision}
-        }))})
+        })),"kicad_import":self.kicad_import})
     }
     /// Uncertain visible records keep their destination protected until verified or discarded.
     pub(crate) fn unconfirmed_in(&self, library: &str) -> bool {
@@ -163,6 +293,7 @@ impl Publisher {
         #[cfg(not(target_arch = "wasm32"))]
         if self.unconfirmed() == Some(document) {
             self.recovery = None;
+            self.recovery_target = None;
         }
         #[cfg(target_arch = "wasm32")]
         let _ = document;
@@ -223,20 +354,7 @@ impl PcbApp {
     }
     /// Only available, registered native folders with nonreserved identities advertise publication.
     pub(crate) fn writable_libraries(&self) -> Vec<(String, String)> {
-        let loaded = self.session.libraries().inspect();
-        self.library_sources
-            .registered
-            .iter()
-            .filter_map(|registration| {
-                let source = loaded
-                    .as_array()?
-                    .iter()
-                    .find(|source| source["source"] == registration.source && source["available"] == true && source["builtin"] == false)?;
-                let library = source["library"].as_str()?;
-                (registration.writable && !registration.path.is_empty() && !engine::reserved_destination(library))
-                    .then(|| (registration.source.clone(), source["name"].as_str().unwrap_or(library).to_owned()))
-            })
-            .collect()
+        self.library_access().writable()
     }
 
     /// New items inherit the explicitly selected writable collection; this is a suggestion,
@@ -250,6 +368,11 @@ impl PcbApp {
 
     /// Open one destination picker for ordinary publication and explicit Save As copies.
     pub(crate) fn begin_library_publish(&mut self, document: u64) -> Result<(), String> {
+        if self.library_editors.parts.get(&document).is_some_and(|d| d.local.is_some())
+            || self.library_editors.documents.get(&document).is_some_and(|d| d.local.is_some())
+        {
+            return self.save_import_draft(document);
+        }
         if self.library_editors.parts.contains_key(&document) {
             return self.begin_part_publish(document);
         }
@@ -310,7 +433,9 @@ impl PcbApp {
         let needs_confirmation = !copy && latest > 0 && base.is_none_or(|base| latest > base);
         let changed = doc.is_some_and(|doc| doc.session.publication_dirty());
         let verifying = self.library_editors.publisher.unconfirmed() == Some(draft.document);
+        let origin = self.library_editors.origin(draft.document);
         let title = format!("Publish {}", item.as_ref().map(|item| item.name.as_str()).unwrap_or("library item"));
+        let scope = format!("library_publish:{}", draft.document);
         let mut create = false;
         let action = pcbcraft_chrome::catalog::property_form_enabled(
             ctx,
@@ -335,6 +460,7 @@ impl PcbApp {
                     &mut draft.source,
                     &choices,
                     "New library…",
+                    &format!("{scope}:destination"),
                 );
                 if before != draft.source {
                     draft.allow_older = false;
@@ -348,12 +474,13 @@ impl PcbApp {
                         });
                     } else {
                         let mut mode = if draft.copy { "copy" } else { "revision" }.to_owned();
-                        properties::choice(
+                        properties::named_choice(
                             ui,
                             "Save as",
                             egui::Id::unique("publication_mode"),
                             &mut mode,
                             &[("revision", "New revision".into()), ("copy", "New item".into())],
+                            &format!("{scope}:mode"),
                         )
                         .on_hover_text("New item creates an independent copy. New revision continues the existing item.");
                         if draft.copy != (mode == "copy") {
@@ -362,18 +489,25 @@ impl PcbApp {
                         }
                     }
                 }
+                // A part opened from a placed part names who sees the revision and what the part keeps.
+                if !copy
+                    && let Some((origin, _)) = origin
+                    && let Some((_, name)) = destinations.iter().find(|(id, _)| *id == draft.source)
+                {
+                    ui.add(egui::Label::new(origin.publish_effect(name)).wrap());
+                }
                 if needs_confirmation {
                     properties::section(ui, "Newer revision available");
                     let warning = base
                         .map(|base| format!("This draft is based on revision {base} and may omit changes from revision {latest}."))
                         .unwrap_or_else(|| "This draft does not record its starting revision and may omit newer changes.".into());
                     ui.label(warning);
-                    if controls::checkbox(ui, &mut draft.allow_older, "Publish without merging").changed() {
+                    if controls::named_checkbox(ui, &mut draft.allow_older, "Publish without merging", format!("{scope}:allow_older")).changed() {
                         ctx.request_repaint();
                     }
                     ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
                 }
-                controls::collapsing(ui, ("publication_details", draft.document), "Details", false, None, |ui| {
+                controls::named_collapsing(ui, ("publication_details", draft.document), "Details", false, None, format!("{scope}:details"), |ui| {
                     if let Some(item) = &item {
                         for (label, value) in [
                             ("Type", if item.kind == Kind::Symbol { "Symbol".into() } else { "Footprint".into() }),
@@ -419,7 +553,9 @@ impl PcbApp {
         }
     }
 
-    /// A native library form is metadata, followed by a host-owned unused-folder selection.
+    /// A native library form is metadata, followed by a host-owned folder selection. When the
+    /// draft already names a folder from Add library, the form shows it and the primary action
+    /// reads **Create library here**; cancelling writes nothing either way.
     pub(crate) fn new_library_dialog(&mut self, ctx: &Context, mut draft: NewLibrary) {
         let mut valid = engine::new_library(&draft.id, &draft.name, &draft.license);
         if valid.is_ok() && self.session.libraries().inspect().as_array().into_iter().flatten().any(|source| source["library"] == draft.id) {
@@ -430,15 +566,20 @@ impl PcbApp {
             "new_native_library",
             "New library",
             452.0,
-            "Choose folder…",
+            if draft.folder.is_some() { "Create library here" } else { "Choose folder…" },
             valid.is_ok(),
             |ui| {
+                if let Some(folder) = &draft.folder {
+                    properties::field(ui, "Folder", |ui| {
+                        ui.add(egui::Label::new(folder).truncate()).on_hover_text(folder);
+                    });
+                }
                 let previous_name = draft.name.clone();
-                if properties::text(ui, "Name", &mut draft.name).changed() && draft.id == collection_id(&previous_name) {
+                if properties::named_text(ui, "Name", &mut draft.name, "new_library:name").changed() && draft.id == collection_id(&previous_name) {
                     draft.id = collection_id(&draft.name);
                 }
-                properties::text(ui, "Library ID", &mut draft.id);
-                properties::text(ui, "License", &mut draft.license);
+                properties::named_text(ui, "Library ID", &mut draft.id, "new_library:id");
+                properties::named_text(ui, "License", &mut draft.license, "new_library:license");
                 if let Some(error) = &draft.error {
                     ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
                 }
@@ -451,7 +592,7 @@ impl PcbApp {
         );
         if action.primary {
             let result = engine::new_library(&draft.id, &draft.name, &draft.license)
-                .and_then(|manifest| self.create_native_library(ctx, manifest, &draft.id, draft.return_to.clone()));
+                .and_then(|manifest| self.create_native_library(ctx, manifest, draft.folder.clone(), draft.return_to.clone()));
             if let Err(error) = result {
                 draft.error = Some(error);
                 self.dialog = Dialog::NewLibrary(draft);
@@ -551,6 +692,8 @@ impl PcbApp {
                 } else {
                     engine::prepare(item, &disk_manifest, latest, base, allow_older)?
                 };
+                // Name the file against disk contents and release the decoded source before writing.
+                let prepared = prepared.in_library(&pcbcraft_storage::library::load(std::path::Path::new(&path))?)?;
                 let request = Request { document, source, path, generation, prepared: Capture::Drawing(prepared) };
                 // Retain retry identity on the UI side before any final record can become visible.
                 send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;
@@ -571,17 +714,352 @@ impl PcbApp {
         }
     }
 
-    /// Start one create worker after validating capacity; cancellation registers nothing.
+    /// Import a STEP file from `params["path"]` into the registered writable source
+    /// `params["source"]` (`app.library_import_model`). Cheap checks run here; the bounded read,
+    /// the shared engine preparation (which parses the STEP) and the asset-then-record write run
+    /// on the publication worker. While a model import is unconfirmed, only a retry of that
+    /// capture (same destination, metadata and file digest) runs, and it verifies the capture;
+    /// any other import or uncertain publication refuses until it is verified.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn import_library_model(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
+        use pcbcraft_engine::library::model_import;
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        if let Some(recovery) = self.library_editors.publisher.recovery.clone() {
+            let Capture::Model(captured) = &recovery.prepared else {
+                return Err("Verify the previous uncertain publication before importing a model.".into());
+            };
+            let refusal = format!(
+                "The import of {} r{} to {} is unconfirmed. Verify it first with app.library_verify_model_import (Parts Library › New › 3D model), or retry it with the same file and metadata, then import this model.",
+                captured.record().name,
+                captured.record().revision,
+                recovery.source
+            );
+            let retry = params["source"] == recovery.source.as_str()
+                && model_import::Metadata::parse(&params["metadata"]).is_ok_and(|metadata| captured.matches(&metadata));
+            let file = params["path"].as_str().filter(|_| retry).ok_or(refusal.clone())?;
+            let (file, digest) = (std::path::PathBuf::from(file), captured.record().geometry.sha256.clone());
+            return self.start_model_verify(ctx, move || {
+                use sha2::{Digest, Sha256};
+                if format!("{:x}", Sha256::digest(read_model(&file)?)) != digest {
+                    return Err(refusal);
+                }
+                verify_publication(recovery)
+            });
+        }
+        let source = params["source"].as_str().ok_or("A destination source is required.")?.to_owned();
+        if !self.writable_libraries().iter().any(|(id, _)| *id == source) {
+            return Err("Choose an available writable native folder library.".into());
+        }
+        let file = std::path::PathBuf::from(params["path"].as_str().ok_or("A STEP file path is required.")?);
+        let extension = file.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        if !matches!(extension.as_deref(), Some("step" | "stp")) {
+            return Err("Choose a .step or .stp file.".into());
+        }
+        let metadata = model_import::Metadata::parse(&params["metadata"])?;
+        let loaded = self.session.libraries().inspect();
+        let entry = loaded.as_array().into_iter().flatten().find(|entry| entry["source"] == source).ok_or("Library is unavailable.")?;
+        let library = entry["library"].as_str().ok_or("Missing library identity.")?.to_owned();
+        let known = self.session.libraries().highest_revision(&library, sources::Kind::Model, &metadata.item_id());
+        let base = params["base_revision"].as_u64().and_then(|revision| u32::try_from(revision).ok());
+        let allow_older = params["allow_older"] == true;
+        let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
+        let generation = self.session.libraries().generation();
+        let result = self.library_editors.publisher.start(ctx, move |send| {
+            let bytes = read_model(&file)?;
+            let root = std::path::Path::new(&path);
+            let manifest = pcbcraft_storage::library::publishing::read_manifest(root)?;
+            if engine::destination(&manifest)? != library {
+                return Err("Destination library changed; refresh before importing.".into());
+            }
+            let destination = pcbcraft_storage::library::load(root)?;
+            let latest = model_import::latest_revision(&destination, known, &metadata);
+            let prepared = model_import::prepare(&bytes, &metadata, &destination, &manifest, latest, base, allow_older)?;
+            drop((bytes, destination));
+            let request = Request { document: 0, source, path, generation, prepared: Capture::Model(Arc::new(prepared)) };
+            // Retain retry identity on the UI side before the asset or record can become visible.
+            send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;
+            match pcbcraft_storage::library::publishing::publish(std::path::Path::new(&request.path), &request.prepared) {
+                Ok(()) => Ok(refresh_publication(request)),
+                Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::NotWritten(error)),
+                Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
+            }
+        });
+        if result.is_ok() {
+            self.message = None;
+            self.library_editors.notice = Some("Importing 3D model…".into());
+        }
+        result
+    }
+
+    /// Verify the unconfirmed model import without preparing another
+    /// (`app.library_verify_model_import`, Parts Library › New › 3D model, Review edits).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn verify_model_import(&mut self, ctx: &Context) -> Result<(), String> {
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        let recovery = self.library_editors.publisher.recovery.clone();
+        let recovery = recovery.filter(|recovery| matches!(recovery.prepared, Capture::Model(_))).ok_or("No 3D model import is unconfirmed.")?;
+        self.start_model_verify(ctx, move || verify_publication(recovery))
+    }
+
+    /// Import the chosen `params["symbols"]` of the KiCad symbol library at `params["path"]`, a
+    /// `.kicad_sym` file or `.kicad_symdir` folder, into the registered writable source
+    /// `params["source"]` (`app.library_import_kicad_symbols`). Cheap checks run here; reading
+    /// the library, the engine's preparation and the writes, one new symbol after the other, run
+    /// on the publication worker, and the summary arrives in `publication.kicad_import`. With
+    /// `params["dry_run"]` nothing is written. While a symbol of an earlier import is
+    /// unconfirmed, the call, dry run or not, only verifies that symbol without writing
+    /// ([`verify_kicad_symbol`]); another uncertain publication refuses.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn import_kicad_symbols(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
+        use pcbcraft_engine::kicad_import::symbol_library::import::publication;
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        if let Some(recovery) = self.library_editors.publisher.recovery.clone() {
+            if !matches!(recovery.prepared, Capture::KicadSymbol(_)) {
+                return Err("Verify the previous uncertain publication before importing KiCad symbols.".into());
+            }
+            let result = self.library_editors.publisher.start(ctx, move |_| Ok(verify_kicad_symbol(recovery)));
+            if result.is_ok() {
+                self.message = None;
+                // The summary named this symbol as unconfirmed; the notice now reports it.
+                self.library_editors.publisher.kicad_import = None;
+                self.library_editors.notice = Some("Verifying the unconfirmed KiCad symbol…".into());
+            }
+            return result;
+        }
+        let choices = publication::parse_choices(&params["symbols"])?;
+        let source = params["source"].as_str().ok_or("A destination source is required.")?.to_owned();
+        if !self.writable_libraries().iter().any(|(id, _)| *id == source) {
+            return Err("Choose an available writable native folder library.".into());
+        }
+        let file = std::path::PathBuf::from(params["path"].as_str().ok_or("A KiCad symbol library path is required.")?);
+        let kicad = |path: &std::path::Path| path.extension().is_some_and(|extension| extension == "kicad_sym" || extension == "kicad_symdir");
+        if !kicad(&file) {
+            return Err("Choose a .kicad_sym file or a .kicad_symdir folder.".into());
+        }
+        let loaded = self.session.libraries().inspect();
+        let entry = loaded.as_array().into_iter().flatten().find(|entry| entry["source"] == source).ok_or("Library is unavailable.")?;
+        let library = entry["library"].as_str().ok_or("Missing library identity.")?.to_owned();
+        let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
+        // Revisions whose files are gone still count, as for a 3D model import.
+        let remembered = self.session.libraries().highest_revisions(&library, sources::Kind::Symbol);
+        let generation = self.session.libraries().generation();
+        let target = KicadTarget { source, path, library: library.clone(), generation, dry_run: params["dry_run"] == true };
+        let dry_run = target.dry_run;
+        let result = self.library_editors.publisher.start(ctx, move |send| {
+            let (kicad, root) = pcbcraft_storage::kicad::load_symbol_library(&file)?;
+            let file_name = root.file_name().and_then(|name| name.to_str()).ok_or("The KiCad library's name is not UTF-8.")?.to_owned();
+            let folder = std::path::Path::new(&target.path);
+            let manifest = pcbcraft_storage::library::publishing::read_manifest(folder)?;
+            if engine::destination(&manifest)? != library {
+                return Err("Destination library changed; refresh before importing.".into());
+            }
+            let destination = pcbcraft_storage::library::load(folder)?;
+            let outcomes = publication::prepare(&kicad, &file_name, &choices, &destination, &remembered, &manifest)?;
+            drop((kicad, destination));
+            Ok(publish_kicad_symbols(target, outcomes, send))
+        });
+        if result.is_ok() {
+            self.message = None;
+            self.library_editors.publisher.kicad_import = None;
+            self.library_editors.notice = Some(if dry_run { "Checking KiCad symbols…" } else { "Importing KiCad symbols…" }.into());
+        }
+        result
+    }
+
+    /// Adopt the end of a KiCad symbol import: keep its summary for inspection, install the
+    /// reloaded destination when a symbol was written and keep an unconfirmed symbol for
+    /// verification. An unconfirmed symbol kept after its own batch's reload was installed
+    /// takes the catalog generation that install gave, so verifying it later isn't refused as a
+    /// change by another operation; any later change still refuses it. Returns the notice,
+    /// which counts the symbols by status.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_kicad_symbol_import(
+        &mut self,
+        target: KicadTarget,
+        symbols: Vec<Value>,
+        refresh: Option<Result<Arc<sources::NativeSource>, String>>,
+        unconfirmed: Option<(Request, String)>,
+    ) -> String {
+        let count = |status: &str| symbols.iter().filter(|symbol| symbol["status"] == status).count();
+        let parts: Vec<String> = [
+            ("imported", "imported"),
+            ("unconfirmed", "unconfirmed"),
+            ("new", "to import"),
+            ("available", "already in the library"),
+            ("differs", "skipped as different"),
+            ("refused", "refused"),
+            ("not_written", "not written"),
+            ("not_attempted", "not attempted"),
+        ]
+        .into_iter()
+        .filter_map(|(status, label)| Some(count(status)).filter(|n| *n > 0).map(|n| format!("{n} {label}")))
+        .collect();
+        self.library_editors.publisher.kicad_import = Some(json!({"dry_run":target.dry_run,"symbols":symbols}));
+        let mut notice = format!("KiCad symbols: {}.", parts.join(", "));
+        let mut adopted = false;
+        if let Some(refresh) = refresh {
+            match self.adopt_published_source(&target.source, &target.path, target.generation, refresh) {
+                Ok(()) => adopted = true,
+                Err(error) => {
+                    notice.push_str(&format!(" Refresh failed: {error}. The symbols are saved; refresh the source without importing again."))
+                }
+            }
+        }
+        match unconfirmed {
+            Some((mut request, error)) => {
+                if adopted {
+                    request.generation = self.session.libraries().generation();
+                }
+                self.library_editors.publisher.recovery = Some(request);
+                notice.push_str(&format!(" {error}. Import KiCad symbols again to verify that symbol without writing another."));
+            }
+            None => self.library_editors.publisher.recovery = None,
+        }
+        notice
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_model_verify(&mut self, ctx: &Context, verify: impl FnOnce() -> Result<Completion, String> + Send + 'static) -> Result<(), String> {
+        let result = self.library_editors.publisher.start(ctx, move |_| verify());
+        if result.is_ok() {
+            self.message = None;
+            self.library_editors.notice = Some("Verifying imported model…".into());
+        }
+        result
+    }
+
+    /// The selected pane may change while picking or publishing. Only edit the captured draft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn import_package_step(&mut self, ctx: &Context, document: u64) -> Result<(), String> {
+        let doc = self.library_editors.parts.get(&document).ok_or("Part closed.")?;
+        if doc.has_unapplied() {
+            return Err("Apply or reset the pending fields before importing a model.".into());
+        }
+        if self.writable_libraries().is_empty() {
+            return Err("Create a writable library with New → Library before importing a STEP file.".into());
+        }
+        if self.library_editors.publisher.recovery.is_some() {
+            return Err("Verify the previous publication before importing a model.".into());
+        }
+        let package = doc.package.clone().ok_or("Choose a package first.")?;
+        let target = PackageTarget { document, revision: doc.session.revision(), package: Some(package) };
+        self.pick_model_import(ctx)?;
+        self.library_editors.publisher.package = Some(target);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_footprint_step(&mut self, ctx: &Context, document: u64, revision: u64) -> Result<(), String> {
+        if self.writable_libraries().is_empty() {
+            return Err("Create a writable library with New → Library before importing a STEP file.".into());
+        }
+        if self.library_editors.publisher.recovery.is_some() {
+            return Err("Verify the previous publication before importing a model.".into());
+        }
+        self.pick_model_import(ctx)?;
+        self.library_editors.publisher.package = Some(PackageTarget { document, revision, package: None });
+        Ok(())
+    }
+
+    /// Import 3D model…: pick a STEP file on the publication worker, then open the import form.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_model_import(&mut self, ctx: &Context) -> Result<(), String> {
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        self.library_editors.publisher.start(ctx, |_| {
+            Ok(match rfd::FileDialog::new().set_title("Import 3D model").add_filter("STEP model", &["step", "stp", "STEP", "STP"]).pick_file() {
+                Some(path) => Completion::ModelPicked(path),
+                None => Completion::Cancelled(None),
+            })
+        })
+    }
+
+    /// The import form; Import runs `app.library_import_model` with the form's values, so the
+    /// GUI and MCP share one path. A refusal before the worker starts stays in the form.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn model_import_dialog(&mut self, ctx: &Context, mut draft: Box<ModelImport>) {
+        let destinations = self.writable_libraries();
+        let ready = destinations.iter().any(|(id, _)| *id == draft.source)
+            && [&draft.name, &draft.license, &draft.redistribution, &draft.origin].iter().all(|value| !value.trim().is_empty());
+        let file = model_path_text(draft.path.file_name());
+        let action = pcbcraft_chrome::catalog::property_form_enabled(ctx, "model_import", "Import 3D model", 452., "Import", ready, |ui| {
+            properties::field(ui, "File", |ui| {
+                ui.add(egui::Label::new(&file).truncate());
+            });
+            let choices: Vec<_> = destinations.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
+            properties::named_choice(ui, "Library", egui::Id::unique("model_import_library"), &mut draft.source, &choices, "model_import:library");
+            properties::named_text(ui, "Name", &mut draft.name, "model_import:name");
+            properties::named_text(ui, "License", &mut draft.license, "model_import:license");
+            properties::named_choice(
+                ui,
+                "Redistribution",
+                egui::Id::unique("model_import_redistribution"),
+                &mut draft.redistribution,
+                &[("allowed", "Allowed".into()), ("not_allowed", "Not allowed".into()), ("unknown", "Unknown".into())],
+                "model_import:redistribution",
+            );
+            properties::named_text(ui, "Source", &mut draft.origin, "model_import:source")
+                .on_hover_text("Where the file came from, such as a vendor page. It is recorded, never fetched.");
+            if let Some(error) = &draft.error {
+                ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
+            }
+        });
+        if action.primary && draft.path.to_str().is_none() {
+            draft.error = Some("Rename the file so its path is valid UTF-8, then pick it again.".into());
+            self.dialog = Dialog::ModelImport(draft);
+        } else if action.primary {
+            let params = json!({"source":draft.source,"path":draft.path,"metadata":{
+                "name":draft.name.trim(),"license":draft.license.trim(),"redistribution":draft.redistribution,
+                "source":{"kind":"file","reference":file,"locator":draft.origin.trim()}}});
+            if let Err(error) = self.import_library_model(ctx, &params) {
+                draft.error = Some(error);
+                self.dialog = Dialog::ModelImport(draft);
+            } else {
+                self.library_editors.publisher.package = draft.package;
+            }
+        } else if !action.close {
+            self.dialog = Dialog::ModelImport(draft);
+        }
+    }
+
+    /// Create a library in the absolute folder `path` without a picker, exactly as if it had been
+    /// chosen in the New library folder picker: an empty folder becomes the library, an occupied
+    /// one is refused with nothing written. `name` defaults to the folder name, `library_id`
+    /// follows the name as the form does, and `license` defaults to the form's license.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn create_native_library_at(&mut self, ctx: &Context, path: std::path::PathBuf, params: &Value) -> Result<(), String> {
+        let name = match params["name"].as_str() {
+            Some(name) => name.to_owned(),
+            None => path.file_name().and_then(|name| name.to_str()).ok_or("Name the library or choose a folder with a UTF-8 name.")?.to_owned(),
+        };
+        let id = params["library_id"].as_str().map_or_else(|| collection_id(&name), str::to_owned);
+        let license = params["license"].as_str().map_or_else(|| NewLibrary::default().license, str::to_owned);
+        let manifest = engine::new_library(&id, &name, &license)?;
+        let folder = crate::native_sources::folder_locator(&path)?;
+        self.create_native_library(ctx, manifest, Some(folder), None)
+    }
+
+    /// Start one create worker after validating capacity. Without a `folder` the worker asks for
+    /// one; with a folder already chosen through Add library it writes there directly. An empty
+    /// folder becomes the library, an occupied one is refused with nothing written, and
+    /// cancelling the picker registers nothing.
     pub(crate) fn create_native_library(
         &mut self,
         ctx: &Context,
         manifest: String,
-        folder_name: &str,
+        folder: Option<String>,
         return_to: Option<Box<Draft>>,
     ) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (ctx, manifest, folder_name, return_to);
+            let _ = (ctx, manifest, folder, return_to);
             Err("Native library creation is desktop-only.".into())
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -590,17 +1068,35 @@ impl PcbApp {
             if self.session.libraries().inspect().as_array().into_iter().flatten().any(|source| source["library"] == library) {
                 return Err("This library ID already exists. Choose a new ID, or add another copy of the existing library.".into());
             }
-            if self.library_editors.busy() || self.library_mutation_busy() || !self.library_sources.can_add(&self.session) {
+            if self.library_editors.busy() || self.library_mutation_busy() || !self.library_sources.can_add() {
                 return Err("Finish the current library operation first.".into());
             }
             let source = self.library_sources.next_source(&self.session);
+            // The new source retains just its manifest, so a catalog already at its data budget
+            // refuses here, before the folder is written; registration rechecks changes meanwhile.
+            self.session.libraries().check_budget(&source, manifest.len()).map_err(|e| e.to_string())?;
             let generation = self.session.libraries().generation();
-            let name = folder_name.to_owned();
+            // `destination` above validated the manifest, so its name is the one `create` will parse.
+            let name =
+                serde_json::from_str::<serde_json::Value>(&manifest).ok().and_then(|m| m["name"].as_str().map(str::to_owned)).unwrap_or_default();
+            let registered = self.library_sources.registered.clone();
             let result = self.library_editors.publisher.start(ctx, move |_| {
-                let Some(path) = rfd::FileDialog::new().set_title("Create library in a new folder").set_file_name(name).save_file() else {
-                    return Ok(Completion::Cancelled(return_to));
+                // A folder picker, so an empty folder the person picks becomes the library itself
+                // and a new one can be made in the picker (#728); `create` refuses occupied folders.
+                let path = match folder {
+                    Some(folder) => std::path::PathBuf::from(folder),
+                    None => match rfd::FileDialog::new().set_title("Choose an empty folder for the new library").pick_folder() {
+                        Some(path) => path,
+                        None => return Ok(Completion::Cancelled(return_to)),
+                    },
                 };
-                let locator = path.to_str().filter(|s| s.len() <= 4096).ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();
+                let locator = crate::native_sources::folder_locator(&path)?;
+                // Preflight before writing, so a full list leaves the chosen folder empty; the
+                // adoption check still covers list changes while this worker runs.
+                let registration = crate::native_sources::Registration { source: source.clone(), path: locator.clone(), name, writable: true };
+                if !crate::native_sources::fits(&registered, &registration) {
+                    return Err(crate::native_sources::LIST_FULL_MESSAGE.into());
+                }
                 let parsed = pcbcraft_storage::library::publishing::create(&path, &manifest)?;
                 Ok(Completion::Created { source, path: locator, parsed: Arc::new(parsed), generation, return_to })
             });
@@ -613,7 +1109,9 @@ impl PcbApp {
     }
 
     /// Adopt only durably confirmed snapshots. Refresh failures are separate and never cause a
-    /// second publication; newer edits and project history remain untouched.
+    /// second publication; newer edits and project history remain untouched. Every completion
+    /// except a cancellation, including a stopped publisher, marks its notice as written, so the
+    /// same frame's `adopt_opened_library` clears an open error the shell is still showing.
     pub(crate) fn poll_library_publication(&mut self, ctx: &Context) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -630,6 +1128,11 @@ impl PcbApp {
             {
                 self.resume_library_publish(draft);
             }
+            if matches!(self.dialog, Dialog::None)
+                && let Some(draft) = self.library_editors.publisher.resume_model.take()
+            {
+                self.dialog = Dialog::ModelImport(draft);
+            }
             let Some(receive) = self.library_editors.publisher.pending.as_ref() else { return };
             let result = match receive.try_recv() {
                 Ok(Event::Prepared(request)) => {
@@ -644,14 +1147,63 @@ impl PcbApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.library_editors.publisher.pending = None;
-                    self.library_editors.notice =
-                        Some("Library publisher stopped unexpectedly. Publish again to verify the captured revision before retrying.".into());
+                    let publisher = &mut self.library_editors.publisher;
+                    if matches!(publisher.recovery.as_ref().map(|r| &r.prepared), Some(Capture::Model(_))) && publisher.package.is_some() {
+                        publisher.recovery_target = publisher.package.take();
+                    } else {
+                        publisher.package = None;
+                    }
+                    let again = match publisher.recovery.as_ref().map(|request| &request.prepared) {
+                        // The next import verifies the symbol and reloads the destination, which
+                        // also adopts the symbols written before it.
+                        Some(Capture::KicadSymbol(_)) => "Import KiCad symbols again to verify the captured symbol before retrying.",
+                        _ => "Publish again to verify the captured revision before retrying.",
+                    };
+                    self.library_editors.notice_written = true;
+                    self.library_editors.notice = Some(format!("Library publisher stopped unexpectedly. {again}"));
                     return;
                 }
             };
             self.library_editors.publisher.pending = None;
+            let package = self.library_editors.publisher.package.take();
+            // Like a save or export result, the publication outcome replaces a shown open error
+            // (see `adopt_opened_library`); a cancelled publication writes no notice and keeps it.
+            self.library_editors.notice_written = true;
             self.library_editors.notice = Some(match result {
+                Ok(Completion::ModelPicked(path)) => {
+                    self.library_editors.notice_written = false;
+                    self.library_editors.notice = None;
+                    let file = model_path_text(path.file_name());
+                    let name = model_path_text(path.file_stem());
+                    let source = package
+                        .as_ref()
+                        .and_then(|target| match target.package {
+                            Some(_) => self.library_editors.parts.get(&target.document).and_then(|doc| doc.source.clone()),
+                            None => self.library_editors.documents.get(&target.document).and_then(|doc| doc.publish_source.clone()),
+                        })
+                        .filter(|id| self.writable_libraries().iter().any(|(source, _)| source == id))
+                        .or_else(|| self.preferred_library_source())
+                        .or_else(|| self.writable_libraries().into_iter().next().map(|(id, _)| id));
+                    let draft = Box::new(ModelImport {
+                        package,
+                        path,
+                        source: source.unwrap_or_default(),
+                        name,
+                        license: String::new(),
+                        redistribution: String::new(),
+                        origin: file,
+                        error: None,
+                    });
+                    if matches!(self.dialog, Dialog::None) {
+                        self.dialog = Dialog::ModelImport(draft);
+                    } else {
+                        self.library_editors.publisher.resume_model = Some(draft);
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
                 Ok(Completion::Cancelled(return_to)) => {
+                    self.library_editors.notice_written = false;
                     self.library_editors.notice = None;
                     if let Some(draft) = return_to {
                         self.resume_library_publish(draft);
@@ -661,12 +1213,21 @@ impl PcbApp {
                 }
                 Ok(Completion::NotWritten(error)) => {
                     self.library_editors.publisher.recovery = None;
+                    self.library_editors.publisher.recovery_target = None;
                     error
                 }
                 Err(error) => error,
                 Ok(Completion::Unconfirmed(request, error)) => {
+                    let again = match request.prepared {
+                        Capture::Model(_) => "Use New › 3D model (app.library_verify_model_import) or import the same model again",
+                        Capture::KicadSymbol(_) => "Import KiCad symbols again (app.library_import_kicad_symbols)",
+                        _ => "Publish again",
+                    };
+                    if package.is_some() {
+                        self.library_editors.publisher.recovery_target = package;
+                    }
                     self.library_editors.publisher.recovery = Some(request);
-                    format!("{error}. Publish again to verify this same revision without writing another.")
+                    format!("{error}. {again} to verify this same revision without writing another.")
                 }
                 Ok(Completion::Published(request, refresh)) => {
                     if let Some(doc) = self.library_editors.documents.get_mut(&request.document)
@@ -676,23 +1237,58 @@ impl PcbApp {
                     }
                     self.confirm_part_publication(request.document, &request.prepared);
                     self.library_editors.publisher.recovery = None;
-                    let saved = match &request.prepared {
-                        Capture::Part(prepared) => format!("Published {} · r{}", prepared.record().name(), prepared.reference().revision),
-                        Capture::Drawing(_) => format!(
-                            "Published {}/{} r{}",
-                            request.prepared.reference().library,
-                            request.prepared.reference().id,
-                            request.prepared.reference().revision
-                        ),
-                    };
+                    let package = package.or(self.library_editors.publisher.recovery_target.take());
+                    // Confirm with the display name rather than the item ID and revision (#618).
+                    let saved = format!(
+                        "Saved {} to the library",
+                        match &request.prepared {
+                            Capture::Part(prepared) => prepared.record().name(),
+                            Capture::Drawing(prepared) => prepared.item().name.as_str(),
+                            Capture::Model(prepared) => prepared.record().name.as_str(),
+                            Capture::KicadSymbol(prepared) => prepared.name(),
+                        }
+                    );
                     match self.adopt_published_source(&request.source, &request.path, request.generation, refresh) {
                         Ok(()) => {
                             if let Capture::Drawing(prepared) = &request.prepared {
                                 self.queue_part_dependency_updates(prepared);
                             }
-                            saved
+                            if let (Some(target), Capture::Model(prepared)) = (package, &request.prepared) {
+                                if let Some(package) = target.package {
+                                    let field = pcbcraft_engine::part_authoring::ReferenceField::Model { package };
+                                    match self.choose_part_reference(target.document, target.revision, &field, Some(prepared.reference())) {
+                                        Ok(()) => format!("{saved} and assigned it to the package."),
+                                        Err(error) => format!("{saved}. Package unchanged. {error} Use Browse to select the saved model."),
+                                    }
+                                } else {
+                                    match self.assign_footprint_model(target.document, target.revision, Some((prepared.reference(), None))) {
+                                        Ok(()) => format!("{saved} and assigned it to the footprint."),
+                                        Err(error) => format!("{saved}. Footprint unchanged. {error}"),
+                                    }
+                                }
+                            } else {
+                                format!("{saved}.")
+                            }
                         }
+                        Err(error) if package.is_some() => format!(
+                            "{saved}. Refresh failed: {error}. The model was not attached. Refresh the source and use Browse to select the saved model."
+                        ),
                         Err(error) => format!("{saved}. Refresh failed: {error}. The revision is saved; refresh the source without republishing."),
+                    }
+                }
+                Ok(Completion::KicadImported { target, symbols, refresh, unconfirmed }) => {
+                    self.finish_kicad_symbol_import(target, symbols, refresh, unconfirmed)
+                }
+                Ok(Completion::KicadReleased { request, error, refresh }) => {
+                    self.library_editors.publisher.recovery = None;
+                    let name = match &request.prepared {
+                        Capture::KicadSymbol(prepared) => prepared.name().to_owned(),
+                        _ => "the symbol".into(),
+                    };
+                    let released = format!("KiCad symbol {name} couldn't be confirmed and is no longer held: {error}");
+                    match self.adopt_published_source(&request.source, &request.path, request.generation, refresh) {
+                        Ok(()) => format!("{released} Import KiCad symbols again to see what the library holds."),
+                        Err(error) => format!("{released} Refresh failed: {error}. Refresh the source, then import KiCad symbols again."),
                     }
                 }
                 Ok(Completion::Created { source, path, parsed, generation, return_to }) => {
@@ -747,18 +1343,15 @@ impl PcbApp {
             return Err("Library sources changed while publishing.".into());
         }
         let parsed = refresh?;
+        let registration =
+            crate::native_sources::Registration { source: source.into(), path: path.into(), name: parsed.name().to_owned(), writable: true };
+        // Refused before installing, so the saved list stays loadable and the loaded source is untouched.
+        if !self.library_sources.fits(&registration) {
+            return Err(crate::native_sources::LIST_FULL_MESSAGE.into());
+        }
         self.session.install_library_source(source, parsed).map_err(|e| e.to_string())?;
-        let data = self.session.libraries().inspect();
-        let name = data
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|entry| entry["source"] == source)
-            .and_then(|entry| entry["name"].as_str())
-            .unwrap_or(source)
-            .to_owned();
         self.library_sources.registered.retain(|registration| registration.source != source);
-        self.library_sources.registered.push(crate::native_sources::Registration { source: source.into(), path: path.into(), name, writable: true });
+        self.library_sources.registered.push(registration);
         self.library_sources.statuses.insert(source.into(), "Available".into());
         Ok(())
     }
@@ -776,13 +1369,24 @@ impl PcbApp {
         if project.is_some() && project != self.session.project().map(|project| project.id()) {
             return Err("This project selection is no longer current.".into());
         }
-        if !copy && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
+        let local = self.import_draft(project, key, copy)?;
+        if !copy && local.is_none() && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
             return Err("This library is read-only; use Edit copy instead.".into());
         }
-        let catalog = self.session.libraries();
-        if project.is_none() && catalog.conflicting(key) {
+        // A conflicting catalog revision is refused before anything is shown, including an
+        // already open document of the same identity: Parts Library disables Edit for it, and the
+        // part and orderable paths refuse it in the same order.
+        if project.is_none() && self.session.libraries().conflicting(key) {
             return Err("Resolve this item's conflicting revision before editing.".into());
         }
+        let selected_revision = key.revision;
+        if !copy && let Some(id) = self.library_editors.open_definition_with_key(key) {
+            if self.library_editors.documents.get(&id).and_then(|d| d.local.as_ref()).map(|d| d.owner) != local.as_ref().map(|d| d.owner) {
+                return Err("Close the other library draft first.".into());
+            }
+            return self.switch_to_open_definition(ctx, id, selected_revision);
+        }
+        let catalog = self.session.libraries();
         let inventory = project.map(|_| self.project_library_inventory()).transpose()?;
         let pinned = inventory.as_ref().and_then(|inventory| inventory.item(key));
         let mut published_symbol = None;
@@ -807,12 +1411,63 @@ impl PcbApp {
             }
             _ => return Err("This editor supports symbols and footprints.".into()),
         };
-        let id = self.library_editors.open(item, !copy)?;
-        self.library_editors.suggest_destination(id, preferred);
-        if !copy {
-            self.library_editors.documents.get_mut(&id).ok_or("Missing library document.")?.session.bind_published(published_symbol);
-        }
+        let id = if copy {
+            let id = self.library_editors.open(item, false)?;
+            self.library_editors.suggest_destination(id, preferred);
+            id
+        } else {
+            let id = self.open_published_definition(item, published_symbol, preferred, None)?;
+            if let Some(doc) = self.library_editors.documents.get_mut(&id) {
+                doc.local = local;
+            }
+            id
+        };
         self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
+    }
+
+    /// Open a published revision under its own identity, without placing it in a pane. `symbol`
+    /// is the exact native body of a symbol revision, and `destination` the suggested source.
+    /// The caller closes the document `replacing` on success, which frees its place in the limit.
+    pub(super) fn open_published_definition(
+        &mut self,
+        item: Item,
+        symbol: Option<std::sync::Arc<pcbcraft_engine::schematic::SymbolDefinition>>,
+        destination: Option<String>,
+        replacing: Option<u64>,
+    ) -> Result<u64, String> {
+        let id = self.library_editors.open_replacing(item, true, replacing)?;
+        self.library_editors.suggest_destination(id, destination);
+        self.library_editors.documents.get_mut(&id).ok_or("Missing library document.")?.session.bind_published(symbol);
+        Ok(id)
+    }
+
+    /// Show the already open definition for a Parts Library Edit instead of refusing it. The
+    /// document keeps its edits, history, view and publication binding; the notice names a
+    /// revision that differs from the one selected. Document limits do not apply. Like a save,
+    /// export or publication result, the notice replaces a shown failed-open error (see
+    /// `adopt_opened_library`); the live command path does not clear the shell message itself.
+    fn switch_to_open_definition(&mut self, ctx: &Context, id: u64, selected_revision: u32) -> Result<(), String> {
+        let notice = self.open_definition_notice(id, selected_revision)?;
+        self.library_editors.focus(Some(id))?;
+        self.library_editors.notice_written = true;
+        self.library_editors.notice = Some(notice);
+        self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
+    }
+
+    /// Say that an open definition was shown instead of opened again, naming the revision it
+    /// was opened from when that differs from `selected_revision`.
+    pub(super) fn open_definition_notice(&self, id: u64, selected_revision: u32) -> Result<String, String> {
+        let doc = self.library_editors.documents.get(&id).ok_or("Missing library document.")?;
+        let snapshot = doc.session.snapshot();
+        let noun = if snapshot.kind == Kind::Symbol { "symbol" } else { "footprint" };
+        // An edit draft carries the next revision number; the revision it was opened from is its
+        // published base, which is what the selected catalog revision is compared with.
+        let open_revision = doc.session.published().map_or(snapshot.revision, |address| address.revision);
+        Ok(if open_revision == selected_revision {
+            format!("Switched to the open {noun}; its edits were kept.")
+        } else {
+            format!("Switched to the open {noun}, open at revision {}; its edits were kept.", open_revision)
+        })
     }
 
     /// Explicit editor forks retain unfinished geometry but receive a fresh native item identity.
@@ -888,10 +1543,79 @@ fn collection_id(name: &str) -> String {
     if id.is_empty() { "library".into() } else { id.into() }
 }
 
-/// Refresh is intentionally a separate result after a successful durable write.
+/// Publish the new symbols of a prepared KiCad import into `target`, one after the other, and
+/// summarize every chosen symbol. Each symbol's capture reaches the UI before it is written, so
+/// a stopped worker leaves it verifiable. A symbol whose write fails before it is visible is
+/// `not_written` and the next one is tried; one that may be visible without durable
+/// confirmation is `unconfirmed` and ends the import, leaving the rest `not_attempted`. A dry
+/// run writes nothing and reports the new symbols as `new`.
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_kicad_symbols(
+    target: KicadTarget,
+    outcomes: Vec<(String, pcbcraft_engine::kicad_import::symbol_library::import::publication::Outcome)>,
+    send: &mpsc::SyncSender<Event>,
+) -> Completion {
+    use pcbcraft_engine::kicad_import::symbol_library::import::publication::Outcome;
+    use pcbcraft_storage::library::publishing::{Failure, publish};
+    let (mut symbols, mut written, mut unconfirmed, mut stopped) = (Vec::new(), false, None, false);
+    for (name, outcome) in outcomes {
+        let mut entry = outcome.inspect();
+        entry["name"] = json!(name);
+        if let Outcome::New(prepared) = outcome
+            && !target.dry_run
+        {
+            let request = Request {
+                document: 0,
+                source: target.source.clone(),
+                path: target.path.clone(),
+                generation: target.generation,
+                prepared: Capture::KicadSymbol(prepared),
+            };
+            stopped = stopped || unconfirmed.is_some() || send.send(Event::Prepared(request.clone())).is_err();
+            if stopped {
+                entry["status"] = json!("not_attempted");
+            } else {
+                match publish(std::path::Path::new(&target.path), &request.prepared) {
+                    Ok(()) => {
+                        entry["status"] = json!("imported");
+                        written = true;
+                    }
+                    Err(Failure::BeforeWrite(error)) => {
+                        entry["status"] = json!("not_written");
+                        entry["reason"] = json!(error);
+                    }
+                    Err(Failure::Published(error)) => {
+                        entry["status"] = json!("unconfirmed");
+                        entry["reason"] = json!(error);
+                        written = true;
+                        unconfirmed = Some((request, error));
+                    }
+                }
+            }
+        }
+        symbols.push(entry);
+    }
+    let refresh = written.then(|| reload_library(&target.path, &target.library));
+    Completion::KicadImported { target, symbols, refresh, unconfirmed }
+}
+
+/// The library folder at `path` reloaded for adoption after a publication, refused when it now
+/// holds a library other than `library`: the folder was replaced after the write or check, and
+/// installing it would swap what the registration shows without the person choosing to refresh.
+#[cfg(not(target_arch = "wasm32"))]
+fn reload_library(path: &str, library: &str) -> Result<Arc<sources::NativeSource>, String> {
+    let source = pcbcraft_storage::library::load(std::path::Path::new(path))?;
+    if source.library() != library {
+        return Err("the destination folder now holds another library; check it, then refresh the source".into());
+    }
+    Ok(Arc::new(source))
+}
+
+/// Refresh is intentionally a separate result after a successful durable write; the reload is
+/// adopted only while the folder holds the publication's library ([`reload_library`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_publication(request: Request) -> Completion {
-    let refresh = pcbcraft_storage::library::load(std::path::Path::new(&request.path)).map(Arc::new);
+    let refresh = reload_library(&request.path, &request.prepared.reference().library);
     Completion::Published(request, refresh)
 }
 
@@ -903,4 +1627,53 @@ pub(crate) fn verify_publication(request: Request) -> Result<Completion, String>
         Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
         Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::Unconfirmed(request, error)),
     }
+}
+
+/// Confirm an unconfirmed KiCad symbol without writing: when its record is at the captured path
+/// with the captured bytes, it is published and the destination reloads as after any
+/// publication. Otherwise, whether the record is missing, renamed, holds other bytes or can't
+/// be read, the capture is released and the destination reloaded. Writing it later could use
+/// a registration or revision allocation that changed since the capture, and importing again
+/// judges every symbol afresh, reporting saved ones as available. The reload is offered for
+/// adoption only while the folder still holds the captured library ([`reload_library`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_kicad_symbol(request: Request) -> Completion {
+    match pcbcraft_storage::library::publishing::confirm(std::path::Path::new(&request.path), &request.prepared) {
+        Ok(()) => refresh_publication(request),
+        Err(error) => {
+            let refresh = reload_library(&request.path, &request.prepared.reference().library);
+            Completion::KicadReleased { request, error, refresh }
+        }
+    }
+}
+
+/// Read one byte past the limit so an oversized file is refused without reading it all.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_model(file: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    open_model_file(file)
+        .and_then(|opened| {
+            opened.take(pcbcraft_engine::library::parts::MAX_MODEL_BYTES + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())
+        })
+        .map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+    Ok(bytes)
+}
+
+/// Check the opened descriptor before reading. On Unix, a picked path that is (or was replaced
+/// with) a FIFO cannot block the publication worker while it opens the descriptor.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_model_file(path: &std::path::Path) -> Result<std::fs::File, String> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(std::fs::File::from)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path);
+    let file = file.map_err(|error| error.to_string())?;
+    if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    Ok(file)
 }
