@@ -985,7 +985,7 @@ fn diff_lists_each_changed_rule_once_across_all_sections() {
     classes_b[0]["name"] = json!("Main Power");
     classes_b[0]["rules"]["clearance_nm"] = json!(350_000);
     classes_b[0]["rules"]["min_track_width_nm"] = json!(400_000);
-    classes_b[0]["thermal"] = json!({"connection":"relief","thermal_gap_nm":200_000,"spoke_width_nm":300_000});
+    classes_b[0]["thermal"] = json!({"connection":"thermal","thermal_gap_nm":200_000,"spoke_width_nm":300_000});
     classes_b.remove(1);
     let added_class_id = Uuid::from_u128(0x9001).to_string();
     classes_b.push(json!({
