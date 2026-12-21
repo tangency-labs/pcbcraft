@@ -3262,11 +3262,9 @@ fn normalized_land_style(geometry: &LandGeometry) -> NormalizedLandStyle {
             }
         }
         PadShape::Polygon { points, stroke_nm } => NormalizedLandStyle::Polygon { points: points.clone(), stroke_nm: *stroke_nm },
-        PadShape::Compound { geometry: compound, offset_nm, paste_anchor_height_nm } => NormalizedLandStyle::Compound {
-            geometry: compound.clone(),
-            offset_nm: *offset_nm,
-            paste_anchor_height_nm: *paste_anchor_height_nm,
-        },
+        PadShape::Compound { geometry: compound, offset_nm, paste_anchor_height_nm } => {
+            NormalizedLandStyle::Compound { geometry: compound.clone(), offset_nm: *offset_nm, paste_anchor_height_nm: *paste_anchor_height_nm }
+        }
         PadShape::ChamferedRectangle { rounding_ppm, chamfer_ppm, chamfered, offset_nm } => {
             if *offset_nm == 0 && (!chamfered.iter().any(|&c| c) || *chamfer_ppm == 0) {
                 let any_round = chamfered.iter().any(|&c| !c) && *rounding_ppm > 0;

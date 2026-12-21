@@ -3365,11 +3365,9 @@ fn pin_one_normalizes_equivalent_land_shapes_and_bounds_distant_marks() {
     let three_pads = |pin1_shape: PadShape, pin1_radius: i64, size: (i64, i64), other_shape: PadShape| {
         let mut item = Item::new(Kind::Footprint).unwrap();
         item.objects.clear();
-        for (id, num, x_nm, y_nm, shape, radius) in [
-            (1, "1", -1_000_000, 0, pin1_shape, pin1_radius),
-            (2, "2", 1_000_000, 0, other_shape.clone(), 0),
-            (3, "3", 0, 1_500_000, other_shape, 0),
-        ] {
+        for (id, num, x_nm, y_nm, shape, radius) in
+            [(1, "1", -1_000_000, 0, pin1_shape, pin1_radius), (2, "2", 1_000_000, 0, other_shape.clone(), 0), (3, "3", 0, 1_500_000, other_shape, 0)]
+        {
             let mut pad = land(num, x_nm, size, shape, None);
             pad.center.y_nm = y_nm;
             pad.corner_radius_nm = radius;
@@ -3458,11 +3456,7 @@ fn non_convex_courtyard_fabrication_segment_reports_true_minimum_margin() {
         height_min_nm: None,
         height_max_nm: None,
         purpose: GraphicPurpose::Fabrication,
-        graphic: Graphic {
-            geometry: Geometry::Polyline { points: vec![pt(0, -1), pt(2, 0)], closed: false },
-            stroke_nm: 100_000,
-            fill: Fill::None,
-        },
+        graphic: Graphic { geometry: Geometry::Polyline { points: vec![pt(0, -1), pt(2, 0)], closed: false }, stroke_nm: 100_000, fill: Fill::None },
     };
 
     // 1. Overlapping rectangles A=[-2,0]x[-2,2] mm and B=[-0.5,2]x[0,2] mm; worst margin is -2/3 mm at t=1/3.
