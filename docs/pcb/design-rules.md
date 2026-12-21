@@ -135,9 +135,11 @@ both checks enabled. These cells do not participate in unary lookup.
   "priority":0,"enabled":{"live":true,"full":true}}}}
 ```
 
-For each matching pair, a board-specific cell beats a project cell; ties
-use highest priority, then lowest rule UUID. To override one pair, create a
-cell for that pair with `boards` and an inline `value_nm` or another set.
+For each matching pair, a board-specific cell beats a project cell, and higher
+priority wins next; equal-priority ties tighten to the strictest (largest)
+clearance, with lowest rule UUID breaking ties only among equal clearances. To
+override one pair, create a cell for that pair with `boards` and an inline
+`value_nm` or another set.
 `net_classes.resolve` with two class sets reports the selected `cells`,
 including each authored rule, effective value and any source set. The
 strictest selected value, existing `clearance_to` minima and both objects'

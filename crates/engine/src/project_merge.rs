@@ -169,6 +169,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     if let Some(entry) = merged.get_mut(ENTRY_POINT) {
         project_markers(entry, has_setup, owns_comments);
         class_catalog_format(entry);
+        design_rules_format(entry);
     }
     reference_numbers(&mut merged, &our_json);
     generated_numbers(&mut merged, &our_json);
@@ -412,6 +413,27 @@ fn class_catalog_format(entry: &mut Value) {
     let Some(catalog) = entry.get_mut("net_classes") else { return };
     let Ok(parsed) = serde_json::from_value::<crate::net_classes::Catalog>(catalog.clone()) else { return };
     catalog["format"] = json!(parsed.content_format());
+}
+
+/// Give the merged design-rules record the one format and `sets` presence its content selects, or
+/// drop the record when disjoint removals leave no rules and no sets. A record that does not parse
+/// is left for the decoder to refuse.
+fn design_rules_format(entry: &mut Value) {
+    let Some(record) = entry.get("design_rules") else { return };
+    let Ok(parsed) = serde_json::from_value::<crate::design_rules::Record>(record.clone()) else { return };
+    let Some(format) = parsed.content_format() else {
+        if let Some(fields) = entry.as_object_mut() {
+            fields.remove("design_rules");
+        }
+        return;
+    };
+    let Some(fields) = entry.get_mut("design_rules").and_then(Value::as_object_mut) else { return };
+    fields.insert("format".into(), json!(format));
+    if format == crate::design_rules::SET_FORMAT {
+        fields.entry("sets").or_insert_with(|| json!([]));
+    } else {
+        fields.remove("sets");
+    }
 }
 
 /// Whether `error` is about the document at `path`, whose bytes are `bytes`: it names the

@@ -1077,3 +1077,96 @@ fn decoupling_ties_merge_one_by_one() {
     let merged = merge(&added, &edit(&added, json!({"remove":[ids[0]]})), &edit(&added, json!({"remove":[ids[1]]})), None).unwrap();
     assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
 }
+
+/// Disjoint edits to design rules can change which record vocabulary is required, add or remove
+/// the `sets` array, or empty both lists. The merge normalizes `design_rules` so each resulting
+/// project decodes under the oldest vocabulary that expresses it, or omits the empty record.
+#[test]
+fn the_merged_design_rules_take_the_format_their_content_needs() {
+    use crate::design_rules::{CREATE, FORMAT, NET_FORMAT, REMOVE, SET_FORMAT};
+    let class = |session: &mut Session, name: &str| {
+        apply(session, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+        session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id
+    };
+    let rule = |name: &str, scope: Value, value_nm: i64| {
+        json!({"definition":{"name":name,"kind":"clearance_nm","scope":scope,"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}}})
+    };
+    let set = |name: &str, clearance_nm: i64| json!({"definition":{"name":name,"values":{"clearance_nm":clearance_nm}}});
+    let add_rule = |session: &mut Session, name: &str, scope: Value, value_nm: i64| -> uuid::Uuid {
+        let before: BTreeSet<uuid::Uuid> = session.project().unwrap().design_rules().iter().map(|rule| rule.id).collect();
+        apply(session, CREATE, rule(name, scope, value_nm));
+        session.project().unwrap().design_rules().iter().find(|rule| !before.contains(&rule.id)).unwrap().id
+    };
+    let add_set = |session: &mut Session, name: &str, clearance_nm: i64| -> uuid::Uuid {
+        let before: BTreeSet<uuid::Uuid> = session.project().unwrap().rule_sets().iter().map(|set| set.id).collect();
+        apply(session, CREATE, set(name, clearance_nm));
+        session.project().unwrap().rule_sets().iter().find(|set| !before.contains(&set.id)).unwrap().id
+    };
+    let design_rules = |documents: &Documents| parse(documents).unwrap()[ENTRY_POINT].get("design_rules").cloned();
+
+    // 1. Disjoint deletion of the last two class-pair cells downgrades /3 to /1 and drops `sets`.
+    let mut session = open(&base());
+    let (a, b, c) = (class(&mut session, "A"), class(&mut session, "B"), class(&mut session, "C"));
+    let inline = add_rule(&mut session, "Base", json!({}), 250_000);
+    let cell_ab = add_rule(&mut session, "AB", json!({"class_pair":[a,b]}), 300_000);
+    let cell_ac = add_rule(&mut session, "AC", json!({"class_pair":[a,c]}), 350_000);
+    let with_cells = save(&session);
+    assert_eq!(design_rules(&with_cells).unwrap()["format"], json!(SET_FORMAT));
+    let ours = edited(&with_cells, |session| apply(session, REMOVE, json!({"rule":cell_ab})));
+    let theirs = edited(&with_cells, |session| apply(session, REMOVE, json!({"rule":cell_ac})));
+    assert_eq!(design_rules(&ours).unwrap()["format"], json!(SET_FORMAT));
+    assert_eq!(design_rules(&theirs).unwrap()["format"], json!(SET_FORMAT));
+    let merged = merge(&with_cells, &ours, &theirs, None).unwrap();
+    let record = design_rules(&merged.documents).unwrap();
+    assert_eq!(record["format"], json!(FORMAT));
+    assert!(record.get("sets").is_none(), "{record}");
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.design_rules().len(), 1);
+    assert_eq!(project.design_rules()[0].id, inline);
+    assert!(project.rule_sets().is_empty());
+
+    // 2. One side drops the last named set while adding a net-scoped rule (/2 without `sets`),
+    //    and the other side adds a class-pair cell (/3). The merge keeps /3 with an empty `sets`.
+    let mut session = open(&base());
+    let (a, b) = (class(&mut session, "A"), class(&mut session, "B"));
+    let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    apply(&mut session, crate::nets::SET_CLASSES, json!({"target":{"kind":"derived","anchor":anchor},"classes":[a]}));
+    let net = session.project().unwrap().net_registry.records[0].id;
+    let inline = add_rule(&mut session, "Base", json!({}), 250_000);
+    let shared = add_set(&mut session, "Shared", 400_000);
+    let with_set = save(&session);
+    assert_eq!(design_rules(&with_set).unwrap()["format"], json!(SET_FORMAT));
+    let ours = edited(&with_set, |session| {
+        apply(session, REMOVE, json!({"rule":shared}));
+        apply(session, CREATE, rule("Net", json!({"nets":[net]}), 280_000));
+    });
+    let theirs = edited(&with_set, |session| apply(session, CREATE, rule("AB", json!({"class_pair":[a,b]}), 320_000)));
+    assert_eq!(design_rules(&ours).unwrap()["format"], json!(NET_FORMAT));
+    assert!(design_rules(&ours).unwrap().get("sets").is_none());
+    assert_eq!(design_rules(&theirs).unwrap()["format"], json!(SET_FORMAT));
+    for (left, right) in [(&ours, &theirs), (&theirs, &ours)] {
+        let merged = merge(&with_set, left, right, None).unwrap();
+        let record = design_rules(&merged.documents).unwrap();
+        assert_eq!(record["format"], json!(SET_FORMAT));
+        assert_eq!(record["sets"], json!([]));
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.rule_sets().is_empty());
+        assert_eq!(project.design_rules().len(), 3);
+        assert!(project.design_rules().iter().any(|rule| rule.id == inline));
+        assert!(project.design_rules().iter().any(|rule| rule.scope.nets.as_deref() == Some(&[net])));
+        assert!(project.design_rules().iter().any(|rule| rule.scope.class_pair == Some(if a < b { [a, b] } else { [b, a] })));
+    }
+
+    // 3. Disjoint deletion of the last two named sets empties the catalog and omits `design_rules`.
+    let mut session = open(&base());
+    let first = add_set(&mut session, "First", 300_000);
+    let second = add_set(&mut session, "Second", 400_000);
+    let with_sets = save(&session);
+    assert_eq!(design_rules(&with_sets).unwrap()["format"], json!(SET_FORMAT));
+    let ours = edited(&with_sets, |session| apply(session, REMOVE, json!({"rule":first})));
+    let theirs = edited(&with_sets, |session| apply(session, REMOVE, json!({"rule":second})));
+    let merged = merge(&with_sets, &ours, &theirs, None).unwrap();
+    assert!(design_rules(&merged.documents).is_none());
+    let project = decode_documents(&merged.documents).unwrap();
+    assert!(project.design_rules().is_empty() && project.rule_sets().is_empty());
+}

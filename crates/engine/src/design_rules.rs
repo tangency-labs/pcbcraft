@@ -427,6 +427,20 @@ impl<'de> Deserialize<'de> for Record {
     }
 }
 
+impl Record {
+    /// The oldest vocabulary that expresses this record's rules and sets, or `None` when empty.
+    pub(crate) fn content_format(&self) -> Option<&'static str> {
+        let has_sets = self.sets.as_ref().is_some_and(|sets| !sets.is_empty());
+        if self.rules.is_empty() && !has_sets {
+            None
+        } else if has_sets {
+            Some(SET_FORMAT)
+        } else {
+            Some(content_format(&self.rules))
+        }
+    }
+}
+
 /// Validate a complete rule list against the project's catalogs before it is saved or published.
 pub(crate) fn validate(project: &Project, catalog: &Catalog) -> Result<(), String> {
     let rules = &catalog.rules;
