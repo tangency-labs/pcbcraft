@@ -120,7 +120,8 @@ Each side is measured between its net's only two pads, exactly as a
 [matching-group pair member](../formats/matching-groups.md#pair-members) is.
 Only the stretch of each track or arc that the path walks counts, so a path
 that joins a track partway along, at a T-junction, bends where it joins and
-leaves the rest of the track out.
+leaves the rest of the track out. A stub that meets a track or arc partway
+along the path does not split it: the arc is still one bend.
 The section has `pair` (the UUID), `name`, `status`, `reasons`, and:
 
 | Field | Meaning |

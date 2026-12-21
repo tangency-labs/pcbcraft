@@ -247,3 +247,68 @@ fn a_conductor_entering_a_track_partway_along_bends_where_it_joins() {
     assert!((bend.skew - 2. * PITCH).abs() < 1e-3, "{bend:?}");
     assert_eq!(bend.at, (10. * MM - PITCH / 2., PITCH / 2.));
 }
+
+/// A stub meeting an arc partway along splits it into two walked steps without changing the
+/// route; merged, the arc is one bend again. The merge follows the walking direction, keeps a
+/// partly walked arc clipped to its walked ends, and never joins two different objects or a
+/// via barrel.
+#[test]
+fn an_arc_split_by_a_stub_is_one_bend() {
+    let point = |x_nm: i64, y_nm: i64| crate::schematic::Point { x_nm, y_nm };
+    let ten = 10_000_000;
+    let geometry = ArcGeometry::from_stroke(point(0, 0), point(ten, 0), point(0, ten), Direction::Clockwise, 200_000).unwrap();
+    let (arc_id, other, via) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+    let step = |object: Uuid, span: [f64; 2]| WalkedEdge { object, span };
+    let pieces = |steps: &[WalkedEdge]| steps.iter().map(|step| arc_piece(&geometry, layer(), step.span)).collect::<Vec<_>>();
+
+    let split = [step(arc_id, [0., PI / 8.]), step(arc_id, [PI / 8., FRAC_PI_2])];
+    assert_eq!(bends(&pieces(&split)).len(), 2, "unmerged, each step is a bend");
+    let merged = coalesce(&split);
+    assert_eq!(merged, vec![step(arc_id, [0., FRAC_PI_2])]);
+    let found = bends(&pieces(&merged));
+    assert_eq!(found.len(), 1, "{found:?}");
+    let BendKind::Arc { length, .. } = found[0].kind else { panic!("an arc bend: {found:?}") };
+    assert!((length - FRAC_PI_2 * 10. * MM).abs() < 1e-3, "{length}");
+
+    let backwards = [step(arc_id, [FRAC_PI_2, PI / 8.]), step(arc_id, [PI / 8., 0.])];
+    assert_eq!(coalesce(&backwards), vec![step(arc_id, [FRAC_PI_2, 0.])]);
+    let partial = [step(arc_id, [PI / 8., PI / 4.]), step(arc_id, [PI / 4., 3. * PI / 8.])];
+    assert_eq!(coalesce(&partial), vec![step(arc_id, [PI / 8., 3. * PI / 8.])]);
+
+    let kept = [step(arc_id, [0., PI / 8.]), step(other, [PI / 8., FRAC_PI_2]), step(via, [0., 0.]), step(via, [0., 0.])];
+    assert_eq!(coalesce(&kept), kept.to_vec());
+    let reversing = [step(arc_id, [0., PI / 8.]), step(arc_id, [PI / 8., 0.])];
+    assert_eq!(coalesce(&reversing), reversing.to_vec());
+}
+
+/// An arc leg reaches along its tangent at the corner only `radius × sin(sweep)`, not its swept
+/// length. The positive conductor ends a counterclockwise quarter arc of radius `r` heading +x at
+/// (0, 0) and turns sharply down; the negative conductor's corner is at (-pitch, pitch), so the
+/// cross-section through it lies `pitch` back along +x. With `r` = 0.3 mm the arc reaches only
+/// 0.3 mm back (its swept length is 0.47 mm), so the cross-section misses it and the corners stay
+/// uncoupled; with `r` = 0.5 mm it lands on the arc and the corners pair.
+#[test]
+fn an_arc_leg_reaches_only_its_tangent_extent() {
+    let conductors = |radius: f64| {
+        let center = (0., -radius);
+        let positive =
+            vec![line((-radius, -5. * MM), (-radius, -radius)), arc(center, (-radius, -radius), (0., 0.), false), line((0., 0.), (0., 10. * MM))];
+        let negative = lines(&[(-10. * MM, PITCH), (-PITCH, PITCH), (-PITCH, 10. * MM)]);
+        (positive, negative)
+    };
+
+    let (positive, negative) = conductors(0.3 * MM);
+    assert!(0.3 * MM < PITCH && PITCH < FRAC_PI_2 * 0.3 * MM, "the cross-section lies between the tangent extent and the swept length");
+    let found = analyse(&positive, &negative).unwrap();
+    assert!(found.coupled.is_empty(), "{found:?}");
+    assert_eq!(found.bends, [2, 1]);
+    assert_eq!(found.uncoupled, [2, 1]);
+
+    let (positive, negative) = conductors(0.5 * MM);
+    let found = analyse(&positive, &negative).unwrap();
+    assert_eq!(found.coupled.len(), 1, "{found:?}");
+    let bend = found.coupled[0];
+    assert_eq!(bend.kind, "corner");
+    assert!(!bend.positive_inner, "{bend:?}");
+    assert!((bend.skew - 2. * PITCH).abs() < 1e-3, "{bend:?}");
+}

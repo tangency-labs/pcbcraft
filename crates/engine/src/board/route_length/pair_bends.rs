@@ -160,12 +160,43 @@ pub(super) fn arc_piece(geometry: &ArcGeometry, layer: Uuid, span: [f64; 2]) -> 
     }
 }
 
+/// Largest gap, in span units (track fractions or arc radians), between two consecutive steps
+/// over one object that [`coalesce`] still treats as touching. Junctions that round to one point
+/// can leave such a gap between the two steps' spans.
+const SPAN_TOLERANCE: f64 = 1e-6;
+
+/// The walked steps with each run of consecutive steps over one track or arc, walked the same way
+/// with touching spans, merged into one step from the first step's entry to the last step's exit.
+/// A stub or junction partway along an object splits it into several steps without changing the
+/// route, so merging keeps an arc one bend; a partly walked object stays clipped to its walked
+/// ends. Barrels and steps that reverse along an object are kept as they are.
+pub(super) fn coalesce(walked: &[WalkedEdge]) -> Vec<WalkedEdge> {
+    let mut merged: Vec<WalkedEdge> = Vec::with_capacity(walked.len());
+    for step in walked {
+        let forward = |span: [f64; 2]| span[1] > span[0];
+        if let Some(last) = merged.last_mut()
+            && last.object == step.object
+            && last.span[0] != last.span[1]
+            && step.span[0] != step.span[1]
+            && forward(last.span) == forward(step.span)
+            && (last.span[1] - step.span[0]).abs() <= SPAN_TOLERANCE
+        {
+            last.span[1] = step.span[1];
+            continue;
+        }
+        merged.push(*step);
+    }
+    merged
+}
+
 /// The pieces of a measured path's steps, in walking order and each oriented the way it is
 /// walked: the walked part of each straight track and arc, and a break for every other step (a
-/// via barrel). A path that meets a track or arc partway along keeps only the part it walks, so
-/// copper beyond a junction never bends the conductor. An arc whose geometry does not resolve
-/// is a break too, so no bend spans it.
+/// via barrel). Consecutive steps over one object are merged first ([`coalesce`]), so a junction
+/// partway along a track or arc does not split it into separate bends. A path that meets a track
+/// or arc partway along keeps only the part it walks, so copper beyond a junction never bends the
+/// conductor. An arc whose geometry does not resolve is a break too, so no bend spans it.
 pub(super) fn path_pieces(view: BoardView<'_>, walked: &[WalkedEdge]) -> Vec<Piece> {
+    let walked = coalesce(walked);
     let wanted: BTreeSet<Uuid> = walked.iter().map(|step| step.object).collect();
     let point = |p: crate::schematic::Point| (p.x_nm as f64, p.y_nm as f64);
     let tracks: BTreeMap<Uuid, (Vec2, Vec2, Uuid)> = view
@@ -193,8 +224,8 @@ pub(super) fn path_pieces(view: BoardView<'_>, walked: &[WalkedEdge]) -> Vec<Pie
 /// What a bend is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BendKind {
-    /// A corner between two pieces at `at`. `legs` are the lengths of the conductor's legs into
-    /// and out of it; see [`leg_length`].
+    /// A corner between two pieces at `at`. `legs` are how far the conductor's legs into and out
+    /// of it reach along its tangents; see [`leg_length`].
     Corner { at: Vec2, legs: (f64, f64) },
     /// An arc piece; `length` is its swept centerline length.
     Arc { center: Vec2, start: Vec2, radius: f64, length: f64 },
@@ -214,15 +245,16 @@ pub(super) struct Bend {
     pub run: usize,
 }
 
-/// The length of the leg that starts at piece `index` and runs away from a corner, forwards
-/// along the walk or backwards: an arc piece is a leg of its swept length, and a straight piece
-/// continues through the following straight pieces on its layer that keep its direction within
-/// [`CORNER_MIN`], so a straight split at a junction is one leg. Zero for a break or a piece out
-/// of range.
+/// How far the leg that starts at piece `index` reaches away from a corner along the corner's
+/// tangent, forwards along the walk or backwards. An arc piece reaches as far as its points
+/// project onto its tangent at the corner: `radius × sin(sweep)` up to a quarter turn and
+/// `radius` beyond, not its swept length. A straight piece continues through the following
+/// straight pieces on its layer that keep its direction within [`CORNER_MIN`], so a straight
+/// split at a junction is one leg. Zero for a break or a piece out of range.
 fn leg_length(pieces: &[Piece], index: usize, forward: bool) -> f64 {
     let Some(first) = pieces.get(index) else { return 0. };
     if let Piece::Arc { radius, sweep, .. } = first {
-        return radius * sweep;
+        return if *sweep <= std::f64::consts::FRAC_PI_2 { radius * sweep.sin() } else { *radius };
     }
     let (Some(layer), Some((direction, _))) = (first.layer(), first.directions()) else { return 0. };
     let mut length = 0.;
