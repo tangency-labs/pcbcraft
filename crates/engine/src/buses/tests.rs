@@ -705,6 +705,30 @@ fn an_entry_may_take_the_place_of_a_mark_that_moves_with_it() {
     assert_eq!(marks(&s), [end]);
 }
 
+/// A mark that already sits on an entry's wire end, as a saved sheet may hold, does not block a
+/// group edit that carries both along; only a conflict the edit introduces is refused.
+#[test]
+fn an_existing_entry_mark_conflict_moves_with_the_group() {
+    let mut s = session();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_left"}));
+    let entry = s.project().unwrap().bus_entries()[0].clone();
+    let end = entry.wire_end();
+    let start = Point { x_nm: end.x_nm + 10 * G, y_nm: end.y_nm };
+    apply(&mut s, DRAW_WIRE, json!({"from":point(start.x_nm, start.y_nm),"to":point(start.x_nm, start.y_nm - 6 * G),"bends":[]}));
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == start).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let wire = s.project().unwrap().wires()[0].id();
+    // Moving the wire and its mark alone puts the marked end on the entry's wire end.
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":{"wires":[wire.clone()],"no_connects":[target.clone()]},"dx_nm":-10 * G,"dy_nm":0}));
+    assert!(s.project().unwrap().no_connect_appearances().any(|(_, at)| at == end));
+
+    let items = json!({"wires":[wire],"bus_entries":[entry.object_id()],"no_connects":[target]});
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":items.clone(),"dx_nm":0,"dy_nm":4 * G}));
+    let moved = Point { x_nm: end.x_nm, y_nm: end.y_nm + 4 * G };
+    assert_eq!(s.project().unwrap().bus_entries()[0].wire_end(), moved);
+    assert!(s.project().unwrap().no_connect_appearances().any(|(_, at)| at == moved));
+}
+
 /// Deleting everything leaves no bus or entry behind (#1901), in one undo step.
 #[test]
 fn deleting_everything_removes_buses_and_entries() {

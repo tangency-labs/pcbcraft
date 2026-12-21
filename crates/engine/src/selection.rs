@@ -350,7 +350,7 @@ impl Selection {
                 *point = translated(*point, delta)?;
             }
         }
-        self.check_entry_attachments(&next)?;
+        self.check_entry_attachments(project, &next)?;
         for (index, wire) in project.wires().iter().enumerate() {
             if !self.wires.contains(&wire.id()) {
                 continue;
@@ -456,12 +456,32 @@ impl Selection {
     /// Refuse a candidate in which a selected entry's wire end lands on a no-connect mark, as Set
     /// Bus Entry does. Call it after selected symbols and wire ends reach their final positions,
     /// so a mark that moves with the group is checked where it ends up, not where it started.
-    fn check_entry_attachments(&self, next: &Project) -> Result<(), CommandError> {
+    /// Only a conflict the edit introduces is refused: a mark that already sat on the same entry's
+    /// wire end in `before` (a saved sheet may hold one) may stay there through the edit.
+    fn check_entry_attachments(&self, before: &Project, next: &Project) -> Result<(), CommandError> {
         if self.bus_entries.is_empty() {
             return Ok(());
         }
+        let marks_at = |project: &Project, at: Point| -> BTreeSet<crate::no_connect::Attachment> {
+            project.no_connect_appearances().filter(|&(_, mark)| mark == at).map(|(target, _)| target).collect()
+        };
+        let earlier: std::collections::BTreeMap<String, BTreeSet<crate::no_connect::Attachment>> = before
+            .bus_entries()
+            .iter()
+            .filter(|entry| self.bus_entries.contains(&entry.object_id()))
+            .map(|entry| (entry.object_id(), marks_at(before, entry.wire_end())))
+            .collect();
         let policy = next.wire_attachment_policy();
-        next.bus_entries().iter().filter(|entry| self.bus_entries.contains(&entry.object_id())).try_for_each(|entry| policy.check(entry.wire_end()))
+        next.bus_entries().iter().filter(|entry| self.bus_entries.contains(&entry.object_id())).try_for_each(|entry| {
+            if policy.check(entry.wire_end()).is_ok() {
+                return Ok(());
+            }
+            let kept = earlier.get(&entry.object_id());
+            if marks_at(next, entry.wire_end()).iter().all(|mark| kept.is_some_and(|marks| marks.contains(mark))) {
+                return Ok(());
+            }
+            Err(CommandError::InvalidParams(crate::no_connect::WIRE_BLOCKED.into()))
+        })
     }
 
     /// Free points and shared junctions owned by the selected wire routes.
@@ -620,7 +640,7 @@ impl Selection {
                 *point = reflect(*point)?;
             }
         }
-        self.check_entry_attachments(&next)?;
+        self.check_entry_attachments(project, &next)?;
         next.sheet_mut().connectivity = Arc::default();
         next.named_graph = Arc::default();
         for (index, wire) in base.wires().iter().enumerate() {
