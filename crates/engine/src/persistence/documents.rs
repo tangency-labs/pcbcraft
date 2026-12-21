@@ -1292,7 +1292,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
     let print_set_format = project.format == PRINT_SET_PROJECT_FORMAT;
-    let placement_format = print_set_format || matching_format || class_hole_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let requires_columns = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let placement_format = print_set_format || matching_format || class_hole_format || requires_columns;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1507,7 +1508,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         has_columns = true;
     }
-    if project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT && !has_columns {
+    if requires_columns && !has_columns {
         return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
     }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
