@@ -604,7 +604,8 @@ fn saved_design_retains_original_accepted_pins_across_desktop_save() {
         session
             .apply(
                 ASSIGN_FOOTPRINT,
-                &json!({"component":added,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"expected_revision":rev}),
+                &json!({"component":added,"library":"basic-components","definition":"resistor-0402","definition_revision":4,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":rev}),
             )
             .unwrap();
         let rev = session.revision();
