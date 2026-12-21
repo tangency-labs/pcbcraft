@@ -224,7 +224,9 @@ footprint with an airwire to another part gets an arrow from its origin. The arr
 is where the footprint's origin would sit if it moved, with its rotation and side kept,
 to make the total straight length of those airwires as short as possible. The choice is
 local to the view and saved with it, like the other Layers overlays. A footprint being
-moved shows its live airwires instead of an arrow.
+moved shows its live airwires instead of an arrow. When you move a single footprint,
+parts linked to it by an airwire also hide their arrows until you place it or cancel
+the move. Otherwise their arrows would still use the footprint's old position.
 
 The tip is the geometric median of the offsets from each of the part's pads to the pad
 at the other end of its airwire. When every point along a line between two offsets is

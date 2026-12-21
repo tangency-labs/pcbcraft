@@ -592,7 +592,7 @@ fn force_vectors_are_view_local_and_exposed_to_live_control() {
 
 /// Moving footprints suppress their force vectors during both single-footprint and group-move
 /// previews, including dimension followers even when preview hatching is off, while stationary
-/// footprints keep theirs.
+/// footprints keep theirs unless they depend on a single-footprint draft.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn force_vectors_suppress_moving_footprints_in_group_move_and_keep_stationary() {
@@ -691,14 +691,19 @@ fn force_vectors_suppress_moving_footprints_in_group_move_and_keep_stationary() 
     h.run();
     assert_eq!(force_vectors(&h).len(), 3);
 
-    // Single-footprint move still suppresses only the moved footprint.
+    // With the idle cache warm, dragging R1 hides R2's stale target even though R2 also
+    // connects to R3. R3 itself has no airwire to R1 and keeps its arrow.
     h.state_mut().views.active.board.selection = [ids[0].clone()].into();
     h.hover_at(screen(&h, origins[0]));
     h.run();
     h.key_press(Key::M);
     h.run();
     assert!(h.state().views.active.board.draft.is_some());
-    assert_eq!(force_vectors(&h).len(), 2);
+    h.hover_at(screen(&h, Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm }));
+    h.run();
+    let arrows = force_vectors(&h);
+    assert_eq!(arrows.len(), 1);
+    assert!(arrows[0][0].distance(screen(&h, origins[2])) < 1.5, "only R3 keeps its arrow: {arrows:?}");
     h.key_press(Key::Escape);
     h.run();
     assert_eq!(force_vectors(&h).len(), 3);
@@ -873,7 +878,7 @@ fn force_vectors_cache_group_move_previews_and_skip_moving_footprints() {
     h.key_press(Key::M);
     h.run();
     assert!(h.state().views.active.board.draft.is_some());
-    assert_eq!(force_vectors(&h).len(), 4);
+    assert_eq!(force_vectors(&h).len(), 3, "R2 depends on the draft; R3, R4 and R5 remain visible");
     assert_eq!(h.state().views.active.board.force_vectors_solved, solved_before_single + 4);
     h.run();
     assert_eq!(h.state().views.active.board.force_vectors_solved, solved_before_single + 4);

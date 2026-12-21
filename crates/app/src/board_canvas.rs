@@ -1443,7 +1443,22 @@ pub(super) fn show(
     {
         let draft_footprint = shown.map(|draft| draft.footprint.as_str());
         let forces = state.placement_forces(project, ratsnest, footprints, draft_footprint);
-        for force in forces.iter().filter(|force| force.length_nm > 0 && !state.is_moving_footprint(draft_footprint, &force.footprint)) {
+        // A single-part draft leaves the accepted ratsnest unchanged. Its neighbors' cached
+        // targets still point toward the old pose, unlike those in a group preview.
+        let mut dependents = BTreeSet::new();
+        if let Some(id) = draft_footprint {
+            for line in &ratsnest.lines {
+                if line.from.footprint == id {
+                    dependents.insert(line.to.footprint.as_str());
+                } else if line.to.footprint == id {
+                    dependents.insert(line.from.footprint.as_str());
+                }
+            }
+        }
+        for force in forces.iter() {
+            if force.length_nm == 0 || state.is_moving_footprint(draft_footprint, &force.footprint) || dependents.contains(force.footprint.as_str()) {
+                continue;
+            }
             board::force_vector(&p, camera.screen(force.position, rect), camera.screen(force.target, rect));
         }
     }
