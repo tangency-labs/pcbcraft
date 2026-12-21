@@ -163,7 +163,7 @@ fn test_point_plot_preserves_circular_arc_outlines_and_straight_edges() {
     use crate::schematic_pdf::tests::{kids, objects, vector_ink};
     use base64::Engine as _;
 
-    let extract = |bytes: &[u8]| -> Vec<(Vec<[f64; 2]>, Vec<[f64; 2]>)> {
+    let extract = |bytes: &[u8]| {
         let pdf = objects(bytes);
         kids(&pdf)
             .into_iter()
@@ -190,7 +190,7 @@ fn test_point_plot_preserves_circular_arc_outlines_and_straight_edges() {
                 }
                 (outline, dots)
             })
-            .collect()
+            .collect::<Vec<_>>()
     };
 
     let mut session = five_nets(NET_NAMES);
