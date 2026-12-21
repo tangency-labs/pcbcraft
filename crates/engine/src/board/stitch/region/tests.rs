@@ -960,9 +960,10 @@ fn stitching_succeeds_on_board_with_arc_track_and_outer_relation() {
     while !job.step(128) {}
     let prepared = job.take_result().unwrap().unwrap();
     let inspected = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+    assert_eq!(inspected, s.inspect());
     let placed = s.project().unwrap().board.vias.iter().filter(|via| via.stitch_group == Some(group)).count();
     assert!(placed > 0);
-    assert!(inspected["boards"][0]["vias"].as_array().unwrap().len() >= placed);
+    assert!(inspected["project"]["boards"][0]["vias"].as_array().unwrap().len() >= placed);
 
     // `with_via_inspection()` must also work when no relations are present.
     let (mut plain, plain_zones, _) = two_zone_fixture();
@@ -974,9 +975,10 @@ fn stitching_succeeds_on_board_with_arc_track_and_outer_relation() {
     while !plain_job.step(128) {}
     let plain_prepared = plain_job.take_result().unwrap().unwrap();
     let plain_inspected = plain.commit_copper_edit_with_via_inspection(plain_prepared).unwrap();
+    assert_eq!(plain_inspected, plain.inspect());
     let plain_placed = plain.project().unwrap().board.vias.iter().filter(|via| via.stitch_group == Some(plain_group)).count();
     assert!(plain_placed > 0);
-    assert!(plain_inspected["boards"][0]["vias"].as_array().unwrap().len() >= plain_placed);
+    assert!(plain_inspected["project"]["boards"][0]["vias"].as_array().unwrap().len() >= plain_placed);
 }
 
 /// Sender-side request encoding enforces the same worker size bound as `worker::execute`.
