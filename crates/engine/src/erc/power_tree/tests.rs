@@ -43,7 +43,11 @@ impl Harness {
         if let Some(Primitive::Pad { mut pad }) = fp.objects.get(&2).cloned() {
             pad.number = "3".into();
             pad.center = Point { x_nm: 1_500_000, y_nm: 0 };
-            fp.objects.insert(3, Primitive::Pad { pad });
+            fp.objects.insert(3, Primitive::Pad { pad: pad.clone() });
+            pad.number = "4".into();
+            pad.center = Point { x_nm: 2_500_000, y_nm: 0 };
+            fp.objects.insert(4, Primitive::Pad { pad });
+            fp.allocation.object = fp.allocation.object.max(4);
         }
         let mut h = Self { session, documents, next_x: 0 };
         h.publish_item(fp);
@@ -73,6 +77,7 @@ impl Harness {
         symbol.name = name.into();
         let has_alternates = pins.iter().any(|pin| !pin.alternates.is_empty());
         symbol.objects.clear();
+        symbol.allocation.object = symbol.allocation.object.max(pins.len() as u64);
         for (idx, pin) in pins.iter().enumerate() {
             let alternates = if has_alternates {
                 Vec::new()
@@ -129,7 +134,7 @@ impl Harness {
             mapped_pads.insert(pad.clone());
             mapping.insert(pin.number.into(), vec![pad]);
         }
-        let unconnected_pads = ["1", "2", "3"].into_iter().filter(|pad| !mapped_pads.contains(*pad)).map(str::to_owned).collect();
+        let unconnected_pads = ["1", "2", "3", "4"].into_iter().filter(|pad| !mapped_pads.contains(*pad)).map(str::to_owned).collect();
         part.packages.insert(
             "pkg".into(),
             Package {
@@ -1504,8 +1509,8 @@ fn finished_output_in_same_scc_does_not_report_false_parent_cycle() {
         "Dual-In Dual-Out Converter",
         &[
             pin("1", ElectricalType::PowerIn),
-            pin("2", ElectricalType::PowerIn),
-            pin("3", ElectricalType::PowerOut),
+            pin("2", ElectricalType::PowerOut),
+            pin("3", ElectricalType::PowerIn),
             pin("4", ElectricalType::PowerOut),
         ],
     );
@@ -1518,12 +1523,12 @@ fn finished_output_in_same_scc_does_not_report_false_parent_cycle() {
     // Rail X: J1.1 -> U1.1
     h.connect(&j1, "1", &u1, "1");
     h.label_pin(&j1, "1", "X");
-    // Rail A: U1.3 -> U2.1
-    h.connect(&u1, "3", &u2, "1");
-    h.label_pin(&u1, "3", "A");
-    // Rail B: U2.2 -> U1.2 and U1.4 (direct self-loop on U1 for B)
-    h.connect(&u2, "2", &u1, "2");
-    h.connect(&u1, "2", &u1, "4");
+    // Rail A: U1.2 -> U2.1
+    h.connect(&u1, "2", &u2, "1");
+    h.label_pin(&u1, "2", "A");
+    // Rail B: U2.2 -> U1.3 and U1.4 (direct self-loop on U1 for B)
+    h.connect(&u2, "2", &u1, "3");
+    h.connect(&u1, "3", &u1, "4");
     h.label_pin(&u1, "4", "B");
 
     let first = h.session.execute(POWER_TREE, &json!({})).unwrap();
