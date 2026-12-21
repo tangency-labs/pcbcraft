@@ -1741,6 +1741,7 @@ fn paste_coverage_and_window_ratio_use_resolved_openings() {
     assert_eq!(at_667["findings"][0]["basis"]["kind"], "project_rule");
     // A 350000 nm square on default 0.125 mm foil has ratio 0.700: passes IPC-7525 (>0.660), fails configured 800 with project_rule basis.
     let mut sq = doc.clone();
+    sq.as_object_mut().unwrap().remove("process");
     sq["pads"] = json!([{
         "number":"1", "center":{"x_nm":0,"y_nm":0}, "width_nm":350_000,"height_nm":350_000,
         "shape":"rectangle", "rotation":0, "copper":"component_side"
