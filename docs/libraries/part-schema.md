@@ -28,6 +28,7 @@ while **Edit copy** authors a separate library definition.
 | Record | Format | Machine-readable schema |
 | --- | --- | --- |
 | Generic part definition with a package 3D model binding | `pcbcraft-part/7` | [part-v7.schema.json](../schemas/part-v7.schema.json) |
+| Polarized capacitor, with or without model bindings | `pcbcraft-part/8` | [part-v8.schema.json](../schemas/part-v8.schema.json) |
 | Current generic part definition | `pcbcraft-part/6` | [part-v6.schema.json](../schemas/part-v6.schema.json) |
 | Historical part definition with descriptive metadata, with or without device supply ranges | `pcbcraft-part/5` | [part-v5.schema.json](../schemas/part-v5.schema.json) |
 | Historical part definition with device supply ranges only | `pcbcraft-part/4` | [part-v4.schema.json](../schemas/part-v4.schema.json) |
@@ -85,15 +86,53 @@ requires a board-owned instance path; the current schematic-owned placement
 command does not provide that path. Library validity does not imply availability
 in every placement surface.
 
-New generic part drafts and published revisions use `pcbcraft-part/6`, including
-after a symbol, rating or descriptive field is removed. While a package has a
-[3D model binding](../design/3d-model-records.md#binding-to-a-package-variant),
-including an explicit `no_body`, the draft uses `pcbcraft-part/7` instead;
-removing the last binding returns it to format 6. Older formats refuse a
-`model` field rather than dropping it. Historical definitions
+Drafts and published revisions that declare `capacitor_polarity` use
+`pcbcraft-part/8` regardless of package
+[3D model bindings](../design/3d-model-records.md#binding-to-a-package-variant).
+Without capacitor polarity, new generic part drafts and published revisions use
+`pcbcraft-part/7` if any package has a 3D model binding, including an explicit
+`no_body`. Otherwise they use `pcbcraft-part/6`, even after a symbol, rating
+or descriptive field is removed. Removing the last binding from a format 7
+draft returns it to format 6.
+
+Formats earlier than 7 refuse a `model` field rather than dropping it, and
+formats earlier than 8 refuse `capacitor_polarity`. Historical definitions
 remain readable, and existing published and project-pinned revisions retain
 their original format and exact dependency addresses. Manufacturer parts have
 their own schema.
+
+## Capacitor polarity
+
+Format 8 adds a required `capacitor_polarity` to format 7 and requires an exact
+two-terminal symbol. Use `{"kind":"terminals","positive":"2","negative":"1"}`
+with two distinct logical terminal IDs on that symbol, or `{"kind":"unknown"}`
+for a polarized part whose roles need review. Do not add this field on the
+bundled `basic-components/capacitor-polarized` revision 1: it already defines
+both roles.
+Older records do not gain a mapping. Clearing the declaration restores the
+format appropriate for the remaining features. Re-enter roles after changing
+the symbol; don't transfer mappings between revisions. Older readers without
+format-8 support refuse a project that pins a `pcbcraft-part/8` record rather
+than silently dropping its polarity roles; projects that only use the bundled
+`basic-components/capacitor-polarized` revision 1 or parts without custom
+polarity declarations do not write format 8. Upgrade readers or keep a
+pre-adoption snapshot before pinning format-8 parts in shared projects.
+
+On desktop, **Recovery snapshots** can record a pinned format-8 part before
+Save. After an interruption, an older build may still open the saved project
+but cannot recover earlier edits from an entry that replays to a format-8
+part. Before continuing in the older build, use **Recover unsaved work** and
+**Save As** in a compatible build, or close PCBcraft and copy the entry's
+`.pc`, `.journal` and `.lock` files outside the
+[recovery folder](../formats/native-project-storage.md#unsaved-work-recovery-store).
+**Keep for later** leaves the entry intact but does not protect it from cleanup.
+When another recorder starts, it can remove unlocked entries older than 14 days
+or outside the newest 16.
+
+Use the generic part draft or pass the native record to
+`library.prepare_part_publication` to preview the published record and documents
+without saving. Inspect the exact part via `library.resolve_part`. See
+[checking polarity](../schematic/voltage-ratings.md#capacitor-polarity).
 
 ## Exact references
 

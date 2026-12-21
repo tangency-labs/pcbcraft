@@ -164,6 +164,144 @@ fn rule_set_round_trip_keeps_net_scope_and_refuses_an_unresolved_destination() {
     assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
 }
 
+/// A net-scoped import never guesses a cross-project match by net name and refuses both missing
+/// and inactive destination nets with no acceptance and no project change. Explicitly correcting
+/// the net reference yields a fresh preview and acceptance, applies atomically to the intended net
+/// only while leaving unrelated rules intact, and reverses completely in one Undo step.
+#[test]
+fn net_scoped_rule_set_refuses_missing_or_inactive_net_then_applies_after_correction_as_one_undo_step() {
+    use crate::CommandError;
+    use crate::rule_set::{EXPORT, IMPORT, PREVIEW};
+
+    let mut source = Session::default();
+    apply(&mut source, "project.new", json!({"create_board":true}));
+    apply(&mut source, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
+    let source_label = source.project().unwrap().net_labels()[0].object_id();
+    let source_net = id_for(&source, &json!({"net_label":source_label}));
+    let source_board = source.project().unwrap().board_target().unwrap().board;
+    class(&mut source, "HighSpeed", json!({"clearance_nm":350_000}));
+    set_board_clearance(&mut source, source_board, 180_000);
+    let clock_rule = json!({
+        "name":"Clock gap","kind":"clearance_nm","value_nm":300_000,
+        "scope":{"boards":[source_board],"nets":[source_net]},
+        "priority":5,"enabled":{"live":true,"full":true}
+    });
+    apply(&mut source, CREATE, json!({"definition":clock_rule}));
+    let document = source.execute(EXPORT, &json!({"name":"Clock rules"})).unwrap()["rule_set"].clone();
+    assert_eq!(document["format"], crate::rule_set::NET_FORMAT);
+    let source_acceptance = source.execute(PREVIEW, &json!({"document":document})).unwrap()["acceptance"].clone();
+    assert!(source_acceptance.is_string());
+
+    let mut destination = Session::default();
+    apply(&mut destination, "project.new", json!({"create_board":true}));
+    for (index, name) in ["CLK", "DATA", "RETIRED_CLK"].iter().enumerate() {
+        apply(&mut destination, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index as i64*25_400_000,"y_nm":0}));
+    }
+    let labels = destination.project().unwrap().net_labels().to_vec();
+    let target_net = id_for(&destination, &json!({"net_label":labels[0].object_id()}));
+    let other_net = id_for(&destination, &json!({"net_label":labels[1].object_id()}));
+    let retired_net = id_for(&destination, &json!({"net_label":labels[2].object_id()}));
+    assert_ne!(source_net, target_net);
+    apply(&mut destination, crate::net_labels::DELETE, json!({"id":labels[2].object_id()}));
+    let retired_state = &destination.project().unwrap().net_registry.record(retired_net).unwrap().state;
+    assert!(matches!(retired_state, State::Retired { reason: Retirement::Removed, .. }));
+    let dest_board = destination.project().unwrap().board_target().unwrap().board;
+    set_board_clearance(&mut destination, dest_board, 250_000);
+    let unrelated_def = json!({
+        "name":"Existing width","kind":"min_track_width_nm","value_nm":400_000,
+        "scope":{},"priority":2,"enabled":{"live":true,"full":true}
+    });
+    apply(&mut destination, CREATE, json!({"definition":unrelated_def}));
+    let unrelated_before = destination.project().unwrap().design_rules()[0].clone();
+
+    let before = destination.snapshot().unwrap();
+    let before_revision = destination.revision();
+
+    // Neither a missing cross-project net (even with the same label "CLK") nor an inactive
+    // retired net in the destination project may be accepted or change the project.
+    let mut inactive_document = document.clone();
+    inactive_document["scoped_rules"][0]["scope"]["nets"] = json!([retired_net]);
+    for (candidate, expected_net) in [(&document, source_net), (&inactive_document, retired_net)] {
+        let preview = destination.execute(PREVIEW, &json!({"document":candidate})).unwrap();
+        assert!(preview["acceptance"].is_null(), "{preview}");
+        assert_eq!(preview["unresolved"].as_array().unwrap().len(), 1, "{preview}");
+        let entry = &preview["unresolved"][0];
+        assert_eq!(entry["section"], "scoped_rules");
+        assert_eq!(entry["name"], "Clock gap");
+        assert_eq!(entry["field"], "scope.nets");
+        assert_eq!(entry["reference"], json!(expected_net));
+        let message = entry["message"].as_str().unwrap();
+        assert!(message.contains(&expected_net.to_string()) && message.contains("missing or inactive"), "{message}");
+        let params = json!({"document":candidate,"expected_revision":before_revision,"acceptance":source_acceptance});
+        let error = destination.apply(IMPORT, &params).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+        assert!(error.to_string().contains(&expected_net.to_string()), "{error}");
+        assert_eq!(destination.revision(), before_revision);
+        assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+    }
+
+    // Explicitly correct the reference to the active destination net, preview fresh, reject a
+    // stale acceptance, apply atomically, verify exact targeting and unrelated rules, repeat
+    // import idempotently, then reverse the entire import in one Undo step.
+    let mut corrected = document.clone();
+    corrected["scoped_rules"][0]["scope"]["nets"] = json!([target_net]);
+    let stale_params = json!({"document":corrected,"expected_revision":before_revision,"acceptance":source_acceptance});
+    assert!(matches!(destination.apply(IMPORT, &stale_params), Err(CommandError::InvalidParams(_))));
+    assert_eq!(destination.revision(), before_revision);
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+
+    let fresh = destination.execute(PREVIEW, &json!({"document":corrected})).unwrap();
+    assert_eq!((&fresh["unresolved"], &fresh["errors"]), (&json!([]), &json!([])));
+    assert!(fresh["acceptance"].is_string());
+    assert_eq!(destination.revision(), before_revision);
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+
+    apply(&mut destination, IMPORT, json!({"document":corrected,"acceptance":fresh["acceptance"]}));
+    assert_eq!(destination.revision(), before_revision + 1);
+
+    // Intended net only gets "Clock gap"; other active net does not; unrelated rule stays intact.
+    let clearance_query = |net: Uuid| json!({"resolve":{"board":dest_board,"net":net,"kind":"clearance_nm","mode":"live"}});
+    let target_hit = destination.execute(INSPECT, &clearance_query(target_net)).unwrap();
+    assert_eq!(target_hit["level"], "net");
+    assert_eq!(target_hit["winner"]["name"], "Clock gap");
+    assert_eq!(target_hit["winner"]["value_nm"], 300_000);
+    assert!(destination.execute(INSPECT, &clearance_query(other_net)).unwrap()["winner"].is_null());
+
+    assert!(destination.project().unwrap().design_rules().contains(&unrelated_before));
+    for net in [target_net, other_net] {
+        let width_query = json!({"resolve":{"board":dest_board,"net":net,"kind":"min_track_width_nm","mode":"live"}});
+        let width_hit = destination.execute(INSPECT, &width_query).unwrap();
+        assert_eq!(width_hit["winner"]["id"], json!(unrelated_before.id));
+        assert_eq!(width_hit["winner"]["value_nm"], 400_000);
+    }
+    assert!(destination.project().unwrap().net_classes().definitions.iter().any(|c| c.name == "HighSpeed"));
+    // Board's stricter saved clearance (250_000) was kept over the file's looser 180_000.
+    assert_eq!(destination.project().unwrap().board.rules.as_ref().unwrap().values.clearance_nm, 250_000);
+
+    // Repeating the corrected import reports only the kept stricter board clearance and adds no Undo step.
+    let applied = destination.snapshot().unwrap();
+    let applied_revision = destination.revision();
+    let repeat = destination.execute(PREVIEW, &json!({"document":corrected})).unwrap();
+    let repeat_rows = repeat["rows"].as_array().unwrap();
+    assert_eq!(repeat_rows.len(), 1, "{repeat}");
+    assert_eq!((&repeat_rows[0]["change"], &repeat_rows[0]["field"]), (&json!("kept"), &json!("clearance_nm")));
+    apply(&mut destination, IMPORT, json!({"document":corrected,"acceptance":repeat["acceptance"]}));
+    assert_eq!(destination.revision(), applied_revision);
+    assert!(Arc::ptr_eq(&applied, &destination.snapshot().unwrap()));
+
+    // One Undo step restores the exact pre-import state.
+    apply(&mut destination, "edit.undo", json!({}));
+    crate::assert_same_content(&before, &destination.snapshot().unwrap());
+    assert!(destination.execute(INSPECT, &clearance_query(target_net)).unwrap()["winner"].is_null());
+    assert!(destination.project().unwrap().net_classes().definitions.is_empty());
+    assert_eq!(destination.project().unwrap().design_rules(), &[unrelated_before]);
+}
+
+fn set_board_clearance(session: &mut Session, board: Uuid, clearance_nm: i64) {
+    let values = crate::board::rules::Values { clearance_nm, ..crate::board::rules::Values::default() };
+    apply(session, crate::board::rules::SET_RULES, json!({"board":board,"rules":values}));
+}
+
 #[test]
 fn importing_a_clearance_rule_protects_net_coverage_unless_overridden() {
     use crate::rule_set::{EXPORT, IMPORT, PREVIEW};

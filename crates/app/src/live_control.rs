@@ -23,9 +23,9 @@ use pcbcraft_engine::{
     },
     error_codes::ErrorCode,
     library::sources::{FootprintRevisionJob, PreparedFootprintRevision},
-    nets,
+    nets::{self, NetClassBulkJob, PreparedNetClassBulk},
     package_completion::{PackageCompletionJob, PreparedPackageCompletion, ProjectEditSource},
-    part_groups::{self, GroupRebindJob, PreparedGroupRebind},
+    part_groups::{self, GroupRebindJob, PartGroupBulkJob, PreparedGroupRebind, PreparedPartGroupBulk},
 };
 use pcbcraft_mcp::{
     Failure, TimingSink,
@@ -509,7 +509,10 @@ fn is_copper_job(body: &Value) -> bool {
 fn is_package_completion(body: &Value) -> bool {
     let params = &body["params"];
     body["method"] == "engine.execute"
-        && params["command"].as_str().is_some_and(|id| id == pcbcraft_engine::COMPLETE_PACKAGES || part_groups::is_rebind(id, &params["params"]))
+        && params["command"].as_str().is_some_and(|id| {
+            matches!(id, pcbcraft_engine::COMPLETE_PACKAGES | nets::SET_CLASSES_BULK | part_groups::SET_GROUPS_BULK)
+                || part_groups::is_rebind(id, &params["params"])
+        })
 }
 
 /// Differential-pair edits, previews and name-based reviews prepare on a background worker.
@@ -999,11 +1002,15 @@ impl Drop for CancelOnDrop {
 enum ProjectJob {
     Packages(PackageCompletionJob),
     Rebind(GroupRebindJob),
+    NetClassBulk(NetClassBulkJob),
+    PartGroupBulk(PartGroupBulkJob),
 }
 
 enum PreparedProjectEdit {
     Packages(Box<PreparedPackageCompletion>),
     Rebind(Box<PreparedGroupRebind>),
+    NetClassBulk(Box<PreparedNetClassBulk>),
+    PartGroupBulk(Box<PreparedPartGroupBulk>),
 }
 
 impl ProjectJob {
@@ -1011,6 +1018,8 @@ impl ProjectJob {
         match self {
             Self::Packages(job) => job.source(),
             Self::Rebind(job) => job.source(),
+            Self::NetClassBulk(job) => job.source(),
+            Self::PartGroupBulk(job) => job.source(),
         }
     }
 
@@ -1018,6 +1027,8 @@ impl ProjectJob {
         Ok(match self {
             Self::Packages(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::Packages(Box::new(edit))),
             Self::Rebind(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::Rebind(Box::new(edit))),
+            Self::NetClassBulk(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::NetClassBulk(Box::new(edit))),
+            Self::PartGroupBulk(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::PartGroupBulk(Box::new(edit))),
         })
     }
 }
@@ -1730,10 +1741,11 @@ impl PcbApp {
         }
         let exec_start = timed.then(Instant::now);
         let params = &request.body()["params"]["params"];
-        let job = if command == part_groups::REMOVE {
-            self.session.prepare_group_rebind(params).map(ProjectJob::Rebind)
-        } else {
-            self.session.prepare_package_completion(params).map(ProjectJob::Packages)
+        let job = match command {
+            part_groups::REMOVE => self.session.prepare_group_rebind(params).map(ProjectJob::Rebind),
+            nets::SET_CLASSES_BULK => self.session.prepare_net_class_bulk(params).map(ProjectJob::NetClassBulk),
+            part_groups::SET_GROUPS_BULK => self.session.prepare_part_group_bulk(params).map(ProjectJob::PartGroupBulk),
+            _ => self.session.prepare_package_completion(params).map(ProjectJob::Packages),
         };
         if let Some(started) = exec_start {
             request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
@@ -1832,6 +1844,15 @@ impl PcbApp {
         } else {
             outcome.and_then(|worker_result| {
                 let prepared = worker_result.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Project edit canceled"))?;
+                let check_preview = |preview: &Value| {
+                    let size_start = timed.then(Instant::now);
+                    let checked = pcbcraft_mcp::live::check_assignment_preview_reply_size_limit(preview, reply_limit);
+                    if let Some(started) = size_start {
+                        let size_ns = elapsed_ns(started);
+                        request.with_timing(|t| t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(size_ns));
+                    }
+                    checked
+                };
                 let effectful = match &prepared {
                     PreparedProjectEdit::Packages(edit) => {
                         let size_start = timed.then(Instant::now);
@@ -1848,31 +1869,48 @@ impl PcbApp {
                         edit.is_effectful()
                     }
                     PreparedProjectEdit::Rebind(_) => true,
+                    PreparedProjectEdit::NetClassBulk(edit) => {
+                        if let Some(preview) = edit.preview() {
+                            check_preview(preview)?;
+                        }
+                        edit.is_effectful()
+                    }
+                    PreparedProjectEdit::PartGroupBulk(edit) => {
+                        if let Some(preview) = edit.preview() {
+                            check_preview(preview)?;
+                        }
+                        edit.is_effectful()
+                    }
                 };
-                let rebind = matches!(prepared, PreparedProjectEdit::Rebind(_));
                 if effectful && !request.authority.grant_commit(request.deadline) {
                     return Err(Failure::new(ErrorCode::Cancelled, "Project edit request expired or disconnected before publication"));
                 }
+                // Package completion and bulk assignment previews answer with their own report
+                // (`Some`); a rebind, bulk edit or bulk no-op answers with its revision or with
+                // post-edit inspection (`None`).
                 let commit_start = timed.then(Instant::now);
                 let committed = match prepared {
-                    PreparedProjectEdit::Packages(edit) => self.session.commit_package_completion(*edit).map_err(Failure::from),
-                    PreparedProjectEdit::Rebind(edit) => {
-                        self.session.commit_group_rebind(*edit).map(|revision| json!({"revision":revision})).map_err(Failure::from)
-                    }
+                    PreparedProjectEdit::Packages(edit) => self.session.commit_package_completion(*edit).map(Some).map_err(Failure::from),
+                    PreparedProjectEdit::Rebind(edit) => self.session.commit_group_rebind(*edit).map(|_| None).map_err(Failure::from),
+                    PreparedProjectEdit::NetClassBulk(edit) => self.session.commit_net_class_bulk(*edit).map_err(Failure::from),
+                    PreparedProjectEdit::PartGroupBulk(edit) => self.session.commit_part_group_bulk(*edit).map_err(Failure::from),
                 };
                 if let Some(started) = commit_start {
                     request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
                 }
-                // A rebind's default inspection is post-edit inspection, timed apart from the commit.
-                if rebind && committed.is_ok() && request.body()["params"]["inspect"].as_bool() != Some(false) {
-                    let inspect_start = timed.then(Instant::now);
-                    let inspected = self.session.inspect();
-                    if let Some(started) = inspect_start {
-                        request.with_timing(|t| t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(elapsed_ns(started)));
-                    }
-                    return Ok(inspected);
+                if let Some(reply) = committed? {
+                    return Ok(reply);
                 }
-                committed
+                if request.body()["params"]["inspect"].as_bool() == Some(false) {
+                    return Ok(json!({"revision":self.session.revision()}));
+                }
+                // Default inspection is post-edit inspection, timed apart from the commit.
+                let inspect_start = timed.then(Instant::now);
+                let inspected = self.session.inspect();
+                if let Some(started) = inspect_start {
+                    request.with_timing(|t| t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(elapsed_ns(started)));
+                }
+                Ok(inspected)
             })
         };
         if self.session.revision() != revision {
@@ -5140,6 +5178,117 @@ mod package_completion_tests {
         assert_eq!(answer["result"]["changes"].as_array().unwrap().len(), 1);
         assert_eq!(answer["result"]["revision"], redo_revision + 1);
         assert_eq!(app.session.revision(), redo_revision + 1);
+    }
+
+    /// Live bulk net-class and part-group requests prepare off the editor thread, enforce the
+    /// preview reply byte limit, require the final commit grant for effectful edits and preserve
+    /// both Undo and Redo history on refusal or cancellation.
+    #[test]
+    fn live_bulk_assignments_run_off_thread_check_preview_budget_and_require_final_grant() {
+        let (mut app, ctx) = fixture();
+        app.session
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":"VBUS","style":"local","x_nm":0,"y_nm":25_400_000,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        app.session
+            .apply(pcbcraft_engine::net_classes::CREATE, &json!({"name":"Power","rules":{},"expected_revision":app.session.revision()}))
+            .unwrap();
+        app.session.apply(part_groups::CREATE, &json!({"name":"HighVoltage","expected_revision":app.session.revision()})).unwrap();
+        let p = app.session.project().unwrap();
+        let class = p.net_classes().definitions[0].id;
+        let group = p.part_groups().groups[0].id;
+        let part = p.part_instance_addresses().next().unwrap();
+        let net_id = app.session.inspect()["project"]["net_registry"]["records"][0]["id"].clone();
+        let target = json!({"kind":"persistent","project":p.id(),"scope":p.net_scope(),"net":net_id});
+        let undo = app.session.snapshot().unwrap();
+        app.session.apply("project.rename", &json!({"name":"Before"})).unwrap();
+        let before = app.session.snapshot().unwrap();
+        app.session.apply("project.rename", &json!({"name":"Later"})).unwrap();
+        let mut redo = app.session.snapshot().unwrap();
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+
+        for (command, base_params) in [
+            (nets::SET_CLASSES_BULK, json!({"targets":[{"target":target,"classes":[class]}]})),
+            (part_groups::SET_GROUPS_BULK, json!({"part_instances":[{"part_instance":part,"groups":[group]}]})),
+        ] {
+            let revision = app.session.revision();
+            let mut preview_params = base_params.clone();
+            preview_params["expected_revision"] = json!(revision);
+            preview_params["dry_run"] = json!(true);
+            let preview_body = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":preview_params}});
+            assert!(app.defer_package_completion(&preview_body));
+            let (mut req, reply, _) = request(&app, preview_body.clone());
+            let timing = Arc::new(Mutex::new(LiveRequestTiming::new(0, 0)));
+            req.timing = Some(timing.clone());
+            app.start_remote_package_completion(&ctx, req, false);
+            assert!(app.remote_package_completion.busy());
+            let preview = poll_until_reply(&mut app, &ctx, &reply);
+            assert!(timing.lock().unwrap().editor.reply_size_check_ns > 0);
+            assert_eq!(preview["result"]["revision"], revision, "{command}: {preview}");
+            assert_eq!(preview["result"]["assignments"].as_array().unwrap().len(), 1);
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+            app.remote_package_completion.reply_limit = Some(32);
+            let (req, reply, _) = request(&app, preview_body);
+            app.start_remote_package_completion(&ctx, req, false);
+            let capped = poll_until_reply(&mut app, &ctx, &reply);
+            assert_eq!(capped["code"], "cap_exceeded", "{command}: {capped}");
+            assert_eq!(capped["details"]["max_reply_bytes"], json!(32));
+            assert_eq!(app.session.revision(), revision);
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            app.remote_package_completion.reply_limit = None;
+
+            let mut apply_params = base_params.clone();
+            apply_params["expected_revision"] = json!(revision);
+            let apply_body = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":apply_params}});
+            assert!(app.defer_package_completion(&apply_body));
+            for cancel in [true, false] {
+                let (req, reply, authority) = request(&app, apply_body.clone());
+                app.start_remote_package_completion(&ctx, req, false);
+                assert!(app.remote_package_completion.busy());
+                if cancel {
+                    authority.cancel();
+                } else {
+                    assert!(authority.grant_commit(Instant::now() + Duration::from_secs(5)));
+                }
+                let refused = poll_until_reply(&mut app, &ctx, &reply);
+                assert_eq!(refused["code"], "cancelled", "{command}: {refused}");
+                assert_eq!(app.session.revision(), revision);
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            }
+            app.session.apply("edit.redo", &Value::Null).unwrap();
+            assert!(Arc::ptr_eq(&redo, &app.session.snapshot().unwrap()));
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+            assert!(Arc::ptr_eq(&undo, &app.session.snapshot().unwrap()));
+            app.session.apply("edit.redo", &Value::Null).unwrap();
+
+            let mut fresh_body = apply_body;
+            fresh_body["params"]["params"]["expected_revision"] = json!(app.session.revision());
+            let expected_revision = app.session.revision() + 1;
+            let (mut req, reply, _) = request(&app, fresh_body);
+            let timing = Arc::new(Mutex::new(LiveRequestTiming::new(0, 0)));
+            req.timing = Some(timing.clone());
+            app.start_remote_package_completion(&ctx, req, false);
+            let success = poll_until_reply(&mut app, &ctx, &reply);
+            assert_eq!(timing.lock().unwrap().editor.reply_size_check_ns, 0);
+            assert_eq!(success["result"], json!({"revision":expected_revision}), "{command}: {success}");
+            assert_eq!(app.session.revision(), expected_revision);
+            if command == part_groups::SET_GROUPS_BULK {
+                let key = part_groups::part_instance_key(&part).unwrap();
+                assert_eq!(app.session.project().unwrap().part_group_memberships().groups_of(key), &[group]);
+            } else {
+                let record = &app.session.inspect()["project"]["net_registry"]["records"][0];
+                assert_eq!(record["class_bindings"][0]["class"], json!(class));
+            }
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            app.session.apply("project.rename", &json!({"name":"Later"})).unwrap();
+            redo = app.session.snapshot().unwrap();
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+        }
     }
 }
 
