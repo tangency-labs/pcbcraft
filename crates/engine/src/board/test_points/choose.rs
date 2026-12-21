@@ -42,22 +42,53 @@ pub const MAX_NETS: usize = 4_096;
 /// measured a few tenths of a second in a release build.
 const MAX_WORK: u64 = 30_000_000;
 
+/// The step of a request that takes comparisons: the survey of the board, then the pick.
+#[derive(Clone, Copy)]
+enum Phase {
+    /// Sorting the pads and vias of the nets. Its work does not depend on `per_net`.
+    Survey,
+    /// Choosing among the candidates. Its work grows with `per_net`.
+    Pick,
+}
+
 /// The comparisons a request may still make. The survey and the pick loop take from it before
 /// each scan, so a request that needs more stops there and not after the work is done.
-struct Work(Cell<u64>);
+struct Work {
+    /// The comparisons left.
+    left: Cell<u64>,
+    /// What the refusal says when none are left: the advice that can help in this phase.
+    refusal: &'static str,
+}
 
 impl Work {
+    /// A budget of `steps` comparisons for `phase` of a request that covers `nets` nets. The
+    /// refusal advises only what makes that phase smaller: fewer nets when there are several,
+    /// fewer points only in the pick, and single marks when one net alone is too much.
+    fn new(steps: u64, phase: Phase, nets: usize) -> Self {
+        let refusal = match (phase, nets > 1) {
+            (Phase::Survey, true) => {
+                "Surveying the pads and vias of these nets takes too much work; nothing was marked. Name fewer nets in `nets`; asking for fewer points with `per_net` does not help, because the survey does not depend on it."
+            }
+            (Phase::Survey, false) => {
+                "Surveying the pads and vias of this net takes too much work; nothing was marked. The automatic choice is not available for this net under the current limits, and asking for fewer points with `per_net` does not help. Its pads and vias can still be marked one at a time with `pcb.set_test_point`."
+            }
+            (Phase::Pick, true) => {
+                "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`, or ask for fewer points with `per_net`."
+            }
+            (Phase::Pick, false) => {
+                "Choosing the test points of this net takes too much work; nothing was marked. Ask for fewer points with `per_net`, or mark its pads and vias one at a time with `pcb.set_test_point`."
+            }
+        };
+        Self { left: Cell::new(steps), refusal }
+    }
+
     /// Take the `steps` comparisons of one scan.
     ///
     /// # Errors
-    /// `CapExceeded` once the request has none left, with the advice to name fewer nets.
+    /// `CapExceeded` once the request has none left, with the advice of its phase.
     fn spend(&self, steps: usize) -> Result<(), CommandError> {
-        let left = u64::try_from(steps).ok().and_then(|steps| self.0.get().checked_sub(steps));
-        self.0.set(left.ok_or_else(|| {
-            CommandError::CapExceeded(
-                "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`, or ask for fewer points with `per_net`.".into(),
-            )
-        })?);
+        let left = u64::try_from(steps).ok().and_then(|steps| self.left.get().checked_sub(steps));
+        self.left.set(left.ok_or_else(|| CommandError::CapExceeded(self.refusal.into()))?);
         Ok(())
     }
 }
@@ -593,9 +624,11 @@ impl Session {
         }
         let request = Request::parse(params)?;
         let names = covered(view, params)?;
-        let work = Work(Cell::new(max_work));
+        let work = Work::new(max_work, Phase::Survey, names.len());
         let survey = Survey::capture(view, &request, &names, &work)?;
         let wanted: Vec<usize> = names.keys().copied().collect();
+        // The pick goes on with what the survey left, under its own advice.
+        let work = Work::new(work.left.get(), Phase::Pick, names.len());
         let picks = survey.pick(&wanted, &request, &work)?;
         let report = report(&survey, &picks, &names, &request);
         check_size(&report, MAX_REPORT_BYTES)?;

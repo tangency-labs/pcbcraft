@@ -42,9 +42,9 @@ fn open_via(session: &mut Session, at: Point) -> uuid::Uuid {
     via
 }
 
-/// A budget of `steps` comparisons.
+/// A budget of `steps` comparisons for the pick of several nets.
 fn work(steps: u64) -> Work {
-    Work(Cell::new(steps))
+    Work::new(steps, Phase::Pick, 2)
 }
 
 /// The center and net name of the first pad on a net with several pads.
@@ -284,7 +284,7 @@ fn the_pick_loop_stops_when_the_work_runs_out() {
     let request = Request { purpose: Purpose::Assembly, side: Side::Front, per_net: 1, spacing_nm: 10, land_nm: 0, part_nm: 0, edge_nm: 0 };
     let budget = work(MAX_WORK);
     let picks = survey.pick(&[1, 2], &request, &budget).unwrap();
-    let needed = MAX_WORK - budget.0.get();
+    let needed = MAX_WORK - budget.left.get();
     assert!(picks.len() == 2 && needed > 0, "{needed}");
     assert_eq!(survey.pick(&[1, 2], &request, &work(needed)).unwrap().len(), 2);
     let error = survey.pick(&[1, 2], &request, &work(needed - 1)).err().unwrap();
@@ -459,4 +459,54 @@ fn probe_faces_follow_copper_and_solder_mask() {
     let tent = json!({"board":target,"vias":[via],"protection":"tented_top","expected_revision":session.revision()});
     session.apply(SET_VIA_PROTECTION, &tent).unwrap();
     assert_eq!(faces(&session), ProbeFaces { copper: [true; 2], open: [false, true] });
+}
+
+/// The refusal text of a preview of `extra` that gets `budget` comparisons.
+fn refusal(session: &mut Session, extra: Value, budget: u64) -> String {
+    let mut params = request(session, "fabrication", "top", extra);
+    params["dry_run"] = json!(true);
+    let error = session.choose_test_points_within(&params, budget).unwrap_err();
+    assert!(matches!(&error, CommandError::CapExceeded(_)), "{error}");
+    error.to_string()
+}
+
+/// A survey of several nets that runs out of work says that fewer nets can help and that fewer
+/// points cannot: the survey does not depend on `per_net`.
+#[test]
+fn a_survey_over_the_bound_on_several_nets_advises_fewer_nets_only() {
+    let mut session = routed_fixture();
+    let text = refusal(&mut session, json!({}), 0);
+    assert!(text.contains("Name fewer nets in `nets`") && text.contains("`per_net` does not help"), "{text}");
+    assert!(!text.contains("pcb.set_test_point"), "{text}");
+}
+
+/// A survey of one net that runs out of work cannot be made smaller: the refusal says that the
+/// automatic choice is not available for the net and that single marks still work.
+#[test]
+fn a_survey_over_the_bound_on_one_net_says_the_automatic_choice_is_unavailable() {
+    let mut session = routed_fixture();
+    let [(_, name), _] = two_nets(&session);
+    let text = refusal(&mut session, json!({"nets":[name]}), 0);
+    assert!(
+        text.contains("not available for this net") && text.contains("`per_net` does not help") && text.contains("`pcb.set_test_point`"),
+        "{text}"
+    );
+    assert!(!text.contains("fewer nets"), "{text}");
+}
+
+/// A pick that runs out of work keeps the advice to ask for fewer points, and advises fewer
+/// nets only when the request has more than one.
+#[test]
+fn a_pick_over_the_bound_keeps_the_advice_to_ask_for_fewer_points() {
+    let mut session = routed_fixture();
+    let [(member, name), _] = two_nets(&session);
+    // A bare board has no parts: the survey of one net takes one comparison per pad, so this
+    // budget runs out in the pick.
+    let surveyed = pads_on(&session, member);
+    let one = refusal(&mut session, json!({"nets":[name]}), surveyed);
+    assert!(one.contains("fewer points with `per_net`") && !one.contains("fewer nets") && !one.contains("does not help"), "{one}");
+    // The pick spends last, so one comparison under the need of every net runs out there too.
+    let every = needed(&mut session, "fabrication", "top", json!({}));
+    let all = refusal(&mut session, json!({}), every - 1);
+    assert!(all.contains("fewer nets in `nets`") && all.contains("fewer points with `per_net`") && !all.contains("does not help"), "{all}");
 }

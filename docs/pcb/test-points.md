@@ -132,8 +132,16 @@ The work of a request grows with the pads and vias of its nets times the points
 it chooses. The command counts each comparison of a pad or via with a part, a
 mark or a chosen point while it surveys the board and picks. A request that
 needs more than 30 million of them is refused with `cap_exceeded` at that
-moment and marks nothing; name fewer nets in `nets` or ask for fewer points with
-`per_net`.
+moment and marks nothing. The message says which step ran out:
+
+- **The survey of several nets.** Name fewer nets in `nets`. Fewer points with
+  `per_net` do not help, because the survey does not depend on it.
+- **The survey of one net.** The automatic choice is not available for that net
+  under the current limits, and neither `nets` nor `per_net` can make the request
+  smaller. Its pads and vias can still be
+  [marked one at a time](#mark-a-single-pad-or-via).
+- **The pick.** Ask for fewer points with `per_net`, or name fewer nets in `nets`
+  when the request covers more than one.
 
 Like other `pcb.*` edits, the command is refused on boards with stored circular
 tracks or via teardrops.
