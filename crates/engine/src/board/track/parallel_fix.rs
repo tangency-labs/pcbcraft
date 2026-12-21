@@ -1382,8 +1382,9 @@ impl SideCursor {
             self.advance_run(gap_bands_len, runs_len);
             return;
         };
-        let RunPrepPhase::Ready { normals, normal_idx, shift, shift_prep, space_check, ready_jog, anchor_idx, growth_step, target_offset_len, .. } =
-            &mut active.phase
+        let RunPrepPhase::Ready {
+            normals, normal_idx, shift, shift_prep, space_check, ready_jog, anchor_idx, growth_step, target_offset_len, ..
+        } = &mut active.phase
         else {
             self.advance_run(gap_bands_len, runs_len);
             return;
@@ -2096,7 +2097,16 @@ impl Planner {
                         continue;
                     }
                     RunPrepPhase::Ready {
-                        other_indices, normals, normal_idx, shift, shift_prep, space_check, ready_jog, anchor_idx, target_offset_len, ..
+                        other_indices,
+                        normals,
+                        normal_idx,
+                        shift,
+                        shift_prep,
+                        space_check,
+                        ready_jog,
+                        anchor_idx,
+                        target_offset_len,
+                        ..
                     } => {
                         if let Some(ready) = ready_jog.take() {
                             remaining -= 1;

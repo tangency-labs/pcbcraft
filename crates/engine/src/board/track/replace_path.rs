@@ -81,7 +81,6 @@ fn resolve_run(tracks: &[Track], ids: &[Uuid]) -> Result<Run, CommandError> {
     Ok(Run { order, ends: (first, last), layer, width_nm })
 }
 
-
 /// Remove the addressed run from `tracks` and append the new path's segments, recording their
 /// fresh IDs in `added`. The path's first and last points must be the run's two free ends
 /// exactly, in either order. `layer` and `width_nm` default to the run's own; a run of mixed
