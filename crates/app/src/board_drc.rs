@@ -689,7 +689,7 @@ impl Drc {
     }
 
     /// Format the current report's verdict, incomplete indicator, filtered match count and overall
-    /// totals consistently for both the card toolbar and collapsed/filtered status-bar summaries.
+    /// totals consistently for both the card toolbar and closed-card status-bar summaries.
     fn report_summary(report: &Report) -> String {
         let overall = &report.overall;
         let status = if overall.passed { "Clean" } else { "Not passed" };
@@ -700,23 +700,70 @@ impl Drc {
         )
     }
 
+    /// Width-aware summary candidates for the collapsed DRC card strip, ordered from most detailed
+    /// to most compact so the card picks the richest single-line fit and wraps without elision.
+    fn report_summary_candidates(prefix: Option<&str>, report: &Report) -> Vec<String> {
+        let overall = &report.overall;
+        let status = if overall.passed { "Clean" } else { "Not passed" };
+        let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
+        let head = match prefix {
+            Some(prefix) => format!("{prefix} · {status}{incomplete}"),
+            None => format!("{status}{incomplete}"),
+        };
+        vec![
+            format!("{head} · {} matches · {} total · {} errors · {} warnings", report.total, overall.total, overall.errors, overall.warnings),
+            format!("{head} · {} matches · {} total", report.total, overall.total),
+            format!("{head} · {}/{} ({}E {}W)", report.total, overall.total, overall.errors, overall.warnings),
+            format!("{head} · {}/{}", report.total, overall.total),
+        ]
+    }
+
+    /// Dedicated collapsed-card summary candidates independent of the board status bar. Retains
+    /// the current verdict, incomplete indicator and match/overall counts across pending reruns,
+    /// cancellations and errors, and immediately drops stale counts when the board changes.
+    fn collapsed_summary_candidates(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> Vec<String> {
+        let current = self.result.as_ref().filter(|ran| ran.current(session, board));
+        let stale_for_board =
+            self.result.as_ref().is_some_and(|ran| Some(ran.source.target()) == board && !ran.source.is_current(session));
+        if self.waiting {
+            return match current {
+                Some(ran) => Self::report_summary_candidates(Some("Checking…"), &ran.report),
+                None => vec!["Checking…".into()],
+            };
+        }
+        if stale_for_board {
+            return vec![OUT_OF_DATE.into(), "This check is out of date".into()];
+        }
+        if let Some(notice) = &self.notice {
+            return match current {
+                Some(ran) => Self::report_summary_candidates(Some(notice), &ran.report),
+                None if notice == OUT_OF_DATE => vec![OUT_OF_DATE.into(), "This check is out of date".into()],
+                None => vec![notice.clone()],
+            };
+        }
+        match current {
+            Some(ran) => Self::report_summary_candidates(None, &ran.report),
+            None => Vec::new(),
+        }
+    }
+
     /// A status-bar summary: not run, clean or the finding count, with the number of waived
-    /// findings when there are any. When the card is collapsed or closed, any retained current
-    /// report for this board keeps its verdict, incomplete indicator, overall total and filtered
-    /// match count visible—including while a rerun is pending or showing a notice. While expanded,
-    /// the card toolbar owns that summary so the status bar does not duplicate it. A result that
-    /// is out of date or for another board is never shown as current.
+    /// findings when there are any. When the card is closed, any retained current report for this
+    /// board keeps its verdict, incomplete indicator, overall total and filtered match count
+    /// visible—including while a rerun is pending or showing a notice. While open (expanded or
+    /// collapsed), the DRC card owns that summary so the status bar does not duplicate it. A
+    /// result that is out of date or for another board is never shown as current.
     pub(super) fn status(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> String {
         let current = self.result.as_ref().filter(|ran| ran.current(session, board));
-        let card_hidden = self.collapsed || !self.open;
+        let card_closed = !self.open;
         if self.waiting {
-            return match current.filter(|_| card_hidden) {
+            return match current.filter(|_| card_closed) {
                 Some(ran) => format!("DRC checking… · {}", Self::report_summary(&ran.report)),
                 None => "DRC checking…".into(),
             };
         }
         if let Some(notice) = &self.notice {
-            return match current.filter(|_| card_hidden) {
+            return match current.filter(|_| card_closed) {
                 Some(ran) => format!("DRC: {notice} · {}", Self::report_summary(&ran.report)),
                 None => format!("DRC: {notice}"),
             };
@@ -732,7 +779,7 @@ impl Drc {
                     1 => format!("DRC 1 issue{waived}"),
                     total => format!("DRC {total} issues{waived}"),
                 };
-                if card_hidden {
+                if card_closed {
                     format!("{status} · {}", Self::report_summary(&ran.report))
                 } else if ran.report.filter.active() {
                     let overall = &ran.report.overall;
@@ -820,9 +867,20 @@ impl Drc {
         let short = area.height() < 300. && self.lower_strip(self.canvas).is_none();
         let mut panel = std::mem::take(&mut self.panel);
         let summary = self.result.as_ref().filter(|ran| ran.current(session, board)).map(|ran| Self::report_summary(&ran.report));
+        let collapsed_summary = self.collapsed.then(|| self.collapsed_summary_candidates(board, session)).unwrap_or_default();
         let id = ui.scope_id().with("board_drc");
-        let (rect, collapse, header_close) =
-            panel.show_responsive(ui, id, "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", summary, |ui| {
+        let (rect, collapse, header_close) = panel.show_responsive(
+            ui,
+            id,
+            "DRC",
+            self.canvas,
+            area,
+            self.collapsed,
+            344.,
+            "board_drc:collapse",
+            summary,
+            &collapsed_summary,
+            |ui| {
                 ui.horizontal(|ui| {
                     if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
                         cancel_deferred_frame |= self.cancel();
@@ -2298,23 +2356,34 @@ mod tests {
         let source = ran.source.clone();
         let other_board = BoardTarget { board: Uuid::from_u128(target.board.as_u128().wrapping_add(1)), ..target };
 
-        // 1. Settled collapsed state keeps verdict, incomplete indicator, matches and overall total.
+        // 1. Settled collapsed card keeps verdict, incomplete indicator, matches and overall total.
         drc.collapsed = true;
+        let settled = drc.collapsed_summary_candidates(Some(target), &session);
+        assert_eq!(settled.first().map(String::as_str), Some(expected_summary.as_str()));
+        assert!(settled.last().is_some_and(|s| s.starts_with("Not passed · incomplete · 0/")));
+        assert!(drc.collapsed_summary_candidates(Some(other_board), &session).is_empty());
+        assert!(drc.collapsed_summary_candidates(None, &session).is_empty());
+
+        // Closed card falls back to the status bar without duplicating an open card's summary.
+        drc.open = false;
         assert!(drc.status(Some(target), &session).ends_with(&expected_summary));
         assert_eq!(drc.status(Some(other_board), &session), "DRC not run");
         assert_eq!(drc.status(None, &session), "DRC not run");
+        drc.open = true;
 
         // 2. Pending unchanged rerun while collapsed keeps the retained current report visible.
         drc.run(&session, target).unwrap();
         drc.collapsed = true;
-        assert_eq!(drc.status(Some(target), &session), format!("DRC checking… · {expected_summary}"));
-        assert_eq!(drc.status(Some(other_board), &session), "DRC checking…");
+        let waiting = drc.collapsed_summary_candidates(Some(target), &session);
+        assert_eq!(waiting.first().map(String::as_str), Some(format!("Checking… · {expected_summary}").as_str()));
+        assert_eq!(drc.collapsed_summary_candidates(Some(other_board), &session), vec!["Checking…"]);
 
         // 3. Canceling the unchanged rerun and collapsing keeps the retained current report visible.
         drc.cancel();
         drc.collapsed = true;
-        assert_eq!(drc.status(Some(target), &session), format!("DRC: Check canceled · {expected_summary}"));
-        assert_eq!(drc.status(Some(other_board), &session), "DRC: Check canceled");
+        let canceled = drc.collapsed_summary_candidates(Some(target), &session);
+        assert_eq!(canceled.first().map(String::as_str), Some(format!("Check canceled · {expected_summary}").as_str()));
+        assert_eq!(drc.collapsed_summary_candidates(Some(other_board), &session), vec!["Check canceled"]);
 
         // 4. Worker error on an unchanged rerun while collapsed keeps the retained current report.
         drc.waiting = true;
@@ -2331,21 +2400,24 @@ mod tests {
             },
         );
         drc.collapsed = true;
-        assert_eq!(drc.status(Some(target), &session), format!("DRC: worker disconnected · {expected_summary}"));
-        assert_eq!(drc.status(Some(other_board), &session), "DRC: worker disconnected");
+        let errored = drc.collapsed_summary_candidates(Some(target), &session);
+        assert_eq!(errored.first().map(String::as_str), Some(format!("worker disconnected · {expected_summary}").as_str()));
+        assert_eq!(drc.collapsed_summary_candidates(Some(other_board), &session), vec!["worker disconnected"]);
 
         // 5. Editing the board immediately excludes the stale report before and after poll().
         let extra = [Point { x_nm: 0, y_nm: 2_000_000 }, Point { x_nm: 5_000_000, y_nm: 2_000_000 }];
         session
             .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":50_000,"points":extra,"expected_revision":session.revision()}))
             .unwrap();
-        assert_eq!(drc.status(Some(target), &session), "DRC: worker disconnected");
+        assert_eq!(drc.collapsed_summary_candidates(Some(target), &session), vec![OUT_OF_DATE, "This check is out of date"]);
+        assert_eq!(drc.collapsed_summary_candidates(Some(other_board), &session), vec!["worker disconnected"]);
         drc.waiting = true;
-        assert_eq!(drc.status(Some(target), &session), "DRC checking…");
+        assert_eq!(drc.collapsed_summary_candidates(Some(target), &session), vec!["Checking…"]);
         drc.waiting = false;
         drc.notice = None;
-        assert_eq!(drc.status(Some(target), &session), "DRC not run");
+        assert_eq!(drc.collapsed_summary_candidates(Some(target), &session), vec![OUT_OF_DATE, "This check is out of date"]);
         drc.poll(&session, Some(target));
+        assert_eq!(drc.collapsed_summary_candidates(Some(target), &session), vec![OUT_OF_DATE, "This check is out of date"]);
         assert_eq!(drc.status(Some(target), &session), format!("DRC: {OUT_OF_DATE}"));
     }
 }

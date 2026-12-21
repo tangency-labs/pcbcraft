@@ -96,6 +96,7 @@ pub struct Panel {
     explicit: bool,
     lower: bool,
     lower_height: Option<f32>,
+    collapsed_height: Option<f32>,
     drag: Option<Drag>,
     dropped: bool,
     column: bool,
@@ -114,6 +115,7 @@ impl Clone for Panel {
         Self {
             explicit: self.explicit,
             lower_height: self.lower_height,
+            collapsed_height: self.collapsed_height,
             wanted: self.wanted,
             full_height: self.full_height,
             ..Self::from_state(self.state)
@@ -424,7 +426,7 @@ impl Panel {
         width: f32,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, width, 0., CardKind::Contextual, |_| {}, add);
+        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, width, 0., CardKind::Contextual, &[], |_| {}, add);
         (rect, toggle)
     }
 
@@ -441,7 +443,7 @@ impl Panel {
         width: f32,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Dismissible, |_| {}, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Dismissible, &[], |_| {}, add)
     }
 
     /// Show a contextual card the user can resize. Floating, it keeps its own width and height
@@ -477,7 +479,7 @@ impl Panel {
         collapse_alias: Option<&str>,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable(collapse_alias), |_| {}, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable(collapse_alias), &[], |_| {}, add)
     }
 
     /// Reserve the whole lower strip before laying out competing columns.
@@ -491,7 +493,12 @@ impl Panel {
         if !lower {
             return None;
         }
-        Some(if collapsed { super::card_header_height() + 2. * FLOATING_GAP } else { self.lower_height.unwrap_or(320.).min(canvas.height() * 0.6) })
+        Some(if collapsed {
+            let header = super::card_header_height();
+            self.collapsed_height.unwrap_or(header).clamp(header, (canvas.height() * 0.4).max(header)) + 2. * FLOATING_GAP
+        } else {
+            self.lower_height.unwrap_or(320.).min(canvas.height() * 0.6)
+        })
     }
 
     /// A responsive inspector uses a bottom sash until the user chooses an anchor.
@@ -508,6 +515,7 @@ impl Panel {
         width: f32,
         alias: &str,
         summary: Option<String>,
+        collapsed_summary: &[String],
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
         let strip = self.lower_strip(canvas, width, collapsed);
@@ -525,6 +533,7 @@ impl Panel {
             width,
             0.0,
             CardKind::Resizable(Some(alias)),
+            collapsed_summary,
             |ui| {
                 if let Some(summary) = summary {
                     ui.label(summary);
@@ -556,6 +565,7 @@ impl Panel {
             card_width(canvas, false),
             0.0,
             CardKind::Browser(&format!("browser:{view}:collapse")),
+            &[],
             |_| {},
             add,
         )
@@ -603,7 +613,7 @@ impl Panel {
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, CardKind::Dismissible, toolbar, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, CardKind::Dismissible, &[], toolbar, add)
     }
 
     /// Use an exact, reserved dock slot for a workspace column. Floating remains opt-in
@@ -620,7 +630,7 @@ impl Panel {
         collapsed: bool,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, |_| {}, add);
+        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, &[], |_| {}, add);
         (rect, toggle)
     }
 
@@ -639,6 +649,7 @@ impl Panel {
         width: f32,
         toolbar_min_height: f32,
         kind: CardKind<'_>,
+        collapsed_summary: &[String],
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
@@ -704,12 +715,13 @@ impl Panel {
         } else {
             pos2(if self.state.position == Position::Left { area.left() + gap } else { area.right() - width - gap }, area.top() + gap)
         };
+        let header_height = if compact { margins.y + FLOATING_HEADER } else { super::card_header_height() };
         let visible_height = if resizable && floating && !collapsed {
             height
-        } else if compact {
-            margins.y + FLOATING_HEADER
+        } else if collapsed && let Some(collapsed_height) = self.collapsed_height {
+            collapsed_height.max(header_height)
         } else {
-            super::card_header_height()
+            header_height
         };
         let at = pos2(
             desired.x.clamp(bounds.left(), (bounds.right() - width).max(bounds.left())),
@@ -726,7 +738,9 @@ impl Panel {
             .constrain(false)
             .fade_in(false)
             .show(ui.ctx(), |ui| {
-                ui.set_max_height(height);
+                if !collapsed {
+                    ui.set_max_height(height);
+                }
                 let frame = frame.show(ui, |ui| {
                     ui.set_width(width - margins.x);
                     let fill = slot || (resizable && floating) || self.lower;
@@ -808,7 +822,15 @@ impl Panel {
                     });
                     // How much taller the body would need to be to show everything.
                     let mut hidden = None;
-                    if !collapsed && body_height > 0.0 {
+                    if collapsed && !collapsed_summary.is_empty() {
+                        let inner_width = (width - margins.x).max(1.0);
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let chosen = collapsed_summary
+                            .iter()
+                            .find(|text| ui.painter().layout_no_wrap((*text).clone(), font.clone(), t.text).size().x <= inner_width)
+                            .unwrap_or_else(|| collapsed_summary.last().expect("non-empty collapsed summary"));
+                        ui.add(egui::Label::new(chosen).wrap());
+                    } else if !collapsed && body_height > 0.0 {
                         ui.separator();
                         let scrolled = if body_height < toolbar_min_height {
                             egui::ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, !fill]).show(ui, |ui| {
@@ -832,11 +854,18 @@ impl Panel {
                 });
                 let (collapse, hidden) = frame.inner;
                 let sizing = ui.is_sizing_pass();
+                let shown = frame.response.rect.height();
+                if collapsed {
+                    let measured = (!collapsed_summary.is_empty()).then(|| shown.ceil());
+                    if !sizing && self.collapsed_height != measured {
+                        self.collapsed_height = measured;
+                        relayout(ui.ctx());
+                    }
+                }
                 // Docked cards report the slot height that would show their whole body, so a
                 // shared column can give spare room to the cards that need it. Cards that fill
                 // their slot take whatever the column offers.
                 if !floating && !slot {
-                    let shown = frame.response.rect.height();
                     let slot_wanted = |height: f32| Some((height + 2.0 * gap).ceil().max(super::panel_min_height(compact)));
                     let wanted = if collapsed {
                         slot_wanted(shown)
@@ -914,7 +943,7 @@ mod tests {
             for _ in 0..3 {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     PanelStyle::Compact.publish(ui.ctx());
-                    rect = panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", None, |_| {}).0;
+                    rect = panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", None, &[], |_| {}).0;
                 });
                 output.textures_delta.clear();
             }
@@ -948,7 +977,7 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 PanelStyle::Compact.publish(ui.ctx());
                 rect = panel
-                    .show_responsive(ui, Id::unique("responsive_drag"), "DRC", canvas, canvas, false, 344., "collapse", None, |ui| {
+                    .show_responsive(ui, Id::unique("responsive_drag"), "DRC", canvas, canvas, false, 344., "collapse", None, &[], |ui| {
                         ui.allocate_space(vec2(100., 240.));
                     })
                     .0;
@@ -1140,7 +1169,7 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 PanelStyle::Compact.publish(ui.ctx());
                 rect = panel
-                    .show_responsive(ui, Id::unique("lower_reset"), "DRC", canvas, canvas, false, 344., "collapse", None, |ui| {
+                    .show_responsive(ui, Id::unique("lower_reset"), "DRC", canvas, canvas, false, 344., "collapse", None, &[], |ui| {
                         ui.label("body");
                     })
                     .0;
@@ -1186,5 +1215,60 @@ mod tests {
         let (reset_rect, _) = step(&mut panel, Vec::new());
         assert_eq!(panel.lower_height, None);
         assert!((reset_rect.height() - 320.).abs() <= 1., "expected lower strip to return to default height: {reset_rect:?}");
+    }
+
+    #[test]
+    fn responsive_collapsed_summary_picks_width_aware_candidate_and_reserves_lower_strip_height() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let mut panel = Panel::new(Position::Right);
+        let candidates = vec![
+            "Not passed · incomplete · 0 matches · 15 total · 12 errors · 3 warnings".to_owned(),
+            "Not passed · incomplete · 0 matches · 15 total".to_owned(),
+            "Not passed · incomplete · 0/15".to_owned(),
+        ];
+        let draw = |panel: &mut Panel, width: f32, summary: &[String]| {
+            let canvas = Rect::from_min_size(pos2(0., 0.), vec2(width, 600.));
+            let mut rect = Rect::NOTHING;
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..egui::RawInput::default() }, |ui| {
+                    PanelStyle::Compact.publish(ui.ctx());
+                    rect = panel.show_responsive(ui, Id::unique("collapsed_summary"), "DRC", canvas, canvas, true, 344., "collapse", None, summary, |_| {}).0;
+                });
+                output.textures_delta.clear();
+                texts = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) => {
+                            let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                            (!text.galley.elided && clipped.clip_rect.contains_rect(bounds) && rect.contains_rect(bounds))
+                                .then(|| text.galley.text().to_owned())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
+            (rect, texts)
+        };
+
+        // Narrow lower strip fits compact candidate without elision and grows lower_strip height.
+        let (narrow_rect, narrow_texts) = draw(&mut panel, 280., &candidates);
+        let narrow_canvas = Rect::from_min_size(pos2(0., 0.), vec2(280., 600.));
+        assert!(panel.lower_strip(narrow_canvas, 344., true).unwrap() > super::super::card_header_height() + 2. * FLOATING_GAP);
+        assert!(narrow_texts.iter().any(|t| t == "Not passed · incomplete · 0/15"), "expected compact candidate: {narrow_texts:?}");
+        assert!(narrow_rect.height() > super::super::card_header_height(), "{narrow_rect:?}");
+
+        // Wide lower strip picks the full candidate without elision.
+        let (_, wide_texts) = draw(&mut panel, 620., &candidates);
+        assert!(
+            wide_texts.iter().any(|t| t == "Not passed · incomplete · 0 matches · 15 total · 12 errors · 3 warnings"),
+            "expected full candidate: {wide_texts:?}"
+        );
+
+        // Clearing the collapsed summary resets collapsed_height back to header-only height.
+        let _ = draw(&mut panel, 280., &[]);
+        assert_eq!(panel.collapsed_height, None);
     }
 }

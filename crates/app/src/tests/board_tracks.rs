@@ -3813,9 +3813,25 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// Painted non-elided text shapes that lie completely inside `bounds` and their own clip rect.
+fn painted_visible_texts(h: &Harness<'_, PcbApp>, bounds: egui::Rect) -> Vec<String> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                let label = egui::Rect::from_min_size(text.pos, text.galley.size());
+                (!text.galley.elided && shape.clip_rect.contains_rect(label) && bounds.contains_rect(label))
+                    .then(|| text.galley.text().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// On a failing, incomplete board with a zero-match filter, canceling an unchanged rerun and
 /// collapsing DRC keeps the retained verdict, incomplete indicator, overall totals and zero
-/// matches visible in the status bar; editing the board drops the stale summary.
+/// matches visibly painted inside the collapsed DRC card; editing the board drops stale counts.
 #[test]
 fn drc_collapsed_zero_match_cancel_and_edit_keep_truthful_status() {
     use egui::accesskit::Role;
@@ -3843,10 +3859,9 @@ fn drc_collapsed_zero_match_cancel_and_edit_keep_truthful_status() {
     assert_eq!(report.total, 0);
     assert!(!report.overall.passed);
     assert!(report.overall.warnings > 0);
-    let expected_summary = format!(
-        "Not passed · incomplete · 0 matches · {} total · {} errors · {} warnings",
-        report.overall.total, report.overall.errors, report.overall.warnings
-    );
+    let total = report.overall.total;
+    let count_marker = format!("0/{total}");
+    let full_marker = format!("0 matches · {total} total");
 
     let target = h.state().views.active.board.target.expect("expected active board target");
     {
@@ -3856,21 +3871,123 @@ fn drc_collapsed_zero_match_cancel_and_edit_keep_truthful_status() {
     }
     h.run();
     click(&mut h, "Collapse DRC");
+    let card = h.state().views.active.board.drc.rect;
+    let painted = painted_visible_texts(&h, card);
     assert!(
-        h.query_by_label_contains(&format!("DRC: Check canceled · {expected_summary}")).is_some(),
-        "collapsed status bar must keep retained verdict, incomplete indicator, overall totals and zero matches after cancel"
+        painted.iter().any(|text| text.contains("Check canceled · Not passed · incomplete")
+            && (text.contains(&full_marker) || text.contains(&count_marker))),
+        "collapsed DRC card must paint retained verdict, incomplete indicator, matches and total after cancel: {painted:?}"
     );
 
-    // Editing the board invalidates the retained report so stale counts disappear from status.
+    // Editing the board invalidates the retained report so stale counts disappear immediately.
     let revision = h.state().session.revision();
     let extra = [Point { x_nm: 4_000_000, y_nm: -2_000_000 }, Point { x_nm: 4_000_000, y_nm: 2_000_000 }];
     h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":extra,"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     h.run();
-    assert!(h.query_by_label_contains(&expected_summary).is_none());
+    let card = h.state().views.active.board.drc.rect;
+    let painted = painted_visible_texts(&h, card);
+    assert!(
+        painted.iter().all(|text| !text.contains("Not passed") && !text.contains(&full_marker) && !text.contains(&count_marker)),
+        "stale counts must disappear immediately after edit: {painted:?}"
+    );
+    assert!(
+        painted.iter().any(|text| text.contains("This check is out of date")),
+        "collapsed DRC card must show stale indication after edit: {painted:?}"
+    );
+}
+
+/// On a narrow window with a failing, incomplete board filtered to zero matches, the collapsed
+/// DRC strip keeps non-elided painted verdict, incomplete indication and match/overall counts
+/// visible even while a competing paste prompt or app error occupies the status bar, and drops
+/// stale counts as soon as the board changes.
+#[test]
+fn drc_collapsed_narrow_zero_match_stays_painted_with_paste_prompt_and_app_error() {
+    use egui::accesskit::Role;
+    let mut h = routable_named("resistor-0402", 10_160_000, &["1", "2"], 2, Some("N1"));
+    let layer = layer_named(&h, "Top");
+    for x_nm in [0, 10_160_000] {
+        let revision = h.state().session.revision();
+        let points = [-2_000_000, 2_000_000].map(|y_nm| Point { x_nm, y_nm });
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
     h.run();
-    assert!(h.query_by_label_contains(&expected_summary).is_none());
-    assert!(h.query_by_label_contains("This check is out of date").is_some());
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("missing");
+    h.run();
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+
+    let report = h.state().views.active.board.drc.report().expect("expected zero-match report");
+    assert_eq!(report.total, 0);
+    assert!(!report.overall.passed);
+    assert!(report.overall.warnings > 0);
+    let total = report.overall.total;
+    let full_marker = format!("0 matches · {total} total");
+    let compact_marker = format!("0/{total}");
+
+    // Narrow the window into lower-strip mode and collapse DRC.
+    h.set_size(egui::vec2(520., 600.));
+    h.run();
+    click(&mut h, "Collapse DRC");
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some(), "expected narrow lower strip: {canvas:?}");
+
+    let assert_collapsed_summary_painted = |h: &Harness<'_, PcbApp>, context: &str| {
+        let card = h.state().views.active.board.drc.rect;
+        let painted = painted_visible_texts(h, card);
+        assert!(
+            painted.iter().any(|text| text.contains("Not passed · incomplete")
+                && (text.contains(&full_marker) || text.contains(&compact_marker))),
+            "{context}: expected non-elided painted collapsed DRC summary inside {card:?}, got {painted:?}"
+        );
+    };
+
+    assert_collapsed_summary_painted(&h, "collapsed narrow lower strip");
+
+    // 1. Arm a board paste prompt so the status bar shows the paste prompt instead of DRC status.
+    let track_id = tracks(&h)[0].id;
+    h.state_mut().views.active.board.tracks.selected.insert(track_id);
+    h.state_mut().duplicate_board_clipboard();
+    h.run();
+    assert!(h.state().views.active.board.clipboard.active(), "paste preview must be active");
+    assert!(
+        h.query_by_label_contains("Paste · Click to place").is_some(),
+        "board paste prompt must remain preserved in the status bar"
+    );
+    assert_collapsed_summary_painted(&h, "with active board paste prompt");
+
+    // 2. Show a competing app error in the status bar while DRC stays collapsed.
+    h.state_mut().message = Some("Competing board error".into());
+    h.run();
+    assert!(h.query_by_label_contains("Competing board error").is_some(), "app error must remain visible in the status bar");
+    assert_collapsed_summary_painted(&h, "with competing app error");
+
+    // 3. Cancel paste, clear the error, and edit the board: stale counts disappear immediately.
+    h.state_mut().message = None;
+    h.key_press(Key::Escape);
+    h.run();
+    let revision = h.state().session.revision();
+    let extra = [Point { x_nm: 4_000_000, y_nm: -2_000_000 }, Point { x_nm: 4_000_000, y_nm: 2_000_000 }];
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":extra,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let card = h.state().views.active.board.drc.rect;
+    let painted = painted_visible_texts(&h, card);
+    assert!(
+        painted.iter().all(|text| !text.contains("Not passed") && !text.contains(&full_marker) && !text.contains(&compact_marker)),
+        "stale counts must not remain painted after board edit: {painted:?}"
+    );
+    assert!(
+        painted.iter().any(|text| text.contains("This check is out of date")),
+        "stale indication must be painted inside collapsed DRC card: {painted:?}"
+    );
 }
 
 /// The model point at each placed footprint's origin, by footprint ID.
