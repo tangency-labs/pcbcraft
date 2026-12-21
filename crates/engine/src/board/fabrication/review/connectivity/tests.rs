@@ -1,6 +1,6 @@
 //! Package-level connectivity cases built directly from plotted marks, without a board: how pad
 //! names, polygon pads, profile marks and holes in a large plane decide contact.
-use super::extract::{Island, extract, loops_meet, touches};
+use super::extract::{Island, WORK_BUDGET, extract, extract_within, loops_meet, touches};
 use super::{Expected, GapKind, Group, NetRef, PadRef, Verdict, compare};
 use crate::board::fabrication::review::{Layer, LayerRole, Mark, Package, PadMarks};
 use crate::schematic::Point;
@@ -250,6 +250,28 @@ fn a_plane_tiled_past_one_unions_budget_joins_its_pads() {
     marks.push(square(at(5 * MM + 59 * MM / 2, 5 * MM + 39 * MM / 2), MM / 5));
     let pads = vec![pad("R1", "1", tiles..tiles + 1), pad("R2", "1", tiles + 1..tiles + 2)];
     let found = extract(&package(vec![profile(40 * MM), layer(LayerRole::TopCopper, Some(1), marks, pads)])).unwrap();
+    let report = compare(&expected(&[("N", &[("R1", "1"), ("R2", "1")])]), &found);
+    assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
+}
+
+/// The read-back of a whole package is bounded (#1885): a package needing more work than the
+/// budget gives an `unsupported_geometry` gap, which makes the verdict incomplete, while the same
+/// package within the budget is evaluated as before. A tiny budget stands in for a huge package.
+#[test]
+fn a_package_past_the_work_budget_is_unsupported_geometry() {
+    let marks = vec![
+        square(at(4 * MM, 10 * MM), MM),
+        square(at(16 * MM, 10 * MM), MM),
+        Mark::Stroke { ends: [at(4 * MM, 10 * MM), at(16 * MM, 10 * MM)], diameter_nm: 200_000 },
+    ];
+    let pads = vec![pad("R1", "1", 0..1), pad("R2", "1", 1..2)];
+    let package = package(vec![profile(20 * MM), layer(LayerRole::TopCopper, Some(1), marks, pads)]);
+
+    let gap = extract_within(&package, 2).unwrap_err();
+    assert_eq!(gap.kind, GapKind::UnsupportedGeometry, "{gap:?}");
+    assert!(gap.message.contains("more work than the check allows"), "{}", gap.message);
+
+    let found = extract_within(&package, WORK_BUDGET).unwrap();
     let report = compare(&expected(&[("N", &[("R1", "1"), ("R2", "1")])]), &found);
     assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
 }

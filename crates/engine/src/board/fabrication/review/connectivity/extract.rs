@@ -3,8 +3,11 @@
 //!
 //! Each copper layer is the union of its plotted marks, less the non-plated openings drilled or
 //! routed through it, clipped to the board the profile encloses. Marks are united in groups whose
-//! boxes meet, so the geometry kernel's size limit applies to one connected area of copper, not
-//! to the whole layer. Its separate islands are the nodes; a plated hole joins every island its
+//! boxes meet, so the geometry kernel's size limit applies to one such group rather than to the
+//! whole layer. A group can hold copper that does not touch, such as long parallel diagonal
+//! tracks whose boxes overlap, and is then limited as a whole. Pads and holes are tested only
+//! against islands whose boxes meet theirs, and the work of the whole read-back is bounded by
+//! [`WORK_BUDGET`]. Its separate islands are the nodes; a plated hole joins every island its
 //! barrel meets, on every layer. A pad named by a `.P` attribute lies on every island its marks
 //! meet; it does not join them, so two pieces of one pad, or two pads with one name, are
 //! connected only through copper or holes. A pad or hole that only touches an island at its
@@ -12,13 +15,63 @@
 
 use super::super::{LayerRole, Mark, Package, gerber::trapezoids};
 use super::{Gap, GapKind, PadKey, contact::Outline};
-use crate::board::layer_copper::touching_groups;
+use crate::board::{clearance::index::Tree, layer_copper::touching_groups};
 use crate::schematic::Point;
-use pcbcraft_geometry::planar::{Operation, Regions};
+use pcbcraft_geometry::{
+    GeometryError,
+    planar::{Operation, Regions},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Profile marks allowed while the board region is built from its closed loops.
 const PROFILE_BUDGET: usize = 1_000_000;
+
+/// Work units one package's copper read-back may spend before it stops with an
+/// `unsupported_geometry` gap, which makes the verdict incomplete. The check cannot be
+/// interrupted once it runs, so this bounds it for the desktop worker and for MCP alike.
+///
+/// A unit is one mark entering one geometry-kernel union attempt (a union refused for its size
+/// and retried in halves charges its marks again at each level), one island built, one search of
+/// a layer's island index for a pad or hole mark, or one exact contact test between a mark and
+/// an island whose boxes meet. The reader admits at most `MAX_MARKS` (1,000,000) marks per
+/// package. A pour at that limit, read back as four-edge trapezoids, splits about nine times
+/// under the kernel's 8,192-edge union limit, so its unions cost about ten units per mark; the
+/// remaining six million units still allow several contact tests for every pad and hole. The
+/// shipped examples and the large engine tests spend a few thousand to a few tens of thousands
+/// of units.
+pub(super) const WORK_BUDGET: usize = 16 * super::super::MAX_MARKS;
+
+/// The work an extraction may still do; see [`WORK_BUDGET`].
+struct Work(usize);
+
+/// The work budget ran out before the read-back finished.
+struct OverBudget;
+
+impl Work {
+    /// Spend `cost` units. Fails, leaving the remainder unchanged, when fewer are left.
+    fn charge(&mut self, cost: usize) -> Result<(), OverBudget> {
+        self.0 = self.0.checked_sub(cost).ok_or(OverBudget)?;
+        Ok(())
+    }
+}
+
+/// Why a union of copper marks stopped short of a result.
+enum Failure {
+    Geometry(GeometryError),
+    OverBudget,
+}
+
+impl From<GeometryError> for Failure {
+    fn from(error: GeometryError) -> Self {
+        Self::Geometry(error)
+    }
+}
+
+impl From<OverBudget> for Failure {
+    fn from(_: OverBudget) -> Self {
+        Self::OverBudget
+    }
+}
 
 /// The connectivity the package's files describe.
 #[derive(Debug)]
@@ -94,11 +147,30 @@ impl Island {
 /// Extract the connected copper groups of every named pad. The caller has already checked that
 /// the required files are present. Returns a gap of kind `unsupported_geometry` when the profile
 /// is not a set of simple closed loops, two plots claim one copper layer, or the geometry
-/// kernel refuses a shape or an operation, such as one connected area of copper whose outline is
-/// too large for it. A named pad whose marks meet no island on any layer has an empty group list.
+/// kernel refuses a shape or an operation, such as a group of copper marks whose boxes meet and
+/// whose outline is too large for it, or the read-back needs more than [`WORK_BUDGET`]. A named
+/// pad whose marks meet no island on any layer has an empty group list.
 pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
+    extract_within(package, WORK_BUDGET)
+}
+
+/// [`extract`] with `budget` work units in place of [`WORK_BUDGET`]. Islands are indexed by
+/// their boxes, so a pad or hole mark is tested only against islands whose boxes meet its own.
+/// When the work runs out, returns an `unsupported_geometry` gap saying so; within the budget the
+/// result does not depend on it.
+pub(super) fn extract_within(package: &Package, budget: usize) -> Result<Extracted, Gap> {
     let unsupported = |message: String| Gap { kind: GapKind::UnsupportedGeometry, message };
-    let geometry = |error: pcbcraft_geometry::GeometryError| unsupported(format!("The copper geometry could not be evaluated: {error}"));
+    let geometry = |error: GeometryError| unsupported(format!("The copper geometry could not be evaluated: {error}"));
+    let over = |_: OverBudget| {
+        unsupported(format!(
+            "The copper needs more work than the check allows ({budget} units of marks united, islands built and contacts tested), so its connectivity was not evaluated."
+        ))
+    };
+    let failed = |failure: Failure| match failure {
+        Failure::Geometry(error) => geometry(error),
+        Failure::OverBudget => over(OverBudget),
+    };
+    let mut work = Work(budget);
     let board = board_region(package)?;
     let mut cuts = Vec::new();
     let mut non_plated_holes = 0;
@@ -130,7 +202,7 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
         for group in touching_groups(&bounds) {
             let mut members: Vec<_> = group.iter().map(|&index| pieces[index]).collect();
             let envelope = envelope(&members);
-            let mut material = united(&mut members).map_err(geometry)?;
+            let mut material = united(&mut members, &mut work).map_err(failed)?;
             if let Some(cut) = &cut
                 && !material.is_empty()
                 && cut.may_intersect_box(envelope).map_err(geometry)?
@@ -141,10 +213,12 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
                 material = material.boolean(&board, Operation::Intersection).map_err(geometry)?;
             }
             for material in material.islands() {
+                work.charge(1).map_err(over)?;
                 let node = groups.node();
                 islands.extend(Island::new(node, material).map_err(geometry)?);
             }
         }
+        let index = Tree::new(islands.iter().map(|island| island.bounds).collect());
         // A pad lies on each island its marks meet, without joining them. A layer where its
         // marks meet none, because clipping or a non-plated opening removed them, adds no copper;
         // a pad with no copper left on any layer keeps no group and is reported missing.
@@ -153,9 +227,11 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
                 continue;
             }
             let mut met = Vec::new();
-            for index in pad.marks.clone() {
-                let (Some(mark), Some(Some(shape))) = (layer.marks.get(index), shapes.get(index)) else { continue };
-                for island in &islands {
+            for at in pad.marks.clone() {
+                let (Some(mark), Some(Some(shape))) = (layer.marks.get(at), shapes.get(at)) else { continue };
+                let candidates = index.candidates(mark_box(mark), 0.);
+                work.charge(candidates.len().saturating_add(1)).map_err(over)?;
+                for island in candidates.into_iter().filter_map(|candidate| islands.get(candidate)) {
                     if touches(island, mark, shape).map_err(geometry)? {
                         met.push(island.node);
                     }
@@ -163,7 +239,7 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
             }
             pads.entry((pad.reference.clone(), pad.pin.clone())).or_default().extend(met);
         }
-        layers.push((layer.copper, islands));
+        layers.push((layer.copper, islands, index));
     }
 
     let mut plated_holes = 0;
@@ -175,9 +251,13 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
             // A blind or buried via joins only the copper layers its file names.
             let reached =
                 |copper: &Option<u8>| layer.drilled.is_none_or(|[first, last]| copper.is_some_and(|number| (first..=last).contains(&number)));
-            for island in layers.iter().filter(|(copper, _)| reached(copper)).flat_map(|(_, islands)| islands) {
-                if touches(island, mark, &hole).map_err(geometry)? {
-                    groups.join(node, island.node);
+            for (_, islands, index) in layers.iter().filter(|(copper, ..)| reached(copper)) {
+                let candidates = index.candidates(mark_box(mark), 0.);
+                work.charge(candidates.len().saturating_add(1)).map_err(over)?;
+                for island in candidates.into_iter().filter_map(|candidate| islands.get(candidate)) {
+                    if touches(island, mark, &hole).map_err(geometry)? {
+                        groups.join(node, island.node);
+                    }
                 }
             }
         }
@@ -200,32 +280,34 @@ pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
 /// envelope, each half is united the same way, and the halves are joined (see [`join`]). If the
 /// kernel cannot join the halves for any reason but size, the batch is split once more across
 /// the other side, which puts the seam between the halves elsewhere. A result too large for the
-/// kernel, and any other refusal, is returned as the error. Reorders `parts`.
-fn united(parts: &mut [(&Regions, [f64; 4])]) -> pcbcraft_geometry::Result<Regions> {
+/// kernel, and any other refusal, is returned as the error. Each attempt charges its parts to
+/// `work`, and running out stops with [`Failure::OverBudget`]. Reorders `parts`.
+fn united(parts: &mut [(&Regions, [f64; 4])], work: &mut Work) -> Result<Regions, Failure> {
+    work.charge(parts.len())?;
     if let [(only, _)] = parts {
         return Ok((*only).clone());
     }
     let inputs: Vec<Regions> = parts.iter().map(|(shape, _)| (*shape).clone()).collect();
     match Regions::union_all(&inputs) {
         Err(error) if error.is_size_limit() && parts.len() > 1 => {}
-        result => return result,
+        result => return Ok(result?),
     }
     let envelope = envelope(parts);
     let longer = usize::from(envelope[3] - envelope[1] > envelope[2] - envelope[0]);
-    match halves(parts, longer)? {
-        Err(error) if !error.is_size_limit() => halves(parts, 1 - longer)?,
-        joined => joined,
+    match halves(parts, longer, work)? {
+        Err(error) if !error.is_size_limit() => Ok(halves(parts, 1 - longer, work)??),
+        joined => Ok(joined?),
     }
 }
 
 /// Split `parts` at the median centre along `axis` (0 for x, 1 for y) and unite each half with
-/// [`united`]. The outer error is a half that could not be united; the inner result is the
-/// [`join`] of the two halves.
-fn halves(parts: &mut [(&Regions, [f64; 4])], axis: usize) -> pcbcraft_geometry::Result<pcbcraft_geometry::Result<Regions>> {
+/// [`united`], charging `work`. The outer error is a half that could not be united or the work
+/// running out; the inner result is the [`join`] of the two halves.
+fn halves(parts: &mut [(&Regions, [f64; 4])], axis: usize, work: &mut Work) -> Result<pcbcraft_geometry::Result<Regions>, Failure> {
     let middle = parts.len() / 2;
     parts.select_nth_unstable_by(middle, |(_, a), (_, b)| (a[axis] + a[axis + 2]).total_cmp(&(b[axis] + b[axis + 2])));
     let (low, high) = parts.split_at_mut(middle);
-    let pair = [united(low)?, united(high)?];
+    let pair = [united(low, work)?, united(high, work)?];
     Ok(join(&pair))
 }
 
@@ -246,6 +328,12 @@ fn envelope(parts: &[(&Regions, [f64; 4])]) -> [f64; 4] {
     })
 }
 
+/// The envelope of `mark` in board nanometres, `[min_x, min_y, max_x, max_y]`.
+fn mark_box(mark: &Mark) -> [f64; 4] {
+    let [low, high] = mark.bounds();
+    [low.x_nm as f64, low.y_nm as f64, high.x_nm as f64, high.y_nm as f64]
+}
+
 /// Whether `shape`, the material of `mark`, shares area with `island`. A shared boundary alone
 /// is not contact.
 ///
@@ -256,7 +344,7 @@ fn envelope(parts: &[(&Regions, [f64; 4])]) -> [f64; 4] {
 /// the island proves contact; otherwise the exact intersection decides.
 pub(super) fn touches(island: &Island, mark: &Mark, shape: &Regions) -> pcbcraft_geometry::Result<bool> {
     let [low, high] = mark.bounds();
-    let envelope = [low.x_nm as f64, low.y_nm as f64, high.x_nm as f64, high.y_nm as f64];
+    let envelope = mark_box(mark);
     if envelope[0] > island.bounds[2] || envelope[2] < island.bounds[0] || envelope[1] > island.bounds[3] || envelope[3] < island.bounds[1] {
         return Ok(false);
     }
