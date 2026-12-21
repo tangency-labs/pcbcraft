@@ -792,14 +792,8 @@ impl RoutedImpedanceJob {
                         return true;
                     }
                 };
-                let coupling = nearest_other_net_gap(
-                    &geometry,
-                    membership,
-                    group.layer,
-                    &group.item_indices,
-                    self.search_nm,
-                    &mut remaining_coupling_budget,
-                );
+                let coupling =
+                    nearest_other_net_gap(&geometry, membership, group.layer, &group.item_indices, self.search_nm, &mut remaining_coupling_budget);
 
                 let track_count = group.tracks.len();
                 let arc_count = group.arcs.len();
@@ -853,8 +847,8 @@ impl RoutedImpedanceJob {
                     .saturating_add(1)
                     .saturating_add(not_solved_entry.as_ref().map_or(0, |(_, text)| json_bytes(text).saturating_add(1).saturating_mul(2)));
 
-                // Always emit at least one group per page so paging guarantees forward progress;
-                // each single group is strictly bounded by MAX_GROUP_SEGMENT_IDS well below 12 MiB.
+                // Always emit at least one group per page so paging makes progress. A group's ID
+                // lists are capped; the live transport still refuses any reply over its own limit.
                 if !group_rows.is_empty() && used_bytes.saturating_add(entry_bytes) > self.reply_budget {
                     let report = self.finalize_report(
                         view,
