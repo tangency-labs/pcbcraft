@@ -902,14 +902,25 @@ fn escape_pads_respects_capacity_in_preview_and_apply() {
 
 const MM: i64 = 1_000_000;
 
-/// Add a via between two copper layers, by index in stack order, with no net.
+/// Add a via between two copper layers, by index in stack order, leaving the net to the command.
 fn span_via(s: &mut Session, at: Point, [start, end]: [usize; 2], diameter_nm: i64, drill_nm: i64) {
     let layers = copper(s);
     run(s, crate::ADD_VIA, json!({"at":at,"span":{"start":layers[start],"end":layers[end]},"via_diameter_nm":diameter_nm,"via_drill_nm":drill_nm}));
 }
 
-/// Fan-out works on a board with blind and buried vias. A buried via on the inner layers where
-/// the new through via would go moves that via aside, and the result has no clearance findings.
+/// Like [`span_via`], on the named net, for a via inside pours of several nets.
+fn span_via_on(s: &mut Session, net: &str, at: Point, [start, end]: [usize; 2], diameter_nm: i64, drill_nm: i64) {
+    let layers = copper(s);
+    let target = net_target(s, net);
+    run(
+        s,
+        crate::ADD_VIA,
+        json!({"at":at,"span":{"start":layers[start],"end":layers[end]},"target":target,"via_diameter_nm":diameter_nm,"via_drill_nm":drill_nm}),
+    );
+}
+
+/// Fan-out works on a board with blind and buried vias. A buried 3V3 via on the inner layers
+/// where the new GND through via would go moves that via aside, and the result has no clearance findings.
 #[test]
 fn fanout_moves_its_via_clear_of_a_buried_via() {
     let (mut s, footprints) = decoupling_board();
@@ -918,7 +929,7 @@ fn fanout_moves_its_via_clear_of_a_buried_via() {
     let plain = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
     let spot: Point = serde_json::from_value(plain["fanout"]["fanned"][0]["via"]["at"].clone()).unwrap();
     span_via(&mut s, Point { x_nm: -6 * MM, y_nm: 6 * MM }, [0, 1], 500_000, 200_000);
-    span_via(&mut s, spot, [1, 2], 500_000, 200_000);
+    span_via_on(&mut s, "3V3", spot, [1, 2], 500_000, 200_000);
     let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right"}));
     let report = &reply["fanout"];
     assert_eq!((report["applied"].clone(), report["refused"].clone()), (json!(true), json!([])), "{reply}");
