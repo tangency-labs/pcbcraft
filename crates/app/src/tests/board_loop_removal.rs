@@ -2277,3 +2277,186 @@ fn free_drag_reports_skipped_cleanup_only_when_requested_and_preserves_copper() 
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "{label}: undo must restore board");
     }
 }
+
+/// Post-placement cleanup (`Alt+L`) remains available when a drawing tool is merely armed,
+/// but yields once a drawing or zone edit has uncommitted points or captured revision authority
+/// so cleanup cannot advance the revision and cancel the unfinished edit.
+#[test]
+fn post_placement_shortcut_blocks_unfinished_drawing_and_zone_edits() {
+    use crate::board_drawing::Tool;
+
+    let place_uncleaned_loop = |h: &mut Harness<'_, PcbApp>, a1: Point, a2: Point| {
+        let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
+        let pt_b = p(a2.x_nm - 2_540_000, -5_080_000);
+        h.key_press(Key::X);
+        h.run();
+        click_route(h, pt_a);
+        click_route(h, p(pt_a.x_nm, -8_890_000));
+        click_route(h, p(pt_b.x_nm, -8_890_000));
+        click_route(h, pt_b);
+        assert!(h.state().views.active.board.tracks.last_route.is_some());
+    };
+
+    // 1. Merely arming Lines allows Alt+L cleanup and preserves the armed tool.
+    {
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        h.state_mut().preferences.routing.auto_remove_loops = false;
+        h.state_mut().preferences.routing.post_placement_loop_removal = true;
+        place_uncleaned_loop(&mut h, a1, a2);
+
+        let layer = h.state().views.active.board.active_layer.clone();
+        h.state_mut().views.active.board.tracks.cancel();
+        h.state_mut().views.active.board.drawing.start(Tool::Lines, layer);
+        h.run();
+        assert_eq!(h.state().views.active.board.drawing.tool, Some(Tool::Lines));
+        assert!(!h.state().views.active.board.drawing.has_pending_edit());
+
+        let rev_before = h.state().session.revision();
+        h.key_press_modifiers(Modifiers::ALT, Key::L);
+        h.run_steps(40);
+        assert_eq!(h.state().session.revision(), rev_before + 1, "merely armed Lines must allow Alt+L cleanup");
+        assert_eq!(h.state().views.active.board.drawing.tool, Some(Tool::Lines), "armed Lines tool must survive cleanup");
+    }
+
+    // 2. Starting Lines and clicking a point blocks Alt+L and preserves the unfinished drawing draft.
+    {
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        h.state_mut().preferences.routing.auto_remove_loops = false;
+        h.state_mut().preferences.routing.post_placement_loop_removal = true;
+        place_uncleaned_loop(&mut h, a1, a2);
+
+        let layer = h.state().views.active.board.active_layer.clone();
+        h.state_mut().views.active.board.tracks.cancel();
+        h.state_mut().views.active.board.drawing.start(Tool::Lines, layer);
+        h.run();
+        click_canvas_at(&mut h, at(&h, p(0, 5_080_000)));
+        h.run();
+        assert!(h.state().views.active.board.drawing.has_pending_edit());
+
+        let rev_before = h.state().session.revision();
+        h.key_press_modifiers(Modifiers::ALT, Key::L);
+        h.run_steps(40);
+        assert_eq!(h.state().session.revision(), rev_before, "unfinished drawing draft must block Alt+L");
+        assert!(h.state().loop_notice.is_none());
+        assert!(h.state().views.active.board.drawing.has_pending_edit(), "drawing draft must remain intact");
+        assert!(h.state().views.active.board.tracks.last_route.is_some());
+    }
+
+    // 3. Starting a zone via the real New Zone dialog and placing a point blocks Alt+L and
+    // preserves the unfinished zone draft; clearing the unfinished draft and captured source
+    // allows Alt+L cleanup.
+    {
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        h.state_mut().preferences.routing.auto_remove_loops = false;
+        h.state_mut().preferences.routing.post_placement_loop_removal = true;
+        place_uncleaned_loop(&mut h, a1, a2);
+
+        h.state_mut().begin_zone();
+        h.run();
+        h.get_by_role_and_label(egui::Role::Button, "Draw").click();
+        h.run();
+        assert!(h.state().views.active.board.zones.has_pending_edit());
+
+        // Captured zone authority before the first point blocks Alt+L so revision advance cannot cancel it.
+        let rev_before = h.state().session.revision();
+        h.key_press_modifiers(Modifiers::ALT, Key::L);
+        h.run_steps(40);
+        assert_eq!(h.state().session.revision(), rev_before, "captured zone authority must block Alt+L");
+        assert!(h.state().loop_notice.is_none());
+        assert!(h.state().views.active.board.zones.has_pending_edit());
+
+        // Placing a zone draft vertex also blocks Alt+L and keeps the draft intact.
+        click_canvas_at(&mut h, at(&h, p(0, 5_080_000)));
+        h.run();
+        h.key_press_modifiers(Modifiers::ALT, Key::L);
+        h.run_steps(40);
+        assert_eq!(h.state().session.revision(), rev_before, "unfinished zone draft must block Alt+L");
+        assert!(h.state().loop_notice.is_none());
+        assert!(h.state().views.active.board.zones.has_pending_edit(), "zone draft must remain intact");
+
+        // Escape cancels the draft, and clearing captured zone authority allows Alt+L cleanup.
+        h.key_press(Key::Escape);
+        h.run();
+        h.state_mut().views.active.board.zones.zone_source = None;
+        h.run();
+        assert!(!h.state().views.active.board.zones.has_pending_edit());
+        h.key_press_modifiers(Modifiers::ALT, Key::L);
+        h.run_steps(40);
+        assert_eq!(h.state().session.revision(), rev_before + 1, "merely armed zone tool without pending source must allow Alt+L");
+    }
+}
+
+/// When all three global loop-removal triggers are off, a per-net `RemoveLoops` override keeps
+/// `Remove loops with vias` enabled and editable across Preferences, Router Settings, the active
+/// route context menu, and the track-shaping context menu; an `AllowLoops` override disables it.
+#[test]
+fn per_net_remove_loops_keeps_via_policy_editable_when_global_triggers_off() {
+    use egui_kittest::kittest::NodeT;
+
+    let TwoNetBoard { mut h, a: (a1, a2), nets: (net_a, _), .. } = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    let board_target = h.state().views.active.board.target.unwrap();
+
+    h.state_mut().preferences.routing.auto_remove_loops = false;
+    h.state_mut().preferences.routing.modifier_loop_removal = false;
+    h.state_mut().preferences.routing.post_placement_loop_removal = false;
+    h.state_mut().preferences.routing.remove_loops_with_vias = true;
+    h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::RemoveLoops).unwrap();
+
+    // 1. Preferences → PCB Editor keeps Remove loops with vias enabled and editable.
+    let prefs_copy = h.state().preferences.clone();
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_pcb_editor(prefs_copy));
+    h.run();
+    let pref_vias = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+    pref_vias.scroll_to_me();
+    assert!(!pref_vias.accesskit_node().is_disabled(), "Preferences must enable via toggle for per-net RemoveLoops");
+    pref_vias.click();
+    h.run();
+    assert!(!h.state().preferences.routing.remove_loops_with_vias);
+    h.state_mut().dialog = crate::Dialog::None;
+    h.run();
+
+    // 2. Router Settings panel keeps Remove loops with vias enabled and editable.
+    h.state_mut().views.active.board.router_settings_open = true;
+    h.run();
+    let router_vias = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+    assert!(!router_vias.accesskit_node().is_disabled(), "Router Settings must enable via toggle for per-net RemoveLoops");
+    router_vias.click();
+    h.run();
+    assert!(h.state().preferences.routing.remove_loops_with_vias);
+    h.state_mut().views.active.board.router_settings_open = false;
+    h.run();
+
+    // 3. Active route context menu keeps Remove loops with vias enabled and editable.
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, p(2_540_000, 2_540_000));
+    right_click_route(&mut h, p(7_620_000, 2_540_000));
+    click_menu_item(&mut h, "Remove loops with vias");
+    assert!(!h.state().preferences.routing.remove_loops_with_vias, "Route context menu must toggle via policy");
+    h.key_press(Key::Escape);
+    h.run();
+
+    // 4. Track-shaping context menu keeps Remove loops with vias enabled and editable.
+    let trunk_mid = p((a1.x_nm + a2.x_nm) / 2, -5_080_000);
+    h.hover_at(at(&h, trunk_mid));
+    h.run();
+    h.key_press(Key::D);
+    h.run_steps(6);
+    assert!(h.state().views.active.board.tracks.dragging());
+    right_click_route(&mut h, trunk_mid);
+    click_menu_item(&mut h, "Remove loops with vias");
+    assert!(h.state().preferences.routing.remove_loops_with_vias, "Shape context menu must toggle via policy");
+    h.key_press(Key::Escape);
+    h.run();
+
+    // 5. Changing the net override to AllowLoops (with all global triggers still off) disables it again.
+    h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, NetLoopOverride::AllowLoops).unwrap();
+    h.state_mut().views.active.board.router_settings_open = true;
+    h.run();
+    let router_vias = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+    assert!(router_vias.accesskit_node().is_disabled(), "Router Settings must disable via toggle when no cleanup trigger is active");
+}

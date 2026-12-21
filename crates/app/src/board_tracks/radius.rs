@@ -169,6 +169,7 @@ pub(super) struct Input<'a> {
     /// An unrelated nonmodal popup owns pointer input while this view keeps authority.
     pub popup_suspended: bool,
     pub connectivity: Option<&'a Connectivity>,
+    pub per_net_remove_loops: bool,
 }
 
 /// Capture each click against one revision and layer. Pointer changes coalesce on the existing

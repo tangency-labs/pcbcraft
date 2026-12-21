@@ -444,9 +444,15 @@ impl Default for RoutingPreferences {
 }
 
 impl RoutingPreferences {
-    /// Whether any of the three loop-removal mechanisms is enabled.
+    /// Whether any of the three global loop-removal mechanisms is enabled.
     pub fn any_loop_removal_enabled(self) -> bool {
         self.auto_remove_loops || self.modifier_loop_removal || self.post_placement_loop_removal
+    }
+
+    /// Whether loop cleanup can run (via any global trigger or a per-net `RemoveLoops` override),
+    /// making the `Remove loops with vias` sub-option applicable.
+    pub fn via_loop_removal_applicable(self, per_net_remove_loops: bool) -> bool {
+        self.any_loop_removal_enabled() || per_net_remove_loops
     }
 
     /// Return a warning if the placement loop-removal modifier collides with the continue-past-contact modifier.
@@ -1225,6 +1231,7 @@ pub(crate) struct PageData<'a> {
     pub keymap: &'a mut crate::keymap::Keymap,
     was_searching: bool,
     shortcuts_shown: bool,
+    per_net_loop_removal: bool,
     pending_scale: &'a mut Option<u16>,
     #[cfg(not(target_arch = "wasm32"))]
     saving: &'a mut Option<(u8, u8)>,
@@ -1377,6 +1384,7 @@ impl PreferencesWindow {
         keymap: &mut crate::keymap::Keymap,
         library_preferences: &mut crate::placement_filters::Settings,
         catalog: &pcbcraft_engine::library::sources::Catalog,
+        per_net_loop_removal: bool,
         #[cfg(not(target_arch = "wasm32"))] assistant: &mut crate::assistant::Assistant,
     ) -> Outcome {
         adopt_outside_changes(&mut self.kept, &self.seen, preferences);
@@ -1403,6 +1411,7 @@ impl PreferencesWindow {
             keymap,
             was_searching,
             shortcuts_shown: false,
+            per_net_loop_removal,
             pending_scale: &mut self.pending_scale,
             #[cfg(not(target_arch = "wasm32"))]
             saving: &mut self.saving,
@@ -1850,7 +1859,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
             ui,
             "Remembers the last route placed without loop removal until the next board edit or undo, so the shortcut removes its redundant loop as one separate undo step. Customize the key in Preferences → Shortcuts.",
         );
-        let vias_enabled = routing.any_loop_removal_enabled();
+        let vias_enabled = routing.via_loop_removal_applicable(data.per_net_loop_removal);
         settings::row_with_keywords(ui, "Remove loops with vias", &["routing", "loop", "loops", "vias", "remove_vias"], |ui| {
             ui.add_enabled_ui(vias_enabled, |ui| {
                 let response = settings::checkbox(ui, "Enabled", "Remove loops with vias", &mut routing.remove_loops_with_vias);
@@ -1859,7 +1868,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
         });
         settings::hint(
             ui,
-            "Also removes redundant internal vias along a replaced loop span. Active whenever any loop-removal option above is enabled.",
+            "Also removes redundant internal vias along a replaced loop span. Active whenever any loop-removal option above or a per-net Remove loops override is enabled.",
         );
     });
 }
@@ -3180,6 +3189,7 @@ mod tests {
             preferences: Preferences,
             keymap: crate::keymap::Keymap,
             library: crate::placement_filters::Settings,
+            per_net_loop_removal: bool,
             #[cfg(not(target_arch = "wasm32"))]
             assistant: crate::assistant::Assistant,
         }
@@ -3189,6 +3199,7 @@ mod tests {
             preferences,
             keymap: Default::default(),
             library: Default::default(),
+            per_net_loop_removal: false,
             #[cfg(not(target_arch = "wasm32"))]
             assistant: Default::default(),
         };
@@ -3197,9 +3208,24 @@ mod tests {
                 let ctx = ui.ctx();
                 let catalog = pcbcraft_engine::library::sources::Catalog::default();
                 #[cfg(not(target_arch = "wasm32"))]
-                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, &mut host.assistant);
+                let _ = host.window.show(
+                    ctx,
+                    &mut host.preferences,
+                    &mut host.keymap,
+                    &mut host.library,
+                    &catalog,
+                    host.per_net_loop_removal,
+                    &mut host.assistant,
+                );
                 #[cfg(target_arch = "wasm32")]
-                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog);
+                let _ = host.window.show(
+                    ctx,
+                    &mut host.preferences,
+                    &mut host.keymap,
+                    &mut host.library,
+                    &catalog,
+                    host.per_net_loop_removal,
+                );
             },
             host,
         );
@@ -3240,6 +3266,26 @@ mod tests {
         let vias_box = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
         vias_box.scroll_to_me();
         assert!(!vias_box.accesskit_node().is_disabled());
+
+        // Turn post-placement OFF so all three global triggers are off: Remove loops with vias
+        // disables without per-net overrides, then re-enables when a per-net RemoveLoops rule exists.
+        let post_box = h.get_by_role_and_label(egui::Role::CheckBox, "Post-placement \"Remove loops from last route\" shortcut");
+        post_box.scroll_to_me();
+        post_box.click();
+        h.run();
+        assert!(!h.state().preferences.routing.post_placement_loop_removal);
+        let vias_box = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+        vias_box.scroll_to_me();
+        assert!(vias_box.accesskit_node().is_disabled());
+
+        h.state_mut().per_net_loop_removal = true;
+        h.run();
+        let vias_box = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+        vias_box.scroll_to_me();
+        assert!(!vias_box.accesskit_node().is_disabled());
+        vias_box.click();
+        h.run();
+        assert!(!h.state().preferences.routing.remove_loops_with_vias);
     }
 
     const MINE: &str = r##"{"format":"pcbcraft-canvas-scheme/1","name":"Mine","base":"light","colors":{"background":"#fafaf0"}}"##;

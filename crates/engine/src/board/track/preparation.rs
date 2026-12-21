@@ -1326,14 +1326,17 @@ impl CopperEditJob {
         else {
             return (Vec::new(), Vec::new());
         };
-        let added_tracks = view
+        let mut added_tracks: Vec<Uuid> = view
             .tracks()
             .iter()
             .map(|t| t.id)
             .chain(view.arc_tracks().iter().map(|arc| arc.id))
             .filter(|id| self.added.contains(id) && !self.displaced.contains(id))
             .collect();
-        let added_vias = view.vias().iter().filter(|v| self.added.contains(&v.id) && !self.displaced.contains(&v.id)).map(|v| v.id).collect();
+        added_tracks.sort_unstable();
+        let mut added_vias: Vec<Uuid> =
+            view.vias().iter().filter(|v| self.added.contains(&v.id) && !self.displaced.contains(&v.id)).map(|v| v.id).collect();
+        added_vias.sort_unstable();
         (added_tracks, added_vias)
     }
 

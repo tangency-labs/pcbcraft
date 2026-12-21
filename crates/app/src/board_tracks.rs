@@ -2092,7 +2092,7 @@ fn route_params(draft: &Draft, sizes: (i64, i64, i64), corner_radius_nm: Option<
 
 /// Present the route's existing commands. Escape cancels the same step as the canvas shortcut.
 /// Show the live routing options and return the requested placement action, if any.
-fn route_menu(ui: &mut Ui, state: &mut State, via: bool, routing: RoutingPreferences) -> Option<RouteAction> {
+fn route_menu(ui: &mut Ui, state: &mut State, via: bool, routing: RoutingPreferences, per_net_remove_loops: bool) -> Option<RouteAction> {
     let draft = state.draft.as_ref();
     let (mode, merge_same_net) = (state.mode, state.merge_same_net);
     let (corners, corners_key, radius_keys) = (state.corners, state.corners_key.as_str(), &state.radius_keys);
@@ -2152,7 +2152,11 @@ fn route_menu(ui: &mut Ui, state: &mut State, via: bool, routing: RoutingPrefere
     if MenuItem::new("Auto-clean up tracks").toggle(routing.auto_remove_loops).shortcut(&state.loop_toggle_key).show(ui) {
         return Some(RouteAction::ToggleRemoveLoops);
     }
-    if MenuItem::new("Remove loops with vias").toggle(routing.remove_loops_with_vias).enabled(routing.any_loop_removal_enabled()).show(ui) {
+    if MenuItem::new("Remove loops with vias")
+        .toggle(routing.remove_loops_with_vias)
+        .enabled(routing.via_loop_removal_applicable(per_net_remove_loops))
+        .show(ui)
+    {
         return Some(RouteAction::ToggleRemoveLoopsWithVias);
     }
     menu::separator(ui);
@@ -2168,7 +2172,7 @@ enum ShapeAction {
 
 /// Right-click menu while shaping an existing track, letting the user toggle Auto-clean up tracks
 /// or Remove loops with vias without leaving the active drag.
-fn shape_menu(ui: &mut Ui, routing: RoutingPreferences, loop_toggle_key: &str) -> Option<ShapeAction> {
+fn shape_menu(ui: &mut Ui, routing: RoutingPreferences, loop_toggle_key: &str, per_net_remove_loops: bool) -> Option<ShapeAction> {
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
     if ui.input_mut(|input| input.consume_key(keys, egui::Key::Escape)) {
         ui.close();
@@ -2177,7 +2181,11 @@ fn shape_menu(ui: &mut Ui, routing: RoutingPreferences, loop_toggle_key: &str) -
     if MenuItem::new("Auto-clean up tracks").toggle(routing.auto_remove_loops).shortcut(loop_toggle_key).show(ui) {
         return Some(ShapeAction::ToggleAutoCleanup);
     }
-    if MenuItem::new("Remove loops with vias").toggle(routing.remove_loops_with_vias).enabled(routing.any_loop_removal_enabled()).show(ui) {
+    if MenuItem::new("Remove loops with vias")
+        .toggle(routing.remove_loops_with_vias)
+        .enabled(routing.via_loop_removal_applicable(per_net_remove_loops))
+        .show(ui)
+    {
         return Some(ShapeAction::ToggleRemoveLoopsWithVias);
     }
     menu::separator(ui);
@@ -2247,7 +2255,14 @@ pub(super) fn interact(
     {
         draft.refresh_net(connectivity);
     }
-    match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended, connectivity }, routing) {
+    let per_net_remove_loops = appearance.has_remove_loops_override(view.target);
+    match state.auto_circle(
+        ui,
+        response,
+        camera,
+        radius::Input { view, active, hidden, source, enabled, popup_suspended, connectivity, per_net_remove_loops },
+        routing,
+    ) {
         Ok(true) => {
             state.take_key_requests();
             return Interaction { consumed: true, ..Default::default() };
@@ -2272,7 +2287,7 @@ pub(super) fn interact(
             response,
             camera,
             state,
-            radius::Input { view, active, hidden, source, enabled, popup_suspended, connectivity },
+            radius::Input { view, active, hidden, source, enabled, popup_suspended, connectivity, per_net_remove_loops },
             routing,
         );
     }
@@ -2436,7 +2451,7 @@ pub(super) fn interact(
         let anchor = menu_anchor(response);
         state.next_section_menu_hovered = false;
         let action = menu::named_context(response, format!("canvas_menu:{}:route", source.view().0), |ui| {
-            route_menu(ui, state, paired_layer(view, layer, hidden).is_some(), routing)
+            route_menu(ui, state, paired_layer(view, layer, hidden).is_some(), routing, per_net_remove_loops)
         })
         .and_then(|menu| menu.inner);
         if let Some(mode) = match action {
@@ -2802,9 +2817,10 @@ pub(super) fn interact(
     }
     if state.segment.is_some() {
         let menu_open = response.context_menu_opened();
-        let shape_action =
-            menu::named_context(response, format!("canvas_menu:{}:shape", source.view().0), |ui| shape_menu(ui, routing, &state.loop_toggle_key))
-                .and_then(|menu| menu.inner);
+        let shape_action = menu::named_context(response, format!("canvas_menu:{}:shape", source.view().0), |ui| {
+            shape_menu(ui, routing, &state.loop_toggle_key, per_net_remove_loops)
+        })
+        .and_then(|menu| menu.inner);
         if let Some(shape_action) = shape_action {
             out.consumed = true;
             match shape_action {

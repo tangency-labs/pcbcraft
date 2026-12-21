@@ -456,6 +456,16 @@ impl Appearance {
         self.net_loop_lookup.get(&board).and_then(|map| map.get(&net)).copied().unwrap_or(NetLoopOverride::Default)
     }
 
+    /// Whether any saved per-net override forces automatic loop removal (`RemoveLoops`).
+    pub(super) fn has_any_remove_loops_override(&self) -> bool {
+        self.net_loops.iter().any(|item| item.mode == NetLoopOverride::RemoveLoops)
+    }
+
+    /// Whether the given board has any per-net override forcing automatic loop removal (`RemoveLoops`).
+    pub(super) fn has_remove_loops_override(&self, board: BoardTarget) -> bool {
+        self.net_loop_lookup.get(&board).is_some_and(|map| map.values().any(|&mode| mode == NetLoopOverride::RemoveLoops))
+    }
+
     /// Set or clear a per-net loop-removal override for this board and persistent net identity.
     /// Refuse only new entries at capacity, before dirtying either representation.
     pub(super) fn set_net_loop_override(&mut self, board: BoardTarget, net: Uuid, mode: NetLoopOverride) -> Result<(), String> {

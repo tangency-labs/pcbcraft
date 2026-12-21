@@ -242,7 +242,7 @@ pub(super) fn interact(
         Resume,
         Edit(ShapeAction),
     }
-    let Input { view, active, hidden, source, enabled, popup_suspended, connectivity } = input;
+    let Input { view, active, hidden, source, enabled, popup_suspended, connectivity, per_net_remove_loops } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if enabled && let (Some(source), Some(layer)) = (source, active) {
         let action = menu::named_context(response, format!("canvas_menu:{}:circle", source.view().0), |ui| {
@@ -250,7 +250,7 @@ pub(super) fn interact(
                 return Some(Action::Resume);
             }
             if state.radius.approaching() {
-                return shape_menu(ui, routing, &state.loop_toggle_key).map(Action::Edit);
+                return shape_menu(ui, routing, &state.loop_toggle_key, per_net_remove_loops).map(Action::Edit);
             }
             MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(Action::Edit(ShapeAction::Cancel))
         })

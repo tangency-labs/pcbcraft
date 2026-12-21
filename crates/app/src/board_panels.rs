@@ -766,10 +766,11 @@ impl PcbApp {
 }
 
 /// Per-net loop removal override selector shared by PCB Layout Properties and Net Rules.
+/// Overrides are saved in editor-local profile storage, not in the shared board file.
 pub(super) fn net_loop_override_row(ui: &mut Ui, mode: &mut crate::board_appearance::NetLoopOverride, automation_id: &str) -> bool {
     use crate::board_appearance::NetLoopOverride;
-    ui.label("Loop removal");
-    pcbcraft_chrome::menu::named_choice(
+    ui.label("Loop removal").on_hover_text("Saved in this editor profile only; not stored in the board file.");
+    let changed = pcbcraft_chrome::menu::named_choice(
         ui,
         "Loop removal",
         mode,
@@ -779,7 +780,9 @@ pub(super) fn net_loop_override_row(ui: &mut Ui, mode: &mut crate::board_appeara
             (NetLoopOverride::AllowLoops, "allow_loops", "Allow loops"),
         ],
         automation_id,
-    )
+    );
+    ui.add(egui::Label::new(pcbcraft_chrome::shell::dim("Saved in this editor profile only; not stored in the board file.")).wrap());
+    changed
 }
 
 /// Show values supported by the model without inventing editable geometry or guessed dimensions.

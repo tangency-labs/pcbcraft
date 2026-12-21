@@ -3475,7 +3475,7 @@ impl PcbApp {
     }
 
     /// Dispatch the last-route chord before modifier-tolerant fallbacks, but yield to exact
-    /// keymap bindings and unfinished edits. Merely arming a route tool is safe.
+    /// keymap bindings and unfinished board edits. Merely arming a tool without points is safe.
     fn post_placement_shortcut(&mut self, ctx: &egui::Context) {
         let routing = self.preferences.routing;
         let shortcut = routing.post_placement_shortcut;
@@ -3490,9 +3490,7 @@ impl PcbApp {
             && !ctx.egui_wants_keyboard_input()
             && self.views.active.schematic.text_edit.is_none()
             && !self.views.active.schematic.clipboard.active()
-            && !self.views.active.board.clipboard.active()
-            && !self.views.active.board.editing_footprint()
-            && !self.views.active.board.tracks.has_pending_edit()
+            && !self.views.active.board.has_pending_edit()
             && shortcut.conflict_warning(&self.keymap).is_none()
             && ctx.input_mut(|input| shortcut.consume_exact(input))
         {
@@ -4237,6 +4235,7 @@ impl PcbApp {
             Dialog::Recovery => self.recovery_dialog(ctx),
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
+                let per_net_loop_removal = self.board_appearance.has_any_remove_loops_override();
                 #[cfg(not(target_arch = "wasm32"))]
                 let outcome = window.show(
                     ctx,
@@ -4244,10 +4243,18 @@ impl PcbApp {
                     &mut self.keymap,
                     &mut self.library_preferences,
                     self.session.libraries(),
+                    per_net_loop_removal,
                     &mut self.assistant,
                 );
                 #[cfg(target_arch = "wasm32")]
-                let outcome = window.show(ctx, &mut self.preferences, &mut self.keymap, &mut self.library_preferences, self.session.libraries());
+                let outcome = window.show(
+                    ctx,
+                    &mut self.preferences,
+                    &mut self.keymap,
+                    &mut self.library_preferences,
+                    self.session.libraries(),
+                    per_net_loop_removal,
+                );
                 if std::mem::take(&mut window.import_theme) {
                     self.start_theme_import(ctx, window.session());
                 }

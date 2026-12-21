@@ -5733,3 +5733,33 @@ fn prepared_inspection_leaves_out_the_removed_path() {
         assert_eq!(inspection, s.inspect());
     }
 }
+
+/// A rounded `pcb.add_tracks` dry run with loop cleanup disabled combines straight tracks and
+/// rounded-corner arcs into `loop_removal.added_tracks` in sorted UUID order without mutating
+/// the board.
+#[test]
+fn rounded_add_tracks_dry_run_without_cleanup_returns_sorted_added_tracks() {
+    let (mut s, front, _) = blank_two_layer_board();
+    let rev = s.revision();
+    let points = [at(0, 0), at(10 * MM, 0), at(10 * MM, 10 * MM), at(20 * MM, 10 * MM), at(20 * MM, 20 * MM)];
+    let params = json!({
+        "board": board(&s),
+        "layer": front,
+        "width_nm": DEFAULT_WIDTH_NM,
+        "points": points,
+        "corner_radius_nm": 2 * MM,
+        "remove_loops": false,
+        "dry_run": true,
+        "expected_revision": rev,
+    });
+    for _ in 0..16 {
+        let reply = s.execute(ADD_TRACKS, &params).unwrap();
+        let report = &reply["loop_removal"];
+        assert_eq!(report["dry_run"], json!(true));
+        assert_eq!(report["changed"], json!(false));
+        let added = ids(report, "added_tracks");
+        assert_eq!(added.len(), 7, "four straight segments plus three corner arcs: {report}");
+        assert_eq!(added, sorted(added.clone()), "added_tracks must be sorted in UUID order: {added:?}");
+        assert_eq!(s.revision(), rev);
+    }
+}

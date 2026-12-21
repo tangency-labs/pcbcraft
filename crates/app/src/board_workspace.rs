@@ -756,7 +756,8 @@ impl PcbApp {
                     }
                     let auto = settings::checkbox(ui, &label, &label, &mut routing.auto_remove_loops);
                     pcbcraft_chrome::automation::publish(ui, &auto, "router:loop_removal:remove_loops");
-                    ui.add_enabled_ui(routing.any_loop_removal_enabled(), |ui| {
+                    let per_net = state.target.is_some_and(|board| self.board_appearance.has_remove_loops_override(board));
+                    ui.add_enabled_ui(routing.via_loop_removal_applicable(per_net), |ui| {
                         let vias = settings::checkbox(ui, "Remove loops with vias", "Remove loops with vias", &mut routing.remove_loops_with_vias);
                         pcbcraft_chrome::automation::publish(ui, &vias, "router:loop_removal:remove_vias");
                     });

@@ -1768,7 +1768,7 @@ Interactive loop removal is configured in **Preferences → PCB Editor** through
 independent checkboxes (all three remain editable regardless of whether Automatic is
 checked, because **Shift+D** or a per-net override can disable Automatic on the fly) plus
 the **Remove loops with vias** sub-option (default **on**, active whenever any of the
-three modes is enabled):
+three modes or a per-net **Remove loops** override is enabled):
 
 - **Automatic loop removal** (default **on**): closing a loop on the same net while routing
   or shaping an existing track (**D** / drag) previews the old segments (including cut spans
@@ -1809,8 +1809,13 @@ To keep intentional power or ground rings even when Automatic loop removal is on
 loop removal on a specific net when Automatic is off), set the per-net **Loop removal**
 override (**Follow global**, **Remove loops**, or **Allow loops**) in PCB Layout
 **Properties** (with a track, via, pad, or zone selected) or in **Rules → Effective net
-rules**. When an old loop is preserved because the new route is narrower than the old
-tracks or an old track is locked, the status bar shows a brief non-blocking notice.
+rules**. Per-net **Loop removal** overrides are saved in this editor profile only
+(alongside local net colors), not in the shared board file: collaborators or fresh
+profiles opening the same board start with their own profile's global default
+(**Automatic loop removal** on) and must set **Allow loops** in their profile or turn off
+automatic cleanup before editing an intentional ring. When an old loop is preserved
+because the new route is narrower than the old tracks or an old track is locked, the
+status bar shows a brief non-blocking notice.
 
 When re-routing an existing connection through `pcb.add_tracks` or reshaping existing tracks
 through `pcb.reshape_tracks`, passing `remove_loops: true` deletes the redundant old span (and
@@ -1844,11 +1849,12 @@ route** in preview and on apply, even if the new route itself misses the area.
 This can happen if rounding moves the tail into the area or the tail loses a
 pad-net exception. An exact subsegment can keep an existing violation.
 
-To preview loop removal without changing the board, set both `remove_loops: true`
-and `dry_run: true`. The preview returns the same `loop_removal` diff fields
-(including `split_tracks` and `kept_vias`), but newly allocated IDs are
-provisional. Use `split_tracks[].kept_tracks` from the applied response for
-the actual tail IDs.
+To preview loop removal without changing the board with `pcb.add_tracks`, set both
+`remove_loops: true` and `dry_run: true` (this command-level preview recipe applies only
+to `pcb.add_tracks`; `pcb.reshape_tracks` rejects `dry_run`). The preview returns the
+same `loop_removal` diff fields (including `split_tracks` and `kept_vias`), but newly
+allocated IDs are provisional. Use `split_tracks[].kept_tracks` from the applied response
+for the actual tail IDs.
 
 The post-placement shortcut is an editor action, not a command for cleaning up an
 arbitrary selection. Moving one side of an existing ring does not erase the other

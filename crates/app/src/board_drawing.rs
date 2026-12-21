@@ -417,6 +417,13 @@ impl State {
             .or(self.tool.and(self.zone_source))
             .or(self.code.as_ref().map(|placement| placement.source))
     }
+
+    /// Whether a drawing or zone edit holds uncommitted points, an active drag/edit,
+    /// an in-progress pointer press, or captured revision authority that a board edit would cancel.
+    /// Merely arming a drawing tool without points returns `false`.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.source().is_some() || self.press.is_some()
+    }
 }
 
 /// Whether the active layer exists and is visible. Copper uses validated conductive paths.
