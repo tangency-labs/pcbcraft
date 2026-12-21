@@ -66,8 +66,9 @@ impl Sheet {
         json!({"x_nm": pin["x_nm"], "y_nm": pin["y_nm"]})
     }
 
-    /// The index of the inspected net holding this pin, after checking that the exported
-    /// netlist and the no-connect check agree on whether the pin is connected.
+    /// The index of the inspected net holding this pin, after checking that the no-connect
+    /// check agrees on whether the pin is connected. The exported netlist lists the pin as
+    /// unconnected when it has no net or only an unnamed placeholder group of wire stubs.
     fn net(&mut self, symbol: &str, terminal: &str) -> Option<usize> {
         let reference = json!({"symbol": symbol, "terminal": terminal});
         let nets = self.state["project"]["schematic"]["netlist"]["nets"].as_array().cloned().unwrap_or_default();
@@ -84,7 +85,8 @@ impl Sheet {
             .unwrap()
             .iter()
             .any(|finding| finding["rule"] == "unconnected_pin" && finding["target"] == target);
-        assert_eq!(net.is_none(), floating, "netlist export disagrees for {reference}");
+        let placeholder = net.is_some_and(|index| nets[index]["placeholder"] == json!(true));
+        assert_eq!(net.is_none() || placeholder, floating, "netlist export disagrees for {reference}");
         assert_eq!(net.is_none(), warned, "no-connect check disagrees for {reference}");
         net
     }

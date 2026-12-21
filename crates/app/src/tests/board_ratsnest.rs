@@ -639,6 +639,7 @@ fn placement_preview_respects_net_name_visibility() {
         components: vec![component],
         candidate: project.clone(),
         handoff: false,
+        origin: Point { x_nm: 0, y_nm: 0 },
         position: Point { x_nm: 0, y_nm: 0 },
         rotation: 0,
     });
