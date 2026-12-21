@@ -18,7 +18,7 @@ const MAX_EXPANDED_BYTES: usize = 128 * 1024 * 1024;
 /// layers other than the whole board.
 const MAX_SPAN_FILES: usize = crate::board::setup::MAX_COPPER * (crate::board::setup::MAX_COPPER - 1) / 2 - 1;
 /// Members of one package: the other outputs and the manifest, and every blind and buried via file.
-const MAX_FILES: usize = 80 + MAX_SPAN_FILES;
+const MAX_FILES: usize = 82 + MAX_SPAN_FILES;
 const MAX_MARKS: usize = 1_000_000;
 const MAX_COORDINATE: i64 = 9_999_999_999;
 
@@ -317,7 +317,7 @@ impl Package {
                 .iter()
                 .filter(|layer| {
                     layer.role == LayerRole::PlatedDrill
-                        && (layer.name == drill_file
+                        && (layer.name == drill_file && layer.drilled.is_none()
                             || layer.drilled.is_some() && span_files.as_ref().is_some_and(|stem| layer.name.starts_with(stem.as_str())))
                 })
                 .flat_map(|layer| &layer.marks)

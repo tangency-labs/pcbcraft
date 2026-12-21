@@ -361,7 +361,8 @@ impl BoardView<'_> {
     }
 }
 
-/// Each required file the package lacks, and any copper plot beyond the board's layer count.
+/// Each required file the package lacks, and any copper plot or via drill file beyond the
+/// board's layer count.
 /// An open or empty profile is unsupported construction.
 fn missing_files(package: &Package, required: Required) -> Vec<Gap> {
     let mut gaps = Vec::new();
@@ -376,6 +377,13 @@ fn missing_files(package: &Package, required: Required) -> Vec<Gap> {
         gaps.push(Gap {
             kind: GapKind::OutOfSync,
             message: format!("The package plots copper layer L{extra}, but the board has {} copper layers.", required.copper_layers),
+        });
+    }
+    if let Some([first, last]) = package.layers.iter().filter_map(|layer| layer.drilled).find(|[_, last]| usize::from(*last) > required.copper_layers)
+    {
+        gaps.push(Gap {
+            kind: GapKind::OutOfSync,
+            message: format!("The package drills vias from L{first} to L{last}, but the board has {} copper layers.", required.copper_layers),
         });
     }
     let has = |role: LayerRole| package.layers.iter().any(|layer| layer.role == role);

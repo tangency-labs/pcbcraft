@@ -405,4 +405,12 @@ fn a_missing_blind_or_through_drill_file_leaves_the_check_incomplete() {
         assert_eq!(report.verdict, Verdict::Incomplete, "{report:#?}");
         assert!(report.incomplete.iter().any(|gap| gap.kind == GapKind::MissingFile && gap.message.contains(message)), "{report:#?}");
     }
+    // A via file whose span ends beyond the board's copper layers cannot belong to this board.
+    let mut beyond = files.clone();
+    let span = beyond.iter_mut().find(|file| file.name.ends_with("-PTH-L1-L2.drl")).unwrap();
+    assert!(span.contents.contains("Plated,1,2,Blind"));
+    span.contents = span.contents.replace("Plated,1,2,Blind", "Plated,1,5,Blind");
+    let report = check(&s, &beyond);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:#?}");
+    assert!(report.incomplete.iter().any(|gap| gap.kind == GapKind::OutOfSync && gap.message.contains("L1 to L5")), "{report:#?}");
 }
