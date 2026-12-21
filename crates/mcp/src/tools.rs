@@ -7,7 +7,7 @@ use pcbcraft_engine::{
     command_search::{TOP_SEARCH_DETAIL_LIMIT, search_descriptors},
     error_codes::ErrorCode,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::timing::elapsed_ns;
@@ -297,31 +297,252 @@ fn failure_content(message: &str, error: &Value) -> Value {
     })
 }
 
+/// Maximum compact JSON-encoded size of an `engine.execute_batch` MCP tool result (256 KiB).
+const BATCH_REPLY_LIMIT: usize = 256 * 1024;
+/// Maximum JSON-encoded byte length kept for a bounded batch error message.
+const BATCH_ERROR_MESSAGE_LIMIT: usize = 1024;
+/// Maximum JSON-encoded byte length kept for short scalar/text batch fields during fallback bounding.
+const BATCH_SHORT_FIELD_LIMIT: usize = 128;
+/// Maximum JSON-encoded byte length kept for `changes` counters before substituting a truncation marker.
+const BATCH_CHANGES_LIMIT: usize = 1024;
+
+fn json_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn truncate_json_str(text: &str, max_json_bytes: usize) -> String {
+    let Some(content_budget) = max_json_bytes.checked_sub(2) else {
+        return String::new();
+    };
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_len = json_char_len(ch);
+        if used.saturating_add(ch_len) > content_budget {
+            break;
+        }
+        used += ch_len;
+        end = idx + ch.len_utf8();
+    }
+    text[..end].to_owned()
+}
+
+fn bound_json_str(text: &str, max_json_bytes: usize) -> Option<String> {
+    if Value::String(text.to_owned()).to_string().len() <= max_json_bytes {
+        return None;
+    }
+    const SUFFIX: &str = "...";
+    if max_json_bytes < SUFFIX.len() + 2 {
+        return Some(truncate_json_str(text, max_json_bytes));
+    }
+    let mut shortened = truncate_json_str(text, max_json_bytes - SUFFIX.len());
+    shortened.push_str(SUFFIX);
+    Some(shortened)
+}
+
+fn is_truncation_marker(value: &Value) -> bool {
+    value["truncated"] == true && value["bytes"].is_u64() && value.as_object().is_some_and(|obj| obj.len() == 2)
+}
+
+fn truncation_marker(value: &Value) -> Value {
+    if is_truncation_marker(value) {
+        return value.clone();
+    }
+    json!({"truncated": true, "bytes": value.to_string().len()})
+}
+
+fn render_batch_reply(body: &Value, warnings: &[Value], message: Option<&str>) -> Value {
+    match message {
+        Some(message) => failure_content(message, body),
+        None => text_with_warnings(body, warnings.to_vec()),
+    }
+}
+
+fn batch_steps_mut(body: &mut Value, is_error: bool) -> Option<&mut Vec<Value>> {
+    let steps = if is_error { body.pointer_mut("/error/details/steps") } else { body.get_mut("steps") };
+    steps.and_then(Value::as_array_mut)
+}
+
+fn shrink_non_step_fields(target: &mut Value, is_error: bool, drop_extra_keys: bool) {
+    let Some(map) = target.as_object_mut() else {
+        *target = truncation_marker(target);
+        return;
+    };
+    let preserved: &[&str] = if is_error {
+        &["committed", "failed_step", "stopped_at", "current_revision", "limit", "reason", "steps", "truncated_fields"]
+    } else {
+        &["revision", "committed", "dry_run", "changes", "steps", "truncated_fields"]
+    };
+    let mut dropped_count = 0usize;
+    let mut dropped_bytes = 0usize;
+    let mut to_remove = Vec::new();
+    for (key, value) in map.iter_mut() {
+        if key == "steps" {
+            if !value.is_array() && !value.is_u64() {
+                *value = truncation_marker(value);
+            }
+            continue;
+        }
+        let is_preserved = preserved.contains(&key.as_str());
+        if drop_extra_keys && !is_preserved {
+            dropped_count += 1;
+            dropped_bytes = dropped_bytes.saturating_add(key.len().saturating_add(value.to_string().len()));
+            to_remove.push(key.clone());
+            continue;
+        }
+        let limit = if !is_error && key == "changes" { BATCH_CHANGES_LIMIT } else { BATCH_SHORT_FIELD_LIMIT };
+        if value.to_string().len() > limit {
+            *value = truncation_marker(value);
+        }
+    }
+    for key in to_remove {
+        map.remove(&key);
+    }
+    if dropped_count > 0 {
+        map.insert("truncated_fields".into(), json!({"truncated": true, "count": dropped_count, "bytes": dropped_bytes}));
+    }
+}
+
+fn bound_step_error_value(error: &mut Value, compact: bool) {
+    let raw_bytes = error.to_string().len();
+    let Some(map) = error.as_object() else {
+        *error = json!({"truncated": true, "bytes": raw_bytes});
+        return;
+    };
+    let code = map.get("code").and_then(Value::as_str).map(|c| bound_json_str(c, BATCH_SHORT_FIELD_LIMIT).unwrap_or_else(|| c.to_owned()));
+    if compact {
+        *error = match code {
+            Some(code) => json!({"code": code, "truncated": true, "bytes": raw_bytes}),
+            None => json!({"truncated": true, "bytes": raw_bytes}),
+        };
+        return;
+    }
+    if raw_bytes <= BATCH_ERROR_MESSAGE_LIMIT {
+        return;
+    }
+    let mut bounded = Map::new();
+    if let Some(code) = code {
+        bounded.insert("code".into(), Value::String(code));
+    } else if let Some(raw_code) = map.get("code") {
+        bounded.insert("code".into(), truncation_marker(raw_code));
+    }
+    if let Some(msg) = map.get("message") {
+        let bounded_msg = match msg.as_str() {
+            Some(text) => Value::String(bound_json_str(text, BATCH_ERROR_MESSAGE_LIMIT).unwrap_or_else(|| text.to_owned())),
+            None => truncation_marker(msg),
+        };
+        bounded.insert("message".into(), bounded_msg);
+    }
+    if let Some(details) = map.get("details") {
+        let bounded_details = if details.to_string().len() > BATCH_SHORT_FIELD_LIMIT { truncation_marker(details) } else { details.clone() };
+        bounded.insert("details".into(), bounded_details);
+    }
+    if map.keys().any(|k| !matches!(k.as_str(), "code" | "message" | "details")) {
+        bounded.insert("truncated".into(), Value::Bool(true));
+    }
+    *error = Value::Object(bounded);
+}
+
+fn bound_step_entry(step: &mut Value, compact_error: bool) {
+    let Some(map) = step.as_object() else {
+        *step = truncation_marker(step);
+        return;
+    };
+    let mut bounded = Map::new();
+    if let Some(index) = map.get("index") {
+        let kept = if index.is_u64() || index.is_i64() { index.clone() } else { truncation_marker(index) };
+        bounded.insert("index".into(), kept);
+    }
+    if let Some(command) = map.get("command") {
+        let kept = match command.as_str() {
+            Some(text) => Value::String(bound_json_str(text, BATCH_SHORT_FIELD_LIMIT).unwrap_or_else(|| text.to_owned())),
+            None => truncation_marker(command),
+        };
+        bounded.insert("command".into(), kept);
+    }
+    for flag in ["ok", "not_run"] {
+        if let Some(value) = map.get(flag) {
+            let kept = if value.is_boolean() { value.clone() } else { truncation_marker(value) };
+            bounded.insert(flag.into(), kept);
+        }
+    }
+    if let Some(result) = map.get("result") {
+        let kept = if is_truncation_marker(result) || result.to_string().len() <= 48 { result.clone() } else { truncation_marker(result) };
+        bounded.insert("result".into(), kept);
+    }
+    if let Some(mut error) = map.get("error").cloned() {
+        bound_step_error_value(&mut error, compact_error);
+        bounded.insert("error".into(), error);
+    }
+    *step = Value::Object(bounded);
+}
+
+fn select_steps_subset(steps: &[Value], keep: usize, highlight: Option<usize>) -> Vec<Value> {
+    let total = steps.len();
+    if keep >= total {
+        return steps.to_vec();
+    }
+    let mut selected = Vec::with_capacity(keep.saturating_add(1));
+    let include_highlight = highlight.filter(|&idx| idx < total && keep > 0 && idx >= keep);
+    let prefix = if include_highlight.is_some() { keep - 1 } else { keep };
+    selected.extend(steps.iter().take(prefix).cloned());
+    if let Some(step) = include_highlight.and_then(|idx| steps.get(idx)) {
+        selected.push(step.clone());
+    }
+    let omitted = total.saturating_sub(selected.len());
+    selected.push(json!({"truncated": true, "omitted_steps": omitted, "total_steps": total}));
+    selected
+}
+
 /// Charge the actual MCP tool result, not just the engine body. Replacing a JSON subtree
 /// saves its escaped size in text plus its compact size when structured content is present.
+/// When a custom backend still exceeds 256 KiB via error messages, non-step fields, oversized
+/// step errors, or oversized step lists, progressively bound those fields while preserving
+/// error/status and step-identity fields.
 fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
-    const LIMIT: usize = 256 * 1024;
-    let (mut body, mut warnings, message) = match result {
+    let (mut body, mut warnings, mut message) = match result {
         Ok((body, warnings)) => (body, warnings, None),
         Err(error) => (json!({"error": error.to_json()}), Vec::new(), Some(error.message().to_owned())),
     };
-    let render = |body: &Value, warnings: &[Value]| match &message {
-        Some(message) => failure_content(message, body),
-        None => text_with_warnings(body, warnings.to_vec()),
-    };
-    let reply = render(&body, &warnings);
-    let mut excess = reply.to_string().len().saturating_sub(LIMIT);
+    let is_error = message.is_some();
+    let reply = render_batch_reply(&body, &warnings, message.as_deref());
+    let mut excess = reply.to_string().len().saturating_sub(BATCH_REPLY_LIMIT);
     if excess == 0 {
         return reply;
     }
 
-    let duplicated = message.is_some() || !warnings.is_empty();
+    if let Some(ref mut msg) = message {
+        let mut changed = false;
+        if let Some(short) = bound_json_str(msg, BATCH_ERROR_MESSAGE_LIMIT) {
+            *msg = short;
+            body["error"]["message"] = Value::String(msg.clone());
+            changed = true;
+        }
+        if let Some(code) = body.pointer("/error/code").and_then(Value::as_str)
+            && let Some(short) = bound_json_str(code, BATCH_SHORT_FIELD_LIMIT)
+        {
+            body["error"]["code"] = Value::String(short);
+            changed = true;
+        }
+        if changed {
+            let reply = render_batch_reply(&body, &warnings, message.as_deref());
+            excess = reply.to_string().len().saturating_sub(BATCH_REPLY_LIMIT);
+            if excess == 0 {
+                return reply;
+            }
+        }
+    }
+
+    let duplicated = is_error || !warnings.is_empty();
     let cost = |raw: &str| Value::String(raw.to_owned()).to_string().len() + if duplicated { raw.len() } else { 0 };
-    let steps = if message.is_some() { body.pointer_mut("/error/details/steps") } else { body.get_mut("steps") };
-    if let Some(steps) = steps.and_then(Value::as_array_mut) {
+    if let Some(steps) = batch_steps_mut(&mut body, is_error) {
         for step in steps.iter_mut().rev() {
             let Some(result) = step.get_mut("result") else { continue };
-            if result["truncated"] == true && result["bytes"].is_u64() && result.as_object().is_some_and(|obj| obj.len() == 2) {
+            if is_truncation_marker(result) {
                 continue;
             }
             let raw = result.to_string();
@@ -336,11 +557,85 @@ fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
             }
         }
     }
-    // Only publication warnings can overflow the remaining bounded step/status envelope.
-    if excess > 0 && !warnings.is_empty() {
-        warnings = vec![json!({"truncated": true, "count": warnings.len()})];
+    let reply = render_batch_reply(&body, &warnings, message.as_deref());
+    if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+        return reply;
     }
-    render(&body, &warnings)
+
+    if !warnings.is_empty() {
+        warnings = vec![json!({"truncated": true, "count": warnings.len()})];
+        let reply = render_batch_reply(&body, &warnings, message.as_deref());
+        if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+            return reply;
+        }
+    }
+
+    for drop_extra_keys in [false, true] {
+        let target = if is_error { body.pointer_mut("/error/details") } else { Some(&mut body) };
+        if let Some(target) = target {
+            shrink_non_step_fields(target, is_error, drop_extra_keys);
+        }
+        let reply = render_batch_reply(&body, &warnings, message.as_deref());
+        if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+            return reply;
+        }
+    }
+
+    for compact_error in [false, true] {
+        if let Some(steps) = batch_steps_mut(&mut body, is_error) {
+            for step in steps.iter_mut() {
+                bound_step_entry(step, compact_error);
+            }
+        }
+        let reply = render_batch_reply(&body, &warnings, message.as_deref());
+        if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+            return reply;
+        }
+    }
+
+    if !is_error
+        && let Some(changes) = body.get_mut("changes")
+        && !is_truncation_marker(changes)
+    {
+        *changes = truncation_marker(changes);
+        let reply = render_batch_reply(&body, &warnings, message.as_deref());
+        if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+            return reply;
+        }
+    }
+
+    let highlight_target = body
+        .pointer("/error/details/failed_step")
+        .and_then(Value::as_u64)
+        .or_else(|| body.pointer("/error/details/stopped_at").and_then(Value::as_u64));
+    if let Some(steps) = batch_steps_mut(&mut body, is_error) {
+        let original_steps = std::mem::take(steps);
+        let highlight_pos = highlight_target.and_then(|target| {
+            original_steps
+                .iter()
+                .position(|step| step["index"].as_u64() == Some(target))
+                .or_else(|| usize::try_from(target).ok().filter(|&idx| idx < original_steps.len()))
+        });
+        let mut lo = 0usize;
+        let mut hi = original_steps.len().saturating_sub(1).min(MAX_BATCH_STEPS);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let candidate = select_steps_subset(&original_steps, mid, highlight_pos);
+            if let Some(slot) = batch_steps_mut(&mut body, is_error) {
+                *slot = candidate;
+            }
+            if render_batch_reply(&body, &warnings, message.as_deref()).to_string().len() <= BATCH_REPLY_LIMIT {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let final_steps = select_steps_subset(&original_steps, lo, highlight_pos);
+        if let Some(slot) = batch_steps_mut(&mut body, is_error) {
+            *slot = final_steps;
+        }
+    }
+    render_batch_reply(&body, &warnings, message.as_deref())
 }
 
 /// Validate a bounded, non-empty array of command ID strings for `describe_commands`.

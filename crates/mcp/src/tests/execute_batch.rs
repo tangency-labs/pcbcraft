@@ -501,6 +501,171 @@ fn batch_forwards_model_not_embedded_warnings_in_mcp_envelope() {
     assert_eq!(metadata["warnings"], limited["structuredContent"]["warnings"]);
 }
 
+/// Custom backends that omit Headless error/body size bounds still produce MCP batch replies
+/// within 256 KiB while preserving error/status and step-identity fields.
+#[test]
+fn batch_caps_custom_backend_oversized_error_message_details_and_non_step_fields() {
+    struct CustomBatchBackend(Option<Result<(Value, Vec<Value>), Failure>>);
+    impl Backend for CustomBatchBackend {
+        fn describe(&self) -> String {
+            "custom batch".into()
+        }
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, Failure> {
+            Ok(json!({}))
+        }
+        fn supports_execute_batch(&self) -> bool {
+            true
+        }
+        fn execute_batch(&mut self, _: Value, _: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+            self.0.take().unwrap()
+        }
+    }
+
+    let run = |outcome: Result<(Value, Vec<Value>), Failure>| {
+        let mut s = Server::new(Box::new(CustomBatchBackend(Some(outcome))));
+        call(&mut s, EXECUTE_BATCH, json!({"steps": [{"command": INSPECT_SHEET}]}))
+    };
+
+    // 1. Oversized top-level error message (heavily escaped quotes) with valid step identities.
+    let mut details = serde_json::Map::new();
+    details.insert("committed".into(), json!(false));
+    details.insert("failed_step".into(), json!(1));
+    details.insert(
+        "steps".into(),
+        json!([
+            {"index": 0, "command": INSPECT_SHEET, "ok": true, "result": {"revision": 1}},
+            {"index": 1, "command": "project.rename", "ok": false, "error": {"code": "unavailable", "message": "boom", "details": {}}},
+            {"index": 2, "command": PLACE_SYMBOL, "ok": false, "not_run": true}
+        ]),
+    );
+    let oversized_msg = run(Err(Failure::new(ErrorCode::Unavailable, "\"".repeat(200_000)).with_details(details)));
+    assert!(oversized_msg.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_eq!(oversized_msg["isError"], true);
+    let rendered_msg = oversized_msg["content"][0]["text"].as_str().unwrap();
+    let parsed_err: Value = serde_json::from_str(oversized_msg["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_err, oversized_msg["structuredContent"]);
+    assert_eq!(parsed_err["error"]["message"], rendered_msg);
+    assert!(rendered_msg.ends_with("..."), "{rendered_msg}");
+    assert_eq!(parsed_err["error"]["code"], "unavailable");
+    assert_eq!(parsed_err["error"]["details"]["committed"], false);
+    assert_eq!(parsed_err["error"]["details"]["failed_step"], 1);
+    let steps = parsed_err["error"]["details"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!(steps[0]["result"], json!({"revision": 1}));
+    assert_eq!((steps[0]["index"].as_u64(), steps[0]["command"].as_str(), steps[0]["ok"].as_bool()), (Some(0), Some(INSPECT_SHEET), Some(true)));
+    assert_eq!((steps[1]["index"].as_u64(), steps[1]["command"].as_str(), steps[1]["ok"].as_bool()), (Some(1), Some("project.rename"), Some(false)));
+    assert_eq!((steps[2]["index"].as_u64(), steps[2]["command"].as_str(), steps[2]["not_run"].as_bool()), (Some(2), Some(PLACE_SYMBOL), Some(true)));
+
+    // 2. Oversized non-step error details field plus oversized step error payload.
+    let mut details = serde_json::Map::new();
+    details.insert("committed".into(), json!(false));
+    details.insert("failed_step".into(), json!(1));
+    details.insert("diagnostics".into(), json!("d".repeat(300_000)));
+    details.insert(
+        "steps".into(),
+        json!([
+            {"index": 0, "command": INSPECT_SHEET, "ok": true, "result": {"ok": 1}},
+            {
+                "index": 1,
+                "command": "project.rename",
+                "ok": false,
+                "error": {"code": "invalid_params", "message": "e".repeat(200_000), "details": {"blob": "b".repeat(200_000)}}
+            },
+            {"index": 2, "command": PLACE_SYMBOL, "ok": false, "not_run": true}
+        ]),
+    );
+    let oversized_details = run(Err(Failure::new(ErrorCode::InvalidParams, "step 1 failed").with_details(details)));
+    assert!(oversized_details.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_eq!(oversized_details["isError"], true);
+    let parsed_err: Value = serde_json::from_str(oversized_details["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_err, oversized_details["structuredContent"]);
+    assert_eq!(parsed_err["error"]["code"], "invalid_params");
+    assert_eq!(parsed_err["error"]["details"]["committed"], false);
+    assert_eq!(parsed_err["error"]["details"]["failed_step"], 1);
+    assert_eq!(parsed_err["error"]["details"]["diagnostics"]["truncated"], true);
+    let steps = parsed_err["error"]["details"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!(steps[1]["error"]["code"], "invalid_params");
+    assert!(steps[1]["error"]["message"].as_str().unwrap().ends_with("..."));
+    assert_eq!(steps[1]["error"]["details"]["truncated"], true);
+    assert_eq!(steps[2]["not_run"], true);
+
+    // 3. Thousands of extra error-detail keys that exceed the cap even as individual markers.
+    let mut many_keys = serde_json::Map::new();
+    many_keys.insert("committed".into(), json!(false));
+    many_keys.insert("failed_step".into(), json!(0));
+    many_keys.insert("steps".into(), json!([{"index": 0, "command": PLACE_SYMBOL, "ok": false}]));
+    for i in 0..5_000 {
+        many_keys.insert(format!("extra_{i:04}"), json!("x".repeat(40)));
+    }
+    let collapsed = run(Err(Failure::new(ErrorCode::Unavailable, "too many details").with_details(many_keys)));
+    assert!(collapsed.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_eq!(collapsed["structuredContent"]["error"]["details"]["committed"], false);
+    assert_eq!(collapsed["structuredContent"]["error"]["details"]["failed_step"], 0);
+    assert_eq!(collapsed["structuredContent"]["error"]["details"]["truncated_fields"]["truncated"], true);
+    assert_eq!(collapsed["structuredContent"]["error"]["details"]["truncated_fields"]["count"], 5_000);
+    assert_eq!(collapsed["structuredContent"]["error"]["details"]["steps"][0]["command"], PLACE_SYMBOL);
+
+    // 4. Oversized non-step body field on a successful reply.
+    let oversized_body = run(Ok((
+        json!({
+            "revision": 7,
+            "committed": true,
+            "extra": "\"".repeat(200_000),
+            "steps": [{"index": 0, "command": PLACE_SYMBOL, "ok": true, "result": {"revision": 7}}]
+        }),
+        Vec::new(),
+    )));
+    assert!(oversized_body.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_ne!(oversized_body["isError"], true);
+    let ok_body = body(&oversized_body);
+    assert_eq!(ok_body["revision"], 7);
+    assert_eq!(ok_body["committed"], true);
+    assert_eq!(ok_body["extra"]["truncated"], true);
+    assert_eq!(ok_body["steps"][0]["command"], PLACE_SYMBOL);
+    assert_eq!(ok_body["steps"][0]["ok"], true);
+
+    // 5. Custom backend returning far more than 256 steps in a failure reply.
+    let mut excess_steps = Vec::with_capacity(3_000);
+    for i in 0..3_000usize {
+        let mut entry = json!({
+            "index": i,
+            "command": if i == 2_500 { "project.rename" } else { INSPECT_SHEET },
+            "ok": i < 2_500,
+            "extra_step_payload": "p".repeat(200),
+        });
+        if i == 2_500 {
+            entry["error"] = json!({"code": "unavailable", "message": "failed here", "details": {}});
+        } else if i > 2_500 {
+            entry["not_run"] = json!(true);
+        }
+        excess_steps.push(entry);
+    }
+    let mut details = serde_json::Map::new();
+    details.insert("committed".into(), json!(false));
+    details.insert("failed_step".into(), json!(2_500));
+    details.insert("steps".into(), Value::Array(excess_steps));
+    let many_steps = run(Err(Failure::new(ErrorCode::Unavailable, "step 2500 failed").with_details(details)));
+    assert!(many_steps.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_eq!(many_steps["isError"], true);
+    let parsed_err: Value = serde_json::from_str(many_steps["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_err, many_steps["structuredContent"]);
+    assert_eq!(parsed_err["error"]["details"]["committed"], false);
+    assert_eq!(parsed_err["error"]["details"]["failed_step"], 2_500);
+    let reported = parsed_err["error"]["details"]["steps"].as_array().unwrap();
+    assert!(reported.iter().any(|step| step["index"] == 2_500 && step["command"] == "project.rename" && step["ok"] == false), "{reported:?}");
+    let summary = reported.last().unwrap();
+    assert_eq!(summary["truncated"], true);
+    assert_eq!(summary["total_steps"], 3_000);
+    assert!(summary["omitted_steps"].as_u64().unwrap() > 0);
+
+    // 6. Custom backend returning an oversized non-object body.
+    let raw_non_object = run(Ok((json!("z".repeat(300_000)), Vec::new())));
+    assert!(raw_non_object.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_eq!(body(&raw_non_object)["truncated"], true);
+    assert!(body(&raw_non_object)["bytes"].as_u64().unwrap() >= 300_000);
+}
+
 /// Through MCP `tools/call`, `annotate.preview` is marked display-only with no approval token,
 /// and `annotate.apply` is refused as not allowed in a batch.
 #[test]
