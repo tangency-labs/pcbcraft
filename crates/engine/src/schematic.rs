@@ -326,6 +326,11 @@ impl SymbolDefinition {
         self.swap_groups.gate_pair(from, to)
     }
 
+    /// Only this exact bundled symbol revision has a built-in capacitor terminal contract.
+    pub fn bundled_polarized_capacitor(&self) -> bool {
+        self.library == "basic-components" && self.id == "capacitor-polarized" && self.revision == 1
+    }
+
     /// Return the definition revision pinned by a component.
     pub fn revision(&self) -> u32 {
         self.revision
