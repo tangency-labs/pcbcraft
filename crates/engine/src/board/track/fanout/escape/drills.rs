@@ -1,4 +1,4 @@
-//! Optional manufacturing checks for signal escapes. A drill crosses every layer it passes, all
+//! Optional manufacturing checks for fan-out and signal escapes. A drill crosses every layer it passes, all
 //! of them for a pad or a through via and only its own for a blind or buried via; ordinary
 //! layer-local copper clearance does not imply either spacing rule.
 use super::*;

@@ -956,6 +956,39 @@ fn a_blind_hole_counts_only_on_the_layers_it_passes() {
     let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
     assert_eq!(reply["fanout"]["refused"], json!([]), "{reply}");
     assert_eq!(reply["fanout"]["fanned"].as_array().unwrap().len(), 1, "{reply}");
+
+    // Control: a GND blind via from Top to Inner 1 under the 3V3 pad of the other capacitor
+    // reaches the stub's layer, so its hole stops the stub.
+    let pad = pad_center(&s, &footprints[1], "1");
+    span_via_on(&mut s, "GND", pad, [0, 1], 300_000, 150_000);
+    let pads = json!([{"footprint":footprints[1],"pad":"1"}]);
+    let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
+    assert_eq!(reply["fanout"]["refused"][0]["blocked"]["rule"], "hole_to_copper", "{reply}");
+}
+
+/// Plane fan-out keeps hole-to-copper spacing from a blind via's hole to the new via's land, where
+/// copper clearance alone would allow the spot.
+#[test]
+fn fanout_keeps_hole_to_copper_spacing_from_a_blind_via() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
+    let fan = |s: &mut Session| {
+        run(s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}))["fanout"]["fanned"][0]["via"].clone()
+    };
+    let plain = fan(&mut s);
+    let spot: Point = serde_json::from_value(plain["at"].clone()).unwrap();
+    let radius = plain["diameter_nm"].as_i64().unwrap() / 2;
+    // A 3V3 blind via from Inner 2 to Bottom beside the spot: 0.4 mm of copper gap, 0.475 mm
+    // from its hole to the new via's land.
+    let beside = Point { x_nm: spot.x_nm, y_nm: spot.y_nm + radius + 150_000 + 400_000 };
+    span_via_on(&mut s, "3V3", beside, [2, 3], 300_000, 150_000);
+    assert_eq!(fan(&mut s)["at"], plain["at"], "copper clearance alone allows the spot");
+    let (target, rules) = (view(&s).target.board, view(&s).effective_rules().values);
+    run(&mut s, crate::board::rules::SET_RULES, json!({"board":target,"rules":rules,"hole_spacing":{"hole_to_copper_nm":600_000}}));
+    let moved: Point = serde_json::from_value(fan(&mut s)["at"].clone()).unwrap();
+    let gap = ((moved.x_nm - beside.x_nm) as f64).hypot((moved.y_nm - beside.y_nm) as f64) - radius as f64 - 75_000.;
+    assert!(gap >= 600_000., "{moved:?} leaves {gap} nm from the blind hole");
 }
 
 /// Signal escape plans on a board with a blind via, where it used to be refused as a whole.

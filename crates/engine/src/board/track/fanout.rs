@@ -555,6 +555,16 @@ impl<'q> Planner<'q> {
                     first_block.get_or_insert(block);
                     continue;
                 }
+                let drill = Contour::capsule(at, at, drill_nm as f64 / 2.);
+                if let Some(drills) = &self.drills
+                    && let Some(block) = drills.check_drill(self, index, &drill, at)?
+                {
+                    first_block.get_or_insert(block);
+                    continue;
+                }
+                if let Some(drills) = &mut self.drills {
+                    drills.stage(index, drill, &name);
+                }
                 let via = through_via(at, diameter_nm, drill_nm)?;
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer, width_nm, start: center, end: at };
                 self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;
@@ -752,6 +762,8 @@ async fn prepare(
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let mut planner = Planner::new(query, view, canceled)?;
     planner.fill = fill;
+    // Hole spacing rules hold for the new vias as DRC checks them.
+    planner.drills = escape::Drills::new(view, query);
     if planner.outline.polygons.is_empty() {
         return Err(CommandError::Unavailable("Fan-out needs a closed Board Outline.".into()));
     }
