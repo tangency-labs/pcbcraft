@@ -241,6 +241,59 @@ impl Regions {
         })
     }
 
+    /// Construct an implicitly closed simple contour from straight lines and circular arcs in
+    /// board nanometres. Each edge runs from its own `start_nm` to the next edge's `start_nm`,
+    /// wrapping from the last edge back to the first. Winding is normalized to positive area;
+    /// degenerate, open, out-of-range, or over-budget loops return an error.
+    pub fn line_arc_loop(edges: &[Edge]) -> Result<Self> {
+        use solidcore_record::Seg2;
+        if edges.is_empty() || edges.len() > profile::MAX_SEGMENTS {
+            return Err(invalid("a line-arc contour needs 1 to profile limit edges"));
+        }
+        let edge_start = |edge: Edge| match edge {
+            Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+        };
+        let mut segs = Vec::with_capacity(edges.len());
+        for (index, &edge) in edges.iter().enumerate() {
+            let next_start = edge_start(edges[(index + 1) % edges.len()]);
+            match edge {
+                Edge::Line { start_nm } => {
+                    let a = fractional_point_mm(start_nm)?;
+                    let b = fractional_point_mm(next_start)?;
+                    if a == b {
+                        return Err(invalid("a line-arc contour cannot contain a zero-length edge"));
+                    }
+                    segs.push(Seg2::Line { a, b });
+                }
+                Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
+                    if !radius_nm.is_finite()
+                        || radius_nm <= 0.0
+                        || !sweep_rad.is_finite()
+                        || sweep_rad == 0.0
+                        || sweep_rad.abs() > std::f64::consts::TAU
+                    {
+                        return Err(invalid("a line-arc contour arc needs a finite positive radius and nonzero sweep"));
+                    }
+                    let start_pt = fractional_point_mm(start_nm)?;
+                    let center = fractional_point_mm(center_nm)?;
+                    let radius = radius_nm / NM_PER_MM as f64;
+                    if ((start_pt.x - center.x).hypot(start_pt.y - center.y) - radius).abs() > TOLERANCE_MM {
+                        return Err(invalid("a line-arc contour arc start does not lie on its circle"));
+                    }
+                    let start = (start_pt.y - center.y).atan2(start_pt.x - center.x);
+                    segs.push(Seg2::Arc { center, radius, start, sweep: sweep_rad });
+                }
+            }
+        }
+        guard("planar line-arc loop", || {
+            let lp = Loop2 { segs };
+            let Some(outer) = oriented_loop(&lp, true)? else {
+                return Err(invalid("contour area is indeterminate or zero"));
+            };
+            checked(vec![Region2 { outer, holes: Vec::new() }])
+        })
+    }
+
     /// Construct a circular land or clearance obstacle. Its radius must be positive and the
     /// complete circle must lie in the supported coordinate range; half-nanometre radii are
     /// represented by `diameter_nm`, rather than rounding an odd copper width.
@@ -888,6 +941,14 @@ fn point_mm(point: [i64; 2]) -> Result<Vec2> {
         return Err(invalid("coordinate exceeds the supported range"));
     }
     Ok(Vec2::new(point[0] as f64 / NM_PER_MM as f64, point[1] as f64 / NM_PER_MM as f64))
+}
+
+/// Convert finite fractional board nanometres within the supported range to kernel millimetres.
+fn fractional_point_mm(point_nm: [f64; 2]) -> Result<Vec2> {
+    if !point_nm.iter().all(|value| value.is_finite() && value.abs() <= MAX_LENGTH_NM as f64) {
+        return Err(invalid("coordinate exceeds the supported range"));
+    }
+    Ok(Vec2::new(point_nm[0] / NM_PER_MM as f64, point_nm[1] / NM_PER_MM as f64))
 }
 
 /// Convert a kernel millimetre point to board nanometres without rounding.

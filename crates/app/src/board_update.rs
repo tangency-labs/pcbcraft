@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 use crate::{Dialog, PcbApp, ViewId, ViewInput, editor_view::DocumentTarget};
 use pcbcraft_chrome::{pcb_update as form, shell};
+use pcbcraft_engine::schematic::Point;
 use pcbcraft_engine::{
     CANCEL_UPDATE, CommandError, PREVIEW_UPDATE, Project,
     board::{
@@ -583,12 +584,7 @@ impl PcbApp {
             return Ok(false);
         }
         let board = edit.board.ok_or("The board is unavailable.")?;
-        let candidate = self
-            .session
-            .preview_footprint_placement(
-                &json!({"board":board.board,"components":components,"x_nm":0,"y_nm":0,"expected_revision":self.session.revision()}),
-            )
-            .map_err(|error| error.to_string())?;
+        let (candidate, origin) = self.group_preview(board.board, &components)?;
         let owner = self.views.owner(edit.source.view()).ok_or("The source pane is unavailable.")?;
         let host = self.views.host;
         self.bind_editor_host(owner);
@@ -596,18 +592,33 @@ impl PcbApp {
         let view = self.views.view_mut(edit.source.view()).ok_or("The source pane is unavailable.")?;
         view.open_document(DocumentTarget::Board(board), &self.session);
         let source = view.input(&self.session).ok_or("The source pane is unavailable.")?;
-        view.board.placement = Some(crate::board_canvas::Placement {
-            source,
-            components,
-            candidate,
-            handoff: true,
-            position: pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 },
-            rotation: 0,
-        });
+        view.board.placement =
+            Some(crate::board_canvas::Placement { source, components, candidate, handoff: true, origin, position: origin, rotation: 0 });
         self.message = None;
         self.bind_editor_host(host);
         ctx.send_viewport_cmd_to(crate::editor_windows::viewport(owner), egui::ViewportCommand::Focus);
         Ok(true)
+    }
+}
+
+impl PcbApp {
+    /// The group preview the cursor then moves, with the anchor it was laid out at: the board
+    /// origin, or, when the group laid out there would cross the board coordinate range, the
+    /// anchor that centres it on the origin, so a large group can still be moved to where it
+    /// fits. The commit checks the anchor the cursor chooses. If the centred group doesn't fit
+    /// either, the origin's refusal is returned.
+    fn group_preview(&self, board: Uuid, components: &[String]) -> Result<(std::sync::Arc<Project>, Point), String> {
+        let at = |anchor: Point| json!({"board":board,"components":components,"x_nm":anchor.x_nm,"y_nm":anchor.y_nm,"expected_revision":self.session.revision()});
+        let origin = Point { x_nm: 0, y_nm: 0 };
+        let refusal = match self.session.preview_footprint_placement(&at(origin)) {
+            Ok(candidate) => return Ok((candidate, origin)),
+            Err(refusal) => refusal.to_string(),
+        };
+        let centred = self.session.centred_group_anchor(&at(origin)).map_err(|_| refusal.clone())?;
+        if centred == origin {
+            return Err(refusal);
+        }
+        self.session.preview_footprint_placement(&at(centred)).map(|candidate| (candidate, centred)).map_err(|_| refusal)
     }
 }
 

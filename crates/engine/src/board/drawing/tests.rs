@@ -78,6 +78,8 @@ fn edge_geometry_is_layer_addressed_persistent_and_atomic() {
 }
 
 /// Unknown/copper layers, stale edits and invalid references are refused without touching history.
+/// A layer from another board and a copper layer get separate messages: the first names the layer
+/// ID as not belonging to this board, the second asks for a non-copper layer.
 #[test]
 fn invalid_geometry_and_storage_are_rejected() {
     let mut s = session(true, false);
@@ -99,6 +101,15 @@ fn invalid_geometry_and_storage_are_rejected() {
         assert_eq!(s.inspect(), before);
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
     }
+    // A layer from another board is named as foreign, not mistaken for copper.
+    let mut message = |layer: Uuid| {
+        let mut bad = base.clone();
+        bad["layer"] = json!(layer);
+        s.apply(ADD_DRAWING, &bad).unwrap_err().to_string()
+    };
+    let foreign = message(Uuid::from_u128(1));
+    assert!(foreign.contains("is not a layer of this board") && foreign.contains(&Uuid::from_u128(1).to_string()), "{foreign}");
+    assert!(message(copper).contains("select a non-copper layer"));
     s.apply(ADD_DRAWING, &base).unwrap();
     let original = encode_documents(s.snapshot().unwrap()).unwrap();
     for wrong_format in [false, true] {

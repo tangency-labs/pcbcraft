@@ -16,6 +16,8 @@ use crate::{
 };
 use serde_json::json;
 
+mod receipts;
+
 struct BoardFixture {
     session: Session,
     board: Uuid,

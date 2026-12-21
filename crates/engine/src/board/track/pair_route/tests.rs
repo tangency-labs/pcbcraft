@@ -956,8 +956,8 @@ fn routes_through_a_via_pair_to_the_back_layer_and_back() {
         let length = row["length_nm"].as_i64().unwrap();
         assert_eq!(row["with_vias_nm"], length + 3_100_000, "{member}");
         // The row's length follows the drawn points through the via centres. `pcb.measure_routes`
-        // measures a track that ends inside a via from that end and does not count the land's
-        // copper, so the 45° steps lying wholly inside a via's land are not routed length.
+        // counts every drawn piece on the path, including the 45° steps lying wholly inside a
+        // via's land, and no land copper, so the routed path agrees with the row.
         let radius = DEFAULT_VIA_DIAMETER_NM as f64 / 2.;
         let centers: Vec<Point> = vias.iter().map(|via| serde_json::from_value(via[member]["at"].clone()).unwrap()).collect();
         let in_land =
@@ -973,7 +973,7 @@ fn routes_through_a_via_pair_to_the_back_layer_and_back() {
         let path = &row["routed"]["path"];
         assert_eq!(path["status"], "measured", "{member}: {path}");
         let routed = path["length_nm"].as_i64().unwrap();
-        assert!((routed as f64 - (length as f64 - steps)).abs() <= 4., "{member}: {path}, {steps} nm inside via lands");
+        assert!((routed - length).abs() <= 4, "{member}: {path}, {steps} nm inside via lands");
         assert_eq!(path["with_vias_nm"], routed + 3_100_000, "{member}: {path}");
     }
     assert_eq!(report["skew_nm"], 0, "the symmetric route has no skew");
