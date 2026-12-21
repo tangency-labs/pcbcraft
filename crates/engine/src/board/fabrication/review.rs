@@ -14,7 +14,11 @@ use std::{
 /// Bound ZIP reads on desktop and in the browser.
 pub const MAX_ZIP_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: usize = 128 * 1024 * 1024;
-const MAX_FILES: usize = 80;
+/// The most blind and buried via drill files one package can hold: one for each pair of copper
+/// layers other than the whole board.
+const MAX_SPAN_FILES: usize = crate::board::setup::MAX_COPPER * (crate::board::setup::MAX_COPPER - 1) / 2 - 1;
+/// Members of one package: the other outputs and the manifest, and every blind and buried via file.
+const MAX_FILES: usize = 80 + MAX_SPAN_FILES;
 const MAX_MARKS: usize = 1_000_000;
 const MAX_COORDINATE: i64 = 9_999_999_999;
 
@@ -135,6 +139,9 @@ pub struct Layer {
     /// The X2 copper layer number (`L1` at the top) of a copper plot, so inner layers keep their
     /// stackup position; `None` for every other layer.
     pub copper: Option<u8>,
+    /// The first and last copper layer numbers a blind or buried via drill file joins; `None` for
+    /// every other layer, through-hole drill files included.
+    pub drilled: Option<[u8; 2]>,
     pub marks: Vec<Mark>,
     pub tools: Vec<Tool>,
     /// The marks of each component pin the plot named with a Gerber X2 `.P` object attribute
