@@ -96,6 +96,35 @@ fn authored_electrical_intent_set_read_clear_and_undo() {
     assert_eq!(inspect(&mut session, &net_target), values);
 }
 
+/// A voltage-only v1 editor can replay, change or clear voltage without owning sizing.
+#[test]
+fn legacy_voltage_edits_preserve_net_and_class_sizing() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let (address, _) = named_net(&mut session, "SUPPLY", 0);
+    apply(&mut session, net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let class = session.project().unwrap().net_classes().definitions[0].id;
+    for target in [json!({"kind":"net","address":address}), json!({"kind":"net_class","project":address.project,"class":class})] {
+        let mut expected = volts("12");
+        expected["maximum_continuous_current"] = json!({"value":"2","unit":"A"});
+        expected["allowed_temperature_rise"] = json!({"value":"10","unit":"K"});
+        let args = request(&session, &target, &expected);
+        session.apply(SET, &args).unwrap();
+        let revision = session.revision();
+        let replay = request(&session, &target, &volts("12"));
+        assert_eq!(session.apply(SET, &replay).unwrap(), revision);
+        for edit in [volts("24"), json!({}), volts("5"), json!({"working_voltage":null})] {
+            let args = request(&session, &target, &edit);
+            session.apply(SET, &args).unwrap();
+            expected["working_voltage"] = edit["working_voltage"].clone();
+            assert_eq!(inspect(&mut session, &target), expected);
+        }
+        let clear = request(&session, &target, &json!({"maximum_continuous_current":null,"allowed_temperature_rise":null}));
+        session.apply(SET, &clear).unwrap();
+        assert_eq!(inspect(&mut session, &target), json!({"working_voltage":null}));
+    }
+}
+
 /// Wrong dimensions, unsupported precision, sign, names, references and stale requests have no
 /// effect on the command snapshot or either history stack, even while a redo is available.
 #[test]
@@ -296,7 +325,8 @@ fn authored_electrical_intent_native_lazy_round_trip_and_refusals() {
             }
         }
         assert_eq!(encode_documents(decode_documents(&net_only).unwrap()).unwrap(), net_only);
-        let clear = request(&session, &net_target, &json!({}));
+        let clear_intent = json!({"maximum_continuous_current":null,"allowed_temperature_rise":null});
+        let clear = request(&session, &net_target, &clear_intent);
         session.apply(SET, &clear).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), old);
         session.apply("edit.undo", &Value::Null).unwrap();
@@ -337,7 +367,7 @@ fn authored_electrical_intent_native_lazy_round_trip_and_refusals() {
         session.open_snapshot(decode_documents(&archive.documents).unwrap());
         assert_eq!(inspect(&mut session, &net_target), values);
         assert_eq!(inspect(&mut session, &class_target), class_values);
-        let clear = request(&session, &net_target, &json!({}));
+        let clear = request(&session, &net_target, &clear_intent);
         session.apply(SET, &clear).unwrap();
         let class_only = encode_documents(session.snapshot().unwrap()).unwrap();
         if board {
@@ -347,7 +377,7 @@ fn authored_electrical_intent_native_lazy_round_trip_and_refusals() {
         refused(&older_headers(&class_only, board.then_some(path.as_str()), "pcbcraft-project/23", "pcbcraft-instances/4"), INTENT_REFUSAL);
         refused(&older_headers(&class_only, board.then_some(path.as_str()), PRE_INTENT_PROJECT, PRE_INTENT_INSTANCES), INTENT_REFUSAL);
         assert_eq!(encode_documents(decode_documents(&class_only).unwrap()).unwrap(), class_only);
-        let clear = request(&session, &class_target, &json!({}));
+        let clear = request(&session, &class_target, &clear_intent);
         session.apply(SET, &clear).unwrap();
         let cleared = encode_documents(session.snapshot().unwrap()).unwrap();
         assert_eq!(document(&cleared, ENTRY_POINT)["format"], CURRENT);
@@ -1026,6 +1056,9 @@ fn current_only_declaration_tracks_split_review_without_a_voltage() {
     let report = session.execute(INSPECT, &query).unwrap();
     assert_eq!(report["target"], target);
     assert_eq!(report["requirement"]["reasons"], json!(["net_split"]));
+    let legacy = request(&session, &target, &volts("12"));
+    session.apply(SET, &legacy).unwrap();
+    assert_eq!(session.execute(INSPECT, &query).unwrap()["requirement"]["reasons"], json!(["net_split"]));
     let args = request(&session, &target, &intent);
     session.apply(SET, &args).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();

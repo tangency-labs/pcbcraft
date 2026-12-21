@@ -222,7 +222,8 @@ struct VoltageInput {
     reference: ReferenceInput,
 }
 
-/// Decoded only through [`named`]; positional arrays are refused. Absent or null fields are unset.
+/// Decoded only through [`named`]; positional arrays are refused. Set distinguishes a legacy
+/// voltage-only request from an explicit sizing replacement before publishing.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IntentInput {
@@ -330,7 +331,7 @@ pub(crate) fn target_schema() -> Value {
     ]})
 }
 
-/// Publish the exact decimal working voltage with its explicit unit, basis and reference.
+/// Publish exact voltage (including basis and reference), current and rise with explicit units.
 pub(crate) fn intent_schema() -> Value {
     let quantity = |unit| object(json!({"value":{"type":"string","maxLength":38},"unit":{"const":unit}}), &["value", "unit"]);
     let optional = |field| json!({"oneOf":[field,{"type":"null"}]});
@@ -373,6 +374,7 @@ impl ExactDecimal {
         Ok(value)
     }
 
+    /// Check the unit and canonical unsigned decimal, rejecting zero for sizing quantities.
     fn positive(input: QuantityInput, quantity: Quantity) -> Result<Self, CommandError> {
         let value = Self::checked(input, quantity, false)?;
         if value.0 == "0" {
@@ -398,6 +400,7 @@ impl IntentV1 {
         self.voltage.is_none() && self.current_a.is_none() && self.rise_k.is_none()
     }
 
+    /// Use the voltage's owner split count when present, otherwise the sizing-only count.
     fn owner_baseline(&self) -> u32 {
         self.voltage.as_ref().map_or(self.net_splits_seen, |v| v.net_splits_seen)
     }
@@ -409,6 +412,7 @@ impl IntentV1 {
         (current.is_some() || rise.is_some()).then_some((current, rise))
     }
 
+    /// A new split of the owning net makes its sizing targets uncertain until reviewed.
     pub(crate) fn needs_width_review(&self, project: &Project, net: Uuid) -> bool {
         splits_of(project, net) > self.owner_baseline()
     }
@@ -637,8 +641,23 @@ impl Session {
         check_version(request.version)?;
         self.check_revision(&json!({"expected_revision": request.expected_revision}))?;
         let project = self.open_project()?;
-        let intent = IntentV1::checked(request.intent, project, request.target)?;
+        let mut intent = IntentV1::checked(request.intent, project, request.target)?;
         let before = request.target.existing(project, !intent.is_empty())?;
+        // A v1 voltage editor cannot review or clear sizing it does not know about.
+        let fields = &params["intent"];
+        if fields.get("maximum_continuous_current").is_none() && fields.get("allowed_temperature_rise").is_none() && before.width_inputs().is_some() {
+            if intent.is_empty() {
+                // A historical owner only accepts a complete clear, not retained sizing.
+                request.target.existing(project, true)?;
+            }
+            intent.current_a.clone_from(&before.current_a);
+            intent.rise_k.clone_from(&before.rise_k);
+            if let Some(voltage) = &mut intent.voltage {
+                voltage.net_splits_seen = before.owner_baseline();
+            } else {
+                intent.net_splits_seen = before.owner_baseline();
+            }
+        }
         if before == &intent {
             return Ok(());
         }

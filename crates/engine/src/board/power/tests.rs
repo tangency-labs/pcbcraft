@@ -2357,6 +2357,8 @@ pub(crate) mod command {
     }
 }
 
+/// Both classes round-trip an exact width, meet the target at the first sufficient nanometre,
+/// and reject zero rise, zero thickness and an unrepresentable width.
 #[test]
 fn inverse_width_is_minimal_for_both_layer_classes() {
     for class in [CopperClass::Outer, CopperClass::Inner] {

@@ -538,12 +538,15 @@ impl Session {
     /// Read the project's rules without changing history.
     ///
     /// Without `resolve`, return `{revision, rules}` with the rules in ascending id order.
-    /// With `resolve` (`board`, optional `net`, `kind` and `mode`), return
-    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule`].
+    /// With `resolve` (`board`, `kind`, `mode`, optional `net` and `layer`), return
+    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule_on_layer`].
+    /// Net minimum-width queries also include `value_nm` (null if unresolved) and `derived`
+    /// (sizing inputs and status, or null without sizing targets).
     /// No match gives null winner and level; an unresolved match retains its level and conflicts.
     ///
     /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
-    /// for a malformed `resolve` object; `NotFound` for an unknown board or net.
+    /// for malformed `resolve` or a layer without a net and minimum-width kind; `NotFound`
+    /// for an unknown board, net or copper layer.
     pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {

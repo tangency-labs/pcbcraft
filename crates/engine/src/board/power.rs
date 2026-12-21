@@ -79,6 +79,7 @@ pub(crate) enum CopperClass {
 }
 
 impl CopperClass {
+    /// Select the IPC-2221A coefficient for outer or inner copper for both formula directions.
     fn coefficient(self) -> f64 {
         match self {
             Self::Outer => IPC2221_K_OUTER,

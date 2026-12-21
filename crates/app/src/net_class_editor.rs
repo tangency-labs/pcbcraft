@@ -439,7 +439,7 @@ impl Edit {
     }
     /// Build the `electrical_intent.set` replacement. An undeclared requirement clears it.
     fn voltage_intent(&self, fields: &VoltageFields) -> Value {
-        let mut intent = json!({"working_voltage": null});
+        let mut intent = json!({"working_voltage": null, "maximum_continuous_current": null, "allowed_temperature_rise": null});
         for (key, text, unit) in [("maximum_continuous_current", &fields.current, "A"), ("allowed_temperature_rise", &fields.rise, "K")] {
             if !text.trim().is_empty() {
                 intent[key] = json!({"value":text.trim(),"unit":unit});
