@@ -702,6 +702,9 @@ fn saved_recipe_origin_check_and_refusals() {
     assert_eq!(reply["origin_check"]["unverified"], json!(["package/a.txt"]));
 }
 
+/// Equivalent physical frames across units, axes and bottom-side views align without warning,
+/// a shifted placement file against several aligned layers emits one grouped warning with its
+/// signed offset, and omitting any required origin field marks that output unverified.
 #[test]
 fn independent_frames_normalize_units_and_bottom_view_and_group_a_shift() {
     let mut s = synced_manufacturing_board();
@@ -740,4 +743,86 @@ fn independent_frames_normalize_units_and_bottom_view_and_group_a_shift() {
         assert_eq!(report["unverified"], json!(["bottom.csv"]));
         assert_eq!(report["findings"], json!([]));
     }
+}
+
+/// A curved Board Outline whose arc extremum reaches past the board coordinate range must be
+/// refused when resolving an outline-attached origin or constructing its manifest record, so no
+/// exporter can emit a record that package readers or folder provenance reject.
+#[test]
+fn out_of_range_curved_outline_origin_is_refused_before_export() {
+    let out_of_range = Resolved {
+        anchor: Anchor::OutlineLowerLeft,
+        source: Source::Builtin,
+        at: Point { x_nm: -crate::schematic::MAX_CENTER_NM - 1, y_nm: 0 },
+        axes: "x_right_y_up",
+    };
+    assert!(out_of_range.record().unwrap_err().contains("board coordinate range"));
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    // All vertices and the arc center sit inside ±MAX_CENTER_NM (±987.3 mm), while the western
+    // semicircle extremum reaches x = -1000 mm, outside the board coordinate range.
+    s.apply(
+        crate::board::drawing::ADD_DRAWING,
+        &json!({
+            "layer": outline_layer,
+            "points": [
+                {"x_nm": -950 * MM, "y_nm": -50 * MM},
+                {"x_nm": -900 * MM, "y_nm": -50 * MM},
+                {"x_nm": -900 * MM, "y_nm": 50 * MM},
+                {"x_nm": -950 * MM, "y_nm": 50 * MM},
+            ],
+            "arcs": [
+                {"edge": 3, "center": {"x_nm": -950 * MM, "y_nm": 0}, "direction": "clockwise"},
+            ],
+            "closed": true,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let component = s.project().unwrap().components().last().unwrap().id();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": definition.library,
+            "definition": definition.id,
+            "definition_revision": definition.revision,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision": s.revision()})).unwrap()["board_update_preview"].clone();
+    s.apply(crate::APPLY_UPDATE, &json!({"plan_token": preview["plan_token"], "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": component, "x_nm": -925 * MM, "y_nm": 0, "expected_revision": s.revision()}))
+        .unwrap();
+    set(&mut s, json!({"kind": "outline_lower_left"})).unwrap();
+
+    assert!(view(&s).placement_origin().unwrap_err().contains("board coordinate range"));
+    assert!(s.export_fabrication_archive(&json!({})).unwrap_err().to_string().contains("board coordinate range"));
+    assert!(s.execute(EXPORT_FABRICATION, &json!({})).unwrap_err().to_string().contains("board coordinate range"));
+    assert!(s.export_assembly_archive(&json!({})).unwrap_err().to_string().contains("board coordinate range"));
+    assert!(view(&s).assembly_drawing(None, None).unwrap_err().to_string().contains("board coordinate range"));
+    assert!(s.execute(crate::board::fabrication::ipc2581::EXPORT_IPC2581, &json!({})).unwrap_err().to_string().contains("board coordinate range"));
+
+    const RECIPE: Uuid = Uuid::from_u128(0x5051);
+    let board_id = view(&s).target.board;
+    let content = json!({
+        "board": board_id,
+        "name": "Curved Outline Recipe",
+        "units": "mm",
+        "file_stem": "curved",
+        "gerber_layers": [outline_layer],
+        "drill": false,
+        "origin": {"kind": "outline_lower_left"}
+    });
+    s.apply(crate::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": content})).unwrap();
+    let checked = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"recipe": RECIPE})).unwrap()["origin_check"].clone();
+    assert_eq!(checked["status"], "unverified");
+    assert_eq!(checked["unverified"], json!(["Curved Outline Recipe"]));
 }

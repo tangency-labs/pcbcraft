@@ -1,6 +1,6 @@
 //! Read-only check that groups manufacturing outputs by physical frame.
 
-use super::{Frame, OriginRecord, record_schema};
+use super::{Frame, OriginRecord, Resolved, record_schema};
 use crate::{
     CommandError, Session,
     board::fabrication::{read_manifest_from_zip, review::connectivity::MAX_TRANSPORT_BYTES},
@@ -226,10 +226,13 @@ impl Session {
             // the frame of a run. Keep the recipe visible without inventing defaults.
             let origin = if let Some(adoption) = &saved.content.assembly_profile {
                 project.assembly_profiles().get(adoption).filter(|_| view.assembly_profiles().contains(adoption)).and_then(|profile| {
-                    view.recipe_assembly_origin(saved).ok().map(|resolved| resolved.record().with_bottom(profile.content.bottom_side))
+                    view.recipe_assembly_origin(saved)
+                        .and_then(Resolved::record)
+                        .ok()
+                        .map(|record| record.with_bottom(profile.content.bottom_side))
                 })
             } else {
-                view.recipe_origin(saved).ok().map(|resolved| resolved.record())
+                view.recipe_origin(saved).and_then(Resolved::record).ok()
             };
             entries.push(OutputOrigin { name: saved.content.name.clone(), origin });
         }

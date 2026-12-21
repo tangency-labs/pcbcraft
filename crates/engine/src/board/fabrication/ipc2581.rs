@@ -603,7 +603,12 @@ impl BoardView<'_> {
         sheet.left_out(&plots, &mut findings);
         let counts = json!({"layers":surfaces.len() + dielectrics.len() + 1,"components":sheet.components.len(),"packages":sheet.packages.len(),
             "nets":logical,"holes":holes,"bom_lines":bom_lines});
-        Ok(Export { file: Output { name: format!("{stem}.xml"), contents: xml.text }, origin: fabrication.origin.record(), findings, counts })
+        Ok(Export {
+            file: Output { name: format!("{stem}.xml"), contents: xml.text },
+            origin: fabrication.origin.record().map_err(CommandError::Unavailable)?,
+            findings,
+            counts,
+        })
     }
 
     /// The board material as one outline with its cut-outs, in output coordinates.

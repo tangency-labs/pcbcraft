@@ -243,12 +243,16 @@ struct ResolvedAssembly<'a> {
 }
 
 impl<'a> ResolvedAssembly<'a> {
-    fn files_with_manifest(&self) -> (Vec<Output>, Manifest) {
+    /// Generate the BOM, grouped BOM and placement files alongside their manifest from the same
+    /// resolved inputs, recording the selected assembly profile's bottom-side convention or the
+    /// default convention. Refuses an origin record outside the board coordinate range.
+    fn files_with_manifest(&self) -> Result<(Vec<Output>, Manifest), String> {
+        let origin = self.origin.record()?;
         let files = self.tables.files(&self.stem, self.origin, self.profile, &self.columns);
         let mut manifest = Manifest::from_outputs(&files, false);
         let bottom = self.profile.map_or_else(BottomSide::default, |profile| profile.content.bottom_side);
-        manifest.origin_record = Some(self.origin.record().with_bottom(bottom));
-        (files, manifest)
+        manifest.origin_record = Some(origin.with_bottom(bottom));
+        Ok((files, manifest))
     }
 
     fn preview_json(&self) -> Value {
@@ -306,7 +310,7 @@ impl Session {
 
     /// Capture the same files and their manifest in one deterministic ZIP without editing.
     pub fn export_assembly_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        let (files, manifest) = self.resolve_assembly(params)?.files_with_manifest();
+        let (files, manifest) = self.resolve_assembly(params)?.files_with_manifest().map_err(CommandError::Unavailable)?;
         Archive::with_manifest(&files, &manifest).map_err(CommandError::Unavailable)
     }
 
@@ -335,7 +339,7 @@ impl Session {
                 "placement_preview": placement_preview,
             }));
         }
-        let (files, manifest) = resolved.files_with_manifest();
+        let (files, manifest) = resolved.files_with_manifest().map_err(CommandError::Unavailable)?;
         Ok(json!({
             "files": files,
             "origin": resolved.origin,

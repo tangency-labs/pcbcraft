@@ -166,6 +166,8 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl Manifest {
+    /// Record the package's shared metric coordinate origin, and when the package includes an
+    /// IPC-D-356A test netlist record its separate ten-thousandth-inch count scale.
     fn set_fabrication_origin(&mut self, origin: OriginRecord) {
         self.origin_record = Some(origin);
         if self.files.iter().any(|file| file.name.ends_with(test_netlist::SUFFIX)) {
@@ -173,6 +175,9 @@ impl Manifest {
         }
     }
 
+    /// Return the origin recorded for one manifest member: the separate test-netlist record for
+    /// IPC-D-356A outputs (without falling back to the canonical metric record if absent), or the
+    /// canonical record for every other member.
     pub(super) fn member_origin(&self, name: &str) -> Option<OriginRecord> {
         if name.ends_with(test_netlist::SUFFIX) { self.test_netlist_origin } else { self.origin_record }
     }
@@ -1971,7 +1976,7 @@ impl Session {
         let fabrication = view.fabrication_selection(selection, variant).map_err(CommandError::Unavailable)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
         manifest.variant = variant.map(|build| build.id);
-        manifest.set_fabrication_origin(fabrication.origin.record());
+        manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {
             Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
             None => None,

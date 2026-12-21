@@ -232,11 +232,15 @@ impl Resolved {
     }
 
     /// The canonical origin record for manifests, reports and cross-output origin checks.
-    pub const fn record(self) -> OriginRecord {
-        match self.anchor {
+    /// Validates the point against the board coordinate range so producers never emit a
+    /// manifest record that readers reject.
+    pub fn record(self) -> Result<OriginRecord, String> {
+        let record = match self.anchor {
             Anchor::BoardZero => OriginRecord::board_origin(),
             Anchor::OutlineLowerLeft | Anchor::Point { .. } => OriginRecord::new(OriginKind::PlacementOrigin, self.at),
-        }
+        };
+        record.validate()?;
+        Ok(record)
     }
 }
 
@@ -349,6 +353,9 @@ impl<'a> BoardView<'a> {
                 Point { x_nm: min.x_nm, y_nm: max.y_nm }
             }
         };
+        if !crate::wire::valid_point(&at) {
+            return Err("The placement origin must lie inside the board coordinate range.".into());
+        }
         Ok(Resolved { anchor, source, at, axes: "x_right_y_up" })
     }
 }

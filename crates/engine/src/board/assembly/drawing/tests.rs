@@ -960,7 +960,7 @@ fn the_drawing_prints_the_origin_it_records() {
     apply(&mut s, crate::SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"outline_lower_left"}}));
     // The fixture outline spans x -5..25 mm and y -5..35 mm (Y down): its lower-left is (-5, 35).
     let placement = OriginRecord::new(crate::board::origin::OriginKind::PlacementOrigin, Point { x_nm: -5_000_000, y_nm: 35_000_000 });
-    assert_eq!(view(&s).placement_origin().unwrap().record(), placement);
+    assert_eq!(view(&s).placement_origin().unwrap().record().unwrap(), placement);
     let by_default = view(&s).assembly_drawing(None, None).unwrap();
     let placement = placement.with_bottom(BottomSide::ViewedFromBottom);
     assert_eq!(by_default.origin, placement);

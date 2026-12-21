@@ -118,7 +118,7 @@ fn circular_tracks_read_back_on_their_copper_layers() {
     assert_eq!(s.apply(EXPORT_FABRICATION, &addressed).unwrap(), revision);
     let capture = s.export_fabrication_archive(&addressed).unwrap();
     let mut expected_manifest = Manifest::from_outputs(&outputs, false);
-    expected_manifest.origin_record = Some(view(&s).placement_origin().unwrap().record());
+    expected_manifest.origin_record = Some(view(&s).placement_origin().unwrap().record().unwrap());
     assert_eq!(capture.bytes(), Archive::with_manifest(&outputs, &expected_manifest).unwrap().bytes());
     assert_eq!(exported["fabrication"]["manifest"], embedded_manifest(&capture));
     assert_eq!(exported["fabrication"]["drill_chart"], json!(drill_chart));

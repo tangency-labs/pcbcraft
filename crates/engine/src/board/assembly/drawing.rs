@@ -12,7 +12,7 @@ use crate::{
     board::{
         assembly::variants::Variant,
         fabrication::file_part,
-        origin::{BottomSide, OriginRecord},
+        origin::{BottomSide, OriginRecord, Resolved},
         placed_point,
         setup::{LayerPurpose, Side},
         view::{BoardView, FootprintView},
@@ -322,7 +322,7 @@ impl BoardView<'_> {
     /// the schematic or kept off the board until Update PCB removes it, since the drawing could
     /// call it neither fitted nor left out. Returns nothing else on refusal.
     pub fn assembly_drawing(self, notes_layer: Option<Uuid>, variant: Option<&Variant>) -> Result<AssemblyDrawing, CommandError> {
-        let origin = self.placement_origin().map_err(CommandError::Unavailable)?.record();
+        let origin = self.placement_origin().and_then(Resolved::record).map_err(CommandError::Unavailable)?;
         self.assembly_drawing_with_origin(notes_layer, variant, origin)
     }
 
@@ -539,7 +539,7 @@ impl Session {
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let origin = match params.get("origin").and_then(Value::as_str) {
             Some("board_origin") => OriginRecord::board_origin(),
-            None | Some("placement_origin") => view.placement_origin().map_err(CommandError::Unavailable)?.record(),
+            None | Some("placement_origin") => view.placement_origin().and_then(Resolved::record).map_err(CommandError::Unavailable)?,
             Some(_) => return Err(CommandError::InvalidParams("`origin` must be board_origin or placement_origin.".into())),
         };
         let drawing = view.assembly_drawing_with_origin(notes, project.selected_variant(params)?, origin)?;
