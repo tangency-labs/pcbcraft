@@ -1006,6 +1006,8 @@ fn named_tied_plane_generation_and_properties_break_tie() {
     h.state_mut().views.active.board.properties_collapsed = false;
     h.state_mut().views.active.board.zones.selected = Some(zone_id.to_string());
     h.run();
+    h.get_by_label("Break outline tie").scroll_to_me();
+    h.run();
     named(&mut h, &format!("zone_properties:{view_id}:{zone_id}:break_outline_tie"));
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].outline_tie, None);
 
