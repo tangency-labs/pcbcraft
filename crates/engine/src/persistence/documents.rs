@@ -7865,10 +7865,7 @@ mod tests {
         let fp0 = fp_ref(&mut rel_session, 0);
         let fp1 = fp_ref(&mut rel_session, 1);
         rel_session
-            .execute(
-                ADD_RELATION,
-                &json!({"expected_revision": rel_session.revision(), "relation": {"kind":"horizontal","refs":[fp0, fp1]}}),
-            )
+            .execute(ADD_RELATION, &json!({"expected_revision": rel_session.revision(), "relation": {"kind":"horizontal","refs":[fp0, fp1]}}))
             .unwrap();
         let mut rel_only = (*rel_session.snapshot().unwrap()).clone();
         Arc::make_mut(&mut rel_only.board).pad_override_format = true;
@@ -7899,20 +7896,16 @@ mod tests {
             group_rec.members.sort();
             group_rec.reference = Some(crate::board::matching_groups::Member::Net { net: rel_nets[0] });
             board.matching_groups = Arc::new(vec![group_rec]);
-            let intent: StoredReferenceIntent = serde_json::from_value(
-                json!({"plane_defaults":[{"layer":rel_layers[0],"net":rel_nets[0]}],"profiles":[],"reviewed_lineage":[]}),
-            )
-            .unwrap();
+            let intent: StoredReferenceIntent =
+                serde_json::from_value(json!({"plane_defaults":[{"layer":rel_layers[0],"net":rel_nets[0]}],"profiles":[],"reviewed_lineage":[]}))
+                    .unwrap();
             board.reference_intent = Arc::new(intent);
         }
         assert_board_delta_exact(&combined);
 
         // 3. End-to-end 48 MiB folder-total boundary in clipboard::validate_candidate for the
         // zone-only format-101 board and for the combined 5-collection board.
-        for (label, base_session, candidate) in [
-            ("zone-only", &zone_only_session, &tied_zone_only),
-            ("combined", &rel_session, &combined),
-        ] {
+        for (label, base_session, candidate) in [("zone-only", &zone_only_session, &tied_zone_only), ("combined", &rel_session, &combined)] {
             let fits = pad_folder_to(base_session, candidate, MAX_DOCUMENTS_BYTES);
             let (fits_geom, fits_omitted) = geometry_and_omitted_total(&fits);
             assert!(fits_omitted > 0 && fits_geom < MAX_DOCUMENTS_BYTES, "{label}");
@@ -7930,10 +7923,7 @@ mod tests {
             assert_eq!(over_geom + over_omitted, MAX_DOCUMENTS_BYTES + 1, "{label}");
             assert!(encode_documents(Arc::new(over.clone())).unwrap_err().contains("total size limit"), "{label}");
             let error = crate::clipboard::validate_candidate(over).unwrap_err();
-            assert!(
-                matches!(&error, CommandError::InvalidParams(message) if message.contains("total size limit")),
-                "{label}: {error:?}"
-            );
+            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("total size limit")), "{label}: {error:?}");
         }
 
         // 4. Schematic-only project (no board): clearing matching_groups removes them from
@@ -8016,10 +8006,7 @@ mod tests {
         assert_eq!(schem_over_geom + schem_over_omitted, MAX_DOCUMENTS_BYTES + 1);
         assert!(encode_documents(Arc::new(schem_over.clone())).unwrap_err().contains("total size limit"));
         let schem_err = crate::clipboard::validate_candidate(schem_over).unwrap_err();
-        assert!(
-            matches!(&schem_err, CommandError::InvalidParams(message) if message.contains("total size limit")),
-            "{schem_err:?}"
-        );
+        assert!(matches!(&schem_err, CommandError::InvalidParams(message) if message.contains("total size limit")), "{schem_err:?}");
     }
 
     /// The rows estimate counts the local-net list, so writing it does not grow the progress total:
