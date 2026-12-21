@@ -834,9 +834,10 @@ fn force_vectors_cache_group_move_previews_and_skip_moving_footprints() {
     assert_eq!(h.state().views.active.board.movement.ratsnest_builds, 1);
     assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 1);
 
-    // Repeated redraws and camera motion with the same preview snapshot do no solver work.
+    // Repeated redraws with the same preview snapshot (including sub-grid pointer motion) do no
+    // ratsnest or force-vector solver work.
     h.run();
-    h.state_mut().views.active.camera.center_on(Point { x_nm: 12_000_000, y_nm: 12_000_000 });
+    h.hover_at(screen(&h, shifted) + egui::vec2(0.1, 0.1));
     h.run();
     assert_eq!(h.state().views.active.board.movement.ratsnest_builds, 1, "unchanged group preview reuses cached ratsnest");
     assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 1, "unchanged group preview reuses cached forces");
