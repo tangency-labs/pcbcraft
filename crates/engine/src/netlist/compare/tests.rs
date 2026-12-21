@@ -99,6 +99,47 @@ fn edited_copy_with_one_terminal_on_another_net_fails_naming_that_terminal() {
     assert_eq!(result["notes"].as_array().unwrap().len(), 4);
 }
 
+/// A net that got a new persistent ID and gained pins since the file was written is still one net: the
+/// new ID is a note next to the gained pin, whether that pin was free before or came with a new part.
+#[test]
+fn an_id_change_is_reported_for_a_net_that_also_gained_pins() {
+    let Fixture { mut session, .. } = fixture();
+    let now: Value = serde_json::from_str(&exported(&mut session)).unwrap();
+    let index = now["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|net| net["terminals"][0]["part"] != net["terminals"].as_array().unwrap().last().unwrap()["part"])
+        .unwrap();
+    let old = "11111111-2222-4333-8444-555555555555";
+    for new_part in [false, true] {
+        let mut before = now.clone();
+        before["nets"][index]["id"] = json!(old);
+        let gained = before["nets"][index]["terminals"].as_array_mut().unwrap().pop().unwrap();
+        if new_part {
+            let part = &gained["part"];
+            before["components"].as_array_mut().unwrap().retain(|component| component["id"] != *part);
+            before["unconnected"].as_array_mut().unwrap().retain(|terminal| terminal["part"] != *part);
+            for net in before["nets"].as_array_mut().unwrap() {
+                net["terminals"].as_array_mut().unwrap().retain(|terminal| terminal["part"] != *part);
+            }
+        } else {
+            before["unconnected"].as_array_mut().unwrap().push(gained.clone());
+        }
+        let result = run(&mut session, &before.to_string());
+        assert_eq!(result["matches"], false);
+        let expected = if new_part { "part_missing" } else { "terminal_moved" };
+        assert!(kinds(&result["differences"]).contains(&expected), "{result}");
+        assert!(!kinds(&result["differences"]).iter().any(|kind| matches!(*kind, "net_missing" | "net_extra" | "net_id_changed")), "{result}");
+        let notes = result["notes"].as_array().unwrap();
+        let note = notes.iter().find(|note| note["kind"] == "net_id_changed").unwrap();
+        assert_eq!((&note["expected_net"], &note["expected"], &note["found"]), (&json!(index), &now["nets"][index]["id"], &json!(old)));
+        let changes = result["net_changes"].as_array().unwrap();
+        let change = changes.iter().find(|change| change["expected_net"] == json!(index)).unwrap();
+        assert!(change["gained"].as_array().unwrap().contains(&json!({"part":gained["part"],"terminal":gained["terminal"]})), "{change}");
+    }
+}
+
 /// Renamed nets and reordered lists leave connectivity alone: the copy matches, is not
 /// identical, and the renames and changed value are notes.
 #[test]
