@@ -29,9 +29,10 @@ value as the board. Use the source, not value equality, to distinguish those two
   minimum or bridge member classes; those are not necessarily unary contributions.
   The actual compared limit is always `measure.limit`, not a reconstructed maximum.
 - `pad`: the local pad clearance supplies the copper gap requirement. Where
-  limits tie, a matching board/request baseline takes precedence in attribution,
+  limits tie, a matching baseline from `sources` takes precedence in attribution,
   then a matching pad, then class policy. Tied policies remain in the report.
-- `zone_region`: a stricter request tested filled copper by exact region operations.
+- `zone_region`: a stricter request or fabrication profile tested filled copper by exact
+  region operations.
   Read the minimum at `rules[rule_id]` and its source at `sources[rule_id]`.
   There is no measured gap, no `measure` and no waiver for that comparison.
 - `silkscreen`: the board's legend-to-opening `pad_clearance_nm`.
