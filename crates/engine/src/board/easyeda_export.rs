@@ -325,8 +325,12 @@ impl BoardView<'_> {
                         || view.shape != pad.shape
                         || view.corner_radius_nm != pad.corner_radius_nm
                         // A stack the footprint definition itself carries is written with the
-                        // definition; one the placement adds on its own is an override.
-                        || (view.stack.is_some() && pad.pad_stack.is_none())
+                        // definition, and one derived from process margins is refused for those
+                        // margins; any other the placement adds is an override.
+                        || (view.stack.is_some()
+                            && pad.pad_stack.is_none()
+                            && !changes_openings(pad.process.as_ref())
+                            && !changes_openings(definition.process.as_ref()))
                     {
                         refused.push(format!(
                             "{} pad {} differs from its library footprint (a board-local pad override), which this export cannot write yet",

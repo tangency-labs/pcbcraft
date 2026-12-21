@@ -128,6 +128,8 @@ fn unwritable_openings_are_refused() {
         definition.pads[1].process = Some(Process { mask_margin_nm: Some(100_000), ..Default::default() });
     });
     assert!(margins.contains("pad 2") && margins.contains("process margins"), "{margins}");
+    // The stack those margins derive is not a board-local override, so no such reason is given.
+    assert!(!margins.contains("override"), "{margins}");
 }
 
 /// The file name part of a board name, as the export writes it.
