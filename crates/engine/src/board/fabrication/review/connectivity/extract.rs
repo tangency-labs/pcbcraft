@@ -303,8 +303,10 @@ fn region(mark: &Mark) -> pcbcraft_geometry::Result<Option<Regions>> {
 /// The whole-nanometre offset from a strip's centre line to its left side: the perpendicular of
 /// length `width_nm / 2`, rounded to the nearest nanometre and then, if that made it longer than
 /// half the width, shortened one nanometre at a time along its larger component until it is not.
-/// A strip so narrow that shortening would leave no offset at all keeps the rounded offset, so a
-/// positive width never collapses to absent copper. The ends must differ.
+/// A strip so narrow that shortening would leave no offset at all keeps the rounded offset; if
+/// that is zero too, as for a 1 nm diagonal strip, it takes one nanometre along the larger
+/// component of the perpendicular. A positive width therefore never collapses to absent copper.
+/// The ends must differ.
 ///
 /// The strip's corners therefore never lie outside the circles of the same width centred on its
 /// ends. Rounded-rectangle and stroked polygon pads draw exactly those circles at the strip ends,
@@ -324,7 +326,17 @@ pub(super) fn strip_offset(a: Point, b: Point, width_nm: i64) -> [i64; 2] {
         let larger = usize::from(offset[1].abs() > offset[0].abs());
         offset[larger] -= offset[larger].signum();
     }
-    if offset == [0, 0] { rounded } else { offset }
+    if offset != [0, 0] {
+        return offset;
+    }
+    if rounded != [0, 0] || width_nm <= 0 {
+        return rounded;
+    }
+    let perpendicular = [-dy, dx];
+    let larger = usize::from(perpendicular[1].abs() >= perpendicular[0].abs());
+    let mut unit = [0, 0];
+    unit[larger] = perpendicular[larger].signum() as i64;
+    unit
 }
 
 /// A polygon from distinct vertices, or `None` when repeated or collinear vertices leave no area.

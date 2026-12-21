@@ -265,11 +265,14 @@ fn a_rotated_rounded_pad_joins_the_track_leaving_its_centre() {
 }
 
 /// A strip one nanometre wide cannot keep its corners inside its end circles in whole
-/// nanometres; it keeps its rounded offset rather than collapsing to absent copper.
+/// nanometres; it keeps a nonzero offset, also diagonally, rather than collapsing to absent copper.
 #[test]
 fn a_one_nanometre_strip_keeps_its_width() {
     assert_eq!(strip_offset(at(0, 0), at(1_000_000, 0), 1), [0, 1]);
     assert_eq!(strip_offset(at(0, 0), at(1_000_000, 0), 2), [0, 1]);
+    // Diagonally the rounded offset is zero too; the strip still keeps a nanometre of width.
+    assert_eq!(strip_offset(at(0, 0), at(1_000_000, 1_000_000), 1), [0, 1]);
+    assert_eq!(strip_offset(at(0, 0), at(-1_000_000, 1_000_000), 1), [0, -1]);
 }
 
 /// A blind via's drill joins only the copper layers its file names. Over a pad on Top and a pad of
