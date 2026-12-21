@@ -1812,3 +1812,43 @@ fn a_front_smd_pad_does_not_block_a_back_route_under_it() {
         }
     }
 }
+
+/// The interactive case after a via in Shove mode: a front stub leaves a front SMD pad, a via
+/// changes to back copper, and the back section runs under the row of front SMD pads of other
+/// nets. Nothing is on back copper, so every target gets the plain posture from the via, with
+/// no displacement, exactly as in walkaround mode.
+#[test]
+fn a_back_section_after_a_via_ignores_front_smd_pads_when_shoving() {
+    let s = board();
+    let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let start = view(&s)
+        .footprints()
+        .flat_map(|f| f.pads)
+        .filter(|pad| matches!(&pad.copper_layers, Some(crate::board::view::CopperLayers::Resolved { layers, .. }) if layers.as_slice() == [front]))
+        .map(|pad| pad.center)
+        .max_by_key(|center| center.x_nm)
+        .expect("the fixture has front-only pads");
+    let via = p(start.x_nm + 3_000_000, start.y_nm);
+    let fixed = vec![FixedCopper::Segment { start, end: via, layer: front, width_nm: WIDTH }, FixedCopper::Via { at: via, diameter_nm: 600_000 }];
+    let targets = [
+        p(start.x_nm - 12_000_000, start.y_nm),
+        p(via.x_nm - 3_000_000, via.y_nm - 3_000_000),
+        p(via.x_nm - 9_000_000, via.y_nm + 2_000_000),
+        p(via.x_nm - 9_000_000, via.y_nm - 2_000_000),
+    ];
+    for mode in [Mode::Walkaround, Mode::Shove, Mode::ShoveVias] {
+        for target in targets {
+            for flipped in [false, true] {
+                let request = Request { mode, fixed: fixed.clone(), layer: back, origin: Some((start, front)), flipped, ..request(&s, via, target) };
+                let plan = plan(&s, &request);
+                assert_eq!(plan.outcome, Outcome::Reached, "{mode:?} to {target:?}, flipped {flipped}: {plan:?}");
+                assert_eq!(
+                    plan.points,
+                    super::posture::elbow(via, target, Posture::Diagonal, flipped),
+                    "{mode:?} to {target:?}, flipped {flipped} runs the plain posture"
+                );
+                assert!(plan.replacements.is_empty() && plan.via_moves.is_empty(), "{mode:?} to {target:?} displaces nothing");
+            }
+        }
+    }
+}
