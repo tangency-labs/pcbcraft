@@ -102,7 +102,8 @@ fn legacy_grouped_overlapping_owners_preserve_attachment_role() {
     // A grouped escaped single owner with multiple commas can also have quantity > 1 below the
     // ordinary comma-split token count (e.g. 2 screws on `J1,A,B`, which splits into 3 tokens).
     let old_escaped_below = "References,Value,Datasheet,Description,BOM Only,Quantity\n\"J1,A,B\",Conn,,,,1\n\"\\J1,A,B\",Screw,,,Yes,2\n";
-    let new_escaped_below = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A,B\",Conn,,,,1\n\"\\J1,A,B\",Screw,Yes,,,2\n";
+    let new_escaped_below =
+        "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A,B\",Conn,,,,1\n\"\\J1,A,B\",Screw,Yes,,,2\n";
     let before_escaped_below = side_of(read(old_escaped_below).unwrap()).unwrap();
     assert_eq!(before_escaped_below.parts.len(), 2);
     assert!(!before_escaped_below.parts[0].bom_only && before_escaped_below.parts[1].bom_only);
