@@ -1267,10 +1267,8 @@ impl BoardState {
             } else {
                 let cur_incident = incident_airwires(ratsnest);
                 let prev_incident = incident_airwires(&prev.ratsnest);
-                let cur_meta: std::collections::BTreeMap<u64, (pcbcraft_engine::schematic::Point, &str)> = footprints
-                    .iter()
-                    .filter_map(|fp| parse_footprint_id(&fp.id).map(|id| (id, (fp.position, fp.reference.as_ref()))))
-                    .collect();
+                let cur_meta: std::collections::BTreeMap<u64, (pcbcraft_engine::schematic::Point, &str)> =
+                    footprints.iter().filter_map(|fp| parse_footprint_id(&fp.id).map(|id| (id, (fp.position, fp.reference.as_ref())))).collect();
                 for &id in &needed {
                     let unchanged = prev_by_id.get(&id).is_some_and(|row| {
                         let same_meta = cur_meta.get(&id).is_some_and(|&(pos, name)| row.position == pos && row.reference.as_deref() == Some(name));
