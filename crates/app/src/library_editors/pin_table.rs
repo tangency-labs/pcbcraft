@@ -13,9 +13,16 @@ use pcbcraft_chrome::{
     library_workspace::{self, TableEntry},
     shell,
 };
-use pcbcraft_engine::authoring::pin_table::{
-    self, ColumnMapping, ColumnRole, Delimiter, ImportPlan, MAX_BYTES, NumberMapping, PinChange, PinChangeKind, PinFieldChange, PinSide, PinState,
-    Preview, PreviewRow, SymbolDiff,
+use pcbcraft_engine::{
+    authoring::pin_table::{
+        self, ColumnMapping, ColumnRole, Delimiter, ImportPlan, MAX_BYTES, NumberMapping, PinChange, PinChangeKind, PinFieldChange, PinSide,
+        PinState, Preview, PreviewRow, SymbolDiff,
+        bsdl::{Bsdl, BsdlPin, BsdlPreview, PackagePreview, PackageStatus},
+    },
+    library::{
+        parts::Reference,
+        sources::{self, Catalog},
+    },
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
@@ -28,6 +35,10 @@ use std::sync::{
 const ROWS_PER_PAGE: usize = 25;
 /// Maximum re-import diff rows displayed inline in the dialog before summarizing remaining changes.
 const DIFF_PREVIEW_LIMIT: usize = 12;
+/// Maximum BSDL findings displayed inline per package before summarizing the remainder.
+const BSDL_FINDING_PREVIEW_LIMIT: usize = 8;
+/// Width of each BSDL package footprint dropdown.
+const BSDL_FOOTPRINT_WIDTH: f32 = 340.0;
 /// Dialog width in logical points, giving all seven preview columns room without horizontal cramping.
 const DIALOG_WIDTH: f32 = 880.0;
 /// Height of the example table shown while the source field is empty.
@@ -63,6 +74,61 @@ pub(super) struct StagedPinTable {
 struct LoadedFile {
     name: String,
     text: String,
+    bsdl: Option<Arc<Bsdl>>,
+}
+
+/// Parsed BSDL entity, per-package footprint selections and latest engine preview.
+/// Cleared whenever the source text, delimiter, header or column mapping diverges from the loaded
+/// BSDL table so stale pin-to-pad maps are never shown.
+#[derive(Debug)]
+struct BsdlState {
+    parsed: Arc<Bsdl>,
+    /// Exact TSV text generated from `parsed`; any edit invalidates this state.
+    source_text: String,
+    /// Selected exact loaded footprint per declared package name; absent packages stay unmapped.
+    footprints: BTreeMap<String, Reference>,
+    /// Latest read-only preview computed by [`Bsdl::preview`].
+    preview: BsdlPreview,
+    /// Library catalog generation when `preview` was computed.
+    catalog_generation: u64,
+    /// Unavailable-footprint or preview error, if any.
+    error: Option<String>,
+}
+
+impl BsdlState {
+    fn new(parsed: Arc<Bsdl>, source_text: String, libraries: &Catalog) -> Result<Self, String> {
+        let preview = parsed.preview(&BTreeMap::new())?;
+        Ok(Self { parsed, source_text, footprints: BTreeMap::new(), preview, catalog_generation: libraries.generation(), error: None })
+    }
+
+    fn recompute(&mut self, libraries: &Catalog) {
+        let mut resolved = BTreeMap::new();
+        let mut errors = Vec::new();
+        for (package, reference) in &self.footprints {
+            match libraries.footprint(&reference.library, &reference.id, reference.revision) {
+                Some(footprint) => {
+                    resolved.insert(package.clone(), footprint);
+                }
+                None => {
+                    errors.push(format!(
+                        "Unavailable Footprint {}/{} revision {} for pin map {package}.",
+                        reference.library, reference.id, reference.revision,
+                    ));
+                }
+            }
+        }
+        match self.parsed.preview(&resolved) {
+            Ok(preview) => {
+                self.preview = preview;
+                self.error = if errors.is_empty() { None } else { Some(errors.join(" ")) };
+            }
+            Err(error) => {
+                errors.push(error);
+                self.error = Some(errors.join(" "));
+            }
+        }
+        self.catalog_generation = libraries.generation();
+    }
 }
 
 /// Source text and explicit column mapping captured when a file load starts. A finished load is
@@ -81,6 +147,7 @@ pub(crate) struct Draft {
     symbol: Arc<Item>,
     raw_text: String,
     source_name: Option<String>,
+    bsdl: Option<BsdlState>,
     delimiter: Delimiter,
     has_header: bool,
     mapping: ColumnMapping,
@@ -132,6 +199,7 @@ impl Draft {
             symbol,
             raw_text,
             source_name: None,
+            bsdl: None,
             delimiter,
             has_header,
             mapping,
@@ -168,6 +236,13 @@ impl Draft {
 
     /// Re-run pure engine parsing and validation after any text, delimiter, header or mapping edit.
     fn recompute(&mut self) {
+        if self
+            .bsdl
+            .as_ref()
+            .is_some_and(|bsdl| bsdl.source_text != self.raw_text || self.delimiter != Delimiter::Tab || !self.has_header || self.manual_mapping)
+        {
+            self.bsdl = None;
+        }
         let override_map = self.manual_mapping.then(|| self.mapping.clone());
         self.preview = pin_table::preview(&self.raw_text, self.delimiter, self.has_header, override_map);
         self.mapping = self.preview.mapping.clone();
@@ -205,7 +280,7 @@ impl Draft {
     }
 
     /// Poll a pending background file picker without blocking the UI thread.
-    fn poll_file_job(&mut self) {
+    fn poll_file_job(&mut self, libraries: &Catalog) {
         let Some(receiver) = self.file_job.as_ref() else {
             return;
         };
@@ -224,11 +299,22 @@ impl Draft {
                 ));
             }
             Ok(Some(loaded)) => {
-                if is_bsdl_name(&loaded.name) {
+                let bsdl = match loaded.bsdl {
+                    Some(parsed) => match BsdlState::new(parsed, loaded.text.clone(), libraries) {
+                        Ok(state) => Some(state),
+                        Err(error) => {
+                            self.io_error = Some(format!("{} could not be previewed as BSDL: {error}", loaded.name));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                if bsdl.is_some() {
                     // The BSDL reader already wrote a tab-separated table with a header row.
                     self.delimiter = Delimiter::Tab;
                     self.has_header = true;
                 }
+                self.bsdl = bsdl;
                 self.raw_text = loaded.text;
                 self.source_name = Some(loaded.name);
                 self.manual_mapping = false;
@@ -275,9 +361,22 @@ fn is_bsdl_name(name: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("bsd") || extension.eq_ignore_ascii_case("bsdl"))
 }
 
+/// Convert raw UTF-8 text from a selected file into a [`LoadedFile`]. BSDL files retain their
+/// parsed entity and package pin maps alongside the generated tab-separated pin table.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_pin_table_text(name: String, text: String) -> Result<LoadedFile, String> {
+    if is_bsdl_name(&name) {
+        let parsed = Arc::new(pin_table::bsdl::parse(&text).map_err(|error| format!("{name} could not be read as BSDL: {error}"))?);
+        let text = parsed.pin_table_text();
+        Ok(LoadedFile { name, text, bsdl: Some(parsed) })
+    } else {
+        Ok(LoadedFile { name, text, bsdl: None })
+    }
+}
+
 /// Read a bounded regular UTF-8 CSV/TSV file chosen from the native file dialog. A BSDL file
-/// (`.bsd`/`.bsdl`, up to 1 MiB) is read by the engine's BSDL reader and returned as the
-/// tab-separated pin table it writes: one pin per port bit, typed from its port mode.
+/// (`.bsd`/`.bsdl`, up to 1 MiB) is parsed by the engine's BSDL reader so both its typed pin
+/// table and its package pin-to-pad maps stay available for review and footprint mapping.
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_pin_table_file() -> Result<Option<LoadedFile>, String> {
     use std::io::Read;
@@ -308,9 +407,53 @@ fn pick_pin_table_file() -> Result<Option<LoadedFile>, String> {
         });
     }
     let text = String::from_utf8(bytes).map_err(|_| "Pin table file must be valid UTF-8 text.".to_owned())?;
-    let text =
-        if bsdl { pin_table::bsdl::pin_table_text(&text).map_err(|error| format!("{name} could not be read as BSDL: {error}"))? } else { text };
-    Ok(Some(LoadedFile { name, text }))
+    load_pin_table_text(name, text).map(Some)
+}
+
+/// One exact loaded footprint revision offered for mapping a BSDL package.
+struct FootprintOption {
+    reference: Reference,
+    label: String,
+}
+
+/// List all exact available loaded footprint revisions in deterministic catalog order.
+fn loaded_footprint_options(libraries: &Catalog) -> Vec<FootprintOption> {
+    libraries
+        .search_revisions("", Some(sources::Kind::Footprint))
+        .into_iter()
+        .filter_map(|(_, item)| {
+            let pad_count = item.footprint()?.pads.len();
+            let reference = Reference { library: item.key.library.clone(), id: item.key.id.clone(), revision: item.key.revision };
+            let label = format!(
+                "{}/{} rev {} ({} {})",
+                reference.library,
+                reference.id,
+                reference.revision,
+                pad_count,
+                plural(pad_count, "pad", "pads"),
+            );
+            Some(FootprintOption { reference, label })
+        })
+        .collect()
+}
+
+/// Summarize one BSDL package's port-to-pad assignments in pin declaration order so distinct
+/// package maps (including reversed pad assignments on identical ports) stay visibly distinct.
+fn bsdl_pad_map_summary(pins: &[BsdlPin], package: &PackagePreview) -> String {
+    let format_entry = |pin: &BsdlPin| -> Option<String> {
+        let pads = package.mapping.get(&pin.number)?;
+        let pads = if pads.len() == 1 { pads[0].clone() } else { format!("({})", pads.join(", ")) };
+        Some(format!("{}→{pads}", pin.name))
+    };
+    let head: Vec<String> = pins.iter().filter_map(format_entry).take(5).collect();
+    if head.is_empty() {
+        "No pad assignments.".to_owned()
+    } else if package.mapped_terminal_count <= 5 && head.len() <= 5 {
+        format!("Pad map: {}", head.join(", "))
+    } else {
+        let tail = pins.iter().rev().find_map(format_entry).unwrap_or_default();
+        format!("Pad map: {}, …, {} ({} assigned)", head[..4].join(", "), tail, package.mapped_terminal_count)
+    }
 }
 
 /// The example rows shown while the source field is empty: one power pin and one I/O pin.
@@ -577,7 +720,13 @@ impl PcbApp {
 
     /// Render the modal pin-table preview dialog in the Symbol Editor.
     pub(crate) fn library_pin_table_dialog(&mut self, ctx: &Context, mut draft: Box<Draft>) {
-        draft.poll_file_job();
+        draft.poll_file_job(self.session.libraries());
+        if let Some(bsdl_state) = &mut draft.bsdl
+            && bsdl_state.catalog_generation != self.session.libraries().generation()
+        {
+            bsdl_state.recompute(self.session.libraries());
+        }
+        let available_footprints = if draft.bsdl.is_some() { loaded_footprint_options(self.session.libraries()) } else { Vec::new() };
         let scope = format!("pin_table:{}", draft.document);
         let tokens = Tokens::get();
         let staged = self.library_editors.documents.get(&draft.document).and_then(|doc| doc.staged_pin_table.as_ref());
@@ -601,6 +750,7 @@ impl PcbApp {
         let mut clear_text = false;
         let mut auto_map = false;
         let mut changed = false;
+        let mut bsdl_changed = false;
         let mut stage = false;
         let mut generate = false;
         let mut clear_staged = false;
@@ -704,6 +854,7 @@ impl PcbApp {
                         pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:text"));
                         if response.changed() {
                             draft.source_name = None;
+                            draft.bsdl = None;
                             draft.io_error = None;
                             changed = true;
                         }
@@ -717,6 +868,112 @@ impl PcbApp {
                             library_workspace::table(ui, &["Number", "Name", "Type", "Unit", "Side"], &example_rows(), |_| {});
                         });
                     });
+                }
+
+                if let Some(bsdl_state) = &mut draft.bsdl {
+                    ui.add_space(tokens.space_12);
+                    library_workspace::heading(ui, "BSDL packages");
+                    let total_packages = bsdl_state.preview.packages.len();
+                    let mapped_packages = bsdl_state.preview.packages.iter().filter(|pkg| pkg.status == PackageStatus::Mapped).count();
+                    let unmapped = bsdl_state.preview.not_mapped();
+                    let default_part =
+                        bsdl_state.preview.default_package.as_deref().map(|name| format!(" · Default package: {name}")).unwrap_or_default();
+                    ui.label(format!(
+                        "Entity: {}{default_part} · {total_packages} {} ({mapped_packages} mapped · {} not mapped)",
+                        bsdl_state.preview.entity,
+                        plural(total_packages, "package", "packages"),
+                        unmapped.len(),
+                    ));
+                    if !unmapped.is_empty() {
+                        ui.label(shell::dim(format!("Not mapped: {}", unmapped.join(", "))));
+                    }
+                    if let Some(error) = &bsdl_state.error {
+                        ui.label(shell::error(error));
+                    }
+                    for finding in &bsdl_state.preview.findings {
+                        ui.label(shell::error(format!("• {}", finding.message)));
+                    }
+                    if available_footprints.is_empty() && !bsdl_state.preview.packages.is_empty() {
+                        ui.label(shell::dim("No loaded footprints available to map; packages stay unmapped."));
+                    }
+                    for package in &bsdl_state.preview.packages {
+                        ui.add_space(tokens.space_4);
+                        let status_text = match package.status {
+                            PackageStatus::Mapped => match &package.footprint {
+                                Some(fp) => format!(
+                                    "Mapped ({} {} → {}/{} rev {})",
+                                    package.mapped_terminal_count,
+                                    plural(package.mapped_terminal_count, "terminal", "terminals"),
+                                    fp.library,
+                                    fp.id,
+                                    fp.revision,
+                                ),
+                                None => "Mapped".to_owned(),
+                            },
+                            PackageStatus::NotMapped => "Not mapped".to_owned(),
+                            PackageStatus::Findings => {
+                                let count = package.findings.len().saturating_add(package.truncated_count);
+                                format!("{count} {}", plural(count, "finding", "findings"))
+                            }
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&package.name);
+                            ui.label(format!(
+                                "{status_text} · {} {} · {} {}",
+                                package.mapped_terminal_count,
+                                plural(package.mapped_terminal_count, "terminal", "terminals"),
+                                package.pad_count,
+                                plural(package.pad_count, "pad", "pads"),
+                            ));
+                        });
+                        ui.label(shell::dim(bsdl_pad_map_summary(&bsdl_state.preview.pins, package)));
+
+                        let current = bsdl_state.footprints.get(&package.name).cloned();
+                        let selected_text = match &current {
+                            Some(reference) => format!("{}/{} rev {}", reference.library, reference.id, reference.revision),
+                            None => "Not mapped".to_owned(),
+                        };
+                        let handle = format!("{scope}:bsdl:package:{}:footprint", package.name);
+                        let choice_response = controls::Choice::from_label(format!("Footprint for {}", package.name))
+                            .selected_text(selected_text)
+                            .width(BSDL_FOOTPRINT_WIDTH)
+                            .show_ui(ui, |ui| {
+                                let none_response = ui.selectable_label(current.is_none(), "Not mapped");
+                                pcbcraft_chrome::automation::publish(ui, &none_response, format!("{handle}:unmapped"));
+                                if none_response.clicked() && current.is_some() {
+                                    bsdl_state.footprints.remove(&package.name);
+                                    bsdl_changed = true;
+                                }
+                                for option in &available_footprints {
+                                    let selected = current.as_ref() == Some(&option.reference);
+                                    let item_response = ui.selectable_label(selected, &option.label);
+                                    pcbcraft_chrome::automation::publish(
+                                        ui,
+                                        &item_response,
+                                        format!("{handle}:{}:{}:{}", option.reference.library, option.reference.id, option.reference.revision),
+                                    );
+                                    if item_response.clicked() && !selected {
+                                        bsdl_state.footprints.insert(package.name.clone(), option.reference.clone());
+                                        bsdl_changed = true;
+                                    }
+                                }
+                            });
+                        pcbcraft_chrome::automation::publish(ui, &choice_response.response, handle);
+
+                        if !package.findings.is_empty() {
+                            for finding in package.findings.iter().take(BSDL_FINDING_PREVIEW_LIMIT) {
+                                ui.label(shell::error(format!("• {}", finding.message)));
+                            }
+                            let omitted_inline = package.findings.len().saturating_sub(BSDL_FINDING_PREVIEW_LIMIT);
+                            let total_omitted = omitted_inline.saturating_add(package.truncated_count);
+                            if total_omitted > 0 {
+                                ui.label(shell::error(format!(
+                                    "+{total_omitted} more {} not shown.",
+                                    plural(total_omitted, "finding", "findings"),
+                                )));
+                            }
+                        }
+                    }
                 }
 
                 ui.add_space(tokens.space_12);
@@ -1084,6 +1341,7 @@ impl PcbApp {
         if clear_text {
             draft.raw_text.clear();
             draft.source_name = None;
+            draft.bsdl = None;
             draft.io_error = None;
             draft.confirm_error = None;
             draft.revision_stale = false;
@@ -1095,6 +1353,11 @@ impl PcbApp {
             draft.recompute();
         } else if changed {
             draft.recompute();
+        } else if bsdl_changed {
+            if let Some(bsdl_state) = &mut draft.bsdl {
+                bsdl_state.recompute(self.session.libraries());
+            }
+            draft.discard_prompt = DiscardPrompt::Hidden;
         }
 
         let is_empty = draft.raw_text.trim().is_empty();
@@ -2151,7 +2414,7 @@ mod tests {
 
     /// Finish the pending file load with `mcu-pins.csv` and let the dialog poll it.
     fn finish_file_load(h: &mut Harness<'_, PcbApp>, sender: &FileJobSender) {
-        sender.send(Ok(Some(LoadedFile { name: "mcu-pins.csv".into(), text: LOADED_CSV.into() }))).unwrap();
+        sender.send(Ok(Some(LoadedFile { name: "mcu-pins.csv".into(), text: LOADED_CSV.into(), bsdl: None }))).unwrap();
         h.run();
     }
 
@@ -2254,11 +2517,13 @@ mod tests {
         assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Stage pin table").accesskit_node().is_disabled());
     }
 
-    /// A loaded BSDL file is the tab-separated table its reader wrote: the dialog switches to the
-    /// tab delimiter with a header row, and every port bit previews with its type.
+    /// A loaded BSDL file keeps its parsed entity and package pin maps alongside the generated
+    /// tab-separated table, so identical ports with reversed pad assignments preview distinctly.
     #[test]
     fn loaded_bsdl_file_previews_as_a_tab_separated_pin_table() {
         const TINY: &str = "entity TINY is port (TDI : in bit; TDO : out bit; VCC : linkage bit); constant SOT : PIN_MAP_STRING := \"TDI:1, TDO:2, VCC:3\"; end TINY;";
+        const TINY_REVERSED: &str =
+            "entity TINY is port (TDI : in bit; TDO : out bit; VCC : linkage bit); constant SOT : PIN_MAP_STRING := \"TDI:3, TDO:2, VCC:1\"; end TINY;";
         let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
         {
             let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
@@ -2268,22 +2533,195 @@ mod tests {
             draft.has_header = false;
         }
         assert!(is_bsdl_name("tiny.BSDL") && is_bsdl_name("part.bsd") && !is_bsdl_name("pins.csv") && !is_bsdl_name("bsdl"));
-        let text = pin_table::bsdl::pin_table_text(TINY).unwrap();
+        let loaded = load_pin_table_text("tiny.BSDL".into(), TINY.into()).unwrap();
+        let expected_text = loaded.text.clone();
         let sender = begin_slow_file_load(&mut h);
-        sender.send(Ok(Some(LoadedFile { name: "tiny.BSDL".into(), text: text.clone() }))).unwrap();
+        sender.send(Ok(Some(loaded))).unwrap();
         h.run();
 
         let draft = draft_of(&h);
         assert!(draft.file_job.is_none());
         assert_eq!(draft.io_error, None);
-        assert_eq!(draft.raw_text, text);
+        assert_eq!(draft.raw_text, expected_text);
         assert_eq!(draft.source_name.as_deref(), Some("tiny.BSDL"));
         assert_eq!(draft.delimiter, Delimiter::Tab);
         assert!(draft.has_header);
         assert_eq!(draft.preview.rows.len(), 3);
         assert!(draft.preview.rows.iter().all(|row| row.electrical_type.is_some()));
         assert!(draft.preview.can_accept());
+        let bsdl = draft.bsdl.as_ref().expect("expected BSDL preview state");
+        assert_eq!(bsdl.preview.entity, "TINY");
+        assert_eq!(bsdl.preview.not_mapped(), ["SOT"]);
         h.get_by_label("Loaded file: tiny.BSDL");
+        h.get_by_label("Entity: TINY · 1 package (0 mapped · 1 not mapped)");
+        h.get_by_label("Not mapped: SOT");
+        h.get_by_label("Pad map: TDI→1, TDO→2, VCC→3");
+
+        let reversed = load_pin_table_text("tiny-reversed.bsdl".into(), TINY_REVERSED.into()).unwrap();
+        let sender = begin_slow_file_load(&mut h);
+        sender.send(Ok(Some(reversed))).unwrap();
+        h.run();
+        h.get_by_label("Pad map: TDI→3, TDO→2, VCC→1");
+        assert!(h.query_by_label("Pad map: TDI→1, TDO→2, VCC→3").is_none());
+    }
+
+    /// Build a 100-pin two-package BSDL fixture (TQFP100 + FBGA100) for GUI package-mapping tests.
+    fn synthetic_two_package_bsdl() -> String {
+        const PORTS: [(&str, usize, bool); 13] = [
+            ("TCK", 1, false),
+            ("TMS", 1, false),
+            ("TDI", 1, false),
+            ("TRST_N", 1, false),
+            ("TDO", 1, false),
+            ("PA", 32, true),
+            ("PB", 32, true),
+            ("ADDR", 16, true),
+            ("RESET_N", 1, false),
+            ("CLKOUT", 1, false),
+            ("VCC", 6, true),
+            ("GND", 6, true),
+            ("NC", 1, false),
+        ];
+        let build_map = |pad: fn(usize) -> String| {
+            let mut next = 0;
+            let mut parts = Vec::new();
+            for (port, width, vector) in PORTS {
+                let pads: Vec<String> = (next..next + width).map(pad).collect();
+                next += width;
+                parts.push(if vector { format!("\"{port}:({})", pads.join(", ")) } else { format!("\"{port}:{}", pads[0]) });
+            }
+            parts.join(",\" &\n      ") + "\""
+        };
+        let tqfp = build_map(|n| (n + 1).to_string());
+        let fbga = build_map(|n| {
+            const ROWS: [char; 10] = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K'];
+            format!("{}{}", ROWS[n / 10], n % 10 + 1)
+        });
+        format!(
+            r#"entity SYNTH100 is
+  generic (PHYSICAL_PIN_MAP : string := "TQFP100");
+  port (
+    TCK, TMS, TDI, TRST_N : in bit;
+    TDO : out bit;
+    PA : inout bit_vector(0 to 31);
+    PB : inout bit_vector(31 downto 0);
+    ADDR : out bit_vector(0 to 15);
+    RESET_N : in bit;
+    CLKOUT : buffer bit;
+    VCC : linkage bit_vector(1 to 6);
+    GND : linkage bit_vector(1 to 6);
+    NC : linkage bit
+  );
+  constant TQFP100 : PIN_MAP_STRING :=
+      {tqfp};
+  constant FBGA100 : PIN_MAP_STRING :=
+      {fbga};
+end SYNTH100;
+"#
+        )
+    }
+
+    /// Loading a two-package 100-pin BSDL file surfaces both packages unmapped; selecting an exact
+    /// loaded QFP footprint maps all 100 terminals while the BGA package stays visibly unmapped,
+    /// and editing the source text invalidates the stale BSDL maps.
+    #[test]
+    fn loaded_two_package_bsdl_maps_chosen_qfp_and_keeps_other_unmapped() {
+        let (mut h, doc_id) = symbol_harness(egui::vec2(1024.0, 960.0));
+        let pads: Vec<Value> = (1..=100)
+            .enumerate()
+            .map(|(index, number)| {
+                json!({
+                    "number": number.to_string(),
+                    "center": {"x_nm": (index % 25) as i64 * 600_000, "y_nm": (index / 25) as i64 * 2_000_000},
+                    "width_nm": 300_000,
+                    "height_nm": 1_500_000,
+                    "rotation": 0,
+                    "shape": "rectangle",
+                    "copper": "component_side"
+                })
+            })
+            .collect();
+        let footprint_doc = json!({
+            "format": "pcbcraft-footprint/1",
+            "library": "bsdl-fixture",
+            "id": "tqfp-100",
+            "revision": 1,
+            "name": "TQFP-100 fixture",
+            "license": "MIT OR Apache-2.0",
+            "source": {"kind": "original", "reference": "test fixture", "locator": "pin_table tests"},
+            "pads": pads,
+            "graphics": []
+        });
+        let documents = BTreeMap::from([
+            (
+                "library.json".to_owned(),
+                json!({"format":"pcbcraft-library/1","id":"bsdl-fixture","name":"BSDL fixture","license":"MIT OR Apache-2.0"}).to_string(),
+            ),
+            ("footprints/tqfp-100.json".to_owned(), footprint_doc.to_string()),
+        ]);
+        h.state_mut().session.execute(sources::LOAD, &json!({"source":"bsdl-gui-test","documents":documents})).unwrap();
+        let before = history_fingerprint(&h, doc_id);
+
+        let loaded = load_pin_table_text("synth100.bsdl".into(), synthetic_two_package_bsdl()).unwrap();
+        let sender = begin_slow_file_load(&mut h);
+        sender.send(Ok(Some(loaded))).unwrap();
+        h.run();
+
+        {
+            let draft = draft_of(&h);
+            assert_eq!(draft.preview.rows.len(), 100);
+            assert!(draft.preview.rows.iter().all(|row| row.electrical_type.is_some()));
+            assert!(draft.preview.can_accept());
+            let bsdl = draft.bsdl.as_ref().expect("expected BSDL preview state");
+            assert_eq!(bsdl.preview.entity, "SYNTH100");
+            assert_eq!(bsdl.preview.default_package.as_deref(), Some("TQFP100"));
+            assert_eq!(bsdl.preview.not_mapped(), ["TQFP100", "FBGA100"]);
+            assert!(bsdl.preview.packages.iter().all(|pkg| pkg.status == PackageStatus::NotMapped && pkg.package.is_none()));
+        }
+        h.get_by_label("Entity: SYNTH100 · Default package: TQFP100 · 2 packages (0 mapped · 2 not mapped)");
+        h.get_by_label("Not mapped: TQFP100, FBGA100");
+        h.get_by_label("Pad map: TCK→1, TMS→2, TDI→3, TRST_N→4, …, NC→100 (100 assigned)");
+        h.get_by_label("Pad map: TCK→A1, TMS→A2, TDI→A3, TRST_N→A4, …, NC→K10 (100 assigned)");
+
+        // Choose the exact loaded QFP footprint for TQFP100 and leave FBGA100 unmapped.
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Footprint for TQFP100").click();
+        h.run();
+        click(&mut h, "bsdl-fixture/tqfp-100 rev 1 (100 pads)");
+
+        {
+            let draft = draft_of(&h);
+            let bsdl = draft.bsdl.as_ref().expect("expected BSDL preview state");
+            assert_eq!(bsdl.error, None);
+            assert_eq!(bsdl.preview.not_mapped(), ["FBGA100"]);
+            let [qfp, bga] = bsdl.preview.packages.as_slice() else {
+                panic!("expected two BSDL packages");
+            };
+            assert_eq!(qfp.name, "TQFP100");
+            assert_eq!(qfp.status, PackageStatus::Mapped);
+            assert!(qfp.findings.is_empty(), "{:?}", qfp.findings);
+            assert_eq!(qfp.mapped_terminal_count, 100);
+            assert_eq!(qfp.pad_count, 100);
+            let package = qfp.package.as_ref().expect("expected mapped native Package");
+            assert_eq!(package.footprint, Reference { library: "bsdl-fixture".into(), id: "tqfp-100".into(), revision: 1 });
+            assert_eq!(package.mapping.len(), 100);
+            assert!(package.mapping.iter().all(|(terminal, mapped_pads)| mapped_pads == &vec![terminal.clone()]));
+            package.validate().unwrap();
+
+            assert_eq!(bga.name, "FBGA100");
+            assert_eq!(bga.status, PackageStatus::NotMapped);
+            assert!(bga.package.is_none() && bga.footprint.is_none());
+            assert_eq!(bga.mapped_terminal_count, 100);
+        }
+        h.get_by_label("Entity: SYNTH100 · Default package: TQFP100 · 2 packages (1 mapped · 1 not mapped)");
+        h.get_by_label("Not mapped: FBGA100");
+        h.get_by_label("Mapped (100 terminals → bsdl-fixture/tqfp-100 rev 1) · 100 terminals · 100 pads");
+        assert_history_unchanged(&h, doc_id, &before);
+
+        // Editing the source text invalidates stale BSDL maps and removes the BSDL section.
+        type_multiline(&mut h, &["edited"]);
+        assert!(draft_of(&h).bsdl.is_none());
+        assert!(h.query_by_label("BSDL packages").is_none());
+        assert!(h.query_by_label("Not mapped: FBGA100").is_none());
     }
 
     /// Snapshot state: short host viewport (960x420) scrolled to the dialog footer.
