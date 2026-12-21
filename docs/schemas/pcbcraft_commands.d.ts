@@ -983,10 +983,12 @@ export interface CommandSignatures {
     "query"?: string;
   }): unknown;
   "library.where_used"(options: {
+    "all_revisions"?: boolean;
     "definition": string;
     "definition_revision": number;
     "kind": ("symbol" | "footprint" | "category" | "part" | "manufacturer_part" | "model");
     "library": string;
+    "project_paths"?: Array<string>;
   }): unknown;
   "matching_groups.create"(options: {
     "board"?: string;
