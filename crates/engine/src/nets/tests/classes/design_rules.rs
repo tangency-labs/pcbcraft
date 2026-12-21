@@ -267,7 +267,7 @@ fn net_scoped_rule_set_refuses_missing_or_inactive_net_then_applies_after_correc
     assert_eq!(target_hit["winner"]["value_nm"], 300_000);
     assert!(destination.execute(INSPECT, &clearance_query(other_net)).unwrap()["winner"].is_null());
 
-    assert!(destination.project().unwrap().design_rules().iter().any(|rule| *rule == unrelated_before));
+    assert!(destination.project().unwrap().design_rules().contains(&unrelated_before));
     for net in [target_net, other_net] {
         let width_query = json!({"resolve":{"board":dest_board,"net":net,"kind":"min_track_width_nm","mode":"live"}});
         let width_hit = destination.execute(INSPECT, &width_query).unwrap();
