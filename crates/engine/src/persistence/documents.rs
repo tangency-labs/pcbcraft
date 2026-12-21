@@ -8075,12 +8075,8 @@ mod tests {
         assert!(board_with_pair.net_registry.has_pairs());
         assert!(assert_instances_delta_exact(&board_with_pair) > assert_instances_delta_exact(&tied_zone_only));
 
-        board_inst_session
-            .apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 2_540_000, "expected_revision": board_inst_session.revision()}))
-            .unwrap();
-        board_inst_session
-            .execute(CREATE_PART_GROUP, &json!({"name": "Analog", "expected_revision": board_inst_session.revision()}))
-            .unwrap();
+        board_inst_session.apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 2_540_000, "expected_revision": board_inst_session.revision()})).unwrap();
+        board_inst_session.execute(CREATE_PART_GROUP, &json!({"name": "Analog", "expected_revision": board_inst_session.revision()})).unwrap();
         let board_group_id = board_inst_session.project().unwrap().part_groups().groups[0].id;
         let board_member = board_inst_session.project().unwrap().part_instance_addresses().next().unwrap();
         board_inst_session
@@ -8169,12 +8165,8 @@ mod tests {
         assert!(assert_instances_delta_exact(&schem_plain) > 0);
         let mut schem_mem_session = Session::default();
         schem_mem_session.open_snapshot(Arc::new(schem_plain.clone()));
-        schem_mem_session
-            .apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 2_540_000, "expected_revision": schem_mem_session.revision()}))
-            .unwrap();
-        schem_mem_session
-            .execute(CREATE_PART_GROUP, &json!({"name": "SchemGroup", "expected_revision": schem_mem_session.revision()}))
-            .unwrap();
+        schem_mem_session.apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 2_540_000, "expected_revision": schem_mem_session.revision()})).unwrap();
+        schem_mem_session.execute(CREATE_PART_GROUP, &json!({"name": "SchemGroup", "expected_revision": schem_mem_session.revision()})).unwrap();
         let schem_group_id = schem_mem_session.project().unwrap().part_groups().groups[0].id;
         let schem_member = schem_mem_session.project().unwrap().part_instance_addresses().next().unwrap();
         schem_mem_session
