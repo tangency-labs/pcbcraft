@@ -2214,14 +2214,7 @@ mod tests {
         drc.finish_completion(
             &session,
             None,
-            jobs::Completion {
-                id: drc.generation,
-                source: page0_source,
-                report: Ok(None),
-                schedule_failure: None,
-                queue_wait_ns: 0,
-                run_ns: 0,
-            },
+            jobs::Completion { id: drc.generation, source: page0_source, report: Ok(None), schedule_failure: None, queue_wait_ns: 0, run_ns: 0 },
         );
         assert!(!drc.restoring);
         assert_eq!(drc.destination, None);
