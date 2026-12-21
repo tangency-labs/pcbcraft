@@ -1353,11 +1353,11 @@ fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
     assert_eq!(after.loads[0].reference, "U1");
     assert_eq!(after.summary.reference_nets, 1, "stale reference display is preserved");
     assert_eq!(after.reference_nets[0].net_id, Some(a_id));
-    assert_eq!(after.reference_nets[0].referenced_by, vec![format!("net-{b_id}")]);
+    assert_eq!(after.reference_nets[0].referenced_by, vec![b_id.to_string()]);
 
     let review_items: Vec<_> = after.unresolved.iter().filter(|item| item.kind == UnresolvedKind::RuleVoltageNeedsReview).collect();
     assert_eq!(review_items.len(), 1);
-    assert_eq!(review_items[0].rail.as_deref(), Some(format!("net-{b_id}").as_str()));
+    assert_eq!(review_items[0].rail.as_deref(), Some(b_id.to_string().as_str()));
     assert_eq!(review_items[0].reasons, vec!["net_split".to_owned()]);
     assert!(after.unresolved.iter().any(|item| item.kind == UnresolvedKind::MissingPowerRole));
 
@@ -1406,6 +1406,6 @@ fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
     assert_eq!(rail_voltage.reasons, vec!["net_split".to_owned()]);
     let a2_reviews: Vec<_> = stale_zero.unresolved.iter().filter(|item| item.kind == UnresolvedKind::RuleVoltageNeedsReview).collect();
     assert_eq!(a2_reviews.len(), 1);
-    assert_eq!(a2_reviews[0].rail.as_deref(), Some(format!("net-{a2_id}").as_str()));
+    assert_eq!(a2_reviews[0].rail.as_deref(), Some(a2_id.to_string().as_str()));
     assert_eq!(a2_reviews[0].reasons, vec!["net_split".to_owned()]);
 }
