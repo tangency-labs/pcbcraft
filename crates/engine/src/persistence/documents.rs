@@ -7969,6 +7969,7 @@ mod tests {
         assert!(plain_group_entry_delta > 0);
 
         // With simulation_setup only, clearing matching_groups drops "simulation_setup": true.
+        let schem_sheet = schem_plain.sheets[0].sheet_id.to_string();
         let mut sim_session = Session::default();
         sim_session.open_snapshot(Arc::new(schem_plain.clone()));
         sim_session
@@ -7976,6 +7977,7 @@ mod tests {
                 SET_SETUP,
                 &json!({
                     "expected_revision": sim_session.revision(),
+                    "sheet": schem_sheet,
                     "configuration": SimConfig { playback_speed: 2.0, ..SimConfig::default() },
                 }),
             )
@@ -7990,7 +7992,13 @@ mod tests {
         comment_session
             .execute(
                 ADD_COMMENT,
-                &json!({"expected_revision":comment_session.revision(),"at":{"x_nm":0,"y_nm":0},"text":"Check bus","author":"Ada"}),
+                &json!({
+                    "expected_revision": comment_session.revision(),
+                    "sheet": schem_sheet,
+                    "at": {"x_nm": 0, "y_nm": 0},
+                    "text": "Check bus",
+                    "author": "Ada",
+                }),
             )
             .unwrap();
         let schem_comments = (*comment_session.snapshot().unwrap()).clone();
