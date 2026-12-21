@@ -7,7 +7,7 @@
 //! exporting again produces an empty diff.
 
 use super::{
-    BoardRules, ClassRules, RuleSet, ScopedRule,
+    ClassRules, RuleSet, ScopedRule,
     merge::{Section, same_pair},
 };
 use crate::{
