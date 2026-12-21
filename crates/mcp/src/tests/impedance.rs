@@ -252,7 +252,7 @@ fn routed_net_solve_matches_direct_headless_and_live() {
         || Ok(()),
     )
     .unwrap_err();
-    assert_eq!(cap_err.code, pcbcraft_engine::error_codes::ErrorCode::CapExceeded);
+    assert_eq!(cap_err.code(), pcbcraft_engine::error_codes::ErrorCode::CapExceeded);
 }
 
 /// Confirmed buried edge-coupled stripline sections yield matching forward, inverse_gap and
