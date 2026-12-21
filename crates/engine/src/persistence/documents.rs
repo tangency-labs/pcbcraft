@@ -3906,11 +3906,8 @@ pub(crate) fn reference_intent_omitted_bytes(
             drawings.observe(item);
         }
     }
-    let marker_bytes = if has_other_pad_override_marker_trigger(board_without_intent, has_stitch_groups, drawings) {
-        0
-    } else {
-        PAD_OVERRIDE_FORMAT_MARKER.len()
-    };
+    let marker_bytes =
+        if has_other_pad_override_marker_trigger(board_without_intent, has_stitch_groups, drawings) { 0 } else { PAD_OVERRIDE_FORMAT_MARKER.len() };
     Ok(entry_bytes.saturating_add(marker_bytes))
 }
 
