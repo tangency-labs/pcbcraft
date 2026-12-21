@@ -434,17 +434,27 @@ pub fn check_with(project: &Project, revision: u64, table: &ConflictTable) -> Re
 }
 
 #[cfg(test)]
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WorkCounts {
     watched_candidates: usize,
     detail_pins_visited: usize,
 }
 
 #[cfg(not(test))]
-#[derive(Default)]
 struct WorkCounts;
 
 impl WorkCounts {
+    fn new() -> Self {
+        #[cfg(test)]
+        {
+            Self { watched_candidates: 0, detail_pins_visited: 0 }
+        }
+        #[cfg(not(test))]
+        {
+            Self
+        }
+    }
+
     #[inline]
     fn record_watched_candidate(&mut self) {
         #[cfg(test)]
@@ -461,6 +471,9 @@ impl WorkCounts {
         }
     }
 }
+
+type FaceKey = (Uuid, u64, Side);
+type PinKey<'a> = (u64, &'a str);
 
 struct ParsedKey<'a> {
     child_sheet: Uuid,
@@ -532,7 +545,7 @@ fn screen_with(project: &Project, revision: u64, table: &ConflictTable, screen: 
 
 fn screen_with_work(project: &Project, revision: u64, table: &ConflictTable, screen: &mut Screen<'_>) -> (Report, WorkCounts) {
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, total_errors: 0, truncated: false };
-    let mut work = WorkCounts::default();
+    let mut work = WorkCounts::new();
     let pairs = boundaries(project);
     if pairs.is_empty() {
         return (report, work);
@@ -540,7 +553,7 @@ fn screen_with_work(project: &Project, revision: u64, table: &ConflictTable, scr
 
     // Index watched boundary-direction keys (open waivers and unresolved probe) by face so
     // aggregate prefix counting stays active even when `screen.watches()` is true.
-    let mut watched: BTreeMap<(Uuid, u64, Side), BTreeSet<(u64, &str)>> = BTreeMap::new();
+    let mut watched: BTreeMap<FaceKey, BTreeSet<PinKey<'_>>> = BTreeMap::new();
     let mut watched_pins: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
     if screen.watches() {
         for raw_key in screen.watched_keys() {
