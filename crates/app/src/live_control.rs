@@ -587,7 +587,7 @@ impl LibraryWait {
                 "The model import request ended before the import did; the import continues and may still save the model. Wait until library_editors.publication.busy is false, then read library_editors.notice"
             }
             Self::SourceRefresh => {
-                "The library refresh request ended before the reload did; the refresh continues and may still reload the source. Poll library.available_revisions, which is refused while the reload runs, until it answers"
+                "The library refresh request ended before the reload did; the refresh continues and may still reload the source. Poll inspect_editor until library_sources.reading is no longer this source, then read its status in library_sources.sources (Available, or why it did not reload)"
             }
         }
     }
@@ -1412,11 +1412,13 @@ impl PcbApp {
                 }
                 // The outcome of this refresh's own read: another read of the source may have
                 // started since and set its status to `Loading…`.
-                let status = match self.library_sources.read_outcome(ticket) {
-                    Some(outcome) => outcome.map(str::to_owned),
-                    None => self.library_sources.statuses.get(&source).cloned(),
-                };
-                Ok(self.refreshed_source(&source, status.as_deref()).map(|row| {
+                let outcome = self.library_sources.read_outcome(ticket).cloned().unwrap_or_else(|| {
+                    let status = self.library_sources.statuses.get(&source).cloned();
+                    let catalog =
+                        self.session.libraries().inspect().as_array().into_iter().flatten().find(|row| row["source"] == source.as_str()).cloned();
+                    crate::native_sources::ReadOutcome { status, catalog }
+                });
+                Ok(Self::refreshed_source(&source, &outcome).map(|row| {
                     reply["library_source"] = row;
                     reply
                 }))
@@ -1424,10 +1426,11 @@ impl PcbApp {
         }
     }
 
-    /// The outcome of the finished read of `source`, given the `status` that read left on it
-    /// (`None` when the source was removed): its catalog counts when it is available, otherwise
-    /// the status (the load error, or why the result was discarded) as a failure.
-    fn refreshed_source(&self, source: &str, status: Option<&str>) -> Result<Value, Failure> {
+    /// The reply for the finished read of `source`, built only from what that read left
+    /// (`outcome`): its name, counts and problems when it made the source available, otherwise
+    /// its status (the load error, or why the result was discarded) as a failure.
+    fn refreshed_source(source: &str, outcome: &crate::native_sources::ReadOutcome) -> Result<Value, Failure> {
+        let status = outcome.status.as_deref();
         if status != Some("Available") {
             let why = status.map_or_else(
                 || format!("Library source `{source}` was removed while it reloaded"),
@@ -1435,12 +1438,9 @@ impl PcbApp {
             );
             return Err(Failure::new(ErrorCode::Unavailable, why));
         }
-        let catalog = self.session.libraries().inspect();
-        let row = catalog
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|row| row["source"] == source)
+        let row = outcome
+            .catalog
+            .as_ref()
             .ok_or_else(|| Failure::new(ErrorCode::Unavailable, format!("Library source `{source}` is not in the catalog after reloading")))?;
         let count = |field: &str| row[field].as_u64().unwrap_or(0);
         Ok(json!({

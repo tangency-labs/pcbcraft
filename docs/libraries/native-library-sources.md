@@ -1151,9 +1151,14 @@ registered on this desktop, with or without `wait`, so it never opens a folder
 picker. It never fetches a Git connection: refreshing one needs its Library pane
 `view`. Without `view`, refresh takes only `source`. The command returns when the
 reload starts on a worker; pass `wait: true` (below) to have it return when the
-reload has finished, or poll `library.available_revisions` until the new
-revision appears before previewing it. That command is refused while the reload
-runs; `library.search` is not, and can still return the old catalog.
+reload has finished, or follow it in `inspect_editor`, which needs no open
+project: `library_sources.reading` names the local folder source being read
+(`null` when none), and `library_sources.sources` gives each registered local
+folder's status (`Loading…`, `Available`, or why it didn't load). Wait until
+`reading` is no longer your source, then read its status. In a project,
+`library.available_revisions` is refused while the reload runs and then lists the
+new revisions; `library.search` is not refused and can still return the old
+catalog.
 
 On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
 the picker, so an agent can finish the step without a person. `new` with `path`
@@ -1185,10 +1190,11 @@ Git connection, whose refresh can be cancelled and keep its old snapshot. The ed
 reply for up to 10 minutes, so start `pcbcraft-cli mcp` with a `--wait` at least
 that long (the configuration the editor copies uses 630 seconds); the default
 5-second client wait gives up first. The reply reports the outcome of the read
-this refresh started, even if another read of the source starts after it. A
-waiting request answered before the reload finishes, because it expired, its
-client disconnected or it reached its reply time, fails with code `no_reply`:
-the reload carries on and may still update the source.
+this refresh started, with the counts that read loaded, even if another read of
+the source starts or finishes after it. A waiting request answered before the
+reload finishes, because it expired, its client disconnected or it reached its
+reply time, fails with code `no_reply`: the reload carries on and may still
+update the source. Follow it in `inspect_editor.library_sources` as above.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
 exact symbol/footprint/part/orderable, or switches to the open document when that

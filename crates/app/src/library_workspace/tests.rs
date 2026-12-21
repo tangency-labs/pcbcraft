@@ -2569,3 +2569,94 @@ fn view_less_and_waited_refresh_never_start_git_work() {
     }
     assert_eq!(app.library_sources.registered.iter().filter(|r| r.source == "git-shelf" || r.source == shelf).count(), 2);
 }
+
+/// A waited refresh's counts come from the read it started, as its state does: a second refresh
+/// of the same source that finishes, with one footprint fewer, before the held reply is built
+/// doesn't change the first reply. The catalog itself has the second read's count (review of
+/// #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn waited_refresh_counts_come_from_its_own_read() {
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let (mut app, temp, source) = app_with_registered_shelf(&ctx);
+    let footprints = |app: &PcbApp| {
+        app.session.libraries().inspect().as_array().unwrap().iter().find(|s| s["source"] == source).unwrap()["footprints"].as_u64().unwrap()
+    };
+    let before = footprints(&app);
+    let finish = |app: &mut PcbApp| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.library_sources.busy() {
+            assert!(Instant::now() < deadline, "the read never finished");
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_source",
+        "params":{"action":"refresh","source":source,"wait":true},"inspect":false}});
+    let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+    finish(&mut app);
+    assert!(replies.try_recv().is_err(), "nothing answered the request yet");
+    // A second refresh, without wait, rereads the folder with one footprint removed.
+    let shelf = temp.path().join("shelf");
+    let removed = std::fs::read_dir(shelf.join("footprints")).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(&removed).unwrap();
+    app.run_window_command(&ctx, "app.library_source", &json!({"action":"refresh","source":source})).unwrap();
+    finish(&mut app);
+    assert_eq!(footprints(&app), before - 1, "the second read reloaded the folder");
+    app.poll_remote_library_waits(&ctx);
+    let reply = replies.try_recv().unwrap();
+    assert_eq!(reply["result"]["library_source"]["state"], "available", "{reply}");
+    assert_eq!(reply["result"]["library_source"]["footprints"], before, "{reply}");
+
+    // An ordinary waited refresh reports the folder as it is now.
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_source",
+        "params":{"action":"refresh","source":source,"wait":true},"inspect":false}});
+    let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+    finish(&mut app);
+    app.poll_remote_library_waits(&ctx);
+    let reply = replies.try_recv().unwrap();
+    assert_eq!(reply["result"]["library_source"]["state"], "available", "{reply}");
+    assert_eq!(reply["result"]["library_source"]["footprints"], before - 1, "{reply}");
+}
+
+/// With no project open, a refresh of a registered local folder can be followed in
+/// `inspect_editor.library_sources`: `reading` names the source while it reloads, then is
+/// null, and its status goes from `Loading…` to `Available` (review of #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn folder_refresh_is_followed_in_inspect_editor_without_a_project() {
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    assert!(app.session.project().is_none());
+    let temp = tempfile::tempdir().unwrap();
+    let shelf = temp.path().join("shelf");
+    copy_tree(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &shelf);
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "shelf".into(),
+        path: shelf.to_str().unwrap().into(),
+        name: "Shelf".into(),
+        writable: true,
+    });
+    let release = app.library_sources.hold_refresh_for_test("shelf", app.session.libraries().generation());
+    let status = |app: &PcbApp| crate::window_commands::inspect_editor(app)["library_sources"].clone();
+    assert_eq!(status(&app), json!({"reading":"shelf","sources":{"shelf":"Loading…"}}));
+    release();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() {
+        assert!(Instant::now() < deadline, "the held read never finished");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.run_window_command(&ctx, "app.library_source", &json!({"action":"refresh","source":"shelf"})).unwrap();
+    assert_eq!(status(&app)["reading"], "shelf");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() {
+        assert!(Instant::now() < deadline, "the refresh never finished");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(status(&app), json!({"reading":null,"sources":{"shelf":"Available"}}));
+    assert!(app.session.project().is_none());
+}

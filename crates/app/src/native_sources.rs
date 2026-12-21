@@ -8,7 +8,7 @@ pub(crate) mod items;
 pub(super) mod lifecycle;
 use pcbcraft_engine::library::sources::{self, NativeSource};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::{
     Arc,
     mpsc::{self, Receiver, TryRecvError},
@@ -109,9 +109,17 @@ pub(super) struct Sources {
     /// How many source reads have finished, whatever their outcome. Reads run one at a time,
     /// so the running read is number `finished + 1`; see [`Self::running_read`].
     finished: u64,
-    /// The latest finished reads, by ticket, with the status each left on its source (`None`
-    /// when the source was removed), oldest first and at most [`READ_OUTCOMES`] of them.
-    read_outcomes: std::collections::VecDeque<(u64, Option<String>)>,
+    /// The latest finished reads, by ticket, oldest first and at most [`READ_OUTCOMES`] of them.
+    read_outcomes: std::collections::VecDeque<(u64, ReadOutcome)>,
+}
+
+/// What one finished source read left: the source's status (`None` when the source was
+/// removed) and, when that read made it available, the source's catalog row at that moment
+/// (name, counts and problems), so a later read can't change what is reported for this one.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ReadOutcome {
+    pub(super) status: Option<String>,
+    pub(super) catalog: Option<Value>,
 }
 
 /// How many finished reads' outcomes [`Sources`] keeps for waited refreshes to collect.
@@ -408,11 +416,25 @@ impl Sources {
         self.finished
     }
 
-    /// The status the read with `ticket` left on its source when it finished: `Some(None)` if
-    /// the source was removed, and `None` if that outcome is no longer kept (or the read hasn't
-    /// finished), when a caller falls back to the source's current status.
-    pub(super) fn read_outcome(&self, ticket: u64) -> Option<Option<&str>> {
-        self.read_outcomes.iter().find(|(done, _)| *done == ticket).map(|(_, outcome)| outcome.as_deref())
+    /// What the read with `ticket` left when it finished, or `None` if that outcome is no longer
+    /// kept (or the read hasn't finished), when a caller falls back to the current state.
+    pub(super) fn read_outcome(&self, ticket: u64) -> Option<&ReadOutcome> {
+        self.read_outcomes.iter().find(|(done, _)| *done == ticket).map(|(_, outcome)| outcome)
+    }
+
+    /// The local folder reads for `inspect_editor.library_sources`: the source being read now
+    /// (`null` when none), and the status of every registered local folder (`Loading…` while
+    /// read, `Available`, or why it isn't). A caller needs no open project to follow a refresh.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn folder_status(&self) -> Value {
+        let reading = self.job.as_ref().map(|job| job.source.as_str());
+        let sources: std::collections::BTreeMap<_, _> = self
+            .registered
+            .iter()
+            .filter(|r| !r.path.is_empty() && !r.path.starts_with(git::PREFIX))
+            .filter_map(|r| self.statuses.get(&r.source).map(|text| (&r.source, text.chars().take(512).collect::<String>())))
+            .collect();
+        json!({"reading": reading, "sources": sources})
     }
 
     /// End the running read, counting it as finished.
@@ -724,8 +746,11 @@ impl Sources {
         if let Some((ticket, source)) = finishing
             && self.finished >= ticket
         {
-            let outcome = self.statuses.get(&source).cloned();
-            self.read_outcomes.push_back((ticket, outcome));
+            let status = self.statuses.get(&source).cloned();
+            let catalog = (status.as_deref() == Some("Available"))
+                .then(|| session.libraries().inspect().as_array().into_iter().flatten().find(|row| row["source"] == source.as_str()).cloned())
+                .flatten();
+            self.read_outcomes.push_back((ticket, ReadOutcome { status, catalog }));
             while self.read_outcomes.len() > READ_OUTCOMES {
                 self.read_outcomes.pop_front();
             }

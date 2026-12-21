@@ -2780,6 +2780,7 @@ mod live {
         inspection["view_presets"] = app.view_presets.inspect();
         #[cfg(not(target_arch = "wasm32"))]
         {
+            inspection["library_sources"] = app.library_sources.folder_status();
             inspection["versions"] = app.inspect_versions();
             inspection["version_restore"] = app.inspect_version_restores();
         }
