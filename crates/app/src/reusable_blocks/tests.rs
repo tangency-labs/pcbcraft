@@ -1086,10 +1086,31 @@ fn detached_insert_selection_targets_origin_and_close_dismisses_dialog() {
     dest.run();
     let ctx = dest.ctx.clone();
     dest.state_mut().begin_insert_block_active(&ctx, None);
-    dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text })).unwrap();
+    dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text.clone() })).unwrap();
     dest.step();
     assert!(matches!(dest.state().dialog, Dialog::InsertBlock(_)));
     dest.state_mut().close_editor_host(detached_host, &ctx);
     assert!(matches!(dest.state().dialog, Dialog::None), "closing detached host must dismiss Dialog::InsertBlock");
     assert!(!dest.state().reusable_block_files.job_busy(), "closing detached host must cancel any in-flight block job");
+
+    // 3. Closing a detached host after starting Insert Block… but before the async picker returns
+    // discards the late result without opening a dialog, starting a job, mutating, or sticking busy.
+    let detached_host_2 = dest.state_mut().views.open_window(main_view).unwrap();
+    dest.state_mut().bind_editor_host(detached_host_2);
+    dest.run();
+    let rev_before = dest.state().session.revision();
+    let symbols_before = dest.state().session.project().unwrap().symbols().len();
+    let ctx = dest.ctx.clone();
+    dest.state_mut().begin_insert_block_active(&ctx, None);
+    assert!(dest.state().reusable_block_files.busy());
+    assert!(matches!(dest.state().dialog, Dialog::None));
+    dest.state_mut().close_editor_host(detached_host_2, &ctx);
+    dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text })).unwrap();
+    dest.step();
+    assert!(matches!(dest.state().dialog, Dialog::None), "late open after host close must not open Dialog::InsertBlock");
+    assert!(!dest.state().reusable_block_files.job_busy(), "late open after host close must not start a preview job");
+    assert!(!dest.state().reusable_block_files.busy(), "late open after host close must clear busy flag");
+    assert_eq!(dest.state().session.revision(), rev_before, "late open after host close must not mutate session");
+    assert_eq!(dest.state().session.project().unwrap().symbols().len(), symbols_before, "late open after host close must not insert symbols");
+    assert!(dest.state().message.is_none(), "late open after host close must not leave an error message");
 }

@@ -851,6 +851,7 @@ impl PcbApp {
                 self.message = None;
                 self.file_notice = Some("Requested reusable block download; check your browser".into());
             }
+            (PendingKind::Open { source, .. }, _) if self.views.owner(source.view()).is_none() => {}
             (PendingKind::Open { source, authority, sheet, at }, Ok(Outcome::Loaded { text })) => {
                 self.open_insert_block_dialog(ctx, source, authority, sheet, at, text);
             }
@@ -1003,6 +1004,9 @@ impl PcbApp {
         at: Option<Point>,
         text: String,
     ) {
+        if self.views.owner(source.view()).is_none() {
+            return;
+        }
         if self.session.scope() == SessionScope::ReadOnly {
             self.message = Some("This project is read-only.".into());
             return;
