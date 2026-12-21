@@ -2128,6 +2128,7 @@ impl CopperEditJob {
                 let needs_relations = self.candidate.as_ref().is_some_and(|candidate| {
                     relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate)
                 });
+                let needs_loop_islands = self.needs_loop_removal();
                 if let (Some(builder), Some(lands), Some(candidate)) = (&mut self.builder, &self.lands, &self.candidate) {
                     let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
                     let members = builder.members();
@@ -2147,7 +2148,6 @@ impl CopperEditJob {
                             || candidate.has_dimensional_net_classes()
                             || vias.iter().any(|v| v.net_assignment.is_some())
                             || has_placed_net_ties(candidate));
-                    let needs_loop_islands = self.needs_loop_removal();
                     if needs_class_islands {
                         let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
                         let ties = direct_pad_ties(candidate, self.context.source.target);
