@@ -2549,7 +2549,9 @@ fn clipped_loop_removal_preview_holds_commit_until_visible_or_cancelled() {
 
     // 1. Clipped commit stays held, settles without repaint spin, and Escape cancels cleanly.
     start_and_finish_clipped(&mut h);
+    assert!(h.ctx.has_requested_repaint(), "entering the clipped hold must refresh the status bar");
     h.run();
+    h.get_by_label("Loop removal extends outside the view — pan or zoom out to inspect, or press Esc to cancel");
     assert_eq!(h.state().session.revision(), rev0, "clipped loop removal must not publish");
     assert!(h.state().views.active.board.tracks.preview_clipped_for_test());
     assert!(!h.state().views.active.board.tracks.painted_loop_preview());
@@ -2576,6 +2578,7 @@ fn clipped_loop_removal_preview_holds_commit_until_visible_or_cancelled() {
     assert_eq!(h.state().session.revision(), rev0, "first unclipped frame must not publish yet");
     assert!(h.state().views.active.board.tracks.painted_loop_preview());
     assert!(!h.state().views.active.board.tracks.preview_clipped_for_test());
+    assert!(h.ctx.has_requested_repaint(), "returning to view must refresh the status bar");
 
     // Pan/zoom away again before the second frame -> must reset gate and keep holding.
     h.state_mut().views.active.camera.set_zoom(12.0);

@@ -2667,6 +2667,10 @@ impl PcbApp {
                     if self.views.active.board.drawing.tool == Some(board_drawing::Tool::Code) {
                         ui.label(dim("Click to place · R to rotate · Esc to cancel"));
                     }
+                    // Keep the inspection prompt ahead of long tool hints on narrow canvases.
+                    if let Some(status) = self.views.active.board.tracks.preparation_status() {
+                        ui.label(dim(status));
+                    }
                     if self.views.active.board.tracks.tool {
                         ui.label(dim(if self.views.active.board.tracks.routing() {
                             "Route · Shift+Click next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
@@ -2679,9 +2683,6 @@ impl PcbApp {
                     }
                     if self.views.active.board.tracks.bundle.tool {
                         ui.label(dim(self.views.active.board.tracks.bundle.prompt(&self.keymap)));
-                    }
-                    if let Some(status) = self.views.active.board.tracks.preparation_status() {
-                        ui.label(dim(status));
                     }
                     if !empty {
                         ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, &self.session)));

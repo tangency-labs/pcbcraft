@@ -3775,6 +3775,16 @@ impl OffscreenRemovalEdges {
 /// any off-screen point holds publication and shows outward edge indicator(s) on the clipped
 /// side(s).
 pub(super) fn paint_loop_removal_preview(painter: &egui::Painter, rect: Rect, camera: &Camera, view: BoardView<'_>, state: &mut State) {
+    let was_clipped = state.preparation.preview_clipped();
+    paint_removal_overlay(painter, rect, camera, view, state);
+    // The status bar was drawn before the canvas. Refresh it on either transition, including
+    // hover and unresolved copper, without keeping a held commit repainting while idle.
+    if was_clipped != state.preparation.preview_clipped() {
+        painter.ctx().request_repaint();
+    }
+}
+
+fn paint_removal_overlay(painter: &egui::Painter, rect: Rect, camera: &Camera, view: BoardView<'_>, state: &mut State) {
     let Some(preview) = state.loop_removal_preview() else { return };
     let clip = painter.clip_rect().intersect(rect);
     let mut all_visible = clip.is_positive();
