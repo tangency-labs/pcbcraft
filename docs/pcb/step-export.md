@@ -52,7 +52,7 @@ Only placed footprints participate; schematic-only parts have no position.
 
 Only models whose records explicitly allow redistribution can be included.
 The export lists other placements as `redistribution_not_allowed` or
-`redistribution_unknown`. Imported STEP bodies without a permission record
+`redistribution_unknown`. Readable imported STEP bodies without a permission record
 fall into the latter group, even if they appear in the preview. If a selected
 model's bytes differ in size or hash from its record, the export stops without
 writing an assembly. Board-only export does not check component bytes.
@@ -65,7 +65,9 @@ Unbound reasons follow the words of
 the [model states](../design/3d-model-records.md#model-states) where they
 apply: no model is bound, the package has no 3D body, the project does not pin
 the model record, the project does not carry the model bytes, or the STEP
-reader refused one of its solids.
+reader refused one of its solids. `linked STEP body unavailable` and
+`embedded STEP body unavailable` indicate missing imported bodies, not
+redistribution decisions.
 
 - **MCP (`pcb.export_step`)** returns structured lists of `components` (each
   written part's reference and placement ID), `excluded` (parts left out by
@@ -97,17 +99,21 @@ reader refused one of its solids.
   the board has unsupported via teardrops. The error explains why. Intentionally
   removed pours stay unfilled. Turn off copper to export the mechanical assembly
   without it.
-- The CLI and MCP never replace an existing file, and refuse a destination
-  inside the opened split project folder. In the editor the system Save dialog
-  chooses the file and asks before replacing one.
+- CLI and MCP create a new file and check that its destination is outside the
+  opened split project. On Unix, use a trusted output directory and keep it
+  and its ancestors in place during export. The checks cannot prevent a
+  concurrent move into the project: even a failed export can leave an empty
+  or populated file there, and a move during final confirmation can go
+  undetected. In the editor the system Save dialog asks before replacing a file.
 - `pcb.export_step` runs only in edit-scope sessions; a `--read-only` session
   refuses it with `out_of_scope`.
 
 ## Deterministic output
 
-The same project and options always give the same bytes: the file header
-carries no time stamp, and the board, copper and parts are written in board
-order.
+With the same project, options and available model assets, the bytes repeat:
+the header carries no time stamp and the board, copper and parts are written
+in board order. An allowed linked model that goes offline between exports
+can change both the assembly and the unbound list.
 
 ## Examples
 
@@ -122,7 +128,8 @@ pcbcraft-cli export-step board.pc board-with-copper.step --copper --exclude-dnp
 
 The MCP result lists `components`, `excluded` and `unbound` (each with
 `reference`, `footprint` and, where it applies, `reason`), `copper_layers`,
-`origin_nm`, `thickness_nm`, `bytes` and the written `path`.
+`origin_nm`, `thickness_nm`, `bytes` and the written `path`. For a split
+project, `path` uses the resolved output directory, not a directory alias.
 
 ## Not covered yet
 

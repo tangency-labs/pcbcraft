@@ -471,12 +471,31 @@ pub(super) fn same_open_file(_: &File, _: &File) -> io::Result<bool> {
 pub struct PreviewFolder(pub(super) Directory);
 
 impl PreviewFolder {
-    /// Hold an opened split project's directory for external output checks in an edit session.
+    /// Bind a split project's directory for external output checks.
     ///
     /// # Errors
     /// Returns the resolution or open error instead of silently dropping protection.
     pub fn for_project(path: &Path) -> io::Result<Self> {
         Self::open(&std::fs::canonicalize(path)?)
+    }
+
+    /// Retain the reader's identity without blocking Windows directory maintenance between exports.
+    ///
+    /// # Errors
+    /// Fails if a delete-sharing handle cannot be obtained for the same pinned directory.
+    pub fn into_session(self) -> io::Result<SessionFolder> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, default sharing includes DELETE.
+            let file = fs::OpenOptions::new().read(true).custom_flags(0x02000000 | 0x00200000).open(&self.0.path)?;
+            if !same_open_file(&self.0.file, &file)? {
+                return Err(io::Error::other("Project folder changed while opening"));
+            }
+            Ok(SessionFolder { file, path: self.0.path })
+        }
+        #[cfg(not(windows))]
+        Ok(SessionFolder { folder: self })
     }
 
     /// Windows uses paths for child opens, so keep every ancestor pinned during bound reads.
@@ -486,6 +505,36 @@ impl PreviewFolder {
         #[cfg(not(windows))]
         let root = Directory::open(resolved)?;
         Ok(Self(root))
+    }
+}
+
+/// A split editor session's original directory identity, without long-lived Windows path pins.
+#[derive(Debug)]
+pub struct SessionFolder {
+    #[cfg(windows)]
+    file: File,
+    #[cfg(windows)]
+    path: PathBuf,
+    #[cfg(not(windows))]
+    folder: PreviewFolder,
+}
+
+impl SessionFolder {
+    /// Pin the reader's folder for one export, checking identity before accepting a Windows path.
+    ///
+    /// # Errors
+    /// Refuses a missing or replaced project directory on Windows.
+    pub fn for_export(&self) -> io::Result<PreviewFolder> {
+        #[cfg(windows)]
+        {
+            let folder = PreviewFolder::open(&self.path)?;
+            if !same_open_file(&self.file, &folder.0.file)? {
+                return Err(io::Error::other("Project folder changed since opening"));
+            }
+            Ok(folder)
+        }
+        #[cfg(not(windows))]
+        Ok(PreviewFolder(self.folder.0.clone()))
     }
 }
 
@@ -513,6 +562,11 @@ impl ExternalOutput {
         #[cfg(unix)]
         bound.check_parent_chain()?;
         Ok(bound)
+    }
+
+    /// The output name under the directory resolved at bind time, independent of later alias changes.
+    pub fn resolved_path(&self) -> std::path::PathBuf {
+        self.resolved.join(&self.name)
     }
 
     fn walk(resolved: &Path, excluded: Option<&Directory>) -> io::Result<Directory> {

@@ -1102,6 +1102,11 @@ STEP assembly with `pcb.export_step`, as **File → Export STEP…** does:
 ```
 
 `path` must be absolute and unused, and outside the opened project folder.
+For split projects the result names the resolved output directory. On Unix,
+keep that directory and its ancestors stable: a concurrent move can put the
+file inside the project even if the command fails, or escape the final check.
+On Windows, reopen the session after moving the project; export refuses a
+missing or replaced project directory.
 `include_components` (default `true`), `include_copper` (default `false`) and
 `exclude_dnp` (default `false`) choose what the file holds, and `board` names a
 board when the project has several. `origin_nm` (default `[0, 0, 0]`) gives the

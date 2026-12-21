@@ -108,8 +108,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         With --copper, unavailable pours or via teardrops stop the export.
                         The board needs a Board Outline and a finished thickness in Board Setup. Parts
                         with unavailable models or without redistribution permission are listed.
-                        A model size or hash mismatch stops export. The project is unchanged. Use a new
-                        output path outside the input project folder, if any.
+                        A model size or hash mismatch stops export. Choose a new path outside the project.
+                        On Unix keep the output directory and its ancestors stable: concurrent moves
+                        can leave output inside a split project even if export reports an error.
        pcbcraft-cli check PROJECT [--erc] [--drc] [--fail-on error|warning|none] [--json FILE]
                         Run the electrical and design rules checks and print a summary. --erc or
                         --drc runs only that check. --json writes the full reports to a new file,
@@ -250,16 +251,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 return usage_error();
             };
             let project = path.map(|path| load_project(path, scope)).transpose();
-            project.and_then(|project| {
-                let output_guard = project
-                    .as_ref()
-                    .and_then(|opened| opened.saved.as_ref())
-                    .filter(|(_, baseline)| baseline.encoding() == Encoding::Json)
-                    .map(|(_, baseline)| pcbcraft_storage::PreviewFolder::for_project(baseline.path()))
-                    .transpose()
-                    .map_err(|error| format!("could not protect the opened project folder: {error}"))?;
-                serve(Box::new(CliHeadless::new(headless(scope, path, project)).with_protected_folder(output_guard)))
-            })
+            project.and_then(|project| serve(Box::new(CliHeadless::from_opened(scope, path, project))))
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{}", usage());
@@ -422,8 +414,8 @@ fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
 /// keeping live `ui.screenshot` semantics untouched.
 struct CliHeadless {
     inner: Headless,
-    /// The opened split project folder, which `pcb.export_step` never writes into.
-    protected: Option<pcbcraft_storage::PreviewFolder>,
+    /// Directory identity from the split reader, used to check STEP destinations.
+    protected: Option<pcbcraft_storage::SessionFolder>,
 }
 
 impl CliHeadless {
@@ -431,8 +423,14 @@ impl CliHeadless {
         Self { inner, protected: None }
     }
 
+    /// Move the reader's output guard into the backend before handing the save baseline to `headless`.
+    fn from_opened(scope: SessionScope, path: Option<&Path>, mut project: Option<Opened>) -> Self {
+        let folder = project.as_mut().and_then(|opened| opened.folder.take());
+        Self::new(headless(scope, path, project)).with_protected_folder(folder)
+    }
+
     /// Refuse `pcb.export_step` destinations inside `folder`, the opened project's own folder.
-    fn with_protected_folder(mut self, folder: Option<pcbcraft_storage::PreviewFolder>) -> Self {
+    fn with_protected_folder(mut self, folder: Option<pcbcraft_storage::SessionFolder>) -> Self {
         self.protected = folder;
         self
     }
@@ -441,7 +439,7 @@ impl CliHeadless {
         json!({
             "id": EXPORT_STEP_COMMAND,
             "title": "Export STEP Assembly",
-            "summary": "Write the board solid and each placed footprint's bound 3D model as one AP242 STEP assembly at a new absolute path, as File › Export STEP… does. Component occurrences are named by reference designator; the board is `board`. The board needs a Board Outline and a declared finished thickness. Missing or unreadable models are listed in `unbound`; models without redistribution permission and parts left out by the options are listed in `excluded`. A selected model's size or hash mismatch stops export. Identical inputs give identical bytes. An existing file, or one inside the opened project folder, is refused. Edit-scope sessions only; the project is never changed.",
+            "summary": "Write the board solid and each placed footprint's bound 3D model as one AP242 STEP assembly at a new absolute path, as File › Export STEP… does. Component occurrences are named by reference designator; the board is `board`. The board needs a Board Outline and a declared finished thickness. Missing or unreadable models are listed in `unbound`; models without redistribution permission and parts left out by the options are listed in `excluded`. A selected model's size or hash mismatch stops export. Identical inputs including available models give identical bytes. Edit scope only. Creates a new file and checks it is outside the split project. On Unix keep the output directory and its ancestors stable: concurrent moves can leave output inside the project on success or failure. For split projects the reply names the resolved destination.",
             "params": {
                 "type": "object",
                 "additionalProperties": false,
@@ -495,7 +493,10 @@ impl CliHeadless {
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err(invalid(format!("{} already exists; existing files are never replaced. Choose an unused destination.", path.display())));
         }
-        let destination = NewOutput::bind(&path, self.protected.as_ref(), "STEP output").map_err(invalid)?;
+        let folder = self.protected.as_ref().map(pcbcraft_storage::SessionFolder::for_export).transpose().map_err(|e| invalid(e.to_string()))?;
+        let destination = NewOutput::bind(&path, folder.as_ref(), "STEP output").map_err(invalid)?;
+        let written_path =
+            destination.destination().into_os_string().into_string().map_err(|_| invalid("resolved output path is not UTF-8".into()))?;
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
         let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
@@ -504,7 +505,7 @@ impl CliHeadless {
             .map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
         destination.write(&export.step).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let mut reply = export.summary();
-        reply["path"] = json!(path.display().to_string());
+        reply["path"] = json!(written_path);
         Ok(reply)
     }
 
@@ -928,6 +929,7 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
 /// A project opened for a headless session: the snapshot it serves and, in edit scope, that
 /// same snapshot with the storage baseline that `file.save` writes back against.
 struct Opened {
+    folder: Option<pcbcraft_storage::SessionFolder>,
     project: Arc<Project>,
     saved: Option<(Arc<Project>, Baseline)>,
 }
@@ -941,7 +943,7 @@ struct Opened {
 /// warrant a warning, but a failed stderr write must not prevent MCP startup.
 fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     let opened = match scope {
-        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None }),
+        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None, folder: None }),
         SessionScope::Edit => open_for_edit(path),
     }
     .map_err(|error| format!("could not open {}: {error}", path.display()))?;
@@ -965,9 +967,9 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 /// then it is written with the upgrade. The baseline's disk check still uses the bytes read.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let (read, baseline) = pcbcraft_storage::in_place::open(&path)?;
+    let (read, baseline, folder) = pcbcraft_storage::in_place::open_for_export(&path)?;
     let project = prepare_opened(read)?;
-    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)) })
+    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)), folder })
 }
 
 /// One `compare` input as read: a netlist file, or the position of a saved project.
@@ -1081,7 +1083,7 @@ fn print_comparison(report: Result<Value, String>, success: &str) -> ExitCode {
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
-        Some(Opened { project, saved }) => (Some(project), saved),
+        Some(Opened { project, saved, .. }) => (Some(project), saved),
         None => (None, None),
     };
     let source = source.and_then(|source| std::path::absolute(source).ok());

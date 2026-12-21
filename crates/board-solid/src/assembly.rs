@@ -64,6 +64,7 @@ pub enum AssemblyError {
 }
 
 impl fmt::Display for AssemblyError {
+    /// Explain missing board data or bindings, label model and copper failures, and pass through geometry errors.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoOutline => f.write_str("the board has no outline; draw a closed Board Outline before exporting the assembly"),

@@ -117,7 +117,8 @@ fn export_step_refusals_are_coded() {
     std::fs::create_dir(&source).unwrap();
 
     assert_eq!(code(&export(&mut cli(SessionScope::ReadOnly), json!({"path": root.join("a.step")}))), "out_of_scope");
-    let mut edit = cli(SessionScope::Edit).with_protected_folder(Some(pcbcraft_storage::PreviewFolder::for_project(&source).unwrap()));
+    let mut edit =
+        cli(SessionScope::Edit).with_protected_folder(Some(pcbcraft_storage::PreviewFolder::for_project(&source).unwrap().into_session().unwrap()));
     assert_eq!(code(&export(&mut edit, json!({"path": "relative.step"}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": root.join("b.step"), "include_copper": "yes"}))), "invalid_params");
@@ -126,12 +127,49 @@ fn export_step_refusals_are_coded() {
         assert_eq!(code(&export(&mut edit, json!({"path":root.join("bad.step"),"origin_nm":origin}))), "invalid_params");
     }
     assert_eq!(code(&export(&mut edit, json!({"path": taken}))), "invalid_params");
-    assert_eq!(code(&export(&mut edit, json!({"path": source.join("nested").join("d.step")}))), "invalid_params");
+    assert_eq!(code(&export(&mut edit, json!({"path": source.join("d.step")}))), "invalid_params");
     assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
     let mut left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     left.sort();
     assert_eq!(left, ["source", "taken.step"]);
     assert_eq!(std::fs::read_dir(&source).unwrap().count(), 0);
+}
+
+/// A replacement between the reader and backend startup must not inherit the original's protection.
+#[cfg(any(unix, windows))]
+#[test]
+fn split_export_protects_the_directory_read_by_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let source = root.join("source");
+    pcbcraft_storage::conversion::create(example(), &source, Encoding::Json).unwrap();
+    let entry = source.join(ENTRY_POINT);
+    let opened = load_project(&entry, SessionScope::Edit).unwrap();
+    let moved = root.join("moved");
+    std::fs::rename(&source, &moved).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    let mut edit = CliHeadless::from_opened(SessionScope::Edit, Some(&entry), Some(opened));
+    let path = moved.join("inside.step");
+    assert_eq!(code(&export(&mut edit, json!({"path": path}))), "invalid_params");
+    assert!(!path.exists());
+}
+
+/// A split export reports where the bytes went, even if the client supplied a directory alias.
+#[cfg(unix)]
+#[test]
+fn split_export_reports_the_resolved_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let source = root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    let folder = pcbcraft_storage::PreviewFolder::for_project(&source).unwrap().into_session().unwrap();
+    let mut edit = cli(SessionScope::Edit).with_protected_folder(Some(folder));
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let result = reply(&export(&mut edit, json!({"path": alias.join("board.step")})));
+    std::fs::remove_file(&alias).unwrap();
+    assert_eq!(result["path"], json!(root.join("board.step")));
+    assert_eq!(occurrences(&std::fs::read(result["path"].as_str().unwrap()).unwrap()), 15);
 }
 
 /// A board without an outline is refused with the reason, and no file is created.
