@@ -96,7 +96,8 @@ enum NodeKey {
     },
 }
 
-/// One interior contact point recorded to split a straight track.
+/// One interior contact point recorded to split a track: `parameter` is the fraction of a
+/// straight track's length, or the angular offset from an arc's start along its sweep.
 struct Split {
     parameter: f64,
     node: usize,
@@ -140,8 +141,18 @@ struct PieceCopper {
     layer: Uuid,
     from: Point,
     to: Point,
-    /// A straight track can take a join anywhere along it; an arc only at its ends.
-    straight: bool,
+    shape: CopperShape,
+}
+
+/// Where along a track's copper a pass-through join can be placed.
+#[derive(Clone, Copy)]
+enum CopperShape {
+    /// A straight track: anywhere along its centreline, by fraction of its length.
+    Straight,
+    /// An arc: anywhere along its sweep, by angular offset from its start.
+    Arc(ArcGeometry),
+    /// An arc whose circle is unknown: only at its ends.
+    EndsOnly,
 }
 
 /// One track of a land group: its endpoint nodes, its ends inside the group's lands at
@@ -161,30 +172,93 @@ struct LandGroup {
 }
 
 /// The point of a track's copper nearest any of `centres`, as (squared distance, parameter
-/// along the track, point). A straight track projects each centre onto its centreline,
-/// clamped to its ends; an arc offers only its ends. The point is computed from the drawn
-/// line, not from where the track is split, so two tracks drawn along one line find the
-/// same point.
+/// along the track, point). The parameter is a fraction of a straight track's length or an
+/// arc's angular offset from its start, as [`Split`] records it.
+///
+/// A straight track projects each centre onto its centreline, clamped to its ends. An arc
+/// projects each centre onto its circle by angle, clamped to its sweep; an arc clamped to
+/// an end, or one whose circle is unknown, offers that end's drawn point. A centre on the
+/// arc's own centre is equally far from every point of the circle: the arc then offers
+/// the point of its sweep nearest the circle's leftmost point, at the circle's squared
+/// radius, so the caller's tie-break on coordinates picks the same point however the
+/// circle is split. The point is
+/// computed from the drawn line or circle, not from where the track is split, so tracks
+/// drawn along one line or circle find the same point.
 fn nearest_to_centre(copper: &PieceCopper, centres: &[(f64, f64)]) -> Option<(f64, f64, (f64, f64))> {
     let (fx, fy) = (copper.from.x_nm as f64, copper.from.y_nm as f64);
-    let (dx, dy) = (copper.to.x_nm as f64 - fx, copper.to.y_nm as f64 - fy);
+    let (tx, ty) = (copper.to.x_nm as f64, copper.to.y_nm as f64);
+    let (dx, dy) = (tx - fx, ty - fy);
     let length_squared = dx * dx + dy * dy;
+    let squared = |point: (f64, f64), (cx, cy): (f64, f64)| (point.0 - cx).powi(2) + (point.1 - cy).powi(2);
     let mut best: Option<(f64, f64, (f64, f64))> = None;
-    for &(cx, cy) in centres {
-        let parameters: Vec<f64> = if copper.straight && length_squared > 0. {
-            vec![(((cx - fx) * dx + (cy - fy) * dy) / length_squared).clamp(0., 1.)]
-        } else {
-            vec![0., 1.]
+    for &centre in centres {
+        let candidates: Vec<(f64, f64, (f64, f64))> = match copper.shape {
+            CopperShape::Straight if length_squared > 0. => {
+                let parameter = (((centre.0 - fx) * dx + (centre.1 - fy) * dy) / length_squared).clamp(0., 1.);
+                let point = (fx + parameter * dx, fy + parameter * dy);
+                vec![(squared(point, centre), parameter, point)]
+            }
+            CopperShape::Arc(arc) => vec![nearest_on_arc(&arc, (fx, fy), (tx, ty), centre)],
+            CopperShape::Straight | CopperShape::EndsOnly => {
+                vec![(squared((fx, fy), centre), 0., (fx, fy)), (squared((tx, ty), centre), 1., (tx, ty))]
+            }
         };
-        for parameter in parameters {
-            let point = (fx + parameter * dx, fy + parameter * dy);
-            let distance = (point.0 - cx).powi(2) + (point.1 - cy).powi(2);
-            if best.is_none_or(|(known, _, _)| distance < known) {
-                best = Some((distance, parameter, point));
+        for candidate in candidates {
+            if best.is_none_or(|(known, _, _)| candidate.0 < known) {
+                best = Some(candidate);
             }
         }
     }
     best
+}
+
+/// How close, in nanometres, a land's centre must be to an arc's centre to count as on it,
+/// where every point of the circle is equally far from the land's centre.
+const ARC_CENTRE_COINCIDENT_NM: f64 = 1e-6;
+
+/// The point of one arc's sweep nearest `centre`, as (squared distance, angular offset from
+/// the arc's start, point); `from` and `to` are the arc's drawn ends.
+///
+/// The centre projects onto the circle by angle. A projection inside the sweep gives the
+/// circle's point there at the radial distance; one outside it gives the drawn end nearer
+/// by angle, at offset zero or the full sweep. A centre on the arc's own centre projects
+/// to the circle's leftmost point, angle pi, handled likewise, and every candidate then
+/// reports the squared radius, so equal distances compare exactly and fall to the
+/// caller's tie-break on coordinates.
+fn nearest_on_arc(arc: &ArcGeometry, from: (f64, f64), to: (f64, f64), centre: (f64, f64)) -> (f64, f64, (f64, f64)) {
+    let (ox, oy) = arc.center();
+    let (vx, vy) = (centre.0 - ox, centre.1 - oy);
+    let from_centre = vx.hypot(vy);
+    let coincident = from_centre <= ARC_CENTRE_COINCIDENT_NM;
+    let angle = if coincident { std::f64::consts::PI } else { vy.atan2(vx) };
+    let offset = sweep_offset(arc, clamp_to_sweep(arc, angle));
+    // A projection outside the sweep is clamped onto an end; an offset just past either end
+    // is rounding there. Either takes the drawn end nearer by angle.
+    let interior = arc.contains_angle(angle) && offset > 0. && offset < arc.sweep();
+    let (offset, point) = if interior {
+        (offset, arc.point_at_angle(angle))
+    } else if offset.min(std::f64::consts::TAU - offset) <= (offset - arc.sweep()).abs() {
+        (0., from)
+    } else {
+        (arc.sweep(), to)
+    };
+    let distance = if coincident {
+        arc.radius() * arc.radius()
+    } else if interior {
+        (from_centre - arc.radius()).powi(2)
+    } else {
+        (point.0 - centre.0).powi(2) + (point.1 - centre.1).powi(2)
+    };
+    (distance, offset, point)
+}
+
+/// The angular offset of `angle` from the arc's start, in its direction of travel, in
+/// `[0, TAU)`. An angle inside the sweep gives an offset in `[0, sweep]` up to rounding.
+fn sweep_offset(arc: &ArcGeometry, angle: f64) -> f64 {
+    match arc.direction() {
+        Direction::Clockwise => (angle - arc.start_angle()).rem_euclid(std::f64::consts::TAU),
+        Direction::Counterclockwise => (arc.start_angle() - angle).rem_euclid(std::f64::consts::TAU),
+    }
 }
 
 impl Builder {
@@ -263,8 +337,9 @@ impl Builder {
     ///
     /// When copper reaches the set from outside and no free end remains, as for a route
     /// passing straight through the land, the land joins at the point of that copper
-    /// nearest the land's centre, splitting a straight track there when no junction lies
-    /// on it (arcs offer only their ends; equal distances go to the lower coordinates). The
+    /// nearest the land's centre, splitting the track there when no junction lies on it:
+    /// along a straight track's centreline, or by angle along an arc's sweep so both
+    /// halves stay exact arcs (equal distances go to the lower coordinates). The
     /// point depends on the drawn copper only, so splitting any track inside the land
     /// leaves the measurement unchanged. Inner copper with neither an outside contact nor
     /// a free end, a loop wholly inside the land, joins the deepest track end inside it, or
@@ -1455,10 +1530,7 @@ fn join_pair(
                     }
                     let (cx, cy) = arc_geometry.center();
                     let angle = (contact.y_nm as f64 - cy).atan2(contact.x_nm as f64 - cx);
-                    let offset = match arc_geometry.direction() {
-                        Direction::Clockwise => (angle - arc_geometry.start_angle()).rem_euclid(std::f64::consts::TAU),
-                        Direction::Counterclockwise => (arc_geometry.start_angle() - angle).rem_euclid(std::f64::consts::TAU),
-                    };
+                    let offset = sweep_offset(arc_geometry, angle);
                     let node = builder.node(NodeKey::Point { layer, x: contact.x_nm, y: contact.y_nm });
                     builder.splits.entry(item_index).or_default().push(Split { parameter: offset, node });
                     return Ok(Some(node));
@@ -1556,7 +1628,12 @@ fn land_contact(
         _ => builder.node(NodeKey::Pad(other.name.clone())),
     };
     let ends = inside.into_iter().map(|(point, margin)| (builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm }), margin)).collect();
-    let copper = PieceCopper { layer, from: start, to: end, straight: tracks.contains_key(&id) };
+    let shape = if tracks.contains_key(&id) {
+        CopperShape::Straight
+    } else {
+        item.contour.arc_geometry().map_or(CopperShape::EndsOnly, |arc| CopperShape::Arc(*arc))
+    };
+    let copper = PieceCopper { layer, from: start, to: end, shape };
     let bounds = other.contour.bounds();
     let centre = ((bounds[0] + bounds[2]) / 2., (bounds[1] + bounds[3]) / 2.);
     let start = builder.node(NodeKey::Point { layer, x: start.x_nm, y: start.y_nm });

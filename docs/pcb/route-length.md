@@ -84,7 +84,8 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
   does a track that crosses the middle of such a piece without ending inside the
   land. A route that passes straight through a land, with copper arriving on
   both sides and no free end inside, reaches it at the point of its copper
-  nearest the land's centre, however its tracks are split. A track end counts
+  nearest the land's centre, along a straight track or around an arc's curve,
+  however its tracks and arcs are split. A track end counts
   as inside a land when the track's copper around it reaches the land, so a
   joint drawn on or just past a pad's edge measures like one just inside it.
 - **Junctions.** Tracks split where another track meets them, so a T-junction

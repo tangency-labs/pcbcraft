@@ -455,6 +455,68 @@ fn a_track_crossing_a_piece_inside_a_via_is_ambiguous() {
     assert!(path["reasons"][0].as_str().unwrap().contains("parallel"), "{path}");
 }
 
+/// An arc passing through a via's land, with copper arriving on both sides and no free end
+/// inside, reaches the via at the point of its curve nearest the via's centre, however the
+/// arc is split. The arc has a 1.3 mm radius and its circle runs through the 1 mm via's
+/// centre; it sweeps from 0.78 mm above the centre to 0.78 mm below it, outside the land at
+/// both ends, and a straight track runs from the first pad to its lower end. Drawn whole, the
+/// via meets the arc at its centre. Split 0.32 mm below the centre, 0.32 mm above it, or
+/// both, the pieces end inside the land and the join is placed on the curve at the centre
+/// by angle, so the path is the track, the arc from its lower end to the centre (radius
+/// times the swept angle) and the rest of the route, and the arc beyond the centre is the
+/// stub. An arc that could join only at its ends would reach the via at the split, which
+/// moves with it.
+#[test]
+fn an_arc_through_a_via_land_measures_the_same_when_split() {
+    // Points on the 1.3 mm circle at whole nanometres: (52, 39) and (63, 16) times 20 um
+    // have length 65 times 20 um.
+    let scale = 20_000;
+    let radius = 65 * scale;
+    // The arc's centre lies 1.3 mm left of the via's centre, which is 3 mm above the first pad.
+    let centre_of = |a: Point| Point { x_nm: a.x_nm - radius, y_nm: a.y_nm - 3_000_000 };
+    let measured = |split_at: &[(i64, i64)]| {
+        let (mut session, target, from, to, a, b) = pass_through_fixture(&|a, _| {
+            let centre = centre_of(a);
+            vec![vec![a, Point { x_nm: centre.x_nm + 52 * scale, y_nm: centre.y_nm + 39 * scale }]]
+        });
+        let centre = centre_of(a);
+        let on_circle = |(x, y): (i64, i64)| Point { x_nm: centre.x_nm + x * scale, y_nm: centre.y_nm + y * scale };
+        // Clockwise in board coordinates (Y down) runs from the upper end to the lower one.
+        let mut points = vec![on_circle((52, -39))];
+        points.extend(split_at.iter().copied().map(on_circle));
+        points.push(on_circle((52, 39)));
+        let layer = copper_layers(&session)[0];
+        let arcs: Vec<Value> = points
+            .windows(2)
+            .enumerate()
+            .map(|(index, pair)| {
+                json!({
+                    "id": uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000100 + index as u128),
+                    "layer": layer, "width_nm": 200_000, "center": centre, "start": pair[0], "end": pair[1], "direction": "clockwise"
+                })
+            })
+            .collect();
+        let board = view(&session).target.board;
+        session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":arcs,"expected_revision":session.revision()})).unwrap();
+        let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+        let path = reply["route_length"]["path"].clone();
+        let case = format!("split at {split_at:?}");
+        assert_eq!(path["status"], "measured", "{case}, reasons: {}", path["reasons"]);
+        let half_arc = radius as f64 * 39_f64.atan2(52.);
+        let track = (260_000_f64).hypot(2_220_000.);
+        assert_eq!(path["stub_total"], 1, "{case}: {}", path["stubs"]);
+        let stub = nm(&path["stubs"][0]["length_nm"]);
+        assert!((stub as f64 - half_arc).abs() <= 2., "{case}: the stub is the arc beyond the via centre, {stub} vs {half_arc}");
+        let expected = track + half_arc + 3_000_000. + (b.x_nm - a.x_nm) as f64;
+        let length = nm(&path["length_nm"]);
+        assert!((length as f64 - expected).abs() <= 2., "{case}: the path reaches the via at its centre, {length} vs {expected}");
+    };
+    let cases: [&[(i64, i64)]; 4] = [&[], &[(63, 16)], &[(63, -16)], &[(63, -16), (63, 16)]];
+    for split_at in cases {
+        measured(split_at);
+    }
+}
+
 /// An arc route counts its swept length, in the path, the totals and the record's own length.
 #[test]
 fn arc_counts_its_swept_length() {
