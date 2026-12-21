@@ -96,7 +96,7 @@ still written, because they belong to the board.
 | `slot` | Plated or mechanical slots, which IDF drilled holes cannot describe |
 | `partial_via` | Blind or buried vias, which IDF drilled holes cannot describe |
 | `hole_machining` | Counterbores or countersinks; their pilot holes are written |
-| `keepout_net_exception` | Route or via keepouts written for every net although their rule area lets a pad net through |
+| `keepout_net_exception` | Route or via keepouts written for every net although their rule area lets the net of a named pad through; a named pad without a net lets nothing through and is not counted |
 | `keepout_opening` | Footprint rule areas with openings, left out |
 | `keepout_layers` | Keepouts on a copper layer set IDF cannot name |
 | `keepout_restriction` | Pour and pad restrictions of footprint rule areas, which have no IDF keepout; the area's other restrictions are still written |

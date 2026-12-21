@@ -537,23 +537,42 @@ fn hole_machining_is_reported_and_the_pilot_hole_is_kept() {
     assert_eq!(listed[0]["count"], json!(1));
 }
 
-/// An IDF keepout has no net exception: the route and via keepouts of an area that lets a pad's
-/// net through are still written for every net, and the lost exception is counted in a finding.
+/// An IDF keepout has no net exception: a route keepout whose rule area lets a pad's net through
+/// is still written for every net and counted in a finding. A named pad without a net lets
+/// nothing through, so its keepout loses nothing and is not counted.
 #[test]
 fn a_pad_net_exception_of_a_keepout_is_reported() {
-    let mut s = board();
+    // Three resistors on one footprint: pad 1 has a net on two of them and none on the third.
+    let mut s = crate::board::track::tests::routed_fixture();
+    finished_thickness(&mut s);
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let outline = json!([{"x_nm":-5*MM,"y_nm":-5*MM},{"x_nm":25*MM,"y_nm":-5*MM},{"x_nm":25*MM,"y_nm":35*MM},{"x_nm":-5*MM,"y_nm":35*MM}]);
+    apply(&mut s, ADD_DRAWING, json!({"layer":layer,"points":outline,"closed":true}));
     assert!(findings_of(&export(&mut s), "keepout_net_exception").is_empty());
-    let mut excepted = definition("excepted", None, true);
-    excepted.rule_areas[0].allow_pad_nets = vec!["1".into()];
-    excepted.format = crate::board::definition::PAD_NET_AREA_FORMAT.into();
-    excepted.validate().unwrap();
-    add_part(&mut s, &excepted, (30, 35, 0, false));
+    let mut project = (*s.snapshot().unwrap()).clone();
+    for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.rule_areas = vec![RuleArea {
+            id: "shield".into(),
+            name: None,
+            boundary: vec![p(-2 * MM, 2 * MM), p(2 * MM, 2 * MM), p(2 * MM, 3 * MM), p(-2 * MM, 3 * MM)],
+            holes: Vec::new(),
+            layers: vec![CopperSelector::Mounting],
+            disallow: vec![Restriction::Tracks, Restriction::Footprints],
+            allow_pad_nets: vec!["1".into()],
+        }];
+        definition.format =
+            crate::board::definition::write_format(&definition.pads, &definition.non_plated_holes, &definition.artwork, &definition.rule_areas)
+                .into();
+        definition.validate().unwrap();
+    }
+    s.open_snapshot(Arc::new(project));
     let report = export(&mut s);
     let emn = file(&report, ".emn");
-    assert_eq!(sections(&emn, ".ROUTE_KEEPOUT").len(), 2, "{emn}");
-    assert_eq!(sections(&emn, ".VIA_KEEPOUT").len(), 2, "{emn}");
+    assert_eq!(sections(&emn, ".ROUTE_KEEPOUT").len(), 3, "{emn}");
+    assert_eq!(sections(&emn, ".PLACE_KEEPOUT").len(), 3, "{emn}");
     let listed = findings_of(&report, "keepout_net_exception");
     assert_eq!(listed.len(), 1, "{report:#}");
-    // One for the route keepout and one for the via keepout; the placement keepout has no net.
-    assert_eq!(listed[0]["count"], json!(2));
+    // The two route keepouts whose pad 1 has a net; the placement keepouts have no net.
+    assert_eq!(listed[0]["count"], json!(2), "{report:#}");
 }

@@ -364,8 +364,8 @@ impl BoardView<'_> {
                 write_loop(&mut emn, 0, &ring, true);
                 let _ = writeln!(emn, ".END_{section}");
                 keepouts += 1;
-                // A footprint restriction has no net; a route or via keepout loses the exception.
-                net_exceptions += usize::from(*rule != Restriction::Footprints && placed.exception.names_pads());
+                // A footprint restriction has no net, and named pads without a net let nothing through.
+                net_exceptions += usize::from(*rule != Restriction::Footprints && !placed.exception.nets().is_empty());
             }
         }
         left_out(&mut findings, "keepout_opening", with_openings, "footprint rule areas with openings");
