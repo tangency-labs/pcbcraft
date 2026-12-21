@@ -511,8 +511,8 @@ fn rules_and_decoupling_are_saved_together() {
 }
 
 /// A class via limit saves beside voltage rating rules, ERC waivers and custom placement columns
-/// in a folder and in a `.pc` archive. Clearing the last limit returns the earlier saved bytes, and
-/// class drill limits ride the same header.
+/// in a folder and in a `.pc` archive. Clearing the last limit returns the project to the earlier
+/// format with those records unchanged, and class drill limits ride the same header.
 #[test]
 fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
     use crate::persistence::{decode_packed, encode_packed, has_current_write_formats};
@@ -562,7 +562,16 @@ fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
     let limited = check(&session, "pcbcraft-project/86");
     let entry: Json = serde_json::from_slice(&limited[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["definitions"][0]["max_via_count"], 2);
+    // Clearing the limit raises the class revision only: the other records are saved as before.
     update(&mut session, json!({}), Json::Null);
+    let cleared = check(&session, "pcbcraft-project/83");
+    let header = |saved: &crate::persistence::Documents| serde_json::from_slice::<Json>(&saved[ENTRY_POINT]).unwrap();
+    for field in ["rating_rules", "erc_waivers", "output_recipes"] {
+        assert_eq!(header(&cleared)[field], header(&before)[field], "{field}");
+    }
+    assert!(header(&cleared)["net_classes"]["definitions"][0].get("max_via_count").is_none());
+    session.apply("edit.undo", &Json::Null).unwrap();
+    session.apply("edit.undo", &Json::Null).unwrap();
     assert_eq!(check(&session, "pcbcraft-project/83"), before);
 
     // A class drill limit shares the via limit header and stays when the via limit is cleared.
