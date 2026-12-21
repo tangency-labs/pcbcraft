@@ -101,7 +101,9 @@ pub struct ReferenceImage {
 
 /// Check the asset, body model and reference image records of a footprint. A refusal names the
 /// first offending record by its list and index (for example `imported_body_models[0].asset`)
-/// and the field's rule, so a caller can correct the payload.
+/// and the field's rule, so a caller can correct the payload. It never repeats a rejected path,
+/// or an ID that isn't a valid identifier: this validation also runs on a shared library someone
+/// else opens, and its message reaches `library.list_sources` diagnostics there.
 pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[ReferenceImage]) -> Result<(), String> {
     if assets.len() > 128 || models.len() > 32 || images.len() > 32 {
         return Err(format!(
@@ -115,7 +117,10 @@ pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[Referen
     for (index, asset) in assets.iter().enumerate() {
         let field = |name: &str| format!("assets[{index}].{name}");
         if !valid_id(&asset.id) {
-            return Err(format!("{} {:?} is not a valid identifier.", field("id"), asset.id));
+            return Err(format!(
+                "{} is not a valid identifier: 1 to 64 lowercase letters, digits and '-', not starting or ending with '-'.",
+                field("id")
+            ));
         }
         if kinds.insert(asset.id.as_str(), asset.media_type).is_some() {
             return Err(format!("{} {:?} repeats an earlier asset's id.", field("id"), asset.id));
@@ -125,9 +130,8 @@ pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[Referen
         }
         if !is_portable_path(&asset.path) {
             return Err(format!(
-                "{} {:?} must be a relative path of at most 512 bytes: letters, digits, '_', '-' and '.' in parts separated by '/'.",
-                field("path"),
-                asset.path
+                "{} must be a relative path of at most 512 bytes: letters, digits, '_', '-' and '.' in parts separated by '/'.",
+                field("path")
             ));
         }
     }
@@ -139,7 +143,7 @@ pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[Referen
         }
         if let Some(id) = model.asset.as_deref() {
             match kinds.get(id) {
-                None => return Err(format!("{} {id:?} names no entry in `assets`.", field("asset"))),
+                None => return Err(format!("{}{} names no entry in `assets`.", field("asset"), shown_id(id))),
                 Some(kind) if !kind.model() => {
                     return Err(format!("{} {id:?} is an image; a body needs a model/step, model/vrml or model/idf asset.", field("asset")));
                 }
@@ -169,7 +173,7 @@ pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[Referen
     for (index, image) in images.iter().enumerate() {
         let field = |name: &str| format!("reference_images[{index}].{name}");
         match kinds.get(image.asset.as_str()) {
-            None => return Err(format!("{} {:?} names no entry in `assets`.", field("asset"), image.asset)),
+            None => return Err(format!("{}{} names no entry in `assets`.", field("asset"), shown_id(&image.asset))),
             Some(kind) if kind.model() => {
                 return Err(format!("{} {:?} is a 3D model; a reference image needs an image/png or image/jpeg asset.", field("asset"), image.asset));
             }
@@ -195,6 +199,12 @@ pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[Referen
 }
 
 /// Require an ordinary relative locator before passing any asset record to a future resolver.
+/// ` "id"` for an `id` that is a valid identifier, to quote in a refusal, and nothing for any
+/// other text, which could be a local path or file name.
+fn shown_id(id: &str) -> String {
+    if valid_id(id) { format!(" {id:?}") } else { String::new() }
+}
+
 pub fn is_portable_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
@@ -320,5 +330,27 @@ mod tests {
         assert!(refused(&[step(), step()], &[]).starts_with("assets[1].id \"body\" repeats"));
         let image = Asset { media_type: MediaType::Png, ..step() };
         assert!(refused(&[image], &[body()]).contains("is an image"));
+    }
+
+    /// A rejected path, or an ID that could be one, is never repeated in the refusal: the same
+    /// validation reports on shared libraries other people open (review of #1820).
+    #[test]
+    fn refusals_name_the_field_without_echoing_a_local_path() {
+        for path in
+            ["C:/Users/contributor-name/private-models/body.step", "/home/contributor-name/private-models/body.step", "../private-models/body.step"]
+        {
+            let error = validate(&[Asset { path: path.into(), ..step() }], &[], &[]).unwrap_err();
+            assert!(error.starts_with("assets[0].path must be a relative path"), "{error}");
+            assert!(!error.contains("contributor-name") && !error.contains("private-models"), "{error}");
+            let error = validate(&[Asset { id: path.into(), ..step() }], &[], &[]).unwrap_err();
+            assert!(error.starts_with("assets[0].id is not a valid identifier"), "{error}");
+            assert!(!error.contains("private-models"), "{error}");
+            let error = validate(&[step()], &[BodyModel { asset: Some(path.into()), ..body() }], &[]).unwrap_err();
+            assert!(error.starts_with("imported_body_models[0].asset names no entry"), "{error}");
+            assert!(!error.contains("private-models"), "{error}");
+        }
+        // A valid identifier is still quoted, so the caller can see which reference is wrong.
+        let error = validate(&[step()], &[BodyModel { asset: Some("other".into()), ..body() }], &[]).unwrap_err();
+        assert!(error.contains("\"other\""), "{error}");
     }
 }
