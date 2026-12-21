@@ -1507,20 +1507,13 @@ pub(super) fn show(
             };
             use pcbcraft_engine::board::connectivity_selection::Target;
             let layers = (&state.hidden_layers, &colors);
+            let all_copper = crate::board_tracks::Kinds::ALL;
             let pad = crate::inspection_selection::pads_at(project, footprints, &hit_bounds, camera, rect, pointer, layers).next();
             let target = pad
                 .map(Target::from)
                 .or_else(|| {
-                    crate::board_tracks::copper_at(
-                        pointer,
-                        camera,
-                        rect,
-                        project,
-                        layers.0,
-                        crate::board_tracks::Kinds::ALL,
-                        state.active_layer.as_deref(),
-                    )
-                    .map(|id| Target::Copper { id })
+                    crate::board_tracks::copper_at(pointer, camera, rect, project, layers.0, all_copper, state.active_layer.as_deref())
+                        .map(|id| Target::Copper { id })
                 })
                 .or_else(|| {
                     crate::board_drawing::edge_choices(&state.zones, project, layers.0, pointer, camera, rect).next().map(|id| Target::Copper { id })

@@ -208,11 +208,7 @@ fn connectivity_context_menu_targets_filtered_or_locked_track_without_falling_th
         symbols.push(symbol);
     }
     for terminal in ["1", "2"] {
-        edit(
-            &mut h,
-            CONNECT_PINS,
-            json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal}}),
-        );
+        edit(&mut h, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal}}));
     }
     edit(&mut h, INITIALIZE_BASELINE, json!({}));
     edit(&mut h, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
