@@ -1,5 +1,6 @@
 # Working project documents are text. Portable archives are binary exports.
 *.json text eol=lf
+docs/schemas/pcbcraft_commands.d.ts text eol=lf linguist-generated=true
 *.pc binary
 # Model filenames are SHA-256 digests of the original bytes, including line endings.
 examples/*/assets/*.step binary

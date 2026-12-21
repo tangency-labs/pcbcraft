@@ -340,13 +340,16 @@ impl Session {
             mapping: super::parse_mapping(&params["mapping"]).ok_or_else(|| CommandError::InvalidParams("invalid terminal-to-pad mapping".into()))?,
         };
         let key = assignment.key();
-        let definition = project
-            .assignment_definition(&key)
-            .cloned()
-            .or_else(|| definition::basic_components(&assignment.definition).filter(|d| d.key() == key))
-            .or_else(|| self.libraries.footprint(&key.0, &key.1, key.2))
+        let definition =
+            project.assignment_definition(&key).cloned().or_else(|| definition::basic_components(&assignment.definition).filter(|d| d.key() == key));
+        if let Some(definition) = definition {
+            return self.assign_native_footprint(assignment, definition);
+        }
+        let definition = self
+            .libraries
+            .footprint(&key.0, &key.1, key.2)
             .ok_or_else(|| CommandError::InvalidParams("unavailable footprint identity/revision".into()))?;
-        self.assign_native_footprint(assignment, definition)
+        self.assign_footprint_from(assignment, definition, true)
     }
 
     /// Validate a typed native assignment without imposing the public command-array cap.
@@ -355,6 +358,15 @@ impl Session {
         &mut self,
         assignment: Assignment,
         definition: Arc<definition::FootprintDefinition>,
+    ) -> Result<(), CommandError> {
+        self.assign_footprint_from(assignment, definition, false)
+    }
+
+    fn assign_footprint_from(
+        &mut self,
+        assignment: Assignment,
+        definition: Arc<definition::FootprintDefinition>,
+        catalog: bool,
     ) -> Result<(), CommandError> {
         let project = self.open_project()?;
         let component = assignment.component;
@@ -402,8 +414,7 @@ impl Session {
             }
             crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
         }
-        self.change(next)?;
-        Ok(())
+        if catalog { self.change_from_catalog(next) } else { self.change(next) }
     }
 
     /// Create one placement from a pinned assignment in one undo step. Source availability is

@@ -16,8 +16,10 @@ the closed contours on the selected outline layers. Omitted open paths and unsel
 layers do not shift the output. If no outline layer is selected, the corner follows
 the board-wide profile. A configured `origin` always takes precedence for that run.
 Pass the same `configuration` to [`pcb.export_assembly`](bom-and-placement.md)
-to measure `Placement.csv` from the same corner or configured origin. Without it,
-assembly uses the board-wide placement origin.
+to measure `Placement.csv` from the same corner or configured origin, or pass a
+saved recipe's UUID as `recipe` to use that recipe's origin and selected profile
+layers; passing both is refused as `invalid_params`. With neither, assembly uses
+the board-wide placement origin.
 
 **Upgrading an existing output set:** Regenerate fabrication files and
 `Placement.csv` together. Earlier versions counted open Board Outline paths
@@ -64,21 +66,31 @@ validates board and file generation, not ZIP construction; `execute` also return
 `fabrication.manifest` for the same captured files and `fabrication.drill_chart`.
 Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
-`diameter_nm` and `size_mm`, the tool's diameter as the declaration writes it (holes that round
-to the same 0.001 mm size share one tool) and the hole `count`.
+`diameter_nm` and `size_mm`, the tool's diameter as the declaration writes it
+(to 0.001 mm), and the hole `count`.
 A tool for holes with a tolerance or press-fit also has
 [`finished_hole`](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 The rows are built from the same holes as the drill files, so their counts always
-match the files' hits. `fabrication.outline` describes the board edge the outline
-file draws, in the same output frame: `contours` lists the vertices of each
-closed loop in the resolved Board Outline, including cut-outs. When a contour
-has curved edges, `arcs` maps its zero-based contour
-index to those edges, each with an `edge` index, output-frame `center` and winding
-`direction`. The `min` and `max` corners include the extrema of those curves;
-`width_nm` and `height_nm` are the overall dimensions,
-and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
-Neither operation writes files
-or changes the project or revision; `execute` does not build or return a ZIP.
+match the hits the writer is given. `fabrication.drill_census` independently
+reads back the written drill files and compares counts by plating, tool number
+and finished diameter. `matched` is false for a read error or a count difference.
+Alongside totals and ordered `entries`, `mismatches` lists the affected tools:
+`file_count` below `board_count` means missing holes; above it means extra holes.
+This checks counts, not positions. `parse_errors` describes unreadable files.
+A file that cannot be read has no count: its `file_plated_total` or
+`file_non_plated_total` and the `file_count` of its tools are null, and its
+tools are not listed in `mismatches`, while the other file is still compared.
+An absent `-NPTH.drl` counts as zero non-plated holes.
+Saved recipes also include the check in `fabrication.run.drill_census`.
+`fabrication.outline` describes the board edge the outline file draws, in the
+same output frame: `contours` lists the vertices of each closed loop in the
+resolved Board Outline, including cut-outs. When a contour has curved edges,
+`arcs` maps its zero-based contour index to those edges, each with an `edge`
+index, output-frame `center` and winding `direction`. The `min` and `max`
+corners include the extrema of those curves; `width_nm` and `height_nm` are the
+overall dimensions, and `width_mm` and `height_mm` give them in millimeters
+rounded to 0.01 mm. Neither operation writes files or changes the project or
+revision; `execute` does not build or return a ZIP.
 
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
@@ -91,7 +103,7 @@ fabrication. An optional `origin` overrides the board's placement origin for
 this run. The command refuses unknown or unsupported layer IDs. Selecting
 Board Outline requires a closed loop, and selecting copper uses the board's
 current zone fill. Only requested files are returned, with an empty drill chart
-or a null outline when those outputs were left out.
+and null drill census or a null outline when those outputs were left out.
 
 Pass optional `variant` (an [assembly variant](bom-and-placement.md#assembly-variants)
 UUID from `project.inspect_variants`) to export fabrication outputs for that build.
@@ -317,8 +329,9 @@ The check covers the file set PCBcraft writes. It does not verify the board mode
 ([#937](https://github.com/tangency-labs/pcbcraft/issues/937) tracks profile-clipped
 pad-to-via connectivity there), package provenance or check freshness
 ([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
-inner layers carry no `.P` attribute and are reported as missing. Blind and buried
-vias and back-drilling are not modelled: every plated hole is a through hole.
+inner layers carry no `.P` attribute and are reported as missing. A board with
+blind or buried vias is refused before any file is written, and back-drilling is not modelled:
+every plated hole is a through hole.
 
 In the Manufacturing workspace, **Review → Package → Check connectivity**
 (`toolbar:Package:Check connectivity`) runs the same checker on the package open in

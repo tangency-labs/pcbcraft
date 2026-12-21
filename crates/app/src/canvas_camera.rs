@@ -149,7 +149,6 @@ pub(crate) struct Camera {
     navigation_frame: Option<(egui::ViewportId, u64)>,
     schematic_rect: Option<Rect>,
     /// Last painted canvas of any kind: schematic, board or definition.
-    #[cfg(not(target_arch = "wasm32"))]
     painted_rect: Option<Rect>,
     #[cfg(feature = "performance-harness")]
     pub(super) performance_rect: Option<Rect>,
@@ -178,7 +177,6 @@ impl Default for Camera {
             wheel_zoom: None,
             navigation_frame: None,
             schematic_rect: None,
-            #[cfg(not(target_arch = "wasm32"))]
             painted_rect: None,
             #[cfg(feature = "performance-harness")]
             performance_rect: None,
@@ -208,7 +206,6 @@ impl Camera {
 
     /// Last painted canvas bounds for any workspace, which `screen` maps model points into.
     /// Like `schematic_rect`, this disposable rectangle is never saved.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn painted_rect(&self) -> Option<Rect> {
         self.painted_rect
     }
@@ -763,6 +760,18 @@ impl Camera {
         self.point_at_spacing(pointer, rect, 1)
     }
 
+    /// Model-space `[min, max]` bounds currently visible in the usable canvas, if painted.
+    pub(crate) fn visible_bounds_nm(&self) -> Option<[Point; 2]> {
+        let uncovered = self.uncovered.filter(|rect| rect.is_positive())?;
+        let step = self.unit_step();
+        if !step.is_finite() || step <= 0.0 {
+            return None;
+        }
+        let a = self.unsnapped(uncovered.min, Rect::ZERO);
+        let b = self.unsnapped(uncovered.max, Rect::ZERO);
+        Some([Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) }, Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) }])
+    }
+
     /// Convert screen coordinates at a positive spacing, using f64 before rounding.
     fn point_at_spacing(&self, pointer: Pos2, rect: Rect, spacing: i64) -> Point {
         let relative = pointer - rect.center() - self.offset;
@@ -780,10 +789,7 @@ impl Camera {
             self.fit(project, rect);
         }
         // After Fit, which resets the camera.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.painted_rect = Some(rect);
-        }
+        self.painted_rect = Some(rect);
         self.interact(response, rect, enabled, navigation);
     }
 
@@ -841,10 +847,7 @@ impl Camera {
             }
         }
         // After Fit, which resets the camera.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.painted_rect = Some(rect);
-        }
+        self.painted_rect = Some(rect);
         self.interact(response, rect, enabled, navigation);
     }
 
@@ -874,10 +877,7 @@ impl Camera {
             self.fit_bounds(bounds, rect, MIN_ZOOM..=MAX_ZOOM);
         }
         // After Fit, which resets the camera.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.painted_rect = Some(rect);
-        }
+        self.painted_rect = Some(rect);
         self.interact(response, rect, enabled, navigation);
     }
 
@@ -1029,7 +1029,11 @@ impl Camera {
             if pan != Vec2::ZERO || zoom != 0.0 || pinch != 0.0 {
                 self.center_requested = None;
             }
-            self.offset += pan;
+            if pan != Vec2::ZERO {
+                self.offset += pan;
+                // The overview sampled the viewport before canvas input this frame.
+                response.ctx.request_repaint();
+            }
             if pan != Vec2::ZERO || self.wheel_zoom.as_ref().is_some_and(|motion| motion.navigation != navigation) {
                 self.cancel_zoom();
             }
@@ -1955,5 +1959,38 @@ mod tests {
         assert!(!shown.contains(at(5_000_000)), "the hidden Bottom land is not framed: {shown:?}");
         let all = camera.counterpart_pad_bounds(board, &pads, &BTreeSet::new());
         assert!(all.contains(at(19_000_000)), "every shown land is framed: {all:?}");
+    }
+
+    #[test]
+    fn visible_bounds_nm_tracks_zoom_and_mirroring() {
+        let mut camera = Camera::board();
+        assert_eq!(camera.visible_bounds_nm(), None, "unpainted camera has no visible bounds");
+
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let uncovered = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 300.0));
+        camera.set_uncovered(canvas, uncovered);
+        let wide = camera.visible_bounds_nm().expect("painted camera reports visible bounds");
+        assert!(wide[0].x_nm < wide[1].x_nm && wide[0].y_nm < wide[1].y_nm);
+
+        camera.zoom_step(4);
+        let zoomed = camera.visible_bounds_nm().expect("zoomed camera reports visible bounds");
+        assert!(
+            (zoomed[1].x_nm - zoomed[0].x_nm) < (wide[1].x_nm - wide[0].x_nm),
+            "zooming in shrinks visible width: wide={wide:?} zoomed={zoomed:?}"
+        );
+        assert!(
+            (zoomed[1].y_nm - zoomed[0].y_nm) < (wide[1].y_nm - wide[0].y_nm),
+            "zooming in shrinks visible height: wide={wide:?} zoomed={zoomed:?}"
+        );
+
+        camera.set_mirrored(true);
+        let mirrored = camera.visible_bounds_nm().expect("mirrored camera reports visible bounds");
+        assert!(mirrored[0].x_nm < mirrored[1].x_nm && mirrored[0].y_nm < mirrored[1].y_nm);
+        let a = camera.unsnapped(uncovered.min, canvas);
+        let b = camera.unsnapped(uncovered.max, canvas);
+        assert_eq!(mirrored[0].x_nm, a.x_nm.min(b.x_nm));
+        assert_eq!(mirrored[1].x_nm, a.x_nm.max(b.x_nm));
+        assert_eq!(mirrored[0].y_nm, a.y_nm.min(b.y_nm));
+        assert_eq!(mirrored[1].y_nm, a.y_nm.max(b.y_nm));
     }
 }

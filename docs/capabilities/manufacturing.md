@@ -30,10 +30,17 @@
 - **Fabrication profile check** from **Analyze → Reports → Fab Check** in PCB Layout and through
   [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
   a board against one fabricator's limits, without using or changing the board's rules.
+- **Fabrication drawing** from **Output Setup** and through [`pcb.export_fabrication_drawing`](../manufacturing/fabrication-drawing.md):
+  one vector PDF with the outline at a stated scale, its overall size, a symbol at every hole, the
+  drill table and the stackup from Board Setup.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
-  one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
-  outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
-  page is mirrored and titled as the view from below.
+  one vector PDF with a page per side with parts, showing the board outline, each part's mounting-side
+  fabrication outline (or its courtyard, or else its pad, hole and slot bounds), reference designators as
+  searchable text and notes from one chosen User layer. The bottom page is mirrored and titled as the
+  view from below. Parts that Base or a chosen assembly variant does not fit are crossed out.
+- [**DXF export**](../manufacturing/dxf-export.md) from PCB Layout's **Manufacture** tab and through
+  `pcb.export_dxf`: the Board Outline, copper, mask, silkscreen, courtyard and drawing layers and the
+  holes as DXF layers for mechanical CAD, in millimeters or inches, with exact arcs.
 - [`pcb.check_fabrication_connectivity`](../manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
   reads a fabrication package's copper plots, board profile and drill files and compares the
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing
@@ -61,6 +68,9 @@
   thickness, holes by size, parts per side, object counts and the smallest track, drill, annular
   ring and clearance, saved as CSV or JSON; agents use `pcb.board_statistics`. The clearance
   leaves out zone copper. See [Board statistics](../pcb/board-statistics.md).
+- **Board mass** from **Analyze → Reports → Mass** in PCB Layout: laminate, copper on each layer and
+  the **Mass** field of each part, for Base or an assembly variant; agents use `pcb.board_mass`.
+  See [Board mass](../pcb/board-mass.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
@@ -138,3 +148,13 @@ Gerber and drill package from unsaved settings or from a saved recipe. Run a sav
 identify the captured project and creation time in their Gerber headers and record
 provenance and DRC freshness (`clean`, `failed`, or `stale`) metadata. The
 Manufacturing reviewer recognizes packages with selected outputs and checks the files they include.
+
+On supported local Linux filesystems, save the recipe and choose **Output Setup → Publish as folder…**.
+Choose a parent folder outside the open project. The app
+[publishes the captured run](../design/multiboard-assembly-and-outputs.md#publishing-a-captured-run-as-a-folder)
+to `<chosen folder>/<file stem>`. If a package is already there, you can confirm **Replace**.
+Only an intact package for the same project, board and recipe can be replaced.
+
+On Windows and macOS the action is disabled because the app cannot publish a folder atomically
+while protecting file permissions. The web app omits the action. **Generate ZIP** remains available
+on all platforms.

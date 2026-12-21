@@ -60,21 +60,40 @@ fn stem_of(file: &str) -> &str {
 /// destination the plain name stem is used. If an available file name with the reused stem
 /// cannot fit within the document-name limit, selection restarts with the name-derived stem.
 pub fn path(destination: Option<&NativeSource>, kind: Kind, id: &str, name: &str, revision: u32) -> Result<String, String> {
+    path_beside(destination, &BTreeSet::new(), kind, id, name, revision)
+}
+
+/// [`path`] for one record of several published together: `reserved` holds the paths already
+/// chosen for the other records, which aren't in `destination` yet. Their stems and file names
+/// count as taken by other records, so no two records of the batch share a stem.
+pub fn path_beside(
+    destination: Option<&NativeSource>,
+    reserved: &BTreeSet<String>,
+    kind: Kind,
+    id: &str,
+    name: &str,
+    revision: u32,
+) -> Result<String, String> {
     let directory = directory(kind);
     let items = destination.map(NativeSource::items).unwrap_or_default();
     let in_directory = || items.iter().filter(|item| item.file.split_once('/').is_some_and(|(dir, _)| dir == directory));
+    let reserved = || reserved.iter().filter(|path| path.split_once('/').is_some_and(|(dir, _)| dir == directory));
     let file = |stem: &str| format!("{stem}-r{revision}.json");
     let own = |item: &&crate::library::sources::Item| item.key.kind == kind && item.key.id == id;
     let existing_stem = in_directory().filter(own).max_by_key(|item| item.key.revision).map(|item| stem_of(&item.file));
+    let leaf = |path: &str| path.rsplit_once('/').map_or(path, |(_, name)| name).to_ascii_lowercase();
     // Stems used by other records, and every occupied file name in the directory.
-    let others: BTreeSet<String> = in_directory().filter(|item| !own(item)).map(|item| stem_of(&item.file).to_ascii_lowercase()).collect();
-    let occupied: BTreeSet<String> =
-        in_directory().map(|item| item.file.rsplit_once('/').map_or(item.file.as_str(), |(_, name)| name).to_ascii_lowercase()).collect();
+    let others: BTreeSet<String> = in_directory()
+        .filter(|item| !own(item))
+        .map(|item| stem_of(&item.file).to_ascii_lowercase())
+        .chain(reserved().map(|path| stem_of(path).to_ascii_lowercase()))
+        .collect();
+    let occupied: BTreeSet<String> = in_directory().map(|item| leaf(&item.file)).chain(reserved().map(|path| leaf(path))).collect();
     let name_stem = slug(name);
     for base in existing_stem.into_iter().chain(std::iter::once(name_stem.as_str())) {
-        // Each record can block at most one candidate. The short name-derived stem
-        // leaves room for every suffix in a bounded native source.
-        for suffix in 1..=items.len() + 1 {
+        // Each record, reserved or present, can block at most one candidate. The short
+        // name-derived stem leaves room for every suffix in a bounded native source.
+        for suffix in 1..=items.len() + others.len() + 1 {
             let candidate = if suffix == 1 { base.to_owned() } else { format!("{base}-{suffix}") };
             let path = format!("{directory}/{}", file(&candidate));
             if !is_document_path(&path) {

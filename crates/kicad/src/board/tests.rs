@@ -534,6 +534,29 @@ fn reads_large_filled_footprint_silkscreen_polygons() {
     assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"G1\": artwork left out", 2)]);
 }
 
+/// Pad openings drawn on the mask and paste layers keep plotted corner arcs; unfilled outlines
+/// and other layers keep the 64-corner limit.
+#[test]
+fn reads_detailed_filled_process_polygons() {
+    let corners = |count: usize| (0..count).map(|i| format!("(xy {i} {})", i % 2)).collect::<Vec<_>>().join(" ");
+    let polygon = |count: usize, fill: &str, layer: &str| {
+        format!(r#"(fp_poly (pts {}) (stroke (width 0.01) (type solid)) (fill {fill}) (layer "{layer}"))"#, corners(count))
+    };
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Original:Openings" (layer "F.Cu") (at 1 2) (attr board_only) (property "Reference" "U1") {} {} {} {} {}))"#,
+        polygon(125, "yes", "F.Mask"),
+        polygon(256, "yes", "B.Paste"),
+        polygon(257, "yes", "F.Mask"),
+        polygon(65, "no", "F.Mask"),
+        polygon(65, "yes", "F.Cu"),
+    );
+    let board = read_board(&source).unwrap();
+    let layers: Vec<_> = board.footprints[0].artwork.iter().map(|item| item.layer.as_str()).collect();
+    assert_eq!(layers, ["F.Mask", "B.Paste"]);
+    assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"U1\": artwork left out", 3)]);
+}
+
 #[test]
 fn dielectric_sublayers_share_a_gap_but_validate_fields_separately() {
     let parse =

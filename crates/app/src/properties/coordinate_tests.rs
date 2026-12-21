@@ -209,3 +209,41 @@ fn coordinates_remain_reachable_with_selection_filters() {
         assert_eq!(h.state().session.project().unwrap().symbols()[0].position.x_nm, 2_540_000);
     }
 }
+
+/// A new position that joins two nets is reviewed, from the panel and from the form. Cancel goes back to
+/// the entries; Join Nets makes the edit, with nothing left to apply.
+#[test]
+fn a_position_that_joins_nets_is_reviewed() {
+    const MIL: i64 = 25_400;
+    for form in [false, true] {
+        let mut h = fixture();
+        let revision = h.state().session.revision();
+        let params = json!({"definition":"resistor","x_nm":200 * MIL,"y_nm":1200 * MIL,"rotation":90,"expected_revision":revision});
+        h.state_mut().run(PLACE_SYMBOL, &params);
+        let met = Point { x_nm: 200 * MIL, y_nm: 1000 * MIL };
+        let project = h.state().session.snapshot().unwrap();
+        let pin = project.symbols()[2].terminals().into_iter().find(|pin| project.terminal_position(*pin) == Some(met)).unwrap();
+        let params =
+            json!({"from":pin.inspect(),"to":{"x_nm":200 * MIL,"y_nm":800 * MIL},"bends":[],"expected_revision":h.state().session.revision()});
+        h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &params);
+        h.state_mut().select(Selection::one_symbol("symbol-2".into()));
+        h.run();
+        let before = h.state().session.snapshot().unwrap();
+        if form {
+            click(&mut h, "More properties ↗");
+        }
+        let apply = if form { "OK" } else { "Apply changes" };
+        type_field(&mut h, "Y", "1000 mil");
+        click(&mut h, apply);
+        assert!(matches!(h.state().dialog, Dialog::NetJoin(_)), "form: {form}");
+        click(&mut h, "Cancel");
+        assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+        assert_eq!(matches!(h.state().dialog, Dialog::EditFields(_)), form);
+        assert_eq!(h.get_by_label("Y").value().as_deref(), Some("1000 mil"));
+        click(&mut h, apply);
+        click(&mut h, "Join Nets");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(h.state().session.project().unwrap().symbols()[0].position.y_nm, 1000 * MIL);
+        assert!(h.query_by_label("Apply changes").is_none());
+    }
+}
