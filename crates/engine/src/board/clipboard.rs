@@ -1305,6 +1305,15 @@ fn sheet_content_bounds(project: &Project) -> Option<[i64; 4]> {
     }
     for text in project.texts() {
         include(text.at);
+        // Use the rendered line paths so blank-line spacing, alignment and quarter turns
+        // agree with the note on this sheet, including resolved parameter values.
+        for line in text.resolved(project).graphics() {
+            let radius = (line.stroke_nm + 1) / 2;
+            for point in line.paths().into_iter().flatten() {
+                include(Point { x_nm: point.x_nm.saturating_sub(radius), y_nm: point.y_nm.saturating_sub(radius) });
+                include(Point { x_nm: point.x_nm.saturating_add(radius), y_nm: point.y_nm.saturating_add(radius) });
+            }
+        }
     }
     for graphic in project.graphics() {
         for point in graphic.shape.points() {

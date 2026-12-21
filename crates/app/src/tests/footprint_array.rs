@@ -27,6 +27,7 @@ fn enter(h: &mut Harness<'_, PcbApp>, field: &str, text: &str) {
     h.run();
 }
 
+/// Place a grid through the dialog and undo its five new parts together.
 #[test]
 fn grid_2x3_places_five_copies_in_one_undo_step() {
     let (mut h, source_id) = open_one();

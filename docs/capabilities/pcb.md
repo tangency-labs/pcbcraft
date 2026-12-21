@@ -104,9 +104,13 @@
   in a bounded grid (rows, columns, signed row/column pitch and corner anchor) or circular
   (count, center, even or set angle step, direction and optional copy rotation) array in the
   board-zero or saved placement-origin frame. Each copy receives a fresh stable footprint
-  identity and its own new schematic counterpart with paste-renumbered references, keeps the
-  source side and (unless copy rotation is requested) rotation. Dry run and apply both report
+  identity and its own new schematic counterpart with paste-renumbered references. Copies keep
+  the source side. Grids preserve rotation; circular arrays rotate copies by default. Set
+  `rotate_copies: false` to preserve rotation in a circle. Dry run and apply both report
   new symbols, wires, junctions and net labels by sheet in `placement.schematic_additions`.
+  If a preview exceeds the live MCP reply limit, reduce the selection or array size. An
+  oversized apply can return just the committed revision and omission flags (`report_omitted`);
+  inspect the project instead of repeating the edit.
   The command refuses locked or out-of-bounds/off-board placements by name, applies in one
   undo step and survives save and reopen. Arrays of tracks,
   zones, drawings and linked parametric array objects are not supported.

@@ -14,6 +14,7 @@ fn run(s: &mut Session, command: &str, mut params: Value) -> Result<Value, Comma
     s.execute(command, &params)
 }
 
+/// Place one distinct schematic resistor and linked footprint per board position.
 fn board_with_resistors(positions: &[(i64, i64)]) -> (Session, Vec<String>) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board": true})).unwrap();
@@ -32,6 +33,7 @@ fn board_with_resistors(positions: &[(i64, i64)]) -> (Session, Vec<String>) {
     (s, ids)
 }
 
+/// Override the base request with the fields in a test case.
 fn with(mut base: Value, extra: Value) -> Value {
     for (k, v) in extra.as_object().unwrap() {
         base[k] = v.clone();
@@ -154,6 +156,30 @@ fn proof_grid_2x3_exact_positions_identities_counterparts_undo_and_save_reopen()
     assert_eq!(s.project().unwrap().components.len(), 6);
 }
 
+/// The first copy must clear all drawn lines, including the blank line's pitch and rotated lettering.
+#[test]
+fn schematic_copies_clear_multiline_notes() {
+    for (rotation, align) in [(0, "start"), (90, "end"), (180, "middle"), (270, "start")] {
+        let (mut s, ids) = board_with_resistors(&[(10 * MM, 10 * MM)]);
+        run(
+            &mut s,
+            "schematic.place_text",
+            json!({"text":"Long note\n\nLast line", "x_nm":0, "y_nm":50_800_000, "height_nm":10 * MM, "rotation":rotation, "align":align}),
+        )
+        .unwrap();
+        let mut bottom = 0;
+        for line in s.project().unwrap().texts()[0].graphics() {
+            for point in line.paths().into_iter().flatten() {
+                bottom = bottom.max(point.y_nm + (line.stroke_nm + 1) / 2);
+            }
+        }
+        run(&mut s, PLACE_FOOTPRINT_ARRAY, json!({"footprints":ids,"kind":"grid","rows":1,"columns":2,"column_pitch_nm":5 * MM})).unwrap();
+        let copy = &s.project().unwrap().symbols()[1];
+        assert!(copy.position.y_nm >= bottom + 12_700_000, "{rotation} {align}");
+    }
+}
+
+/// Check all four anchor directions and preserve a wired selection as a unit.
 #[test]
 fn grid_anchors_and_multi_footprint_wired_selection() {
     for (anchor, expected) in [
@@ -221,6 +247,7 @@ fn grid_anchors_and_multi_footprint_wired_selection() {
     assert_eq!((&copies[1]["x_nm"], &copies[1]["y_nm"]), (&json!(25 * MM), &json!(0)));
 }
 
+/// Check the six-slot spread, fixed orientation and a specified clockwise step.
 #[test]
 fn circular_array_of_six_with_and_without_rotation_and_explicit_step() {
     // Even 6-copy circular array around (10 mm, 10 mm) with source at (20 mm, 10 mm), rotate_copies: true.
@@ -288,6 +315,7 @@ fn circular_array_of_six_with_and_without_rotation_and_explicit_step() {
     assert_eq!((&copies3[1]["x_nm"], &copies3[1]["y_nm"], &copies3[1]["rotation"]), (&json!(0), &json!(10 * MM), &json!(180)));
 }
 
+/// A bottom-side source retains its pose when copy rotation is disabled.
 #[test]
 fn rotated_bottom_side_source_preserves_side_and_rotation() {
     // Grid array preserves back side and 35 deg rotation.

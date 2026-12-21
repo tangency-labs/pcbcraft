@@ -145,6 +145,7 @@ fn parse_count(text: &str, name: &str, range: std::ops::RangeInclusive<usize>) -
     value.ok_or_else(|| format!("{name} must be a whole number from {} to {}.", range.start(), range.end()))
 }
 
+/// Parse a length in the active units and reject values outside the field's range.
 fn length(text: &str, unit: Unit, name: &str, range: std::ops::RangeInclusive<i64>) -> Result<i64, String> {
     let value = units::parse_length(text.trim(), unit).map_err(|error| format!("{name}: {error}"))?;
     if range.contains(&value) { Ok(value) } else { Err(format!("{name} must be within ±{}.", units::label(*range.end(), unit))) }
@@ -331,6 +332,7 @@ impl PcbApp {
     }
 }
 
+/// Show only the controls for the selected layout and spacing mode.
 fn fields(ui: &mut Ui, edit: &mut Edit, scope: &str) {
     let symbol = edit.unit.symbol();
     pick(ui, "Pattern", &mut edit.kind, &KINDS, &format!("{scope}:kind"));
@@ -357,6 +359,7 @@ fn fields(ui: &mut Ui, edit: &mut Edit, scope: &str) {
     }
 }
 
+/// Select one of the labelled choices and expose its automation handle.
 fn pick<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices: &[(T, &str, &str)], handle: &str) {
     let options: Vec<(&str, String)> = choices.iter().map(|(_, key, text)| (*key, (*text).to_owned())).collect();
     let mut key = choices.iter().find(|(option, _, _)| option == value).map_or_else(String::new, |(_, key, _)| (*key).to_owned());

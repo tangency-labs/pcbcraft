@@ -78,6 +78,9 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
 /// report. Keep the transport limit out of desktop file saves and headless commands.
 fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
     let guidance = match id {
+        pcbcraft_engine::PLACE_FOOTPRINT_ARRAY if reply["dry_run"] == true => {
+            "The footprint array preview exceeds the 16 MiB live reply limit; no edit was applied. Select fewer footprints or reduce the array size."
+        }
         pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES => {
             "Part-group candidate preview exceeds the live reply limit; use a narrower field value pattern."
         }
@@ -423,7 +426,7 @@ fn timing_member_bytes(value: &Value, has_other_members: bool) -> usize {
     b"\"_timing\":".len().saturating_add(value_bytes).saturating_add(usize::from(has_other_members))
 }
 
-/// Encode a successful live edit that carries a full project inspection. The socket
+/// Encode a successful inspected edit or an array apply with its own potentially large report. The socket
 /// worker uses the resulting bytes directly, so a normal reply is serialized once.
 /// Takes the response when returning Some, leaving other replies untouched.
 /// Command-specific pre-publication refusals and standalone reads stay on their own paths.
@@ -433,8 +436,7 @@ pub fn inspected_edit_frame(method: &str, command: Option<&str>, response: &mut 
     let result = response.get("result")?;
     if method != "engine.execute"
         || !result["revision"].is_u64()
-        || result.get("project").is_none()
-        || result.get("footprint_catalog").is_none()
+        || (id != pcbcraft_engine::PLACE_FOOTPRINT_ARRAY && (result.get("project").is_none() || result.get("footprint_catalog").is_none()))
         || result["dry_run"] == true
         || pcbcraft_engine::is_read_command(id)
         || is_window_command(id)
@@ -1122,6 +1124,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                     pcbcraft_engine::board::fill::INSPECT_FILL
                         | pcbcraft_engine::schematic_pdf::EXPORT_PDF
                         | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
+                        | pcbcraft_engine::PLACE_FOOTPRINT_ARRAY
                 ) {
                     let size_start = Instant::now();
                     let checked = check_report_reply_size(id, request, &result, reply_limit);
@@ -1307,7 +1310,39 @@ mod tests {
         );
     }
 
-    /// Standalone reads, dry runs and compact replies do not go through the edit fallback.
+    /// Both inspection modes acknowledge a committed array, but never turn a preview into an acknowledgment.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn array_reply_budget_distinguishes_apply_from_preview() {
+        let id = pcbcraft_engine::PLACE_FOOTPRINT_ARRAY;
+        let request = json!({"method":"engine.execute","params":{"command":id,"params":{}}});
+        for inspected in [false, true] {
+            let mut result = json!({"revision":7,"placement":{"copies":"x".repeat(512)},"courtyard_overlaps":[]});
+            if inspected {
+                result["project"] = json!({});
+                result["footprint_catalog"] = json!([]);
+            }
+            check_report_reply_size(id, &request, &result, 256).unwrap();
+            let mut response = json!({"result":result});
+            let original = response.clone();
+            let bytes = inspected_edit_frame("engine.execute", Some(id), &mut response).unwrap().unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), original);
+            let bytes = encode_edit_frame(original, 256).unwrap();
+            assert!(bytes.len() <= 256);
+            let ack = serde_json::from_slice::<Value>(&bytes).unwrap();
+            assert_eq!(ack["result"]["revision"], 7);
+            assert_eq!(ack["result"]["report_omitted"], true);
+        }
+        let preview = json!({"revision":6,"dry_run":true,"placement":"x".repeat(512)});
+        let mut response = json!({"result":preview});
+        assert!(inspected_edit_frame("engine.execute", Some(id), &mut response).is_none());
+        let size = serde_json::to_vec(&response).unwrap().len();
+        check_report_reply_size(id, &request, &preview, size).unwrap();
+        let error = check_report_reply_size(id, &request, &preview, size - 1).unwrap_err();
+        assert_eq!(error.code(), "cap_exceeded");
+    }
+
+    /// Standalone reads, dry runs and unrelated compact replies do not go through the edit fallback.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn only_inspected_edits_use_compact_fallback() {

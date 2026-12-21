@@ -1181,7 +1181,7 @@ fn bus_selection_cases(coverage: &mut Coverage) {
         .run(&s, &[("pcb.resolve_bus_connections", Payload("members"), json!({"board":board,"bus":{"name":"D[0..1]"},"expected_revision":null}))]);
 }
 
-/// Fill the assignment and placement cases without relying on any installed library source.
+/// Check assignment and placement parity, including one-step array undo, without an installed library source.
 fn placement_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
     s.execute("project.new", &json!({"create_board":true})).unwrap();

@@ -18482,6 +18482,94 @@
     "pcb.place_footprint_array": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "rows": {
+                      "minimum": 2
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "row_pitch_nm": {
+                      "not": {
+                        "const": 0
+                      }
+                    }
+                  },
+                  "required": [
+                    "row_pitch_nm"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "columns": {
+                      "minimum": 2
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "column_pitch_nm": {
+                      "not": {
+                        "const": 0
+                      }
+                    }
+                  },
+                  "required": [
+                    "column_pitch_nm"
+                  ]
+                }
+              }
+            ],
+            "not": {
+              "properties": {
+                "columns": {
+                  "const": 1
+                },
+                "rows": {
+                  "const": 1
+                }
+              }
+            },
+            "properties": {
+              "center": false,
+              "clockwise": false,
+              "count": false,
+              "kind": {
+                "const": "grid"
+              },
+              "rotate_copies": false,
+              "step_mdeg": false
+            },
+            "required": [
+              "rows",
+              "columns"
+            ]
+          },
+          {
+            "properties": {
+              "anchor": false,
+              "column_pitch_nm": false,
+              "columns": false,
+              "kind": {
+                "const": "circular"
+              },
+              "row_pitch_nm": false,
+              "rows": false
+            },
+            "required": [
+              "count",
+              "center"
+            ]
+          }
+        ],
         "properties": {
           "anchor": {
             "enum": [

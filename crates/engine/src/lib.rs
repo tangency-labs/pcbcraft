@@ -2750,6 +2750,25 @@ impl Command {
             schema["if"] = json!({"required": ["recipe"]});
             schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
         }
+        if self.id == PLACE_FOOTPRINT_ARRAY {
+            schema["oneOf"] = json!([
+                {
+                    "required":["rows","columns"],
+                    "properties":{"kind":{"const":"grid"},"count":false,"center":false,"step_mdeg":false,"clockwise":false,"rotate_copies":false},
+                    "not":{"properties":{"rows":{"const":1},"columns":{"const":1}}},
+                    "allOf":[
+                        {"if":{"properties":{"rows":{"minimum":2}}},
+                         "then":{"required":["row_pitch_nm"],"properties":{"row_pitch_nm":{"not":{"const":0}}}}},
+                        {"if":{"properties":{"columns":{"minimum":2}}},
+                         "then":{"required":["column_pitch_nm"],"properties":{"column_pitch_nm":{"not":{"const":0}}}}}
+                    ]
+                },
+                {
+                    "required":["count","center"],
+                    "properties":{"kind":{"const":"circular"},"rows":false,"columns":false,"row_pitch_nm":false,"column_pitch_nm":false,"anchor":false}
+                }
+            ]);
+        }
         if self.id == board::impedance::ESTIMATE_IMPEDANCE {
             // A track alone, or a side with its width; the handler refuses any mix of the two.
             schema["oneOf"] = json!([
@@ -10947,6 +10966,8 @@ impl Session {
     /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
     /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
     /// project inspection. `pcb.apply_update` adds `board_update_result` as `execute` does.
+    /// `pcb.place_footprint_array` returns `placement` and `courtyard_overlaps` alongside the
+    /// revision; its dry run returns the preview without publishing any changes.
     /// Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
