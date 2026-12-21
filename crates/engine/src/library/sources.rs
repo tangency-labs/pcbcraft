@@ -5,6 +5,7 @@ mod export;
 pub mod inventory;
 pub mod lifecycle;
 mod local_footprint;
+mod local_symbol;
 mod model_assets;
 pub use model_assets::ModelAssetError;
 mod read_symbol;
@@ -65,6 +66,12 @@ pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision
 pub const PREVIEW_LOCAL_FOOTPRINT: &str = "library.preview_local_footprint";
 /// Apply a validated project-local footprint variant to one part instance in one undo step.
 pub const APPLY_LOCAL_FOOTPRINT: &str = "library.apply_local_footprint";
+/// Validate a forked symbol variant for selected part instances without editing the project.
+pub const PREVIEW_LOCAL_SYMBOL: &str = "library.preview_local_symbol";
+/// Apply a validated Project-only symbol variant to selected part instances in one undo step.
+pub const APPLY_LOCAL_SYMBOL: &str = "library.apply_local_symbol";
+const LOCAL_SYMBOL_INSTANCES: Param =
+    Param { name: "instances", summary: "Unique part instance IDs that share the forked symbol", required: true, kind: ParamKind::PartIds };
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
 /// Read the terminal map of a specific package on an exact published generic part.
@@ -126,7 +133,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 27] = [
+pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -626,20 +633,67 @@ pub(crate) const COMMANDS: [Command; 27] = [
             crate::EXPECTED_REVISION,
         ],
     },
+    Command {
+        id: PREVIEW_LOCAL_SYMBOL,
+        title: "Preview Project-only symbol variant",
+        summary: "Preview a Project-only symbol variant. Validates a forked symbol draft for part instances sharing its symbol without editing the project or any external library.",
+        params: &[
+            LOCAL_SYMBOL_INSTANCES,
+            Param { name: "item", summary: "Captured native symbol authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            Param {
+                name: "expected_revision",
+                summary: "Optional project revision check before previewing",
+                required: false,
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
+        id: APPLY_LOCAL_SYMBOL,
+        title: "Apply Project-only symbol variant",
+        summary: "Apply a Project-only symbol variant. Pins a local symbol (and derived local parts when applicable) to part instances sharing its symbol in one undoable edit.",
+        params: &[
+            LOCAL_SYMBOL_INSTANCES,
+            Param { name: "item", summary: "Captured native symbol authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            crate::EXPECTED_REVISION,
+        ],
+    },
 ];
 
-/// Attribution pinned with an external symbol. Personal source IDs and machine paths stay out.
+/// Attribution pinned with an external or project-local symbol. Personal source IDs and machine paths stay out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provenance {
     pub library_name: String,
     pub license: String,
+    /// Origin symbol identity and revision recorded when this symbol is a project-local variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Reference>,
 }
 impl Provenance {
+    /// Reject non-object containers, explicit null origins and unknown fields before adopting provenance.
+    pub(super) fn from_json(value: Value) -> Result<Self, String> {
+        let Some(object) = value.as_object() else {
+            return Err("symbol provenance must be a JSON object".into());
+        };
+        if let Some(origin) = object.get("origin")
+            && !origin.is_object()
+        {
+            return Err("symbol provenance origin must be a JSON object".into());
+        }
+        let provenance: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        provenance.validate()?;
+        Ok(provenance)
+    }
+
     /// Match the manifest's single-line bounds before adopting a saved attribution record.
     pub(super) fn validate(&self) -> Result<(), String> {
         super::check_text("library name", &self.library_name, 64)?;
-        super::check_text("license", &self.license, 128)
+        super::check_text("license", &self.license, 128)?;
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -708,6 +762,9 @@ impl Item {
             "format":self.canonical["format"]});
         if let Definition::Symbol(symbol) = &self.definition {
             value["units"] = json!(symbol.units.iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
+            if let Some(origin) = symbol.provenance.as_ref().and_then(|provenance| provenance.origin.as_ref()) {
+                value["origin"] = json!(origin);
+            }
         }
         if let Some(record) = self.manufacturer_part() {
             value["manufacturer_part"] = json!(record.as_ref());
@@ -1149,7 +1206,7 @@ impl NativeSource {
         let (definition, key, name, license, canonical) = if file.starts_with("symbols/") {
             let mut symbol = parse_symbol(text)?;
             symbol.library = self.library.clone();
-            symbol.provenance = Some(Provenance { library_name: self.name.clone(), license: self.license.clone() });
+            symbol.provenance = Some(Provenance { library_name: self.name.clone(), license: self.license.clone(), origin: None });
             let canonical = serde_json::to_value(saved_copy(&symbol)).map_err(|e| e.to_string())?;
             let key = Key { library: self.library.clone(), kind: Kind::Symbol, id: symbol.id.clone(), revision: symbol.revision() };
             let name = symbol.name.clone();
@@ -2630,6 +2687,7 @@ impl Session {
                 updates::preview_footprint(project, &self.libraries, self.revision(), params)
             }
             PREVIEW_LOCAL_FOOTPRINT | APPLY_LOCAL_FOOTPRINT => local_footprint::run(self, params, id == APPLY_LOCAL_FOOTPRINT),
+            PREVIEW_LOCAL_SYMBOL | APPLY_LOCAL_SYMBOL => local_symbol::run(self, params, id == APPLY_LOCAL_SYMBOL),
             PARSE_QUANTITY => {
                 let quantity: super::parts::Quantity =
                     serde_json::from_value(params["quantity"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;

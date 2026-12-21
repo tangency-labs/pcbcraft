@@ -894,6 +894,36 @@
         "type": "object"
       }
     },
+    "library.apply_local_symbol": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instances": {
+            "items": {
+              "pattern": "^component-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "item": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "instances",
+          "item",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "library.available_revisions": {
       "params": {
         "additionalProperties": false,
@@ -2233,6 +2263,35 @@
         },
         "required": [
           "part_instance",
+          "item"
+        ],
+        "type": "object"
+      }
+    },
+    "library.preview_local_symbol": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instances": {
+            "items": {
+              "pattern": "^component-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "item": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "instances",
           "item"
         ],
         "type": "object"
@@ -11989,7 +12048,7 @@
               ],
               "type": "object"
             },
-            "maxItems": 79,
+            "maxItems": 2096,
             "minItems": 1,
             "type": "array"
           },
@@ -12091,6 +12150,133 @@
           "max_nm",
           "heights"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.check_output_origins": {
+      "params": {
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "package"
+            ]
+          },
+          {
+            "required": [
+              "recipe"
+            ]
+          },
+          {
+            "required": [
+              "outputs"
+            ]
+          }
+        ],
+        "dependentRequired": {
+          "package_name": [
+            "package"
+          ]
+        },
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "outputs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "origin": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "at": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "x_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        },
+                        "y_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "axes": {
+                      "enum": [
+                        "x_right_y_up",
+                        "x_right_y_down",
+                        null
+                      ]
+                    },
+                    "bottom_side": {
+                      "enum": [
+                        "viewed_from_top",
+                        "viewed_from_bottom",
+                        null
+                      ]
+                    },
+                    "kind": {
+                      "enum": [
+                        "board_origin",
+                        "placement_origin",
+                        "drill_origin",
+                        "absolute"
+                      ],
+                      "type": "string"
+                    },
+                    "units": {
+                      "enum": [
+                        "mm",
+                        "in",
+                        "ten_thousandth_inch",
+                        null
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "package": {
+            "maxLength": 11184812,
+            "minLength": 1,
+            "type": "string"
+          },
+          "package_name": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "recipe": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -15412,6 +15598,13 @@
           },
           "notes_layer": {
             "format": "uuid",
+            "type": "string"
+          },
+          "origin": {
+            "enum": [
+              "board_origin",
+              "placement_origin"
+            ],
             "type": "string"
           },
           "variant": {
@@ -32569,7 +32762,6 @@
         },
         "required": [
           "expected_revision",
-          "track",
           "amplitude_max_nm"
         ],
         "type": "object"
@@ -40678,6 +40870,27 @@
       "scope": "window"
     },
     "app.library_apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_apply_local_symbol": {
       "params": {
         "additionalProperties": false,
         "properties": {

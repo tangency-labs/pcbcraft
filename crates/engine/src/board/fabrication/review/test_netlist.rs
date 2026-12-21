@@ -155,12 +155,15 @@ pub(in crate::board::fabrication) fn read(text: &str, budget: &mut usize) -> Res
     Ok((records, frame.ok_or("The test netlist names no coordinate frame")?))
 }
 
-/// Require a hit in the package's drill files at every hole the netlist lists. Holes whose plating
-/// has no drill file in the package cannot be compared, and are returned as findings.
+/// Require a hit in the package's through drill files at every hole the netlist lists. Holes whose
+/// plating has no through drill file in the package cannot be compared, and are returned as
+/// findings. Blind and buried via files are not searched.
 pub(super) fn require_drill_hits(records: &[Record], layers: &[Layer]) -> Result<Vec<Finding>, String> {
     let mut unverified = Vec::new();
     for (plated, role) in [(true, LayerRole::PlatedDrill), (false, LayerRole::NonPlatedDrill)] {
-        let mut drills = layers.iter().filter(|layer| layer.role == role).peekable();
+        // Only files drilled through every layer can drill a netlist hole: blind and buried vias
+        // have no hole record.
+        let mut drills = layers.iter().filter(|layer| layer.role == role && layer.drilled.is_none()).peekable();
         if drills.peek().is_none() {
             let holes = records.iter().filter(|record| record.hole.is_some_and(|(_, is_plated)| is_plated == plated)).count();
             if holes > 0 {

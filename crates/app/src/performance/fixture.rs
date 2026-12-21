@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 /// Generate supported geometry, retaining random document identities in the saved artifact.
 /// A recipe seed fixes geometry, not UUIDs; comparisons must reuse the resulting artifact.
 pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifact> {
+    if let Some(artifact) = populated(recipe, generator_revision) {
+        return artifact;
+    }
     let seed = 237_240;
     let (components, paths, vertices, via_every) = match recipe {
         "reference-v1" | "bga-v1" => (8, 4, 16, 0),
@@ -28,7 +31,7 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
         "envelope-v1" => (super::envelope::DISCRETE_PARTS, 0, 0, 0),
         _ => {
             return Err(
-                "recipe must be reference-v1, dense-v1, capacity-v1, board-limits-v1, channels-v1, hierarchy-v1, schematic-limits-v1, bga-v1 or envelope-v1"
+                "recipe must be reference-v1, dense-v1, capacity-v1, board-limits-v1, channels-v1, hierarchy-v1, schematic-limits-v1, bga-v1, envelope-v1, populated-3d-v1 or populated-3d-small-v1"
                     .into(),
             );
         }
@@ -180,6 +183,17 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
         trace_id,
         trace,
     })
+}
+
+/// Populated 3D recipes draw through the desktop scene, which the browser build does not include.
+#[cfg(not(target_arch = "wasm32"))]
+fn populated(recipe: &str, generator_revision: &str) -> Option<Result<Artifact>> {
+    super::render3d::parts(recipe).map(|_| super::render3d::generate_populated(recipe, generator_revision))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn populated(_recipe: &str, _generator_revision: &str) -> Option<Result<Artifact>> {
+    None
 }
 
 /// Add optimistic revision checking to every fixture edit through the shared command path.

@@ -314,6 +314,12 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
         }
     }
 
+    // Report disconnected islands before checking whether the source component
+    // alone would be solvable. A loop there cannot make an isolated load reachable.
+    if loads.iter().any(|load| parent_edge[load.node] == usize::MAX) {
+        return Err(FlowError::UnreachableLoad);
+    }
+
     // Non-via edges in the source's component must form a forest; any non-via cycle
     // (parallel tracks on a layer or collinear overlapping tracks) stays refused.
     if has_cycle {
@@ -332,10 +338,6 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
             }
             non_via_parent[rb] = ra;
         }
-    }
-
-    if loads.iter().any(|load| parent_edge[load.node] == usize::MAX) {
-        return Err(FlowError::UnreachableLoad);
     }
 
     let mut own_load = vec![0.0_f64; node_count];
