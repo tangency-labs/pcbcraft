@@ -528,7 +528,7 @@ fn open_outline_path_keeps_clearance_in_fill_drc_and_export() {
         let fabrication = v.fabrication().expect("valid fill with open outline paths must export");
         let profile = fabrication.files.iter().find(|file| file.name.ends_with("-Outline.gbr")).unwrap();
         assert_eq!(
-            profile.content.lines().filter(|line| line.ends_with("D02*")).count(),
+            profile.contents.lines().filter(|line| line.ends_with("D02*")).count(),
             1,
             "curved={curved_board}: Outline.gbr must plot only the closed board contour"
         );
