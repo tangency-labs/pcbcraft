@@ -4,7 +4,7 @@
 //! from the limit. It never hides a worse result. When the finding gets worse, its limit
 //! changes or an object is gone, the finding counts again and the waiver is reported as stale.
 
-use super::{Kind, Violation};
+use super::{Kind, ShortNet, Violation};
 use crate::{
     CommandError, Session,
     board::{Board, view::BoardView},
@@ -75,6 +75,9 @@ pub struct Waiver {
     /// The accepted value; absent for findings without one, which are matched by position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<Measure>,
+    /// Digest of the accepted jumper memberships. Older unbound records stay readable but stale.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub jumper_conflict: Option<[u8; 32]>,
     /// Where the finding was when it was accepted.
     pub at: Point,
     pub reason: String,
@@ -90,6 +93,8 @@ pub enum Stale {
     LimitChanged,
     /// A finding without a measured value is in another place.
     Moved,
+    /// The jumper no longer joins the accepted nets on the same pads.
+    NetsChanged,
     /// An object the waiver names is no longer on the board.
     ObjectMissing,
     /// The board no longer has the finding.
@@ -121,6 +126,7 @@ impl Kind {
             Self::ZoneDisconnected
             | Self::ThermalSpokes
             | Self::Short
+            | Self::JumperNets
             | Self::SolderMaskBridge
             | Self::Clearance
             | Self::TrackWidth
@@ -228,6 +234,16 @@ fn sorted(items: &[String]) -> Vec<String> {
     items
 }
 
+/// Bind the full ordered report, not just net labels (which can repeat) or snapshot indices
+/// (which can be reused). A renumbering alone can conservatively require fresh approval.
+fn jumper_conflict(nets: &[ShortNet]) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    if nets.len() < 2 || nets.len() > MAX_ITEMS || nets.iter().any(|net| net.pads.is_empty() || net.network.is_none()) {
+        return None;
+    }
+    Some(Sha256::digest(serde_json::to_vec(nets).ok()?).into())
+}
+
 impl Waiver {
     /// Whether this waiver is about a finding of `kind` between `items` (sorted) on `layer`,
     /// whatever it measures. Only `thermal_spokes` findings have a layer.
@@ -270,6 +286,9 @@ impl Waiver {
         }
         if !can_be_waived(self.kind, self.measure) {
             return Err("this finding cannot be waived".into());
+        }
+        if self.kind != Kind::JumperNets && self.jumper_conflict.is_some() {
+            return Err("only a jumper waiver can name a jumper conflict".into());
         }
         if self.items.is_empty() || self.items.len() > MAX_ITEMS || !self.items.is_sorted() {
             return Err(format!("a waiver needs 1 to {MAX_ITEMS} object names in order"));
@@ -325,8 +344,16 @@ impl Applied {
         }
         let items = sorted(&finding.items);
         let layer = finding.measure.and_then(|measure| measure.layer);
+        // Several waivers can name these pads. Compute their common comparison key once.
+        let conflict = std::cell::OnceCell::new();
         let mut covering: Option<(usize, i64)> = None;
         for (index, (waiver, stale)) in self.open.iter_mut().enumerate().filter(|(_, (waiver, _))| waiver.names(finding.kind, &items, layer)) {
+            if finding.kind == Kind::JumperNets
+                && (waiver.jumper_conflict.is_none() || waiver.jumper_conflict != *conflict.get_or_init(|| jumper_conflict(&finding.nets)))
+            {
+                *stale = Some(Stale::NetsChanged);
+                continue;
+            }
             match waiver.covers(&finding) {
                 Ok(()) => {
                     let miss = waiver.measure.map_or(0, Measure::miss);
@@ -416,12 +443,14 @@ impl<'a> Objects<'a> {
     }
 }
 
-/// A finding as a design check lists it. Its message and nets are display text and are ignored.
+/// A finding as a design check lists it. Only jumper waivers need its net memberships.
 #[derive(Deserialize)]
 struct Finding {
     kind: Kind,
     items: Vec<String>,
     at: Point,
+    #[serde(default)]
+    nets: Vec<ShortNet>,
     #[serde(default)]
     measure: Option<Measure>,
 }
@@ -444,8 +473,11 @@ pub(crate) fn finding_schema() -> Value {
 /// Whether a value has the shape [`finding_schema`] describes.
 pub(crate) fn valid_finding(value: &Value) -> bool {
     value.is_object()
-        && serde_json::from_value::<Finding>(value.clone())
-            .is_ok_and(|finding| can_be_waived(finding.kind, finding.measure) && storable(&finding.items))
+        && serde_json::from_value::<Finding>(value.clone()).is_ok_and(|finding| {
+            can_be_waived(finding.kind, finding.measure)
+                && storable(&finding.items)
+                && (finding.kind != Kind::JumperNets || jumper_conflict(&finding.nets).is_some())
+        })
 }
 
 impl Session {
@@ -479,7 +511,12 @@ impl Session {
         let items = sorted(&finding.items);
         let id = crate::fresh_id()?;
         let index = waivers.binary_search_by_key(&id, |waiver| waiver.id).unwrap_or_else(|index| index);
-        waivers.insert(index, Waiver { id, kind: finding.kind, items, measure: finding.measure, at: finding.at, reason });
+        let jumper_conflict = if finding.kind == Kind::JumperNets {
+            Some(jumper_conflict(&finding.nets).ok_or_else(|| invalid("a jumper waiver needs the reported networks and pads".into()))?)
+        } else {
+            None
+        };
+        waivers.insert(index, Waiver { id, kind: finding.kind, items, measure: finding.measure, jumper_conflict, at: finding.at, reason });
         validate(&waivers).map_err(invalid)?;
         self.replace_waivers(waivers)
     }
