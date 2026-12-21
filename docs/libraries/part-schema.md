@@ -113,6 +113,17 @@ than silently dropping its polarity roles; projects that only use the bundled
 polarity declarations do not write format 8. Upgrade readers or keep a
 pre-adoption snapshot before pinning format-8 parts in shared projects.
 
+On desktop, **Recovery snapshots** can record a pinned format-8 part before
+Save. After an interruption, an older build may still open the saved project
+but cannot recover earlier edits from an entry that replays to a format-8
+part. Before continuing in the older build, use **Recover unsaved work** and
+**Save As** in a compatible build, or close PCBcraft and copy the entry's
+`.pc`, `.journal` and `.lock` files outside the
+[recovery folder](../formats/native-project-storage.md#unsaved-work-recovery-store).
+**Keep for later** leaves the entry intact but does not protect it from cleanup.
+When another recorder starts, it can remove unlocked entries older than 14 days
+or outside the newest 16.
+
 Use the generic part draft or pass the native record to
 `library.prepare_part_publication` to preview the published record and documents
 without saving. Inspect the exact part via `library.resolve_part`. See
