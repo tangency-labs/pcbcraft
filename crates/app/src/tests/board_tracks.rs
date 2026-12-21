@@ -3873,8 +3873,9 @@ fn drc_collapsed_zero_match_cancel_and_edit_keep_truthful_status() {
     let card = h.state().views.active.board.drc.rect;
     let painted = painted_visible_texts(&h, card);
     assert!(
-        painted.iter().any(|text| text.contains("Check canceled · Not passed · incomplete")
-            && (text.contains(&full_marker) || text.contains(&count_marker))),
+        painted
+            .iter()
+            .any(|text| text.contains("Check canceled · Not passed · incomplete") && (text.contains(&full_marker) || text.contains(&count_marker))),
         "collapsed DRC card must paint retained verdict, incomplete indicator, matches and total after cancel: {painted:?}"
     );
 

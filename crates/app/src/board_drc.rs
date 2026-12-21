@@ -868,18 +868,8 @@ impl Drc {
         let summary = self.result.as_ref().filter(|ran| ran.current(session, board)).map(|ran| Self::report_summary(&ran.report));
         let collapsed_summary = self.collapsed.then(|| self.collapsed_summary_candidates(board, session)).unwrap_or_default();
         let id = ui.scope_id().with("board_drc");
-        let (rect, collapse, header_close) = panel.show_responsive(
-            ui,
-            id,
-            "DRC",
-            self.canvas,
-            area,
-            self.collapsed,
-            344.,
-            "board_drc:collapse",
-            summary,
-            &collapsed_summary,
-            |ui| {
+        let (rect, collapse, header_close) =
+            panel.show_responsive(ui, id, "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", summary, &collapsed_summary, |ui| {
                 ui.horizontal(|ui| {
                     if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
                         cancel_deferred_frame |= self.cancel();
