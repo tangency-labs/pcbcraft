@@ -2385,6 +2385,7 @@ impl PcbApp {
                     project.symbols().iter().any(|symbol| symbol.id() == pick.id)
                 }
             }),
+            Action::Zone { board, id, .. } => project.board_view(*board).is_some_and(|view| view.zones().iter().any(|z| z.id == *id)),
             Action::Footprint { board, id, .. } => {
                 project.board_view(*board).is_some_and(|board| board.footprint_ids().any(|footprint| footprint == *id))
             }
@@ -2426,6 +2427,26 @@ impl PcbApp {
                 self.repaint_editors(ctx);
             }
             Action::Inspection { source, modifiers } => self.pick_browser_inspection(source, modifiers),
+            Action::Zone { board, id, zoom } => {
+                let active = &self.views.active;
+                if let Some(zone) = project.board_view(board).and_then(|view| view.zones().iter().find(|zone| zone.id == id))
+                    && active.filters.zones
+                    && !board_clipboard::busy(&active.board)
+                    && zone.layers.iter().any(|layer| !active.board.hidden_layers.contains(&layer.to_string()))
+                {
+                    let center = pcbcraft_engine::board::fill::pour_center(zone, None).or_else(|| zone.points.first().copied());
+                    self.select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+                        zones: std::collections::BTreeSet::from([id]),
+                        ..Default::default()
+                    });
+                    if zoom {
+                        self.frame_browser_pick(ctx);
+                    } else if let Some(center) = center {
+                        self.views.active.camera.request_center(center);
+                    }
+                    self.repaint_editors(ctx);
+                }
+            }
             Action::Footprint { id, at, zoom, .. } => {
                 self.views.select_board(std::collections::BTreeSet::from([id.clone()]), &self.session, self.preferences.selection_follow);
                 self.views.active.camera.request_center(at);
