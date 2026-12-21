@@ -412,6 +412,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
     if present("member") != present("group") {
         return Err(CommandError::InvalidParams("group and member must be given together".into()));
     }
+    let at_most = single::at_most(params, modes[0])?;
     let project = source.snapshot.as_ref();
     let view = project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let pair_id: Uuid = param(params, "pair")?;
@@ -466,7 +467,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
     // start, y across it with y growing to the right, as the meander planner draws a segment from
     // the origin along +x.
     let run_nm = (run.to_nm - run.from_nm).floor() as i64;
-    let plan = meander::plan(&Spec {
+    let mut spec = Spec {
         start: Point { x_nm: 0, y_nm: 0 },
         end: Point { x_nm: run_nm, y_nm: 0 },
         width_nm: width_nm + pitch_nm.round() as i64,
@@ -480,13 +481,18 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         layout,
         add_nm: add,
         max_points: MAX_PATH_POINTS - 2,
-    })
-    .map_err(|reason| {
-        // The planner speaks of one segment; here its segment is the stretch both tracks share.
+    };
+    // The planner speaks of one segment; here its segment is the stretch both tracks share.
+    let stretch = |reason: String| {
         CommandError::InvalidParams(
             reason.replace("a longer segment", "a longer side-by-side stretch").replace("the segment", "the side-by-side stretch of the two tracks"),
         )
-    })?;
+    };
+    if at_most {
+        spec.add_nm = add.min(meander::capacity(&spec).map_err(stretch)?);
+    }
+    let add = spec.add_nm;
+    let plan = meander::plan(&spec).map_err(stretch)?;
     let mitres = geometry::mitres(&plan.points);
     for left in [pitch_nm / 2., -pitch_nm / 2.] {
         geometry::check_bends(&plan.points, &mitres, left, 2.).map_err(|tight| {
@@ -591,7 +597,8 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         }
         length
     });
-    let side_report = |i: usize| json!({"track": tracks[i], "added_nm": added[i].round() as i64});
+    // Each side's new path, so a live preview can draw exactly what the replacement places.
+    let side_report = |i: usize| json!({"track": tracks[i], "added_nm": added[i].round() as i64, "points": paths[i]});
     let report = json!({
         "dry_run": dry_run,
         "pair": pair.id,
@@ -625,7 +632,8 @@ impl Session {
     /// `pair` is a saved pair's UUID and `positive_track` and `negative_track` two straight
     /// segments of its positive and negative nets, unlocked, on one layer, of one width, parallel
     /// and side by side. Exactly one of `add_length_nm`, `target_length_nm` (the pair's mean
-    /// length as a matching group measures it) and `group` with the pair's `member` is required.
+    /// length as a matching group measures it) and `group` with the pair's `member` is required;
+    /// `at_most` makes `add_length_nm` a cap at what the run holds ([`single::at_most`]).
     /// `spacing_nm` defaults to [`single::default_spacing`] for the pair's nets; `side` is seen
     /// looking along the positive track from its start point. A pair that needs review, a track
     /// off its net, tracks that do not form one coupled run (including tracks further apart than a

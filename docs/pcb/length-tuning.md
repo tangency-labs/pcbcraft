@@ -10,7 +10,8 @@ same short, lock, contact and rule-area checks. It works headless and in the liv
 keeps its report with `inspect: false`. In the live editor it is a prepared copper edit:
 planning, the clearance checks and the replacement run on the background worker, so the
 window keeps responding, and a request that expires or is cancelled before its result is
-published changes nothing. There is no PCB Layout tool for it yet.
+published changes nothing. In PCB Layout, [Route › Tune length](#tune-length-tool) runs both
+commands from the canvas.
 
 ## Request
 
@@ -42,6 +43,11 @@ published changes nothing. There is no PCB Layout tool for it yet.
     [Tuning to a matching group](#tuning-to-a-matching-group).
 - `amplitude_max_nm` (required) and `amplitude_min_nm` bound the bump height, from the
   segment's centerline to the bump top's centerline.
+- `at_most: true`, with `add_length_nm` only, makes the length a cap: where the segment (or the
+  `from_nm` to `to_nm` range) cannot hold it within `amplitude_max_nm`, the meander adds the most
+  it holds, as many bumps as fit, each `amplitude_max_nm` high, instead of being refused. The
+  report's `requested_added_nm` is then that capped length. With a target or a group it is
+  refused, since they set the length.
 - `layout` is `spread` (default) or `packed`; see [Geometry](#geometry).
 - `spacing_nm` is the edge-to-edge gap between parallel parts of the meander. Omitted, it is
   the larger of the clearance the rules require between the track's net and itself and three
@@ -181,6 +187,7 @@ The reply carries `revision` and `tune_track_length`:
 - `segment_length_nm`, `from_nm` and `to_nm` (the range used; defaults filled in),
   `requested_added_nm`, `added_nm` and `error_nm` (added minus
   requested);
+- `points`, the new path from the segment's start to its end, as the replacement places it;
 - `length`, for a `target_length_nm` or `group` request: `scope` (`net`, `path` or
   `group_member`), `before_nm`, `target_nm`, `after_nm` and `error_nm` (after minus target);
   for a group also `matching_group` with `group`, `member`, `basis` (`longest_member` or
@@ -220,8 +227,8 @@ tracks are replaced in one undo step and keep the pair's gap through every bump.
   - `group` with `member`: the pair's own `{"kind": "pair", "pair": <uuid>}` member of that
     group, tuned to the group's target with the same checks and refusals as
     [a net or path member](#tuning-to-a-matching-group).
-- `amplitude_max_nm`, `amplitude_min_nm`, `chamfer_nm` and `layout` work as for one track, on
-  the pair's centerline. The pair counts as one track as wide as its copper, two widths plus the
+- `amplitude_max_nm`, `amplitude_min_nm`, `at_most`, `chamfer_nm` and `layout` work as for one
+  track, on the pair's centerline and its side-by-side stretch. The pair counts as one track as wide as its copper, two widths plus the
   gap, so the minimum amplitude is that width plus the spacing plus one corner cut.
 - `spacing_nm` is the edge-to-edge gap between neighbouring legs of the meander, from the outer
   track of one leg to the outer track of the next, which are always tracks of the same net.
@@ -252,15 +259,55 @@ The reply carries `revision` and `tune_pair_length`: `pair`, `name`, `layer`, `w
 `gap_nm`, `side`, `layout`, `bumps`, `amplitude_nm`, `pitch_nm`, `chamfer_nm`, `spacing_nm`,
 `spacing_from`, the meandered `run` on the centerline (`start`, `end`, `length_nm`),
 `requested_added_nm`, `added_nm` (the mean of both tracks) and `error_nm`, `positive` and
-`negative` with each `track` and its `added_nm`, `skew_added_nm` (positive minus negative), and
+`negative` with each `track`, its `added_nm` and its new path as `points`, `skew_added_nm` (positive minus negative), and
 `length` for a target or group: `scope` (`pair` or `group_member`), the mean's `before_nm`,
 `target_nm`, `after_nm` and `error_nm`, each side's `before_nm` and `after_nm`, and `skew_nm`
 `before` and `after`, with `matching_group` for a group. The mean's `after_nm` is the mean of
 the two sides' `after_nm` rounded down, as a matching group measures a pair member. `replace_track_path` holds one report
 per track under `runs`.
 
+## Tune length tool
+
+**Route › Tune length**, in the Layout ribbon's Route menu next to Pair and Track group, adds a
+meander from the canvas. It runs the same two commands, so the result is what an MCP client
+gets, in one undo step.
+
+1. Start the tool. Straight, unlocked tracks on the active layer highlight under the pointer.
+   On a saved [differential pair](route-planning.md#differential-pairs), the track of the other
+   net that runs beside it, parallel, on the same layer and at the same width, highlights too,
+   and both are tuned together. A track stays the target while the pointer moves away from it,
+   until the pointer is over another track.
+2. Move along the track and to one side of it. The meander is previewed on that side. Its
+   height is the pointer's distance from the track (for a pair, from its centerline), in steps
+   of 10 µm, up to what the target needs.
+3. Click to add it, as one undo step. The tool stays active for the next track. **Esc** leaves
+   it.
+
+A label at the pointer shows the net or pair, its length before and after, and what remains to
+the target, for example `RXD2 41.20 → 46.20 mm` and `group RX 0.00 mm left` (or `over`, past
+the target). If the meander does not fit, the label gives the command's reason in red, such as
+the track that is too close, and a click does nothing.
+
+- **Target.** When the net or pair is a member of a
+  [matching group](../formats/matching-groups.md), the group's target sets the length: the tool
+  sends `group` and `member` with `layout: "packed"`, so the bumps are as high as the pointer
+  allows. When it is in several groups, **G** (or **Next matching group** in the canvas menu)
+  switches between them. Signal-path members are not offered; tune them with the command.
+  Otherwise the meander fills the segment with bumps of the pointer's height (`add_length_nm`
+  with `at_most`), and the label shows the length added, such as `CLK +5.00 mm`.
+- **Options**, in the ribbon in place of the track and via sizes: **Spacing**, the meander's
+  `spacing_nm` (**Auto** follows the rules as the command's default does), and **Bumps**, on
+  **One side** (the pointer's) or alternating on **Both sides**.
+
+Each preview is a `dry_run` on the view's copper worker, and the click submits the same request
+with `expected_revision`, as the pair tool does; an edit made since the preview refuses it. The
+tool and its options are live MCP targets: `toolbar:Route:menu:Tune length`,
+`routing_size:{view}:tune_spacing`, `routing_size:{view}:tune_sides` with its rows
+`…:tune_sides:one` and `…:tune_sides:both`, and the `canvas_menu:{view}:route_tune:…` rows.
+`inspect_editor` reports the armed tool as `board.route_tool: "tune"`.
+
 ## Not yet
 
-Rounded (arc) corners in the meander wait for curved copper in replacements. Tuning several segments at once, skew tuning within a pair,
-crosstalk rules between a meander and other signals, and an interactive tool are later
-slices.
+Rounded (arc) corners in the meander wait for curved copper in replacements. Tuning several
+segments at once, skew tuning within a pair, editing or removing a meander afterwards, and
+crosstalk rules between a meander and other signals are later slices.

@@ -582,6 +582,7 @@ impl PcbApp {
                         // A published pair or group route ends its draft; a refused one keeps it below.
                         tracks.pair.published();
                         tracks.bundle.published();
+                        tracks.tune.published();
                         self.message = None;
                         changed = true;
                     }

@@ -307,7 +307,8 @@
   needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
-  clearance. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
+  clearance. **Route › Tune length** runs it and `pcb.tune_pair_length` from the canvas, with the
+  meander's height and side following the pointer. See [Length tuning](../pcb/length-tuning.md).
 - `pcb.tune_pair_length` meanders both tracks of a straight differential-pair run together,
   keeping the gap and adding no skew, to add a length or reach a mean-length or matching-group
   target, in one undo step. See [Length tuning](../pcb/length-tuning.md#differential-pairs).

@@ -2256,7 +2256,7 @@ fn named_board_actions_refill_zones() {
             click_handle(&mut h, "tab:Layout");
             if from_menu {
                 click_handle(&mut h, "toolbar:Route:menu");
-                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Tune"})).unwrap_err().contains("disabled"));
+                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Tune length"})).is_ok());
                 command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
                 assert_eq!(finish(&mut h)["state"], "completed");
                 h.run();
@@ -4815,6 +4815,50 @@ fn named_route_pair_tool_and_its_size_fields() {
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":switch_layer})).unwrap_err().contains("disabled"));
     click_handle(&mut h, &format!("canvas_menu:{view}:route_pair:Cancel"));
     assert!(!h.state().views.active.board.tracks.pair.tool);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Route › Tune length is a live menu target. Its spacing field and bump-side choice take the
+/// place of the track and via sizes and are live targets, as are its canvas menu rows; the
+/// options change the tool without editing the project, and Cancel leaves the tool.
+#[test]
+fn named_tune_tool_and_its_options() {
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Layout");
+    let view = h.state().views.active.id().0;
+    let revision = h.state().session.revision();
+    click_handle(&mut h, "toolbar:Route:menu");
+    click_handle(&mut h, "toolbar:Route:menu:Tune length");
+    assert!(h.state().views.active.board.tracks.tune.tool);
+
+    let prefix = format!("routing_size:{view}:tune_");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for field in ["spacing", "sides"] {
+        assert!(names.contains(&format!("{prefix}{field}").as_str()), "{handles}");
+    }
+    replace_named_text(&mut h, &format!("{prefix}spacing"), "0.3 mm");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.tune.spacing_nm, Some(300_000));
+    click_handle(&mut h, &format!("{prefix}sides"));
+    click_handle(&mut h, &format!("{prefix}sides:both"));
+    assert!(h.state().views.active.board.tracks.tune.both_sides);
+
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    // Without a track in several matching groups there is no other group to switch to.
+    let next = format!("canvas_menu:{view}:route_tune:Next matching group");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("canvas_menu:{view}:route_tune:Cancel"));
+    assert!(!h.state().views.active.board.tracks.tune.tool);
     assert_eq!(h.state().session.revision(), revision);
 }
 

@@ -32011,6 +32011,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "at_most": {
+            "type": "boolean"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -32239,6 +32242,9 @@
             "maximum": 987300000,
             "minimum": 0,
             "type": "integer"
+          },
+          "at_most": {
+            "type": "boolean"
           },
           "board": {
             "format": "uuid",

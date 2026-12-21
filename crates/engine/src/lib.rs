@@ -5984,6 +5984,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::RuleLength,
             },
             Param {
+                name: "at_most",
+                required: false,
+                summary: "With add_length_nm only: treat it as a cap, so where the segment cannot hold it within amplitude_max_nm the meander adds the most it holds, every bump at amplitude_max_nm",
+                kind: ParamKind::Flag,
+            },
+            Param {
                 name: "amplitude_min_nm",
                 required: false,
                 summary: "Smallest bump height; omitted, and never less than, width plus spacing plus one corner cut",
@@ -6082,6 +6088,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "Largest bump height, pair centerline to bump centerline, in integer nanometers; a cap for the spread layout",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "at_most",
+                required: false,
+                summary: "With add_length_nm only: treat it as a cap, so where the pair's side-by-side stretch cannot hold it within amplitude_max_nm the meander adds the most it holds, every bump at amplitude_max_nm",
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "amplitude_min_nm",

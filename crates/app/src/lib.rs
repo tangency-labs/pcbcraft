@@ -2043,11 +2043,14 @@ impl PcbApp {
     /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
     /// corner radius while the track tool is armed and the via net while the via tool is. While
     /// Route › Pair or Track group is armed it is the layer and that tool's width, gap and corner
-    /// radius, plus a group's gap within pairs and its wide gap while it has such nets.
+    /// radius, plus a group's gap within pairs and its wide gap while it has such nets. While
+    /// Route › Tune length is armed it is the layer and the meander's spacing and bump sides.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
         if tracks.bundle.tool {
             4 + usize::from(tracks.bundle.has_pairs()) + usize::from(tracks.bundle.has_wide())
+        } else if tracks.tune.tool {
+            3
         } else if tracks.pair.tool {
             4
         } else {
@@ -2671,6 +2674,9 @@ impl PcbApp {
                     }
                     if self.views.active.board.tracks.bundle.tool {
                         ui.label(dim(self.views.active.board.tracks.bundle.prompt(&self.keymap)));
+                    }
+                    if self.views.active.board.tracks.tune.tool {
+                        ui.label(dim(self.views.active.board.tracks.tune.prompt()));
                     }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
@@ -3694,6 +3700,10 @@ impl PcbApp {
                 && !self.views.active.board.tracks.tool
             {
                 self.pair_tool_keys(ctx, route_keys);
+            }
+            // G steps Route › Tune length to the next matching group of the track under the pointer.
+            if self.views.active.board.tracks.tune.tool && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::G)) {
+                self.views.active.board.tracks.tune.next_group();
             }
             if self.keymap.consume(ctx, keymap::BOARD_ROUTE_GROUP) {
                 self.start_route_group();

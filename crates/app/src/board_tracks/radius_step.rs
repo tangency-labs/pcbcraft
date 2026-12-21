@@ -109,6 +109,13 @@ pub(super) fn label_at(painter: &Painter, pointer: Pos2, label: &str) {
     pcbcraft_chrome::board::dimension_label(painter, label_centre(pointer, size, painter.clip_rect()), label);
 }
 
+/// Show `reason` beside the pointer as [`label_at`] does, in the refusal colour, for a click
+/// there that would do nothing.
+pub(super) fn refusal_at(painter: &Painter, pointer: Pos2, reason: &str) {
+    let size = pcbcraft_chrome::board::dimension_label_size(painter, reason);
+    pcbcraft_chrome::board::refusal_label(painter, label_centre(pointer, size, painter.clip_rect()), reason);
+}
+
 /// The centre of a label of `size` below and to the right of `pointer`, or on the other side where
 /// `canvas` ends before it does.
 fn label_centre(pointer: Pos2, size: egui::Vec2, canvas: egui::Rect) -> Pos2 {

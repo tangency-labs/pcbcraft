@@ -59,6 +59,7 @@ mod preparation;
 mod radius;
 mod radius_step;
 mod rounded;
+pub(crate) mod tune;
 
 /// Screen distance within which the pointer snaps to a pad center, track end or via.
 const SNAP_PX: f32 = 8.;
@@ -394,6 +395,8 @@ pub(super) struct State {
     pub(crate) pair: pair::PairTool,
     /// The tool that routes several nets side by side.
     pub(crate) bundle: bundle::BundleTool,
+    /// Route › Tune length: meanders a straight track or pair, sharing this view's copper worker.
+    pub(crate) tune: tune::TuneTool,
 }
 
 impl Default for State {
@@ -461,6 +464,7 @@ impl Default for State {
             committed: None,
             pair: Default::default(),
             bundle: Default::default(),
+            tune: Default::default(),
         }
     }
 }
@@ -832,9 +836,15 @@ impl State {
         self.bundle.start();
         self.selected.clear();
     }
-    /// Whether the single-track, circular, pair or group tool is armed, so its canvas menu owns the right click.
+    /// Arm Route › Tune length with no target, its pointer label in `unit`.
+    pub(super) fn start_tune(&mut self, unit: units::Unit) {
+        self.cancel();
+        self.tune.start(unit);
+        self.selected.clear();
+    }
+    /// Whether the single-track, circular, pair, group or tune tool is armed, so its canvas menu owns the right click.
     pub(super) fn route_tool_armed(&self) -> bool {
-        self.tool || self.radius.active || self.pair.tool || self.bundle.tool
+        self.tool || self.radius.active || self.pair.tool || self.bundle.tool || self.tune.tool
     }
     /// Drop the tool, any unfinished route and pending key requests. Selection and sizes remain.
     pub(super) fn cancel(&mut self) {
@@ -856,6 +866,7 @@ impl State {
         self.via_tool = false;
         self.pair.cancel();
         self.bundle.cancel();
+        self.tune.cancel();
         self.via_target = None;
         self.via_choices = None;
         self.draft = None;
@@ -878,6 +889,12 @@ impl State {
             let committing = self.preparation.committing();
             self.preparation.cancel();
             return committing || self.bundle.escape();
+        }
+        if self.tune.tool {
+            // A pending meander is withdrawn first; the next Escape leaves the tool.
+            let committing = self.preparation.committing();
+            self.preparation.cancel();
+            return committing || self.tune.escape();
         }
         if self.radius.active {
             self.preparation.cancel();
@@ -1041,7 +1058,7 @@ impl State {
     }
     /// Whether a tool, unfinished route or accepted pending commit owns canvas input.
     pub(super) fn busy(&self) -> bool {
-        self.radius.active || self.tool || self.via_tool || self.pair.tool || self.bundle.tool || self.has_pending_edit()
+        self.radius.active || self.tool || self.via_tool || self.pair.tool || self.bundle.tool || self.tune.tool || self.has_pending_edit()
     }
     /// Unlike an idle tool, unfinished gestures and typed pair or bundle sizes lose work if focus moves away.
     pub(super) fn has_pending_edit(&self) -> bool {
@@ -1051,6 +1068,7 @@ impl State {
             || self.pair.has_pending_edit()
             || self.bundle.routing()
             || (self.bundle.tool && self.bundle.editing.into_iter().zip(self.bundle.edited).any(|(editing, edited)| editing && edited))
+            || self.tune.has_pending_edit()
             || self.moving.is_some()
             || self.segment.is_some()
             || self.preparation.committing()
@@ -1727,6 +1745,11 @@ pub(super) fn interact(
             state.pair.notice = Some(error.clone());
         }
         return result;
+    }
+    if state.tune.tool {
+        // The tune tool takes no routing keys; G and Escape reach it from the host.
+        state.take_key_requests();
+        return tune::interact(ui, response, view, state, active, hidden, source, (enabled, popup_suspended));
     }
     if state.bundle.tool {
         let keys = state.take_key_requests();
@@ -3104,10 +3127,23 @@ fn pointer_over_canvas(response: &Response, position: Pos2) -> bool {
     response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
 }
 
-/// The armed pair or track group tool owns its preview before single-track planning runs.
+/// The armed pair, track group or tune tool owns its preview before single-track planning runs.
 /// Resolve requests before copper painting, keeping displaced originals and replacement
-/// paths in the same frame. Cold work stays in the bounded snapshot queue.
-pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>, hatch: bool) {
+/// paths in the same frame. Cold work stays in the bounded snapshot queue. `connectivity` names
+/// the nets of copper for the tune tool's pairs and matching groups.
+pub(super) fn prepare_preview(
+    response: &Response,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &mut State,
+    active: Option<&str>,
+    hatch: bool,
+    connectivity: Option<&crate::board_appearance::Connectivity>,
+) {
+    if state.tune.tool {
+        tune::prepare_preview(response, camera, view, state, active, connectivity);
+        return;
+    }
     if state.pair.tool {
         pair::prepare_preview(response, camera, view, state, active, hatch);
         return;
@@ -3378,6 +3414,10 @@ pub(super) fn paint_draft(
     }
     if state.bundle.tool {
         bundle::paint(painter, response, camera, view, state, active, appearance, hatch_unconfirmed_previews);
+        return;
+    }
+    if state.tune.tool {
+        tune::paint(painter, response, camera, view, state, appearance);
         return;
     }
     if state.radius.active {

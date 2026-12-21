@@ -487,10 +487,25 @@ pub fn dimension_label_size(p: &Painter, label: &str) -> Vec2 {
 /// labels do. The chip is [`dimension_label_size`] big.
 pub fn dimension_label(p: &Painter, at: Pos2, label: &str) {
     let t = Tokens::plain();
-    let galley = p.layout(label.to_owned(), FontId::proportional(t.font_small), t.text, (p.clip_rect().width() - t.space_8).max(1.));
+    label_chip(p, at, label, t.text, canvas_scheme::active().selection.gamma_multiply(0.6));
+}
+
+/// Draw a refusal in the same chip as [`dimension_label`], with its text and border in the
+/// theme's error colour, for a canvas tool that says at the pointer why a click there would do
+/// nothing. The chip is [`dimension_label_size`] big.
+pub fn refusal_label(p: &Painter, at: Pos2, label: &str) {
+    let t = Tokens::plain();
+    label_chip(p, at, label, t.error, t.error.gamma_multiply(0.6));
+}
+
+/// The chip [`dimension_label`] and [`refusal_label`] share: `label` in `ink` on the panel
+/// colour inside a `border`, centred on `at` and wrapped to the painter's clip width.
+fn label_chip(p: &Painter, at: Pos2, label: &str, ink: Color32, border: Color32) {
+    let t = Tokens::plain();
+    let galley = p.layout(label.to_owned(), FontId::proportional(t.font_small), ink, (p.clip_rect().width() - t.space_8).max(1.));
     let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
-    p.rect(rect, t.radius_sm, t.panel, Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.6)), egui::StrokeKind::Inside);
-    p.galley(rect.center() - galley.size() / 2., galley, t.text);
+    p.rect(rect, t.radius_sm, t.panel, Stroke::new(1., border), egui::StrokeKind::Inside);
+    p.galley(rect.center() - galley.size() / 2., galley, ink);
 }
 
 /// The stroke of an alignment relation between two placement picks: thin and see-through.

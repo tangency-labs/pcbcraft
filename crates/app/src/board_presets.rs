@@ -243,6 +243,9 @@ impl PcbApp {
         if self.views.active.board.tracks.bundle.tool {
             return self.group_size_controls(ui, compact);
         }
+        if self.views.active.board.tracks.tune.tool {
+            return self.tune_controls(ui, compact);
+        }
         let unit = self.preferences.units;
         let width = Size::Width(self.views.active.board.tracks.width_nm);
         let via = Size::Via([self.views.active.board.tracks.via_diameter_nm, self.views.active.board.tracks.via_drill_nm]);
@@ -436,6 +439,60 @@ impl PcbApp {
                 routing_error(ui, row.view, key, &mut self.message, Some(format!("{title}: {error}")));
             }
         }
+    }
+}
+
+impl PcbApp {
+    /// Route › Tune length's two options in place of the track and via sizes: the meander's
+    /// spacing, which reads "Auto" while the rules set it, and whether the bumps rise on the
+    /// pointer's side or alternate on both. A typed spacing confirmed with Enter or by leaving the
+    /// changed field applies to the next preview; a refused one is reported in the status bar
+    /// with the field restored. The live targets are `routing_size:{view}:tune_spacing` and
+    /// `routing_size:{view}:tune_sides` with its rows `…:tune_sides:one` and `…:tune_sides:both`.
+    pub(super) fn tune_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
+        const SPACING: &str = "Spacing";
+        let unit = self.preferences.units;
+        let view = self.views.active.id();
+        let enabled = !self.views.active.board.tracks.committing();
+        let tune = &mut self.views.active.board.tracks.tune;
+        tune.unit = unit;
+        let shown = tune.spacing_label(unit);
+        if !tune.editing {
+            tune.text.clone_from(&shown);
+        }
+        let response = workspace::ribbon_field(ui, SPACING, compact, |ui| {
+            pcbcraft_chrome::rule_form::length_field(ui, &mut tune.text, enabled, "Meander spacing")
+        });
+        automation::publish(ui, &response, format!("routing_size:{}:tune_spacing", view.0));
+        if response.gained_focus() {
+            (tune.editing, tune.edited) = (true, false);
+        }
+        tune.edited |= response.changed();
+        if response.lost_focus() {
+            tune.editing = false;
+            routing_error(ui, view, "tune_spacing", &mut self.message, None);
+            if tune.edited && tune.text != shown {
+                let text = tune.text.clone();
+                if let Err(error) = tune.select_spacing(&text, unit) {
+                    routing_error(ui, view, "tune_spacing", &mut self.message, Some(format!("{SPACING}: {error}")));
+                }
+            }
+        }
+        const SIDES: &str = "Bumps";
+        let mut both = tune.both_sides;
+        workspace::ribbon_field(ui, SIDES, compact, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                pcbcraft_chrome::menu::named_choice(
+                    ui,
+                    SIDES,
+                    &mut both,
+                    &[(false, "one", "One side"), (true, "both", "Both sides")],
+                    &format!("routing_size:{}:tune_sides", view.0),
+                );
+            })
+            .response
+        });
+        tune.both_sides = both;
     }
 }
 
