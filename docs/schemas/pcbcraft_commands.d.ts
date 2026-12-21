@@ -5674,21 +5674,52 @@ export interface CommandSignatures {
     "variant": string;
   }): unknown;
   "rules.create"(options: {
-    "definition": {
-      "enabled": {
+    "definition": ({
+      "enabled"?: {
         "full": boolean;
         "live": boolean;
       };
-      "kind": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
+      "kind"?: ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
       "name": string;
-      "priority": number;
-      "scope": {
+      "priority"?: number;
+      "rule_set"?: string;
+      "scope"?: {
         "boards"?: Array<string>;
+        "class_pair"?: Array<string>;
         "net_classes"?: Array<string>;
         "nets"?: Array<string>;
       };
-      "value_nm": number;
-    };
+      "value_nm"?: number;
+      "values"?: {
+        "clearance_nm"?: number;
+        "edge_clearance_nm"?: number;
+        "max_via_diameter_nm"?: number;
+        "max_via_drill_nm"?: number;
+        "min_annular_ring_nm"?: number;
+        "min_track_width_nm"?: number;
+        "min_via_diameter_nm"?: number;
+        "min_via_drill_nm"?: number;
+        "preferred_track_width_nm"?: number;
+        "preferred_via_diameter_nm"?: number;
+        "preferred_via_drill_nm"?: number;
+      };
+    } & ({
+      "values": unknown;
+    } | {
+      "enabled": unknown;
+      "kind": unknown;
+      "priority": unknown;
+      "scope": unknown;
+      "value_nm": unknown;
+      "values"?: never;
+    } | {
+      "enabled": unknown;
+      "kind": unknown;
+      "priority": unknown;
+      "rule_set": unknown;
+      "scope": unknown;
+      "values"?: never;
+    }));
     "expected_revision": number;
   }): unknown;
   "rules.export_set"(options: {
@@ -5731,21 +5762,52 @@ export interface CommandSignatures {
     "rule": string;
   }): unknown;
   "rules.update"(options: {
-    "definition": {
-      "enabled": {
+    "definition": ({
+      "enabled"?: {
         "full": boolean;
         "live": boolean;
       };
-      "kind": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
+      "kind"?: ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
       "name": string;
-      "priority": number;
-      "scope": {
+      "priority"?: number;
+      "rule_set"?: string;
+      "scope"?: {
         "boards"?: Array<string>;
+        "class_pair"?: Array<string>;
         "net_classes"?: Array<string>;
         "nets"?: Array<string>;
       };
-      "value_nm": number;
-    };
+      "value_nm"?: number;
+      "values"?: {
+        "clearance_nm"?: number;
+        "edge_clearance_nm"?: number;
+        "max_via_diameter_nm"?: number;
+        "max_via_drill_nm"?: number;
+        "min_annular_ring_nm"?: number;
+        "min_track_width_nm"?: number;
+        "min_via_diameter_nm"?: number;
+        "min_via_drill_nm"?: number;
+        "preferred_track_width_nm"?: number;
+        "preferred_via_diameter_nm"?: number;
+        "preferred_via_drill_nm"?: number;
+      };
+    } & ({
+      "values": unknown;
+    } | {
+      "enabled": unknown;
+      "kind": unknown;
+      "priority": unknown;
+      "scope": unknown;
+      "value_nm": unknown;
+      "values"?: never;
+    } | {
+      "enabled": unknown;
+      "kind": unknown;
+      "priority": unknown;
+      "rule_set": unknown;
+      "scope": unknown;
+      "values"?: never;
+    }));
     "expected_revision": number;
     "rule": string;
   }): unknown;
