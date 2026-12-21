@@ -226,10 +226,7 @@ impl Session {
             // the frame of a run. Keep the recipe visible without inventing defaults.
             let origin = if let Some(adoption) = &saved.content.assembly_profile {
                 project.assembly_profiles().get(adoption).filter(|_| view.assembly_profiles().contains(adoption)).and_then(|profile| {
-                    view.recipe_assembly_origin(saved)
-                        .and_then(Resolved::record)
-                        .ok()
-                        .map(|record| record.with_bottom(profile.content.bottom_side))
+                    view.recipe_assembly_origin(saved).and_then(Resolved::record).ok().map(|record| record.with_bottom(profile.content.bottom_side))
                 })
             } else {
                 view.recipe_origin(saved).and_then(Resolved::record).ok()
