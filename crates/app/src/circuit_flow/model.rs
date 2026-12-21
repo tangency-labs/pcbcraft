@@ -524,6 +524,9 @@ mod tests {
         }
     }
 
+    /// Build a 5 V voltage source feeding a 1 kΩ resistor through the global `SUPPLY` net, with
+    /// both tied to `GND`. Returns the session and the placed symbol IDs in order:
+    /// `[voltage_source, resistor, source_gnd, resistor_gnd]`.
     fn grounded_resistor() -> (Session, Vec<String>) {
         let mut session = Session::default();
         session.apply("project.new", &json!({})).unwrap();
@@ -574,6 +577,9 @@ mod tests {
         (session, symbols)
     }
 
+    /// Two sequential Project-only symbol edits on a legacy resistor without an explicit
+    /// simulation binding preserve the inferred resistor model after stripping ancestor library
+    /// documents and reopening offline.
     #[test]
     fn local_symbol_keeps_legacy_resistor_model_after_two_edits_and_offline_reopen() {
         use pcbcraft_engine::{

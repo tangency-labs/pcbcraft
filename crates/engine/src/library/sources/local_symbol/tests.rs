@@ -736,3 +736,179 @@ fn older_retained_shipped_revision_keeps_shipped_license() {
     assert_eq!(provenance.license, LICENSE);
     assert_eq!(provenance.origin, Some(Reference { library: "starter".into(), id: "resistor".into(), revision: 1 }));
 }
+
+/// A legacy `simulation/voltage-source` r1 without provenance gets an unrecorded draft license,
+/// which standalone exports still refuse while Project-only Preview and Apply accept the edit,
+/// retain pinned attribution and preserve the inferred voltage-source simulation binding.
+#[test]
+fn legacy_unrecorded_license_symbol_preview_and_apply_preserve_inferred_simulation_model() {
+    let mut legacy_json: Value = serde_json::from_str(include_str!("../../../../../../libraries/simulation/symbols/voltage-source.json")).unwrap();
+    legacy_json["format"] = json!(crate::library::SYMBOL_FORMAT_V5);
+    legacy_json["library"] = json!("simulation");
+    legacy_json["revision"] = json!(1);
+    legacy_json.as_object_mut().unwrap().remove("simulation");
+    let legacy = Arc::new(crate::library::read_saved_copy(legacy_json).unwrap());
+    assert!(legacy.provenance.is_none());
+    assert!(legacy.simulation.is_none());
+    assert_eq!(Draft::symbol_license(&legacy), "Not recorded");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    let id = session.project().unwrap().components().next().unwrap().id();
+    let ordinal = part_instance_key(&id).unwrap();
+    {
+        let project = Arc::make_mut(session.project.as_mut().unwrap());
+        Arc::make_mut(&mut project.components).get_mut(&ordinal).unwrap().definition = legacy.clone();
+        Arc::make_mut(&mut Arc::make_mut(&mut project.sheets)[0].symbols)[0].definition = legacy.clone();
+    }
+
+    let mut draft = forked_edited_symbol(&session, &id);
+    assert_eq!(draft.license, "Not recorded");
+    assert!(draft.encode().unwrap_err().contains("Record the source license"));
+    assert!(draft.export_native().unwrap_err().contains("Record the source license"));
+
+    let rev = session.revision();
+    let params = json!({"instances": [id.clone()], "item": &draft, "expected_revision": rev});
+    let preview = session.execute(PREVIEW_LOCAL_SYMBOL, &params).unwrap();
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["delta"]["changed_pin_count"], 1);
+    assert_eq!(preview["delta"]["pins"][0]["name_changed"]["after"], "IN");
+
+    // Editable draft license text cannot forge the pinned attribution of a legacy symbol.
+    draft.license = "BSD-3-Clause".into();
+    let applied = session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id], "item": &draft, "expected_revision": rev})).unwrap();
+    assert_eq!(applied["applied"], true);
+
+    let after = session.snapshot().unwrap();
+    let def = &after.components[&ordinal].definition;
+    assert_eq!(def.format(), crate::library::SYMBOL_FORMAT_V13);
+    assert_eq!(def.pins.iter().find(|pin| pin.number == "1").unwrap().name.as_deref(), Some("IN"));
+    let provenance = def.provenance.as_ref().unwrap();
+    assert_eq!(provenance.library_name, "Project-only");
+    assert_eq!(provenance.license, "Not recorded");
+    assert_eq!(provenance.origin, Some(Reference { library: "simulation".into(), id: "voltage-source".into(), revision: 1 }));
+    let binding = def.simulation.as_ref().expect("inferred voltage-source binding must be preserved");
+    assert_eq!(binding.model, crate::library::SimulationModel::VoltageSource);
+    assert_eq!(binding.terminals, vec!["1".to_owned(), "2".to_owned()]);
+
+    let reopened = decode_documents(&encode_documents(after).unwrap()).unwrap();
+    let reopened_def = &reopened.components[&ordinal].definition;
+    assert_eq!(reopened_def.simulation, def.simulation);
+    assert_eq!(reopened_def.provenance, def.provenance);
+}
+
+/// Preview and Apply refuse a terminal rename that would invalidate an accepted assembly variant
+/// substitution without modifying any selected instance, while drawing-only edits, edits on
+/// unsubstituted siblings and edits after clearing the substitution still succeed.
+#[test]
+fn terminal_rename_refused_when_it_breaks_an_assembly_variant_substitution() {
+    use crate::board::assembly::variants::{CREATE_VARIANT, SET_VARIANT_SUBSTITUTION};
+    use uuid::Uuid;
+
+    let (mut session, _, first, second) = two_native_parts(false);
+    let variant_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0042);
+    session
+        .apply(CREATE_VARIANT, &json!({"variant": variant_id.to_string(), "name": "Lite", "expected_revision": session.revision()}))
+        .unwrap();
+    let resolved = session.execute(RESOLVE_PART, &json!({"library": LIB, "definition": "sensor-2p", "definition_revision": 1})).unwrap();
+    let mpn_record = session.libraries().manufacturer_part(&Reference { library: LIB.into(), id: "sensor-2p-mpn".into(), revision: 1 }).unwrap();
+    let substitute = json!({
+        "library": LIB,
+        "definition": "sensor-2p",
+        "definition_revision": 1,
+        "definition_digest": resolved["digest"],
+        "package": "std",
+        "manufacturer": mpn_record.reference(),
+        "manufacturer_digest": manufacturer_digest(&mpn_record),
+    });
+    session
+        .apply(
+            SET_VARIANT_SUBSTITUTION,
+            &json!({"variant": variant_id.to_string(), "component": first, "substitute": substitute, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    session.project().unwrap().usable_variant(variant_id).unwrap();
+
+    // A drawing/metadata edit that keeps terminal names unchanged still succeeds and keeps the variant usable.
+    let mut drawing_only = Draft::from_symbol(&session.project().unwrap().components[&part_instance_key(&first).unwrap()].definition).unwrap();
+    drawing_only.name = "Custom Sensor Drawing".into();
+    let rev = session.revision();
+    session.execute(PREVIEW_LOCAL_SYMBOL, &json!({"instances": [first], "item": &drawing_only, "expected_revision": rev})).unwrap();
+    session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": &drawing_only, "expected_revision": rev})).unwrap();
+    session.project().unwrap().usable_variant(variant_id).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+
+    // Renaming terminal 1 breaks the accepted substitution: both Preview and Apply refuse single and
+    // multi-instance selections without partial edits.
+    let renamed = forked_edited_symbol(&session, &first);
+    let before = session.snapshot().unwrap();
+    let rev = session.revision();
+    let reference = before.components[&part_instance_key(&first).unwrap()].reference().to_owned();
+    for targets_param in [json!([first]), json!([second, first])] {
+        for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+            let err = session.execute(command, &json!({"instances": targets_param, "item": &renamed, "expected_revision": rev})).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    CommandError::InvalidParams(msg)
+                        if msg.starts_with(&reference)
+                            && msg.contains("Lite")
+                            && msg.contains("terminal function:")
+                            && msg.contains(SET_VARIANT_SUBSTITUTION)
+                ),
+                "{command}: {err:?}"
+            );
+            assert_eq!(session.revision(), rev);
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        }
+    }
+
+    // An unsubstituted sibling still accepts the terminal rename.
+    session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [second], "item": &renamed, "expected_revision": rev})).unwrap();
+    session.project().unwrap().usable_variant(variant_id).unwrap();
+
+    // Clearing the substitution on `first` unblocks the terminal rename there as well.
+    session
+        .apply(
+            SET_VARIANT_SUBSTITUTION,
+            &json!({"variant": variant_id.to_string(), "component": first, "substitute": null, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let applied =
+        session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": &renamed, "expected_revision": session.revision()})).unwrap();
+    assert_eq!(applied["applied"], true);
+    session.project().unwrap().usable_variant(variant_id).unwrap();
+}
+
+/// Saving a forked symbol draft as a standalone `.pcitem.json` copy omits `forked_symbol` so
+/// older editors can reopen the edited draft under its existing `pcbcraft-library-item/*` format,
+/// while the live in-memory draft keeps `forked_symbol` for stale-target checks.
+#[test]
+fn encoded_library_copy_omits_forked_symbol_while_live_draft_keeps_it() {
+    let (mut session, _, first, _) = two_native_parts(false);
+    let origin_ref = Reference { library: "basic-components".into(), id: "resistor".into(), revision: 3 };
+    let draft = forked_edited_symbol(&session, &first);
+    assert_eq!(draft.forked_symbol.as_ref(), Some(&origin_ref));
+    assert!(serde_json::to_value(&draft).unwrap().get("forked_symbol").is_some());
+
+    let encoded = draft.encode().unwrap();
+    let raw: Value = serde_json::from_slice(&encoded).unwrap();
+    assert!(raw.get("forked_symbol").is_none(), "saved standalone copy must not emit forked_symbol: {raw}");
+
+    let reopened = Draft::decode(&encoded).unwrap();
+    assert_eq!(reopened.forked_symbol, None);
+    assert_eq!(reopened.name, "Custom Sensor Symbol");
+    assert_eq!(reopened.symbol().unwrap().pins.iter().find(|pin| pin.number == "1").unwrap().name.as_deref(), Some("IN"));
+    assert_eq!(reopened.encode().unwrap(), encoded);
+
+    // Saving a standalone copy never strips the live draft's fork origin: replacing the placed
+    // symbol still makes the earlier live draft stale.
+    let mut replacement = forked_edited_symbol(&session, &first);
+    replacement.name = "Replacement".into();
+    session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": replacement, "expected_revision": session.revision()})).unwrap();
+    let err = session
+        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [first], "item": draft, "expected_revision": session.revision()}))
+        .unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("draft is stale")), "{err:?}");
+}

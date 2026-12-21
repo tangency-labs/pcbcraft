@@ -472,24 +472,32 @@ in headless or live MCP. Closing the draft without applying it changes nothing.
 The copy records the exact source library, symbol ID and revision in the
 `forked_symbol` field of the draft. Preview and Apply refuse that draft if any
 selected instance now uses another symbol, and the draft stays open. Start a new
-copy from the symbol now placed.
+copy from the symbol now placed. Saving a standalone draft with **Save Library
+Copy…** or **Download Library Item…** omits `forked_symbol` so saved
+`.pcitem.json` drafts stay readable by older editors under their existing
+`pcbcraft-library-item/*` formats; reopening a saved file never recreates a
+project apply target.
 
 Apply pins a fresh immutable symbol under `project-<project-uuid>` at revision
 `1` in saved symbol format 13, with the origin's library, ID and revision recorded
 in `provenance.origin`. The origin licence comes from the pinned symbol, not
-editable draft metadata. For older shipped symbols whose simulation model was
-inferred from their library address, the copy saves that binding explicitly so
-later edits still simulate offline. Apply updates the selected instances and their
-placed units in one project undo step, and returns to the schematic. A
-symbol-only instance with a footprint keeps its terminal map, which must still
-cover the copy. For native part instances, an orderable manufacturer part
-selection names the original part and must be cleared first. Apply then derives
-one Project-only generic part revision per original part that keeps the category,
-fixed parameters, package footprints and terminal mappings while pointing the
-part's symbol reference to the local symbol. Both records appear under
-**Project-only** in the Library browser, survive offline folder and archive round
-trips, and cannot be published back to external `project-*` destinations. Any
-refusal leaves the project unchanged.
+editable draft metadata; legacy symbols without a recorded licence can still be
+customized in-project (retaining their pinned attribution and inferred simulation
+model), while standalone exports still require a recorded licence. For older
+shipped symbols whose simulation model was inferred from their library address,
+the copy saves that binding explicitly so later edits still simulate offline.
+Apply updates the selected instances and their placed units in one project undo
+step, and returns to the schematic. A symbol-only instance with a footprint keeps
+its terminal map, which must still cover the copy. For native part instances, an
+orderable manufacturer part selection names the original part and must be cleared
+first; an edit that renames a terminal in a way that breaks an existing assembly
+variant substitution is also refused until that substitution is cleared or
+updated. Apply then derives one Project-only generic part revision per original
+part that keeps the category, fixed parameters, package footprints and terminal
+mappings while pointing the part's symbol reference to the local symbol. Both
+records appear under **Project-only** in the Library browser, survive offline
+folder and archive round trips, and cannot be published back to external
+`project-*` destinations. Any refusal leaves the project unchanged.
 
 ## Adopt compatible revisions
 

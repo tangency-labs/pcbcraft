@@ -21,8 +21,10 @@ use std::{
 /// provenance. A symbol-only instance pins the copy directly. A native part instance gets a
 /// derived Project-only part that keeps its category, requirements, packages and terminal maps,
 /// one derived part per distinct original part. An orderable manufacturer selection names the
-/// original part and is refused until it is cleared. Any refusal leaves the project unchanged;
-/// Apply commits every instance in one revision-checked undo step.
+/// original part and is refused until it is cleared. An edit that breaks an existing assembly
+/// variant substitution is also refused until that substitution is cleared or updated. Any
+/// refusal leaves the project unchanged; Apply commits every instance in one revision-checked
+/// undo step.
 pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<Value, CommandError> {
     let project = session.project.as_deref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
     if apply || params.get("expected_revision").is_some() {
@@ -60,7 +62,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         ));
     }
 
-    let mut native = item.export_native().map_err(CommandError::InvalidParams)?;
+    let mut native = item.export_project_symbol().map_err(CommandError::InvalidParams)?;
     keep_pinned_order(&pinned, &mut native);
     let local_library = format!("project-{}", project.id().simple());
     let license = crate::authoring::Item::symbol_license(&pinned);
@@ -173,6 +175,37 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
                         .ok_or_else(|| CommandError::InvalidParams("A placed unit is missing from the symbol variant.".into()))?;
                     placement.definition = derived.clone();
                     placement.unit_index = unit_index;
+                }
+            }
+        }
+    }
+
+    if !candidate.assembly_variants().is_empty() {
+        let candidate_assignments = candidate.effective_package_assignments();
+        for variant in candidate.assembly_variants() {
+            for &id in &ids {
+                let Some(substitute) = variant.substitutions.get(&id) else { continue };
+                let (Some(before), Some(after)) = (project.components.get(&id), candidate.components.get(&id)) else { continue };
+                let broken = match (
+                    crate::board::assembly::variants::terminal_mismatch(project, before, substitute),
+                    crate::board::assembly::variants::terminal_mismatch(&candidate, after, substitute),
+                ) {
+                    (None, Some(reason)) => Some(reason),
+                    _ => match (
+                        crate::board::assembly::variants::mismatch(project, &effective_assignments, before, substitute),
+                        crate::board::assembly::variants::mismatch(&candidate, &candidate_assignments, after, substitute),
+                    ) {
+                        (None, Some(reason)) => Some(reason),
+                        _ => None,
+                    },
+                };
+                if let Some(reason) = broken {
+                    return Err(CommandError::InvalidParams(format!(
+                        "{}: assembly variant {} substitutes this part, and this symbol edit breaks that substitution ({reason}). Clear or update the substitution with {} before applying a Project-only symbol variant.",
+                        after.reference(),
+                        variant.name,
+                        crate::board::assembly::variants::SET_VARIANT_SUBSTITUTION,
+                    )));
                 }
             }
         }

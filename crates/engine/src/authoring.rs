@@ -1516,12 +1516,18 @@ impl Item {
     }
 
     /// Encode deterministic bytes with stable object IDs and recorded provenance.
+    ///
+    /// Project-local symbol fork origins stay on the in-memory draft for live/MCP preview and
+    /// apply and are omitted from standalone saved library-item files: reopening a file never
+    /// recreates a project apply target, and omitting the field keeps saved drafts readable by
+    /// older editors under their existing `pcbcraft-library-item/*` format tags.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
         if self.license == "Not recorded" {
             return Err("Record the source license before saving this library item.".into());
         }
-        let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let standalone = self.forked_symbol.is_some().then(|| Self { forked_symbol: None, ..self.clone() });
+        let mut bytes = serde_json::to_vec_pretty(standalone.as_ref().unwrap_or(self)).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         if bytes.len() > MAX_BYTES {
             return Err("Formatted library item exceeds the 1 MiB limit.".into());
@@ -1547,6 +1553,19 @@ impl Item {
         if self.kind == Kind::Symbol {
             value.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
         }
+        Ok(value)
+    }
+
+    /// Export a native symbol definition for pinning inside a project, retaining structural
+    /// validation without requiring a standalone publication license.
+    /// Standalone external exports still go through [`Self::export_native`].
+    pub(crate) fn export_project_symbol(&self) -> Result<Value, String> {
+        if self.kind != Kind::Symbol {
+            return Err("This document is a footprint.".into());
+        }
+        self.validate()?;
+        let mut value = self.native()?;
+        value.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
         Ok(value)
     }
 
