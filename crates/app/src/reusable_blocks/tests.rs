@@ -1114,3 +1114,96 @@ fn detached_insert_selection_targets_origin_and_close_dismisses_dialog() {
     assert_eq!(dest.state().session.project().unwrap().symbols().len(), symbols_before, "late open after host close must not insert symbols");
     assert!(dest.state().message.is_none(), "late open after host close must not leave an error message");
 }
+
+/// Clicking Place in `Dialog::InsertBlock` on a detached editor window for a sheet other than
+/// the detached window's focused document must keep `views.host` on the detached host through
+/// `project_dialogs`, arm the paste cursor on that target sheet, and preserve per-window panels
+/// when `bind_editor_host(main)` restores the main window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn detached_place_for_other_sheet_preserves_host_and_panels() {
+    use pcbcraft_engine::{clipboard::blocks::CAPTURE, sheets::CREATE_SHEET};
+
+    let mut source = harness_with_project("Detached place source");
+    let source_sheet = {
+        let app = source.state_mut();
+        let sheet = populate_five_part_block(&mut app.session);
+        app.views.sync(&app.session);
+        sheet
+    };
+    let first_sym = source.state().session.project().unwrap().for_sheet(source_sheet).unwrap().symbols()[0].id();
+    let source_rev = source.state().session.revision();
+    let capture = source
+        .state_mut()
+        .session
+        .execute(
+            CAPTURE,
+            &json!({
+                "sheet": source_sheet.id(),
+                "name": "Single Part",
+                "items": Selection::one_symbol(first_sym),
+                "expected_revision": source_rev,
+            }),
+        )
+        .unwrap();
+    let block_text = capture["block"].as_str().unwrap().to_owned();
+
+    let mut dest = harness_with_project("Detached place dest");
+    let create_rev = dest.state().session.revision();
+    dest.state_mut().session.apply(CREATE_SHEET, &json!({"name": "Power", "expected_revision": create_rev})).unwrap();
+    let root_sheet = dest.state().session.project().unwrap().sheet_target();
+    let other_sheet = dest.state().session.project().unwrap().sheets().find(|row| row.target != root_sheet).expect("second sheet exists").target;
+    {
+        let app = dest.state_mut();
+        app.views.sync(&app.session);
+    }
+    dest.run();
+
+    let main_host = dest.state().views.main;
+    let main_view = dest.state().views.active.id();
+    let detached_host = dest.state_mut().views.open_window(main_view).unwrap();
+
+    // Give main and detached hosts distinct panel state so any missed swap_editor_panels is caught.
+    dest.state_mut().properties_open = true;
+    dest.state_mut().ribbon_tab = 0;
+    dest.state_mut().bind_editor_host(detached_host);
+    dest.state_mut().properties_open = false;
+    dest.state_mut().ribbon_tab = 2;
+    dest.run();
+
+    let detached_view = dest.state().views.active.id();
+    assert_eq!(dest.state().views.host, detached_host);
+    assert_eq!(dest.state().views.active.snapshot(&dest.state().session).unwrap().sheet_target(), root_sheet);
+
+    let ctx = dest.ctx.clone();
+    dest.state_mut().begin_insert_block_for_sheet(&ctx, detached_view, other_sheet, None);
+    dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text })).unwrap();
+    dest.step();
+    wait_for_block_job(&mut dest);
+    assert!(matches!(dest.state().dialog, Dialog::InsertBlock(_)));
+
+    let place_handle = format!("insert_block:{}:{}:place", detached_view.0, other_sheet.id());
+    click_handle_step(&mut dest, &place_handle);
+
+    assert_eq!(dest.state().views.host, detached_host, "project_dialogs must keep views.host on the detached host");
+    assert!(matches!(dest.state().dialog, Dialog::None), "Place must dismiss Dialog::InsertBlock");
+    assert_eq!(
+        dest.state().views.active.snapshot(&dest.state().session).unwrap().sheet_target(),
+        other_sheet,
+        "detached host must now focus the target sheet"
+    );
+    assert!(dest.state().views.active.schematic.clipboard.block.is_some(), "paste cursor must be armed on the target sheet in the detached host");
+    assert!(!dest.state().properties_open, "detached host panels must stay bound after Place");
+    assert_eq!(dest.state().ribbon_tab, 2, "detached host ribbon tab must stay bound after Place");
+
+    // Restore main host just as `detached_editor` does after `editor_host_frame` returns.
+    dest.state_mut().bind_editor_host(main_host);
+    assert_eq!(dest.state().views.host, main_host);
+    assert!(dest.state().properties_open, "main host properties_open must be preserved after detached Place");
+    assert_eq!(dest.state().ribbon_tab, 0, "main host ribbon_tab must be preserved after detached Place");
+
+    // Switching back to the detached host must recover its own panels intact.
+    dest.state_mut().bind_editor_host(detached_host);
+    assert!(!dest.state().properties_open, "detached host properties_open must survive round-trip");
+    assert_eq!(dest.state().ribbon_tab, 2, "detached host ribbon_tab must survive round-trip");
+}

@@ -577,6 +577,7 @@ impl PcbApp {
         if self.rule_dialog_host().is_some_and(|host| host != self.views.host) {
             return;
         }
+        let painting_host = self.views.host;
         let previous = self.views.active.id();
         let sheet_form = matches!(self.dialog, Dialog::Sheet(_) | Dialog::Hierarchy(_));
         let focus: Vec<_> = self.views.hosts.values().map(|host| host.focused).collect();
@@ -686,7 +687,11 @@ impl PcbApp {
         }
         self.dialogs(ctx);
         if sheet_form || self.views.hosts.values().map(|host| host.focused).ne(focus) {
-            self.views.bind_main();
+            if painting_host == self.views.main {
+                self.views.bind_main();
+            } else if let Some(layout) = self.views.hosts.get(&painting_host) {
+                self.views.bind(layout.focused);
+            }
         } else {
             self.views.bind(previous);
         }
