@@ -622,7 +622,8 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
     // Verify the baseline board first so incomplete/truncated boards fail closed even when no
     // free candidate sites exist, and capture baseline findings to guard against non-via
     // regressions.
-    let baseline_report = run_check_incremental(project.clone(), target, effective.clone(), Some(baseline_fill), baseline_problems, &canceled).await?;
+    let baseline_report =
+        run_check_incremental(project.clone(), target, effective.clone(), Some(baseline_fill), baseline_problems, &canceled).await?;
     if let Some(error) = incomplete_verification_error(&baseline_report) {
         return Err(error);
     }
