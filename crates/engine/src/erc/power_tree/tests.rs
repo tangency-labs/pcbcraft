@@ -1322,6 +1322,7 @@ fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
     let rb3 = h.place_part("passive-node", "R4", "10k");
 
     h.connect(&u1, "1", &ra, "1");
+    h.label_pin(&u1, "1", "RET_A");
     h.connect(&rb1, "1", &rb2, "1");
     h.connect(&rb2, "1", &rb3, "1");
 
@@ -1391,6 +1392,7 @@ fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
 
     h2.connect(&u2, "1", &ra1, "1");
     h2.connect(&ra1, "1", &ra2, "1");
+    h2.label_pin(&u2, "1", "RET_A2");
     h2.connect(&rb, "1", &rb_end, "1");
 
     let a2_id = h2.promote_pin(&u2, "1");
