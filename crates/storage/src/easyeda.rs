@@ -120,10 +120,10 @@ mod tests {
         let mut session = pcbcraft_engine::Session::default();
         session.apply("project.new", &serde_json::json!({})).unwrap();
         let project = session.project().unwrap();
-        assert!(export_schematic(&project, &dir.path().join("out.txt")).unwrap_err().contains("choose a .epro2"));
+        assert!(export_schematic(project, &dir.path().join("out.txt")).unwrap_err().contains("choose a .epro2"));
         let taken = dir.path().join("taken.epro2");
         std::fs::write(&taken, "x").unwrap();
-        assert!(export_schematic(&project, &taken).unwrap_err().contains("already exists"));
+        assert!(export_schematic(project, &taken).unwrap_err().contains("already exists"));
     }
 
     #[test]

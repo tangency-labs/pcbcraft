@@ -406,8 +406,8 @@ mod tests {
     fn mistyped_boolean_fields_are_errors() {
         let map: serde_json::Map<String, Value> = serde_json::from_str(r#"{"plated":"true","locked":null}"#).unwrap();
         assert!(pcb::optional_bool(&map, "plated").is_err());
-        assert_eq!(pcb::optional_bool(&map, "locked").unwrap(), false);
-        assert_eq!(pcb::optional_bool(&map, "absent").unwrap(), false);
+        assert!(!pcb::optional_bool(&map, "locked").unwrap());
+        assert!(!pcb::optional_bool(&map, "absent").unwrap());
     }
 
     /// A line with an empty inner payload removes an earlier atom; a larger ticket wins.

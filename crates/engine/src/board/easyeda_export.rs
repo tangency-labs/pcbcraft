@@ -10,11 +10,13 @@
 //! supported copper or connectivity when left out refuses the export instead.
 
 use super::{
-    definition::{CopperBinding, PadShape},
+    definition::{CircularNpth, CopperBinding, PadShape},
     fabrication::{Output, file_part},
+    pad_process::Process,
     pad_process::offset_aperture,
     padstack::{CopperSelector, LandGeometry, LayerFeature, PadStack},
     setup::{LayerPurpose, Stratum},
+    slot::MechanicalSlot,
     user_artwork::{Artwork, LayerRef},
     via_protection::ViaProtection,
     view::BoardView,
@@ -117,13 +119,16 @@ impl BoardView<'_> {
     ///
     /// Fails without a board setup or a single closed straight-edged Board Outline (further
     /// closed contours such as cut-outs refuse), for a footprint placed on the bottom side, for a
-    /// footprint with non-plated holes or mechanical slots, for any board-local pad override, for
+    /// non-plated hole with post-machining or a finished-diameter tolerance, or a slot closed on a
+    /// mask face, for any board-local pad override, for
     /// routed circular arcs, for blind or buried vias (every via is written as a through via,
     /// so a span would silently widen; the message names the first such via), for more than 34
     /// copper layers, for vias requiring plugging or
-    /// filling, for copper zones whose fill would join otherwise separate routed islands, and for
-    /// a pad this slice cannot express exactly (non-round holes, slots, polygon or compound lands,
-    /// per-layer pad stacks, bottom-only or partial copper). Silkscreen, mask and paste artwork,
+    /// filling, for copper zones whose fill would join otherwise separate routed islands, for
+    /// teardrops, and for a pad this slice cannot express exactly (non-round holes, slots,
+    /// polygon or compound lands, bottom-only or partial copper, mask or paste process margins).
+    /// Of the per-layer pad stacks, solder-mask and paste openings that are uniform expansions
+    /// of the land and omitted inner-layer copper are written; every other stack is refused. Silkscreen, mask and paste artwork,
     /// zones that do not change connectivity, text and stackup thicknesses are left out and
     /// reported in the findings. The output depends only on the board, so the same board gives
     /// the same bytes.
@@ -242,12 +247,6 @@ impl BoardView<'_> {
             // The pinned identity includes the revision: placements of different revisions of one
             // library footprint must not share a document.
             let key = format!("{}:{}:{}", definition.library, definition.id, definition.revision);
-            if !definition.non_plated_holes.is_empty() || !definition.mechanical_slots.is_empty() {
-                refused.push(format!(
-                    "{} uses footprint {}, whose non-plated holes or mechanical slots this export cannot write yet",
-                    footprint.reference, definition.name
-                ));
-            }
             let uuid = match footprint_ids.get(&key) {
                 Some(uuid) => uuid.clone(),
                 None => {
@@ -269,10 +268,28 @@ impl BoardView<'_> {
                     }
                     footprint_rows.document("FOOTPRINT", &uuid);
                     footprint_rows.record("META", Some("META"), &json!({"title": definition.name}));
+                    if changes_openings(definition.process.as_ref()) {
+                        refused.push(format!(
+                            "footprint {} has solder-mask or paste process margins, which this export cannot write yet",
+                            definition.name
+                        ));
+                    }
                     for (pad_index, pad) in definition.pads.iter().enumerate() {
                         match footprint_pad(pad) {
                             Ok(body) => footprint_rows.record("PAD", Some(&format!("pad{}", pad_index + 1)), &body),
                             Err(reason) => refused.push(format!("footprint {} pad {}: {reason}", definition.name, pad.number)),
+                        }
+                    }
+                    for (hole_index, hole) in definition.non_plated_holes.iter().enumerate() {
+                        match non_plated_hole(hole) {
+                            Ok(body) => footprint_rows.record("PAD", Some(&format!("hole{}", hole_index + 1)), &body),
+                            Err(reason) => refused.push(format!("footprint {} non-plated hole {}: {reason}", definition.name, hole_index + 1)),
+                        }
+                    }
+                    for (slot_index, slot) in definition.mechanical_slots.iter().enumerate() {
+                        match mechanical_slot(slot) {
+                            Ok(body) => footprint_rows.record("PAD", Some(&format!("slot{}", slot_index + 1)), &body),
+                            Err(reason) => refused.push(format!("footprint {} mechanical slot {}: {reason}", definition.name, slot_index + 1)),
                         }
                     }
                     definitions.push((uuid.clone(), definition.name.clone()));
@@ -418,12 +435,17 @@ fn doubled_area(points: &[Point]) -> i128 {
 /// One footprint-local `PAD` record body for a definition pad, or the reason it has no exact
 /// EasyEDA form in this slice. Only the nominal drill is written, so a pad with finished-hole
 /// tolerance or press-fit data, or a castellated pad, is refused rather than exported without it.
+/// Its pad stack is written as expansions and unused inner layers (see [`stack_expansions`]);
+/// opposite copper, machining and process margins are refused.
 fn footprint_pad(pad: &super::definition::RectPad) -> Result<Value, String> {
     if pad.plated_slot.is_some() {
         return Err("plated slots are not supported".into());
     }
     if pad.finished_hole.is_some() || pad.castellated {
         return Err("finished-hole tolerance, press-fit and castellated (half-cut) pads are not supported".into());
+    }
+    if changes_openings(pad.process.as_ref()) {
+        return Err("solder-mask or paste process margins are not written".into());
     }
     if pad.opposite_copper.is_some() || !pad.machining.is_empty() {
         return Err("per-layer pad stacks and machining are not supported".into());
@@ -464,6 +486,14 @@ fn footprint_pad(pad: &super::definition::RectPad) -> Result<Value, String> {
     Ok(body)
 }
 
+/// Whether process settings change the mask or paste openings. A zone-connection setting alone
+/// does not, so it stays exportable.
+fn changes_openings(process: Option<&Process>) -> bool {
+    process.is_some_and(|process| {
+        [process.mask_margin_nm, process.paste_margin_nm, process.paste_ratio_ppm].into_iter().any(|value| value.is_some_and(|value| value != 0))
+    })
+}
+
 /// The pad-record fields that say what `stack` says, as the importer reads them back: per-pad
 /// solder-mask and paste expansions and the unused inner layers. A stack that holds anything
 /// else, or an opening that is not a uniform expansion of the land, has no exact form here and
@@ -473,7 +503,8 @@ fn stack_expansions(stack: &PadStack, land: &LandGeometry, surface: bool) -> Res
     if stack.opposite_paste.is_some() || !stack.mounting_paste_openings.is_empty() || !stack.opposite_paste_openings.is_empty() {
         return Err(unsupported.into());
     }
-    if !surface && stack.mounting_paste.is_some() {
+    // A surface pad has no opposite face to open, and a through pad no paste aperture.
+    if (!surface && stack.mounting_paste.is_some()) || (surface && stack.opposite_mask.is_some()) {
         return Err(unsupported.into());
     }
     let mut fields = Vec::new();
@@ -513,7 +544,7 @@ fn expansion_of(land: &LandGeometry, feature: &LayerFeature) -> Result<f64, Stri
             let geometry = &opening.geometry;
             [(geometry.width_nm - land.width_nm) / 2, (geometry.height_nm - land.height_nm) / 2]
                 .into_iter()
-                .map(|margin_nm| mil(margin_nm))
+                .map(mil)
                 .find(|margin_mil| offset_aperture(land.clone(), to_nm(*margin_mil), 0.0).ok().flatten().as_ref() == Some(geometry))
                 .ok_or_else(inexact)
         }
@@ -529,6 +560,43 @@ fn expansion_of(land: &LandGeometry, feature: &LayerFeature) -> Result<f64, Stri
             }
         }
     }
+}
+
+/// The unplated multi-layer pad record for a non-plated hole, which the importer reads back as
+/// the same hole. Post-machining and finished-diameter tolerance have no EasyEDA form here.
+fn non_plated_hole(hole: &CircularNpth) -> Result<Value, String> {
+    if !hole.machining.is_empty() || hole.finished_hole.is_some() {
+        return Err("post-machining and finished-hole tolerance are not supported".into());
+    }
+    let diameter = mil(hole.diameter_nm);
+    let (x, y) = mil_point(hole.center);
+    Ok(non_plated_pad(x, y, 0, 0.0, "ELLIPSE", "ROUND", [diameter, diameter]))
+}
+
+/// The unplated multi-layer pad record for a mechanical slot: its length along the pad's x
+/// axis, turned by the slot's rotation. The importer opens both mask faces on a slot, so one
+/// closed on either side has no exact form.
+fn mechanical_slot(slot: &MechanicalSlot) -> Result<Value, String> {
+    if !slot.mounting_mask || !slot.opposite_mask {
+        return Err("a slot without both solder-mask openings is not supported".into());
+    }
+    let size = [mil(slot.length_nm), mil(slot.width_nm)];
+    let (x, y) = mil_point(slot.center);
+    // The importer takes whole degrees from `padAngle`; the fraction goes in `relativeAngle`.
+    let whole = slot.rotation_mdeg.div_euclid(1_000);
+    let fraction = f64::from(slot.rotation_mdeg.rem_euclid(1_000)) / 1_000.0;
+    Ok(non_plated_pad(x, y, whole, fraction, "OVAL", "SLOT", size))
+}
+
+/// The record shared by both kinds of non-plated feature: an unplated layer-12 pad with no
+/// copper number whose land matches its hole.
+fn non_plated_pad(x: f64, y: f64, angle: u32, relative: f64, pad_type: &str, hole_type: &str, size: [f64; 2]) -> Value {
+    let [width, height] = size;
+    json!({"layerId": MULTI_LAYER, "num": "", "centerX": x, "centerY": y, "padAngle": angle,
+        "hole": {"holeType": hole_type, "width": width, "height": height},
+        "defaultPad": {"padType": pad_type, "width": width, "height": height}, "specialPad": [],
+        "padOffsetX": 0, "padOffsetY": 0, "relativeAngle": relative, "plated": false, "padType": "NORMAL",
+        "unusedInnerLayers": []})
 }
 
 impl Session {

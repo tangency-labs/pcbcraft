@@ -163,6 +163,9 @@ fn endpoint_refusals(sheet: &Project, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// Exported pin positions, each with the net (if any) and address of every pin there.
+type PinsByPosition = BTreeMap<(i64, i64), Vec<(Option<usize>, String)>>;
+
 /// Refuse a sheet whose symbol pins would coincide at one exported position without being on one
 /// native net.
 ///
@@ -175,7 +178,7 @@ fn coincident_pin_refusals(sheet: &Project, name: &str) -> Vec<String> {
     let origin = [top_left.x_nm, bottom_right.y_nm];
     let connectivity = sheet.connectivity();
     // Each entry holds the pin's native net (or its own identity when unconnected).
-    let mut at: BTreeMap<(i64, i64), Vec<(Option<usize>, String)>> = BTreeMap::new();
+    let mut at: PinsByPosition = BTreeMap::new();
     for symbol in sheet.symbols() {
         for pin in symbol.unit_definition().pins() {
             let offset = posed(symbol, pin.offset);

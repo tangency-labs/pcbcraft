@@ -438,11 +438,11 @@ mod tests {
     #[test]
     fn non_string_pin_numbers_and_wire_nets_are_refused() {
         let symbol = |value: &str| {
+            let number = format!(r#"{{"type":"ATTR","ticket":3,"id":"a1"}}||{{"partId":"R.1","parentId":"p1","key":"Pin Number","value":{value}}}|"#);
             format!(
-                "{}\n{}\n{}\n",
+                "{}\n{}\n{number}\n",
                 r#"{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sym"}|"#,
                 r#"{"type":"PIN","ticket":2,"id":"p1"}||{"partId":"R.1","x":0,"y":0}|"#,
-                format!(r#"{{"type":"ATTR","ticket":3,"id":"a1"}}||{{"partId":"R.1","parentId":"p1","key":"Pin Number","value":{value}}}|"#),
             )
         };
         let number = read_epru(&symbol("42")).unwrap();

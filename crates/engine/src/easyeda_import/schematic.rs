@@ -447,9 +447,6 @@ struct Placed {
     power: bool,
     /// Placed terminal positions in the native sheet frame.
     pins: Vec<(String, Point)>,
-    /// The same pins rounded from their source absolute positions as wire endpoints are, used to
-    /// refuse a source contact that native pin placement cannot reproduce.
-    source_pins: Vec<(String, Point)>,
 }
 
 /// The scratch session and the sheet being built.
@@ -597,6 +594,19 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     for page in &pages {
         check_wire_pieces(page)?;
     }
+    // A page where rounding to native units would join or separate a contact is left out whole,
+    // before anything is placed, so no changed connection reaches the imported circuit.
+    for page in &mut pages {
+        let reasons = unsafe_contacts(page, &converted, &by_part, &symbols);
+        if !reasons.is_empty() {
+            for reason in reasons {
+                refusals.skip(format!("page {:?}: {reason}; the page is left out", page.title));
+            }
+            page.components.clear();
+            page.wires.clear();
+            page.texts.clear();
+        }
+    }
     // A wire's name with no port to carry it becomes a local net label on that wire, so the
     // net keeps its name.
     let port_sets: Vec<BTreeSet<(String, Point)>> = pages.iter().map(|page| page_ports(page, &converted, &by_part, &symbols)).collect();
@@ -652,6 +662,77 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
     Ok(Imported { project, report })
+}
+
+/// The contacts on `page` that rounding to native units would change, as report reasons.
+///
+/// Pins of placeable components are positioned as `place_components` places them (rounded
+/// origin plus rounded local offset) and as the source puts them (rounded absolute position,
+/// as wire ends are). A difference in which wire ends a pin touches, or in which pins of
+/// different components meet, is a reason; a page with none can be imported exactly.
+fn unsafe_contacts(
+    page: &PageDocument,
+    converted: &BTreeMap<VariantKey, Converted>,
+    by_part: &BTreeMap<String, Vec<String>>,
+    symbols: &BTreeMap<String, SymbolDocument>,
+) -> Vec<String> {
+    let mut ends: BTreeSet<Point> = BTreeSet::new();
+    for wire in &page.wires {
+        for (a, b) in &wire.pieces {
+            if let (Ok(a), Ok(b)) = (point_of(a.0, a.1, (0, 0)), point_of(b.0, b.1, (0, 0)))
+                && (a.x_nm == b.x_nm || a.y_nm == b.y_nm)
+            {
+                ends.extend([a, b]);
+            }
+        }
+    }
+    let at = |p: &Point| format!("({:.2}, {:.2}) mm", p.x_nm as f64 / 1e6, p.y_nm as f64 / 1e6);
+    let mut reasons = Vec::new();
+    let mut native_sources: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<usize>)> = BTreeMap::new();
+    let mut source_natives: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<usize>)> = BTreeMap::new();
+    for (index, component) in page.components.iter().enumerate() {
+        let Some(uuid) = symbol_uuid(component, by_part) else { continue };
+        let part = part_of(symbols, &uuid, component);
+        let Some(symbol) = converted.get(&variant_key(&uuid, component, part)) else { continue };
+        let rotation = component.rotation.rem_euclid(360.0);
+        if rotation.fract() != 0.0 || ![0.0, 90.0, 180.0, 270.0].contains(&rotation) || (component.mirror && (rotation as i64) % 180 != 0) {
+            continue;
+        }
+        if symbol.power && !net_name(component, part).is_some_and(|net| crate::schematic::check_value(&net).is_ok()) {
+            continue;
+        }
+        let turns = rotation as i64;
+        let Ok(origin) = point_of(component.x, component.y, (0, 0)) else { continue };
+        for ((_, local), unit) in symbol.pins.iter().zip(&symbol.units) {
+            let (dx, dy) = pose(*unit, turns, component.mirror);
+            let Ok(source) = point_of(component.x + dx, component.y + dy, (0, 0)) else { continue };
+            let (local_x, local_y) = crate::schematic::place(local.0, local.1, (turns / 90) as u8, component.mirror);
+            let (Some(x_nm), Some(y_nm)) = (origin.x_nm.checked_add(local_x), origin.y_nm.checked_add(local_y)) else { continue };
+            let native = Point { x_nm, y_nm };
+            if ends.contains(&source) != ends.contains(&native) || (ends.contains(&source) && source != native) {
+                reasons.push(format!("rounding would change which wire ends a pin at {} touches", at(&source)));
+            }
+            let entry = native_sources.entry(native).or_default();
+            entry.0.insert(source);
+            entry.1.insert(index);
+            let entry = source_natives.entry(source).or_default();
+            entry.0.insert(native);
+            entry.1.insert(index);
+        }
+    }
+    for (point, (sources, components)) in &native_sources {
+        if sources.len() > 1 && components.len() > 1 {
+            reasons.push(format!("rounding would join pins of different parts at {}", at(point)));
+        }
+    }
+    for (point, (natives, components)) in &source_natives {
+        if natives.len() > 1 && components.len() > 1 {
+            reasons.push(format!("rounding would separate pins of different parts that meet at {}", at(point)));
+        }
+    }
+    // A badly rounded page can repeat one reason per pin; a few say enough.
+    reasons.truncate(8);
+    reasons
 }
 
 /// The power and net ports on a page as `(net name, pin position)`, positions before any shift.
@@ -716,7 +797,7 @@ type LostName = (String, String, Vec<Point>);
 /// Only the wire that import draws counts: diagonal pieces and the pieces in `removed`
 /// (source-space segments left out because a pin sits on their middle) are ignored, so a run
 /// they used to join is labeled on each side.
-fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>, removed: &[(Point, Point)]) -> Vec<LostName> {
+fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>, removed: &BTreeSet<(Point, Point)>) -> Vec<LostName> {
     // The drawn form of a source piece, or none when import leaves it out.
     let drawn = |a: &(f64, f64), b: &(f64, f64)| -> Option<Result<(Point, Point), ()>> {
         let (Ok(a), Ok(b)) = (point_of(a.0, a.1, (0, 0)), point_of(b.0, b.1, (0, 0))) else { return Some(Err(())) };
@@ -1166,20 +1247,15 @@ fn place_components(
         }
         set_reference(builder, component, ordinal, symbol, devices, references, report)?;
         // Native placement keeps the rounded origin and adds each transformed rounded local pin
-        // offset; keep the source-rounded position too, since wire endpoints are rounded from
-        // absolute positions and an endpoint contact that differs must be refused.
+        // offset; `unsafe_contacts` has already left out pages where that changes a contact.
         let mut pins = Vec::with_capacity(symbol.pins.len());
-        let mut source_pins = Vec::with_capacity(symbol.pins.len());
-        for ((terminal, local), unit) in symbol.pins.iter().zip(&symbol.units) {
-            let (dx, dy) = pose(*unit, turns, component.mirror);
-            let source = point_of(component.x + dx, component.y + dy, shift)?;
+        for (terminal, local) in &symbol.pins {
             let (local_x, local_y) = crate::schematic::place(local.0, local.1, (turns / 90) as u8, component.mirror);
             let native =
                 Point { x_nm: at.x_nm.checked_add(local_x).ok_or_else(out_of_range)?, y_nm: at.y_nm.checked_add(local_y).ok_or_else(out_of_range)? };
             pins.push((terminal.clone(), native));
-            source_pins.push((terminal.clone(), source));
         }
-        placed.push(Placed { symbol: ordinal, power: symbol.power, pins, source_pins });
+        placed.push(Placed { symbol: ordinal, power: symbol.power, pins });
     }
     if !annotated_pass {
         report.add("EasyEDA sheet frames and title blocks (symbols without pins) left out", frames);
@@ -1289,24 +1365,6 @@ fn wire_page(
     }
     // A pin joins a wire only at a wire end; a pin under a wire's interior stays apart.
     let mut ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
-    // A source wire end that touches a pin must still touch its placed terminal at the same
-    // point, and rounding must not move a terminal onto a wire end it did not touch in source.
-    // An unchanged contact or no contact on either side is accepted.
-    for p in placed {
-        for ((terminal, source), (_, native)) in p.source_pins.iter().zip(&p.pins) {
-            if ends.contains(source) != ends.contains(native) || (ends.contains(source) && source != native) {
-                refusals.skip(format!(
-                    "page {:?}: pin {terminal} of symbol {} is at ({:.2}, {:.2}) mm in the EasyEDA source and at ({:.2}, {:.2}) mm on the placed sheet, but the wire-end contacts differ; the contact cannot be represented exactly",
-                    page.title,
-                    crate::schematic::symbol_id(p.symbol),
-                    source.x_nm as f64 / 1e6,
-                    source.y_nm as f64 / 1e6,
-                    native.x_nm as f64 / 1e6,
-                    native.y_nm as f64 / 1e6
-                ));
-            }
-        }
-    }
     // A native wire attaches every pin on its route, and a native power terminal joins every
     // route through its point; a pin under a wire's interior stays apart in the source, so the
     // wire through it is left out rather than joined to it. The check uses the native terminal
@@ -1340,7 +1398,7 @@ fn wire_page(
             joined.extend(crossed);
         }
     }
-    let mut removed: Vec<(Point, Point)> = Vec::new();
+    let mut removed: BTreeSet<(Point, Point)> = BTreeSet::new();
     if !joined.is_empty() {
         let mut index = 0;
         let unshift = |p: Point| Point { x_nm: p.x_nm - shift.0, y_nm: p.y_nm - shift.1 };
@@ -1348,7 +1406,7 @@ fn wire_page(
             index += 1;
             let gone = joined.contains(&(index - 1));
             if gone {
-                removed.push((unshift(segment.0), unshift(segment.1)));
+                removed.insert((unshift(segment.0), unshift(segment.1)));
             }
             !gone
         });
@@ -1382,41 +1440,6 @@ fn wire_page(
             }
         }
     }
-    // Pins of different parts connect without a wire only where they meet. Rounding
-    // must not join pins whose source points differ or separate pins whose source points match.
-    let mut native_sources: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<u64>)> = BTreeMap::new();
-    let mut source_natives: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<u64>)> = BTreeMap::new();
-    // Power ports join coincident ordinary terminals natively, so they take part too.
-    for p in placed {
-        for ((_, native), (_, source)) in p.pins.iter().zip(&p.source_pins) {
-            let native_entry = native_sources.entry(*native).or_default();
-            native_entry.0.insert(*source);
-            native_entry.1.insert(p.symbol);
-            let source_entry = source_natives.entry(*source).or_default();
-            source_entry.0.insert(*native);
-            source_entry.1.insert(p.symbol);
-        }
-    }
-    for (at, (sources, symbols)) in &native_sources {
-        if sources.len() > 1 && symbols.len() > 1 {
-            refusals.skip(format!(
-                "page {:?}: pins of multiple symbols meet at ({:.2}, {:.2}) mm on the placed sheet but not at one point in the EasyEDA source; rounding would join them, so the contact cannot be represented exactly",
-                page.title,
-                at.x_nm as f64 / 1e6,
-                at.y_nm as f64 / 1e6
-            ));
-        }
-    }
-    for (source, (natives, symbols)) in &source_natives {
-        if natives.len() > 1 && symbols.len() > 1 {
-            refusals.skip(format!(
-                "page {:?}: pins of multiple symbols meet at ({:.2}, {:.2}) mm in the EasyEDA source but not at one point on the placed sheet; rounding would separate them, so the contact cannot be represented exactly",
-                page.title,
-                source.x_nm as f64 / 1e6,
-                source.y_nm as f64 / 1e6
-            ));
-        }
-    }
     // Pins of different parts that meet at one point connect without a wire.
     for here in pins_at.values() {
         let mut ordinary = here.iter().filter(|(_, _, power)| !power);
@@ -1430,10 +1453,9 @@ fn wire_page(
                     json!({"from": endpoint(*first, first_pin), "to": endpoint(*symbol, pin)}),
                     "connecting touching pins",
                 );
-                if let Err(error) = result {
-                    if !error.to_string().contains("already joined by a wire") {
-                        return Err(error);
-                    }
+                match result {
+                    Err(error) if !error.to_string().contains("already joined by a wire") => return Err(error),
+                    _ => {}
                 }
             }
         }
@@ -1801,6 +1823,30 @@ mod tests {
         assert!(error.contains("wire w9") && error.contains("SIG"), "{error}");
     }
 
+    /// The terminals of every net that joins at least two, as `part.terminal`.
+    fn joined(imported: &crate::easyeda_import::Imported) -> Vec<Vec<String>> {
+        imported
+            .project
+            .netlist()
+            .unwrap()
+            .netlist
+            .nets
+            .iter()
+            .filter(|net| net.terminals.len() > 1)
+            .map(|net| net.terminals.iter().map(|t| format!("{}.{}", t.part, t.terminal)).collect())
+            .collect()
+    }
+
+    /// Import `text` and check that its page was left out for `reason`: it reaches the circuit
+    /// with no placed pins, so no connection differs from the source.
+    fn assert_page_left_out(text: &str, reason: &str) {
+        let imported = import_standalone("Demo", text).unwrap();
+        assert!(imported.project.symbols().is_empty(), "no pin of the unsafe page is placed");
+        assert_eq!(joined(&imported), Vec::<Vec<String>>::new());
+        let report = outcome(Ok(imported));
+        assert!(report.contains("left out: page \"Main\"") && report.contains(reason), "{report}");
+    }
+
     #[test]
     fn a_wire_end_contact_that_rounds_apart_from_its_pin_is_refused() {
         let rounded_pin = page("")
@@ -1817,15 +1863,13 @@ mod tests {
             r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":100,"endX":140,"endY":100}|"#,
             r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":300.000004,"endX":140,"endY":300.000004}|"#,
         );
-        let error = outcome(import_standalone("Demo", &removed));
-        assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
+        assert_page_left_out(&removed, "which wire ends a pin");
         // A wire end at the native terminal rounds from source as no contact, creating one natively.
         let created = rounded_pin.replace(
             r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":100,"endX":140,"endY":100}|"#,
             r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":300.000006,"endX":140,"endY":300.000006}|"#,
         );
-        let error = outcome(import_standalone("Demo", &created));
-        assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
+        assert_page_left_out(&created, "which wire ends a pin");
         // Wire ends at both the source and native points touch different wires and must not pass.
         let mut both = removed.clone();
         both.push_str(concat!(
@@ -1834,8 +1878,7 @@ mod tests {
             r#"{"type":"LINE","ticket":46,"id":"l3"}||{"lineGroup":"w3","startX":160,"startY":300.000006,"endX":120,"endY":300.000006}|"#,
             "\n",
         ));
-        let error = outcome(import_standalone("Demo", &both));
-        assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
+        assert_page_left_out(&both, "which wire ends a pin");
     }
 
     #[test]
@@ -1853,16 +1896,21 @@ mod tests {
                 r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":160,"y":100,"rotation":0,"isMirror":false}|"#,
                 r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":140,"y":300.000006,"rotation":0,"isMirror":false}|"#,
             );
-        // R1.2 and R2.1 share a native point but have different source points.
-        let error = outcome(import_standalone("Demo", &rounded));
-        assert!(error.contains("rounding would join them") && error.contains("contact cannot be represented"), "{error}");
-        // R1.2 and R2.1 share a source point but round to different native points.
+        // R1.2 and R2.1 share a native point but have different source points: a false join.
+        assert_page_left_out(&rounded, "rounding would join pins");
+        // R1.2 and R2.1 share a source point but round to different native points: a lost one.
         let separated = rounded.replace(
             r#"{"type":"PIN","ticket":4,"id":"p1"}||{"partId":"R.1","x":-20,"y":0,"length":10,"rotation":0}|"#,
             r#"{"type":"PIN","ticket":4,"id":"p1"}||{"partId":"R.1","x":-20,"y":-0.000002,"length":10,"rotation":0}|"#,
         );
-        let error = outcome(import_standalone("Demo", &separated));
-        assert!(error.contains("rounding would separate them") && error.contains("contact cannot be represented"), "{error}");
+        assert_page_left_out(&separated, "rounding would separate pins");
+        // The same parts with exact coordinates do connect, so the checks above are meaningful.
+        let exact = page("").replace(
+            r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":160,"y":100,"rotation":0,"isMirror":false}|"#,
+            r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":140,"y":100,"rotation":0,"isMirror":false}|"#,
+        );
+        let imported = import_standalone("Demo", &exact).unwrap();
+        assert!(joined(&imported).iter().any(|net| net.len() >= 2), "{:?}", joined(&imported));
     }
 
     #[test]

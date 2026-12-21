@@ -8,7 +8,7 @@ nothing and works headless and live. From a shell:
 pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
 ```
 
-The CLI reads the project without a lock, refuses to overwrite an existing file (the file is
+The CLI accepts only an `.epru` destination, reads the project without a lock, refuses to overwrite an existing file (the file is
 staged beside the destination and published only when complete, so a failed write of a
 single-file project leaves nothing behind; for a split project, whose output goes through the
 bound-output writer, a failed write can leave the partial destination in place and a retry then
@@ -62,7 +62,8 @@ via whose effective protection requires plugging, filling or capping (set on the
 inherited from the board default), any board-local pad override, a board whose copper zones
 would join otherwise separate routed copper islands, a track on a layer that is not copper,
 and a pad it cannot express exactly: plated slots, polygon or compound lands, per-layer pad
-stacks beyond the ones below, machining, or copper other than a top surface land or a round plated through-hole. A
+stacks beyond the ones below, solder-mask or paste process margins (a zone-connection setting
+alone is fine), a board with teardrops, machining, or copper other than a top surface land or a round plated through-hole. A
 round plated pad with finished-hole tolerance or press-fit data, or a castellated pad, is
 refused too, because only the nominal drill is written. A footprint pad's own solder-mask and
 paste expansions and unused inner layers (what the importer makes of a pad's expansions) are
@@ -95,7 +96,7 @@ Footprint documents are keyed by library, definition and revision, so placements
 different revisions get separate documents.
 
 Findings list open outline paths, copper zones that do not change connectivity, copper pour
-keepouts, and teardrops, each with a count, a `too_large_to_reimport` finding when the file exceeds
+keepouts, each with a count, a `too_large_to_reimport` finding when the file exceeds
 the 8 MiB the standalone EasyEDA import reads, and a `too_many_documents_to_reimport` finding when the file holds more than
 4096 documents (the board plus one per footprint), the most the standalone reader accepts. Two findings are always present:
 copper and dielectric thicknesses and materials are not exported, and silkscreen, mask,

@@ -331,6 +331,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     for document in source.documents.iter().filter(|document| document.doc_type == "FOOTPRINT") {
         match pcb::footprint_document(document) {
             Ok(footprint) => {
+                note_unsupported_footprint_records(document, &footprint.title, &mut imported.report);
                 if footprints.contains_key(&footprint.uuid) || ambiguous_footprints.contains(&footprint.uuid) {
                     refusals.skip(format!("footprint document {}: duplicate footprint UUID {:?}", document.uuid, footprint.uuid));
                     ambiguous_footprints.insert(footprint.uuid.clone());
@@ -1244,6 +1245,50 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     Ok(imported)
 }
 
+/// Report footprint records that decoding drops: anything but the primitives it reads and editor
+/// metadata, such as images and dimensions.
+fn note_unsupported_footprint_records(document: &Document, title: &str, report: &mut Report) {
+    // Decoded primitives, then editor settings that are not footprint content.
+    const DECODED_OR_METADATA: [&str; 27] = [
+        "PAD",
+        "LINE",
+        "ARC",
+        "POLY",
+        "FILL",
+        "STRING",
+        "REGION",
+        "ATTR",
+        "DOCHEAD",
+        "META",
+        "CANVAS",
+        "ACTIVE_LAYER",
+        "LAYER",
+        "ELE_PLACEHOLDER",
+        "NET",
+        "PARTITION",
+        "GROUP",
+        "D3_ATTRIBUTE",
+        "FOOTPRINT_NET",
+        "LAYER_PHYS",
+        "PREFERENCE",
+        "PRIMITIVE",
+        "PANELIZE",
+        "RULE",
+        "RULE_SELECTOR",
+        "RULE_TEMPLATE",
+        "SILK_OPTS",
+    ];
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for row in &document.rows {
+        if !DECODED_OR_METADATA.contains(&row.kind.as_str()) {
+            *counts.entry(row.kind.as_str()).or_default() += 1;
+        }
+    }
+    for (kind, count) in counts {
+        report.add(&format!("footprint {title:?}: unsupported record type {kind:?} left out"), count);
+    }
+}
+
 /// Count and report board record types that the importer does not implement or explicitly
 /// ignore as editor metadata.
 fn note_unsupported_board_records(document: &Document, report: &mut Report) {
@@ -1286,8 +1331,6 @@ fn note_unsupported_board_records(document: &Document, report: &mut Report) {
         "FOOTPRINT_NET",
         "X_NET",
         "X_NET_GROUP",
-        "IMAGE",
-        "OBJ",
         "FPC_FILL",
         "SHELL",
         "SHELL_CUT",
@@ -3123,6 +3166,17 @@ mod tests {
     }
 
     #[test]
+    fn skipped_images_and_footprint_graphics_are_reported() {
+        let text = PLACED_FOOTPRINT.replace(
+            r#"{"type":"DOCHEAD","ticket":10}"#,
+            concat!(r#"{"type":"IMAGE","ticket":7,"id":"logo"}||{"layerId":3}|"#, "\n", r#"{"type":"DOCHEAD","ticket":10}"#),
+        ) + concat!(r#"{"type":"IMAGE","ticket":13,"id":"art"}||{"layerId":3}|"#, "\n");
+        let report = outcome(import_standalone("Images", &text));
+        assert!(report.contains("unsupported EasyEDA board record type \"IMAGE\" left out"), "{report}");
+        assert!(report.contains("footprint \"") && report.contains("unsupported record type \"IMAGE\" left out"), "{report}");
+    }
+
+    #[test]
     fn repeated_pad_net_rows_collapse_and_conflicts_survive() {
         let row = |pad: &str, net: &str| PadNet {
             id: String::new(),
@@ -3371,11 +3425,8 @@ mod tests {
     #[test]
     fn ambiguous_device_footprint_is_refused_unless_explicit() {
         let device = |footprint: &str| {
-            format!(
-                "{}\n{}\n",
-                r#"{"type":"DOCHEAD","ticket":20}||{"docType":"DEVICE","uuid":"dev1"}|"#,
-                format!(r#"{{"type":"META","ticket":21,"id":"META"}}||{{"title":"D","attributes":{{"Footprint":"{footprint}"}}}}|"#)
-            )
+            let meta = format!(r#"{{"type":"META","ticket":21,"id":"META"}}||{{"title":"D","attributes":{{"Footprint":"{footprint}"}}}}|"#);
+            format!("{}\n{meta}\n", r#"{"type":"DOCHEAD","ticket":20}||{"docType":"DEVICE","uuid":"dev1"}|"#)
         };
         let placed = PLACED_FOOTPRINT.replace(r#""key":"Footprint","value":"fp1234567890abcdef""#, r#""key":"Device","value":"dev1""#);
         let single = format!("{placed}{}", device("fp1234567890abcdef"));

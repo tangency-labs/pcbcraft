@@ -84,6 +84,52 @@ fn pad_mask_and_paste_expansions_round_trip() {
     assert_eq!(fa.pads.iter().map(|pad| pad.stack.clone()).collect::<Vec<_>>(), fb.pads.iter().map(|pad| pad.stack.clone()).collect::<Vec<_>>());
 }
 
+/// A non-plated round hole and a turned non-plated slot are written as unplated pads and read
+/// back as the same mechanical features.
+#[test]
+fn non_plated_holes_and_slots_round_trip() {
+    let source = SOURCE.replacen(
+        r#"{"type":"PAD","ticket":12,"id":"pad-b"}"#,
+        concat!(
+            r#"{"type":"PAD","ticket":13,"id":"npth"}||{"layerId":12,"num":"","centerX":0,"centerY":30,"padAngle":0,"hole":{"holeType":"ROUND","width":20,"height":20},"defaultPad":{"padType":"ELLIPSE","width":20,"height":20},"specialPad":[],"padOffsetX":0,"padOffsetY":0,"relativeAngle":0,"plated":false,"padType":"NORMAL","unusedInnerLayers":[]}|"#,
+            "\n",
+            r#"{"type":"PAD","ticket":14,"id":"slot"}||{"layerId":12,"num":"","centerX":0,"centerY":-30,"padAngle":30,"hole":{"holeType":"SLOT","width":40,"height":16},"defaultPad":{"padType":"OVAL","width":40,"height":16},"specialPad":[],"padOffsetX":0,"padOffsetY":0,"relativeAngle":0.5,"plated":false,"padType":"NORMAL","unusedInnerLayers":[]}|"#,
+            "\n",
+            r#"{"type":"PAD","ticket":12,"id":"pad-b"}"#
+        ),
+        1,
+    );
+    let first = import_standalone("Round Trip", &source).unwrap();
+    let a = first.project.boards().next().unwrap();
+    let definition = |board: &crate::board::Board| board.definition_for(&board.footprints[0]).unwrap().clone();
+    let export = a.easyeda_pro().expect("non-plated features export");
+    let second = import_standalone("Round Trip", &export.file.contents).unwrap();
+    let (before, after) = (definition(&first.project.board), definition(&second.project.board));
+    assert_eq!((before.non_plated_holes.len(), before.mechanical_slots.len()), (1, 1));
+    assert_eq!(before.non_plated_holes, after.non_plated_holes);
+    assert_eq!(before.mechanical_slots, after.mechanical_slots);
+}
+
+/// Openings the file has no field for are refused: an opposite-face mask opening on a surface
+/// pad, and mask or paste process margins. A zone-connection setting alone still exports.
+#[test]
+fn unwritable_openings_are_refused() {
+    use crate::board::{pad_process::Process, padstack};
+    let surface = refused_after(|board| {
+        let key = board.footprints[0].key().unwrap();
+        let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.pads[0].pad_stack =
+            Some(Box::new(padstack::PadStack { opposite_mask: Some(padstack::LayerFeature::Omitted), ..Default::default() }));
+    });
+    assert!(surface.contains("pad 1") && surface.contains("per-layer"), "{surface}");
+    let margins = refused_after(|board| {
+        let key = board.footprints[0].key().unwrap();
+        let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.pads[1].process = Some(Process { mask_margin_nm: Some(100_000), ..Default::default() });
+    });
+    assert!(margins.contains("pad 2") && margins.contains("process margins"), "{margins}");
+}
+
 /// The file name part of a board name, as the export writes it.
 fn file_part_of(name: &str) -> String {
     crate::board::fabrication::file_part(name)
@@ -110,9 +156,9 @@ fn a_pad_shape_override_is_refused() {
     assert!(error.contains("R1 pad 1") && error.contains("override"), "{error}");
 }
 
-/// Non-plated holes would silently disappear from the file, so the export refuses them.
+/// A finished-diameter tolerance on a non-plated hole has no EasyEDA form, so it is refused.
 #[test]
-fn non_plated_holes_are_refused() {
+fn a_non_plated_hole_with_a_tolerance_is_refused() {
     let error = refused_after(|board| {
         let key = board.footprints[0].key().unwrap();
         let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
@@ -120,10 +166,10 @@ fn non_plated_holes_are_refused() {
             center: crate::schematic::Point { x_nm: 0, y_nm: 0 },
             diameter_nm: 1_000_000,
             machining: Vec::new(),
-            finished_hole: None,
+            finished_hole: Some(crate::board::finished_hole::FinishedHole { tolerance: None, press_fit: false }),
         });
     });
-    assert!(error.contains("non-plated holes"), "{error}");
+    assert!(error.contains("non-plated hole 1") && error.contains("tolerance"), "{error}");
 }
 
 /// A routed arc would leave an open connection in the file, so the export refuses it.

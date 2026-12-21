@@ -74,8 +74,9 @@ retain their counter-clockwise positive convention.
   renamed to a native physical pad identity.
 - **Routed copper**: board `LINE` records on copper become native tracks; two-point
   board `ARC` records with `DOT` geometry are parsed and copper arcs are refused
-  because this slice does not preserve full circular copper routing; `VIA` records
-  become through vias (no layer span). Net names become native local-net rows for pads, tracks and
+  because this slice does not preserve full circular copper routing; `NORMAL` and `SUTURE`
+  `VIA` records become through vias (no layer span), while any other via type, such as a blind
+  via, is left out and reported. Net names become native local-net rows for pads, tracks and
   vias.
 - **Outline and artwork**: board `POLY` `BOARD_OUTLINE`/layer-11 paths and `BOARD`
   polygon paths become native Board Outline drawings. Board lines and polylines
@@ -129,8 +130,9 @@ hands over only the finished project.
   across sheets. The component's own `Global Net Name` wins over its symbol's, and a `Name`
   attribute only supplies the name when both are empty;
   a one-pin component with `Name` alone is indistinguishable from an ordinary part and is
-  placed as one. A power or net port or an ordinary pin that lies on the middle of a wire
-  is refused, because the native wire would join it to that wire; a pin at a wire end is kept.
+  placed as one. A power or net port or an ordinary pin that lies on the middle of a wire is
+  kept, and the crossing wire segment is left out and reported, because the native wire would
+  join the two; check that wire's connections. A pin at a wire end is kept.
 - **Named wires**: a wire group's `NET` name is kept through a power or net port that
   carries the same name, is connected to the wire's own net and that placement keeps (a
   quarter-turn, not mirrored-and-turned, with a name the native value accepts). Any run of the
@@ -143,13 +145,12 @@ hands over only the finished project.
   the net's connectivity as well as its name. Names are worked out on the wires that are drawn:
   a wire left out for a pin on its middle, and a diagonal piece, carry no label.
 - **Wires**: horizontal and vertical wires, split where another wire ends on them and
-  joined at pins that meet a wire end. A source wire end that touches a pin is refused when
-  the rounded wire endpoint and the native placed terminal differ, because the contact
-  cannot be preserved exactly. A pin under the middle of a wire does not connect in EasyEDA
+  joined at pins that meet a wire end. A pin under the middle of a wire does not connect in EasyEDA
   and the native wire would connect it, so the wire through that pin is left out. Pins of two
-  parts at one point connect without a wire. Rounding to native units can join pins the source
-  kept apart or separate pins it joined; such a contact is reported, but the placed symbols
-  and drawn wires stay, so check the reported contacts and those nets in the imported sheet.
+  parts at one point connect without a wire. Where rounding to native units would change a
+  contact (join or separate pins of different parts, or change which wire ends a pin touches),
+  the whole page is left out: its sheet is imported empty and the report names the page and
+  the point, so no changed connection reaches the circuit.
 
 Left out and reported: sheet frames and title blocks (symbols with no pins), page text,
 graphics, images and other page records, symbol primitives with no counterpart, and text
@@ -159,8 +160,9 @@ kept, so a net the diagonal joined may be split), a component turned by anything
 turn, a mirror with a quarter turn, a component with no or an unknown symbol, two `SYMBOL`
 documents with one UUID (neither is kept, so their components are left out), a symbol with
 more pins than the native limit (1024), pin numbers the native format cannot hold, a power or
-net port on the middle of a wire (the wire through it is left out), a wire endpoint contact
-whose placed pin terminal rounds apart from it (reported, not repaired), and a symbol the symbol loader refuses (left out with its components).
+net port on the middle of a wire (the wire through it is left out), a page whose contacts
+rounding would change (the whole page), and a symbol the symbol loader refuses (left out with
+its components).
 
 The connectivity was compared with the file's own geometry on two private multi-page
 projects (72 and 66 nets): every net matched. Those projects are not committed; the tests
@@ -203,7 +205,9 @@ copper pours and cached `POURED` fills, dimensions, regions, design rules and
 selectors (including via and test-point mask expansion settings; pad mask and paste
 expansions are applied), silkscreen color settings, unreadable or unsupported
 footprint-internal layers (document, component marking, pin
-soldering/floating), additional PCB documents, board fills and text on
+soldering/floating), records of a kind the importer doesn't read, such as images and binary
+objects on the board or in a footprint (named by record kind, and footprint), additional PCB
+documents, board fills and text on
 non-silkscreen technical layers, unmapped board artwork, and missing default
 expansion rules.
 
