@@ -1990,7 +1990,8 @@ fn local_edits_do_not_supply_a_removed_native_source_or_take_external_part_revis
 #[test]
 fn opening_or_creating_a_project_clears_pending_adoption_preview() {
     let (mut session, _, key) = fixture(2);
-    let id = place(&mut session, &key);
+    place(&mut session, &key);
+    let id = session.project().unwrap().components().next().unwrap().id();
     let preview = session.execute(PREVIEW_ADOPTION, &json!({"instances":[id],"expected_revision":session.revision()})).unwrap();
     assert!(session.adoption_preview.is_some());
 
