@@ -511,11 +511,15 @@ fn turning_or_mirroring_a_part_never_puts_a_hierarchical_label_on_another_pin() 
     }
     let (mut session, symbol) = labelled();
     apply(&mut session, ROTATE_SYMBOL, json!({"symbol":symbol}));
+    let before = session.snapshot().unwrap();
     let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
     let result = session.apply(ROTATE_SYMBOL, &json!({"symbol":symbol,"expected_revision":revision}));
     assert!(
         matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains("Hierarchical label") && message.contains("join two nets")),
         "{result:?}"
     );
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
 }
