@@ -969,17 +969,15 @@ fn jumper_cursor_resumes_equal_anchor_order_and_marks_stale_on_shift() {
     assert!((0..1_000).any(|_| filtered_job.step(1)));
     assert_eq!(json!(filtered_job.take_report().unwrap()), filtered_second);
 
-    let shifted_filtered = shifted
-        .execute(CHECK_DESIGN, &json!({"kinds": ["jumper_nets"], "nets": ["LOCAL_A"], "after": filtered_cursor, "limit": 1}))
-        .unwrap()["design_check"]
-        .clone();
+    let shifted_params = json!({"kinds": ["jumper_nets"], "nets": ["LOCAL_A"], "after": filtered_cursor, "limit": 1});
+    let shifted_filtered = shifted.execute(CHECK_DESIGN, &shifted_params).unwrap()["design_check"].clone();
     assert_eq!(shifted_filtered["fingerprint"], filtered_first["fingerprint"]);
     assert_eq!(shifted_filtered["stale"], json!(true));
     assert_eq!(shifted_filtered["overall"], full["overall"]);
     assert_eq!(shifted_filtered["overall"]["passed"], json!(false));
 
-    let empty_filtered =
-        base.execute(CHECK_DESIGN, &json!({"kinds": ["jumper_nets"], "nets": ["NO_SUCH_NET"], "limit": 1})).unwrap()["design_check"].clone();
+    let empty_params = json!({"kinds": ["jumper_nets"], "nets": ["NO_SUCH_NET"], "limit": 1});
+    let empty_filtered = base.execute(CHECK_DESIGN, &empty_params).unwrap()["design_check"].clone();
     assert_eq!(empty_filtered["violations"], json!([]));
     assert_eq!(empty_filtered["total"], json!(0));
     assert_eq!(empty_filtered["overall"], full["overall"]);
