@@ -2439,10 +2439,89 @@ fn waited_library_refresh_replies_with_counts_or_the_load_error() {
     for (params, reason) in [
         (json!({"view":view,"action":"remove","source":source,"wait":true}), "wait applies only to refresh"),
         (json!({"view":view,"action":"refresh","source":"no-such-source","wait":true}), "registered on this desktop"),
-        (json!({"action":"refresh","source":"no-such-source","wait":true}), "registered on this desktop"),
+        (json!({"action":"refresh","source":"no-such-source","wait":true}), "Unknown library source"),
     ] {
         let error = app.run_window_command(&ctx, "app.library_source", &params).unwrap_err();
         assert!(error.contains(reason), "{params}: {error}");
     }
     assert!(app.library_sources.registered.iter().any(|r| r.source == source), "a refused wait must not remove the source");
+}
+
+/// An app with a copy of the native parts example added as a registered library folder: the
+/// app, the folder's temporary parent and the source ID.
+#[allow(clippy::unwrap_used)]
+fn app_with_registered_shelf(ctx: &egui::Context) -> (PcbApp, tempfile::TempDir, String) {
+    use std::time::{Duration, Instant};
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let shelf = temp.path().join("shelf");
+    copy_tree(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &shelf);
+    app.run_window_command(ctx, "app.library_source", &json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() && Instant::now() < deadline {
+        app.poll_library_sources(ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let source = app.library_sources.registered.iter().find(|r| r.path == shelf.to_str().unwrap()).unwrap().source.clone();
+    (app, temp, source)
+}
+
+/// A refresh without a Library pane needs a folder registered on this desktop with or without
+/// `wait`: a source in the catalog without one (loaded through the engine) is refused before any
+/// read starts, so it can never open a folder picker nobody can answer (review of #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn view_less_refresh_needs_a_registered_folder_with_or_without_wait() {
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    let source = pcbcraft_storage::library::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts"))).unwrap();
+    app.session.install_library_source("loaded-only", Arc::new(source)).unwrap();
+    assert!(app.session.libraries().has_available_source("loaded-only"));
+    for params in [json!({"action":"refresh","source":"loaded-only"}), json!({"action":"refresh","source":"loaded-only","wait":true})] {
+        let error = app.run_window_command(&ctx, "app.library_source", &params).unwrap_err();
+        assert!(error.contains("registered on this desktop") && error.contains("ask for a folder"), "{params}: {error}");
+        assert!(!app.library_sources.busy(), "{params}: no read or picker may start");
+        assert!(matches!(app.dialog, Dialog::None), "{params}");
+    }
+    assert!(app.session.libraries().has_available_source("loaded-only"), "the refused refresh leaves the source alone");
+}
+
+/// A waited refresh reports the outcome of the read it started, even when another read of the
+/// same source starts before the reply is built and shows `Loading…` (review of #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn waited_refresh_reports_its_own_read_after_another_read_starts() {
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let (mut app, _temp, source) = app_with_registered_shelf(&ctx);
+    let footprints = app.session.libraries().inspect().as_array().unwrap().iter().find(|s| s["source"] == source).unwrap()["footprints"].clone();
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_source",
+        "params":{"action":"refresh","source":source,"wait":true},"inspect":false}});
+    let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+    let (ticket, _) = app.library_sources.running_read().unwrap();
+    // Finish this refresh's read without answering it yet, then start another read.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.finished_reads() < ticket {
+        assert!(Instant::now() < deadline, "the refresh never finished");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(replies.try_recv().is_err(), "nothing answered the request yet");
+    let release = app.library_sources.hold_refresh_for_test(&source, app.session.libraries().generation());
+    assert_eq!(app.library_sources.statuses.get(&source).map(String::as_str), Some("Loading…"));
+    app.poll_remote_library_waits(&ctx);
+    let reply = replies.try_recv().unwrap();
+    assert_eq!(reply["result"]["library_source"]["state"], "available", "{reply}");
+    assert_eq!(reply["result"]["library_source"]["footprints"], footprints, "{reply}");
+    release();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() {
+        assert!(Instant::now() < deadline, "the second read never finished");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }

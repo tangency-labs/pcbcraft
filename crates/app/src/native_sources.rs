@@ -109,7 +109,13 @@ pub(super) struct Sources {
     /// How many source reads have finished, whatever their outcome. Reads run one at a time,
     /// so the running read is number `finished + 1`; see [`Self::running_read`].
     finished: u64,
+    /// The latest finished reads, by ticket, with the status each left on its source (`None`
+    /// when the source was removed), oldest first and at most [`READ_OUTCOMES`] of them.
+    read_outcomes: std::collections::VecDeque<(u64, Option<String>)>,
 }
+
+/// How many finished reads' outcomes [`Sources`] keeps for waited refreshes to collect.
+const READ_OUTCOMES: usize = 16;
 
 impl Sources {
     /// Remember browser names immediately, including Remove, rather than depending on a later
@@ -402,6 +408,13 @@ impl Sources {
         self.finished
     }
 
+    /// The status the read with `ticket` left on its source when it finished: `Some(None)` if
+    /// the source was removed, and `None` if that outcome is no longer kept (or the read hasn't
+    /// finished), when a caller falls back to the source's current status.
+    pub(super) fn read_outcome(&self, ticket: u64) -> Option<Option<&str>> {
+        self.read_outcomes.iter().find(|(done, _)| *done == ticket).map(|(_, outcome)| outcome.as_deref())
+    }
+
     /// End the running read, counting it as finished.
     fn take_job(&mut self) -> Option<Job> {
         let job = self.job.take();
@@ -516,11 +529,10 @@ impl Sources {
         }
     }
 
-    /// Consume a worker result only while its registration request is still current.
-    /// Failed reads make sources unavailable; revision history limits preserve their prior
-    /// availability. Refreshes never change pinned project copies or project history.
-    /// Cancelled pickers restore their prior status only while the source request remains current.
-    fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
+    /// Take the running read's result, if it has one, and apply it: install the source or record
+    /// why not in its status. Returns false where the rest of [`Self::poll`] (restoring deferred
+    /// Git sources and starting a pending read) waits for a later pass.
+    fn finish_read(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) -> bool {
         let result = self.job.as_ref().map(|job| job.receive.try_recv());
         if let Some(result) = result {
             #[cfg(not(target_arch = "wasm32"))]
@@ -539,7 +551,7 @@ impl Sources {
                     self.finish_git_preview(session, job.source, job.generation, result);
                     ctx.request_repaint();
                 }
-                return;
+                return false;
             }
             #[cfg(not(target_arch = "wasm32"))]
             if mode == git::WorkerMode::Save {
@@ -547,7 +559,7 @@ impl Sources {
                     self.finish_git_save(job.source, job.generation, result);
                     ctx.request_repaint();
                 }
-                return;
+                return false;
             }
             #[cfg(not(target_arch = "wasm32"))]
             let preserve = active.is_some();
@@ -587,14 +599,14 @@ impl Sources {
                                 if startup_git_cache { if let Ok(Some((source, _, _))) = result { Some(source) } else { None } } else { None };
                             self.park_occupied_startup(&job.source, verified_git, job.previous_status);
                             ctx.request_repaint();
-                            return;
+                            return false;
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         self.record_git_cache_outcome(&job.source, job.git_locator.as_deref(), cache_verified);
                         if job.generation != session.libraries().generation() && !startup_git_cache {
                             self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
                             ctx.request_repaint();
-                            return;
+                            return false;
                         }
                         let picked = job.picked.as_ref().and_then(|picked| picked.get().cloned());
                         let empty = job.empty.as_ref().and_then(|empty| empty.get().cloned());
@@ -680,12 +692,12 @@ impl Sources {
                         if !preserve && (job.startup || job.git_locator.is_some()) && session.libraries().has_available_source(&job.source) {
                             self.park_occupied_startup(&job.source, None, job.previous_status);
                             ctx.request_repaint();
-                            return;
+                            return false;
                         }
                         if job.generation != session.libraries().generation() {
                             self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
                             ctx.request_repaint();
-                            return;
+                            return false;
                         }
                         if !preserve {
                             session.mark_library_unavailable(&job.source);
@@ -695,6 +707,31 @@ impl Sources {
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
             }
+        }
+        true
+    }
+
+    /// Consume a worker result only while its registration request is still current.
+    /// Failed reads make sources unavailable; revision history limits preserve their prior
+    /// availability. Refreshes never change pinned project copies or project history.
+    /// Cancelled pickers restore their prior status only while the source request remains current.
+    fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
+        // The read this pass may finish, by its ticket and source.
+        let finishing = self.job.as_ref().map(|job| (self.finished + 1, job.source.clone()));
+        let carry_on = self.finish_read(session, ctx);
+        // Record the finished read's outcome before the drain below can start another read of
+        // the same source and overwrite its status.
+        if let Some((ticket, source)) = finishing
+            && self.finished >= ticket
+        {
+            let outcome = self.statuses.get(&source).cloned();
+            self.read_outcomes.push_back((ticket, outcome));
+            while self.read_outcomes.len() > READ_OUTCOMES {
+                self.read_outcomes.pop_front();
+            }
+        }
+        if !carry_on {
+            return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.job.is_none()

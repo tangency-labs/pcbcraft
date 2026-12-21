@@ -1068,8 +1068,10 @@ returns `model_import` with `state: "saved"`, the saved `model` (`source`,
 or fails with the refusal or write error as its message. The editor holds such
 a reply for up to 10 minutes, so start `pcbcraft-cli mcp` with a `--wait` at
 least that long (the configuration the editor copies uses 630 seconds); the
-default 5-second client wait gives up first. A waiting request whose client
-disconnects is answered as cancelled while the import itself carries on.
+default 5-second client wait gives up first. A waiting request answered before
+the import finishes, because it expired, its client disconnected or it reached
+its reply time, fails with code `no_reply`: the import carries on and may still
+save the model, so follow it up as below rather than assuming nothing changed.
 Without `wait`, poll `inspect_editor` until `library_editors.publication.busy`
 is false, then read `library_editors.notice`.
 While it is unconfirmed, `app.library_verify_model_import` (no parameters)
@@ -1144,7 +1146,9 @@ the ordinary confirmation. Source folder I/O never runs on the editor thread.
 Each action addresses a Library workspace `view`, except `refresh` with an
 explicit `source`: omit `view` and it reloads that registered folder from disk
 without a Library pane, so a script can pick up library files it wrote and then
-preview or apply the new footprint revisions. The command returns when the
+preview or apply the new footprint revisions. That reload needs a folder
+registered on this desktop, with or without `wait`, so it never opens a folder
+picker. The command returns when the
 reload starts on a worker; pass `wait: true` (below) to have it return when the
 reload has finished, or poll `library.available_revisions` or `library.search`
 until the new revision appears before previewing it.
@@ -1176,8 +1180,11 @@ with the source's load error. `wait` applies only to `refresh` of a folder
 registered on this desktop, which never opens a picker. The editor holds such a
 reply for up to 10 minutes, so start `pcbcraft-cli mcp` with a `--wait` at least
 that long (the configuration the editor copies uses 630 seconds); the default
-5-second client wait gives up first. A waiting request whose client disconnects
-is answered as cancelled while the reload carries on.
+5-second client wait gives up first. The reply reports the outcome of the read
+this refresh started, even if another read of the source starts after it. A
+waiting request answered before the reload finishes, because it expired, its
+client disconnected or it reached its reply time, fails with code `no_reply`:
+the reload carries on and may still update the source.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
 exact symbol/footprint/part/orderable, or switches to the open document when that

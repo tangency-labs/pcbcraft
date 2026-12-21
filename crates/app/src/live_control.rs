@@ -550,9 +550,10 @@ fn is_deferred_job(body: &Value) -> bool {
 }
 
 /// A library job whose live reply waits for its background worker when sent with `wait: true`,
-/// instead of returning as soon as the worker starts. The editor answers before the deadline (see
-/// [`LIBRARY_WAIT_ANSWER_MARGIN`]), so the endpoint's "nothing changed" expiry reply is not sent
-/// for a job that may still finish.
+/// instead of returning as soon as the worker starts. The worker carries on when the request
+/// expires or its connection closes and may still publish, so every reply that comes before the
+/// job's own outcome is `no_reply` (outcome unknown) with the job's message, never `cancelled`
+/// ("nothing changed"): the editor's, and the socket worker's at its deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LibraryWait {
     /// `app.library_import_model`: waits for the model import worker.
@@ -573,6 +574,19 @@ impl LibraryWait {
             "app.library_import_model" => Some(Self::ModelImport),
             "app.library_source" if call["params"]["action"] == "refresh" => Some(Self::SourceRefresh),
             _ => None,
+        }
+    }
+
+    /// Why a reply came before the job's outcome, and where to follow the job up. The request
+    /// expired or its connection closed, or it reached its reply time; the job carries on.
+    fn unknown_outcome(self) -> &'static str {
+        match self {
+            Self::ModelImport => {
+                "The model import request ended before the import did; the import continues and may still save the model. Wait until library_editors.publication.busy is false, then read library_editors.notice"
+            }
+            Self::SourceRefresh => {
+                "The library refresh request ended before the reload did; the refresh continues and may still reload the source. Poll library.search or library.available_revisions until it answers"
+            }
         }
     }
 }
@@ -868,30 +882,14 @@ enum WaitedJob {
 }
 
 impl WaitedJob {
-    /// The reason given to a request that expired or whose connection closed. The job carries
-    /// on, so the message says where its result appears.
-    fn cancelled(&self) -> &'static str {
-        match self {
-            Self::ModelImport { .. } => {
-                "Model import request expired or its connection closed; the import continues and its result appears in library_editors.notice"
-            }
-            Self::SourceRefresh { .. } => {
-                "Library refresh request expired or its connection closed; the refresh continues and its status appears in the Library workspace"
-            }
-        }
-    }
-
-    /// The reason given to a request whose job is still running at its connection's reply time,
-    /// saying how to follow the job up.
-    fn still_running(&self) -> &'static str {
-        match self {
-            Self::ModelImport { .. } => {
-                "The model import is still running at this connection's reply time; wait until library_editors.publication.busy is false, then read library_editors.notice"
-            }
-            Self::SourceRefresh { .. } => {
-                "The library source is still reloading at this connection's reply time; poll library.search or library.available_revisions until it answers"
-            }
-        }
+    /// The `no_reply` failure for a request answered before this job's outcome: it expired, its
+    /// connection or chat turn ended, or it reached its reply time. The job carries on.
+    fn unknown_outcome(&self) -> Failure {
+        let wait = match self {
+            Self::ModelImport { .. } => LibraryWait::ModelImport,
+            Self::SourceRefresh { .. } => LibraryWait::SourceRefresh,
+        };
+        Failure::new(ErrorCode::NoReply, wait.unknown_outcome())
     }
 }
 
@@ -1330,14 +1328,21 @@ impl PcbApp {
 
     /// Answer held library jobs sent with `wait: true` once their worker has finished, with the
     /// reply [`Self::finished_library_job`] builds. A request that expired, or whose endpoint or
-    /// chat turn ended, is answered as cancelled while the job carries on; one still running near
-    /// its connection's deadline is answered with why. Runs on painted and unpainted passes.
+    /// chat turn ended, or that is still running near its connection's deadline, is answered
+    /// `no_reply` with the job's message while the job carries on. Runs on painted and unpainted
+    /// passes.
+    ///
+    /// A running publication is polled whether or not anything waits for it: a hidden window has
+    /// no painted pass to finish it, and until it finishes `publication.busy` stays true, its
+    /// notice isn't written and library commands are refused as busy. Source reads are finished
+    /// by the unpainted pass's own `poll_library_sources`, and here as well while a refresh waits.
     pub(super) fn poll_remote_library_waits(&mut self, ctx: &egui::Context) {
+        if self.library_editors.publisher.busy() {
+            self.poll_library_publication(ctx);
+        }
         if self.remote_library_waits.0.is_empty() {
             return;
         }
-        // A hidden window does not run the painted pass that finishes these workers.
-        self.poll_library_publication(ctx);
         self.poll_library_sources(ctx);
         let now = Instant::now();
         let held = std::mem::take(&mut self.remote_library_waits.0);
@@ -1349,13 +1354,13 @@ impl PcbApp {
                     self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
                 };
             if !valid {
-                request.answer(Err(Failure::new(ErrorCode::Cancelled, job.cancelled())));
+                request.answer(Err(job.unknown_outcome()));
                 continue;
             }
             match self.finished_library_job(job) {
                 Ok(outcome) => request.answer(outcome),
                 Err(job) if request.deadline.saturating_duration_since(now) <= LIBRARY_WAIT_ANSWER_MARGIN => {
-                    request.answer(Err(Failure::new(ErrorCode::Unavailable, job.still_running())));
+                    request.answer(Err(job.unknown_outcome()));
                 }
                 Err(job) => {
                     self.remote_library_waits.0.push(HeldLibraryWait { request, chat, port, job });
@@ -1401,7 +1406,13 @@ impl PcbApp {
                 if self.library_sources.finished_reads() < ticket {
                     return Err(WaitedJob::SourceRefresh { ticket, source, reply });
                 }
-                Ok(self.refreshed_source(&source).map(|row| {
+                // The outcome of this refresh's own read: another read of the source may have
+                // started since and set its status to `Loading…`.
+                let status = match self.library_sources.read_outcome(ticket) {
+                    Some(outcome) => outcome.map(str::to_owned),
+                    None => self.library_sources.statuses.get(&source).cloned(),
+                };
+                Ok(self.refreshed_source(&source, status.as_deref()).map(|row| {
                     reply["library_source"] = row;
                     reply
                 }))
@@ -1409,10 +1420,10 @@ impl PcbApp {
         }
     }
 
-    /// The outcome of the finished read of `source`: its catalog counts when it is available,
-    /// otherwise its status (the load error, or why the result was discarded) as a failure.
-    fn refreshed_source(&self, source: &str) -> Result<Value, Failure> {
-        let status = self.library_sources.statuses.get(source).map(String::as_str);
+    /// The outcome of the finished read of `source`, given the `status` that read left on it
+    /// (`None` when the source was removed): its catalog counts when it is available, otherwise
+    /// the status (the load error, or why the result was discarded) as a failure.
+    fn refreshed_source(&self, source: &str, status: Option<&str>) -> Result<Value, Failure> {
         if status != Some("Available") {
             let why = status.map_or_else(
                 || format!("Library source `{source}` was removed while it reloaded"),
@@ -2690,6 +2701,7 @@ fn serve_peer(
     let (reply, response) = mpsc::sync_channel(1);
     let budget = wait.for_request(&body);
     let deferred = is_deferred_job(&body);
+    let library_wait = LibraryWait::requested(&body);
     let method = body["method"].as_str().unwrap_or("<unknown>").to_owned();
     let command = body["params"]["command"].as_str().map(str::to_owned);
     let deadline = Instant::now() + budget;
@@ -2733,14 +2745,18 @@ fn serve_peer(
         let Some(wait) = authority.next_wait(deadline) else {
             trace.timeout();
             // A deferred job publishes only through its commit grant, which now refuses, so it is
-            // safe to say nothing changed. Prefer an answer the editor sent just in time. Other
-            // requests may already be running on the editor thread: close without a reply so the
-            // client reports `no_reply` and inspects before retrying.
+            // safe to say nothing changed; a waited library job has no grant and carries on, so its
+            // outcome is unknown. Prefer an answer the editor sent just in time. Other requests may
+            // already be running on the editor thread: close without a reply so the client reports
+            // `no_reply` and inspects before retrying.
             if deferred {
                 let answer = response.try_recv().unwrap_or_else(|_| {
                     // A synthetic timeout answers the client without consuming the editor reply.
                     authority.note_reply(ReplyEvent::SocketAbandoned);
-                    expired_reply(command.as_deref(), budget)
+                    match library_wait {
+                        Some(wait) => failed_reply(&Failure::new(ErrorCode::NoReply, wait.unknown_outcome())),
+                        None => expired_reply(command.as_deref(), budget),
+                    }
                 });
                 let editor_timing = request_timing
                     .as_ref()
@@ -3017,6 +3033,31 @@ mod tests {
         let mut client = Connection::connect(endpoint.port, &endpoint.token, inspect, Duration::from_secs(10))?;
         let _request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(client.receive(4096).map_or(true, |reply| reply.is_none()), "an ordinary request closes without a reply");
+        Ok(())
+    }
+
+    /// A waited library job that is still unanswered at the socket's deadline gets `no_reply`
+    /// with the job's own message: it has no commit grant to refuse and may still publish, so
+    /// "canceled; nothing changed" would be wrong (review of #1819).
+    #[test]
+    fn expired_waited_library_jobs_get_an_unknown_outcome() -> io::Result<()> {
+        let waits = Waits { command: Duration::from_millis(200), deferred: Duration::from_secs(1) };
+        let endpoint = LiveControl::start_with_waits(&egui::Context::default(), waits)?;
+        for (params, job) in [
+            (
+                json!({"command":"app.library_import_model","params":{"source":"s","path":"x.step","metadata":{},"wait":true}}),
+                "may still save the model",
+            ),
+            (json!({"command":"app.library_source","params":{"action":"refresh","source":"s","wait":true}}), "may still reload the source"),
+        ] {
+            let body = json!({"method":"engine.execute","params":params});
+            let mut client = Connection::connect(endpoint.port, &endpoint.token, body, Duration::from_secs(10))?;
+            let _request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            let reply = client.receive(4096)?.expect("an expired waited library job must get a reply");
+            assert_eq!(reply["code"], "no_reply", "{reply}");
+            let error = reply["error"].as_str().unwrap();
+            assert!(error.contains(job) && !error.contains("nothing changed"), "{reply}");
+        }
         Ok(())
     }
 

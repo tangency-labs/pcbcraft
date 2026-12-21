@@ -1641,3 +1641,38 @@ fn waited_model_import_replies_with_the_saved_model_or_the_refusal() {
     assert!(refused["error"].as_str().is_some_and(|error| error.contains("already")), "{refused}");
     assert!(refused.get("result").is_none());
 }
+
+/// The only waiter of an import disconnects and the window stays hidden: the request is answered
+/// `no_reply` (outcome unknown), not `cancelled`, and the import still finishes on the unpainted
+/// passes a hidden window gets, saving the model and clearing `publication.busy` so later library
+/// commands are admitted (review of #1819).
+#[test]
+fn disconnected_waited_import_finishes_on_a_hidden_window() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_import_model",
+        "params":{"source":"workshop-source","path":step,"metadata":box_metadata(),"wait":true}}});
+    let (reply, disconnect) = app.begin_test_live_request(&ctx, body);
+    assert!(app.library_editors.publisher.busy(), "the import started");
+    disconnect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut answer = None;
+    while app.library_editors.publisher.busy() || answer.is_none() {
+        assert!(Instant::now() < deadline, "the import never finished on unpainted passes: {answer:?}");
+        // Only the logic pass runs: no painted frame polls the publication.
+        let now = app.autosave.now();
+        app.native_project_tick(&ctx, now);
+        if let Ok(reply) = reply.try_recv() {
+            answer = Some(reply);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let answer = answer.unwrap();
+    assert_eq!(answer["code"], "no_reply", "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("may still save the model"), "{answer}");
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(temp.path().join("workshop/models/box-body-r1.json").is_file());
+    assert!(!app.library_editors.publisher.busy());
+}

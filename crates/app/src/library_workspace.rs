@@ -859,6 +859,32 @@ impl PcbApp {
         }
     }
 
+    /// Refuse a folder action while another library folder operation runs, and an action on an
+    /// existing source that is built in or unknown. Other actions pass unchecked.
+    fn check_source_target(&self, action: &Action, source: Option<&str>) -> Result<(), String> {
+        if !matches!(action, Action::Add | Action::AddConnection | Action::Refresh | Action::Relocate | Action::Remove | Action::Delete) {
+            return Ok(());
+        }
+        if self.library_mutation_busy() || self.library_sources.installing() {
+            return Err("A library folder operation is running".into());
+        }
+        if matches!(action, Action::Add | Action::AddConnection) {
+            return Ok(());
+        }
+        let id = source.ok_or("Choose a library first")?;
+        let loaded = self.session.libraries().inspect();
+        if loaded.as_array().into_iter().flatten().any(|s| s["source"] == id && s["builtin"] == true) {
+            return Err("Built-in libraries are read-only".into());
+        }
+        if !self.library_sources.registered.iter().any(|r| r.source == id)
+            && !self.library_sources.statuses.contains_key(id)
+            && !loaded.as_array().into_iter().flatten().any(|s| s["source"] == id)
+        {
+            return Err("Unknown library source".into());
+        }
+        Ok(())
+    }
+
     /// Execute a source action after the presentation pass, with availability checked again.
     /// `path` names the folder for Add and Relocate instead of opening the picker.
     fn library_source_action(
@@ -869,24 +895,7 @@ impl PcbApp {
         path: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
         use crate::editor_windows::ViewAction;
-        if matches!(action, Action::Add | Action::AddConnection | Action::Refresh | Action::Relocate | Action::Remove | Action::Delete) {
-            if self.library_mutation_busy() || self.library_sources.installing() {
-                return Err("A library folder operation is running".into());
-            }
-            if !matches!(action, Action::Add | Action::AddConnection) {
-                let id = source.as_deref().ok_or("Choose a library first")?;
-                let loaded = self.session.libraries().inspect();
-                if loaded.as_array().into_iter().flatten().any(|s| s["source"] == id && s["builtin"] == true) {
-                    return Err("Built-in libraries are read-only".into());
-                }
-                if !self.library_sources.registered.iter().any(|r| r.source == id)
-                    && !self.library_sources.statuses.contains_key(id)
-                    && !loaded.as_array().into_iter().flatten().any(|s| s["source"] == id)
-                {
-                    return Err("Unknown library source".into());
-                }
-            }
-        }
+        self.check_source_target(&action, source.as_deref())?;
         self.repaint_editors(ctx);
         match action {
             Action::NewLibrary => {
@@ -1019,10 +1028,18 @@ impl PcbApp {
             return Err("wait applies only to refresh".into());
         }
         let id = source.ok_or("Choose a library first")?;
-        if !self.library_sources.registered.iter().any(|r| r.source == id && !r.path.is_empty()) {
+        if !self.has_registered_folder(id) {
             return Err(format!("wait needs a library folder registered on this desktop; `{id}` has none, so refresh would ask for a folder"));
         }
         Ok(())
+    }
+
+    /// Whether `source` has a library folder registered on this desktop, so a refresh rereads
+    /// it on a worker. A source without one (for example loaded through `library.load_source`)
+    /// would make a refresh open the folder picker instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_registered_folder(&self, source: &str) -> bool {
+        self.library_sources.registered.iter().any(|r| r.source == source && !r.path.is_empty())
     }
 
     /// Live source management invokes the same host operations and confirmations as the ribbon.
@@ -1036,6 +1053,15 @@ impl PcbApp {
                 (Some("refresh"), Some(source)) => {
                     if ["path", "name", "library_id", "license"].iter().any(|field| params.get(*field).is_some()) {
                         return Err("refresh takes only source; path, name, library_id and license apply to new, add and relocate".into());
+                    }
+                    // A busy, built-in or unknown source gets its own refusal first. Then, as
+                    // without a pane nobody can answer a folder picker, the folder must be
+                    // registered whether or not the request waits.
+                    self.check_source_target(&Action::Refresh, Some(source))?;
+                    if !self.has_registered_folder(source) {
+                        return Err(format!(
+                            "refresh without a view needs a library folder registered on this desktop; `{source}` has none, so refresh would ask for a folder"
+                        ));
                     }
                     self.check_waited_refresh(&Action::Refresh, Some(source), params)?;
                     self.library_source_action(ctx, Action::Refresh, Some(source.to_owned()), None)
