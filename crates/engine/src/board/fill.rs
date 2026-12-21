@@ -1104,9 +1104,9 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         // the authored rule, independently of the polygon used to construct the pour.
         let authored_rules = view.effective_rules().values;
         let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
-        let curved = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| d.closed && !d.arcs.is_empty());
-        let original = curved.then(|| view.outline_edges());
-        let inset = (!curved && rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
+        let may_be_curved = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| !d.arcs.is_empty());
+        let original = may_be_curved.then(|| view.outline_edges()).filter(super::drc::Outline::has_curved_contours);
+        let inset = (original.is_none() && rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| {
                 let (board, chord_error_nm) = board_with_error(view)?;
                 board.offset(-(rules.edge_clearance_nm + chord_error_nm)).map_err(|e| e.to_string())

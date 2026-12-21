@@ -87,14 +87,30 @@ fn crossing_chords_are_refined_within_the_remaining_budget() {
 }
 
 /// A contour that needs more points than remain in the budget is refused and spends nothing;
-/// otherwise its points are taken from the budget.
+/// otherwise its points are taken from the budget, and the refusal names the active tolerance.
 #[test]
 fn flattening_takes_points_from_the_budget_and_refuses_past_it() {
     let cut_out = circle(p(0, 0), 1_000_000);
     let mut budget = 10;
     let error = flatten(&cut_out, &mut budget, OUTLINE_CHORD_ERROR_NM).unwrap_err();
     assert!(error.contains(&MAX_OUTLINE_POINTS.to_string()), "{error}");
+    assert!(error.contains("within 1 µm"), "{error}");
     assert_eq!(budget, 10);
+
+    let submicron = flatten(&cut_out, &mut budget, 498).unwrap_err();
+    assert!(submicron.contains(&MAX_OUTLINE_POINTS.to_string()), "{submicron}");
+    assert!(submicron.contains("within 498 nm"), "{submicron}");
+    assert!(!submicron.contains("1 µm"), "{submicron}");
+    assert_eq!(budget, 10);
+
+    // Two 500 mm circles fit in 4,096 points at 1 µm (~3,144 points) but exceed the budget at
+    // the 498 nm tolerance used for sub-micron edge clearances (~4,460 points).
+    let huge = outline(vec![circle(p(0, 0), 500_000_000), circle(p(2_000_000_000, 0), 500_000_000)]);
+    let error = huge.flattened_material(0).err().expect("must exceed budget at 498 nm");
+    assert!(error.contains(&MAX_OUTLINE_POINTS.to_string()), "{error}");
+    assert!(error.contains("within 498 nm"), "{error}");
+    assert!(!error.contains("1 µm"), "{error}");
+
     let mut budget = MAX_OUTLINE_POINTS;
     let points = flatten(&cut_out, &mut budget, OUTLINE_CHORD_ERROR_NM).unwrap();
     // Each half of a 1 mm circle needs 36 chords to stay within 1 µm.

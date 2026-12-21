@@ -684,8 +684,8 @@ fn pours_export_around_the_board_cut_out_without_editing_the_board() {
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }
 
-/// Pours on a board with a circular cut-out export, with the cut-out and its edge clearance
-/// checked against the same flattened curve the fill keeps clear of.
+/// Pours on a board with a circular cut-out export cleanly, validating exported copper against
+/// the original outline curves while `-Outline.gbr` keeps native Gerber arcs.
 #[test]
 fn pours_export_around_a_circular_board_cut_out() {
     let mut s = notched_board();
@@ -696,6 +696,11 @@ fn pours_export_around_a_circular_board_cut_out() {
     s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
     add_pours(&mut s, Connection::Solid, true);
     let output = view(&s).fabrication().unwrap();
+    let profile = file(&output.files, "-Outline.gbr");
+    assert!(profile.contains("G75*"), "curved outline keeps circular mode:\n{profile}");
+    assert_eq!(profile.lines().filter(|line| matches!(*line, "G02*" | "G03*")).count(), 2, "{profile}");
+    let read_profile = read_gerber(&output.files, ("-Outline.gbr", "Profile,NP", "Positive"));
+    assert_eq!(read_profile.arcs.len(), 2);
     let frame = output.origin.frame();
     let probe = frame.to_output(center);
     for top in [true, false] {
@@ -704,6 +709,54 @@ fn pours_export_around_a_circular_board_cut_out() {
         assert!(!pours.is_empty());
         assert!(!pours.iter().any(|(contours, _)| inside(contours, [probe.x_nm as f64, probe.y_nm as f64])));
     }
+}
+
+/// Pour export validates copper against the exact original circular cut-out curve rather than a
+/// flattened approximation: copper 1 nm closer than the edge clearance or inside the cut-out is
+/// refused, while copper sitting exactly at the required clearance is accepted.
+#[test]
+fn pours_export_refuses_copper_violating_a_curved_cut_out_against_the_original_arc() {
+    let mut s = notched_board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let center = at(19_500_000, 29_500_000);
+    let radius = 2_500_000;
+    let points = [at(center.x_nm - radius, center.y_nm), at(center.x_nm + radius, center.y_nm)];
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    add_pours(&mut s, Connection::Solid, true);
+
+    use super::super::pours::Pours;
+    use pcbcraft_geometry::planar::Regions;
+
+    let v = view(&s);
+    let clearance = v.effective_rules().values.edge_clearance_nm;
+    let frame = v.placement_origin().map_or(crate::board::origin::Frame::BOARD_ZERO, |origin| origin.frame());
+    let base_fill = v.fill_for_check().unwrap();
+    let with_island = |region: Regions| {
+        let mut fill = (*base_fill).clone();
+        fill.zones.truncate(1);
+        fill.zones[0].islands.truncate(1);
+        fill.zones[0].islands[0].region = region;
+        crate::board::fill::CapturedZoneFill::Enabled(Some(Ok(std::sync::Arc::new(fill))))
+    };
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+
+    // 1 nm inside the required clearance from the exact circular cut-out arc must be refused.
+    let too_close_x = center.x_nm + radius + clearance - 1;
+    let too_close = rect(too_close_x, center.y_nm - 500_000, too_close_x + 1_000_000, center.y_nm + 500_000);
+    let error = Pours::new(v, with_island(too_close), frame, false, |_, _| "zone".into()).err().unwrap();
+    assert!(error.contains("cut-out") && error.contains("edge clearance"), "{error}");
+
+    // An island wholly inside the circular cut-out must also be refused.
+    let inside_hole = rect(center.x_nm - 500_000, center.y_nm - 500_000, center.x_nm + 500_000, center.y_nm + 500_000);
+    let error = Pours::new(v, with_island(inside_hole), frame, false, |_, _| "zone".into()).err().unwrap();
+    assert!(error.contains("cut-out"), "{error}");
+
+    // Exactly at the required edge clearance from the true circular arc is accepted (a chord
+    // approximation inflated by 1 µm would have falsely refused this island).
+    let exact_x = center.x_nm + radius + clearance;
+    let exact = rect(exact_x, center.y_nm - 500_000, exact_x + 1_000_000, center.y_nm + 500_000);
+    assert!(Pours::new(v, with_island(exact), frame, false, |_, _| "zone".into()).is_ok());
 }
 
 /// A cut-out inside two overlapping outlines remains void under the shared outline classifier.

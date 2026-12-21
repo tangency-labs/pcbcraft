@@ -33,6 +33,7 @@
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets, plot::Ink};
 use crate::{
     board::{
+        drc::Outline,
         fill::{CapturedZoneFill, Fill, ProblemKind},
         origin::Frame,
         view::BoardView,
@@ -304,7 +305,7 @@ impl Pours {
         name: impl Fn(Uuid, Uuid) -> String,
     ) -> Result<Self, String> {
         let Some(fill) = ready_fill(view, zone_fill)? else { return Ok(Self::default()) };
-        let cut_outs = cut_outs(view)?;
+        let outline_guard = OutlineGuard::new(view)?;
         let mut pours = Self::default();
         for zone in &fill.zones {
             let refuse = |refusal: PourRefusal| {
@@ -317,19 +318,7 @@ impl Pours {
                 )
             };
             for island in &zone.islands {
-                if !cut_outs.is_empty() {
-                    let at = |region: &Regions| board_point(middle(region));
-                    let inside = island
-                        .region
-                        .boolean(&cut_outs, Operation::Intersection)
-                        .map_err(|error| refuse(PourRefusal { reason: error.to_string(), at: at(&island.region) }))?;
-                    if !inside.is_empty() {
-                        return Err(refuse(PourRefusal {
-                            reason: "Its fill reaches a board cut-out or comes closer to it than the edge clearance.".into(),
-                            at: at(&inside),
-                        }));
-                    }
-                }
+                outline_guard.check(&island.region).map_err(&refuse)?;
                 let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(|mut refusal| {
                     let authored = view.zones().iter().find(|authored| authored.id == zone.id);
                     refusal.reason += authored.map_or("", |authored| min_width_advice(authored.options.min_width_nm));
@@ -375,16 +364,57 @@ pub(super) fn write_material(gerber: &mut Gerber, material: &Regions, function: 
     Ok(())
 }
 
-/// Grow the voids of the shared board material by the effective edge clearance. Curved cut-outs
-/// are flattened as for fill, up to its chord error from their true arcs, so they also grow by
-/// that error and still cover the clearance around the authored curve.
-fn cut_outs(view: BoardView<'_>) -> Result<Regions, String> {
-    let material = view.outline_edges().flattened_material(view.effective_rules().values.edge_clearance_nm)?;
-    if material.voids.is_empty() {
-        return Ok(material.voids);
+/// Export's board-outline and cut-out guard for poured islands. Straight-only outlines retain
+/// the existing grown-void intersection; outlines with any curved closed contour check each
+/// island directly against the original lines and circular arcs instead of flattened chords.
+enum OutlineGuard {
+    Straight(Regions),
+    Curved { outline: Outline, clearance_nm: i64 },
+}
+
+impl OutlineGuard {
+    fn new(view: BoardView<'_>) -> Result<Self, String> {
+        let outline = view.outline_edges();
+        let clearance_nm = view.effective_rules().values.edge_clearance_nm;
+        if outline.has_curved_contours() {
+            outline.check_cutouts()?;
+            return Ok(Self::Curved { outline, clearance_nm });
+        }
+        let (_, voids) = outline.closed_material()?;
+        let grown = if voids.is_empty() { voids } else { voids.offset(clearance_nm).map_err(|error| error.to_string())? };
+        Ok(Self::Straight(grown))
     }
-    let grow_nm = view.effective_rules().values.edge_clearance_nm + material.chord_error_nm;
-    material.voids.offset(grow_nm).map_err(|error| error.to_string())
+
+    fn check(&self, island: &Regions) -> Result<(), PourRefusal> {
+        let at = |region: &Regions| board_point(middle(region));
+        match self {
+            Self::Straight(cut_outs) => {
+                if cut_outs.is_empty() {
+                    return Ok(());
+                }
+                let inside = island
+                    .boolean(cut_outs, Operation::Intersection)
+                    .map_err(|error| PourRefusal { reason: error.to_string(), at: at(island) })?;
+                if !inside.is_empty() {
+                    return Err(PourRefusal {
+                        reason: "Its fill reaches a board cut-out or comes closer to it than the edge clearance.".into(),
+                        at: at(&inside),
+                    });
+                }
+                Ok(())
+            }
+            Self::Curved { outline, clearance_nm } => {
+                let clear = outline.clears_copper(island, *clearance_nm).map_err(|reason| PourRefusal { reason, at: at(island) })?;
+                if !clear {
+                    return Err(PourRefusal {
+                        reason: "Its fill reaches the Board Outline or a board cut-out, or comes closer to it than the edge clearance.".into(),
+                        at: at(island),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Round half up, so equal fractions round alike everywhere in the output frame.

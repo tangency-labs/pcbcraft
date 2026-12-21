@@ -46,12 +46,27 @@ pub(in crate::board) struct FlatMaterial {
 }
 
 impl Outline {
+    /// Whether any closed outline contour contains a circular-arc edge.
+    pub(in crate::board) fn has_curved_contours(&self) -> bool {
+        self.polygons.iter().any(|contour| contour.curved)
+    }
+
+    /// Return any footprint cut-out resolution failure recorded on the outline.
+    pub(in crate::board) fn check_cutouts(&self) -> Result<(), String> {
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
     /// Validate each connected piece against the original outline, never the pour polygon.
     /// Since no physical edge may cross the copper, one on-board witness per piece also
     /// excludes copper wholly outside the board or wholly inside a cut-out.
     pub(in crate::board) fn clears_copper(&self, copper: &Regions, clearance_nm: i64) -> Result<bool, String> {
         use crate::board::{arc::geometry::CONTACT_TOLERANCE_NM, geometry::radial_join};
         use pcbcraft_geometry::planar::Edge;
+
+        self.check_cutouts()?;
 
         let xy = |p: Point| [p.x_nm as f64, p.y_nm as f64];
         let required = clearance_nm as f64 - CONTACT_TOLERANCE_NM;
@@ -118,13 +133,11 @@ impl Outline {
     /// Refuses an outline whose footprint cut-outs do not fit it, an outline that needs more than
     /// [`MAX_OUTLINE_POINTS`] flattened points, and contours the planar kernel cannot build.
     pub(in crate::board) fn flattened_material(&self, clearance_nm: i64) -> Result<FlatMaterial, String> {
-        if self.polygons.iter().all(|contour| !contour.curved) {
+        if !self.has_curved_contours() {
             let (board, voids) = self.closed_material()?;
             return Ok(FlatMaterial { board, voids, chord_error_nm: 0 });
         }
-        if let Some((_, _, error)) = &self.cutout_error {
-            return Err(error.clone());
-        }
+        self.check_cutouts()?;
         // Spend the point budget before building anything, so a refusal costs no kernel work.
         let mut budget = MAX_OUTLINE_POINTS;
         // Below the default tolerance use half the budget for chords and half to remove
@@ -262,7 +275,7 @@ fn flatten(contour: &OutlineContour, budget: &mut usize, tolerance: i64) -> Resu
             counts[index] = inside.len() + 1;
             spent += counts[index];
             if spent > *budget {
-                return Err(too_many_points());
+                return Err(too_many_points(tolerance));
             }
             for point in inside.into_iter().chain([end]) {
                 if start != point {
@@ -318,8 +331,8 @@ fn refine_crossings(segments: &[(ContourEdge, usize)], contour: &OutlineContour,
 
 /// The chord ends strictly inside one arc's sweep, in sweep order, on the circle through the
 /// arc's start and rounded to whole nanometres. The chords are of equal angle and just narrow
-/// enough that, with the rounding, none lies farther than [`OUTLINE_CHORD_ERROR_NM`] from the
-/// arc; none spans more than [`MAX_CHORD_ANGLE`]. An arc spanning one chord has no interior end.
+/// enough that, with the rounding, none lies farther than `tolerance` from the arc; none spans
+/// more than [`MAX_CHORD_ANGLE`]. An arc spanning one chord has no interior end.
 ///
 /// # Errors
 /// Refuses an invalid arc or one that needs more than [`MAX_OUTLINE_POINTS`] chords.
@@ -334,7 +347,7 @@ fn arc_chords(arc: ArcEdge, tolerance: i64, minimum: usize) -> Result<Vec<Point>
     let widest = if sagitta < radius { (2. * (1. - sagitta / radius).acos()).min(MAX_CHORD_ANGLE) } else { MAX_CHORD_ANGLE };
     let chords = (sweep / widest).ceil();
     if chords.is_nan() || chords > MAX_OUTLINE_POINTS as f64 || minimum > MAX_OUTLINE_POINTS {
-        return Err(too_many_points());
+        return Err(too_many_points(tolerance));
     }
     let chords = (chords as usize).max(minimum);
     let step = sweep / chords as f64;
@@ -348,7 +361,7 @@ fn arc_chords(arc: ArcEdge, tolerance: i64, minimum: usize) -> Result<Vec<Point>
 }
 
 /// The refusal for a curved outline that needs more flattened points than the board allows.
-fn too_many_points() -> String {
-    let microns = OUTLINE_CHORD_ERROR_NM / 1_000;
-    format!("The curved Board Outline needs more than {MAX_OUTLINE_POINTS} points to keep its arcs within {microns} µm. Use fewer or shorter arcs.")
+fn too_many_points(tolerance: i64) -> String {
+    let limit = if tolerance % 1_000 == 0 { format!("{} µm", tolerance / 1_000) } else { format!("{tolerance} nm") };
+    format!("The curved Board Outline needs more than {MAX_OUTLINE_POINTS} points to keep its arcs within {limit}. Use fewer or shorter arcs.")
 }

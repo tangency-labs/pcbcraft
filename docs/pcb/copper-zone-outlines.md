@@ -129,10 +129,11 @@ A cut-out is a void of the board, and fill keeps the same clearance around it.
 Before a curved-board pour becomes available, each retained island is checked
 against the original lines and circular arcs, including the edges of cut-outs.
 Even at zero clearance the pour keeps 1 nm for the containment check. If the
-check fails, the fill is unavailable. DRC measures zone copper against those
-original edges too, not against the chords. The authored and manufacturing
-outlines keep their arcs. A curved outline needing more than 4096 chord points
-in total makes fill unavailable with that reason rather than a coarser pour.
+check fails, the fill is unavailable. DRC and fabrication export measure zone
+copper against those original edges too, not against the chords. The authored
+and manufacturing outlines keep their arcs. A curved outline needing more than
+4096 chord points in total makes fill unavailable with that reason rather than
+a coarser pour.
 Curved artwork on other layers does not affect fill.
 **Layout → Board → Remove pours** removes the actual derived copper while
 retaining zone outlines, so affected airwires
