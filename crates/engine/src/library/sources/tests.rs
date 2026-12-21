@@ -1600,11 +1600,12 @@ fn git_history_tracks_noted_revisions_through_refresh_restore_and_note_conflict(
     let mut initial = NativeSource::load(&noted_docs).unwrap();
     initial.set_git_origin(origin("a"));
     let noted_item = initial.items().iter().find(|item| item.key.kind == Kind::Symbol).unwrap();
+    let noted_source_digest = noted_item.source_digest_hex();
     assert_eq!(noted_item.digest(), plain_item.digest());
-    assert_ne!(noted_item.source_digest_hex(), noted_item.digest());
+    assert_ne!(noted_source_digest, noted_item.digest());
     let key = noted_item.key.clone();
     let cached_history = initial.extend_git_history(GitHistory::default()).unwrap().clone();
-    assert!(cached_history.items.iter().any(|(k, h)| k == &key && h == &noted_item.source_digest_hex()));
+    assert!(cached_history.items.iter().any(|(k, h)| k == &key && h == &noted_source_digest));
 
     let mut session = Session::default();
     session.install_library_source("team", Arc::new(initial)).unwrap();
