@@ -4,7 +4,10 @@
 //! Rectangles and closed polylines are decided exactly from their transformed corners, using
 //! integer orientation tests. A finding requires the interiors of two same-side courtyards to
 //! overlap, which includes containment; boundaries that only touch along an edge or at a vertex
-//! are allowed. Bounding boxes only select candidate pairs.
+//! are allowed. So is an overlap no deeper than the whole-nanometre rounding slack
+//! ([`ROUNDING_SLACK_NM`]): rotated corners are stored in whole nanometres, so two courtyards
+//! placed edge to edge at an angle can cross by a fraction of a nanometre. Bounding boxes only
+//! select candidate pairs.
 //!
 //! Circles and arcs (drawn as polygonized curves), open lines or polylines, text, and degenerate
 //! or self-intersecting polygons are unsupported. Their combined bounds keep the previous
@@ -18,6 +21,7 @@
 use super::{BoardView, CopperKeepouts, Findings, Kind, Restriction, Violation};
 use crate::{
     board::{
+        clearance::ROUNDING_SLACK_NM,
         definition::{FootprintDefinition, GraphicPurpose, HeightBand},
         view::FootprintView,
     },
@@ -27,6 +31,10 @@ use std::cmp::Ordering;
 
 /// `[min_x, min_y, max_x, max_y]` in board nanometers.
 type Bounds = [i64; 4];
+
+/// Scale applied to both outlines before one is shrunk to measure an overlap's depth, so
+/// rounding a shrunk corner to the scaled grid moves it at most 1/16 nm.
+const SHRINK_SCALE: i64 = 16;
 
 /// Message for an exact interior overlap; kept stable for existing clients.
 const OVERLAP: &str = "Footprint courtyards overlap";
@@ -201,7 +209,7 @@ impl Courtyard {
             .iter()
             .flat_map(|a| other.polygons.iter().map(move |b| (a, b)))
             .filter(|(a, b)| a.height.meets(b.height) && bounds_overlap(a.bounds, b.bounds))
-            .find_map(|(a, b)| a.overlap_witness(b).map(|at| (at, a.height, b.height, a.height_explicit || b.height_explicit)));
+            .find_map(|(a, b)| a.significant_overlap(b).map(|at| (at, a.height, b.height, a.height_explicit || b.height_explicit)));
         let (message, at, heights, explicit) = match exact {
             Some((at, a, b, explicit)) => (OVERLAP, at, (a, b), explicit),
             None => {
@@ -417,6 +425,77 @@ impl Polygon {
             }
         }
         None
+    }
+
+    /// A board point inside both interiors when they overlap by more than
+    /// [`ROUNDING_SLACK_NM`], or `None` when they are disjoint, only touch, or cross only by
+    /// the rounding of their corners to whole nanometres.
+    fn significant_overlap(&self, other: &Self) -> Option<Point> {
+        let at = self.overlap_witness(other)?;
+        self.overlaps_deeper_than(other, ROUNDING_SLACK_NM).then_some(at)
+    }
+
+    /// Whether two overlapping polygons still overlap when either is shrunk inward by
+    /// `depth_nm`. A thin sliver along a shared edge vanishes; containment, a crossing and a
+    /// narrow arm reaching into the other outline remain. A polygon too small or too detailed
+    /// to shrink cleanly is compared through the other one alone; when neither shrinks, or
+    /// the outlines are too far out to scale, the overlap counts, so the check never hides
+    /// one it cannot measure.
+    fn overlaps_deeper_than(&self, other: &Self, depth_nm: f64) -> bool {
+        let (Some(a), Some(b)) = (self.scaled(), other.scaled()) else { return true };
+        let depth = depth_nm * SHRINK_SCALE as f64;
+        match (a.shrunk(depth), b.shrunk(depth)) {
+            (None, None) => true,
+            (inner_a, inner_b) => {
+                inner_a.is_some_and(|inner| inner.overlap_witness(&b).is_some()) || inner_b.is_some_and(|inner| a.overlap_witness(&inner).is_some())
+            }
+        }
+    }
+
+    /// This outline with every coordinate multiplied by [`SHRINK_SCALE`], or `None` when a
+    /// coordinate would overflow.
+    fn scaled(&self) -> Option<Self> {
+        let points = self
+            .points
+            .iter()
+            .map(|point| Some(Point { x_nm: point.x_nm.checked_mul(SHRINK_SCALE)?, y_nm: point.y_nm.checked_mul(SHRINK_SCALE)? }))
+            .collect::<Option<Vec<_>>>()?;
+        Self::new(&points)
+    }
+
+    /// This outline with every edge moved `depth` inward and each corner at the meeting of its
+    /// moved edges, rounded to whole units. `None` when an edge would turn round or vanish, the
+    /// outline would fold over itself or lose its area: the outline is thinner than twice
+    /// `depth` somewhere, or a corner is too sharp to move cleanly.
+    fn shrunk(&self, depth: f64) -> Option<Self> {
+        let n = self.points.len();
+        // Unit normal pointing into the interior, which lies left of each edge.
+        let inward = |(a, b): (Point, Point)| {
+            let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+            let length = dx.hypot(dy);
+            (-dy / length, dx / length)
+        };
+        let mut points = Vec::with_capacity(n);
+        for i in 0..n {
+            let (before, after) = (inward(self.edge((i + n - 1) % n)), inward(self.edge(i)));
+            let meet = 1. + before.0 * after.0 + before.1 * after.1;
+            if meet <= f64::EPSILON {
+                return None;
+            }
+            let v = self.points[i];
+            let scale = depth / meet;
+            points.push(Point {
+                x_nm: (v.x_nm as f64 + (before.0 + after.0) * scale).round() as i64,
+                y_nm: (v.y_nm as f64 + (before.1 + after.1) * scale).round() as i64,
+            });
+        }
+        let keeps_direction =
+            (0..n).all(|i| vdot(direction(self.points[i], self.points[(i + 1) % n]), direction(points[i], points[(i + 1) % n])) > 0);
+        let area: i128 = (0..n).map(|i| det(points[i], points[(i + 1) % n])).sum();
+        if !keeps_direction || area <= 0 {
+            return None;
+        }
+        Self::new(&points)
     }
 }
 

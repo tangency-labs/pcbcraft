@@ -35,6 +35,19 @@ so they can be inspected and checked even when they violate a saved limit.
 Changed copper carrying dimensional classes must satisfy its effective hard
 width/via limits. Obstacle clearance enforcement while routing remains separate work.
 
+## Rounding slack
+
+Board coordinates are whole nanometres, so a rotated pad's corners, an arc's
+centre or a track's end each round by up to about 0.7 nm. Two objects designed
+exactly at a spacing rule can therefore measure a nanometre or two closer at
+some rotations. The design check allows 2 nm for this: a copper clearance,
+board edge clearance, hole to hole or hole to copper gap within 2 nm of its rule
+passes, and so do two courtyards that overlap by at most 2 nm. A finding still
+reports the measured gap. Contact and crossing are not covered by the slack:
+touching copper, copper crossing the Board Outline and touching holes are
+reported as before. Interactive routing keeps the exact copper rule, so it
+never accepts spacing that the check would report.
+
 ## Drill spacing
 
 The two optional drill-spacing minimums are unset by default, and an unset rule is

@@ -66,6 +66,46 @@ fn rotated_and_concave_shapes_ignore_empty_bounding_box_space() {
     assert!(overlaps(&ell, &rect(2, 2, 8, 8)), "inside the corner block");
 }
 
+/// `points` rotated by `degrees` about the origin and rounded to whole nanometres, as a placed
+/// footprint's courtyard corners are.
+fn rotated(points: &[(f64, f64)], degrees: f64) -> Polygon {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    polygon(&points.iter().map(|&(x, y)| ((x * cos - y * sin).round() as i64, (x * sin + y * cos).round() as i64)).collect::<Vec<_>>())
+}
+
+/// Courtyards placed edge to edge stay clear at every rotation, although rounding their corners
+/// to whole nanometres makes the exact outlines cross by up to about 1.4 nm (#1909). The same
+/// pair overlapping by 10 nm is reported at every rotation, in either order.
+#[test]
+fn courtyards_edge_to_edge_stay_clear_at_every_rotation() {
+    let left = [(-1_000_000., -350_000.), (0., -350_000.), (0., 350_000.), (-1_000_000., 350_000.)];
+    // Offset along the shared edge, so no corner is shared and each rounds on its own.
+    let right = |x: f64| [(x, -250_000.), (x + 1_200_000., -250_000.), (x + 1_200_000., 450_000.), (x, 450_000.)];
+    let mut crossed_by_rounding = 0;
+    for degrees in 0..360 {
+        let angle = f64::from(degrees);
+        let (a, touching, overlapping) = (rotated(&left, angle), rotated(&right(0.), angle), rotated(&right(-10.), angle));
+        crossed_by_rounding += usize::from(a.overlap_witness(&touching).is_some());
+        assert!(a.significant_overlap(&touching).is_none() && touching.significant_overlap(&a).is_none(), "{degrees}°");
+        assert!(a.significant_overlap(&overlapping).is_some() && overlapping.significant_overlap(&a).is_some(), "{degrees}°: 10 nm overlap");
+    }
+    assert!(crossed_by_rounding > 0, "rounding never made the outlines cross; the sweep tests nothing");
+}
+
+/// The slack covers only rounding: unrotated outlines crossing by 3 nm overlap, by 2 nm do not,
+/// and containment, a crossing and a narrow arm reaching into the other outline still count.
+#[test]
+fn courtyard_overlap_beyond_the_rounding_slack_is_reported() {
+    let square = rect(0, 0, 1_000_000, 1_000_000);
+    assert!(square.significant_overlap(&rect(999_997, 0, 2_000_000, 1_000_000)).is_some(), "3 nm");
+    assert!(square.significant_overlap(&rect(999_998, 0, 2_000_000, 1_000_000)).is_none(), "2 nm");
+    assert!(square.significant_overlap(&rect(1_000_000, 0, 2_000_000, 1_000_000)).is_none(), "shared edge");
+    assert!(square.significant_overlap(&rect(400_000, 400_000, 600_000, 600_000)).is_some(), "containment");
+    assert!(square.significant_overlap(&rect(-100_000, 400_000, 1_100_000, 600_000)).is_some(), "crossing bar");
+    assert!(square.significant_overlap(&rect(500_000, 400_000, 2_000_000, 400_003)).is_some(), "3 nm wide arm");
+    assert!(rect(500_000, 400_000, 2_000_000, 400_003).significant_overlap(&square).is_some(), "3 nm wide arm, reversed");
+}
+
 /// Repeated points and straight-through vertices are normalized; unsupported shapes are refused.
 #[test]
 fn polygons_normalize_closing_points_and_refuse_degenerate_or_crossing_paths() {
@@ -350,7 +390,8 @@ fn candidate_filtering_agrees_with_exhaustive_element_pairs() {
             } else {
                 vec![(x, y), (x + next(5) - 2, y + 1 + next(3)), (x + 1 + next(3), y + next(5) - 2)]
             };
-            polygons.extend(Polygon::new(&points.into_iter().map(|(x, y)| p(x, y)).collect::<Vec<_>>()));
+            // Micrometre steps keep every overlap far deeper than the rounding slack.
+            polygons.extend(Polygon::new(&points.into_iter().map(|(x, y)| p(x * 1_000, y * 1_000)).collect::<Vec<_>>()));
         }
         let all = polygons.iter().map(|polygon| polygon.bounds).fold(None, |all, b| join(all, Some(b))).unwrap();
         Courtyard {
@@ -370,7 +411,7 @@ fn candidate_filtering_agrees_with_exhaustive_element_pairs() {
     let (mut reported, mut clear) = (0, 0);
     for case in 0..5_000 {
         let (a, b) = (footprint(2 * case), footprint(2 * case + 1));
-        let exhaustive = a.polygons.iter().any(|x| b.polygons.iter().any(|y| x.overlap_witness(y).is_some()));
+        let exhaustive = a.polygons.iter().any(|x| b.polygons.iter().any(|y| x.significant_overlap(y).is_some()));
         assert_eq!(a.overlap(&b).is_some(), exhaustive, "{a:?} {b:?}");
         if exhaustive { reported += 1 } else { clear += 1 }
     }

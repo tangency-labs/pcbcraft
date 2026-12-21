@@ -333,9 +333,11 @@ struct Cursor {
 /// so a query that returns a few thousand candidates costs a few dozen units.
 const CANDIDATES_PER_UNIT: usize = 64;
 
-/// A strict minimum: equality passes, while contact or overlap fails even at a zero limit.
+/// A minimum with rounding slack: equality and a gap within
+/// [`ROUNDING_SLACK_NM`](crate::board::clearance::ROUNDING_SLACK_NM) of the limit pass, while
+/// contact or overlap fails even at a zero limit.
 pub(in crate::board) fn violates(gap: f64, limit: i64) -> bool {
-    gap <= 0. || gap < limit as f64
+    gap <= 0. || crate::board::clearance::short_of_rule(gap, limit as f64)
 }
 
 /// Copper on the hole owner's physical island, or on its one resolved net, is the same net.

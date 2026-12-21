@@ -145,6 +145,10 @@ uses the diagonal projections of the sweep.
 
 Copper contact includes exact tangency (`gap <= 0`), independently of a strict
 clearance violation (`gap < clearance`). Equality with required clearance passes.
+The query and the tools that use it keep this strict comparison. The design
+check reports a positive gap only when it is more than 2 nm short of the rule,
+the [rounding slack](board-rules.md#rounding-slack) for whole-nanometre
+coordinates; contact the query rejects is always reported.
 Containment may return zero rather than penetration depth. Degenerate query
 segments represent round points; authored zero-length tracks remain rejected.
 Rotated pad cores retain their existing nearest-nanometer projection, while odd
