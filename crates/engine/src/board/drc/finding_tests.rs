@@ -502,38 +502,36 @@ fn jumper_reports_validate_active_waived_stale_and_reject_invalid_fields() {
     assert_eq!(stale_envelope["design_check"]["stale_waivers"][0]["status"], "nets_changed");
     assert_eq!(stale_envelope["design_check"]["stale_waivers"][0]["waiver"]["jumper_conflict"].as_array().unwrap().len(), 32);
 
+    let finding_cases: [(&str, fn(&mut Value)); 6] = [
+        ("rule_id", |row| {
+            row.as_object_mut().unwrap().remove("rule_id").unwrap();
+        }),
+        ("measure", |row| row["measure"] = json!({"value":0,"limit":0})),
+        ("rule_index", |row| row["rule_index"] = json!(0)),
+        ("empty_pads", |row| row["nets"][0]["pads"] = json!([])),
+        ("short_network", |row| row["nets"][0]["network"] = json!(vec![0u8; 31])),
+        ("bad_network_byte", |row| row["nets"][0]["network"][0] = json!(256)),
+    ];
     let active_path = format!("/design_check/violations/{jumper_idx}");
     for (envelope, path) in [
         (json!({"revision":0,"design_check":active}), active_path.as_str()),
         (json!({"revision":0,"design_check":waived}), "/design_check/waived/0/finding"),
     ] {
-        for case in ["rule_id", "measure", "rule_index", "empty_pads", "short_network", "bad_network_byte"] {
+        for (case, mutate) in finding_cases {
             let mut bad = envelope.clone();
-            let row = bad.pointer_mut(path).unwrap();
-            match case {
-                "rule_id" => {
-                    row.as_object_mut().unwrap().remove("rule_id").unwrap();
-                }
-                "measure" => row["measure"] = json!({"value":0,"limit":0}),
-                "rule_index" => row["rule_index"] = json!(0),
-                "empty_pads" => row["nets"][0]["pads"] = json!([]),
-                "short_network" => row["nets"][0]["network"] = json!(vec![0u8; 31]),
-                "bad_network_byte" => row["nets"][0]["network"][0] = json!(256),
-                _ => unreachable!(),
-            }
+            mutate(bad.pointer_mut(path).unwrap());
             assert!(draft2020_12::validate(schema(), &bad).is_err(), "accepted {case} at {path}");
         }
     }
 
-    for case in ["short_conflict", "bad_conflict_byte", "bad_status"] {
+    let stale_cases: [(&str, fn(&mut Value)); 3] = [
+        ("short_conflict", |entry| entry["waiver"]["jumper_conflict"] = json!(vec![0u8; 31])),
+        ("bad_conflict_byte", |entry| entry["waiver"]["jumper_conflict"][0] = json!(256)),
+        ("bad_status", |entry| entry["status"] = json!("unknown_status")),
+    ];
+    for (case, mutate) in stale_cases {
         let mut bad = stale_envelope.clone();
-        let entry = &mut bad["design_check"]["stale_waivers"][0];
-        match case {
-            "short_conflict" => entry["waiver"]["jumper_conflict"] = json!(vec![0u8; 31]),
-            "bad_conflict_byte" => entry["waiver"]["jumper_conflict"][0] = json!(256),
-            "bad_status" => entry["status"] = json!("unknown_status"),
-            _ => unreachable!(),
-        }
+        mutate(&mut bad["design_check"]["stale_waivers"][0]);
         assert!(draft2020_12::validate(schema(), &bad).is_err(), "accepted stale {case}");
     }
 }
