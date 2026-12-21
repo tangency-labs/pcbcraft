@@ -4,6 +4,7 @@ fn at(x: i64, y: i64) -> Point {
     Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 }
 }
 
+/// Build an asymmetric board and a six-copy recipe with one quarter turn.
 fn fixture() -> (Session, Value) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -27,6 +28,7 @@ fn add_via(s: &mut Session, point: Point) {
     s.apply(crate::ADD_VIA, &json!({"at":point,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
 }
 
+/// Compare placed geometry and drill counts before and after adding a via.
 #[test]
 fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
     let (mut s, config) = fixture();
@@ -66,6 +68,7 @@ fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
     }
 }
 
+/// Both inline and saved panel configurations must refuse assembly export.
 #[test]
 fn shared_configuration_cannot_silently_export_single_board_placement_for_a_panel() {
     let (mut s, config) = fixture();
@@ -173,6 +176,7 @@ fn rail_checks_use_the_written_tool_diameter_but_not_for_fiducials() {
     assert!(drill.contains("X2.000000Y-3.499500\n"), "{drill}");
 }
 
+/// Registration features belong to the panel; overlaps belong to individual pairs.
 #[test]
 fn registration_features_are_not_repeated_and_overlaps_are_pairwise() {
     let (s, mut config) = fixture();

@@ -896,6 +896,7 @@ fn recipe_choices(project: &Project, board: Option<BoardTarget>) -> Vec<(String,
     choices
 }
 
+/// Exclude bare-board panels even when their board and recipe ID match.
 fn find_recipe<'a>(project: &'a Project, board: BoardTarget, id: &str) -> Option<&'a Recipe> {
     project
         .output_recipes()

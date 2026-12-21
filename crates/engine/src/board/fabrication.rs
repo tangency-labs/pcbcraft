@@ -327,10 +327,12 @@ impl Gerber {
         Self { copies, apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false, record: None }
     }
 
+    /// Start a plot for the layout's placements, optionally recording shapes for review.
     fn for_layout(frame: Frame, layout: &super::panel::Layout, record: bool) -> Self {
         Self { copies: layout.copies.clone(), record: record.then(plot::Record::default), ..Self::new(frame) }
     }
 
+    /// Replace the active copy list with one identity placement for panel-level marks.
     fn rail_marks(&mut self, layout: &super::panel::Layout) {
         self.copies = vec![Default::default()];
         for &(at, diameter) in &layout.marks {
@@ -449,6 +451,7 @@ impl Gerber {
         Ok(())
     }
 
+    /// Stroke a single placed drawing, preserving the arcs between its vertices.
     fn stroke_curved_copy(&mut self, drawing: &Drawing, function: ApertureFunction, width: i64) -> Result<(), String> {
         let _ = writeln!(self.body, "{}D02*", xy(self.frame, drawing.points[0]));
         let mut arcs = drawing.arcs.iter().peekable();

@@ -255,6 +255,7 @@ fn distance(ui: &mut Ui, label: &str, nm: &mut i64) {
     }
 }
 
+/// Edit the draft in place, truncating rotations to the new grid size when it fits the copy limit.
 fn panel_form(ui: &mut Ui, panel: &mut Panel, scope: &str) {
     ui.horizontal_wrapped(|ui| {
         let rows = ui.label("Rows");
@@ -286,14 +287,20 @@ fn panel_form(ui: &mut Ui, panel: &mut Panel, scope: &str) {
             ui.horizontal(|ui| distance(ui, label, width));
         }
         ui.label("X right, Y down from panel top left, then diameter");
-        for (title, features) in [("Fiducials", &mut panel.fiducials), ("Tooling holes", &mut panel.tooling_holes)] {
+        for (title, kind, features) in [("Fiducials", "fiducial", &mut panel.fiducials), ("Tooling holes", "tooling_hole", &mut panel.tooling_holes)]
+        {
             ui.label(title);
+            let mut index = 0;
             features.retain_mut(|feature| {
+                let handle = format!("{scope}:{kind}:{index}:remove");
+                index += 1;
                 ui.horizontal_wrapped(|ui| {
                     for (label, value) in ["X", "Y", "Diameter"].into_iter().zip(feature) {
                         distance(ui, label, value);
                     }
-                    !controls::small_button(ui, "Remove").clicked()
+                    let remove = controls::small_button(ui, "Remove");
+                    pcbcraft_chrome::automation::publish(ui, &remove, handle);
+                    !remove.clicked()
                 })
                 .inner
             });

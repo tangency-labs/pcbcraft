@@ -48,6 +48,7 @@ pub(super) struct Placement {
 }
 
 impl Placement {
+    /// Rotate a displacement without translating it to the copy origin.
     pub fn vector(self, x: i64, y: i64) -> (i64, i64) {
         match self.rotation {
             90 => (-y, x),
@@ -57,6 +58,7 @@ impl Placement {
         }
     }
 
+    /// Place drawing vertices and arc centers together, preserving sweep direction.
     pub fn drawing(self, source: &super::drawing::Drawing) -> super::drawing::Drawing {
         let mut drawing = source.clone();
         for point in &mut drawing.points {
@@ -68,6 +70,7 @@ impl Placement {
         drawing
     }
 
+    /// Rotate a board point and translate it into panel coordinates.
     pub fn point(self, p: Point) -> Point {
         let (x, y) = self.vector(p.x_nm, p.y_nm);
         Point { x_nm: x + self.offset[0], y_nm: y + self.offset[1] }
@@ -112,6 +115,8 @@ pub struct PanelPreview {
 }
 
 impl PanelPreview {
+    /// Cache one board's profile until the revision changes; draft edits reuse the profile
+    /// but recompute findings. Start a fresh preview when switching boards.
     pub fn messages(&mut self, revision: u64, board: super::view::BoardView<'_>, panel: &Panel) -> &[String] {
         if self.revision != revision {
             *self = Self { revision, ..Self::default() };
@@ -134,6 +139,7 @@ impl Panel {
         Ok(self.layout(board)?.findings)
     }
 
+    /// Check copy count, quarter turns and dimensions independently of the board profile.
     pub(super) fn validate(&self) -> Result<(), String> {
         let count = usize::from(self.rows) * usize::from(self.columns);
         if !(1..=COPIES).contains(&count) || self.rotations.len() > count || self.rotations.iter().any(|r| !matches!(r, 0 | 90 | 180 | 270)) {
@@ -152,16 +158,19 @@ impl Panel {
         Ok(())
     }
 
+    /// Build the export layout with the complete set of findings.
     pub(super) fn layout(&self, board: super::view::BoardView<'_>) -> Result<Layout, String> {
         self.arrange(Self::profile(board)?, usize::MAX)
     }
 
+    /// Bound the closed profile drawings, including their arc extrema.
     fn profile(board: super::view::BoardView<'_>) -> Result<(Point, Point), String> {
         let mut profile = board.profile_drawings()?;
         profile.retain(|drawing| drawing.closed);
         super::view::BoardView::drawing_bounds(&profile).ok_or_else(|| "Panel generation needs a closed board profile.".into())
     }
 
+    /// Place rotated copies and registration features; limit retained diagnostics, not checks.
     fn arrange(&self, bounds: (Point, Point), limit: usize) -> Result<Layout, String> {
         self.validate()?;
         let (Point { x_nm: x, y_nm: y }, Point { x_nm: right, y_nm: bottom }) = bounds;

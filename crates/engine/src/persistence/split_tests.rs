@@ -662,6 +662,27 @@ fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
     }
 }
 
+/// A reader that predates panels can identify the newer envelope even when it cannot decode the recipe.
+#[test]
+fn panel_recipe_signals_a_newer_project_to_a_reader_up_to_85() {
+    use super::documents::{MATCHING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    apply(
+        &mut s,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":Uuid::from_u128(1),"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":1,"columns":2,"spacing_nm":1_000_000}
+        }}),
+    );
+    let saved = documents(&s);
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let refused = refuse_newer_format(ENTRY_POINT, entry["format"].as_str().unwrap(), MATCHING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/86", "pcbcraft-project/85"));
+}
+
 /// A project saved with custom placement columns writes `pcbcraft-project/83`, so a reader that
 /// stops at `pcbcraft-project/82` refuses it as saved by a newer PCBCraft before inspecting the
 /// unknown `placement_columns` recipe field.
@@ -751,7 +772,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::MATCHING_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::PANEL_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::JUMPER_WAIVER_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,

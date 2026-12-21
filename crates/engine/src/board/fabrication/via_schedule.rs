@@ -14,7 +14,7 @@ pub(super) const SUFFIX: &str = "-Via-Protection.csv";
 /// The first line of every schedule; rows follow in the same column order.
 pub(super) const HEADER: &str = "x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type";
 
-/// Write one row per via whose effective protection is stated, sorted by protection and then
+/// Write one row per protected via per copy, sorted by protection and then
 /// by board position and ID so repeated exports are identical. Returns `Ok(None)` when no via
 /// has a stated protection.
 ///

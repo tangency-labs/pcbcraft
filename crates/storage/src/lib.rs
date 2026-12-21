@@ -370,7 +370,13 @@ mod tests {
             )
             .unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
+        let entry: Value = serde_json::from_slice(&authored[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/86");
+        let error = save(&root, Some(&empty), &authored, &mut |stage| {
+            if stage == "journal" { Err("interrupted panel save".into()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        assert_eq!(error, "interrupted panel save");
         let reopened = open(&root.join(ENTRY_POINT)).unwrap();
         assert_eq!(reopened.output_recipes(), session.project().unwrap().output_recipes());
         assert_eq!(reopened.output_recipes()[0].content.panel.as_ref().unwrap().rotations, [0, 90]);

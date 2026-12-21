@@ -300,11 +300,12 @@ pub(super) fn parse(value: &Value) -> Result<Option<Content>, String> {
     }
     let mut content = serde_json::from_value::<Option<Keyed<Content>>>(value).map_err(|error| error.to_string())?.map(|Keyed(content)| content);
     if let Some(content) = &mut content {
-        content.validate()?;
-        // A command spelling out the standard CSV is a reset, not a new project format.
-        if content.placement_columns.as_deref().is_some_and(is_standard_layout) {
+        // Validate an explicit reset before treating it as omitted for panel compatibility.
+        if let Some(columns) = content.placement_columns.as_deref().filter(|columns| is_standard_layout(columns)) {
+            validate_placement_columns(columns)?;
             content.placement_columns = None;
         }
+        content.validate()?;
     }
     Ok(content)
 }

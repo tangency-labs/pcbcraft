@@ -1250,7 +1250,7 @@ fn nearest<'a>(loops: &[Vec<Segment>], candidates: impl Iterator<Item = &'a (usi
     best.map(|(_, l, hit)| (l, hit)).ok_or("A copper zone hole could not be joined to its boundary.")
 }
 
-/// Write one island as one region: a contour per region of the island, tagged as conductor
+/// Place the island's output-frame contours as one region per copy, tagged as conductor
 /// copper (§5.6.10). `G75` precedes the region when it has arcs, because only D01, D02 and G01–G03
 /// may appear inside one (§4.10.2); linear mode is restored before it ends.
 fn region(gerber: &mut Gerber, contours: &[Vec<Segment>], function: ApertureFunction) {
