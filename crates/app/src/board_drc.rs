@@ -2276,7 +2276,7 @@ mod tests {
         };
 
         let mut drc = Drc::default();
-        drc.draft.nets = vec!["missing".into()];
+        drc.draft.nets.insert("missing".into());
         drc.run(&session, target).unwrap();
         poll_done(&mut drc, &session);
         let ran = drc.result.as_mut().expect("expected current zero-match report");
@@ -2291,7 +2291,7 @@ mod tests {
         let expected_summary = Drc::report_summary(&ran.report);
         assert!(expected_summary.starts_with("Not passed · incomplete · 0 matches · "));
         let source = ran.source.clone();
-        let other_board = BoardTarget { board: Uuid::new_v4() };
+        let other_board = BoardTarget { board: Uuid::from_u128(target.board.as_u128().wrapping_add(1)), ..target };
 
         // 1. Settled collapsed state keeps verdict, incomplete indicator, matches and overall total.
         drc.collapsed = true;
