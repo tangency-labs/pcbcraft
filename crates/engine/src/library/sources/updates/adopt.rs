@@ -111,6 +111,12 @@ pub struct AdoptionPreparation {
 }
 
 impl AdoptionPreparation {
+    /// Whether the current suspension is inside validation of the replacement project's pins.
+    #[cfg(test)]
+    pub(super) fn checking_candidate_pins(&self) -> bool {
+        self.meter.candidate_inventory.load(Ordering::Relaxed)
+    }
+
     /// Poll with a work-unit budget, not a time limit. An indivisible operation such as an
     /// imported catalog rebuild can exceed the budget. Cancellation prevents publication.
     pub fn step(&mut self, budget: usize, cancel: &AtomicBool) -> Poll<Result<PreparedAdoption, CommandError>> {
@@ -539,10 +545,14 @@ async fn prepare_project(
     meter.charge(usize::MAX).await;
     let refused = crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, registered);
     let candidate = Arc::new(candidate);
+    #[cfg(test)]
+    meter.candidate_inventory.store(true, Ordering::Relaxed);
     Inventory::collect_cooperative(&candidate, meter).await?;
+    #[cfg(test)]
+    meter.candidate_inventory.store(false, Ordering::Relaxed);
     // Verify native save limits (MAX_DOCUMENTS, MAX_DOCUMENT_BYTES and MAX_DOCUMENTS_BYTES)
     // incrementally so Preview and Apply agree and never publish an unsavable project.
-    let mut encoder = crate::persistence::DocumentsEncoder::new(candidate.clone());
+    let mut encoder = crate::persistence::DocumentsEncoder::validate_save(candidate.clone());
     loop {
         let (finished, delta_bytes) = encoder.step_metered()?;
         meter.charge(1 + delta_bytes / 64).await;

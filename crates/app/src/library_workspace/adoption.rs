@@ -140,7 +140,7 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
         review.start(app, ui.ctx(), PendingKind::Discover, Value::Null);
     }
     if let Some(review) = state.as_mut() {
-        review.show(ui, app);
+        egui::ScrollArea::vertical().id_salt("library-adoption-review").show(ui, |ui| review.show(ui, app));
     }
     if state.as_ref().is_some_and(Review::is_empty) {
         *state = None;

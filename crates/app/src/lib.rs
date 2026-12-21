@@ -4637,6 +4637,7 @@ impl PcbApp {
         self.poll_remote_check(ctx);
         self.poll_remote_copper(ctx);
         self.poll_remote_pair(ctx);
+        self.poll_remote_adoption(ctx);
         self.poll_remote_package_completion(ctx);
         self.poll_remote_netlist_comparison(ctx);
         self.poll_remote_screenshots(ctx);
