@@ -8,9 +8,11 @@ use crate::{PartInstance, Project, library::parts::CapacitorPolarity, no_connect
 use serde::Serialize;
 use uuid::Uuid;
 
+/// Stable ERC rule identifier for reversed polarized capacitors.
 pub const RULE_ID: &str = "capacitor_polarity";
 const MAX_LISTED: usize = 256;
 
+/// Connected terminal, net identity, and signed DC potential for one capacitor lead.
 #[derive(Clone, Debug, Serialize)]
 pub struct Terminal {
     pub terminal: String,
@@ -19,6 +21,7 @@ pub struct Terminal {
     pub volts: String,
 }
 
+/// One unwaived reversed polarized capacitor finding with navigable symbol appearances.
 #[derive(Clone, Debug, Serialize)]
 pub struct Finding {
     pub key: String,
@@ -32,6 +35,7 @@ pub struct Finding {
     pub appearances: Vec<Appearance>,
 }
 
+/// One declared polarized capacitor whose orientation could not be verified.
 #[derive(Clone, Debug, Serialize)]
 pub struct NotChecked {
     pub part: String,
@@ -41,6 +45,7 @@ pub struct NotChecked {
     pub appearances: Vec<Appearance>,
 }
 
+/// Per-project capacitor-polarity ERC results, totals, and bounded detail lists.
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub project: Uuid,
@@ -63,6 +68,12 @@ fn roles(part: &PartInstance) -> Option<Option<[&str; 2]>> {
     }
 }
 
+/// Evaluate declared polarized capacitors against signed DC potentials at their first shared
+/// reference (Earth or a common floating net). Parts with unknown roles, disconnected or ambiguous
+/// terminals, missing DC declarations, peak AC steps, circular references, or no shared reference
+/// are recorded in `not_checked` rather than passing. Reversed findings are screened through
+/// `screen` before counting, and both detail lists are capped at `MAX_LISTED` while totals count
+/// every item.
 pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
     let mut report =
         Report { project: project.id(), revision, total_findings: 0, findings: vec![], total_not_checked: 0, not_checked: vec![], truncated: false };

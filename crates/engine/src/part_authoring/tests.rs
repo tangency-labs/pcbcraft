@@ -30,6 +30,8 @@ fn fixture() -> (Catalog, Record, String) {
     let manifest = publishing::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     (catalog, record, manifest)
 }
+/// Verify custom capacitor polarity requires `pcbcraft-part/8`, validates terminal IDs against
+/// the symbol, previews cleanly, and reverts in one undo step.
 #[test]
 fn a_format_capacitor_polarity_is_explicit_validated_and_undoable() {
     use crate::library::parts::{CapacitorPolarity, POLARIZED_PART_FORMAT};

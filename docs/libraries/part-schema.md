@@ -105,7 +105,12 @@ polarized part whose roles need review. Do not add this field on the bundled
 `basic-components/capacitor-polarized` revision 1: it already defines both roles.
 Older records do not gain a mapping. Clearing the declaration restores the
 format appropriate for the remaining features. Re-enter roles after changing
-the symbol; don't transfer mappings between revisions.
+the symbol; don't transfer mappings between revisions. Older readers without
+format-8 support refuse a project that pins a `pcbcraft-part/8` record rather
+than silently dropping its polarity roles; projects that only use the bundled
+`basic-components/capacitor-polarized` revision 1 or parts without custom
+polarity declarations do not write format 8. Upgrade readers or keep a
+pre-adoption snapshot before pinning format-8 parts in shared projects.
 
 Use the generic part draft or pass the native record to
 `library.prepare_part_publication` to preview the published record and documents

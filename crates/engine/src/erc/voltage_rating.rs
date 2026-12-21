@@ -133,6 +133,11 @@ impl Chain {
         Self::trace(project, start, false)
     }
 
+    /// Follow voltage declarations from `start` until Earth, a missing declaration, or a cycle.
+    /// When `dc_only` is true, encountering a peak AC declaration stops the chain with
+    /// `Reason::VoltageUnknown` instead of extending the signed range. The returned `Chain` records
+    /// cumulative `(low, high)` quanta at each visited node, any early-stop reason, and whether a
+    /// cycle was detected.
     fn trace(project: &Project, start: Node, dc_only: bool) -> Self {
         let mut chain = Self { steps: vec![(start, 0, 0)], stopped: None, circular: false };
         // The nodes of `steps`, so that a long ladder of references is followed in linear time.

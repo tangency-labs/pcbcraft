@@ -148,6 +148,7 @@ pub enum RuleResult {
     PinConflictCheck(pin_conflict::Report),
     /// Parts over their voltage limit, and parts that could not be compared.
     VoltageRating(voltage_rating::Report),
+    /// Reversed polarized capacitors, and polarized parts that could not be checked.
     CapacitorPolarity(capacitor_polarity::Report),
 }
 

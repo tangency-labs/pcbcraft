@@ -5,6 +5,8 @@ fn run(s: &Session) -> erc::Report {
     erc::run(s.project().unwrap(), s.revision())
 }
 
+/// Verify a 25 V electrolytic with + on GND (0 V) and − on VCC (12 V) passes voltage rating,
+/// emits one polarity error, marks reports stale on Undo, and clears after swapping connections.
 #[test]
 fn reversed_electrolytic_and_swapped_connections() {
     let mut s = with_parts(&[("electrolytic", Some("25")), ("plain", Some("25"))]);
@@ -38,6 +40,8 @@ fn reversed_electrolytic_and_swapped_connections() {
     assert_eq!(run(&s).capacitor_polarity().unwrap().total_not_checked, 0);
 }
 
+/// Verify an over-rated electrolytic reports one voltage-rating error in either orientation and
+/// that polarity and voltage-rating waivers apply and undo independently.
 #[test]
 fn overvoltage_in_either_direction_and_independent_waivers() {
     for nets in [["GND", "VCC"], ["VCC", "GND"]] {
@@ -66,6 +70,8 @@ fn overvoltage_in_either_direction_and_independent_waivers() {
     }
 }
 
+/// Verify polarity requires signed DC declarations to a common reference and reports `not_checked`
+/// for missing DC, peak AC, and circular references.
 #[test]
 fn polarity_needs_a_signed_path_to_a_common_reference() {
     let mut s = with_parts(&[("electrolytic", None)]);
@@ -81,6 +87,8 @@ fn polarity_needs_a_signed_path_to_a_common_reference() {
     assert_eq!(check(&s).not_checked[0].reason, "circular voltage references");
 }
 
+/// Verify custom format-8 polarity roles and unknown declarations work without a voltage rating
+/// across equal, negative, and peak AC rails and round-trip byte-identically on save and reopen.
 #[test]
 fn a_format_polarized_part_reopens_with_custom_roles_without_a_rating() {
     let mut s = with_parts(&[("tantalum", None), ("ambiguous", None), ("plain", None)]);

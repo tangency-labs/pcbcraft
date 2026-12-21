@@ -312,6 +312,10 @@ const KEYWORDS_KEY: &str = "metadata/keywords";
 /// committed. The marker keeps the row identity stable instead of appending the link early.
 const LINK_READY_FIELD: &str = "ready";
 
+/// Render capacitor polarity controls for a generic part draft. Shows fixed roles for the bundled
+/// `basic-components/capacitor-polarized` r1 symbol, hides the section for non-two-terminal
+/// symbols unless a declaration is already present, and updates `part.capacitor_polarity` in place
+/// for two-terminal custom symbols so the enclosing draft session records one undoable edit.
 fn capacitor_polarity(ui: &mut egui::Ui, part: &mut PartDefinition, symbol: Option<&pcbcraft_engine::schematic::SymbolDefinition>) {
     use pcbcraft_engine::library::parts::CapacitorPolarity::{Terminals, Unknown};
     if symbol.is_some_and(|s| s.bundled_polarized_capacitor()) {

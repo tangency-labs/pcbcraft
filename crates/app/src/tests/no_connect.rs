@@ -1156,6 +1156,8 @@ fn erc_dialog_empty_state_says_no_problems_found() {
     h.get_by_label("Run again");
 }
 
+/// Verify the ERC dialog displays the reversed capacitor message, matches live MCP `erc.report`,
+/// and selects the affected symbol when Show is clicked.
 #[test]
 fn capacitor_polarity_dialog_and_live_report_navigate_to_the_part() {
     let mut app = PcbApp::default();

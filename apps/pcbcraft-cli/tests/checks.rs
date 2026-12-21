@@ -137,6 +137,8 @@ fn output_that_cannot_be_written_fails_the_run() {
     }
 }
 
+/// Verify `pcbcraft-cli check` exits 3 on a reversed polarized capacitor, prints both nets and
+/// voltages, and matches read-only headless MCP `erc.run` and `erc.report` JSON.
 #[test]
 fn reversed_capacitor_matches_read_only_headless_mcp() {
     use pcbcraft_mcp::{Backend, Headless};
