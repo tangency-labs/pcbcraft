@@ -250,10 +250,22 @@ fn present_field<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Optio
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", try_from = "String")]
 pub enum Mode {
     Monochrome,
     Colour,
+}
+
+impl TryFrom<String> for Mode {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "monochrome" => Ok(Self::Monochrome),
+            "colour" => Ok(Self::Colour),
+            _ => Err("print set mode must be monochrome or colour"),
+        }
+    }
 }
 
 /// Drawing annotation weight is a paper dimension, never a change to copper width.

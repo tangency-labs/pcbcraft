@@ -499,7 +499,11 @@ impl BoardView<'_> {
                 }
                 if let (Some(parts), Drawn::Assembly(side)) = (&parts, drawn) {
                     page.set_ink(BLACK);
-                    parts.draw(*side, &mut page, scale, |point| view.map(output(point))).map_err(pdf)?;
+                    let cross_ink = match spec.presentation.mode {
+                        Mode::Monochrome => BLACK,
+                        Mode::Colour => crate::board::assembly::drawing::CROSS_INK,
+                    };
+                    parts.draw(*side, &mut page, scale, cross_ink, |point| view.map(output(point))).map_err(pdf)?;
                 }
                 if let Drawn::Plot(surface) = drawn {
                     page.set_ink(if spec.presentation.mode == Mode::Colour { colour(layer, copper_faces) } else { BLACK });

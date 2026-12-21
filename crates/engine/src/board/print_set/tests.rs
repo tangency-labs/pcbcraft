@@ -649,6 +649,56 @@ fn bindings_require_objects_and_board_ids_cannot_be_nil() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
 
+#[test]
+fn presentation_modes_require_strings_in_commands_and_documents() {
+    let (mut s, layers) = fixture();
+    let mut content = two_pages(&s, &layers);
+    content["pages"][1]["presentation"]["mode"] = json!("monochrome");
+    assert!(valid_content(&content));
+    set(&mut s, ID, &content).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(json!(reopened.print_sets()[0].content), content);
+    for tagged in [json!({"colour":null}), json!({"monochrome":null})] {
+        let mut invalid = content.clone();
+        invalid["pages"][0]["presentation"]["mode"] = tagged;
+        assert!(!valid_content(&invalid));
+        assert!(set(&mut s, ID, &invalid).is_err());
+        let malformed = replace_entry(&saved, |entry| entry["print_sets"][0]["content"] = invalid);
+        assert!(decode_documents(&malformed).is_err());
+    }
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
+#[test]
+fn unfitted_part_cross_follows_page_mode() {
+    let (mut s, layers) = fixture();
+    let symbol = s.project().unwrap().symbols()[0].id();
+    apply(
+        &mut s,
+        crate::SET_SYMBOL_FIELDS,
+        json!({"symbol":symbol,"metadata":{"fields":{},"attributes":{
+        "do_not_populate":true,"exclude_from_bom":false,"exclude_from_board":false,
+        "exclude_from_simulation":false,"exclude_from_position_files":false}}}),
+    );
+    let fab = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(Side::Front)).unwrap();
+    let mut content = two_pages(&s, &layers);
+    content["pages"][0]["layers"] = json!([fab.id]);
+    for (mode, expected) in [("colour", [150; 3]), ("monochrome", [0; 3])] {
+        content["pages"][0]["presentation"]["mode"] = json!(mode);
+        set(&mut s, ID, &content).unwrap();
+        let (_, bytes) = export(&mut s, ID).unwrap();
+        let parts = objects(&bytes);
+        let paths = painted(&parts, kids(&parts)[0]);
+        let cross: Vec<_> = paths.iter().filter(|p| (p.width - 1.2).abs() < 0.00001 && p.points.len() == 2).collect();
+        assert_eq!(cross.len(), 2, "{paths:?}");
+        assert!(cross.iter().all(|p| p.ink == ink(expected)));
+        if mode == "monochrome" {
+            assert!(paths.iter().all(|p| p.ink == ink([0; 3])));
+        }
+    }
+}
+
 /// One change to a valid print set.
 type Edit = Box<dyn Fn(&mut Value)>;
 

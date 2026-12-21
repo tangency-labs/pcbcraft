@@ -61,7 +61,7 @@ const NOTE_WIDTH: f64 = 0.5;
 /// Line width of the cross over a part that is not fitted.
 const CROSS_WIDTH: f64 = 1.2;
 /// Grey of that cross, so that the reference printed over it can still be read.
-const CROSS_INK: [u8; 3] = [150; 3];
+pub(in crate::board) const CROSS_INK: [u8; 3] = [150; 3];
 /// Reference designators never print smaller than this, so a large board stays readable.
 const MIN_TEXT: f64 = 4.;
 
@@ -284,13 +284,13 @@ fn check_labels(project: &crate::Project) -> Result<(), CommandError> {
 }
 
 /// Shared assembly artwork: keep reference glyphs readable in either view.
-fn draw_parts(parts: &[Part], side: Side, page: &mut Page, scale: f64, map: impl Fn(Point) -> [f64; 2]) -> Result<(), PdfError> {
+fn draw_parts(parts: &[Part], side: Side, page: &mut Page, scale: f64, cross_ink: [u8; 3], map: impl Fn(Point) -> [f64; 2]) -> Result<(), PdfError> {
     for part in parts.iter().filter(|part| part.side == side) {
         for (points, closed) in &part.outlines {
             page.path(points.iter().copied().map(&map), PART_WIDTH, *closed, Fill::None);
         }
         if let Some(lines) = part.cross() {
-            page.set_ink(CROSS_INK);
+            page.set_ink(cross_ink);
             for line in lines {
                 page.path(line.map(&map), CROSS_WIDTH, false, Fill::None);
             }
@@ -331,8 +331,15 @@ impl PrintParts {
         Ok(())
     }
 
-    pub(in crate::board) fn draw(&self, side: Side, page: &mut Page, scale: f64, map: impl Fn(Point) -> [f64; 2]) -> Result<(), PdfError> {
-        draw_parts(&self.0, side, page, scale, map)
+    pub(in crate::board) fn draw(
+        &self,
+        side: Side,
+        page: &mut Page,
+        scale: f64,
+        cross_ink: [u8; 3],
+        map: impl Fn(Point) -> [f64; 2],
+    ) -> Result<(), PdfError> {
+        draw_parts(&self.0, side, page, scale, cross_ink, map)
     }
 }
 
@@ -444,7 +451,7 @@ impl BoardView<'_> {
             for (points, closed) in &notes {
                 page.path(points.iter().map(|&point| frame.map(point, mirrored)), NOTE_WIDTH, *closed, Fill::None);
             }
-            draw_parts(&parts, side, &mut page, frame.scale, |point| frame.map(point, mirrored)).map_err(pdf)?;
+            draw_parts(&parts, side, &mut page, frame.scale, CROSS_INK, |point| frame.map(point, mirrored)).map_err(pdf)?;
             document.add_page(page);
             sides.push(side);
             titles.push(title);
