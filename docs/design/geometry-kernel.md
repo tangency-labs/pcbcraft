@@ -380,8 +380,19 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
 - **Size.** A probe outside this workspace measured about 9.5 MB added to a
   native release binary for a full kernel round trip. For the browser, measure the separate
   `pcbcraft-step_bg.wasm` asset under the intended optimization settings.
-- **Distance and viewing.** Body distance and a 3D view are not implemented
-  here. The substrate tessellation supplies geometry only.
+- **Body distance.** `pcbcraft_geometry::distance::minimum` takes two already
+  placed bodies in board nanometres. `against_reference` pairs a board and
+  its component occurrences with one read-only reference. Pass missing or
+  unsupported entries explicitly, including partial STEP imports. Use the
+  accepted occurrence transform once, not the display camera transform.
+  Constructed cuboids under signed axis permutations and translation have
+  analytic separation, contact or penetration and a closest pair. Other
+  bodies (including STEP imports and drilled boards) return estimates only:
+  10 µm chord meshes, triangle features and solid-angle containment for closed,
+  oriented shells. Sheet or inconsistent shell inputs cannot establish solid
+  containment. Above two million triangle pairs per query the estimate is
+  refused. Run these synchronous queries off the UI thread. Neither a mesh
+  estimate nor an error certifies clearance. This adds no viewer or rule UI.
 
 ## Planar adapter for zone fill
 

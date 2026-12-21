@@ -1250,7 +1250,7 @@ impl ParamKind {
             Self::NetTarget => {
                 json!({"oneOf":[Self::Terminal.schema(),hierarchy_endpoint_schema("net_label"),hierarchy_endpoint_schema("label"),hierarchy_endpoint_schema("sheet_pin"),nets::anchor_schema()]})
             }
-            Self::CopperLayers => json!({"type":"integer", "minimum":1,"maximum":64}),
+            Self::CopperLayers => json!({"oneOf":[{"type":"integer","const":1},{"type":"integer","minimum":2,"maximum":64,"multipleOf":2}]}),
             Self::AutoHeal | Self::ConnectPins => json!({"type":"boolean","default":true}),
             Self::Disconnect | Self::KeepConnected | Self::KeepWires => json!({"type":"boolean","default":false}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
@@ -4887,7 +4887,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: INITIALIZE_BOARD_SETUP,
         title: "Initialize Board Setup",
-        summary: "Create stable layers and a rigid stackup. Existing placements require explicit binding resolution; thickness and materials remain unspecified. Undoable.",
+        summary: "Create stable layers and a rigid stackup, or install a supplied rigid or metal-base setup. Existing placements require explicit binding resolution; default rigid thickness and materials remain unspecified. Undoable.",
         params: &[
             BOARD,
             Param {

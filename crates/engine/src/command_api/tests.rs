@@ -1470,4 +1470,18 @@ fn disjoint_type_one_of_widening_is_compatible_only_when_old_arm_is_preserved_an
     let with_default = json!({"type": "integer", "minimum": 0, "maximum": 63, "default": 0});
     let default_changes = differences(wrap(with_default.clone()), wrap(json!({"oneOf": [with_default, array_arm]})));
     assert!(default_changes.iter().any(|change| change.starts_with("breaking:")), "default moved: {default_changes:?}");
+
+    let even_layers = json!({"type": "integer", "minimum": 2, "maximum": 64, "multipleOf": 2});
+    let const_one = json!({"type": "integer", "const": 1});
+    let widened = differences(wrap(even_layers.clone()), wrap(json!({"oneOf": [const_one, even_layers]})));
+    assert_eq!(widened.len(), 1, "{widened:?}");
+    assert!(widened[0].starts_with("compatible:"), "{widened:?}");
+    for (case, overlapping) in [
+        ("const at minimum", json!({"oneOf": [{"type": "integer", "const": 2}, even_layers]})),
+        ("const inside bounds", json!({"oneOf": [{"type": "integer", "const": 3}, even_layers]})),
+        ("const at maximum", json!({"oneOf": [{"type": "integer", "const": 64}, even_layers]})),
+    ] {
+        let changes = differences(wrap(even_layers.clone()), wrap(overlapping));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
 }

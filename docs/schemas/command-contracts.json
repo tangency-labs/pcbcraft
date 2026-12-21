@@ -16473,9 +16473,18 @@
             "type": "string"
           },
           "copper_layers": {
-            "maximum": 64,
-            "minimum": 1,
-            "type": "integer"
+            "oneOf": [
+              {
+                "const": 1,
+                "type": "integer"
+              },
+              {
+                "maximum": 64,
+                "minimum": 2,
+                "multipleOf": 2,
+                "type": "integer"
+              }
+            ]
           },
           "expected_revision": {
             "minimum": 0,
@@ -33112,7 +33121,8 @@
                   "mask_sliver",
                   "parallel_run",
                   "decoupling_distance",
-                  "rule_area"
+                  "rule_area",
+                  "jumper_nets"
                 ]
               },
               "measure": {

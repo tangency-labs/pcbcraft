@@ -411,7 +411,7 @@ inspection reports them under `board.setup.stackup`.
 
 ## Persistence and limits
 
-Single-copper metal-base stacks use `pcbcraft-board/100` regardless of other optional records.
+Single-copper metal-base stacks use `pcbcraft-board/101` regardless of other optional records.
 For rigid stacks, the following format rules apply.
 Saves use the [current board format](../formats/native-project-storage.md#current-board-records)
 for all supported stackups, including those with materials, copper roles,

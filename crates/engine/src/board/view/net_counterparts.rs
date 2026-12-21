@@ -54,6 +54,21 @@ impl BoardView<'_> {
         name.or_else(|| self.project.board_intent_memberships().names.remove(&index))
     }
 
+    /// Every name [`Self::net_membership_name`] can give a net of this board, sorted and without
+    /// repeats: the board's own net names, as an imported board keeps them whether or not a pad
+    /// is on the net, the accepted or current schematic net names, and via intent names.
+    pub fn net_membership_names(self) -> Vec<String> {
+        let mut names: BTreeSet<String> = self.project.board.local_nets.names().map(|(_, name)| name).collect();
+        if let Some(baseline) = &self.project.board.baseline {
+            names.extend((0..).map_while(|index| baseline.net_name(index)));
+        } else {
+            let graph = self.project.borrowed_electrical_connectivity();
+            names.extend((0..graph.nets.len()).map(|index| graph.net_name(index)));
+        }
+        names.extend(self.project.board_intent_memberships().names.into_values());
+        names.into_iter().collect()
+    }
+
     /// Named board-local and assigned memberships, including routes without pad contacts.
     /// Indices are meaningful only in this board snapshot.
     pub fn net_intent_names(self) -> BTreeMap<usize, String> {
@@ -165,4 +180,35 @@ fn terminals_where(project: &Project, graph: &Connectivity, include: impl Fn(u64
             pins.iter().filter_map(|pin| Some(TerminalKey { component: *symbols.get(&pin.symbol)?, terminal: pin.number().into() })).collect()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::board::local_nets::{LocalNets, Row};
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    use crate::schematic::Point;
+    use std::sync::Arc;
+
+    /// A board-local net that only a track carries, as an imported board keeps it, is among the
+    /// board's net names, next to the schematic's.
+    #[test]
+    fn board_net_names_include_nets_without_pads() {
+        let mut session = routed_fixture();
+        let layer = copper_layers(&session)[0];
+        let start = Point { x_nm: -40_000_000, y_nm: -40_000_000 };
+        route(&mut session, layer, &[start, Point { x_nm: -38_000_000, y_nm: -40_000_000 }]).unwrap();
+        let track = view(&session).tracks().iter().find(|track| track.start == start || track.end == start).unwrap().id;
+        let before = view(&session).net_membership_names();
+        let mut project = session.snapshot().unwrap().as_ref().clone();
+        {
+            let board = Arc::make_mut(&mut project.board);
+            let rows = vec![Row::Net { id: 1, name: "CLK 100 nm".into() }, Row::Copper { object: track, net: 1 }];
+            board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+        }
+        session.open_snapshot(Arc::new(project));
+        let names = view(&session).net_membership_names();
+        assert!(names.iter().any(|name| name == "CLK 100 nm"), "{names:?}");
+        assert!(before.iter().all(|name| names.contains(name)), "the schematic's names stay");
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]), "sorted without repeats");
+    }
 }

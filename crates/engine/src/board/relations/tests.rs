@@ -583,7 +583,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/101"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/102"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
         // The waiver format keeps reference dimensions, and is written ahead of format 96.
@@ -2070,9 +2070,28 @@ fn a_eco_compat_exact_base_command_contracts() {
             assert_eq!(thermal_dielectric["properties"]["kind"]["const"], "thermal_dielectric");
             assert_eq!(metal_base["properties"]["kind"]["const"], "metal_base");
             if name == crate::INITIALIZE_BOARD_SETUP {
-                let copper_layers = props["copper_layers"].as_object_mut().unwrap();
-                assert_eq!(copper_layers.insert("minimum".into(), json!(2)), Some(json!(1)));
-                assert!(copper_layers.insert("multipleOf".into(), json!(2)).is_none());
+                let copper_layers = &props["copper_layers"];
+                assert_eq!(
+                    *copper_layers,
+                    json!({"oneOf": [{"type": "integer", "const": 1}, {"type": "integer", "minimum": 2, "maximum": 64, "multipleOf": 2}]})
+                );
+                let allows = |n: i64| {
+                    copper_layers["oneOf"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|arm| {
+                            arm.get("const").and_then(Value::as_i64).is_none_or(|c| n == c)
+                                && arm.get("minimum").and_then(Value::as_i64).is_none_or(|m| n >= m)
+                                && arm.get("maximum").and_then(Value::as_i64).is_none_or(|m| n <= m)
+                                && arm.get("multipleOf").and_then(Value::as_i64).is_none_or(|m| n % m == 0)
+                        })
+                        .count()
+                        == 1
+                };
+                assert!(allows(1) && allows(2) && allows(4) && allows(64));
+                assert!(!allows(0) && !allows(3) && !allows(5) && !allows(63) && !allows(65));
+                props.insert("copper_layers".into(), copper_layers["oneOf"][1].clone());
             }
         }
         // Optional choices for pins that land on other pins or on another net (#967).
