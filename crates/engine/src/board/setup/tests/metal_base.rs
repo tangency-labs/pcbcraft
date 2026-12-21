@@ -442,6 +442,16 @@ fn metal_base_round_trips_pad_overrides_and_board_only_footprints_in_format_100(
     assert_eq!(reopened.board.footprints()[1].board_reference.as_deref(), Some("FID1"));
     assert_eq!(persistence::encode_documents(reopened).unwrap(), saved);
 
+    // After clearing the last override, format 100 must still carry the format-60 marker.
+    let mut cleared = persistence::decode_documents(&saved).unwrap();
+    let data = Arc::make_mut(&mut Arc::make_mut(&mut cleared).board);
+    data.footprints.pop();
+    data.footprints[0].pad_overrides.clear();
+    let cleared = persistence::encode_documents(cleared).unwrap();
+    let mut cleared = persistence::decode_documents(&cleared).unwrap().as_ref().clone();
+    Arc::make_mut(&mut cleared.board).setup = Some(combined.board_setup().unwrap().with_rigid().unwrap());
+    assert_eq!(cleared.board_write_format(), "pcbcraft-board/60");
+
     let mut back_board_only = combined.as_ref().clone();
     Arc::make_mut(&mut back_board_only.board).footprints[1].bottom = true;
     let invalid = persistence::encode_documents(Arc::new(back_board_only)).unwrap();

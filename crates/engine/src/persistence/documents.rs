@@ -6031,7 +6031,7 @@ impl BoardHeaderSteps {
 /// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
 /// a drawing arc, a via stitch group, a reference-only or slanted dimension, a solder mask rule,
 /// a matching-group path member, Keep layout, a code, a parallel run limit, a matching-group pair
-/// member or pair skew limit, readable text, a hatched zone, a waiver, a drill or slot limit, or a blind or buried via) takes
+/// member or pair skew limit, readable text, a hatched zone, a waiver, a drill or slot limit, a blind or buried via, or a metal base) takes
 /// precedence and there are no remaining pad overrides to recover it from.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
@@ -6050,7 +6050,8 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || board.zones.iter().any(|zone| zone.options.hatch.is_some())
             || !board.waivers.is_empty()
             || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
-            || board.vias.iter().any(|via| via.span.is_some()))
+            || board.vias.iter().any(|via| via.span.is_some())
+            || board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_metal_base))
         && !checks.placement_format.has_pad_overrides
     {
         bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
