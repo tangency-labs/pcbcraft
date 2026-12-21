@@ -423,6 +423,7 @@ fn coupling_is_geometry_only_and_bounded() {
     assert!(coupling["nearest_unknown_gap_nm"].is_null());
     assert!(coupling["nearest_conflicting_gap_nm"].is_null());
     assert_eq!(coupling["truncated"], false);
+    assert_eq!(coupling["zones_omitted"], false);
 
     // Narrow search radius below 150_000 nm excludes the neighbour cleanly.
     let tight_reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "search_nm": 100_000})).unwrap();
@@ -435,6 +436,40 @@ fn coupling_is_geometry_only_and_bounded() {
         let err = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "search_nm": bad})).unwrap_err();
         assert!(matches!(err, CommandError::InvalidParams(_)), "{bad}: {err:?}");
     }
+}
+
+/// A continuous route can exhaust the visit budget without a single foreign-net gap.
+#[test]
+fn coupling_charges_same_island_candidates() {
+    let mut f = four_layer_fixture();
+    let points: Vec<_> = (0..=257).map(|i| Point { x_nm: 50_000_000 + i * 500_000, y_nm: 50_000_000 + (i % 2) * 500_000 }).collect();
+    add_net_via(&mut f.session, f.board, &f.net_a, points[0]);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &points);
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let coupling = &reply["routed_impedance"]["groups"][0]["coupling"];
+    assert_eq!(coupling["truncated"], true);
+    assert!(coupling["nearest_gap_nm"].is_null());
+}
+
+/// A zone outline is not a measured copper edge, and a complete scan of tracks is not full coverage.
+#[test]
+fn coupling_discloses_omitted_same_layer_zone() {
+    let mut f = four_layer_fixture();
+    let start = Point { x_nm: 50_000_000, y_nm: 50_000_000 };
+    add_net_via(&mut f.session, f.board, &f.net_a, start);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[start, Point { x_nm: 60_000_000, y_nm: start.y_nm }]);
+    let points = [(52, 51), (58, 51), (58, 55), (52, 55)].map(|(x, y)| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000}));
+    let params = json!({
+        "board": f.board, "layer": f.l1, "target": f.net_b, "points": points,
+        "options": ZoneOptions::default(), "expected_revision": f.session.revision(),
+    });
+    f.session.apply(ADD_ZONE, &params).unwrap();
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let coupling = &reply["routed_impedance"]["groups"][0]["coupling"];
+    assert_eq!(coupling["zones_omitted"], true);
+    assert_eq!(coupling["truncated"], false);
+    assert!(coupling["nearest_gap_nm"].is_null());
+    assert!(coupling["note"].as_str().unwrap().contains("filled-zone copper"));
 }
 
 /// Unassigned (unknown-membership) and conflicting-net copper never pollute `nearest_gap_nm`
@@ -558,6 +593,7 @@ fn hatched_reference_plane_reports_unsupported() {
     assert_eq!(report["unsolved_groups"], 2);
     for group in report["groups"].as_array().unwrap() {
         assert_eq!(group["status"], "unsupported");
+        assert_eq!(group["coupling"]["zones_omitted"], false);
         assert!(group["result"].get("estimate").is_none());
         assert!(group["result"]["reasons"][0].as_str().unwrap().contains("hatched"));
     }

@@ -1050,10 +1050,6 @@ impl BoardGeometry {
         let _ = self.index.set(index.clone());
         self.index.get().cloned().unwrap_or(index)
     }
-    /// Candidate object indices whose bounds lie within `clearance` of `bounds` on any of `layers`.
-    pub(in crate::board) fn candidates_in(&self, bounds: [f64; 4], clearance: f64, layers: &[Uuid]) -> Vec<usize> {
-        self.index().candidates(bounds, clearance, layers)
-    }
     /// Resolve supported contours and the complete intended membership of every routed island.
     pub(crate) fn new(view: BoardView<'_>) -> Self {
         Self::from_linear_lands(view, || lands(view))

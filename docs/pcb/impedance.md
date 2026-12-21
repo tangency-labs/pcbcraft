@@ -193,13 +193,17 @@ headless MCP (`inspect: false`) and the live editor.
   labeled `field-solved` or `qualified`.
 - **Geometry-only neighbour proximity:** Each group's `coupling` object reports
   nearest edge-to-edge distances on the same layer within `search_nm` (default
-  1 mm, max 100 mm, bounded by an internal evaluation cap with `truncated: true`
-  if hit), separating copper with an identified single foreign net
+  1 mm, max 100 mm), separating copper with an identified single foreign net
   (`nearest_gap_nm`) from copper with unknown net membership
   (`nearest_unknown_gap_nm`) and conflicting-net islands
   (`nearest_conflicting_gap_nm`). It always sets `basis: "geometry_only"` and
   `coupled_impedance_calculated: false`; no coupled or crosstalk impedance is
-  computed.
+  computed. The scan shares 65,536 segment–object visits across groups, including
+  objects rejected by layer, distance or net. With `truncated: true`, the group
+  may have closer neighbours than those reported, or a gap may be missing.
+  Filled-zone copper is excluded. `zones_omitted: true` means the layer has a
+  zone and proximity coverage is incomplete even when `truncated` is false.
+  A null gap does not rule out nearby zone copper.
 - **Not checked:** Differential impedance, via/pad discontinuities, reference
   plane fill coverage and return-path continuity, dispersion/loss and coupled
   impedance remain explicitly listed in `not_checked`.

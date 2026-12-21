@@ -54,8 +54,8 @@ pub const DEFAULT_COUPLING_SEARCH_NM: i64 = 1_000_000;
 /// Maximum accepted search radius for geometry-only nearest-neighbour distance (100 mm).
 pub const MAX_COUPLING_SEARCH_NM: i64 = 100_000_000;
 
-/// Hard upper bound on exact contour-gap evaluations per request across all groups.
-const MAX_COUPLING_EVALUATIONS: usize = 65_536;
+/// Each visit includes at most one exact contour gap. Shared across all groups.
+const MAX_COUPLING_VISITS: usize = 65_536;
 
 /// Allowed top-level parameter names for `pcb.solve_routed_net`.
 const ALLOWED_PARAMS: [&str; 7] = ["board", "target", "mode", "selector", "cover", "profile", "search_nm"];
@@ -363,7 +363,7 @@ fn solve_group(
 /// non-same-net copper on the same layer within `search_nm`, keeping identified foreign-net
 /// copper (`intended_nets = [other_net]`) distinct from unknown-membership (`intended_nets = []`)
 /// and conflicting-net (`intended_nets.len() > 1`) copper while consuming from the shared
-/// per-request evaluation budget. Geometry only; no coupled impedance is computed.
+/// per-request object visit budget. Geometry only; no coupled impedance is computed.
 fn nearest_other_net_gap(
     geometry: &BoardGeometry,
     membership: usize,
@@ -378,17 +378,20 @@ fn nearest_other_net_gap(
     let mut truncated = false;
     let search_f64 = search_nm as f64;
     'group_items: for &item_idx in item_indices {
+        // Scan a bounded slice of the already resolved geometry. An indexed query would
+        // collect and sort all hits before we could charge even the first exclusion.
+        let count = geometry.items.len().min(*remaining_budget);
+        if count == 0 {
+            truncated = true;
+            break;
+        }
         let item = &geometry.items[item_idx];
         let bounds = item.contour.bounds();
-        let reach = [best_other, best_unknown, best_conflicting]
-            .into_iter()
-            .map(|best| best.map_or(search_f64, |gap| gap.min(search_f64)))
-            .fold(0.0_f64, f64::max);
-        for other_idx in geometry.candidates_in(bounds, reach, &[layer]) {
+        for (other_idx, other) in geometry.items[..count].iter().enumerate() {
+            *remaining_budget -= 1;
             if other_idx == item_idx {
                 continue;
             }
-            let other = &geometry.items[other_idx];
             if other.mechanical || !other.layers.contains(&layer) || other.island == item.island {
                 continue;
             }
@@ -406,11 +409,6 @@ fn nearest_other_net_gap(
             if bounds[0] > ob[2] + limit || ob[0] > bounds[2] + limit || bounds[1] > ob[3] + limit || ob[1] > bounds[3] + limit {
                 continue;
             }
-            if *remaining_budget == 0 {
-                truncated = true;
-                break 'group_items;
-            }
-            *remaining_budget -= 1;
             let gap = item.contour.gap(&other.contour).max(0.0);
             if gap <= search_f64 && target.is_none_or(|best| gap < best) {
                 *target = Some(gap);
@@ -418,6 +416,10 @@ fn nearest_other_net_gap(
                     break 'group_items;
                 }
             }
+        }
+        if count < geometry.items.len() {
+            truncated = true;
+            break;
         }
     }
     let round_nm = |gap: Option<f64>| gap.map(|value| value.round() as i64);
@@ -553,7 +555,8 @@ pub(crate) fn solve_routed_net(project: &Project, params: &Value) -> Result<Valu
         }
     }
 
-    let mut remaining_coupling_budget = MAX_COUPLING_EVALUATIONS;
+    let zone_layers: std::collections::BTreeSet<_> = view.zones().iter().flat_map(|zone| zone.layers.iter().copied()).collect();
+    let mut remaining_coupling_budget = MAX_COUPLING_VISITS;
     let mut group_rows = Vec::with_capacity(grouped.len());
     let mut not_solved = Vec::new();
     let mut solved_groups = 0_usize;
@@ -598,7 +601,8 @@ pub(crate) fn solve_routed_net(project: &Project, params: &Value) -> Result<Valu
                 "nearest_unknown_gap_nm": coupling.nearest_unknown_gap_nm,
                 "nearest_conflicting_gap_nm": coupling.nearest_conflicting_gap_nm,
                 "truncated": coupling.truncated,
-                "note": "Nearest copper edge distances on this layer within search_nm, separating identified other-net copper (nearest_gap_nm) from unknown-membership (nearest_unknown_gap_nm) and conflicting-net (nearest_conflicting_gap_nm) copper; geometry only, no coupled impedance is calculated."
+                "zones_omitted": zone_layers.contains(&group.layer),
+                "note": "Same-layer geometry only; no coupled impedance is calculated. Distances exclude filled-zone copper. When zones_omitted is true, coverage is incomplete even if truncated is false; a null gap does not rule out nearby zone copper."
             }
         }));
     }
@@ -637,6 +641,7 @@ pub(crate) fn solve_routed_net(project: &Project, params: &Value) -> Result<Valu
             "differential impedance",
             "via and pad discontinuities",
             "reference plane coverage and return-path continuity",
+            "same-layer proximity to filled-zone copper",
             "frequency-dependent dispersion and conductor/dielectric loss",
             "coupled crosstalk impedance (coupling is geometry only)"
         ]
