@@ -857,11 +857,12 @@ impl Session {
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
 /// Matching groups, reference intent, and design rules can also name registry nets, so omit them
 /// from the temporary empty-registry geometry check. The exact saved bytes of `design_rules` and
-/// schematic `matching_groups` (in `project.json`) and of `zones`, `pour_keepouts`,
-/// `matching_groups`, `reference_intent`, and `relations` plus any dependent format-header or
-/// `pad_override_format` compatibility-marker delta (in `board.json`) still count against their
-/// document limits and the folder total without validating them against the temporary empty
-/// registry.
+/// schematic `matching_groups` (in `project.json`), of the retained `net_registry` (in the
+/// instances document for board projects or in `project.json` for schematic-only projects), and
+/// of `zones`, `pour_keepouts`, `matching_groups`, `reference_intent`, and `relations` plus any
+/// dependent format-header or `pad_override_format` compatibility-marker delta (in `board.json`)
+/// still count against their destination document limits and the folder total without validating
+/// them against the temporary empty registry.
 /// Like the writer, an expanded membership encoding that exceeds a limit with those bytes restarts
 /// with compact memberships, at most once in total.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
@@ -878,12 +879,14 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
     let entry_bytes = crate::persistence::omitted_entry_bytes(&project, &geometry).map_err(invalid)?;
+    let instances_bytes = crate::persistence::omitted_instances_bytes(&project, &geometry).map_err(invalid)?;
     let board_bytes = if project.board_target().is_some() {
         crate::persistence::omitted_board_bytes(&project.board, &geometry.board).map_err(invalid)?
     } else {
         0
     };
-    let documents = crate::persistence::encode_documents_with_omitted_bytes(Arc::new(geometry), entry_bytes, board_bytes).map_err(invalid)?;
+    let documents =
+        crate::persistence::encode_documents_with_omitted_bytes(Arc::new(geometry), entry_bytes, instances_bytes, board_bytes).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)
 }

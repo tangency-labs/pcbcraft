@@ -3893,16 +3893,30 @@ fn writes_simulation_setup_flag(p: &Project, has_alternates: bool) -> bool {
         && !p.simulation_setups.is_empty()
 }
 
+/// Decimal digit count of a non-negative integer in JSON without allocating.
+fn decimal_len(value: u64) -> usize {
+    value.checked_ilog10().map_or(1, |digits| digits as usize + 1)
+}
+
 /// Exact bytes omitted from `project.json` when temporary empty-registry validation clears
-/// `design_rules` and (for schematic-only projects without a board) `board.matching_groups`:
-/// the serialized `design_rules` and schematic `matching_groups` fields plus any dependent
-/// `"comments": true`, `"simulation_setup": true`, or format-header length change. Encoding uses
-/// only stored record data and does not consult `net_registry`.
+/// `design_rules`, `net_registry`, and (for schematic-only projects without a board)
+/// `board.matching_groups`: the serialized `design_rules` and schematic `matching_groups` fields
+/// plus any dependent `"comments": true`, `"simulation_setup": true`, format-header length, or
+/// adopted `numeric_id_high_water` digit-count change. Encoding uses only stored record data and
+/// does not consult `net_registry`.
 pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Project) -> Result<usize, String> {
     let rule_bytes = if stripped_project.design_rules.is_empty() { design_rules_entry(&full_project.design_rules)?.len() } else { 0 };
+    let written_high_water = |project: &Project| {
+        if project.layout.is_none() || project.numeric_id_high_water.is_none() {
+            project.allocation_high_water()
+        } else {
+            project.numeric_id_high_water.unwrap_or(0)
+        }
+    };
+    let watermark_delta = decimal_len(written_high_water(full_project)).saturating_sub(decimal_len(written_high_water(stripped_project)));
     let groups = full_project.schematic_matching_groups();
     if groups.is_empty() || !stripped_project.schematic_matching_groups().is_empty() {
-        return Ok(rule_bytes);
+        return Ok(rule_bytes.saturating_add(watermark_delta));
     }
     let mut bytes = BoardByteCounter::default();
     write_records(&mut bytes, "matching_groups", groups)?;
@@ -3915,7 +3929,69 @@ pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Pro
         } else {
             0
         };
-    Ok(rule_bytes.saturating_add(bytes.0).saturating_add(format_delta).saturating_add(comments_delta).saturating_add(simulation_delta))
+    Ok(rule_bytes
+        .saturating_add(watermark_delta)
+        .saturating_add(bytes.0)
+        .saturating_add(format_delta)
+        .saturating_add(comments_delta)
+        .saturating_add(simulation_delta))
+}
+
+/// Shared instance-home framing tokens reused by [`DocumentsEncoder`] and [`omitted_instances_bytes`].
+const OCCURRENCES_LIST_END: &[u8] = b"  ],\n";
+const NET_REGISTRY_OPEN: &[u8] = b"  \"net_registry\": {\n    \"records\": [\n";
+const NET_REGISTRY_PAIRS_OPEN: &[u8] = b"    ],\n    \"pairs\": [\n";
+const NET_REGISTRY_BEFORE_MEMBERSHIPS: &[u8] = b"    ]\n  },\n";
+
+/// Closing bytes written at the end of an instances document (board project) or embedded
+/// `schematic_instances` block (schematic-only project).
+fn instance_document_tail(has_separate_document: bool, tail: InstanceTail) -> &'static [u8] {
+    match (has_separate_document, tail) {
+        (true, InstanceTail::Occurrences) => b"  ]\n}\n",
+        (false, InstanceTail::Occurrences) => b"    ]\n  }\n}\n",
+        (true, InstanceTail::Registry) => b"    ]\n  }\n}\n",
+        (false, InstanceTail::Registry) => b"    ]\n  }\n  }\n}\n",
+        (true, InstanceTail::Memberships) => b"  ]\n}\n",
+        (false, InstanceTail::Memberships) => b"  ]\n  }\n}\n",
+        (true, InstanceTail::CompactMemberships) => b"    ]\n  }\n}\n",
+        (false, InstanceTail::CompactMemberships) => b"    ]\n  }\n  }\n}\n",
+    }
+}
+
+/// Exact bytes omitted from the instances home (`instances.json` for board projects, or the
+/// embedded `schematic_instances` object in `project.json` for schematic-only projects) when
+/// temporary empty-registry validation clears `net_registry`: the serialized `records`, optional
+/// `pairs`, and exact framing/tail delta shared with [`DocumentsEncoder`]. Encoding uses only the
+/// retained registry's stored records and never validates them against the temporary geometry.
+pub(crate) fn omitted_instances_bytes(full_project: &Project, stripped_project: &Project) -> Result<usize, String> {
+    let registry = &full_project.net_registry;
+    if registry.records.is_empty() || !stripped_project.net_registry.records.is_empty() {
+        return Ok(0);
+    }
+    let mut bytes = BoardByteCounter::default();
+    bytes.write_all(NET_REGISTRY_OPEN).map_err(|error| error.to_string())?;
+    let mut first = true;
+    let mut record_encoding = crate::nets::RecordEncoding::default();
+    for net in registry.records.iter() {
+        start_record(&mut bytes, &mut first)?;
+        while !record_encoding.step(&mut bytes, net)? {}
+        bytes.write_all(RECORD_END).map_err(|error| error.to_string())?;
+    }
+    if registry.has_pairs() {
+        bytes.write_all(NET_REGISTRY_PAIRS_OPEN).map_err(|error| error.to_string())?;
+        let mut first_pair = true;
+        for pair in registry.pairs.iter() {
+            write_record(&mut bytes, &mut first_pair, pair)?;
+        }
+    }
+    let tail_delta = if !full_project.part_group_memberships.is_empty() {
+        NET_REGISTRY_BEFORE_MEMBERSHIPS.len()
+    } else {
+        let separate_document = full_project.board_target().is_some();
+        OCCURRENCES_LIST_END.len() + instance_document_tail(separate_document, InstanceTail::Registry).len()
+            - instance_document_tail(separate_document, InstanceTail::Occurrences).len()
+    };
+    Ok(bytes.0.saturating_add(tail_delta))
 }
 
 /// Exact byte length of the `reference_intent` field written into `board.json`; zero when empty.
@@ -3982,30 +4058,46 @@ pub(crate) fn omitted_board_bytes(full_board: &Board, stripped_board: &Board) ->
 }
 
 /// Apply the native writer's per-document and folder-total limits to `documents` plus bytes
-/// omitted from `project.json` (`omitted_entry`) and, when a board document is present, from
-/// `board.json` (`omitted_board`). Model assets count against their own total, as in
-/// [`check_documents`].
-pub(crate) fn check_omitted_document_bytes(documents: &Documents, omitted_entry: usize, omitted_board: Option<(&str, usize)>) -> Result<(), String> {
+/// omitted from `project.json` (`omitted_entry`), from the instances home (`omitted_instances`,
+/// which is `instances.json` for board projects or `project.json` for schematic-only projects),
+/// and, when a board document is present, from `board.json` (`omitted_board`). Model assets count
+/// against their own total, as in [`check_documents`].
+pub(crate) fn check_omitted_document_bytes(
+    documents: &Documents,
+    omitted_entry: usize,
+    omitted_instances: Option<(&str, usize)>,
+    omitted_board: Option<(&str, usize)>,
+) -> Result<(), String> {
+    let mut entry_extra = omitted_entry;
+    let mut extra_total = omitted_entry;
+    let mut check_extra = |target: Option<(&str, usize)>| -> Result<(), String> {
+        let Some((path, extra)) = target else { return Ok(()) };
+        if extra == 0 {
+            return Ok(());
+        }
+        if path == ENTRY_POINT {
+            entry_extra = entry_extra.saturating_add(extra);
+            extra_total = extra_total.saturating_add(extra);
+            return Ok(());
+        }
+        let Some(document) = documents.get(path) else {
+            return Ok(());
+        };
+        if document.len().saturating_add(extra) > MAX_DOCUMENT_BYTES {
+            return Err(format!("{path}: document exceeds its size limit"));
+        }
+        extra_total = extra_total.saturating_add(extra);
+        Ok(())
+    };
+    check_extra(omitted_instances)?;
+    check_extra(omitted_board)?;
     let entry = documents.get(ENTRY_POINT).map_or(0, Vec::len);
-    if entry.saturating_add(omitted_entry) > MAX_DOCUMENT_BYTES {
+    if entry.saturating_add(entry_extra) > MAX_DOCUMENT_BYTES {
         return Err(format!("{ENTRY_POINT}: document exceeds its size limit"));
     }
-    let board_extra = match omitted_board {
-        Some((path, extra)) if extra > 0 => {
-            if let Some(board) = documents.get(path) {
-                if board.len().saturating_add(extra) > MAX_DOCUMENT_BYTES {
-                    return Err(format!("{path}: document exceeds its size limit"));
-                }
-                extra
-            } else {
-                0
-            }
-        }
-        _ => 0,
-    };
     let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
     let total = documents.values().map(Vec::len).sum::<usize>() - models;
-    if total.saturating_add(omitted_entry).saturating_add(board_extra) > MAX_DOCUMENTS_BYTES {
+    if total.saturating_add(extra_total) > MAX_DOCUMENTS_BYTES {
         return Err("project exceeds the document count or total size limit".to_owned());
     }
     Ok(())
@@ -4016,15 +4108,20 @@ pub(crate) fn check_omitted_document_bytes(documents: &Documents, omitted_entry:
 /// writes there. Model assets count against their own total, as in [`check_documents`].
 #[cfg(test)]
 pub(crate) fn check_omitted_entry_bytes(documents: &Documents, omitted: usize) -> Result<(), String> {
-    check_omitted_document_bytes(documents, omitted, None)
+    check_omitted_document_bytes(documents, omitted, None, None)
 }
 
 /// Encode `project` as [`encode_documents`] does and apply [`check_omitted_document_bytes`] with
-/// `omitted_entry` bytes omitted from `project.json` and `omitted_board` bytes omitted from
-/// `board.json`. Like Save, the encoding restarts at most once with compact memberships; see
-/// [`DocumentsEncoder::finish_with_omitted_bytes`].
-pub(crate) fn encode_documents_with_omitted_bytes(project: Arc<Project>, omitted_entry: usize, omitted_board: usize) -> Result<Documents, String> {
-    DocumentsEncoder::new(project).finish_with_omitted_bytes(omitted_entry, omitted_board)
+/// `omitted_entry` bytes omitted from `project.json`, `omitted_instances` bytes omitted from the
+/// instances home, and `omitted_board` bytes omitted from `board.json`. Like Save, the encoding
+/// restarts at most once with compact memberships; see [`DocumentsEncoder::finish_with_omitted_bytes`].
+pub(crate) fn encode_documents_with_omitted_bytes(
+    project: Arc<Project>,
+    omitted_entry: usize,
+    omitted_instances: usize,
+    omitted_board: usize,
+) -> Result<Documents, String> {
+    DocumentsEncoder::new(project).finish_with_omitted_bytes(omitted_entry, omitted_instances, omitted_board)
 }
 
 /// Encode the folder's complete logical contents; filesystem publication is a separate operation.
@@ -4341,19 +4438,28 @@ impl DocumentsEncoder {
     }
 
     /// Finish the encoding and apply [`check_omitted_document_bytes`] with `omitted_entry` bytes
-    /// left out of `project.json` and `omitted_board` bytes left out of `board.json`. Resolve the
-    /// board path after [`Self::step`] finishes so legacy flat-board projects that adopt board
-    /// folders during encoding check the emitted board document path. When omitted bytes overflow
+    /// left out of `project.json`, `omitted_instances` bytes left out of the instances home
+    /// (`instances.json` for board projects or `project.json` for schematic-only projects), and
+    /// `omitted_board` bytes left out of `board.json`. Resolve both instances and board paths after
+    /// [`Self::step`] finishes so legacy flat-board projects that adopt board folders and sheet
+    /// occurrences during encoding check the emitted destination paths. When omitted bytes overflow
     /// a limit, an expanded membership encoding restarts with compact memberships, as Save does
     /// when they overflow its own encoding. The restart happens at most once in total: an encoding
     /// that is already compact, because the project prefers it or because the encoder restarted on
     /// its own, is refused without being encoded again.
-    pub(crate) fn finish_with_omitted_bytes(&mut self, omitted_entry: usize, omitted_board: usize) -> Result<Documents, String> {
+    pub(crate) fn finish_with_omitted_bytes(
+        &mut self,
+        omitted_entry: usize,
+        omitted_instances: usize,
+        omitted_board: usize,
+    ) -> Result<Documents, String> {
         loop {
             let Some(documents) = self.step(256)? else { continue };
+            let instances_path = self.project.instances_document_path();
+            let instances = (omitted_instances > 0).then(|| (instances_path.as_deref().unwrap_or(ENTRY_POINT), omitted_instances));
             let board_path = self.project.board_document_path();
             let board = board_path.as_deref().map(|path| (path, omitted_board));
-            match check_omitted_document_bytes(&documents, omitted_entry, board) {
+            match check_omitted_document_bytes(&documents, omitted_entry, instances, board) {
                 Err(_) if self.can_restart_compact() => self.restart_compact(),
                 result => return result.map(|()| documents),
             }
@@ -4363,7 +4469,7 @@ impl DocumentsEncoder {
     /// Finish the encoding with `omitted` bytes left out of `project.json` only.
     #[cfg(test)]
     pub(crate) fn finish_with_omitted_entry_bytes(&mut self, omitted: usize) -> Result<Documents, String> {
-        self.finish_with_omitted_bytes(omitted, 0)
+        self.finish_with_omitted_bytes(omitted, 0, 0)
     }
 
     /// Completed encoding units, including work in a discarded expanded encoding.
@@ -4919,12 +5025,13 @@ impl DocumentsEncoder {
                         self.cursor += 1;
                     } else {
                         if !self.project.net_registry.records.is_empty() {
-                            self.bytes.extend_from_slice(b"  ],\n  \"net_registry\": {\n    \"records\": [\n");
+                            self.bytes.extend_from_slice(OCCURRENCES_LIST_END);
+                            self.bytes.extend_from_slice(NET_REGISTRY_OPEN);
                             self.cursor = 0;
                             self.first = true;
                             self.phase = 16;
                         } else if !self.project.part_group_memberships.is_empty() {
-                            self.start_part_group_memberships(b"  ],\n")?;
+                            self.start_part_group_memberships(OCCURRENCES_LIST_END)?;
                         } else {
                             self.finish_instance_document(InstanceTail::Occurrences)?;
                         }
@@ -4941,7 +5048,7 @@ impl DocumentsEncoder {
                             self.cursor += 1;
                         }
                     } else if registry.has_pairs() {
-                        self.bytes.extend_from_slice(b"    ],\n    \"pairs\": [\n");
+                        self.bytes.extend_from_slice(NET_REGISTRY_PAIRS_OPEN);
                         self.cursor = 0;
                         self.first = true;
                         self.phase = 20;
@@ -5386,7 +5493,7 @@ impl DocumentsEncoder {
     /// Close the net registry after its last list and advance to memberships or the next document.
     fn finish_registry(&mut self) -> Result<(), String> {
         if !self.project.part_group_memberships.is_empty() {
-            self.start_part_group_memberships(b"    ]\n  },\n")
+            self.start_part_group_memberships(NET_REGISTRY_BEFORE_MEMBERSHIPS)
         } else {
             self.finish_instance_document(InstanceTail::Registry)
         }
@@ -5416,16 +5523,7 @@ impl DocumentsEncoder {
     /// batches before sheet encoding resumes.
     fn finish_instance_document(&mut self, tail: InstanceTail) -> Result<(), String> {
         let path = self.project.instances_document_path();
-        self.bytes.extend_from_slice(match (path.is_some(), tail) {
-            (true, InstanceTail::Occurrences) => b"  ]\n}\n",
-            (false, InstanceTail::Occurrences) => b"    ]\n  }\n}\n",
-            (true, InstanceTail::Registry) => b"    ]\n  }\n}\n",
-            (false, InstanceTail::Registry) => b"    ]\n  }\n  }\n}\n",
-            (true, InstanceTail::Memberships) => b"  ]\n}\n",
-            (false, InstanceTail::Memberships) => b"  ]\n  }\n}\n",
-            (true, InstanceTail::CompactMemberships) => b"    ]\n  }\n}\n",
-            (false, InstanceTail::CompactMemberships) => b"    ]\n  }\n  }\n}\n",
-        });
+        self.bytes.extend_from_slice(instance_document_tail(path.is_some(), tail));
         if self.bytes.len() > MAX_DOCUMENT_BYTES {
             self.size_limit_exceeded = true;
             return Err("Encoded instance document exceeds its size limit.".into());
@@ -7561,61 +7659,92 @@ mod tests {
         assert_eq!(override_omitted, entry_bytes);
         assert_eq!(override_with_docs[&board_path].len() - override_without_docs[&board_path].len(), override_omitted);
 
-        // Omitted board bytes count against board.json and folder total, not against project.json.
+        // Omitted instances and board bytes count against their own destination documents and
+        // folder total, not against project.json.
+        let instances_path = plain.instances_document_path().unwrap();
         let mut docs = Documents::new();
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES]);
+        docs.insert(instances_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 8]);
         docs.insert(board_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 10]);
-        assert!(check_omitted_document_bytes(&docs, 0, Some((&board_path, 10))).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 0, Some((&board_path, 11))).unwrap_err().contains(&board_path));
+        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 8)), Some((&board_path, 10))).is_ok());
+        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 9)), Some((&board_path, 10))).unwrap_err().contains(&instances_path));
+        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 8)), Some((&board_path, 11))).unwrap_err().contains(&board_path));
 
-        // Folder total counts both omitted project.json bytes and omitted board.json bytes.
+        // When instances are embedded in project.json (schematic-only), omitted instances bytes
+        // share project.json's per-document limit with omitted entry bytes.
+        docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES - 12]);
+        assert!(check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 7)), None).is_ok());
+        assert!(check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 8)), None).unwrap_err().contains(ENTRY_POINT));
+
+        // Folder total counts omitted project.json, instances.json, and board.json bytes.
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; 10]);
+        docs.insert(instances_path.clone(), vec![b' '; 15]);
         docs.insert(board_path.clone(), vec![b' '; 20]);
-        let mut rest = MAX_DOCUMENTS_BYTES - 30 - 15;
+        let mut rest = MAX_DOCUMENTS_BYTES - 45 - 22;
         while rest > 0 {
             let size = rest.min(MAX_DOCUMENT_BYTES);
             docs.insert(format!("sheets/{rest}.json"), vec![b' '; size]);
             rest -= size;
         }
-        assert!(check_omitted_document_bytes(&docs, 5, Some((&board_path, 10))).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 5, Some((&board_path, 11))).unwrap_err().contains("total size limit"));
+        assert!(check_omitted_document_bytes(&docs, 5, Some((&instances_path, 7)), Some((&board_path, 10))).is_ok());
+        assert!(
+            check_omitted_document_bytes(&docs, 5, Some((&instances_path, 8)), Some((&board_path, 10))).unwrap_err().contains("total size limit")
+        );
+        assert!(
+            check_omitted_document_bytes(&docs, 5, Some((&instances_path, 7)), Some((&board_path, 11))).unwrap_err().contains("total size limit")
+        );
 
-        // Encoder omitted-board check enforces exact headroom and validate_candidate retains intent
-        // without validating it against the temporary empty net registry.
+        // Encoder omitted-document checks enforce exact headroom on both instances and board
+        // documents, and validate_candidate retains intent without validating it against the
+        // temporary empty net registry.
+        let instances_headroom = MAX_DOCUMENT_BYTES - plain_docs[&instances_path].len();
+        assert!(super::encode_documents_with_omitted_bytes(plain.clone(), 0, instances_headroom, 0).is_ok());
+        assert!(super::encode_documents_with_omitted_bytes(plain.clone(), 0, instances_headroom + 1, 0).unwrap_err().contains(&instances_path));
         let board_headroom = MAX_DOCUMENT_BYTES - plain_board_len;
-        assert!(super::encode_documents_with_omitted_bytes(plain.clone(), 0, board_headroom).is_ok());
-        assert!(super::encode_documents_with_omitted_bytes(plain.clone(), 0, board_headroom + 1).unwrap_err().contains(&board_path));
+        assert!(super::encode_documents_with_omitted_bytes(plain.clone(), 0, 0, board_headroom).is_ok());
+        assert!(super::encode_documents_with_omitted_bytes(plain.clone(), 0, 0, board_headroom + 1).unwrap_err().contains(&board_path));
         let expected_intent = with_intent.board.reference_intent.clone();
         let validated = crate::clipboard::validate_candidate(with_intent).unwrap();
         assert_eq!(validated.board.reference_intent, expected_intent);
 
-        // Legacy flat-board snapshots adopt board folders during encoding; omitted board bytes
-        // must still be checked against the adopted board document path.
+        // Legacy flat-board snapshots adopt board folders during encoding; omitted instances and
+        // board bytes must still be checked against their adopted document paths.
         let mut flat = (*plain).clone();
         flat.layout = None;
         let flat = Arc::new(flat);
         assert_eq!(flat.board_document_path().as_deref(), Some("board.json"));
         let flat_docs = encode_documents(flat.clone()).unwrap();
+        let adopted_instances_path = project_instances_path(&flat_docs[ENTRY_POINT]).unwrap().unwrap();
         let adopted_board_path = project_board_path(&flat_docs[ENTRY_POINT]).unwrap().unwrap();
         assert_ne!(adopted_board_path, "board.json");
+        assert_ne!(adopted_instances_path, "instances.json");
+        let flat_instances_headroom = MAX_DOCUMENT_BYTES - flat_docs[&adopted_instances_path].len();
+        assert!(super::encode_documents_with_omitted_bytes(flat.clone(), 0, flat_instances_headroom, 0).is_ok());
+        assert!(
+            super::encode_documents_with_omitted_bytes(flat.clone(), 0, flat_instances_headroom + 1, 0)
+                .unwrap_err()
+                .contains(&adopted_instances_path)
+        );
         let flat_headroom = MAX_DOCUMENT_BYTES - flat_docs[&adopted_board_path].len();
-        assert!(super::encode_documents_with_omitted_bytes(flat.clone(), 0, flat_headroom).is_ok());
-        assert!(super::encode_documents_with_omitted_bytes(flat, 0, flat_headroom + 1).unwrap_err().contains(&adopted_board_path));
+        assert!(super::encode_documents_with_omitted_bytes(flat.clone(), 0, 0, flat_headroom).is_ok());
+        assert!(super::encode_documents_with_omitted_bytes(flat, 0, 0, flat_headroom + 1).unwrap_err().contains(&adopted_board_path));
     }
 
     /// Omitted-byte accounting in `clipboard::validate_candidate` matches `encode_documents` to
-    /// the byte for `zones` (including hatched and format-101 outline-tied zones), `pour_keepouts`,
+    /// the byte for `net_registry` (in `instances.json` for board projects and in `project.json`
+    /// for schematic-only projects, with or without differential pairs and part-group memberships),
+    /// `zones` (including hatched and format-101 outline-tied zones), `pour_keepouts`,
     /// `matching_groups` (on a board and on a schematic-only project), `relations`, and
-    /// `reference_intent`, and enforces the 48 MiB folder total at the exact boundary including
-    /// for a zone-only board that skips `needs_board_size_check`.
+    /// `reference_intent`, and enforces the 48 MiB folder total at the exact complete-encoding
+    /// boundary including for a registry-only or zone-only board that skips `needs_board_size_check`.
     #[test]
     fn omitted_board_and_entry_bytes_cover_zones_keepouts_groups_and_relations() {
         use super::{
             COMMENTS_FLAG_FIELD, MAX_DOCUMENTS_BYTES, PAD_OVERRIDE_FORMAT_MARKER, SIMULATION_SETUP_FLAG_FIELD, omitted_board_bytes,
-            omitted_entry_bytes,
+            omitted_entry_bytes, omitted_instances_bytes,
         };
         use crate::{
-            ADD_DRAWING, CommandError, INITIALIZE_BOARD_SETUP,
+            ADD_DRAWING, CommandError, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR,
             board::{
                 drc::waivers::Waiver,
                 matching_groups::CREATE as CREATE_GROUP,
@@ -7626,10 +7755,12 @@ mod tests {
                     commands::{ADD as ADD_RELATION, FEATURES as RELATION_FEATURES},
                 },
                 setup::LayerPurpose,
+                update::SourceCapture,
                 zones::{Hatch, Options, PourKeepout},
             },
             net_labels,
-            nets::AnchorKind,
+            nets::{AnchorKind, CREATE_PAIR, Lineage},
+            part_groups::{CREATE as CREATE_PART_GROUP, SET_GROUPS as SET_PART_GROUPS},
             persistence::assets,
             review_comments::ADD as ADD_COMMENT,
             sheet_text::{DEFAULT_HEIGHT_NM, Text as SheetText},
@@ -7662,6 +7793,18 @@ mod tests {
             counted
         }
 
+        fn assert_instances_delta_exact(full: &Project) -> usize {
+            let mut stripped = full.clone();
+            stripped.net_registry = Arc::default();
+            let full_docs = encode_documents(Arc::new(full.clone())).unwrap();
+            let stripped_docs = encode_documents(Arc::new(stripped.clone())).unwrap();
+            let home = project_instances_path(&full_docs[ENTRY_POINT]).unwrap().unwrap_or_else(|| ENTRY_POINT.to_owned());
+            let expected = full_docs[&home].len() - stripped_docs[&home].len();
+            let counted = omitted_instances_bytes(full, &stripped).unwrap();
+            assert_eq!(counted, expected, "instances home {home}");
+            counted
+        }
+
         fn add_named_net(session: &mut Session, name: &str, x_nm: i64) -> Uuid {
             session
                 .apply(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}))
@@ -7683,8 +7826,9 @@ mod tests {
             let geom_docs = encode_documents(Arc::new(geometry.clone())).unwrap();
             let geom_total: usize = geom_docs.values().map(Vec::len).sum();
             let entry = omitted_entry_bytes(project, &geometry).unwrap();
+            let instances = omitted_instances_bytes(project, &geometry).unwrap();
             let board = if project.board_target().is_some() { omitted_board_bytes(&project.board, &geometry.board).unwrap() } else { 0 };
-            (geom_total, entry + board)
+            (geom_total, entry + instances + board)
         }
 
         fn pad_folder_to(session: &Session, project: &Project, target_total: usize) -> Project {
@@ -7713,8 +7857,8 @@ mod tests {
                 }
             }
             padded.numeric_id_high_water = Some(padded.allocation_high_water().max(next_id));
-            let (base_geom_total, omitted_total) = geometry_and_omitted_total(&padded);
-            let base_total = base_geom_total + omitted_total;
+            let base_docs = encode_documents(Arc::new(padded.clone())).unwrap();
+            let base_total: usize = base_docs.values().map(Vec::len).sum();
             assert!(base_total < target_total, "base_total {base_total} >= target_total {target_total}");
             let mut remaining = target_total - base_total;
             let payloads = Arc::make_mut(&mut padded.asset_payloads);
@@ -7902,15 +8046,84 @@ mod tests {
             board.reference_intent = Arc::new(intent);
         }
         assert_board_delta_exact(&combined);
+        assert!(assert_instances_delta_exact(&tied_zone_only) > 0);
+        assert!(assert_instances_delta_exact(&combined) > 0);
 
-        // 3. End-to-end 48 MiB folder-total boundary in clipboard::validate_candidate for the
-        // zone-only format-101 board and for the combined 5-collection board.
-        for (label, base_session, candidate) in [("zone-only", &zone_only_session, &tied_zone_only), ("combined", &rel_session, &combined)] {
+        // Board instances document with differential pairs and part-group memberships (expanded
+        // and compact), plus a large net record (>8 lineage entries) exercising RecordEncoding's
+        // multi-phase path.
+        let mut board_inst_session = Session::default();
+        board_inst_session.open_snapshot(Arc::new(strip_like_clipboard(&tied_zone_only)));
+        board_inst_session
+            .execute(
+                CREATE_PAIR,
+                &json!({
+                    "pair": Uuid::from_u128(0x2201),
+                    "name": "Diff0",
+                    "positive": net0,
+                    "negative": net1,
+                    "expected_revision": board_inst_session.revision(),
+                }),
+            )
+            .unwrap();
+        let board_with_pair = (*board_inst_session.snapshot().unwrap()).clone();
+        assert!(board_with_pair.net_registry.has_pairs());
+        assert!(assert_instances_delta_exact(&board_with_pair) > assert_instances_delta_exact(&tied_zone_only));
+
+        board_inst_session
+            .apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 2_540_000, "expected_revision": board_inst_session.revision()}))
+            .unwrap();
+        board_inst_session
+            .execute(CREATE_PART_GROUP, &json!({"name": "Analog", "expected_revision": board_inst_session.revision()}))
+            .unwrap();
+        let board_group_id = board_inst_session.project().unwrap().part_groups().groups[0].id;
+        let board_member = board_inst_session.project().unwrap().part_instance_addresses().next().unwrap();
+        board_inst_session
+            .execute(
+                SET_PART_GROUPS,
+                &json!({"part_instance": board_member, "groups": [board_group_id], "expected_revision": board_inst_session.revision()}),
+            )
+            .unwrap();
+        let board_with_memberships = (*board_inst_session.snapshot().unwrap()).clone();
+        assert!(!board_with_memberships.part_group_memberships.is_empty());
+        assert!(assert_instances_delta_exact(&board_with_memberships) > 0);
+        let board_compact_memberships = Project { prefer_compact_part_groups: true, ..board_with_memberships.clone() };
+        assert_eq!(assert_instances_delta_exact(&board_compact_memberships), assert_instances_delta_exact(&board_with_memberships));
+
+        // Large net record (>8 lineage entries) in RecordEncoding's multi-phase encoder.
+        let mut board_large_lineage = board_with_pair.clone();
+        {
+            let registry = Arc::make_mut(&mut board_large_lineage.net_registry);
+            let anchor = registry.records[0].primary.clone();
+            Arc::make_mut(&mut registry.records)[0].lineage = (0..10usize)
+                .map(|index| Lineage {
+                    snapshot: SourceCapture { capture_id: Uuid::from_u128(0x3300 + index as u128), content_digest: "a".repeat(64) },
+                    net: None,
+                    anchor: anchor.clone(),
+                })
+                .collect();
+        }
+        assert!(assert_instances_delta_exact(&board_large_lineage) > assert_instances_delta_exact(&board_with_pair));
+
+        // 3. End-to-end 48 MiB folder-total boundary in clipboard::validate_candidate for a
+        // registry-only board (only net_registry omitted), the zone-only format-101 board, and the
+        // combined 5-collection board, padded from the complete saved encoding.
+        let registry_only = strip_like_clipboard(&tied_zone_only);
+        assert!(!registry_only.net_registry.records.is_empty());
+        for (label, base_session, candidate) in [
+            ("registry-only", &zone_only_session, &registry_only),
+            ("zone-only", &zone_only_session, &tied_zone_only),
+            ("combined", &rel_session, &combined),
+        ] {
             let fits = pad_folder_to(base_session, candidate, MAX_DOCUMENTS_BYTES);
+            let fits_full_docs = encode_documents(Arc::new(fits.clone())).unwrap();
+            let fits_full_total: usize = fits_full_docs.values().map(Vec::len).sum();
+            assert_eq!(fits_full_total, MAX_DOCUMENTS_BYTES, "{label}: complete encoding must fit at 48 MiB");
             let (fits_geom, fits_omitted) = geometry_and_omitted_total(&fits);
             assert!(fits_omitted > 0 && fits_geom < MAX_DOCUMENTS_BYTES, "{label}");
             assert_eq!(fits_geom + fits_omitted, MAX_DOCUMENTS_BYTES, "{label}");
             let accepted = crate::clipboard::validate_candidate(fits).unwrap();
+            assert_eq!(accepted.net_registry, candidate.net_registry, "{label}");
             assert_eq!(accepted.board.zones.len(), candidate.board.zones.len(), "{label}");
             assert_eq!(accepted.board.pour_keepouts.len(), candidate.board.pour_keepouts.len(), "{label}");
             assert_eq!(accepted.board.matching_groups.len(), candidate.board.matching_groups.len(), "{label}");
@@ -7927,7 +8140,9 @@ mod tests {
         }
 
         // 4. Schematic-only project (no board): clearing matching_groups removes them from
-        // project.json along with dependent "comments": true and "simulation_setup": true flags.
+        // project.json along with dependent "comments": true and "simulation_setup": true flags,
+        // and clearing net_registry removes it from schematic_instances in project.json (both
+        // without and with part-group memberships).
         let mut schem = Session::default();
         schem.apply("project.new", &json!({})).unwrap();
         let s_net0 = add_named_net(&mut schem, "S0", 0);
@@ -7946,6 +8161,25 @@ mod tests {
             .unwrap();
         let schem_plain = (*schem.snapshot().unwrap()).clone();
         assert!(schem_plain.board_target().is_none());
+        assert!(assert_instances_delta_exact(&schem_plain) > 0);
+        let mut schem_mem_session = Session::default();
+        schem_mem_session.open_snapshot(Arc::new(schem_plain.clone()));
+        schem_mem_session
+            .apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 2_540_000, "expected_revision": schem_mem_session.revision()}))
+            .unwrap();
+        schem_mem_session
+            .execute(CREATE_PART_GROUP, &json!({"name": "SchemGroup", "expected_revision": schem_mem_session.revision()}))
+            .unwrap();
+        let schem_group_id = schem_mem_session.project().unwrap().part_groups().groups[0].id;
+        let schem_member = schem_mem_session.project().unwrap().part_instance_addresses().next().unwrap();
+        schem_mem_session
+            .execute(
+                SET_PART_GROUPS,
+                &json!({"part_instance": schem_member, "groups": [schem_group_id], "expected_revision": schem_mem_session.revision()}),
+            )
+            .unwrap();
+        let schem_with_memberships = (*schem_mem_session.snapshot().unwrap()).clone();
+        assert!(assert_instances_delta_exact(&schem_with_memberships) > 0);
         let assert_entry_delta_exact = |full: &Project| {
             let stripped = strip_like_clipboard(full);
             let full_docs = encode_documents(Arc::new(full.clone())).unwrap();
@@ -7995,11 +8229,15 @@ mod tests {
         assert_eq!(assert_entry_delta_exact(&schem_comments) - plain_group_entry_delta, COMMENTS_FLAG_FIELD.len());
 
         let schem_fits = pad_folder_to(&schem, &schem_plain, MAX_DOCUMENTS_BYTES);
+        let schem_fits_docs = encode_documents(Arc::new(schem_fits.clone())).unwrap();
+        let schem_fits_total: usize = schem_fits_docs.values().map(Vec::len).sum();
+        assert_eq!(schem_fits_total, MAX_DOCUMENTS_BYTES);
         let (schem_fits_geom, schem_fits_omitted) = geometry_and_omitted_total(&schem_fits);
         assert!(schem_fits_omitted > 0 && schem_fits_geom < MAX_DOCUMENTS_BYTES);
         assert_eq!(schem_fits_geom + schem_fits_omitted, MAX_DOCUMENTS_BYTES);
         let validated_schem = crate::clipboard::validate_candidate(schem_fits).unwrap();
         assert_eq!(validated_schem.schematic_matching_groups().len(), 1);
+        assert_eq!(validated_schem.net_registry, schem_plain.net_registry);
         let schem_over = pad_folder_to(&schem, &schem_plain, MAX_DOCUMENTS_BYTES + 1);
         let (schem_over_geom, schem_over_omitted) = geometry_and_omitted_total(&schem_over);
         assert!(schem_over_geom < MAX_DOCUMENTS_BYTES);

@@ -32,7 +32,7 @@ pub(crate) use documents::{
 pub(crate) use documents::{
     BoardSizeCheck, COMMENT_FLAG_FORMATS, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size,
     check_documents_size, document_row_framing_bytes, encode_documents_with_omitted_bytes, newest_format, oldest_written_format, omitted_board_bytes,
-    omitted_entry_bytes, simulation_setup_flagged,
+    omitted_entry_bytes, omitted_instances_bytes, simulation_setup_flagged,
 };
 pub mod layout;
 mod part_group_storage;
