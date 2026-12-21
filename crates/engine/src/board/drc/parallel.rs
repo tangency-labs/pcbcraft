@@ -211,10 +211,8 @@ impl ParallelCheck {
                 continue;
             }
             let Some(piece) = current else { return true };
-            let near: Vec<_> = layer_candidates(&self.layers, piece, self.reach)
-                .into_iter()
-                .filter(|other| self.pieces[*other].net > piece.net)
-                .collect();
+            let near: Vec<_> =
+                layer_candidates(&self.layers, piece, self.reach).into_iter().filter(|other| self.pieces[*other].net > piece.net).collect();
             self.candidates = Some(near.into_iter());
         }
         false
