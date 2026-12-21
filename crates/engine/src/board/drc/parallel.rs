@@ -476,12 +476,7 @@ enum BvhBuilder {
 impl BvhBuilder {
     fn new(own: Vec<usize>) -> Self {
         let cap = own.len();
-        Self::Bounds {
-            own,
-            idx: 0,
-            items: Vec::with_capacity(cap),
-            bbox: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
-        }
+        Self::Bounds { own, idx: 0, items: Vec::with_capacity(cap), bbox: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY] }
     }
 
     fn step(&mut self, pieces: &[Piece], remaining: &mut usize, observer: &mut impl PairObserver) -> Option<BvhTree> {
@@ -551,13 +546,7 @@ impl BvhBuilder {
                                 if *width >= n {
                                     let items = std::mem::take(items);
                                     let cap = items.len().div_ceil(BVH_NODE_SIZE) * 2;
-                                    *self = Self::PackLeaves {
-                                        items,
-                                        nodes: Vec::with_capacity(cap),
-                                        idx: 0,
-                                        group_start: 0,
-                                        group_bounds: [0.; 4],
-                                    };
+                                    *self = Self::PackLeaves { items, nodes: Vec::with_capacity(cap), idx: 0, group_start: 0, group_bounds: [0.; 4] };
                                     break;
                                 }
                                 *run_start = 0;
@@ -592,15 +581,7 @@ impl BvhBuilder {
                         if level_end <= 1 {
                             return Some(BvhTree { items, nodes });
                         }
-                        *self = Self::PackInternal {
-                            items,
-                            nodes,
-                            level_start: 0,
-                            level_end,
-                            idx: 0,
-                            group_start: 0,
-                            group_bounds: [0.; 4],
-                        };
+                        *self = Self::PackInternal { items, nodes, level_start: 0, level_end, idx: 0, group_start: 0, group_bounds: [0.; 4] };
                     }
                 }
                 Self::PackInternal { items, nodes, level_start, level_end, idx, group_start, group_bounds } => {
@@ -731,16 +712,8 @@ struct PairMembershipsBuilder {
 
 enum PairMembershipsPhase {
     Init,
-    Intent {
-        entries: std::collections::btree_map::IntoIter<Uuid, usize>,
-    },
-    Expand {
-        pair_idx: usize,
-        pos_list: Vec<usize>,
-        neg_list: Vec<usize>,
-        pos_idx: usize,
-        neg_idx: usize,
-    },
+    Intent { entries: std::collections::btree_map::IntoIter<Uuid, usize> },
+    Expand { pair_idx: usize, pos_list: Vec<usize>, neg_list: Vec<usize>, pos_idx: usize, neg_idx: usize },
 }
 
 impl PairMembershipsBuilder {
@@ -772,13 +745,8 @@ impl PairMembershipsBuilder {
                 PairMembershipsPhase::Intent { entries } => {
                     while *remaining > 0 {
                         let Some((net, member)) = entries.next() else {
-                            self.phase = PairMembershipsPhase::Expand {
-                                pair_idx: 0,
-                                pos_list: Vec::new(),
-                                neg_list: Vec::new(),
-                                pos_idx: 0,
-                                neg_idx: 0,
-                            };
+                            self.phase =
+                                PairMembershipsPhase::Expand { pair_idx: 0, pos_list: Vec::new(), neg_list: Vec::new(), pos_idx: 0, neg_idx: 0 };
                             break;
                         };
                         *remaining -= 1;
@@ -1134,7 +1102,8 @@ impl PairAnalysisStepper {
                                 ParallelLayers::Neighboring => &mut self.reach[1],
                             };
                             *slot = Some(slot.map_or(limit.gap, |known| known.max(limit.gap)));
-                            self.applicable.push((*info, Limit { classes: limit.classes, layers: limit.layers, gap: limit.gap, length: limit.length }));
+                            self.applicable
+                                .push((*info, Limit { classes: limit.classes, layers: limit.layers, gap: limit.gap, length: limit.length }));
                             self.applicable_limits.push(*info);
                         }
                     }
@@ -1261,12 +1230,7 @@ impl PairAnalysisStepper {
                                             if let Some(piece) = self.pieces.get(piece_idx) {
                                                 eval.builders[eval.side].push(piece.layer, piece.path, span);
                                                 if let Some(&(track_id, arc_id)) = self.sources.get(piece_idx) {
-                                                    eval.out_stretches[eval.side].push(TrackStretch {
-                                                        item: piece.item,
-                                                        track_id,
-                                                        arc_id,
-                                                        span,
-                                                    });
+                                                    eval.out_stretches[eval.side].push(TrackStretch { item: piece.item, track_id, arc_id, span });
                                                 }
                                             }
                                         } else {

@@ -334,9 +334,8 @@ fn unit_dir(a: Point, b: Point) -> [f64; 2] {
 /// Maintain a bounded top-K list (descending facing length, tie-breaking by ascending UUID)
 /// of at most `MAX_CANDIDATE_RUNS` single-track candidates without sorting all tracks first.
 fn insert_top_single(top: &mut Vec<(f64, Uuid, StraightRun)>, candidate: (f64, Uuid, StraightRun)) {
-    let pos = top
-        .binary_search_by(|existing| candidate.0.total_cmp(&existing.0).then_with(|| existing.1.cmp(&candidate.1)))
-        .unwrap_or_else(|idx| idx);
+    let pos =
+        top.binary_search_by(|existing| candidate.0.total_cmp(&existing.0).then_with(|| existing.1.cmp(&candidate.1))).unwrap_or_else(|idx| idx);
     if pos < MAX_CANDIDATE_RUNS {
         top.insert(pos, candidate);
         if top.len() > MAX_CANDIDATE_RUNS {
@@ -362,15 +361,7 @@ fn normals_from_side_sum(run: &StraightRun, signed_sum: f64, weight_sum: f64, la
 }
 
 /// Contribute one opposing track to the minimum outward shift calculation along `normal`.
-fn accumulate_shift_for_other(
-    run: &StraightRun,
-    other: &Track,
-    u: [f64; 2],
-    normal: [f64; 2],
-    target_gap_nm: i64,
-    needed: &mut f64,
-    any: &mut bool,
-) {
+fn accumulate_shift_for_other(run: &StraightRun, other: &Track, u: [f64; 2], normal: [f64; 2], target_gap_nm: i64, needed: &mut f64, any: &mut bool) {
     let [f0, f1] = run.facing_span;
     let half_sum = (run.width_nm as f64 + other.width_nm as f64) / 2.;
     let project = |p: Point| {
@@ -722,13 +713,8 @@ impl SourceInspectState {
                         }
                     }
                     if self.eval_idx >= self.analysis.evaluations.len() {
-                        let target = select_violated_target(
-                            view,
-                            &self.analysis,
-                            &self.all_targets,
-                            self.req.explicit_layer,
-                            &self.req.track_layers,
-                        )?;
+                        let target =
+                            select_violated_target(view, &self.analysis, &self.all_targets, self.req.explicit_layer, &self.req.track_layers)?;
                         self.target = Some(target);
                         self.eval_idx = 0;
                         self.stretch_side = 0;
@@ -873,12 +859,7 @@ impl CandidateRunsBuilder {
         Self { target, phase: CandidateRunsPhase::AccumulateStretches { stretch_idx: 0, per_track: BTreeMap::new() } }
     }
 
-    fn step(
-        &mut self,
-        view: BoardView<'_>,
-        stretches: &[TrackStretch],
-        remaining: &mut usize,
-    ) -> Result<Option<Vec<StraightRun>>, CommandError> {
+    fn step(&mut self, view: BoardView<'_>, stretches: &[TrackStretch], remaining: &mut usize) -> Result<Option<Vec<StraightRun>>, CommandError> {
         let tracks = view.tracks();
         while *remaining > 0 {
             match &mut self.phase {
@@ -923,9 +904,7 @@ impl CandidateRunsBuilder {
                                 if let Some(id) = *first_locked {
                                     return Err(locks::locked("Track", id));
                                 }
-                                return Err(CommandError::InvalidParams(
-                                    "no unlocked straight track on the violated layer was found to move".into(),
-                                ));
+                                return Err(CommandError::InvalidParams("no unlocked straight track on the violated layer was found to move".into()));
                             }
                             let target_layers = std::mem::take(target_layers);
                             let by_layer = std::mem::take(by_layer);
@@ -941,9 +920,8 @@ impl CandidateRunsBuilder {
                             break;
                         };
                         *remaining -= 1;
-                        let track_idx = tracks
-                            .binary_search_by_key(&id, |t| t.id)
-                            .map_err(|_| CommandError::NotFound(format!("unknown track {id}")))?;
+                        let track_idx =
+                            tracks.binary_search_by_key(&id, |t| t.id).map_err(|_| CommandError::NotFound(format!("unknown track {id}")))?;
                         let track = &tracks[track_idx];
                         if !target_layers.contains(&track.layer) {
                             continue;
@@ -1142,11 +1120,11 @@ impl SpaceCheckWork {
                             && self.is_jog
                             && object.intended_nets.as_slice() == [other_net]
                             && self
-                               .run_contours
+                                .run_contours
                                 .iter()
                                 .map(|c| c.gap(&object.contour))
                                 .reduce(f64::min)
-                               .is_some_and(|orig| decision.gap_nm + 1. >= orig);
+                                .is_some_and(|orig| decision.gap_nm + 1. >= orig);
                         if !monotonic_jog_away {
                             return Err(CommandError::InvalidParams(format!(
                                 "no room to space track {} outward: the moved path would {}, inside the {} nm clearance",
@@ -1172,10 +1150,7 @@ impl SpaceCheckWork {
             *remaining -= 1;
             let contour = PadContour::capsule(pair[0], pair[1], run.width_nm as f64 / 2.);
             if let Some(area) = query.authority().restricted_area(&contour, &[run.layer], Restriction::Tracks, &[mover_net])? {
-                return Err(CommandError::InvalidParams(format!(
-                    "spacing track {} outward would enter restricted rule area {area}",
-                    run.tracks[0]
-                )));
+                return Err(CommandError::InvalidParams(format!("spacing track {} outward would enter restricted rule area {area}", run.tracks[0])));
             }
             let is_jog = role == SegmentRole::Jog;
             let probe = query.probe_membership_excluding(&contour, &[run.layer], &[mover_net], |idx| run.items.contains(&idx))?;
@@ -1338,19 +1313,9 @@ struct ActiveVerify {
 }
 
 enum PendingSidePhase {
-    CollectOtherIds {
-        stretch_idx: usize,
-        ids: BTreeSet<Uuid>,
-    },
-    BuildRuns {
-        other_track_ids: Vec<Uuid>,
-        builder: CandidateRunsBuilder,
-    },
-    BaselineThirdNets {
-        other_track_ids: Vec<Uuid>,
-        runs: Vec<StraightRun>,
-        stepper: NetViolationsStepper,
-    },
+    CollectOtherIds { stretch_idx: usize, ids: BTreeSet<Uuid> },
+    BuildRuns { other_track_ids: Vec<Uuid>, builder: CandidateRunsBuilder },
+    BaselineThirdNets { other_track_ids: Vec<Uuid>, runs: Vec<StraightRun>, stepper: NetViolationsStepper },
 }
 
 struct PendingSideSetup {
@@ -1564,8 +1529,7 @@ impl Planner {
                             }
                             if *stretch_idx >= stretches.len() {
                                 let other_track_ids = std::mem::take(ids).into_iter().collect();
-                                pending.phase =
-                                    PendingSidePhase::BuildRuns { other_track_ids, builder: CandidateRunsBuilder::new(setup.target) };
+                                pending.phase = PendingSidePhase::BuildRuns { other_track_ids, builder: CandidateRunsBuilder::new(setup.target) };
                             }
                         }
                         PendingSidePhase::BuildRuns { other_track_ids, builder } => {
@@ -1845,8 +1809,7 @@ impl Planner {
                 *env.completed = env.completed.saturating_add(1);
                 let after_len = *after_length_nm;
                 let after_gap = *after_gap_nm;
-                active.phase =
-                    ActiveVerifyPhase::InspectThirdNetsAfter { after_length_nm: after_len, after_gap_nm: after_gap, after_others };
+                active.phase = ActiveVerifyPhase::InspectThirdNetsAfter { after_length_nm: after_len, after_gap_nm: after_gap, after_others };
                 Ok(VerifyStep::Pending)
             }
             ActiveVerifyPhase::InspectThirdNetsAfter { after_length_nm, after_gap_nm, after_others } => {
@@ -1892,7 +1855,9 @@ impl Planner {
             let side_idx = loop {
                 if search.current_band >= gap_bands_len || num_sides == 0 {
                     let error = search.first_error.take().unwrap_or_else(|| {
-                        CommandError::InvalidParams("could not find a valid geometric spacing proposal that resolves the parallel-run violation".into())
+                        CommandError::InvalidParams(
+                            "could not find a valid geometric spacing proposal that resolves the parallel-run violation".into(),
+                        )
                     });
                     return Err(error);
                 }
@@ -1980,15 +1945,7 @@ impl Planner {
                         continue;
                     }
                     RunPrepPhase::Ready {
-                        other_indices,
-                        normals,
-                        normal_idx,
-                        shift,
-                        shift_prep,
-                        space_check,
-                        anchor_idx,
-                        target_offset_len,
-                        ..
+                        other_indices, normals, normal_idx, shift, shift_prep, space_check, anchor_idx, target_offset_len, ..
                     } => {
                         let normal = normals[*normal_idx];
                         if shift.is_none() {
