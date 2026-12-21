@@ -2,6 +2,8 @@ use super::*;
 use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, REFILL_ZONES,
     board::{
+        clearance::BoardGeometry,
+        fill::region,
         slot::MechanicalSlot,
         track::tests::{copper_layers, routed_fixture, view},
         zones,
@@ -22,8 +24,8 @@ impl Entity {
         self.codes.iter().filter(|(found, _)| *found == code).map(|(_, value)| value.parse().unwrap()).collect()
     }
 
-    /// The area a closed polyline or circle encloses, with its bulges.
-    fn area(&self) -> f64 {
+    /// The signed area a closed polyline or circle encloses, with its bulges.
+    fn signed_area(&self) -> f64 {
         if self.kind == "CIRCLE" {
             return PI * self.values(40)[0].powi(2);
         }
@@ -38,7 +40,51 @@ impl Entity {
                 area += radius * radius / 2. * (sweep - sweep.sin());
             }
         }
-        area.abs()
+        area
+    }
+
+    /// The area a closed polyline or circle encloses, with its bulges.
+    fn area(&self) -> f64 {
+        self.signed_area().abs()
+    }
+
+    /// A point on this entity's boundary, used to test containment inside other loops.
+    fn sample_point(&self) -> [f64; 2] {
+        if self.kind == "CIRCLE" {
+            return [self.values(10)[0] + self.values(40)[0], self.values(20)[0]];
+        }
+        let [x, y, _] = self.closed_vertices()[0];
+        [x, y]
+    }
+
+    /// Whether `point` lies strictly inside this closed circle or polyline, accounting for bulges.
+    fn contains(&self, [px, py]: [f64; 2]) -> bool {
+        if self.kind == "CIRCLE" {
+            return (px - self.values(10)[0]).hypot(py - self.values(20)[0]) < self.values(40)[0];
+        }
+        let vertices = self.closed_vertices();
+        let mut inside = false;
+        for (index, &[ax, ay, bulge]) in vertices.iter().enumerate() {
+            let [bx, by, _] = vertices[(index + 1) % vertices.len()];
+            if (ay > py) != (by > py) && px < ax + (py - ay) * (bx - ax) / (by - ay) {
+                inside = !inside;
+            }
+            if bulge != 0. {
+                let (dx, dy) = (bx - ax, by - ay);
+                let chord = dx.hypot(dy);
+                let sweep = 4. * bulge.atan();
+                let factor = (1. - bulge * bulge) / (4. * bulge);
+                let cx = (ax + bx) / 2. - dy * factor;
+                let cy = (ay + by) / 2. + dx * factor;
+                let radius = (chord / 2. / (sweep / 2.).sin()).abs();
+                let cross = dx * (py - ay) - dy * (px - ax);
+                let on_arc_side = if bulge > 0. { cross < 0. } else { cross > 0. };
+                if on_arc_side && (px - cx).hypot(py - cy) < radius {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
     }
 
     fn closed_vertices(&self) -> Vec<[f64; 3]> {
@@ -307,21 +353,45 @@ fn poured_top_copper_round_trips_as_closed_boundaries() {
     let name = layer(&s, LayerPurpose::Copper).name;
     assert!(outlines.iter().all(|entity| entity.layer == name));
     assert!(outlines.iter().any(|entity| entity.kind == "CIRCLE" && entity.values(40) == [0.3]));
-    // Require one file entity per actual loop. Only the sign comes from the source topology;
-    // the shoelace terms, arc segments and circle areas all come from the drawing.
+    // Compute total copper area from the parsed DXF entities alone, independent of source topology:
+    // even-odd containment separates outer loops from voids, and polyline winding signs must agree
+    // across outers and oppose them on voids.
+    let mut outer_winding = None;
+    let mut voids = 0usize;
     let mut drawn = 0.;
+    for (index, entity) in outlines.iter().enumerate() {
+        let point = entity.sample_point();
+        let depth = outlines.iter().enumerate().filter(|&(other, candidate)| other != index && candidate.contains(point)).count();
+        let is_void = depth % 2 == 1;
+        if is_void {
+            voids += 1;
+        }
+        if entity.kind == "CIRCLE" {
+            let area = entity.area();
+            drawn += if is_void { -area } else { area };
+        } else {
+            let signed = entity.signed_area();
+            assert!(signed != 0., "degenerate boundary: {entity:?}");
+            let sign = signed.signum();
+            let outer = *outer_winding.get_or_insert(if is_void { -sign } else { sign });
+            assert_eq!(sign, if is_void { -outer } else { outer }, "winding mismatch (void={is_void}): {entity:?}");
+            drawn += outer * signed;
+        }
+    }
+    assert_eq!(voids, 1, "expected one void loop inside the poured zone");
+    let relative_error = (drawn * 1e12 - expected).abs() / expected;
+    assert!(relative_error <= 0.0001, "DXF {drawn} mm², board {} mm²", expected / 1e12);
+
+    // Require one file entity per actual loop, matching every noncircular closed polyline and circle.
     let boundaries = source.boundaries().unwrap();
     assert_eq!(boundaries.iter().map(|b| b.holes.len()).sum::<usize>(), 1);
     for Boundary { outer, holes } in boundaries {
-        for (index, edges) in std::iter::once(&outer).chain(&holes).enumerate() {
+        for edges in std::iter::once(&outer).chain(&holes) {
             let position = outlines.iter().position(|entity| matches_loop(entity, edges)).unwrap_or_else(|| panic!("missing {edges:?}"));
-            let area = outlines.swap_remove(position).area();
-            drawn += if index == 0 { area } else { -area };
+            outlines.swap_remove(position);
         }
     }
     assert!(outlines.is_empty(), "extra boundaries: {outlines:?}");
-    let relative_error = (drawn * 1e12 - expected).abs() / expected;
-    assert!(relative_error <= 0.0001, "DXF {drawn} mm², board {} mm²", expected / 1e12);
 }
 
 /// Inches, another origin and files per layer change the numbers and files, never the shapes.
