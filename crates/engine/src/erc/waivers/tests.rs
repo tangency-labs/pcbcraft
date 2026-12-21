@@ -300,3 +300,28 @@ fn waivers_and_review_comments_are_saved_together() {
     assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/79"), None));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
+
+/// Single-pin and strict passive-only findings can be waived and turn stale when the net changes.
+#[test]
+fn net_population_findings_can_be_waived_including_strict_passive_only() {
+    let mut session = stub();
+    let single_key = report(&session).single_pin_net().unwrap().findings[0].key.clone();
+    waive(&mut session, &single_key, "Test point stub").unwrap();
+    let waived = report(&session);
+    assert_eq!((waived.single_pin_net().unwrap().total_findings, waived.waived.len()), (0, 1));
+    assert!(matches!(&waived.waived[0].finding, Finding::NetPopulation(f) if f.key == single_key));
+
+    resistor(&mut session, 25_400_000);
+    let first = session.project().unwrap().symbols()[0].terminals()[0];
+    let second = session.project().unwrap().symbols()[1].terminals()[0];
+    apply(&mut session, DRAW_WIRE, json!({"from":second.inspect(),"to":first.inspect(),"bends":[]})).unwrap();
+
+    let strict = erc::run_with_strict(session.project().unwrap(), session.revision(), true);
+    assert_eq!(strict.single_pin_net().unwrap().total_findings, 0);
+    assert_eq!(strict.stale_waivers.len(), 1);
+    let passive_key = strict.passive_only_net().unwrap().findings[0].key.clone();
+    waive(&mut session, &passive_key, "Intentional passive divider").unwrap();
+    let strict_after = erc::run_with_strict(session.project().unwrap(), session.revision(), true);
+    assert_eq!((strict_after.passive_only_net().unwrap().total_findings, strict_after.waived.len()), (0, 1));
+    assert!(matches!(&strict_after.waived[0].finding, Finding::NetPopulation(f) if f.key == passive_key));
+}

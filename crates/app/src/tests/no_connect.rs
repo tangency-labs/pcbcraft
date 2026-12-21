@@ -1312,8 +1312,17 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
     let waive = "Waive…";
     for next in [
-        waive, "Show J1 pin 3", waive, "Show J1 pin 4", waive, "Show J1 pin 1", "Remove marker", "Run again",
-        "Strict (passive-only nets)", "Voltage ratings…", "Close",
+        waive,
+        "Show J1 pin 3",
+        waive,
+        "Show J1 pin 4",
+        waive,
+        "Show J1 pin 1",
+        "Remove marker",
+        "Run again",
+        "Strict (passive-only nets)",
+        "Voltage ratings…",
+        "Close",
     ] {
         h.key_press(Key::Tab);
         h.run();
