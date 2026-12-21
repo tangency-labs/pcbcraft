@@ -324,6 +324,12 @@ live editor, and the build and session permissions may further restrict calls.
 The types describe structure, not runtime validation of bounds, patterns,
 conditional requirements or arbitrary `oneOf` exclusivity.
 
+Open records such as `pcb.waive_finding`'s `finding` accept both interface
+values without a string index signature and object literals with extra fields.
+Neither form can omit required fields. An unconstrained record with no declared
+fields uses TypeScript's `object`; this also admits arrays and functions, so
+send a JSON object. Maps with a declared value type still use `Record`.
+
 After updating `docs/schemas/command-contracts.json`, run
 `python scripts/generate_command_types.py` from the repository root and commit
 both files. To check for drift without rewriting the file, run

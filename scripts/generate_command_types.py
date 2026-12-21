@@ -131,15 +131,16 @@ class SchemaTypes:
             value = False if key in forbidden else props.get(key, additional)
             fields.append(f"{literal(key)}{optional}: {self.render(value, root)};")
         if not fields:
+            if additional is True:
+                return "object"
             return f"Record<string, {self.render(additional, root)}>"
         variants = list(self.tagged_fields(schema, root)) if additional is True else []
-        # Objects are open by default, but a typeless required-only clause
-        # must not add an index signature to its enclosing closed record.
+        record = "{\n" + indent("\n".join(fields), "  ") + "\n}"
+        # A typeless required-only clause must not open its enclosing closed record.
         if additional is True and (
             variants or "additionalProperties" in schema or schema.get("type") == "object"
         ):
-            fields.append("[key: string]: unknown;")
-        record = "{\n" + indent("\n".join(fields), "  ") + "\n}"
+            record = f"OpenRecord<{record}>"
         return combine([record, *variants], "&")
 
     def alternatives(self, branches, root, exclusive):
@@ -217,6 +218,9 @@ def generate(contracts):
         f"// Command API version {contracts['command_api_version']}",
         "// Payload signatures only. Check list_commands for availability in this session.",
         "// Window commands need a live editor. Results without schemas are unknown.",
+        "// Interfaces need no index signature; fresh literals may include extra keys.",
+        "type OpenRecord<T extends object> = T | (T & Record<string, unknown>);",
+        "",
         "export interface CommandSignatures {",
     ]
     for name, entry in sorted((commands | windows).items()):

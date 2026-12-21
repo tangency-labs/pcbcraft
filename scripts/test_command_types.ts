@@ -17,6 +17,14 @@ client["pcb.waive_finding"]({
   ...waiver,
   finding: { kind: "short", items: ["a", "b"], at: { x_nm: 0, y_nm: 0 }, message: "Short", nets: [] },
 });
+interface Finding {
+  kind: "short";
+  items: string[];
+  at: { x_nm: number; y_nm: number };
+  message: string;
+}
+declare const finding: Finding;
+client["pcb.waive_finding"]({ ...waiver, finding });
 // @ts-expect-error extra display fields do not replace required items
 client["pcb.waive_finding"]({ ...waiver, finding: { kind: "short", at: { x_nm: 0, y_nm: 0 }, message: "Short" } });
 // @ts-expect-error only the finding is open, not its coordinates
@@ -50,7 +58,9 @@ client["view.select_inspection"]({ ...inspection, targets: [{ ...pad, kind: "pad
 
 const edit = { document: 1, expected_revision: 1 };
 client["app.library_edit"]({ ...edit, action: { operation: "generate_courtyard", clearance_nm: 1000 } });
-client["app.library_edit"]({ ...edit, action: { operation: "edit_pins", changes: [{}] } });
+interface PinChange { name: string }
+declare const change: PinChange;
+client["app.library_edit"]({ ...edit, action: { operation: "edit_pins", changes: [change, { name: "A" }, {}] } });
 client["app.library_edit"]({ ...edit, action: { operation: "insert", item: {} } });
 client["app.library_edit"]({ ...edit, action: {
   operation: "generate_from_pin_table",

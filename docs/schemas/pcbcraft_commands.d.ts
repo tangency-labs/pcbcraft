@@ -2,6 +2,9 @@
 // Command API version 4
 // Payload signatures only. Check list_commands for availability in this session.
 // Window commands need a live editor. Results without schemas are unknown.
+// Interfaces need no index signature; fresh literals may include extra keys.
+type OpenRecord<T extends object> = T | (T & Record<string, unknown>);
+
 export interface CommandSignatures {
   "annotate.apply"(options: {
     "token": string;
@@ -93,13 +96,12 @@ export interface CommandSignatures {
   }): unknown;
   /** Window command. */
   "app.library_edit"(options: {
-    "action": ({
+    "action": (OpenRecord<{
       "operation": ("insert" | "replace" | "replace_many" | "resize_rectangle" | "edit_pins" | "delete" | "transform" | "set_origin" | "duplicate" | "paste" | "array" | "circular_array" | "metadata" | "set_simulation_parameters" | "set_user_artwork" | "set_footprint_outline" | "set_footprint_fields" | "set_footprint_process" | "set_footprint_assets" | "set_footprint_pad_groups" | "set_footprint_rule_areas" | "set_mechanical_slots" | "generate_courtyard" | "generate_from_pin_table" | "undo" | "redo");
-      [key: string]: unknown;
-    } & (({ "operation": "generate_courtyard" } & {
+    }> & (({ "operation": "generate_courtyard" } & {
       "clearance_nm": number;
     }) | ({ "operation": "edit_pins" } & {
-      "changes": Array<Record<string, unknown>>;
+      "changes": Array<object>;
     }) | ({ "operation": "set_footprint_pad_groups" } & {
       "jumper_groups": Array<{
         "id": string;
@@ -251,7 +253,7 @@ export interface CommandSignatures {
   "app.part_edit"(options: {
     "document": number;
     "expected_revision": number;
-    "record": Record<string, unknown>;
+    "record": object;
   }): unknown;
   /** Window command. */
   "app.part_focus"(options: {
@@ -344,13 +346,13 @@ export interface CommandSignatures {
     "panel_placement"?: ("window_edges" | "focused_pane");
     "panel_style"?: ("floating" | "compact");
     "placement_filter"?: {
-      "category"?: (Record<string, unknown> | null);
+      "category"?: (object | null);
       "enabled"?: boolean;
       "footprint"?: boolean;
       "manufacturer"?: boolean;
       "manufacturer_name"?: string;
       "package_name"?: string;
-      "parameters"?: Array<Record<string, unknown>>;
+      "parameters"?: Array<object>;
     };
     "reverse_zoom"?: boolean;
     "right_drag_pan"?: boolean;
@@ -672,14 +674,14 @@ export interface CommandSignatures {
   }): unknown;
   "library.apply_local_footprint"(options: {
     "expected_revision": number;
-    "item": Record<string, unknown>;
+    "item": object;
     "part_instance": string;
   }): unknown;
   "library.available_revisions"(options: Record<string, never>): unknown;
   "library.check"(options: {
     "documents": Record<string, string>;
-    "item"?: Record<string, unknown>;
-    "record"?: Record<string, unknown>;
+    "item"?: object;
+    "record"?: object;
     "severity"?: {
       "footprint.courtyard.missing"?: ("error" | "warning" | "info");
       "hole.annular_ring.non_plated"?: ("error" | "warning" | "info");
@@ -722,7 +724,7 @@ export interface CommandSignatures {
         "min_nm": number;
       };
     };
-    "item"?: Record<string, unknown>;
+    "item"?: object;
     "library"?: string;
     "tolerance_nm"?: number;
   } & ({
@@ -894,14 +896,14 @@ export interface CommandSignatures {
     "base_revision"?: number;
     "copy"?: boolean;
     "documents": Record<string, string>;
-    "record": Record<string, unknown>;
+    "record": object;
   }): unknown;
   "library.prepare_publication"(options: {
     "allow_older"?: boolean;
     "base_revision"?: number;
     "copy"?: boolean;
     "documents": Record<string, string>;
-    "item": Record<string, unknown>;
+    "item": object;
   }): unknown;
   "library.preview_adoption"(options: {
     "expected_revision": number;
@@ -914,12 +916,12 @@ export interface CommandSignatures {
   }): unknown;
   "library.preview_local_footprint"(options: {
     "expected_revision"?: number;
-    "item": Record<string, unknown>;
+    "item": object;
     "part_instance": string;
   }): unknown;
   "library.preview_pin_remap"(options: {
     "base_revision"?: string;
-    "item": Record<string, unknown>;
+    "item": object;
     "pins": Array<{
       "number": string;
       "object": string;
@@ -929,7 +931,7 @@ export interface CommandSignatures {
   "library.preview_pin_table"(options: {
     "delimiter"?: ("auto" | "comma" | "tab" | "semicolon");
     "has_header"?: boolean;
-    "item"?: Record<string, unknown>;
+    "item"?: object;
     "mapping"?: {
       "electrical_type"?: number;
       "name"?: number;
@@ -959,7 +961,7 @@ export interface CommandSignatures {
     "definition_revision"?: number;
     "library"?: string;
     "package"?: string;
-    "record"?: Record<string, unknown>;
+    "record"?: object;
   } & ({
     "definition"?: never;
     "definition_revision"?: never;
@@ -972,7 +974,7 @@ export interface CommandSignatures {
     "record"?: never;
   }))): unknown;
   "library.save_project_item"(options: {
-    "draft": Record<string, unknown>;
+    "draft": object;
     "expected_revision": number;
   }): unknown;
   "library.search"(options: {
@@ -2204,7 +2206,7 @@ export interface CommandSignatures {
   }): unknown;
   "pcb.check_capability"(options: {
     "board"?: string;
-    "profile": {
+    "profile": OpenRecord<{
       "constraints": unknown;
       "format": unknown;
       "id": unknown;
@@ -2213,8 +2215,7 @@ export interface CommandSignatures {
       "revision": unknown;
       "units": unknown;
       "version_date": unknown;
-      [key: string]: unknown;
-    };
+    }>;
   }): unknown;
   "pcb.check_design"(options: {
     "after"?: string;
@@ -4035,7 +4036,7 @@ export interface CommandSignatures {
         "board"?: string;
         "footprint": string;
         "pad": string;
-        "properties": (Record<string, unknown> | null);
+        "properties": (object | null);
       };
     } | {
       "command": "pcb.swap_footprints";
@@ -5039,7 +5040,7 @@ export interface CommandSignatures {
     "expected_revision": number;
     "footprint": string;
     "pad": string;
-    "properties": (Record<string, unknown> | null);
+    "properties": (object | null);
   }): unknown;
   "pcb.set_placement_origin"(options: {
     "board": string;
@@ -5501,7 +5502,7 @@ export interface CommandSignatures {
   "pcb.waive_finding"(options: {
     "board": string;
     "expected_revision": number;
-    "finding": {
+    "finding": OpenRecord<{
       "at": {
         "x_nm": number;
         "y_nm": number;
@@ -5515,8 +5516,7 @@ export interface CommandSignatures {
         "limit": number;
         "value": number;
       };
-      [key: string]: unknown;
-    };
+    }>;
     "reason": string;
     "replaces"?: string;
   }): unknown;
@@ -5699,12 +5699,11 @@ export interface CommandSignatures {
     "acceptance": string;
     "apply_looser_limits"?: boolean;
     "board"?: string;
-    "document": {
+    "document": OpenRecord<{
       "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3");
       "name": unknown;
       "source_board": unknown;
-      [key: string]: unknown;
-    };
+    }>;
     "expected_revision": number;
     "remove_missing"?: boolean;
   }): unknown;
@@ -5720,12 +5719,11 @@ export interface CommandSignatures {
   "rules.preview_set_import"(options: {
     "apply_looser_limits"?: boolean;
     "board"?: string;
-    "document": {
+    "document": OpenRecord<{
       "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3");
       "name": unknown;
       "source_board": unknown;
-      [key: string]: unknown;
-    };
+    }>;
     "remove_missing"?: boolean;
   }): unknown;
   "rules.remove"(options: {
@@ -7046,8 +7044,8 @@ export interface CommandSignatures {
   "simulation.set_setup"(options: {
     "configuration": {
       "playback_speed"?: number;
-      "probes"?: Array<Record<string, unknown>>;
-      "setup"?: Record<string, unknown>;
+      "probes"?: Array<object>;
+      "setup"?: object;
     };
     "expected_revision": number;
     "sheet": string;

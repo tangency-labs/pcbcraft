@@ -64,7 +64,7 @@ class CommandTypes(unittest.TestCase):
     def test_recursive_result_and_dangling_pointer(self):
         node = {"type": "object", "properties": {"child": {"$ref": "#"}}}
         output = generator.generate(snapshot({"type": "object"}, result=node))
-        self.assertIn('type SchemaRef1 = {\n  "child"?: SchemaRef1;', output)
+        self.assertIn('type SchemaRef1 = OpenRecord<{\n  "child"?: SchemaRef1;', output)
         with self.assertRaises(KeyError):
             generator.generate(snapshot({"$ref": "#/$defs/missing"}))
 
@@ -72,14 +72,23 @@ class CommandTypes(unittest.TestCase):
         params = {"type": "object", "required": ["id"]}
         output = generator.generate(snapshot(params))
         self.assertIn('"id": unknown;', output)
-        self.assertIn("[key: string]: unknown;", output)
+        self.assertIn("options: OpenRecord<{", output)
         closed = {
             "type": "object",
             "additionalProperties": False,
             "properties": {"id": {"type": "string"}},
             "allOf": [{"required": ["id"]}],
         }
-        self.assertNotIn("[key: string]", generator.generate(snapshot(closed)))
+        self.assertNotIn("OpenRecord<{", generator.generate(snapshot(closed)))
+
+    def test_unconstrained_record_accepts_interfaces_but_maps_keep_value_types(self):
+        for additional, expected in (
+            (True, "object"),
+            (False, "Record<string, never>"),
+            ({"type": "string"}, "Record<string, string>"),
+        ):
+            params = {"type": "object", "additionalProperties": additional}
+            self.assertIn(f"(options: {expected}):", generator.generate(snapshot(params)))
 
     def test_bare_object_guard_does_not_open_closed_branches(self):
         branch = {
@@ -92,8 +101,8 @@ class CommandTypes(unittest.TestCase):
             with self.subTest(keyword=keyword):
                 output = generator.generate(snapshot({"type": "object", keyword: [branch]}))
                 self.assertIn('"id": string;', output)
-                self.assertNotIn("Record<string, unknown>", output)
-                self.assertNotIn("[key: string]", output)
+                self.assertIn("options: (object & {", output)
+                self.assertNotIn("OpenRecord<{", output)
 
     def test_exclusive_required_keys_keep_their_types(self):
         params = {
