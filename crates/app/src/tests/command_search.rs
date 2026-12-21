@@ -70,7 +70,7 @@ fn ctrl_k_finds_a_command_by_name_and_enter_runs_it() {
 }
 
 /// The arrow keys move through the matches before Enter runs the highlighted one. Matching an id
-/// fragment lists Redo before Undo (by title), so one Down step reaches Undo.
+/// fragment lists Undo before Redo (Undo is used more), so the keys end back on Undo.
 #[test]
 fn arrow_keys_choose_the_match_that_enter_runs() {
     let mut h = harness();
@@ -79,7 +79,7 @@ fn arrow_keys_choose_the_match_that_enter_runs() {
     h.key_press(Key::ArrowDown);
     h.key_press(Key::ArrowDown);
     h.key_press(Key::ArrowUp);
-    h.key_press(Key::ArrowDown);
+    h.key_press(Key::ArrowUp);
     h.key_press(Key::Enter);
     h.run();
     assert_same_content(&before, &h.state().session.snapshot().unwrap());
@@ -162,10 +162,10 @@ fn the_highlighted_match_is_selected_for_assistive_technology() {
     search(&mut h, "edit.");
     // The app bar has its own Undo and Redo buttons; the match row is the node with a selection state.
     let selected = |h: &Harness<'_, PcbApp>, title: &str| h.query_all_by_label(title).find_map(|node| node.accesskit_node().is_selected());
-    assert_eq!((selected(&h, "Redo"), selected(&h, "Undo")), (Some(true), Some(false)));
+    assert_eq!((selected(&h, "Redo"), selected(&h, "Undo")), (Some(false), Some(true)));
     h.key_press(Key::ArrowDown);
     h.run();
-    assert_eq!((selected(&h, "Redo"), selected(&h, "Undo")), (Some(false), Some(true)));
+    assert_eq!((selected(&h, "Redo"), selected(&h, "Undo")), (Some(true), Some(false)));
     assert!(field(&h).unwrap().accesskit_node().is_focused(), "the field keeps keyboard focus");
 }
 

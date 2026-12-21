@@ -143,6 +143,7 @@ impl Workload {
             view: ViewId(0),
             target,
             revision: 0,
+            net_inspected: false,
             fill_generation: None,
             library_generation: 0,
             color_generation: 0,

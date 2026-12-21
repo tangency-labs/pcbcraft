@@ -89,6 +89,7 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
         check()?;
         let label = format!("via {}", via.id);
         let bore = push_bore(&mut bores, via.at, via.drill_nm, &label)?;
+        bores[bore].layers = via.span_layers();
         let outer = PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
         through.push(Plated { label, bore, outer, via: Some(via.id) });
     }
@@ -146,7 +147,8 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
     let mut candidate = Candidate::new(stock, bores);
     for plated in through {
         check()?;
-        candidate.add_plated(&layers, plated, check)?;
+        let reached = candidate.bores[plated.bore].layers.clone();
+        candidate.add_plated(reached.as_deref().unwrap_or(&layers), plated, check)?;
     }
     for (layer, label, contour) in surface {
         check()?;
@@ -341,12 +343,19 @@ struct Bore {
     center: Point,
     diameter_nm: i64,
     cut: Regions,
+    /// The copper layers the hole of a blind or buried via goes through; `None` for all of them.
+    layers: Option<Vec<Uuid>>,
 }
 
 impl Bore {
     /// Simple disk used for analytic distance proofs, not copper occupancy.
     fn disk(&self) -> PadContour {
         PadContour::capsule(self.center, self.center, self.diameter_nm as f64 / 2.)
+    }
+
+    /// Whether the hole goes through one of `layers`.
+    fn cuts(&self, layers: &[Uuid]) -> bool {
+        self.layers.as_ref().is_none_or(|own| own.iter().any(|layer| layers.contains(layer)))
     }
 }
 
@@ -355,7 +364,7 @@ fn push_bore(bores: &mut Vec<Bore>, center: Point, diameter_nm: i64, label: &str
     let cut =
         Regions::circle([center.x_nm, center.y_nm], diameter_nm).map_err(|error| format!("Cannot resolve the round bore for {label}: {error}"))?;
     let index = bores.len();
-    bores.push(Bore { center, diameter_nm, cut });
+    bores.push(Bore { center, diameter_nm, cut, layers: None });
     Ok(index)
 }
 
@@ -381,19 +390,21 @@ impl Candidate {
         Self { stock, bores, bore_index, bore_comparisons: 0, material: Material::default() }
     }
 
-    /// Limit even false-positive cutter lookups before any Boolean work. The reserve lets
-    /// the exact predicate decide near/equal contacts, not the index's rounded extents.
-    fn nearby_bores(&mut self, bounds: [f64; 4]) -> Result<Vec<usize>, String> {
-        let possible = self.bore_index.candidates(bounds, PROOF_MARGIN_NM);
+    /// The cutters near `bounds` that go through one of `layers`. Limits even false-positive
+    /// lookups before any Boolean work. The reserve lets the exact predicate decide near/equal
+    /// contacts, not the index's rounded extents.
+    fn nearby_bores(&mut self, bounds: [f64; 4], layers: &[Uuid]) -> Result<Vec<usize>, String> {
+        let mut possible = self.bore_index.candidates(bounds, PROOF_MARGIN_NM);
         if possible.len() > MAX_NEARBY_BORES {
             return Err(RESOURCE_LIMIT.into());
         }
         charge(&mut self.bore_comparisons, possible.len(), MAX_BORE_COMPARISONS)?;
+        possible.retain(|&bore| self.bores[bore].cuts(layers));
         Ok(possible)
     }
 
     /// A full concentric bore enclosed by an intact, uniform convex land guarantees exactly
-    /// one annulus per copper layer. No shared object UUID can bridge a clipped or uncertain bore.
+    /// one annulus on each of `layers`, the copper layers the bore goes through. No shared object UUID can bridge a clipped or uncertain bore.
     fn add_plated(&mut self, layers: &[Uuid], plated: Plated, check: &mut impl FnMut() -> Result<(), String>) -> Result<(), String> {
         let Plated { label, bore, outer, via } = plated;
         let bounds = outer.bounds();
@@ -423,7 +434,7 @@ impl Candidate {
                 return Err(format!("Cannot prove an intact plated land and bore inside the Board Outline for {label}."));
             }
         }
-        for other in self.nearby_bores(bounds)? {
+        for other in self.nearby_bores(bounds, layers)? {
             check()?;
             if other != bore && outer.gap(&self.bores[other].disk()) <= PROOF_MARGIN_NM {
                 return Err(format!("Another through opening may disturb the plated land on {label}."));
@@ -464,7 +475,7 @@ impl Candidate {
     fn add_surface(&mut self, layer: Uuid, label: &str, contour: &PadContour, check: &mut impl FnMut() -> Result<(), String>) -> Result<(), String> {
         for fragment in fragments(&self.stock, contour).map_err(|error| format!("Cannot clip {label} to the Board Outline: {error}"))? {
             check()?;
-            let nearby = self.nearby_bores(fragment.bounds())?;
+            let nearby = self.nearby_bores(fragment.bounds(), &[layer])?;
             if nearby.is_empty() {
                 self.add_node(layer, fragment)?;
                 continue;
@@ -619,6 +630,7 @@ mod tests {
             message: "Zone net is retired.".into(),
             at: Point { x_nm: 0, y_nm: 0 },
             items: Vec::new(),
+            measure: None,
         });
         let (ready, omitted) = ready_zones(view, Some(&partial)).unwrap();
         assert_eq!(ready.len(), 1, "the not-ready zone is omitted, not refused");

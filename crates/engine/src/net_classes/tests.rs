@@ -37,6 +37,126 @@ fn round_trip(session: &Session) {
     assert_eq!(archive, encode_packed(decode_packed(&archive).unwrap().project).unwrap());
 }
 
+#[test]
+fn hole_limits_version_only_the_affected_catalog_and_project() {
+    let mut session = schematic();
+    let id = create(&mut session, "Power", json!({}));
+    let entry = |s: &Session| -> Value { serde_json::from_slice(&encode_documents(s.snapshot().unwrap()).unwrap()[ENTRY_POINT]).unwrap() };
+    let plain = entry(&session);
+    assert_eq!(plain["net_classes"]["format"], FORMAT);
+    round_trip(&session);
+    for property in ["min_plated_drill_nm", "max_plated_drill_nm", "min_plated_slot_width_nm", "max_plated_slot_width_nm"] {
+        let rules = json!({(property):500_000});
+        edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":rules})).unwrap();
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        let custom = entry(&session);
+        assert_eq!(custom["format"], "pcbcraft-project/84");
+        assert!(custom.get("comments").is_none());
+        assert!(!persistence::project_owns_comments(&saved[ENTRY_POINT]));
+        assert_eq!(custom["net_classes"]["format"], HOLE_FORMAT);
+        assert_eq!(custom["net_classes"]["definitions"][0]["rules"], rules);
+        round_trip(&session);
+        for (path, old) in [
+            ("/format", plain["format"].clone()),
+            ("/format", json!("pcbcraft-project/79")),
+            ("/net_classes/format", json!(FORMAT)),
+            ("/net_classes/format", json!(THERMAL_FORMAT)),
+            ("/net_classes/format", json!(PAIR_FORMAT)),
+        ] {
+            let mut invalid = saved.clone();
+            let mut mislabeled = custom.clone();
+            *mislabeled.pointer_mut(path).unwrap() = old;
+            invalid.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&mislabeled).unwrap());
+            assert!(decode_documents(&invalid).is_err(), "{property}: {path}");
+        }
+    }
+    let other = create(&mut session, "Signal", json!({}));
+    let pair = json!({(other.to_string()):500_000});
+    edit(
+        &mut session,
+        UPDATE,
+        json!({"class":id,"name":"Power","rules":{"min_plated_drill_nm":0},"thermal":{"connection":"solid"},"clearance_to":pair}),
+    )
+    .unwrap();
+    assert_eq!(entry(&session)["net_classes"]["format"], HOLE_FORMAT);
+    round_trip(&session);
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{}})).unwrap();
+    assert_eq!(entry(&session)["net_classes"]["format"], PAIR_FORMAT);
+    round_trip(&session);
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{},"clearance_to":{}})).unwrap();
+    assert_eq!(entry(&session)["net_classes"]["format"], THERMAL_FORMAT);
+    assert_eq!(entry(&session)["format"], "pcbcraft-project/75");
+    round_trip(&session);
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{},"thermal":{}})).unwrap();
+    assert_eq!(entry(&session)["net_classes"]["format"], FORMAT);
+    assert_eq!(entry(&session)["format"], plain["format"]);
+    round_trip(&session);
+
+    // Review comments coexist with class hole overrides under project/84 via `"comments": true`,
+    // and clearing the override drops back to project/79 without losing comments or ownership.
+    session
+        .execute(
+            crate::review_comments::ADD,
+            &json!({"at":{"x_nm":0,"y_nm":0},"text":"check drill","author":"Ada","expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let with_comment_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    let comment_entry = entry(&session);
+    assert_eq!(comment_entry["format"], "pcbcraft-project/79");
+    assert!(comment_entry.get("comments").is_none());
+    assert!(persistence::project_owns_comments(&with_comment_only[ENTRY_POINT]));
+    let mut bad_flag_in_79 = with_comment_only.clone();
+    let mut flagged_79 = comment_entry.clone();
+    flagged_79["comments"] = json!(true);
+    bad_flag_in_79.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&flagged_79).unwrap());
+    assert!(decode_documents(&bad_flag_in_79).is_err());
+
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{"min_plated_drill_nm":400_000}})).unwrap();
+    let with_both = encode_documents(session.snapshot().unwrap()).unwrap();
+    let both_entry = entry(&session);
+    assert_eq!(both_entry["format"], "pcbcraft-project/84");
+    assert_eq!(both_entry["comments"], json!(true));
+    assert!(persistence::project_owns_comments(&with_both[ENTRY_POINT]));
+    round_trip(&session);
+    assert_eq!(decode_documents(&with_both).unwrap().review_comments().len(), 1);
+    for bad in [Some(json!(false)), None] {
+        let mut invalid = with_both.clone();
+        let mut mutated = both_entry.clone();
+        match bad {
+            Some(value) => mutated["comments"] = value,
+            None => {
+                mutated.as_object_mut().unwrap().remove("comments");
+            }
+        }
+        invalid.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&mutated).unwrap());
+        assert!(decode_documents(&invalid).is_err());
+    }
+
+    // With decoupling as well, /84 must preserve the /80 record and both ownership signals.
+    edit(&mut session, crate::decoupling::EDIT, json!({"default_max_distance_nm":3_000_000})).unwrap();
+    let combined = entry(&session);
+    assert_eq!(combined["format"], "pcbcraft-project/84");
+    assert_eq!(combined["decoupling"]["max_distance_nm"], 3_000_000);
+    assert_eq!(combined["comments"], true);
+    round_trip(&session);
+    let mut invalid = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut older = combined;
+    older["format"] = json!("pcbcraft-project/80");
+    invalid.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&older).unwrap());
+    assert!(decode_documents(&invalid).unwrap_err().contains("Class drill and slot limits require"));
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{}})).unwrap();
+    assert_eq!(entry(&session)["format"], "pcbcraft-project/80");
+    round_trip(&session);
+    edit(&mut session, crate::decoupling::EDIT, json!({"default_max_distance_nm":null})).unwrap();
+    let back_to_79 = encode_documents(session.snapshot().unwrap()).unwrap();
+    let back_entry = entry(&session);
+    assert_eq!(back_entry["format"], "pcbcraft-project/79");
+    assert!(back_entry.get("comments").is_none());
+    assert!(persistence::project_owns_comments(&back_to_79[ENTRY_POINT]));
+    assert_eq!(decode_documents(&back_to_79).unwrap().review_comments().len(), 1);
+    round_trip(&session);
+}
+
 /// Definition edits preserve stable identities and reversible revisions without allocating a board.
 #[test]
 fn catalog_authoring_rename_remove_and_history_survive_reopen() {
@@ -348,15 +468,19 @@ fn classes_round_trip_with_board_rules_net_registry_and_no_connects() {
 }
 
 /// Geometry vocabulary/ranges stay aligned with board defaults, with no new unit convention.
+/// Non-plated hole and slot limits are board-only because non-plated openings belong to no electrical net.
 #[test]
 fn property_vocabulary_matches_board_rules() {
     let fields: BTreeSet<_> = Property::ALL.into_iter().map(Property::as_str).collect();
-    let board_fields: BTreeSet<_> = crate::board::rules::LIMIT_FIELDS.iter().chain(crate::board::rules::PREFERENCE_FIELDS).copied().collect();
+    let mut board_fields: BTreeSet<_> = crate::board::rules::LIMIT_FIELDS.iter().chain(crate::board::rules::PREFERENCE_FIELDS).copied().collect();
+    assert!(board_fields.remove("min_non_plated_drill_nm"));
+    assert!(board_fields.remove("max_non_plated_drill_nm"));
+    assert!(board_fields.remove("min_non_plated_slot_width_nm"));
+    assert!(board_fields.remove("max_non_plated_slot_width_nm"));
     assert_eq!(fields, board_fields);
     let schema = super::rules_schema();
-    let board_schema = crate::board::rules::schema();
     for field in fields {
-        assert_eq!(schema["properties"][field], board_schema["oneOf"][1]["properties"][field]);
+        assert_eq!(schema["properties"][field], crate::board::rules::field_schema(field));
     }
 }
 

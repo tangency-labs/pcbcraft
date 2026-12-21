@@ -66,13 +66,13 @@ pub struct OffsetLand {
 
 impl OffsetLand {
     /// Return the local shape center, checking the offset independently of the pad center.
-    pub(super) fn center(&self, pad: Point) -> Option<Point> {
+    pub(crate) fn center(&self, pad: Point) -> Option<Point> {
         super::valid_reference_offset(self.offset)
             .then(|| Point { x_nm: pad.x_nm.saturating_add(self.offset.x_nm), y_nm: pad.y_nm.saturating_add(self.offset.y_nm) })
     }
 
     /// Validate shape and position, including the complete opening when this land surrounds a drill.
-    pub(super) fn valid(&self, pad: Point, drill_nm: Option<i64>) -> bool {
+    pub(crate) fn valid(&self, pad: Point, drill_nm: Option<i64>) -> bool {
         let Some(center) = self.center(pad) else { return false };
         self.geometry.valid(center)
             && drill_nm.is_none_or(|diameter| self.geometry.place(center, &|point| point).contour().boundary_margin_nm(pad) > diameter as f64 / 2.)
@@ -379,6 +379,12 @@ impl LandGeometry {
         })
     }
 
+    /// Validate the actual placement but keep the contour relative to its land center.
+    /// Translating analytic edges in floating point can change an exact minimum ring.
+    pub(super) fn native_contour(&self, center: Point) -> Option<(Point, super::geometry::Contour)> {
+        self.valid(center).then(|| (center, self.place(Point { x_nm: 0, y_nm: 0 }, &|point| point).contour()))
+    }
+
     /// Materialize the exact same integer corner convention as ordinary footprint pads.
     pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
         self.place_with_pose(center, transform, 0, false)
@@ -546,6 +552,9 @@ pub(crate) fn validate_footprint(
     }
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
+        if pad.castellated || default.is_some_and(|pad| pad.castellated) {
+            return Err(format!("Footprint {} pad {number}: board-local pad overrides do not support castellated pads", footprint.id));
+        }
         if !default.is_some_and(|default| {
             let mut default = default.clone();
             default.process = None;

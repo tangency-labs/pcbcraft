@@ -564,6 +564,14 @@ separate from its geometry, saved engineering files and document undo.
 counterpart highlight into view without changing zoom. Switching back restores
 the schematic camera. These actions do not modify project data or undo history.
 
+For fixture planning, use the [test-point CSV and JSON command](automation/board-commands.md#test-point-csv-and-json-report)
+on a board with marked pads or vias and an accepted board update. The CSV lists
+the marked test points for the selected purpose with their per-row probe gaps.
+The JSON file adds the board revision, coordinate origin, units and the finding
+records for same-side probe clearance and spacing, plus density findings when
+enabled. Save the JSON file when you need this metadata or the findings. An
+editor export button is not yet available.
+
 The **Selection filters** card below Properties limits which supported object
 types can be selected. **All items** toggles them together and **Reset** enables
 them all. Filters are independent for each view, are retained in local saved
@@ -638,16 +646,23 @@ layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state
 first require **Use current state**, which adopts today's schematic, packages and
 connections as the starting point rather than reconstructing earlier history.
-Resolve missing footprint choices in **Changes to Be Applied**, review the report, then
-choose **Update PCB**. The PCB opens with new footprints together on the cursor;
+Review **Changes to Be Applied** and uncheck anything that should wait. Related
+rows are checked together. Missing packages and pad-override conflicts skip only
+the related choices;
+uncheck the removal of a locked footprint, or Update PCB refuses and names it. Choose **Update PCB** to accept the remaining checked changes; reopen
+the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
-**Place footprints** to resume. Package assignment returns directly to the review.
+**Place footprints** to resume. Package assignment returns to the review; if
+changes were unchecked, choose **Review again**. This checks unblocked rows again,
+so uncheck any changes you still want to defer before applying.
 Compatible pad mappings are preselected, including named terminals. The starter
 LED defaults to terminal 1 (Anode) → pad 2 and terminal 2 (Cathode) → pad 1 from
 revision-qualified library data. Saved package mappings take precedence, and
-you can change any default before assigning. Click a change message to reveal its
-parts in open schematic and PCB panes without approving the update. Only existing
+you can change any default before assigning. Use **Reveal affected parts** on a
+selectable change row, or activate the message on non-selectable rows, to reveal
+its parts in open schematic and PCB panes without approving the update; clicking
+a selectable row's text toggles its checkbox. Only existing
 footprints can be highlighted on the PCB. The report includes full mapping and
 connection changes; Show filters control visibility while totals always count
 every warning/error.
@@ -709,13 +724,23 @@ Properties, or use the **Effective net rules** page in Rules to search for a cur
 Check the classes to assign and choose **Assign classes**. The page shows effective
 hard limits, routing preferences, conflicts, rule IDs/revisions and assignment
 origins. Naming a net does not classify it. See the [editor workflow](pcb/net-class-editor.md)
-for supported targets and the shared MCP commands.
+for supported targets and the shared MCP commands. Before removing a used class
+through MCP, call `net_classes.remove` with its `class`, the inspected
+`expected_revision` and `dry_run: true` to list referencing records. To preserve
+those assignments, remove it with `rebind` naming a different existing class.
+The removal and all rebindings are one Undo step. Part groups use the same flow
+with `part_groups.remove` and `group`.
 
 **Board Setup → Design rules** embeds **Board defaults** and **Net classes** as
 pages using the same editors as **Analyze → Rules**. Navigation retains pending
 fields; each page's Save/Apply action saves that page and keeps other drafts.
 Cancel discards fields that have not been saved. The dialog stays in its originating
 window.
+
+To review name-based differential pair suggestions, open **Analyze → Rules →
+Differential pairs…**, then **Review pair suggestions… → Build review list**. No
+pairs are created by this review. See [Differential pairs](pcb/net-class-editor.md#differential-pairs)
+for suffix patterns and manual creation.
 
 **Board defaults…** in Rules opens the board form with the same bounded fields and
 dimension drawings as the class editor. Clear **Use built-in
@@ -859,6 +884,10 @@ In the live editor the resistor and attached wire move, the project becomes
 unsaved, and GUI **Undo**/**Redo** use the same history. Inspect after each step
 to verify the result. If another edit changed the revision, inspect again before
 retrying. The live editor runs the same project commands as a headless session.
+For a long board design check, the [design check job](mcp.md#design-check-progress-and-cancellation)
+reports progress and lets you cancel without writing the project.
+For a large project, use [paged inspection](mcp.md#inspecting-large-projects)
+to get terminal addresses, tracks or vias without returning the whole project.
 
 To check existing part pins against native libraries already loaded in the session,
 call `execute` with:
@@ -969,6 +998,11 @@ The entire opening must fit inside the copper. Corner radius is zero for
 rectangular and circular lands. Fabrication export writes slots to the drill files.
 **Hole tolerance** and **Press-fit** state what a hole must hold after plating; see
 [hole tolerance and press-fit](libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
+
+In Symbol Editor, reopen **Library → Preview pin table…** and paste or load a
+revised table. Once it validates, **Changes against current symbol** shows what
+would change without editing the symbol. Review any added or removed terminal
+numbers before choosing **Generate symbol**, which replaces the symbol's units.
 
 For a symbol, **Library → Remap pins…** renumbers logical terminals. To swap two
 pins, enter each other's numbers and choose **Preview current nets** before

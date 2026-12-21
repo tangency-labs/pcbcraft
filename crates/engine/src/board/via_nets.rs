@@ -104,11 +104,16 @@ impl BoardView<'_> {
     /// to `geometry_error` and reports the error, while keeping every authored field.
     /// A board with no routed copper resolves nothing.
     pub fn inspect_routed(self) -> RoutedInspection {
+        self.inspect_routed_from(self.filled_zones().and_then(Result::ok).as_deref())
+    }
+
+    /// Project the exact fill observation used to key a paged inspection, without rereading the slot.
+    pub(crate) fn inspect_routed_from(self, fill: Option<&super::fill::Fill>) -> RoutedInspection {
         let (tracks, arcs, vias) = (self.tracks(), self.arc_tracks(), self.vias());
         if tracks.is_empty() && arcs.is_empty() && vias.is_empty() {
             return RoutedInspection::default();
         }
-        match self.copper_presentation(false) {
+        match self.copper_presentation_from(fill) {
             Ok(p) => {
                 let net = super::track::NetPresentation {
                     names: p.names,
@@ -370,7 +375,13 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
         return Ok(None);
     };
     let at = placed.at;
-    let nets: BTreeSet<Uuid> = next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| zone.net).collect();
+    let nets: BTreeSet<Uuid> = next
+        .board
+        .zones
+        .iter()
+        .filter(|zone| zone.contains(at) && zone.layers.iter().any(|&layer| placed.reaches(layer)))
+        .map(|zone| zone.net)
+        .collect();
     if nets.is_empty() {
         return Ok(None);
     }
@@ -426,7 +437,7 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
         String::new()
     };
     let Some(&net) = nets.first().filter(|_| message.is_empty()) else {
-        let choices = zone_net_choices(next, at, &layers, registry_name);
+        let choices = zone_net_choices(next, &placed, &layers, registry_name);
         return Err(if choices.is_empty() { CommandError::InvalidParams(message) } else { CommandError::ChooseViaNet { message, choices } });
     };
     let address = NetAddress { project: next.id, scope: next.net_scope(), net };
@@ -437,23 +448,24 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
     Ok(Some(address))
 }
 
-/// The active nets of the authored zones containing `at`, in net ID order, each with its
-/// persistent target, current name and one entry per layer of each containing zone. Retired, missing and ambiguous nets
+/// The active nets of the authored zones that contain `via` on a layer it reaches, in net ID order,
+/// each with its persistent target, current name and one entry per such layer of each zone. Retired, missing and ambiguous nets
 /// are never offered, so a stale or unresolved identity cannot be chosen.
 fn zone_net_choices(
     project: &Project,
-    at: crate::schematic::Point,
+    via: &super::track::Via,
     layers: &BTreeMap<Uuid, String>,
     name: impl Fn(Uuid) -> Option<String>,
 ) -> Vec<ZoneNetChoice> {
     let mut choices = BTreeMap::<Uuid, ZoneNetChoice>::new();
-    for zone in project.board.zones.iter().filter(|zone| zone.contains(at) && project.zone_net_state(zone.net) == "active") {
+    let reached = |zone: &super::zones::Zone| zone.contains(via.at) && zone.layers.iter().any(|&layer| via.reaches(layer));
+    for zone in project.board.zones.iter().filter(|zone| reached(zone) && project.zone_net_state(zone.net) == "active") {
         let choice = choices.entry(zone.net).or_insert_with(|| ZoneNetChoice {
             target: ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: zone.net },
             name: name(zone.net),
             zones: Vec::new(),
         });
-        choice.zones.extend(zone.layers.iter().copied().map(|layer| ChoiceZone {
+        choice.zones.extend(zone.layers.iter().copied().filter(|&layer| via.reaches(layer)).map(|layer| ChoiceZone {
             zone: zone.id,
             layer,
             layer_name: layers.get(&layer).cloned().unwrap_or_default(),

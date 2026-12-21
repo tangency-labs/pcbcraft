@@ -29,6 +29,7 @@ const SLOT_FORMAT: &str = "pcbcraft-clipboard/7";
 const RATED_PART_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/10";
 const BINARY_STEP_FORMAT: &str = "pcbcraft-clipboard/16";
+const SWAP_GROUP_FORMAT: &str = "pcbcraft-clipboard/17";
 
 /// Capability of the copied footprint definitions, ordered by the envelope they require.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +43,11 @@ mod hierarchy;
 mod preview;
 pub(crate) use hierarchy::hierarchy_objects;
 pub use preview::SchematicPastePreview;
+
+/// Whether a captured part pins a symbol with authored pin or gate exchange groups.
+pub(crate) fn has_swap_groups(project: &crate::Project) -> bool {
+    project.components.values().any(|part| !part.definition.swap_groups().is_empty())
+}
 
 /// Wire format uses the native codecs for definition qualification and whole-fragment validation.
 #[derive(Serialize, Deserialize)]
@@ -221,7 +227,12 @@ impl Fragment {
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
+        fragment.decoupling = Arc::new(project.decoupling.within(&components));
+        fragment.rating_rules = Arc::default();
+        fragment.erc_waivers = Arc::default();
         fragment.simulation_setups = Arc::default();
+        fragment.review_comments = Arc::default();
+        fragment.owns_comments = false;
         fragment.page_reference_settings = None;
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
@@ -286,9 +297,9 @@ impl Fragment {
     /// Decode bounded native text: version 1 is flat; version 2 contains a closed hierarchy tree
     /// or root interfaces. Version 3 requires locked parts; version 6 requires pinned non-plated
     /// holes, version 7 plated slots, version 8 device supply ranges, and version 10 both supply
-    /// ranges and slots. These feature envelopes permit locks and use flat scope when
-    /// `root_sheet` is omitted or null. All versions reject board owners, orphan scope and
-    /// invalid records before destination edits or identity allocation.
+    /// ranges and slots. Version 17 requires pinned swap groups without binary STEP payloads.
+    /// These feature envelopes permit locks and use flat scope when `root_sheet` is omitted or
+    /// null. All versions reject board owners, orphan scope and invalid records before edits.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
@@ -297,7 +308,7 @@ impl Fragment {
             serde_json::from_str(text).map_err(|_| invalid("Clipboard does not contain a supported PCBcraft design fragment."))?;
         let lock_capable = matches!(
             envelope.format.as_str(),
-            DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT | BINARY_STEP_FORMAT
+            DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT | BINARY_STEP_FORMAT | SWAP_GROUP_FORMAT
         );
         if !(lock_capable || matches!(envelope.format.as_str(), FORMAT | HIERARCHY_FORMAT))
             || envelope.kind != "schematic"
@@ -321,10 +332,14 @@ impl Fragment {
             documents.insert(path, bytes);
         }
         let project = crate::persistence::decode_documents(&documents).map_err(invalid)?;
+        let grouped = envelope.format == SWAP_GROUP_FORMAT;
+        if !binary && grouped != has_swap_groups(&project) {
+            return Err(invalid("clipboard swap-group format must match its pinned symbols"));
+        }
         let has_locks = project.components.values().any(|part| part.designator_locked);
         if (envelope.format == DESIGNATOR_LOCK_FORMAT && !has_locks) || (has_locks && !lock_capable) {
             return Err(invalid(
-                "Designator locks require clipboard format 3, 6, 7, 8, 10 or 16, and format 3 requires at least one locked part instance.",
+                "Designator locks require clipboard format 3, 6, 7, 8, 10, 16 or 17, and format 3 requires at least one locked part instance.",
             ));
         }
         let hierarchical = envelope.format == HIERARCHY_FORMAT || (lock_capable && envelope.root_sheet.is_some());
@@ -371,8 +386,16 @@ impl Fragment {
         content
     }
 
-    /// Use the schematic envelope for the copied ratings, holes, locks and hierarchy.
+    /// Determine whether a copied circuit contains explicit swap groups on pinned symbols.
+    pub(crate) fn has_swap_groups(&self) -> bool {
+        has_swap_groups(&self.project)
+    }
+
+    /// Use the schematic envelope for the copied swap groups, ratings, holes, locks and hierarchy.
     fn native_format(&self, hierarchical: bool) -> &'static str {
+        if self.has_swap_groups() {
+            return SWAP_GROUP_FORMAT;
+        }
         match (self.has_rated_parts(), self.hole_content()) {
             (true, HoleContent::Slot) => RATED_SLOT_FORMAT,
             (true, _) => RATED_PART_FORMAT,
@@ -385,7 +408,7 @@ impl Fragment {
     }
 
     /// Serialize just the fragment; no paths, credentials, unused definitions or source files travel.
-    /// Feature envelopes preserve ratings and hole definitions, including their combination.
+    /// Feature envelopes preserve swap groups, ratings and hole definitions, including combinations.
     pub fn to_text(&self) -> Result<String, CommandError> {
         let mut documents = BTreeMap::new();
         let mut binary_steps = BTreeMap::new();
@@ -439,7 +462,8 @@ impl Fragment {
     }
 
     /// Build a cancellable placement candidate and its new selection. Copied connectivity remains
-    /// separate from existing geometry except for explicitly retained named-net semantics.
+    /// separate from existing geometry except for explicitly retained named-net semantics;
+    /// the paste command connects touching pins afterwards.
     /// A newly copied locked part adopts its required storage metadata in the candidate.
     pub fn placed(&self, destination: &Project, at: Point, first_id: u64, options: &PasteOptions) -> Result<(Project, Selection), CommandError> {
         if !options.net_name_suffix.is_empty() {
@@ -465,6 +489,7 @@ impl Fragment {
     /// on the addressed destination sheet, returning `CapExceeded` before mutating state. The
     /// error names the first limit exceeded, its scope, the present count and the pasted count.
     /// Report whether this placement inserted any locked owners, excluding reused owners.
+    /// Decoupling ties of capacitors already in `shared_parts` keep their current state here.
     fn placed_with_parts(
         &self,
         destination: &Project,
@@ -580,6 +605,11 @@ impl Fragment {
             if let Some(choices) = self.project.pin_functions.owner(component.ordinal) {
                 Arc::make_mut(&mut next.pin_functions).replace(id, choices.clone()).map_err(invalid)?;
             }
+        }
+        if !self.project.decoupling.ties.is_empty() {
+            let pasted = Arc::make_mut(&mut next.decoupling);
+            pasted.paste(&self.project.decoupling, &components, &retained_parts);
+            pasted.validate().map_err(invalid)?;
         }
         for definition in self.retained_footprints() {
             for asset in crate::persistence::assets::footprint_models(definition) {
@@ -799,6 +829,8 @@ impl Session {
 
     /// Validate and publish one complete paste against the captured revision; failed validation
     /// consumes neither IDs nor undo history. Native codecs check the whole resulting project.
+    /// Pasted pins that touch pins already on the sheet connect to them as `connect_pins` and
+    /// `join_nets` say.
     pub(crate) fn paste_schematic(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let fragment = Fragment::from_text(params["text"].as_str().unwrap_or_default())?;
@@ -809,8 +841,9 @@ impl Session {
             reuse_sheets: params["reuse_sheets"].as_bool().unwrap_or(false),
         };
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let (next, _) = fragment.placed(self.open_project()?, at, self.next_object_id()?, &options)?;
-        let next = validate_candidate(next)?;
+        let project = self.open_project()?;
+        let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
+        let next = validate_candidate(next.landed(project, crate::wire::Landing::from_params(params))?)?;
         self.change(next)?;
         Ok(())
     }
@@ -822,19 +855,24 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
-/// Matching groups also name registry nets, so the geometry check omits them too.
+/// Matching groups and design rules can also name registry nets, so omit both from the geometry check.
+/// The rules' exact saved bytes still count against the document limits; their scopes are not
+/// checked against the temporary registry. Like the writer, an expanded membership encoding that
+/// exceeds a limit with those bytes restarts with compact memberships, at most once in total.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
+    let rule_bytes = crate::persistence::design_rules_entry(&project.design_rules).map_err(invalid)?.len();
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
+    geometry.design_rules = Arc::default();
     let board = Arc::make_mut(&mut geometry.board);
     board.zones.clear();
     board.pour_keepouts.clear();
     board.matching_groups = Arc::default();
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
-    let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
+    let documents = crate::persistence::encode_documents_with_omitted_entry_bytes(Arc::new(geometry), rule_bytes).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)
 }

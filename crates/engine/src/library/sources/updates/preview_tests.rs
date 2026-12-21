@@ -28,12 +28,12 @@ fn fixture(edit_pad: impl FnOnce(&mut RectPad), owned_part: bool) -> (Session, D
 
 /// Author both versions when the change also needs a non-default starting shape.
 fn fixture_with_original(original: impl FnOnce(&mut RectPad), edit_pad: impl FnOnce(&mut RectPad), owned_part: bool) -> (Session, Documents, Value) {
-    build_package_fixture(original, edit_pad, owned_part, false)
+    build_package_fixture(original, edit_pad, owned_part, false, load)
 }
 
 /// Optionally add pad 9 only to the candidate; use the default original land geometry.
 fn package_fixture(edit_pad: impl FnOnce(&mut RectPad), owned_part: bool, add_pad_nine: bool) -> (Session, Documents, Value) {
-    build_package_fixture(|_| {}, edit_pad, owned_part, add_pad_nine)
+    build_package_fixture(|_| {}, edit_pad, owned_part, add_pad_nine, load)
 }
 
 /// Author both source revisions and place the original; a new pad and its native mapping belong only to the candidate.
@@ -42,6 +42,7 @@ fn build_package_fixture(
     edit_pad: impl FnOnce(&mut RectPad),
     owned_part: bool,
     add_pad_nine: bool,
+    load: impl FnOnce(&mut Session, &Documents),
 ) -> (Session, Documents, Value) {
     let manifest = new_library("preview-test", "Preview test", "MIT OR Apache-2.0").unwrap();
     let symbol = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
@@ -375,6 +376,34 @@ fn footprint_preview_reports_plated_slot_only_changes() {
     assert_eq!(pad["changes"], json!(["drill"]));
     assert_eq!(pad["after"]["geometry"]["plated_slot"]["length_nm"], 500_000);
     assert_eq!(pad["loose_ends"], json!([]));
+}
+
+/// Toggling castellation on a circular plated through-hole pad reports only a `castellated`
+/// change with no loose ends.
+#[test]
+fn footprint_preview_reports_castellation_only_changes() {
+    for (initial, updated) in [(false, true), (true, false)] {
+        let (mut session, _, params) = fixture_with_original(
+            |pad| {
+                pad.width_nm = 1_500_000;
+                pad.height_nm = 1_500_000;
+                pad.shape = PadShape::Circle;
+                pad.corner_radius_nm = 0;
+                pad.copper = CopperBinding::AllCopper;
+                pad.drill_nm = Some(800_000);
+                pad.castellated = initial;
+            },
+            |pad| pad.castellated = updated,
+            false,
+        );
+        let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+        let pad = &report["delta"]["pads"][0];
+        assert_eq!(pad["number"], "2");
+        assert_eq!(pad["changes"], json!(["castellated"]));
+        assert_eq!(pad["loose_ends"], json!([]));
+        assert_eq!(pad["before"]["geometry"].get("castellated").and_then(Value::as_bool).unwrap_or(false), initial);
+        assert_eq!(pad["after"]["geometry"].get("castellated").and_then(Value::as_bool).unwrap_or(false), updated);
+    }
 }
 
 /// A smaller centred aperture, used as a process-opening or copper override in a pad stack.

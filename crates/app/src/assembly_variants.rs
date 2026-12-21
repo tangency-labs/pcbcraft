@@ -13,7 +13,7 @@ use pcbcraft_engine::{
     schematic::fields::new_id,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// The tool's description, which is also its accessible name.
 pub(super) const VARIANTS_DESCRIPTION: &str = "Create assembly variants and choose the parts each one fits";
@@ -27,11 +27,6 @@ pub(super) struct Table {
     selected: BTreeSet<String>,
     anchor: Option<String>,
     error: Option<String>,
-}
-
-/// A fitted choice as the table shows it.
-fn fitted(value: bool) -> &'static str {
-    if value { "Fitted" } else { "Not fitted" }
 }
 
 impl PcbApp {
@@ -76,25 +71,19 @@ impl PcbApp {
             table.variant = variants.first().map(|variant| variant.id.to_string()).unwrap_or_default();
         }
         let variant = variants.iter().find(|variant| variant.id.to_string() == table.variant).copied();
-        let rows = project.component_rows();
-        let parts: BTreeMap<_, _> = project.components().map(|part| (part.id(), part)).collect();
-        let mut shown: Vec<_> = rows
-            .iter()
-            .filter_map(|row| {
-                let part = *parts.get(&row.component)?;
-                let base = fitted(!part.metadata.attributes.do_not_populate);
-                let choice = variant.map_or("", |variant| variant.choice(part).map_or("Base", fitted));
-                Some((row, [row.reference.clone(), row.value.clone(), base.to_owned(), choice.to_owned()]))
-            })
-            .collect();
+        let matrix = project.variant_matrix();
+        let headers: Vec<_> = matrix.header.iter().map(String::as_str).collect();
+        let mut shown = matrix.rows;
         table.sort.apply(&mut shown, |(_, cells), column| cells.get(column).map_or("", String::as_str));
-        table.selected.retain(|key| shown.iter().any(|(row, _)| &row.component == key));
+        let keys: Vec<_> = shown.iter().map(|(key, _)| key.as_str()).collect();
+        let present: BTreeSet<_> = keys.iter().copied().collect();
+        table.selected.retain(|key| present.contains(key.as_str()));
         let entries: Vec<TableEntry> = shown
             .iter()
-            .map(|(row, cells)| TableEntry {
-                key: row.component.clone(),
-                cells: cells.to_vec(),
-                selected: table.selected.contains(&row.component),
+            .map(|(key, cells)| TableEntry {
+                key: key.clone(),
+                cells: cells.clone(),
+                selected: table.selected.contains(key),
                 branch: None,
                 nested: false,
             })
@@ -108,7 +97,18 @@ impl PcbApp {
         let named = !table.name.trim().is_empty();
         let (mut create, mut rename, mut delete, mut clear, mut close) = (false, false, false, false, false);
         let (mut population, mut clicked) = (None, None);
+        let mut export = false;
+        let idle = !self.fabrication_exports.busy() && !self.files.busy() && !self.project_action_pending();
         let closing = shell::dialog_width(ctx, "variants", "Assembly variants", 720., |ui| {
+            if self.views.active.workspace == crate::Workspace::Schematic {
+                let preview = &mut self.views.active.schematic.variant_preview;
+                if !options.iter().any(|(id, _)| *id == preview.as_str()) {
+                    preview.clear();
+                }
+                let mut choices = vec![("", "Base".to_owned())];
+                choices.extend_from_slice(&options);
+                properties::named_choice(ui, "Schematic preview", "variant_preview", preview, &choices, crate::dialog_target!("variants", "preview"));
+            }
             if options.is_empty() {
                 ui.label("This project has no variants yet. Every BOM uses Base.");
             } else {
@@ -123,17 +123,13 @@ impl PcbApp {
                 rename = controls::enabled_button(ui, named && variant.is_some(), "Rename variant").clicked();
                 delete = controls::enabled_button(ui, variant.is_some(), "Delete variant").clicked();
             });
-            if let Some(index) = tables::sortable_table(
-                ui,
-                "variants_table",
-                &["Reference", "Value", "Base", "This variant"],
-                &mut table.sort,
-                &entries,
-                "No components",
-                320.,
-            ) {
-                clicked = Some((index, ui.input(|i| i.modifiers)));
-            }
+            egui::ScrollArea::horizontal().id_salt("matrix_columns").show(ui, |ui| {
+                ui.set_min_width(180. * headers.len() as f32);
+                if let Some(index) = tables::sortable_table(ui, "variants_table", &headers, &mut table.sort, &entries, "No components", 320.) {
+                    clicked = Some((index, ui.input(|i| i.modifiers)));
+                }
+            });
+            export = controls::enabled_button(ui, idle, "Export matrix CSV").clicked();
             ui.horizontal(|ui| {
                 let enabled = variant.is_some() && !table.selected.is_empty();
                 for (label, value) in [("Mark fitted", json!(true)), ("Mark not fitted", json!(false)), ("Follow Base", Value::Null)] {
@@ -161,8 +157,17 @@ impl PcbApp {
             close = controls::named_button(ui, true, "Close", crate::dialog_target!("variants", "close")).clicked();
         });
         if let Some((index, modifiers)) = clicked {
-            let keys: Vec<&str> = shown.iter().map(|(row, _)| row.component.as_str()).collect();
+            self.views.reveal_component(keys[index], &self.session);
             crate::component_table::click(&mut table.selected, &mut table.anchor, &keys, index, modifiers);
+        }
+        if export {
+            let command = pcbcraft_engine::EXPORT_VARIANT_MATRIX;
+            table.error = self
+                .session
+                .execute(command, &json!({}))
+                .map_err(|error| error.to_string())
+                .and_then(|reply| self.save_searched_file(ctx, command, &reply))
+                .err();
         }
         let name = table.name.trim().to_owned();
         if create {
