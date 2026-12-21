@@ -336,6 +336,11 @@ fn exclude_from_board_owner_keeps_attached_bom_parts_in_bom() {
     let lite_grouped = s.bom_view(&json!({"grouped":true,"variant":variant})).unwrap();
     assert_eq!(lite_grouped.rows.len(), 1);
     assert_eq!(lite_grouped.rows[0][0], "R1");
+
+    let matrix = s.project().unwrap().variant_matrix();
+    let refs: Vec<_> = matrix.rows.iter().map(|(_, cells)| cells[0].as_str()).collect();
+    assert_eq!(refs, vec!["J1", "R1"]);
+    assert_eq!(matrix.rows[0].1[3], "Not fitted");
 }
 
 /// Validation, trimming, dry-run, undo/redo, and persistence under `pcbcraft-project/86` (including
