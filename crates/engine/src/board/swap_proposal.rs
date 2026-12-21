@@ -140,59 +140,71 @@ fn cut<T>(mut rows: Vec<T>, limit: usize) -> Ranked<T> {
     Ranked { rows, omitted }
 }
 
+/// Internal jumper island identity `(footprint_id, jumper_set_index)` shared by pads on one part.
+type JumperIsland = (u64, usize);
+
+/// One placed pad center paired with its optional internal jumper island.
+type PadIsland = (Point, Option<JumperIsland>);
+
 /// Exact Euclidean minimum spanning tree length over `points`, each edge rounded to the nearest
 /// nanometre as [`airwire_length_nm`] rounds an airwire. Every minimum spanning tree has the
 /// same edge lengths, so the total does not depend on how equal edges are chosen.
 #[cfg(test)]
 pub(super) fn spanning_length_nm(points: &[Point]) -> i64 {
-    let items: Vec<(Point, Option<(u64, usize)>)> = points.iter().map(|&point| (point, None)).collect();
+    let items: Vec<PadIsland> = points.iter().map(|&point| (point, None)).collect();
     spanning_length_islands_nm(&items)
 }
 
 /// Exact Euclidean minimum spanning tree length over placed pad islands, each edge rounded to
 /// the nearest nanometre as [`airwire_length_nm`] rounds an airwire. Pads sharing the same
 /// `Some(island)` (internally jumpered pads on one footprint) are already joined at 0 nm.
-fn spanning_length_islands_nm(points: &[(Point, Option<(u64, usize)>)]) -> i64 {
+fn spanning_length_islands_nm(points: &[PadIsland]) -> i64 {
+    struct Outside {
+        point: Point,
+        island: Option<JumperIsland>,
+        distance: DistSq,
+        near: Point,
+    }
     let Some(&(first_point, first_island)) = points.first() else { return 0 };
     let mut tree = vec![first_point];
-    let mut outside: Vec<(Point, Option<(u64, usize)>, DistSq, Point)> = Vec::with_capacity(points.len().saturating_sub(1));
+    let mut outside = Vec::with_capacity(points.len().saturating_sub(1));
     for &(point, island) in &points[1..] {
         if first_island.is_some() && island == first_island {
             tree.push(point);
         } else {
-            outside.push((point, island, dist_sq(first_point, point), first_point));
+            outside.push(Outside { point, island, distance: dist_sq(first_point, point), near: first_point });
         }
     }
     for &in_tree in &tree[1..] {
-        for (point, _, distance, near) in &mut outside {
-            let candidate = dist_sq(in_tree, *point);
-            if candidate < *distance {
-                *distance = candidate;
-                *near = in_tree;
+        for item in &mut outside {
+            let candidate = dist_sq(in_tree, item.point);
+            if candidate < item.distance {
+                item.distance = candidate;
+                item.near = in_tree;
             }
         }
     }
     let mut total = 0_i64;
-    while let Some(index) = outside.iter().enumerate().min_by_key(|(_, (_, _, distance, _))| *distance).map(|(index, _)| index) {
-        let (joined, joined_island, _, nearest) = outside.swap_remove(index);
-        total += airwire_length_nm(nearest, joined);
-        let mut added = vec![joined];
-        if let Some(group) = joined_island {
+    while let Some(index) = outside.iter().enumerate().min_by_key(|(_, item)| item.distance).map(|(index, _)| index) {
+        let joined = outside.swap_remove(index);
+        total += airwire_length_nm(joined.near, joined.point);
+        let mut added = vec![joined.point];
+        if let Some(group) = joined.island {
             let mut i = 0;
             while i < outside.len() {
-                if outside[i].1 == Some(group) {
-                    added.push(outside.swap_remove(i).0);
+                if outside[i].island == Some(group) {
+                    added.push(outside.swap_remove(i).point);
                 } else {
                     i += 1;
                 }
             }
         }
-        for (point, _, distance, near) in &mut outside {
+        for item in &mut outside {
             for &in_tree in &added {
-                let candidate = dist_sq(in_tree, *point);
-                if candidate < *distance {
-                    *distance = candidate;
-                    *near = in_tree;
+                let candidate = dist_sq(in_tree, item.point);
+                if candidate < item.distance {
+                    item.distance = candidate;
+                    item.near = in_tree;
                 }
             }
         }
@@ -585,7 +597,7 @@ impl Search<'_> {
     }
 
     /// Resolve one physical terminal's placed pads and any internal jumper islands.
-    fn pad_islands(&self, board: &Board, footprint: &Footprint, physical: &str) -> Option<Vec<(Point, Option<(u64, usize)>)>> {
+    fn pad_islands(&self, board: &Board, footprint: &Footprint, physical: &str) -> Option<Vec<PadIsland>> {
         let jumpers = self.jumper_of.get(&footprint.id);
         footprint
             .pads_for(physical)
