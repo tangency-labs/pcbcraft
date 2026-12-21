@@ -1,6 +1,6 @@
 //! Read-only output recipe capture and generation, independent of any destination.
 
-use super::{Archive, DrillChart, Manifest, OutlineView, Output, Selection};
+use super::{Archive, DrillCensus, DrillChart, Manifest, OutlineView, Output, Selection};
 use crate::{
     CommandError, Project, Session,
     board::{drc::CompletedCheck, fill::CapturedZoneFill, origin::Resolved, output_recipe::Units, rules, view::BoardTarget},
@@ -89,9 +89,22 @@ pub struct RunRecord {
     /// Freshness and clean/failed/stale summary of the supplied completed DRC for this capture;
     /// never a release authorization or ERC verdict.
     pub drc: DrcFreshness,
+    /// Independent drill read-back for this run, absent when drills were not selected.
+    pub drill_census: Option<DrillCensus>,
     /// Generator version and integrity of exactly the delivered members, as in the default ZIP.
     #[serde(flatten)]
     pub manifest: Manifest,
+}
+
+impl RunRecord {
+    /// Derive the capture identity from its runtime revision and binary logical document digest.
+    pub fn snapshot_fingerprint(revision: u64, digest: &[u8; 32]) -> String {
+        let mut capture = Sha256::new();
+        capture.update(b"pcbcraft:fabrication-capture:1\0");
+        capture.update(revision.to_be_bytes());
+        capture.update(digest);
+        format!("{:x}", capture.finalize())
+    }
 }
 
 /// In-memory fabrication files and their source record, with no publication side effects.
@@ -184,11 +197,7 @@ impl Session {
             .map_err(|error| CommandError::Unavailable(format!("The fabrication source could not be identified: {error}")))?;
         let snapshot_sha256 = format!("{snapshot_digest:x}");
         let source_revision = snapshot_sha256.chars().take(24).collect();
-        let mut capture = Sha256::new();
-        capture.update(b"pcbcraft:fabrication-capture:1\0");
-        capture.update(editor_revision.to_be_bytes());
-        capture.update(snapshot_digest);
-        let snapshot_id = format!("{:x}", capture.finalize());
+        let snapshot_id = RunRecord::snapshot_fingerprint(editor_revision, &snapshot_digest.into());
         Ok(CapturedRun {
             project,
             target,
@@ -281,6 +290,7 @@ impl CapturedRun {
             recipe_sha256: format!("{:x}", Sha256::digest(recipe_bytes)),
             origin: fabrication.origin,
             drc: self.drc,
+            drill_census: fabrication.drill_census,
             manifest,
         };
         Ok(GeneratedRun { files: fabrication.files, drill_chart: fabrication.drill_chart, outline: fabrication.outline, record, archive })

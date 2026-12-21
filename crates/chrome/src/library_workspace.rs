@@ -444,6 +444,21 @@ pub fn weighted_sortable_table(
     empty: &str,
     height: f32,
 ) -> Option<usize> {
+    sortable_table_with_cells(ui, id, headers, sort, rows, (empty, height, None), |_, _, _| false)
+}
+
+/// Like [`weighted_sortable_table`], but let the host draw an interactive cell at a display
+/// row and column. Return false to keep the ordinary label and row click behavior.
+/// The active display row still draws off screen so its editor retains widget focus.
+pub fn sortable_table_with_cells(
+    ui: &mut Ui,
+    id: &str,
+    headers: &[(&str, f32)],
+    sort: &mut ColumnSort,
+    rows: &[TableEntry],
+    (empty, height, active_row): (&str, f32, Option<usize>),
+    mut draw: impl FnMut(&mut Ui, usize, usize) -> bool,
+) -> Option<usize> {
     // Each column keeps room for its heading and sort chevron, so a wide table fits by eliding
     // cells instead of pushing its last columns past the frame.
     let t = solidcraft_theme::Tokens::get();
@@ -470,7 +485,7 @@ pub fn weighted_sortable_table(
             });
             for (index, entry) in rows.iter().enumerate() {
                 let mut fold = false;
-                let response = table.row_visible(ui, &entry.key, entry.selected, false, |row| {
+                let response = table.row_visible(ui, &entry.key, entry.selected, active_row == Some(index), |row| {
                     for (column, cell) in entry.cells.iter().enumerate() {
                         row.cell(|ui| {
                             crate::theme::selected_row_text(ui, entry.selected);
@@ -488,6 +503,9 @@ pub fn weighted_sortable_table(
                                     )
                                     .clicked();
                                 }
+                            }
+                            if draw(ui, index, column) {
+                                return;
                             }
                             let text = if entry.branch.is_some() { RichText::new(cell).strong() } else { RichText::new(cell) };
                             ui.add(egui::Label::new(text).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(cell);
@@ -809,7 +827,7 @@ pub fn type_filter(ui: &mut Ui, current: &mut usize) {
     *current = TYPES.iter().position(|s| *s == value).unwrap_or(0);
 }
 
-/// The single acquisition action leads to folder/bundle selection on either platform.
+/// Folder and bundle selection for native libraries on either platform.
 pub fn add_choices(ui: &mut Ui) -> (bool, bool) {
     ui.set_min_width(Tokens::get().control_height * 8.0);
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -817,10 +835,21 @@ pub fn add_choices(ui: &mut Ui) -> (bool, bool) {
         .tool_icon(crate::workspace::ToolIcon::LibraryFolder(crate::workspace::LibraryFolderAction::Add))
         .show(ui);
     let bundle = crate::MenuItem::new("Choose bundle…").tool_icon(crate::workspace::ToolIcon::Shared("library")).show(ui);
-    crate::menu::separator(ui);
-    crate::MenuItem::new("Connect Git…").enabled(false).show(ui);
-    crate::MenuItem::new("Connect remote catalog…").enabled(false).show(ui);
     (folder, bundle)
+}
+
+/// Available provider choices for **Add connection +**, with no disabled placeholder rows.
+/// Each entry supplies `(label, handle)` so the menu row publishes a stable live MCP target.
+pub fn connection_choices(ui: &mut Ui, providers: &[(&str, &str)]) -> Option<usize> {
+    ui.set_min_width(Tokens::get().control_height * 8.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut chosen = None;
+    for (index, &(label, handle)) in providers.iter().enumerate() {
+        if crate::MenuItem::new(label).named(handle).show(ui) {
+            chosen = Some(index);
+        }
+    }
+    chosen
 }
 
 /// Main item titles use the same interface introduction face as the app's catalog forms.

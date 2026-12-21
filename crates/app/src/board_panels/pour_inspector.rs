@@ -382,14 +382,17 @@ impl State {
         cache.fill_state.clone()
     }
 
-    /// Render the floating Pour Inspector card and handle Up/Down arrow-key pour stepping.
+    /// Render the Pour Inspector through its own panel, docked in `dock` or floating over
+    /// `canvas`, and handle Up/Down arrow-key pour stepping.
     /// Consuming Up/Down here runs before the board pane's nudge handler, so stepping never
     /// nudges selected footprints or copper and never mutates the board.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
-        area: Rect,
+        panel: &mut workspace::panels::Panel,
+        canvas: Rect,
+        dock: Rect,
         view_id: ViewId,
         view: BoardView<'_>,
         revision: u64,
@@ -404,7 +407,7 @@ impl State {
             return (Rect::NOTHING, None);
         }
         let fill_state = self.refresh(view, revision, appearance);
-        let (rect, request) = self.show_card(ui, area, view_id, &fill_state, viewport, mirrored, enabled);
+        let (rect, request) = self.show_card(ui, panel, canvas, dock, view_id, &fill_state, viewport, mirrored, enabled);
         let center = request.and_then(|key| {
             let zone = view.zones().iter().find(|zone| zone.id == key.zone)?;
             let fill = self.cache.as_ref()?.fill.as_ref();
@@ -414,11 +417,16 @@ impl State {
         (rect, center)
     }
 
+    /// The shared panel owns floating size and docked width. The dock supplies the remaining height.
+    /// An enabled, expanded list handles plain Up/Down when no popup or other editor owns the keys.
+    /// Either close button clears the inspector and discards pending centering for this frame.
     #[allow(clippy::too_many_arguments)]
     fn show_card(
         &mut self,
         ui: &mut Ui,
-        area: Rect,
+        panel: &mut workspace::panels::Panel,
+        canvas: Rect,
+        dock: Rect,
         view_id: ViewId,
         fill_state: &FillState,
         viewport: Option<Rect>,
@@ -446,145 +454,140 @@ impl State {
         }
 
         let scope = format!("pour_inspector:{}", view_id.0);
-        let collapse_handle = format!("{scope}:collapse");
-        let width = area.width().clamp(240.0, chrome::CARD_WIDTH);
+        // The overview and row list grow with the panel; the user sets its size.
+        let height = panel.resizable_height(canvas, dock);
+        let width = (canvas.width() * 0.4).clamp(240.0, chrome::CARD_WIDTH);
         let mut clicked_row: Option<PourKey> = None;
         let mut close_clicked = false;
         let mut overview_rect = Rect::NOTHING;
         let mut center_request = None;
-        let (rect, toggle) = ui
+        let (rect, toggle, header_close) = ui
             .add_enabled_ui(enabled, |ui| {
-                workspace::named_floating_card_width(
-                    ui,
-                    Id::unique(("pour_inspector", view_id.0)),
-                    "Pour Inspector",
-                    area,
-                    self.collapsed,
-                    true,
-                    width,
-                    &collapse_handle,
-                    |ui| {
-                        if self.rows.is_empty() {
-                            ui.label(shell::dim("No copper pours on this board."));
-                        } else {
-                            match fill_state {
-                                FillState::Ready => {}
-                                FillState::Pending => {
-                                    ui.label(shell::dim("Copper fill pending — metrics will update when fill finishes."));
-                                }
-                                FillState::Unfilled => {
-                                    ui.label(shell::dim("Copper pours are unfilled. Use Pour copper to calculate fill metrics."));
-                                }
-                                FillState::Unavailable(message) => {
-                                    ui.label(shell::error(format!("Fill unavailable: {message}")));
-                                }
+                let id = Id::unique(("pour_inspector", view_id.0));
+                let alias = format!("{scope}:collapse");
+                panel.show_resizable_with_alias(ui, id, "Pour Inspector", canvas, dock, self.collapsed, width, Some(&alias), |ui| {
+                    if self.rows.is_empty() {
+                        ui.label(shell::dim("No copper pours on this board."));
+                    } else {
+                        match fill_state {
+                            FillState::Ready => {}
+                            FillState::Pending => {
+                                ui.label(shell::dim("Copper fill pending — metrics will update when fill finishes."));
                             }
-                            let mut overview_shown_height = 0.0_f32;
-                            if let Some(overview) = self.cache.as_ref().map(|c| &c.overview).filter(|ov| ov.bounds.is_finite()) {
-                                let row_colors: BTreeMap<PourKey, Color32> = self.rows.iter().map(|r| (r.key, r.layer_color)).collect();
-                                let colors: Vec<Color32> =
-                                    overview.pour_keys.iter().map(|key| row_colors.get(key).copied().unwrap_or(Color32::TRANSPARENT)).collect();
-                                let highlighted_index = self.highlighted.and_then(|key| overview.pour_keys.iter().position(|k| *k == key));
-                                let highlighted_row = self.highlighted.and_then(|key| self.rows.iter().find(|r| r.key == key));
-                                let highlighted_label = highlighted_row.map(|r| (r.net.as_str(), r.layer.as_str(), r.layer_color));
-                                let accessible = match highlighted_row {
-                                    Some(row) => format!("Board overview: highlighting {} on {}", row.net, row.layer),
-                                    None => "Board overview: no pour selected".to_owned(),
-                                };
-                                let overview_height = (area.height() * 0.28).clamp(84.0, chrome::OVERVIEW_HEIGHT);
-                                let ov_data = chrome::Overview {
-                                    bounds: overview.bounds,
-                                    outlines: &overview.outlines,
-                                    pours: &overview.pours,
-                                    colors: &colors,
-                                    highlighted: highlighted_index,
-                                    highlighted_label,
-                                    viewport,
-                                    mirrored,
-                                };
-                                let ov_handle = format!("{scope}:overview");
-                                let ov_response = chrome::overview(
-                                    ui,
-                                    Id::unique(("pour_inspector_overview", view_id.0)),
-                                    overview_height,
-                                    &ov_data,
-                                    &accessible,
-                                    Some(&ov_handle),
-                                );
-                                overview_rect = ov_response.rect;
-                                if enabled && ov_response.clicked() {
-                                    center_request = self.highlighted;
-                                    ov_response.surrender_focus();
-                                }
-                                overview_shown_height = overview_height;
-                                ui.add_space(4.0);
+                            FillState::Unfilled => {
+                                ui.label(shell::dim("Copper pours are unfilled. Use Pour copper to calculate fill metrics."));
                             }
-                            chrome::header(ui);
-                            let mut show_rows = |ui: &mut Ui| {
-                                for row in &self.rows {
-                                    let highlighted = self.highlighted == Some(row.key);
-                                    let pieces_text = chrome::format_count(row.pieces);
-                                    let cov_text = row.coverage_percent.map_or_else(|| "—".to_owned(), chrome::format_coverage);
-                                    let vias_text = chrome::format_count(row.stitching_vias);
-                                    let accessible = format!(
-                                        "Pour {} on {} priority {} pieces {} coverage {} stitching vias {}",
-                                        row.net, row.layer, row.priority, pieces_text, cov_text, vias_text
-                                    );
-                                    let handle = format!("{scope}:row:{}:{}", row.key.zone, row.key.layer);
-                                    let response = chrome::row(
-                                        ui,
-                                        row_id(row.key),
-                                        &chrome::Row {
-                                            net: &row.net,
-                                            layer: &row.layer,
-                                            layer_color: row.layer_color,
-                                            priority: row.priority,
-                                            pieces: row.pieces,
-                                            coverage_percent: row.coverage_percent,
-                                            stitching_vias: row.stitching_vias,
-                                            highlighted,
-                                        },
-                                        &accessible,
-                                        Some(&handle),
-                                    );
-                                    if highlighted && stepped {
-                                        response.scroll_to_me(None);
-                                        if row_focused {
-                                            response.request_focus();
-                                        }
-                                    }
-                                    if response.has_focus() {
-                                        let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
-                                        ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
-                                    }
-                                    if response.clicked() {
-                                        clicked_row = Some(row.key);
-                                    }
-                                }
+                            FillState::Unavailable(message) => {
+                                ui.label(shell::error(format!("Fill unavailable: {message}")));
+                            }
+                        }
+                        let mut overview_shown_height = 0.0_f32;
+                        if let Some(overview) = self.cache.as_ref().map(|c| &c.overview).filter(|ov| ov.bounds.is_finite()) {
+                            let row_colors: BTreeMap<PourKey, Color32> = self.rows.iter().map(|r| (r.key, r.layer_color)).collect();
+                            let colors: Vec<Color32> =
+                                overview.pour_keys.iter().map(|key| row_colors.get(key).copied().unwrap_or(Color32::TRANSPARENT)).collect();
+                            let highlighted_index = self.highlighted.and_then(|key| overview.pour_keys.iter().position(|k| *k == key));
+                            let highlighted_row = self.highlighted.and_then(|key| self.rows.iter().find(|r| r.key == key));
+                            let highlighted_label = highlighted_row.map(|r| (r.net.as_str(), r.layer.as_str(), r.layer_color));
+                            let accessible = match highlighted_row {
+                                Some(row) => format!("Board overview: highlighting {} on {}", row.net, row.layer),
+                                None => "Board overview: no pour selected".to_owned(),
                             };
-                            let rows_max_height = (area.height() - overview_shown_height - 160.0).max(72.0);
-                            let rows_needed = self.rows.len() as f32 * 26.0 + 4.0;
-                            if overview_shown_height > 0.0 && rows_needed > rows_max_height {
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("pour_inspector_rows", view_id.0))
-                                    .max_height(rows_max_height)
-                                    .min_scrolled_height(0.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, show_rows);
-                            } else {
-                                show_rows(ui);
+                            // A taller panel gives the overview more room, up to its own width,
+                            // while leaving space for the table below.
+                            let overview_height = (height * 0.4).min(ui.available_width()).min(height - 240.0).max(84.0);
+                            let ov_data = chrome::Overview {
+                                bounds: overview.bounds,
+                                outlines: &overview.outlines,
+                                pours: &overview.pours,
+                                colors: &colors,
+                                highlighted: highlighted_index,
+                                highlighted_label,
+                                viewport,
+                                mirrored,
+                            };
+                            let ov_handle = format!("{scope}:overview");
+                            let ov_response = chrome::overview(
+                                ui,
+                                Id::unique(("pour_inspector_overview", view_id.0)),
+                                overview_height,
+                                &ov_data,
+                                &accessible,
+                                Some(&ov_handle),
+                            );
+                            overview_rect = ov_response.rect;
+                            if enabled && ov_response.clicked() {
+                                center_request = self.highlighted;
+                                ov_response.surrender_focus();
                             }
+                            overview_shown_height = overview_height;
                             ui.add_space(4.0);
-                            ui.label(shell::dim("Use Up/Down arrows to step through pours on the canvas."));
+                        }
+                        chrome::header(ui);
+                        let mut show_rows = |ui: &mut Ui| {
+                            for row in &self.rows {
+                                let highlighted = self.highlighted == Some(row.key);
+                                let pieces_text = chrome::format_count(row.pieces);
+                                let cov_text = row.coverage_percent.map_or_else(|| "—".to_owned(), chrome::format_coverage);
+                                let vias_text = chrome::format_count(row.stitching_vias);
+                                let accessible = format!(
+                                    "Pour {} on {} priority {} pieces {} coverage {} stitching vias {}",
+                                    row.net, row.layer, row.priority, pieces_text, cov_text, vias_text
+                                );
+                                let handle = format!("{scope}:row:{}:{}", row.key.zone, row.key.layer);
+                                let response = chrome::row(
+                                    ui,
+                                    row_id(row.key),
+                                    &chrome::Row {
+                                        net: &row.net,
+                                        layer: &row.layer,
+                                        layer_color: row.layer_color,
+                                        priority: row.priority,
+                                        pieces: row.pieces,
+                                        coverage_percent: row.coverage_percent,
+                                        stitching_vias: row.stitching_vias,
+                                        highlighted,
+                                    },
+                                    &accessible,
+                                    Some(&handle),
+                                );
+                                if highlighted && stepped {
+                                    response.scroll_to_me(None);
+                                    if row_focused {
+                                        response.request_focus();
+                                    }
+                                }
+                                if response.has_focus() {
+                                    let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+                                    ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
+                                }
+                                if response.clicked() {
+                                    clicked_row = Some(row.key);
+                                }
+                            }
+                        };
+                        let rows_max_height = (height - overview_shown_height - 160.0).max(72.0);
+                        let rows_needed = self.rows.len() as f32 * 26.0 + 4.0;
+                        if overview_shown_height > 0.0 && rows_needed > rows_max_height {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("pour_inspector_rows", view_id.0))
+                                .max_height(rows_max_height)
+                                .min_scrolled_height(0.0)
+                                .auto_shrink([false, true])
+                                .show(ui, show_rows);
+                        } else {
+                            show_rows(ui);
                         }
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if controls::named_button(ui, true, "Close", format!("{scope}:close")).clicked() {
-                                close_clicked = true;
-                            }
-                        });
-                    },
-                )
+                        ui.label(shell::dim("Use Up/Down arrows to step through pours on the canvas."));
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if controls::named_button(ui, true, "Close", format!("{scope}:close")).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                })
             })
             .inner;
         if enabled && toggle {
@@ -593,7 +596,7 @@ impl State {
         if enabled && let Some(key) = clicked_row {
             self.highlighted = Some(key);
         }
-        if enabled && close_clicked {
+        if enabled && (close_clicked || header_close) {
             self.set_open(false);
             return (Rect::NOTHING, None);
         }
@@ -622,8 +625,8 @@ fn consume_vertical_steps(input: &mut egui::InputState) -> Vec<bool> {
 }
 
 impl crate::PcbApp {
-    /// Render the active board view's floating Pour Inspector card.
-    pub(crate) fn pour_inspector_panel(&mut self, ui: &mut Ui, area: Rect) -> Rect {
+    /// Draw the active board's Pour Inspector in its dock or floating within the canvas.
+    pub(crate) fn pour_inspector_panel(&mut self, ui: &mut Ui, canvas: Rect, dock: Rect) -> Rect {
         let enabled = ui.is_enabled()
             && matches!(self.dialog, crate::Dialog::None)
             && !self.parts.is_modal()
@@ -639,10 +642,15 @@ impl crate::PcbApp {
         };
         let viewport = self.views.active.camera.visible_bounds_nm().map(|[min, max]| Rect::from_min_max(nm_point_to_mm(min), nm_point_to_mm(max)));
         let mirrored = self.views.active.camera.mirrored();
+        let view = &mut self.views.active;
+        let panel = &mut view.panels[crate::workspace_panels::POURS];
+        // The overview grows with the panel, so it takes its share of the column rather than
+        // asking for the height it has now.
+        panel.want_full_height();
         let (rect, center) =
-            self.views.active.board.pour_inspector.show(ui, area, view_id, board, revision, &self.board_appearance, viewport, mirrored, enabled);
+            view.board.pour_inspector.show(ui, panel, canvas, dock, view_id, board, revision, &self.board_appearance, viewport, mirrored, enabled);
         if let Some(point) = center {
-            self.views.active.camera.request_center(point);
+            view.camera.request_center(point);
             ui.ctx().request_repaint();
         }
         rect
@@ -690,7 +698,9 @@ pub(crate) mod tests {
         Harness::builder().with_context_setup(pcbcraft_chrome::install).with_max_steps(64).with_size(egui::vec2(600.0, 300.0)).build_ui_state(
             |ui, state: &mut State| {
                 let area = ui.available_rect_before_wrap();
-                state.show_card(ui, area, ViewId(1), &FillState::Ready, None, false, true);
+                let mut panel = workspace::panels::Panel::new(workspace::panels::Position::Right);
+                panel.want_full_height();
+                state.show_card(ui, &mut panel, area, area, ViewId(1), &FillState::Ready, None, false, true);
             },
             state,
         )
@@ -1234,7 +1244,7 @@ pub(crate) mod tests {
                 |ui, app: &mut PcbApp| {
                     let area = ui.available_rect_before_wrap();
                     ui.add_enabled_ui(false, |ui| {
-                        app.pour_inspector_panel(ui, area);
+                        app.pour_inspector_panel(ui, area, area);
                     });
                 },
                 app,
@@ -1749,7 +1759,9 @@ pub(crate) mod tests {
             Harness::builder().with_context_setup(pcbcraft_chrome::install).with_max_steps(64).with_size(egui::vec2(600.0, 420.0)).build_ui_state(
                 |ui, state: &mut State| {
                     let area = ui.available_rect_before_wrap();
-                    state.show_card(ui, area, ViewId(1), &FillState::Ready, None, false, true);
+                    let mut panel = workspace::panels::Panel::new(workspace::panels::Position::Right);
+                    panel.want_full_height();
+                    state.show_card(ui, &mut panel, area, area, ViewId(1), &FillState::Ready, None, false, true);
                 },
                 state,
             );

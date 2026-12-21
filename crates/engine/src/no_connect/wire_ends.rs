@@ -204,7 +204,9 @@ impl Project {
 
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
     /// actual pin connectivity and other ERC/DRC rules remain authoritative.
-    pub(super) fn check_wire_no_connects(&self, report: &mut Report) {
+    /// Findings `screen` covers are left out.
+    pub(super) fn check_wire_no_connects(&self, report: &mut Report, screen: &mut Screen) {
+        let graph = self.borrowed_electrical_connectivity();
         for (index, sheet_doc) in self.sheets.iter().enumerate() {
             if sheet_doc.junctions.is_empty() {
                 continue;
@@ -244,16 +246,19 @@ impl Project {
                     }
                 }
                 if let Some(rule) = rule {
+                    let key = format!("{rule}/{}", target.junction);
+                    let circuit = || {
+                        let net = graph.net_index_for_endpoint(WireEndpoint::Junction(id));
+                        net.map(|net| waivers::counted(graph.net_names(net), waivers::pins_on_net(self, graph, net))).unwrap_or_default()
+                    };
+                    let finding = WireFinding { key: key.clone(), rule, severity: if marked { "error" } else { "warning" }, target, appearance };
+                    if screen.covers(&key, None, circuit, || waivers::Finding::WireEnd(finding.clone())) {
+                        continue;
+                    }
                     report.total_findings += 1;
                     report.total_errors += usize::from(marked);
                     if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
-                        report.wire_findings.push(WireFinding {
-                            key: format!("{rule}/{}", target.junction),
-                            rule,
-                            severity: if marked { "error" } else { "warning" },
-                            target,
-                            appearance,
-                        });
+                        report.wire_findings.push(finding);
                     }
                 }
             }

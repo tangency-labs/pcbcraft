@@ -68,6 +68,44 @@ fn completed_check(session: &Session, params: &Value) -> CompletedCheck {
     panic!("fixture DRC did not complete");
 }
 
+/// A saved recipe selects the original outline layer, even after another precedes it.
+#[test]
+fn selected_outline_keeps_the_saved_gerber_layer() {
+    let (mut s, content) = clean_fixture();
+    let first = Uuid::from_u128(0x101);
+    let mechanical = Uuid::from_u128(0x102);
+    let mut setup = json!(s.project().unwrap().board_setup().unwrap());
+    let layers = setup["layers"].as_array_mut().unwrap();
+    layers.insert(0, json!({"id":first,"name":"Alternate outline","purpose":"outline"}));
+    layers.push(json!({"id":mechanical,"name":"Mechanical","purpose":"mechanical"}));
+    s.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let p = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    let points = [p(0, 0), p(20_000_000, 0), p(20_000_000, 20_000_000), p(0, 20_000_000)];
+    s.apply(ADD_DRAWING, &json!({"layer":mechanical,"points":points,"closed":true,"stroke_nm":150_000,"expected_revision":s.revision()})).unwrap();
+    let source = view(&s).drawings().into_iter().find(|d| d.layer == mechanical).unwrap().id;
+    set_recipe(&mut s, &content);
+    let generate = |s: &Session| s.capture_fabrication_run(RECIPE, s.revision(), None).unwrap().generate().unwrap();
+    let before = generate(&s);
+    let mut params = json!({"drawings":[source],"expected_revision":s.revision(),"dry_run":true});
+    let preview = s.execute(crate::SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
+    assert_eq!(preview["outline_from_drawings"]["layer"], content["gerber_layers"][0]);
+    params["dry_run"] = json!(false);
+    s.apply(crate::SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
+    assert_ne!(generate(&s).files, before.files);
+
+    // A split profile needs an explicit decision rather than a silent layer change.
+    let cutout = [p(1_000_000, 1_000_000), p(2_000_000, 1_000_000), p(1_000_000, 2_000_000)];
+    s.apply(ADD_DRAWING, &json!({"layer":first,"points":cutout,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let revision = s.revision();
+    params["expected_revision"] = json!(revision);
+    let error = s.execute(crate::SET_OUTLINE_FROM_DRAWINGS, &params).unwrap_err();
+    assert!(error.to_string().contains("multiple Board Outline layers"));
+    assert_eq!(s.revision(), revision);
+    params["layer"] = content["gerber_layers"][0].clone();
+    s.apply(crate::SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
+    generate(&s);
+}
+
 /// A clean DRC records `Clean`, stays isolated in an already captured run across later edits,
 /// and turns `Stale` on any post-capture edit while a fresh check restores `Clean`.
 #[test]
