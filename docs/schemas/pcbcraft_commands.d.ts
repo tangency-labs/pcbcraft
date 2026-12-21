@@ -176,6 +176,7 @@ export interface CommandSignatures {
     };
     "path": string;
     "source": string;
+    "wait"?: boolean;
   }): unknown;
   /** Window command. */
   "app.library_new"(options: {
@@ -227,7 +228,8 @@ export interface CommandSignatures {
     "path"?: string;
     "reference"?: string;
     "source"?: string;
-    "view": number;
+    "view"?: number;
+    "wait"?: boolean;
   }): unknown;
   /** Window command. */
   "app.library_verify_model_import"(options: Record<string, never>): unknown;
