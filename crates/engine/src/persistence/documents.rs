@@ -3842,6 +3842,15 @@ pub(crate) fn design_rules_entry(rules: &[Arc<crate::design_rules::Rule>]) -> Re
     Ok(format!("  \"design_rules\": {},\n", crate::design_rules::encode(rules)?))
 }
 
+/// The exact `schematic_directives` entry the native writer adds to `project.json`; empty without
+/// directives. Encoding does not check targets against the project's catalogs.
+pub(crate) fn schematic_directives_entry(directives: &[crate::directives::Directive]) -> Result<String, String> {
+    if directives.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("  \"schematic_directives\": {},\n", json(&directives)?))
+}
+
 /// Apply the native writer's project-document and folder-total limits to `documents` plus
 /// `omitted` bytes that a disposable encoding left out of `project.json` but the saved folder
 /// writes there. Model assets count against their own total, as in [`check_documents`].
@@ -4564,7 +4573,7 @@ impl DocumentsEncoder {
                         self.bytes.extend_from_slice(design_rules_entry(&p.design_rules)?.as_bytes());
                     }
                     if !p.schematic_directives().is_empty() {
-                        writeln!(self.bytes, "  \"schematic_directives\": {},", json(&p.schematic_directives())?).map_err(|e| e.to_string())?;
+                        self.bytes.extend_from_slice(schematic_directives_entry(p.schematic_directives())?.as_bytes());
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.
