@@ -1320,11 +1320,14 @@ fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
     let rb1 = h.place_part("passive-node", "R2", "10k");
     let rb2 = h.place_part("passive-node", "R3", "10k");
     let rb3 = h.place_part("passive-node", "R4", "10k");
+    let rb4 = h.place_part("passive-node", "R5", "10k");
 
     h.connect(&u1, "1", &ra, "1");
     h.label_pin(&u1, "1", "RET_A");
     h.connect(&rb1, "1", &rb2, "1");
     h.connect(&rb2, "1", &rb3, "1");
+    let middle_b = h.session.project().unwrap().wires().last().unwrap().id();
+    h.connect(&rb3, "1", &rb4, "1");
 
     let a_id = h.promote_pin(&u1, "1");
     let b_id = h.promote_pin(&rb1, "1");
@@ -1340,22 +1343,9 @@ fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
     assert!(before.unresolved.iter().any(|item| item.kind == UnresolvedKind::MissingPowerRole));
     assert!(!before.unresolved.iter().any(|item| item.kind == UnresolvedKind::RuleVoltageNeedsReview));
 
-    // Split B by moving rb3 away with disconnect:true; {rb1, rb2} retains b_id and flags net_split.
-    let sheet = h.session.project().unwrap().sheet_target();
+    // Split B by deleting the middle wire; {rb1, rb2} retains b_id and flags net_split.
     let rev = h.session.revision();
-    h.session
-        .apply(
-            crate::MOVE_SYMBOL,
-            &json!({
-                "sheet": sheet.id(),
-                "symbol": rb3,
-                "x_nm": 152_400_000,
-                "y_nm": 50_800_000,
-                "disconnect": true,
-                "expected_revision": rev
-            }),
-        )
-        .unwrap();
+    h.session.apply(crate::DELETE_WIRE, &json!({"wire": middle_b, "expected_revision": rev})).unwrap();
 
     let after = h.session.project().unwrap().power_tree(h.session.revision()).unwrap();
     assert_eq!(after.summary.rails, 1, "stale reference from B must not suppress rail A");
@@ -1387,11 +1377,14 @@ fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
     let u2 = h2.place_part("unrated-load", "U2", "LOAD");
     let ra1 = h2.place_part("passive-node", "R10", "10k");
     let ra2 = h2.place_part("passive-node", "R11", "10k");
-    let rb = h2.place_part("passive-node", "R12", "10k");
-    let rb_end = h2.place_part("passive-node", "R13", "10k");
+    let ra3 = h2.place_part("passive-node", "R12", "10k");
+    let rb = h2.place_part("passive-node", "R13", "10k");
+    let rb_end = h2.place_part("passive-node", "R14", "10k");
 
     h2.connect(&u2, "1", &ra1, "1");
     h2.connect(&ra1, "1", &ra2, "1");
+    let middle_a = h2.session.project().unwrap().wires().last().unwrap().id();
+    h2.connect(&ra2, "1", &ra3, "1");
     h2.label_pin(&u2, "1", "RET_A2");
     h2.connect(&rb, "1", &rb_end, "1");
 
@@ -1400,21 +1393,8 @@ fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
     h2.set_net_voltage_vs_earth(a2_id, "0");
 
     // Split A retaining a2_id on {u2, ra1}, then save a current reference from B to A.
-    let sheet2 = h2.session.project().unwrap().sheet_target();
     let rev2 = h2.session.revision();
-    h2.session
-        .apply(
-            crate::MOVE_SYMBOL,
-            &json!({
-                "sheet": sheet2.id(),
-                "symbol": ra2,
-                "x_nm": 152_400_000,
-                "y_nm": 50_800_000,
-                "disconnect": true,
-                "expected_revision": rev2
-            }),
-        )
-        .unwrap();
+    h2.session.apply(crate::DELETE_WIRE, &json!({"wire": middle_a, "expected_revision": rev2})).unwrap();
     h2.set_net_voltage_vs_net(b2_id, "5", a2_id);
 
     let stale_zero = h2.session.project().unwrap().power_tree(h2.session.revision()).unwrap();
