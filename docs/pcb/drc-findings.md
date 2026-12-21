@@ -83,7 +83,13 @@ and the rule metadata is neither part of `measure` nor stored in a waiver.
 violations and repeats waived findings separately. To continue, pass `next` as
 `after` with the same rules and `fingerprint`.
 
-Restart from page one if `stale` is true or if you reconnect to a different
-build. An older build can return the same `fingerprint` and `stale: false` but
-omit `rule_id` and `rule_source`. Validate each page, including the first,
-against the output schema you expect before adding it to the report.
+Compare each page's `revision` with the first page, and restart from page one
+if `revision` changes, if `stale` is true, or if you reconnect to a different
+build. Resetting authored board rules whose values equal the built-in defaults
+advances `revision` and changes `sources` from `board` to `builtin` without
+changing the findings, so `fingerprint` can match, `stale` can stay `false`,
+and both pages can validate while a combined report attributes findings to the
+wrong source. Likewise, an older build can return the same `fingerprint` and
+`stale: false` while omitting `rule_id` and `rule_source`. Validate each page,
+including the first, against the output schema you expect before adding it to
+the report.
