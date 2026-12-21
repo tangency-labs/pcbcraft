@@ -815,3 +815,247 @@ fn ambiguous_legacy_singleton_origin_skips_part() {
     assert_eq!(report.skipped.rows.len(), 1);
     assert_eq!(report.skipped.rows[0].reason, SkipReason::IncompatibleMapping);
 }
+
+/// Build a quad fixture with an extra unmapped auxiliary pad `1aux` at `(0, -2 mm)` and
+/// `2aux` at `(-2 mm, 1 mm)` so internal jumper groups can attach to unmapped pads.
+fn aux_pad_fixture(links: &[(&str, &str, Point)]) -> Fixture {
+    let mut pads: Vec<_> = (1..=14)
+        .map(|n| {
+            let center = pad_center(n);
+            json!({"number":n.to_string(),"center":{"x_nm":center.x_nm,"y_nm":center.y_nm},"width_nm":500_000,"height_nm":500_000,
+            "rotation":0,"shape":"rectangle","copper":"component_side"})
+        })
+        .collect();
+    pads.push(json!({"number":"1aux","center":{"x_nm":0,"y_nm":-2 * MM},"width_nm":500_000,"height_nm":500_000,
+        "rotation":0,"shape":"rectangle","copper":"component_side"}));
+    pads.push(json!({"number":"2aux","center":{"x_nm":-2 * MM,"y_nm":MM},"width_nm":500_000,"height_nm":500_000,
+        "rotation":0,"shape":"rectangle","copper":"component_side"}));
+    let footprint = json!({"format":"pcbcraft-footprint/1","library":SOURCE,"id":"quad-aux","revision":1,"name":"Synthetic aux-pad package",
+        "license":"MIT OR Apache-2.0","source":{"kind":"original","reference":"Synthetic swap proposal test","locator":"quad-aux"},
+        "pads":pads,"graphics":[]});
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source":SOURCE,"documents":{
+                "library.json":MANIFEST,"symbols/quad.json":quad_symbol().to_string(),"footprints/quad.json":footprint.to_string(),
+            }}),
+        )
+        .unwrap();
+    place_quad_symbol(&mut session, 0);
+    let quad = session.project().unwrap().symbols()[0].component;
+    for (i, unit) in ["b", "c", "d", "power"].into_iter().enumerate() {
+        session
+            .apply(
+                PLACE_UNIT,
+                &json!({"component":format!("component-{quad}"),"unit":unit,"x_nm":(i + 1) as i64 * 10 * GRID_NM,"y_nm":0,
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let mapping: serde_json::Map<String, Value> = (1..=14).map(|n| (n.to_string(), json!(n.to_string()))).collect();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":format!("component-{quad}"),"library":SOURCE,"definition":"quad-aux","definition_revision":1,
+            "mapping":mapping,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":format!("component-{quad}"),"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+        .unwrap();
+    for (index, &link_to) in links.iter().enumerate() {
+        link(&mut session, quad, index as i64, link_to);
+    }
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let id = project.board.footprints().iter().find(|footprint| footprint.component == quad).unwrap().id;
+    Fixture { session, quad, footprint: format!("footprint-{id}") }
+}
+
+/// A track touching an unmapped auxiliary jumper pad marks the swappable terminal routed:
+/// skipped by default (`include_routed: false`) and flagged `routed: true` on opt-in.
+/// Also verifies a single-land jumpered terminal never swaps onto an unwired terminal.
+#[test]
+fn auxiliary_jumper_pad_track_marks_terminal_routed() {
+    let mut fixture = aux_pad_fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0))]);
+    let mut snapshot = fixture.session.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
+    let key = board.footprints()[board.by_component[&fixture.quad]].key().unwrap();
+    std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).jumper_groups =
+        vec![super::super::pad_groups::Group { id: "j1".into(), pads: vec!["1".into(), "1aux".into()] }];
+    fixture.session.open_snapshot(snapshot);
+
+    // Route a track touching only unmapped pad 1aux at (0, -2 mm), away from pad 1 at (0, 0).
+    let front = fixture.front();
+    fixture
+        .session
+        .apply(
+            super::super::track::ADD_TRACKS,
+            &json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":-2 * MM},{"x_nm":0,"y_nm":-4 * MM}],
+            "expected_revision":fixture.session.revision()}),
+        )
+        .unwrap();
+
+    let kept = fixture.propose(json!({}));
+    assert_eq!(kept["proposals"], json!({"rows":[],"omitted":0}));
+    let skipped = kept["skipped"]["rows"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{skipped:#?}");
+    assert_eq!((skipped[0]["unit"].as_str(), skipped[0]["reason"].as_str()), (Some("a"), Some("routed")));
+
+    let included = fixture.propose(json!({"include_routed":true}));
+    let rows = included["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!((rows[0]["kind"].as_str(), rows[0]["from"].as_str(), rows[0]["to"].as_str()), (Some("gate"), Some("a"), Some("b")));
+    assert_eq!(rows[0]["routed"], true);
+    assert_eq!(rows[0]["drop_nm"], 20 * MM);
+
+    // Single-land pin 2 with auxiliary jumper 2aux must not swap onto unwired pin 3, which
+    // would leave the jumper group without an accepted net.
+    let mut single_unwired = aux_pad_fixture(&[("a", "2", at(-4 * MM, 6 * MM))]);
+    let mut snapshot = single_unwired.session.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
+    let key = board.footprints()[board.by_component[&single_unwired.quad]].key().unwrap();
+    std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).jumper_groups =
+        vec![super::super::pad_groups::Group { id: "j2".into(), pads: vec!["2".into(), "2aux".into()] }];
+    single_unwired.session.open_snapshot(snapshot);
+    let report = single_unwired.propose(json!({}));
+    assert_eq!(report["proposals"], json!({"rows":[],"omitted":0}));
+}
+
+/// A cross-terminal internal jumper group skips affected swappable members as
+/// `incompatible_mapping` (even with `include_routed: true`) so a proposal never splits a
+/// jumper across two nets and creates an internal short.
+#[test]
+fn cross_terminal_jumper_group_prevents_internal_short_swap() {
+    let mut fixture = fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0))]);
+    // Tie terminal 2 onto the same schematic net as terminal 1 so the cross-terminal jumper
+    // group ["1", "2"] has a single valid accepted net.
+    let unit_a = fixture.session.project().unwrap().symbols().iter().find(|s| s.component == fixture.quad && s.unit == "a").unwrap().id();
+    fixture
+        .session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":unit_a,"terminal":"1"},"to":{"symbol":unit_a,"terminal":"2"},
+            "expected_revision":fixture.session.revision()}),
+        )
+        .unwrap();
+    let preview = fixture.session.execute(super::super::update::PREVIEW_UPDATE, &json!({})).unwrap();
+    let token = preview["board_update_preview"]["plan_token"].clone();
+    fixture
+        .session
+        .apply(super::super::update::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":fixture.session.revision()}))
+        .unwrap();
+
+    let mut snapshot = fixture.session.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
+    let key = board.footprints()[board.by_component[&fixture.quad]].key().unwrap();
+    std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).jumper_groups =
+        vec![super::super::pad_groups::Group { id: "short-guard".into(), pads: vec!["1".into(), "2".into()] }];
+    fixture.session.open_snapshot(snapshot);
+
+    for include_routed in [false, true] {
+        let report = fixture.propose(json!({"include_routed":include_routed}));
+        assert_eq!(report["proposals"], json!({"rows":[],"omitted":0}));
+        let skipped = report["skipped"]["rows"].as_array().unwrap();
+        assert!(
+            skipped.iter().any(|row| row["unit"] == "a" && row["reason"] == "incompatible_mapping"),
+            "unit a must be skipped as incompatible_mapping: {skipped:#?}"
+        );
+        assert!(
+            skipped.iter().any(|row| row["terminal"] == "2" && row["reason"] == "incompatible_mapping"),
+            "pin 2 must be skipped as incompatible_mapping: {skipped:#?}"
+        );
+    }
+}
+
+/// When a multi-land terminal's pads are internally jumpered, its inter-land airwire length is
+/// 0 nm and proposal lengths match `placement_report`.
+#[test]
+fn jumpered_multiland_terminal_matches_placement_report_and_zero_inter_land_length() {
+    let add_jumper = |fixture: &mut Fixture| {
+        let mut snapshot = fixture.session.snapshot().unwrap();
+        let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
+        let key = board.footprints()[board.by_component[&fixture.quad]].key().unwrap();
+        std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).jumper_groups =
+            vec![super::super::pad_groups::Group { id: "j2".into(), pads: vec!["2".into(), "2b".into()] }];
+        fixture.session.open_snapshot(snapshot);
+    };
+
+    // Unwired multi-land pin 2 (jumpered pads 2 at (0, 1 mm) and 2b at (0, 3 mm)) receives the
+    // net from pin 3 at (0, 6 mm) connected to (-4 mm, 3 mm): 5 mm before (0 mm inter-land,
+    // matching placement_report) -> 4 mm after (to nearest pad 2b, 0 mm between 2 and 2b).
+    let mut reverse = multiland_fixture(&[("a", "3", at(-4 * MM, 3 * MM))]);
+    add_jumper(&mut reverse);
+    let placement = reverse.session.execute(super::super::placement_report::PLACEMENT_REPORT, &json!({})).unwrap();
+    let report = reverse.propose(json!({}));
+    assert_eq!(placement["placement_report"]["length_nm"], json!(5 * MM));
+    let rows = report["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(
+        (rows[0]["length_before_nm"].as_i64(), rows[0]["length_after_nm"].as_i64(), rows[0]["drop_nm"].as_i64()),
+        (Some(5 * MM), Some(4 * MM), Some(MM))
+    );
+    assert_eq!(report["totals"], json!({"nets":1,"length_before_nm":5 * MM,"length_after_nm":4 * MM,"drop_nm":MM}));
+
+    // Connected jumpered multi-land pin 2 traded for unwired single-land pin 3: external pad at
+    // (-4 mm, 6 mm) gives 5 mm before (matching placement_report; 0 mm between 2 and 2b) ->
+    // 4 mm after on pin 3 plus 0 mm residual inter-land on jumpered pin 2 (1 mm drop).
+    let mut forward = multiland_fixture(&[("a", "2", at(-4 * MM, 6 * MM))]);
+    add_jumper(&mut forward);
+    let placement = forward.session.execute(super::super::placement_report::PLACEMENT_REPORT, &json!({})).unwrap();
+    let report = forward.propose(json!({}));
+    assert_eq!(placement["placement_report"]["length_nm"], json!(5 * MM));
+    let rows = report["proposals"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(
+        (rows[0]["length_before_nm"].as_i64(), rows[0]["length_after_nm"].as_i64(), rows[0]["drop_nm"].as_i64()),
+        (Some(5 * MM), Some(4 * MM), Some(MM))
+    );
+    assert_eq!(report["totals"], json!({"nets":1,"length_before_nm":5 * MM,"length_after_nm":4 * MM,"drop_nm":MM}));
+}
+
+/// On zero-zone boards, pad-copper errors and conflicting internal jumper groups fail closed
+/// with `ErrorCode::Unavailable`, matching the zoned fill path.
+#[test]
+fn zero_zone_board_fails_closed_on_pad_copper_error_and_conflicting_jumpers() {
+    use super::super::{
+        definition::USER_ARTWORK_FORMAT,
+        user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+    };
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+
+    let mut fixture = crosswise();
+    assert!(fixture.view().zones().is_empty());
+    let mut snapshot = fixture.session.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
+    let key = board.footprints()[board.by_component[&fixture.quad]].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: at(0, 5 * MM), max: at(500_000, 5_500_000) },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    fixture.session.open_snapshot(snapshot);
+    assert!(fixture.view().footprints().any(|fp| fp.pad_copper_error.is_some()));
+    assert_eq!(fixture.session.execute(PROPOSE_SWAPS, &json!({})).unwrap_err().code(), ErrorCode::Unavailable);
+
+    // Conflicting internal jumper group across two distinct accepted nets also fails closed.
+    let mut conflict = crosswise();
+    let mut snapshot = conflict.session.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
+    let key = board.footprints()[board.by_component[&conflict.quad]].key().unwrap();
+    std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).jumper_groups =
+        vec![super::super::pad_groups::Group { id: "bad".into(), pads: vec!["1".into(), "4".into()] }];
+    conflict.session.open_snapshot(snapshot);
+    assert_eq!(conflict.session.execute(PROPOSE_SWAPS, &json!({})).unwrap_err().code(), ErrorCode::Unavailable);
+}

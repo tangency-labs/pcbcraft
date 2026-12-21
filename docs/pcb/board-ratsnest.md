@@ -237,17 +237,18 @@ the current project by identity, not by reference. It skips mismatches and parts
 nets with unresolved endpoints rather than estimating partial connections.
 
 Connection length is measured per accepted net as the exact Euclidean minimum spanning
-tree over the net's placed pads, each edge rounded to the nearest nanometre before
-summing: the airwires the ratsnest would draw if the board had no copper. Copper never
-counts as joining pads, so a routed net is measured the same way as an unrouted one, and
-clearance or routability is not considered. This is not a prediction of routed length.
-Only schematic-origin accepted nets transfer between swapped terminals; pad-only ties
-joining an unwired multi-land terminal's own pads stay bound to that physical terminal
-(reported as `null` in `assignments`). When a swap makes a multi-land terminal unwired or
-wires an unwired one, its inter-land spanning length is preserved in the before/after
-lengths and totals so unwired multi-land pins cannot fabricate savings. Legacy baselines
-with an unnamed singleton net of unknown origin skip affected parts as
-`incompatible_mapping`.
+tree over the net's placed pad islands, each edge rounded to the nearest nanometre before
+summing: the airwires the ratsnest would draw if the board had no copper. Pads joined by
+a footprint's accepted internal jumper groups form one island at 0 nm, matching the
+ratsnest and placement report. Copper never counts as joining pads, so a routed net is
+measured the same way as an unrouted one, and clearance or routability is not considered.
+This is not a prediction of routed length. Only schematic-origin accepted nets transfer
+between swapped terminals; pad-only ties joining an unwired multi-land terminal's own
+pads stay bound to that physical terminal (reported as `null` in `assignments`). When a
+swap makes a multi-land terminal unwired or wires an unwired one, its inter-land spanning
+length (respecting internal jumpers) is preserved in the before/after lengths and totals
+so unwired multi-land pins cannot fabricate savings. Legacy baselines with an unnamed
+singleton net of unknown origin skip affected parts as `incompatible_mapping`.
 
 For each placed part with swap groups, the search tries every exchange the groups allow,
 gate groups first and members in declared order, measures the nets the exchange would
@@ -258,14 +259,19 @@ listed in the order they apply, and each one's lengths are measured after the ea
 ones. A gate exchange trades the nets on matching terminal roles; a role every unit of the
 group shares, such as a supply pin, stays where it is.
 
-A member is left out and listed in `skipped` when one of its pads has routed copper (a
-track, arc, via, filled zone or touching pad joins the pad, or it shares a copper island,
-respecting declared direct pad ties), unless `include_routed` is `true`; when one of its
-terminals maps to no pad of the footprint; or, for a whole part, when it has swap groups
-but no placement on the board. A proposal that moves a routed pin is marked `routed`:
-inclusion is for estimation only, and does not change copper. On boards with zones, the
-query captures one ready fill; if pours are pending, removed or failed, or zone contacts
-cannot be resolved, the query is unavailable.
+A member is left out and listed in `skipped` when one of its pads (or any pad internally
+jumpered to it) has routed copper (a track, arc, via, filled zone or touching pad joins
+the pad, or it shares a copper island, respecting declared direct pad ties), unless
+`include_routed` is `true`; when a moving terminal shares an internal jumper group with
+another terminal (`incompatible_mapping`, preventing an internal short; single-land
+jumpered terminals also never swap onto an unwired net); when one of its terminals maps
+to no pad of the footprint; or, for a whole part, when it has swap groups but no
+placement on the board. A proposal that moves a routed pin is marked `routed`: inclusion
+is for estimation only, and does not change copper. On boards with zones, the query
+captures one ready fill; if pours are pending, removed or failed, or zone contacts cannot
+be resolved, the query is unavailable. On zero-zone boards, invalid pad copper, invalid
+net ties, conflicting or unassigned internal jumpers, and unsupported post-machining are
+refused as `unavailable`.
 
 The reply's `swap_proposals` holds:
 

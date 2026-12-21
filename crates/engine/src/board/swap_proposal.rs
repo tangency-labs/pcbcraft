@@ -14,7 +14,7 @@
 use super::{
     Board, Footprint,
     fill::{FillObservation, IslandComponent},
-    pad_groups::DirectPadTies,
+    pad_groups::{DirectPadTies, JumperSet, accepted_jumpers},
     placement_report::{Ranked, airwire_length_nm},
     ratsnest::{DistSq, dist_sq},
     track::{Copper, CopperItems, IslandBuilder, Land, lands},
@@ -144,18 +144,55 @@ fn cut<T>(mut rows: Vec<T>, limit: usize) -> Ranked<T> {
 /// nanometre as [`airwire_length_nm`] rounds an airwire. Every minimum spanning tree has the
 /// same edge lengths, so the total does not depend on how equal edges are chosen.
 pub(super) fn spanning_length_nm(points: &[Point]) -> i64 {
-    let Some((&first, rest)) = points.split_first() else { return 0 };
-    // Points outside the tree so far, each with its squared distance to the nearest tree point.
-    let mut outside: Vec<(Point, DistSq, Point)> = rest.iter().map(|&point| (point, dist_sq(first, point), first)).collect();
-    let mut total = 0_i64;
-    while let Some(index) = outside.iter().enumerate().min_by_key(|(_, (_, distance, _))| *distance).map(|(index, _)| index) {
-        let (joined, _, nearest) = outside.swap_remove(index);
-        total += airwire_length_nm(nearest, joined);
-        for (point, distance, near) in &mut outside {
-            let candidate = dist_sq(joined, *point);
+    let items: Vec<(Point, Option<(u64, usize)>)> = points.iter().map(|&point| (point, None)).collect();
+    spanning_length_islands_nm(&items)
+}
+
+/// Exact Euclidean minimum spanning tree length over placed pad islands, each edge rounded to
+/// the nearest nanometre as [`airwire_length_nm`] rounds an airwire. Pads sharing the same
+/// `Some(island)` (internally jumpered pads on one footprint) are already joined at 0 nm.
+fn spanning_length_islands_nm(points: &[(Point, Option<(u64, usize)>)]) -> i64 {
+    let Some(&(first_point, first_island)) = points.first() else { return 0 };
+    let mut tree = vec![first_point];
+    let mut outside: Vec<(Point, Option<(u64, usize)>, DistSq, Point)> = Vec::with_capacity(points.len().saturating_sub(1));
+    for &(point, island) in &points[1..] {
+        if first_island.is_some() && island == first_island {
+            tree.push(point);
+        } else {
+            outside.push((point, island, dist_sq(first_point, point), first_point));
+        }
+    }
+    for &in_tree in &tree[1..] {
+        for (point, _, distance, near) in &mut outside {
+            let candidate = dist_sq(in_tree, *point);
             if candidate < *distance {
                 *distance = candidate;
-                *near = joined;
+                *near = in_tree;
+            }
+        }
+    }
+    let mut total = 0_i64;
+    while let Some(index) = outside.iter().enumerate().min_by_key(|(_, (_, _, distance, _))| *distance).map(|(index, _)| index) {
+        let (joined, joined_island, _, nearest) = outside.swap_remove(index);
+        total += airwire_length_nm(nearest, joined);
+        let mut added = vec![joined];
+        if let Some(group) = joined_island {
+            let mut i = 0;
+            while i < outside.len() {
+                if outside[i].1 == Some(group) {
+                    added.push(outside.swap_remove(i).0);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for (point, _, distance, near) in &mut outside {
+            for &in_tree in &added {
+                let candidate = dist_sq(in_tree, *point);
+                if candidate < *distance {
+                    *distance = candidate;
+                    *near = in_tree;
+                }
             }
         }
     }
@@ -174,12 +211,29 @@ fn routed_from_copper(copper: &Copper, mut wired: BTreeSet<usize>) -> BTreeSet<(
     copper.pads.iter().filter(|(_, island)| wired.contains(*island)).map(|(key, _)| key.clone()).collect()
 }
 
+/// Propagate routed status across internally jumpered pads on each footprint so copper touching
+/// an auxiliary or peer jumper pad marks every pad in that jumper set routed.
+fn propagate_jumper_routed(routed: &mut BTreeSet<(String, String)>, jumpers: &BTreeMap<u64, Vec<JumperSet<'_>>>) {
+    for (&footprint, sets) in jumpers {
+        let id = format!("footprint-{footprint}");
+        for set in sets {
+            if set.pads.iter().any(|&pad| routed.contains(&(id.clone(), pad.to_owned()))) {
+                for &pad in &set.pads {
+                    routed.insert((id.clone(), pad.to_owned()));
+                }
+            }
+        }
+    }
+}
+
 /// Include contacts with tracks, vias, arcs, direct pad overlaps (respecting intentional net
-/// ties) and zone fills even if a pad is the only object on a filled island. On zoned boards,
-/// capture one ready fill so copper and zone contacts come from the same snapshot, refusing
-/// pending, unfilled or failed fills rather than deciding from partial copper.
-fn routed_pads(view: BoardView<'_>) -> Result<BTreeSet<(String, String)>, String> {
-    if !view.zones().is_empty() {
+/// ties), internal footprint jumpers and zone fills even if a pad is the only object on a filled
+/// island. On zoned boards, capture one ready fill so copper and zone contacts come from the
+/// same snapshot, refusing pending, unfilled or failed fills rather than deciding from partial
+/// copper. On zero-zone boards, enforce the same pad-group and post-machining checks before
+/// building lands so invalid pad copper or groups fail closed.
+fn routed_pads(view: BoardView<'_>, jumpers: &BTreeMap<u64, Vec<JumperSet<'_>>>) -> Result<BTreeSet<(String, String)>, String> {
+    let mut routed = if !view.zones().is_empty() {
         let (_, observation) = view.observe_zone_fill();
         let fill = match observation {
             FillObservation::Ready { fill, .. } => fill,
@@ -195,14 +249,33 @@ fn routed_pads(view: BoardView<'_>) -> Result<BTreeSet<(String, String)>, String
                 }
             }
         }
-        return Ok(routed_from_copper(&fill.copper, wired));
+        routed_from_copper(&fill.copper, wired)
+    } else {
+        view.require_pad_group_drc_support()?;
+        view.require_post_machining_support()?;
+        let lands = lands(view);
+        lands.iter().try_for_each(Land::validate_material)?;
+        let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+        let ties = DirectPadTies::capture(view);
+        let (copper, _) = IslandBuilder::complete_with_arcs(items, Some(&ties))?.finish_with_arcs(items);
+        routed_from_copper(&copper, BTreeSet::new())
+    };
+    propagate_jumper_routed(&mut routed, jumpers);
+    Ok(routed)
+}
+
+/// Terminals of `footprint` whose pads share an internal jumper set with another terminal.
+/// Moving one side of a cross-terminal jumper would split the jumper across nets.
+fn cross_terminal_jumpered<'a>(footprint: &'a Footprint, sets: &[JumperSet<'_>]) -> BTreeSet<&'a str> {
+    let by_pad = footprint.terminals_by_pad();
+    let mut blocked = BTreeSet::new();
+    for set in sets {
+        let terminals: BTreeSet<&str> = set.pads.iter().filter_map(|pad| by_pad.get(pad).copied()).collect();
+        if terminals.len() > 1 {
+            blocked.extend(terminals);
+        }
     }
-    let lands = lands(view);
-    lands.iter().try_for_each(Land::validate_material)?;
-    let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
-    let ties = DirectPadTies::capture(view);
-    let (copper, _) = IslandBuilder::complete_with_arcs(items, Some(&ties))?.finish_with_arcs(items);
-    Ok(routed_from_copper(&copper, BTreeSet::new()))
+    blocked
 }
 
 /// What the pads of one terminal allow, worst last.
@@ -210,15 +283,19 @@ fn routed_pads(view: BoardView<'_>) -> Result<BTreeSet<(String, String)>, String
 enum Pads {
     Free,
     Routed,
+    Incompatible,
     Missing,
 }
 
 impl Pads {
     /// Classify the pads a terminal maps to on one placement.
-    fn of(board: &Board, footprint: &Footprint, routed: &BTreeSet<(String, String)>, terminal: &str) -> Self {
+    fn of(board: &Board, footprint: &Footprint, routed: &BTreeSet<(String, String)>, blocked: &BTreeSet<&str>, terminal: &str) -> Self {
         let numbers = footprint.pads_for(terminal);
         if numbers.is_empty() || numbers.iter().any(|&number| footprint.pad_position(number, board).is_none()) {
             return Self::Missing;
+        }
+        if blocked.contains(terminal) {
+            return Self::Incompatible;
         }
         let id = format!("footprint-{}", footprint.id);
         if numbers.iter().any(|number| routed.contains(&(id.clone(), number.as_str().to_owned()))) { Self::Routed } else { Self::Free }
@@ -230,6 +307,7 @@ impl Pads {
             Self::Free => None,
             Self::Routed if include_routed => None,
             Self::Routed => Some(SkipReason::Routed),
+            Self::Incompatible => Some(SkipReason::IncompatibleMapping),
             Self::Missing => Some(SkipReason::MissingPad),
         }
     }
@@ -255,10 +333,12 @@ fn part_candidates(
     footprint: &Footprint,
     definition: &SymbolDefinition,
     routed: &BTreeSet<(String, String)>,
+    jumpers: &[JumperSet<'_>],
     include_routed: bool,
 ) -> (Vec<Candidate>, Vec<LeftOut>) {
     let groups = definition.swap_groups();
-    let pads = |terminal: &str| Pads::of(board, footprint, routed, terminal);
+    let blocked = cross_terminal_jumpered(footprint, jumpers);
+    let pads = |terminal: &str| Pads::of(board, footprint, routed, &blocked, terminal);
     let mut candidates = Vec::new();
     let mut skipped = Vec::new();
     for group in &groups.gates {
@@ -439,6 +519,11 @@ type Committed = Vec<(usize, Evaluation)>;
 struct Search<'a> {
     view: BoardView<'a>,
     nets: &'a [NetState],
+    /// Per footprint: pad number -> connected internal jumper set index.
+    jumper_of: BTreeMap<u64, BTreeMap<&'a str, usize>>,
+    /// Single-land physical terminals `(component, terminal)` participating in an internal jumper
+    /// set; swapping one to an unwired net would leave its jumper group without an accepted net.
+    single_land_jumpered: BTreeSet<(u64, String)>,
     /// Per searched component: the accepted schematic-origin net of each logical terminal.
     net_of: BTreeMap<u64, BTreeMap<&'a str, usize>>,
     /// Per component: logical terminal -> the physical terminal it now uses.
@@ -498,6 +583,20 @@ impl Search<'_> {
         pairs.iter().flat_map(|(p, q)| [p, q]).filter_map(|physical| self.schematic_net_on(component, physical)).collect()
     }
 
+    /// Resolve one physical terminal's placed pads and any internal jumper islands.
+    fn pad_islands(&self, board: &Board, footprint: &Footprint, physical: &str) -> Option<Vec<(Point, Option<(u64, usize)>)>> {
+        let jumpers = self.jumper_of.get(&footprint.id);
+        footprint
+            .pads_for(physical)
+            .into_iter()
+            .map(|number| {
+                let point = footprint.pad_position(number, board)?;
+                let island = jumpers.and_then(|map| map.get(number.as_str())).map(|&group| (footprint.id, group));
+                Some((point, island))
+            })
+            .collect()
+    }
+
     /// Inter-land spanning length required on one physical terminal when it is unwired.
     /// Single-land terminals need no inter-land copper; multi-land results are cached and charged.
     fn inter_land_length(&mut self, component: u64, physical: &str) -> Result<i64, Exhausted> {
@@ -508,18 +607,16 @@ impl Search<'_> {
         let Some(footprint) = board.by_component.get(&component).and_then(|&index| board.footprints.get(index)) else {
             return Ok(0);
         };
-        let numbers = footprint.pads_for(physical);
-        if numbers.len() <= 1 {
+        if footprint.pads_for(physical).len() <= 1 {
             return Ok(0);
         }
-        let resolved: Option<Vec<Point>> = numbers.into_iter().map(|number| footprint.pad_position(number, board)).collect();
-        let points = resolved.unwrap_or_default();
+        let points = self.pad_islands(board, footprint, physical).unwrap_or_default();
         let count = points.len() as u64;
         self.work = self.work.saturating_add(count.saturating_mul(count).max(1));
         if self.work > self.budget {
             return Err(Exhausted);
         }
-        let length = spanning_length_nm(&points);
+        let length = spanning_length_islands_nm(&points);
         self.pad_only_lengths.entry(component).or_default().insert(physical.to_owned(), length);
         Ok(length)
     }
@@ -532,15 +629,14 @@ impl Search<'_> {
             let Some(footprint) = board.by_component.get(&key.component).and_then(|&index| board.footprints.get(index)) else { continue };
             let physical = self.at.get(&key.component).and_then(|at| at.get(key.terminal.as_str())).map_or(key.terminal.as_str(), String::as_str);
             // Like the ratsnest, a terminal with an unresolved pad contributes no endpoint.
-            let resolved: Option<Vec<Point>> = footprint.pads_for(physical).into_iter().map(|number| footprint.pad_position(number, board)).collect();
-            points.extend(resolved.into_iter().flatten());
+            points.extend(self.pad_islands(board, footprint, physical).into_iter().flatten());
         }
         let count = points.len() as u64;
         self.work = self.work.saturating_add(count.saturating_mul(count).max(1));
         if self.work > self.budget {
             return Err(Exhausted);
         }
-        Ok(spanning_length_nm(&points))
+        Ok(spanning_length_islands_nm(&points))
     }
 
     /// The committed length of one net, measured once.
@@ -612,6 +708,13 @@ impl Search<'_> {
                 if candidate.pairs.iter().any(|(a, b)| used.contains(a) || used.contains(b)) {
                     continue;
                 }
+                let would_unwire_jumper = candidate.pairs.iter().any(|(a, b)| {
+                    (self.single_land_jumpered.contains(&(component, a.clone())) && self.schematic_net_on(component, b).is_none())
+                        || (self.single_land_jumpered.contains(&(component, b.clone())) && self.schematic_net_on(component, a).is_none())
+                });
+                if would_unwire_jumper {
+                    continue;
+                }
                 let evaluation = match self.evaluate(component, &candidate.pairs) {
                     Ok(evaluation) => evaluation,
                     Err(exhausted) => return Err((committed, exhausted)),
@@ -662,7 +765,8 @@ impl BoardView<'_> {
             .filter(|_| self.has_accepted_connectivity())
             .ok_or_else(|| crate::CommandError::Unavailable("board has no accepted connectivity".into()))?;
         let invalid = mapping_failures(project, baseline).map_err(crate::CommandError::Unavailable)?;
-        let routed = routed_pads(self).map_err(crate::CommandError::Unavailable)?;
+        let jumpers = accepted_jumpers(self);
+        let routed = routed_pads(self, &jumpers).map_err(crate::CommandError::Unavailable)?;
         let reference = |footprint: &Footprint| footprint.reference_on(project).map(str::to_owned);
 
         let mut skipped = Vec::new();
@@ -715,7 +819,8 @@ impl BoardView<'_> {
                 break;
             };
             remaining = rest;
-            let (candidates, left_out) = part_candidates(board, footprint, &part.definition, &routed, include_routed);
+            let fp_jumpers = jumpers.get(&footprint.id).map_or(&[][..], Vec::as_slice);
+            let (candidates, left_out) = part_candidates(board, footprint, &part.definition, &routed, fp_jumpers, include_routed);
             for (unit, terminal, reason) in left_out {
                 skipped.push(SkippedMember {
                     footprint: Some(format!("footprint-{}", footprint.id)),
@@ -729,6 +834,29 @@ impl BoardView<'_> {
         }
 
         let searched: BTreeSet<u64> = parts.iter().map(|(footprint, _)| footprint.component).collect();
+        let mut jumper_of = BTreeMap::<u64, BTreeMap<&str, usize>>::new();
+        for (&footprint, sets) in &jumpers {
+            let entry = jumper_of.entry(footprint).or_default();
+            for (group, set) in sets.iter().enumerate() {
+                for &pad in &set.pads {
+                    entry.insert(pad, group);
+                }
+            }
+        }
+        let mut single_land_jumpered = BTreeSet::new();
+        for &(footprint, _) in &parts {
+            let Some(sets) = jumpers.get(&footprint.id) else { continue };
+            let by_pad = footprint.terminals_by_pad();
+            for set in sets {
+                for &pad in &set.pads {
+                    if let Some(&terminal) = by_pad.get(pad)
+                        && footprint.pads_for(terminal).len() == 1
+                    {
+                        single_land_jumpered.insert((footprint.component, terminal.to_owned()));
+                    }
+                }
+            }
+        }
         let mut net_of = BTreeMap::<u64, BTreeMap<&str, usize>>::new();
         for (net, state) in baseline.nets.iter().enumerate() {
             // Only schematic-origin nets are transferable logical assignments; pad-only
@@ -743,6 +871,8 @@ impl BoardView<'_> {
         let mut search = Search {
             view: self,
             nets: &baseline.nets,
+            jumper_of,
+            single_land_jumpered,
             net_of,
             at: BTreeMap::new(),
             on: BTreeMap::new(),
