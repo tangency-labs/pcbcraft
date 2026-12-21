@@ -1774,8 +1774,9 @@ three modes or a per-net **Remove loops** override is enabled):
   or shaping an existing track (**D** / drag) previews the old segments (including cut spans
   of split straight tracks), arcs and redundant internal vias that will be removed. The
   removal overlay includes affected copper on hidden layers without turning those layers on;
-  if affected old copper extends outside the viewport, cleanup waits with an edge indicator
-  until you pan or zoom it into view (or press **Esc** to cancel).
+  if affected old copper extends outside the viewport, cleanup waits with edge indicators
+  pointing toward the off-screen copper until you pan or zoom it into view (or press **Esc**
+  to cancel).
   The edit and cleanup commit together in one undo step across Walkaround, Highlight, Shove,
   Shove-through-vias, and Stop modes. Canceling (**Esc** or **Cancel**) leaves the board
   unchanged. A free Highlight drag that allows copper collisions skips cleanup and

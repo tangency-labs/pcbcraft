@@ -3723,22 +3723,69 @@ pub(super) fn paint(
     }
 }
 
+/// Tracks one representative off-screen point per clipped viewport side (`[left, right, top,
+/// bottom]`) so opposite-side clipping draws outward edge indicators on each clipped edge instead
+/// of averaging an off-screen bounding box back into the interior of the canvas.
+#[derive(Default)]
+struct OffscreenRemovalEdges {
+    sides: [Option<(f32, Pos2)>; 4],
+}
+
+impl OffscreenRemovalEdges {
+    /// Record an off-screen point under its dominant clipped viewport side, keeping the furthest
+    /// overshoot seen on that side.
+    fn note(&mut self, clip: Rect, pos: Pos2) {
+        if !clip.is_positive() || !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
+        let overshoots = [(clip.min.x - pos.x).max(0.), (pos.x - clip.max.x).max(0.), (clip.min.y - pos.y).max(0.), (pos.y - clip.max.y).max(0.)];
+        let (side, over) = overshoots
+            .into_iter()
+            .enumerate()
+            .fold((0usize, 0.0f32), |(best_i, best_o), (i, o)| if o > best_o { (i, o) } else { (best_i, best_o) });
+        if over > 0. && self.sides[side].is_none_or(|(best, _)| over > best) {
+            self.sides[side] = Some((over, pos));
+        }
+    }
+
+    /// Return up to four `(anchor, unit_dir)` edge indicators clamped to the inset viewport
+    /// boundary and pointing strictly outward toward each clipped side's representative point.
+    fn indicators(&self, clip: Rect) -> [Option<(Pos2, egui::Vec2)>; 4] {
+        if !clip.is_positive() {
+            return [None; 4];
+        }
+        let inset = if clip.width() > 20. && clip.height() > 20. { clip.shrink(10.) } else { clip };
+        self.sides.map(|entry| {
+            let (_, target) = entry?;
+            let anchor = inset.clamp(target);
+            let delta = target - anchor;
+            let scale = delta.x.abs().max(delta.y.abs());
+            if !scale.is_finite() || scale <= 0. {
+                return None;
+            }
+            let dir = (delta / scale).normalized();
+            dir.is_finite().then_some((anchor, dir))
+        })
+    }
+}
+
 /// Highlight old track spans (including cut spans of split tracks) and vias that automatic
 /// cleanup would remove when the active route or track-shaping edit commits.
 /// Removal ink is independent of ordinary layer visibility: even a hidden detour is at risk.
-/// Publication is authorized only when every affected item lies inside the visible canvas; any
-/// off-screen affected copper holds publication and shows a directional edge indicator.
+/// Publication is authorized only when every removed segment's endpoints, every removed arc's
+/// projected bounding-box corners, and every removed via's center lie inside the visible canvas;
+/// any off-screen point holds publication and shows outward edge indicator(s) on the clipped
+/// side(s).
 pub(super) fn paint_loop_removal_preview(painter: &egui::Painter, rect: Rect, camera: &Camera, view: BoardView<'_>, state: &mut State) {
     let Some(preview) = state.loop_removal_preview() else { return };
     let clip = painter.clip_rect().intersect(rect);
     let mut all_visible = clip.is_positive();
     let mut has_item = false;
-    let mut offscreen: Option<Rect> = None;
+    let mut offscreen = OffscreenRemovalEdges::default();
     let mut note_point = |pos: Pos2| {
         if !clip.contains(pos) {
             all_visible = false;
-            let point_rect = Rect::from_pos(pos);
-            offscreen = Some(offscreen.map_or(point_rect, |bounds| bounds.union(point_rect)));
+            offscreen.note(clip, pos);
         }
     };
     for span in &preview.removed_segments {
@@ -3799,15 +3846,8 @@ pub(super) fn paint_loop_removal_preview(painter: &egui::Painter, rect: Rect, ca
     if all_visible && has_item {
         state.preparation.painted_removals(painter.ctx().cumulative_frame_nr());
     } else {
-        if clip.is_positive()
-            && let Some(offscreen) = offscreen
-        {
-            let color = pcbcraft_chrome::canvas_scheme::active().collision;
-            let inset = if clip.width() > 20. && clip.height() > 20. { clip.shrink(10.) } else { clip };
-            let target = offscreen.center();
-            let anchor = inset.clamp(target);
-            let dir = (target - anchor).normalized();
-            let dir = if dir.is_finite() && dir.length_sq() > 0. { dir } else { egui::vec2(1., 0.) };
+        let color = pcbcraft_chrome::canvas_scheme::active().collision;
+        for (anchor, dir) in offscreen.indicators(clip).into_iter().flatten() {
             let perp = egui::vec2(-dir.y, dir.x);
             let tip = anchor + dir * 6.;
             let left = anchor - dir * 4. + perp * 5.;
@@ -4627,5 +4667,48 @@ mod tests {
             _ => false,
         });
         assert!(dim_tail_via, "deferred trailing via renders dimmed unhatched");
+    }
+
+    /// Opposite-side and opposite-corner clipping must place each indicator on the inset viewport
+    /// edge pointing strictly outward rather than averaging points back into the canvas interior.
+    #[test]
+    fn clipped_loop_removal_edge_indicators_handle_opposite_sides_and_corners() {
+        let clip = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+
+        // Symmetric top and bottom clipping: two outward edge arrows (up and down), never center.
+        let mut top_bottom = OffscreenRemovalEdges::default();
+        top_bottom.note(clip, egui::pos2(50.0, -20.0));
+        top_bottom.note(clip, egui::pos2(50.0, 120.0));
+        let [left, right, top, bottom] = top_bottom.indicators(clip);
+        assert!(left.is_none() && right.is_none());
+        let (top_anchor, top_dir) = top.expect("top indicator");
+        assert!(top_anchor.distance(egui::pos2(50.0, 10.0)) < 0.01, "got {top_anchor:?}");
+        assert!(top_dir.y < -0.99 && top_dir.x.abs() < 0.01, "got {top_dir:?}");
+        let (bot_anchor, bot_dir) = bottom.expect("bottom indicator");
+        assert!(bot_anchor.distance(egui::pos2(50.0, 90.0)) < 0.01, "got {bot_anchor:?}");
+        assert!(bot_dir.y > 0.99 && bot_dir.x.abs() < 0.01, "got {bot_dir:?}");
+
+        // Symmetric left and right clipping.
+        let mut left_right = OffscreenRemovalEdges::default();
+        left_right.note(clip, egui::pos2(-20.0, 50.0));
+        left_right.note(clip, egui::pos2(120.0, 50.0));
+        let [left, right, top, bottom] = left_right.indicators(clip);
+        assert!(top.is_none() && bottom.is_none());
+        let (left_anchor, left_dir) = left.expect("left indicator");
+        assert!(left_anchor.distance(egui::pos2(10.0, 50.0)) < 0.01);
+        assert!(left_dir.x < -0.99 && left_dir.y.abs() < 0.01);
+        let (right_anchor, right_dir) = right.expect("right indicator");
+        assert!(right_anchor.distance(egui::pos2(90.0, 50.0)) < 0.01);
+        assert!(right_dir.x > 0.99 && right_dir.y.abs() < 0.01);
+
+        // Opposite corners and non-finite points.
+        let mut corners = OffscreenRemovalEdges::default();
+        corners.note(clip, egui::pos2(-20.0, -30.0));
+        corners.note(clip, egui::pos2(120.0, 130.0));
+        corners.note(clip, egui::pos2(f32::NAN, f32::INFINITY));
+        let active: Vec<_> = corners.indicators(clip).into_iter().flatten().collect();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|(a, d)| a.distance(egui::pos2(10.0, 10.0)) < 0.01 && d.x < 0.0 && d.y < 0.0));
+        assert!(active.iter().any(|(a, d)| a.distance(egui::pos2(90.0, 90.0)) < 0.01 && d.x > 0.0 && d.y > 0.0));
     }
 }

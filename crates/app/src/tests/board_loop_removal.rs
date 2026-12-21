@@ -2595,6 +2595,127 @@ fn clipped_loop_removal_preview_holds_commit_until_visible_or_cancelled() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Symmetric top-and-bottom clipping must place outward edge indicators on both the top and bottom
+/// inset edges (never in the middle of the canvas) while keeping publication held until cancelled.
+#[test]
+fn symmetric_top_bottom_clipped_loop_removal_draws_outward_edge_indicators_and_holds() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    let top = layer_named(&h, "Top");
+    let pt_a = p(5_500_000, -1_000_000);
+    let pt_b = p(5_500_000, 1_000_000);
+    let top_outer = p(8_500_000, -12_000_000);
+    let bot_outer = p(8_500_000, 12_000_000);
+
+    // Build a planar route on net A whose middle detour between pt_a and pt_b extends symmetrically
+    // above and below y = 0 at x in [7.5 mm, 9.5 mm].
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": 250_000,
+            "points": [
+                a1,
+                p(a1.x_nm, -2_000_000),
+                p(5_500_000, -2_000_000),
+                pt_a,
+                p(7_500_000, -1_000_000),
+                p(7_500_000, -12_000_000),
+                p(9_500_000, -12_000_000),
+                p(9_500_000, 12_000_000),
+                p(7_500_000, 12_000_000),
+                p(7_500_000, 1_000_000),
+                pt_b,
+                p(5_500_000, 14_000_000),
+                p(a2.x_nm, 14_000_000),
+                a2
+            ],
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+
+    let rev0 = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    // Zoom in centered at (7.5 mm, 0) so pt_a and pt_b are in view, while the removed detour's
+    // top (y = -12 mm) and bottom (y = +12 mm) vertices are symmetrically clipped above and below
+    // the canvas (and horizontally inside it).
+    h.state_mut().views.active.camera.set_zoom(4.0);
+    h.state_mut().views.active.camera.center_on(p(7_500_000, 0));
+    h.run_steps(5);
+
+    let canvas = h.get_by_label("PCB canvas").rect();
+    assert!(canvas.contains(at(&h, pt_a)), "start contact must be in view");
+    assert!(canvas.contains(at(&h, pt_b)), "end contact must be in view");
+    let top_screen = at(&h, top_outer);
+    let bot_screen = at(&h, bot_outer);
+    assert!(
+        top_screen.x > canvas.min.x && top_screen.x < canvas.max.x && top_screen.y < canvas.min.y,
+        "top detour must clip above canvas: {top_screen:?} vs {canvas:?}"
+    );
+    assert!(
+        bot_screen.x > canvas.min.x && bot_screen.x < canvas.max.x && bot_screen.y > canvas.max.y,
+        "bottom detour must clip below canvas: {bot_screen:?} vs {canvas:?}"
+    );
+
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, pt_a);
+    cold_click(&mut h, pt_b, Modifiers::NONE);
+    for _ in 0..200 {
+        if h.state().views.active.board.tracks.preview_clipped_for_test() {
+            break;
+        }
+        h.step();
+    }
+    h.run();
+
+    // Publication remains held with outside-view status.
+    assert_eq!(h.state().session.revision(), rev0, "symmetric clipped loop removal must stay held");
+    assert!(h.state().views.active.board.tracks.preview_clipped_for_test());
+    assert!(!h.state().views.active.board.tracks.painted_loop_preview());
+    let status = h.state().views.active.board.tracks.preparation_status().unwrap_or_default();
+    assert!(status.contains("outside the view"), "expected outside-view status, got: {status:?}");
+
+    // Inspect the painted collision-colored edge chevrons on the canvas.
+    let color = pcbcraft_chrome::canvas_scheme::active().collision;
+    let inset = canvas.shrink(10.0);
+    let mut arrows = Vec::new();
+    for shape in &h.output().shapes {
+        if shape.clip_rect == canvas
+            && let egui::Shape::Path(path) = &shape.shape
+            && path.closed
+            && path.points.len() == 3
+            && path.fill == color
+        {
+            let tip = path.points[0];
+            let base_mid = path.points[1].lerp(path.points[2], 0.5);
+            let dir = (tip - base_mid).normalized();
+            let anchor = tip - dir * 6.0;
+            arrows.push((anchor, dir));
+        }
+    }
+    assert_eq!(arrows.len(), 2, "expected one top and one bottom edge indicator, got {arrows:?}");
+    assert!(
+        arrows.iter().any(|(a, d)| (a.y - inset.min.y).abs() < 0.5 && a.x > inset.min.x && a.x < inset.max.x && d.y < -0.95 && d.x.abs() < 0.05),
+        "expected outward-up indicator on top inset edge ({}), got {arrows:?}",
+        inset.min.y
+    );
+    assert!(
+        arrows.iter().any(|(a, d)| (a.y - inset.max.y).abs() < 0.5 && a.x > inset.min.x && a.x < inset.max.x && d.y > 0.95 && d.x.abs() < 0.05),
+        "expected outward-down indicator on bottom inset edge ({}), got {arrows:?}",
+        inset.max.y
+    );
+
+    // Escape cancels cleanly with no board change.
+    h.key_press(Key::Escape);
+    h.run_steps(20);
+    assert_eq!(h.state().session.revision(), rev0);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Running post-placement `Alt+L` cleanup while Follow circle is armed idle (no guide picked)
 /// cleans up the last route without deactivating Follow circle.
 #[test]
