@@ -1323,6 +1323,9 @@ pub struct Catalog {
     field_conflicts: BTreeSet<String>,
     /// Read-only resolution is cached by exact identity and invalidated on every catalog mutation.
     resolved_parts: BTreeMap<Key, OnceLock<Result<ResolvedPart, String>>>,
+    /// Parts accepted via explicit Git fetch whose full closure (symbol category and all package
+    /// models) must remain intact until removed.
+    fetched_parts: BTreeSet<Key>,
     disabled_builtin: BTreeSet<String>,
     manufacturer_index: BTreeMap<Reference, Vec<Reference>>,
     inspection: OnceLock<Value>,
@@ -1452,8 +1455,21 @@ impl Catalog {
 
     /// Resolve only direct symbol/category/footprint dependencies, so cache initialization cannot recurse.
     fn resolve_part_uncached(&self, reference: &Reference) -> Result<ResolvedPart, String> {
+        let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
         let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
-        self.validate_part(part)
+        let resolved = self.validate_part(part)?;
+        if self.fetched_parts.contains(&key) {
+            if let Some(binding) = resolved.symbol.as_ref().and_then(|symbol| symbol.category.as_ref()) {
+                let category = self.category(&binding.definition)?;
+                binding.validate_category(&category)?;
+            }
+            for package in resolved.definition.packages.values() {
+                if let Some(model) = package.model.as_ref().and_then(|m| m.definition()) {
+                    self.exact(model, Kind::Model)?.model().ok_or("Expected a model record.")?;
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     /// Validate an unpublished native part against loaded exact dependencies without
@@ -1984,6 +2000,7 @@ impl Catalog {
         self.changed_assertions.remove(id);
         self.seen_assertions.remove(id);
         self.unavailable.remove(id);
+        self.fetched_parts.retain(|key| self.sources.values().any(|s| s.git.is_some() && s.items.iter().any(|item| &item.key == key)));
         self.rebuild_conflicts();
         self.generation = self.generation.wrapping_add(1);
         Ok(())

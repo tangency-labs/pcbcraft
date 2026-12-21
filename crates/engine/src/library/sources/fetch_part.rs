@@ -22,11 +22,14 @@ impl Session {
     }
 
     /// Publish one complete catalog, leaving the open project and its pins untouched.
-    pub fn accept_part_fetch(&mut self, preview: PartPreview, part: &Key) -> Result<(), String> {
+    pub fn accept_part_fetch(&mut self, mut preview: PartPreview, part: &Key) -> Result<(), String> {
         if !Arc::ptr_eq(&self.libraries, &preview.base) {
             return Err("Library sources changed; fetch the part again".into());
         }
         preview.records(part)?;
+        let catalog = Arc::make_mut(&mut preview.candidate);
+        catalog.fetched_parts.insert(part.clone());
+        catalog.resolved_parts.insert(part.clone(), OnceLock::new());
         self.libraries = preview.candidate;
         Ok(())
     }

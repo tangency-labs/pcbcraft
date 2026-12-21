@@ -44,6 +44,7 @@ impl Inventory {
     /// catalog never acquire these sources. Keep normal conflict quarantine.
     pub fn draft_catalog(&self, registered: &Catalog) -> Catalog {
         let mut catalog = registered.clone();
+        catalog.fetched_parts.clear();
         if catalog.registered_index.is_none() {
             catalog.registered_index = Some(std::mem::take(&mut catalog.index));
         }

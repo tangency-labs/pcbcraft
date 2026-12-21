@@ -259,6 +259,26 @@ fn symbol_category_needs_its_own_selected_provider() {
     let drawing_commit = git::snapshot_details(&manager.registered[2].path).unwrap().commit;
     manager.accept_part(session).unwrap();
     check_existing_drawing(manager, session, root, &drawing_commit);
+    let params = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let resolved = session.execute("library.resolve_part", &params).unwrap();
+    let before_rev = session.revision();
+    let before_saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.execute("library.remove_source", &json!({"source":"categories"})).unwrap();
+    let resolve_err = session.execute("library.resolve_part", &params).unwrap_err().to_string();
+    assert!(resolve_err.contains("drawing"), "{resolve_err}");
+    let place_err = session
+        .apply(
+            "schematic.place_part",
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                "definition_digest":resolved["digest"],"x_nm":0,"y_nm":0,"expected_revision":before_rev}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(place_err.contains("drawing"), "{place_err}");
+    assert_eq!(session.revision(), before_rev);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_saved);
+    run_fetch(manager, session, false);
+    manager.accept_part(session).unwrap();
     let mut h = place_resistor(app);
     let saved = encode_documents(h.state_mut().session.snapshot().unwrap()).unwrap();
     drop(h);
@@ -437,8 +457,10 @@ fn placement_rejects_conflicting_catalog_symbol_category() {
             (rel_path.into(), record.to_string()),
         ]))
         .unwrap();
-        s.install_library_source(source_id, Arc::new(conflict_source)).unwrap();
         let resolved = s.execute("library.resolve_part", &params).unwrap();
+        s.install_library_source(source_id, Arc::new(conflict_source)).unwrap();
+        let resolve_err = s.execute("library.resolve_part", &params).unwrap_err().to_string();
+        assert!(resolve_err.contains(expected_err), "{resolve_err}");
         let before = s.revision();
         let err = s
             .apply(
@@ -451,5 +473,128 @@ fn placement_rejects_conflicting_catalog_symbol_category() {
         assert!(err.contains(expected_err), "{err}");
         assert_eq!(s.revision(), before);
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), seeded);
+    }
+}
+
+#[test]
+fn alternate_package_model_provider_removal_refuses_until_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({"create_board": true}));
+    let manager = &mut app.library_sources;
+    let session = &mut app.session;
+    manager.git.test_cache = Some(root.join("cache"));
+    manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
+
+    let model_record = json!({
+        "format": "pcbcraft-model/1",
+        "library": "parts-demo",
+        "id": "alternate-body",
+        "revision": 1,
+        "name": "Alternate body",
+        "license": "CC0-1.0",
+        "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+        "redistribution": "allowed",
+        "geometry": {"kind": "step", "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "size_bytes": 42}
+    });
+    let expected_model: pcbcraft_engine::library::parts::ModelRecord = serde_json::from_value(model_record.clone()).unwrap();
+
+    let parts_repo = root.join("parts");
+    fs::create_dir(&parts_repo).unwrap();
+    git(&parts_repo, &["init", "--quiet", "--template="], "");
+    let write_parts = |file: &str, text: &str| {
+        let path = parts_repo.join("native").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write_parts("library.json", include_str!("../../../../../examples/native-parts/library.json"));
+    write_parts("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json"));
+    write_parts("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json"));
+    let footprint = include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json");
+    write_parts("footprints/resistor-0603.json", footprint);
+    write_parts("footprints/alternate.json", &footprint.replace("resistor-0603", "alternate"));
+    let mut part: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/parts/resistor.json")).unwrap();
+    part["format"] = json!(pcbcraft_engine::library::parts::BOUND_PART_FORMAT);
+    let mut second = part["packages"]["0603"].clone();
+    second["name"] = json!("Alternate");
+    second["footprint"]["id"] = json!("alternate");
+    second["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "alternate-body", "revision": 1},
+        "alignment": {"rotation_mdeg": {"x": 0, "y": 0, "z": 0}}
+    });
+    part["packages"]["alternate"] = second;
+    write_parts("parts/resistor.json", &part.to_string());
+    let parts_commit = revision(&parts_repo, None);
+    let parts_sel = Selection { origin: parts_repo.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let (_, parts_pin) = fetch(&root.join("cache"), parts_sel, None, &AtomicBool::new(false), |_| {}).unwrap();
+    let parts_path = format!("git-snapshot:{}", serde_json::to_string(&parts_pin).unwrap());
+    manager.registered.push(Registration { source: "parts".into(), path: parts_path, name: "parts".into(), writable: false });
+    manager.fetch.chosen.insert("parts".into());
+
+    let models_repo = root.join("models");
+    fs::create_dir(&models_repo).unwrap();
+    git(&models_repo, &["init", "--quiet", "--template="], "");
+    fs::create_dir_all(models_repo.join("native/models")).unwrap();
+    fs::write(models_repo.join("native/library.json"), include_str!("../../../../../examples/native-parts/library.json")).unwrap();
+    fs::write(models_repo.join("native/models/alternate-body.json"), model_record.to_string()).unwrap();
+    let models_commit = revision(&models_repo, None);
+    let models_sel = Selection { origin: models_repo.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let (_, models_pin) = fetch(&root.join("cache"), models_sel, None, &AtomicBool::new(false), |_| {}).unwrap();
+    let models_path = format!("git-snapshot:{}", serde_json::to_string(&models_pin).unwrap());
+    manager.registered.push(Registration { source: "models".into(), path: models_path, name: "models".into(), writable: false });
+    manager.fetch.chosen.insert("models".into());
+
+    run_fetch(manager, session, false);
+    manager.accept_part(session).unwrap();
+
+    let params = json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1});
+    let resolved = session.execute("library.resolve_part", &params).unwrap();
+    assert_eq!(resolved["models"].as_array().unwrap().len(), 1);
+    let before_rev = session.revision();
+    let before_saved = encode_documents(session.snapshot().unwrap()).unwrap();
+
+    session.execute("library.remove_source", &json!({"source": "models"})).unwrap();
+    let resolve_err = session.execute("library.resolve_part", &params).unwrap_err().to_string();
+    assert!(resolve_err.contains("alternate-body"), "{resolve_err}");
+    let place_err = session
+        .apply(
+            "schematic.place_part",
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                "package":"0603","definition_digest":resolved["digest"],"x_nm":0,"y_nm":0,"expected_revision":before_rev}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(place_err.contains("alternate-body"), "{place_err}");
+    assert_eq!(session.revision(), before_rev);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_saved);
+
+    run_fetch(manager, session, false);
+    manager.accept_part(session).unwrap();
+    let restored = session.execute("library.resolve_part", &params).unwrap();
+    assert_eq!(restored["models"].as_array().unwrap().len(), 1);
+    session
+        .apply(
+            "schematic.place_part",
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                "package":"0603","definition_digest":restored["digest"],"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    dir.close().unwrap();
+
+    let project = decode_documents(&saved).unwrap();
+    let inventory = sources::inventory::Inventory::for_browser(&project).unwrap();
+    let offline = encode_documents(project).unwrap();
+    assert_eq!(offline, saved);
+    let model_key = sources::Key { library: "parts-demo".into(), kind: sources::Kind::Model, id: "alternate-body".into(), revision: 1 };
+    assert_eq!(inventory.item(&model_key).unwrap().model().as_deref(), Some(&expected_model));
+    let local: serde_json::Value = serde_json::from_slice(&offline["library/project-items.json"]).unwrap();
+    let pins = local["git_pins"].as_array().unwrap();
+    assert_eq!(pins.len(), 6);
+    for pin in pins {
+        let expected = if pin["key"]["kind"] == "model" { &models_commit } else { &parts_commit };
+        assert_eq!(pin["repository"]["commit"].as_str(), Some(expected.as_str()));
     }
 }

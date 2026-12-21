@@ -117,10 +117,16 @@ impl Catalog {
             let existing = inventory.item(&key).or_else(|| prior.as_ref()?.item(&key)).and_then(Item::category);
             let unchanged =
                 before.and_then(|p| p.components.get(&component.ordinal)).is_some_and(|old| old.definition.category == component.definition.category);
+            let required = acquire
+                && !unchanged
+                && component.part.as_ref().is_some_and(|part| {
+                    let def = &part.resolved.definition;
+                    self.fetched_parts.contains(&Key { library: def.library.clone(), kind: Kind::Part, id: def.id.clone(), revision: def.revision })
+                });
             let supplied = if acquire && !unchanged {
                 match self.category(reference) {
                     Ok(category) => Some(category),
-                    Err(error) if error.starts_with("Conflicting ") => return Err(error),
+                    Err(error) if required || error.starts_with("Conflicting ") => return Err(error),
                     Err(_) => None,
                 }
             } else {
@@ -131,8 +137,18 @@ impl Catalog {
             {
                 return Err(format!("Conflicting project definition for {}.", key.describe()));
             }
-            let Some(category) = existing.or(supplied) else { continue };
-            if binding.validate_category(&category).is_ok() && inventory.insert(Definition::Category(category.clone()), component.reference()).is_ok()
+            let Some(category) = existing.or(supplied) else {
+                if required {
+                    return Err(format!("Missing required symbol category {}.", key.describe()));
+                }
+                continue;
+            };
+            if required {
+                binding.validate_category(&category)?;
+                inventory.insert(Definition::Category(category.clone()), component.reference())?;
+                categories.insert(key, category);
+            } else if binding.validate_category(&category).is_ok()
+                && inventory.insert(Definition::Category(category.clone()), component.reference()).is_ok()
             {
                 categories.insert(key, category);
             }
