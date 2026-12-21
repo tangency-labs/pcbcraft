@@ -1396,7 +1396,7 @@ fn detect_power_cycles(
                         }
                         let next_v = BipartiteVertex::Rail(out_idx);
                         match state.get(&next_v) {
-                            Some(VisitState::Active) | Some(VisitState::Finished) => {
+                            Some(VisitState::Active) => {
                                 if same_multi_rail_scc(vertex, next_v) {
                                     cycle_conv_to_rail.insert((conv_ord, out_idx));
                                     if let Some(part) = project.components.get(&conv_ord) {
@@ -1419,6 +1419,11 @@ fn detect_power_cycles(
                                         });
                                     }
                                 }
+                            }
+                            Some(VisitState::Finished) => {
+                                // A finished output rail is a forward/cross edge to an already-expanded
+                                // descendant (not an active ancestor of `parent_rail`); real multi-rail
+                                // feedback is recorded on the active back-edge or rail->converter edge.
                             }
                             None => {
                                 state.insert(next_v, VisitState::Active);
