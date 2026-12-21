@@ -3589,7 +3589,10 @@ fn curved_artwork_keeps_between_vertex_protrusions_and_silk_overlap() {
     };
     let mut item = Item::new(Kind::Footprint).unwrap();
     item.objects.clear();
-    item.objects.insert(1, Primitive::Pad { pad: land("1", 0, (200_000, 200_000), PadShape::Circle, None) });
+    // This small land would independently trigger the stencil area-ratio rule.
+    let mut pad = land("1", 0, (200_000, 200_000), PadShape::Circle, None);
+    pad.pad_stack = Some(Box::new(crate::board::padstack::PadStack { mounting_paste: Some(LayerFeature::Omitted), ..Default::default() }));
+    item.objects.insert(1, Primitive::Pad { pad: pad.clone() });
     for geometry in [circle.clone(), arc(0, 240), arc(240, -240)] {
         item.objects.insert(2, courtyard(999_700));
         item.objects.insert(3, artwork(GraphicPurpose::Fabrication, geometry));
@@ -3601,8 +3604,7 @@ fn curved_artwork_keeps_between_vertex_protrusions_and_silk_overlap() {
         assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
     }
     item.objects.insert(2, courtyard(2_000_000));
-    let mut pad = land("1", 1_149_284, (200_000, 200_000), PadShape::Circle, None);
-    pad.center.y_nm = 37_624;
+    pad.center = Point { x_nm: 1_149_284, y_nm: 37_624 };
     item.objects.insert(1, Primitive::Pad { pad });
     for geometry in [circle, arc(0, 240), arc(240, -240)] {
         item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, geometry));
