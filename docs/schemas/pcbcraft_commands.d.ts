@@ -5264,6 +5264,50 @@ export interface CommandSignatures {
     });
     "zone": string;
   }): unknown;
+  "pcb.solve_routed_net"(options: {
+    "board"?: string;
+    "cover"?: ("none" | {
+      "dk_millionths": number;
+      "thickness_nm": number;
+    });
+    "mode"?: "single";
+    "profile"?: string;
+    "search_nm"?: number;
+    "selector"?: {
+      "axis"?: ("x" | "y" | "z");
+      "basis"?: ("typical" | "minimum" | "maximum" | "measured");
+      "frequency_hz"?: number;
+      "method"?: string;
+      "report_index"?: number;
+      "value_kind"?: ("test" | "design");
+    };
+    "target": ({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    });
+  }): unknown;
   "pcb.split_zone"(options: ({
     "board"?: string;
     "by_layer"?: boolean;
