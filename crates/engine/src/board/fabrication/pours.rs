@@ -392,9 +392,8 @@ impl OutlineGuard {
                 if cut_outs.is_empty() {
                     return Ok(());
                 }
-                let inside = island
-                    .boolean(cut_outs, Operation::Intersection)
-                    .map_err(|error| PourRefusal { reason: error.to_string(), at: at(island) })?;
+                let inside =
+                    island.boolean(cut_outs, Operation::Intersection).map_err(|error| PourRefusal { reason: error.to_string(), at: at(island) })?;
                 if !inside.is_empty() {
                     return Err(PourRefusal {
                         reason: "Its fill reaches a board cut-out or comes closer to it than the edge clearance.".into(),
