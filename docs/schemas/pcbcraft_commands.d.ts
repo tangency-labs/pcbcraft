@@ -1974,6 +1974,22 @@ export interface CommandSignatures {
       "unit": "A";
       "value": string;
     };
+    "method"?: ({
+      "chart_file"?: never;
+      "name": "ipc2221_v1";
+    } | {
+      "chart_file": {
+        "rise_k": string;
+        "rows": Array<{
+          "capacity_a": string;
+          "layer_class": ("inner" | "outer");
+          "thickness_nm": number;
+          "width_nm": number;
+        }>;
+        "source": string;
+      };
+      "name": "ipc2152_v1";
+    });
     "target": ({
       "anchor"?: never;
       "kind": "persistent";
