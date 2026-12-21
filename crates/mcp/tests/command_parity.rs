@@ -1450,7 +1450,7 @@ fn stitch_zones_cases(coverage: &mut Coverage) {
     let before_text = before.to_string();
     let revision = before["revision"].as_u64().unwrap();
 
-    let normalize = |mut reply: Value, mut inspected: Option<Value>| -> (Value, Option<Value>) {
+    let normalize = |mut reply: Value, mut state: Value| {
         let mut map = BTreeMap::new();
         for (index, via) in reply["stitching"]["vias"].as_array_mut().unwrap().iter_mut().enumerate() {
             let id = via["id"].as_str().expect("stitched via UUID").to_owned();
@@ -1459,19 +1459,17 @@ fn stitch_zones_cases(coverage: &mut Coverage) {
             assert!(map.insert(id, format!("<stitched-via-{index}>")).is_none(), "duplicate stitched via UUID");
             via["id"] = json!(format!("<stitched-via-{index}>"));
         }
-        if let Some(state) = inspected.as_mut() {
-            for ptr in ["/project/boards/0/vias", "/project/board/vias"] {
-                if let Some(vias) = state.pointer_mut(ptr).and_then(Value::as_array_mut) {
-                    for via in vias.iter_mut() {
-                        if let Some(id) = via["id"].as_str().and_then(|id| map.get(id)) {
-                            via["id"] = json!(id);
-                        }
+        for ptr in ["/project/boards/0/vias", "/project/board/vias"] {
+            if let Some(vias) = state.pointer_mut(ptr).and_then(Value::as_array_mut) {
+                for via in vias.iter_mut() {
+                    if let Some(id) = via["id"].as_str().and_then(|id| map.get(id)) {
+                        via["id"] = json!(id);
                     }
-                    vias.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
                 }
+                vias.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
             }
         }
-        (reply, inspected)
+        (reply, state)
     };
 
     let dry_req = json!({
@@ -1489,7 +1487,11 @@ fn stitch_zones_cases(coverage: &mut Coverage) {
     let (h_dry, l_dry) = pair.replies("engine.execute", &dry_req);
     assert!(h_dry["stitching"]["placed"].as_u64().unwrap() > 0);
     assert_eq!(h_dry["revision"], revision);
-    assert_eq!(normalize(h_dry, None), normalize(l_dry, None));
+    assert_eq!(h_dry, l_dry);
+    for via in h_dry["stitching"]["vias"].as_array().unwrap() {
+        assert!(via.get("id").is_none());
+        assert!(via["at"].is_object());
+    }
     assert_eq!(pair.inspect(), before);
 
     let apply_req = json!({
@@ -1512,7 +1514,7 @@ fn stitch_zones_cases(coverage: &mut Coverage) {
     let placed = h_reply["stitching"]["placed"].as_u64().unwrap();
     assert!(placed > 0);
     assert_eq!(h_after["project"]["boards"][0]["vias"].as_array().unwrap().len() as u64, placed);
-    assert_eq!(normalize(h_reply, Some(h_after)), normalize(l_reply, Some(l_after)));
+    assert_eq!(normalize(h_reply, h_after), normalize(l_reply, l_after));
 
     let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
     assert_eq!(undone, pair.inspect());

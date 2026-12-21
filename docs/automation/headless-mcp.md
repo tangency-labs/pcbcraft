@@ -348,7 +348,8 @@ any via named in a finding is dropped and reported in `skipped`, and any new
 board-level regression (such as disconnecting a zone or breaking a connection) is
 isolated so placed vias never add a design-check finding. The result's `stitching`
 object reports `sites`, `placed`, `occupied` (sites that already hold a via), the
-placed `vias` (`id`, `at`) and `skipped` (`at`, `rule`). One undo step; a request that
+placed `vias` (`at` in preview, `at` and `id` on apply) and `skipped` (`at`, `rule`).
+Applying the preview at the same revision uses the same coordinates. One undo step; a request that
 places nothing does not change the revision. When the board already has more design
 findings than the check lists, or when any design check is incomplete (such as
 unavailable zone fill, missing outline, unsupported geometry, unrouted connections,

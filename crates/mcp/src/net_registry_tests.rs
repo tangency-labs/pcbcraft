@@ -1372,7 +1372,7 @@ fn zone_stitching_reports_survive_disabled_inspection_live_and_headless() {
     let mut session = Session::default();
     session.open_snapshot(snapshot.clone());
     let mut editor = OpenEditor { session, blocked: false };
-    // Via IDs are fresh in each adapter, so the reports are compared without them.
+    // Only applied reports contain fresh adapter-specific via IDs.
     let comparable = |result: &Value| {
         let mut report = result["stitching"].clone();
         let at: Vec<_> = report["vias"].as_array().unwrap().iter().map(|via| via["at"].clone()).collect();
@@ -1385,7 +1385,12 @@ fn zone_stitching_reports_survive_disabled_inspection_live_and_headless() {
             "group":"00000000-0000-0000-0000-0000005717c4","dry_run":dry_run,"expected_revision":editor.session.revision()}});
         let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
         let headless_result = headless.call("engine.execute", request).unwrap();
-        assert_eq!(comparable(&live), comparable(&headless_result));
+        if dry_run {
+            assert_eq!(live["stitching"], headless_result["stitching"]);
+            assert_eq!(live["revision"], headless_result["revision"]);
+        } else {
+            assert_eq!(comparable(&live), comparable(&headless_result));
+        }
         let report = &live["stitching"];
         assert_eq!(report["dry_run"], dry_run);
         let placed = report["placed"].as_u64().unwrap();

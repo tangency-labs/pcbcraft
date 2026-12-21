@@ -315,6 +315,16 @@ fn dry_run_reports_without_editing() {
     assert_eq!(preview["stitching"]["dry_run"], true);
     let applied = stitch(&mut s, zones, json!({})).unwrap();
     assert_eq!(preview["stitching"]["placed"], applied["stitching"]["placed"]);
+    let vias = applied["stitching"]["vias"].as_array().unwrap();
+    assert!(!vias.is_empty());
+    let positions: Vec<_> = vias.iter().map(|via| json!({"at": via["at"]})).collect();
+    assert_eq!(preview["stitching"]["vias"], json!(positions));
+    let board = view(&s);
+    for via in vias {
+        let id = Uuid::parse_str(via["id"].as_str().unwrap()).unwrap();
+        let committed = board.vias().iter().find(|v| v.id == id).unwrap();
+        assert_eq!(via["at"], json!(committed.at));
+    }
 }
 
 /// The derived target of a new global net label, placed in the schematic away from the circuit.

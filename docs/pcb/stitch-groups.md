@@ -26,5 +26,6 @@ layers with stitching vias in one group. Vias are placed on a grid at the reques
 only where the whole via lies inside every zone's filled copper. A site whose via would add
 a design-check finding is skipped and reported, so the stitched vias keep the check clean.
 Remove them all with `pcb.remove_stitch_group`. Pour copper first if pours were removed.
-Both placed and skipped sites are reported row by row (increasing Y, then X); IDs on a
-preview are not reserved.
+Both placed and skipped sites are reported row by row (increasing Y, then X).
+With `dry_run: true`, each proposed via has only its position (`at`). Applying the same
+request at the same revision returns those positions with the new via IDs (`id`).

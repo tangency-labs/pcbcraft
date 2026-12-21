@@ -734,7 +734,8 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
     let skipped: Vec<_> = skipped.into_iter().map(|(at, rule)| json!({"at": at, "rule": rule})).collect();
     let mut vias: Vec<_> = placed.values().collect();
     vias.sort_by_key(|via| (via.at.y_nm, via.at.x_nm));
-    let vias: Vec<_> = vias.into_iter().map(|via| json!({"id": via.id, "at": via.at})).collect();
+    // Trial IDs identify vias during DRC, but only committed vias have public IDs.
+    let vias: Vec<_> = vias.into_iter().map(|via| if dry_run { json!({"at": via.at}) } else { json!({"id": via.id, "at": via.at}) }).collect();
     let report = json!({
         "board": target.board,
         "dry_run": dry_run,
