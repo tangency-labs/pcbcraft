@@ -270,6 +270,8 @@ fn overlapping_copper_is_joined() {
     assert_eq!(found.len(), only(&s, json!({"layers":[copper],"holes":false})).len() + 1);
 }
 
+/// Build a routed fixture for zone tests, adding an 80 × 80 mm outline when none is present,
+/// and return the session, top copper layer ID, and a net-class target for a connected pad.
 fn board_for_zone() -> (Session, Uuid, Value) {
     let mut s = routed_fixture();
     let outline = layer(&s, LayerPurpose::Outline).id;
@@ -367,6 +369,10 @@ fn copper_edges_match_up_to_rotation_but_not_cancelling_bulges() {
     assert!(!matches_polyline(&split, &edges));
 }
 
+/// Export poured top copper and verify the parsed DXF independently of the exporter: even-odd
+/// containment separates outer loops from the single zone void, outer and void polylines carry
+/// opposite non-zero winding signs, the parsed area matches the unioned board geometry within
+/// 0.01%, and every outer and hole boundary matches one-to-one as a closed polyline or circle.
 #[test]
 fn poured_top_copper_round_trips_as_closed_boundaries() {
     let (mut s, top, target) = board_for_zone();
