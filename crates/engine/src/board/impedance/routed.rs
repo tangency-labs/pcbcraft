@@ -905,6 +905,7 @@ impl RoutedImpedanceJob {
                     true
                 } else {
                     self.state = JobState::Solving {
+                        membership,
                         geometry,
                         built_geometry,
                         groups,
