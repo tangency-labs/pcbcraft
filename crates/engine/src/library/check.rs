@@ -2185,7 +2185,7 @@ fn boundary_samples(pad: &MeasuredLand, include_holes: bool) -> Vec<(f64, f64)> 
                 return points;
             }
             let edges = polygon_edges(vertices);
-            let non_zero: Vec<((f64, f64), (f64, f64), (f64, f64))> = edges
+            let non_zero: Vec<_> = edges
                 .iter()
                 .filter_map(|&(a, b)| {
                     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
