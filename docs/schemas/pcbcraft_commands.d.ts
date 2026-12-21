@@ -2831,6 +2831,16 @@ export interface CommandSignatures {
         "x_nm": number;
         "y_nm": number;
       });
+      "panel"?: {
+        "columns": number;
+        "fiducials"?: Array<Array<number>>;
+        "min_gap_nm"?: number;
+        "rails_nm"?: Array<number>;
+        "rotations"?: Array<(0 | 90 | 180 | 270)>;
+        "rows": number;
+        "spacing_nm": number;
+        "tooling_holes"?: Array<Array<number>>;
+      };
       "placement_columns"?: Array<{
         "field": ("reference" | "value" | "footprint" | "x_mm" | "y_mm" | "rotation_deg" | "side" | "component_id");
         "title"?: string;
@@ -2901,6 +2911,16 @@ export interface CommandSignatures {
         "x_nm": number;
         "y_nm": number;
       });
+      "panel"?: {
+        "columns": number;
+        "fiducials"?: Array<Array<number>>;
+        "min_gap_nm"?: number;
+        "rails_nm"?: Array<number>;
+        "rotations"?: Array<(0 | 90 | 180 | 270)>;
+        "rows": number;
+        "spacing_nm": number;
+        "tooling_holes"?: Array<Array<number>>;
+      };
       "placement_columns"?: Array<{
         "field": ("reference" | "value" | "footprint" | "x_mm" | "y_mm" | "rotation_deg" | "side" | "component_id");
         "title"?: string;
@@ -5021,6 +5041,16 @@ export interface CommandSignatures {
         "x_nm": number;
         "y_nm": number;
       });
+      "panel"?: {
+        "columns": number;
+        "fiducials"?: Array<Array<number>>;
+        "min_gap_nm"?: number;
+        "rails_nm"?: Array<number>;
+        "rotations"?: Array<(0 | 90 | 180 | 270)>;
+        "rows": number;
+        "spacing_nm": number;
+        "tooling_holes"?: Array<Array<number>>;
+      };
       "placement_columns"?: Array<{
         "field": ("reference" | "value" | "footprint" | "x_mm" | "y_mm" | "rotation_deg" | "side" | "component_id");
         "title"?: string;
