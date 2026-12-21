@@ -2,7 +2,7 @@
 use crate::{
     Dialog, PcbApp, ViewId,
     canvas_camera::pointer_release,
-    editor_view::{BoardState, ViewInput},
+    editor_view::{BoardState, ForceVectorsCache, PreviewRatsnestCache, ViewInput},
 };
 use egui::{Context, PointerButton, Rect, Ui};
 use pcbcraft_engine::{
@@ -22,6 +22,12 @@ pub(super) struct State {
     cancelled: bool,
     pending_drag: Option<DragPickup>,
     split_pan: Option<SplitPan>,
+    /// Number of footprints solved by `placement_forces` during group-move preview draws.
+    #[cfg(test)]
+    pub(crate) force_vectors_solved: usize,
+    /// Number of uncached ratsnest builds performed during group-move preview draws.
+    #[cfg(test)]
+    pub(crate) ratsnest_builds: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +71,11 @@ struct Draft {
     anchor: Point,
     delta: Point,
     shown: Arc<Project>,
+    /// Snapshot-keyed ratsnest reused while `shown`, board target and ready zone fill stay unchanged.
+    preview_ratsnest: Option<PreviewRatsnestCache>,
+    /// Force vectors cached across preview draws so unchanged previews and stationary parts avoid
+    /// re-solving on every repaint or release frame.
+    preview_forces: Option<ForceVectorsCache>,
     error: Option<String>,
     hidden: BTreeSet<String>,
     layer: Option<String>,
@@ -105,6 +116,42 @@ impl State {
         had
     }
 }
+/// Reuse the preview ratsnest while the preview `Project` snapshot, target board and ready zone
+/// fill stay unchanged. When the preview still equals `original`, reuse the view's existing
+/// ratsnest cache instead of rebuilding; otherwise build once for this preview snapshot.
+fn resolve_preview_ratsnest(
+    previous: Option<&PreviewRatsnestCache>,
+    shown: &Arc<Project>,
+    original: &Arc<Project>,
+    view_input: Option<ViewInput>,
+    view_ratsnest: Option<&(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
+    board: pcbcraft_engine::board::view::BoardView<'_>,
+    #[cfg(test)] builds: &mut usize,
+) -> PreviewRatsnestCache {
+    let fill = board.filled_zones().and_then(Result::ok);
+    if let Some(cached) = previous
+        && Arc::ptr_eq(&cached.project, shown)
+        && cached.board == board.target
+        && cached.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+    {
+        return cached.clone();
+    }
+    if Arc::ptr_eq(shown, original)
+        && let Some((input, cached, cached_fill)) = view_ratsnest
+        && Some(*input) == view_input
+        && cached.board == board.target
+        && cached_fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+    {
+        return PreviewRatsnestCache { project: Arc::clone(shown), board: board.target, fill, ratsnest: Some(Arc::clone(cached)) };
+    }
+    #[cfg(test)]
+    {
+        *builds += 1;
+    }
+    let ratsnest = board.ratsnest().ok().map(Arc::new);
+    PreviewRatsnestCache { project: Arc::clone(shown), board: board.target, fill, ratsnest }
+}
+
 /// A captured mixed selection must remain completely visible and pickable, never reduced to a subset.
 fn subset(a: &BoardSelection, b: &BoardSelection) -> bool {
     a.footprints.is_subset(&b.footprints)
@@ -325,6 +372,8 @@ impl PcbApp {
                     anchor: drag.map_or(fallback, |drag| drag.anchor),
                     delta: Point { x_nm: 0, y_nm: 0 },
                     shown: project,
+                    preview_ratsnest: None,
+                    preview_forces: None,
                     error: None,
                     hidden: view.board.physical_hidden_layers(),
                     layer: view.board.active_layer.clone(),
@@ -345,6 +394,7 @@ impl PcbApp {
     pub(super) fn board_move_canvas(&mut self, ui: &mut Ui, id: ViewId, label: &str) {
         let Some(original) = self.session.snapshot() else { return };
         let navigation = self.group_pan_navigation();
+        let view_input = self.views.view(id).and_then(|view| view.input(&self.session));
         let Some(view) = self.views.view_mut(id) else { return };
         let rect = ui.available_rect_before_wrap();
         let mut draft = view.board.movement.draft.take();
@@ -388,10 +438,20 @@ impl PcbApp {
                 }
             }
         }
-        let shown = draft.as_ref().map_or(&original, |d| &d.shown);
+        let shown = Arc::clone(draft.as_ref().map_or(&original, |d| &d.shown));
         let Some(target) = view.board.target else { return };
         let Some(board) = shown.board_view(target) else { return };
         let items = draft.as_ref().map(|d| d.items.clone()).unwrap_or_else(|| crate::board_clipboard::selection(&view.board, &original));
+        let preview_ratsnest = resolve_preview_ratsnest(
+            draft.as_ref().and_then(|d| d.preview_ratsnest.as_ref()),
+            &shown,
+            &original,
+            view_input,
+            view.board.ratsnest_cache.as_ref(),
+            board,
+            #[cfg(test)]
+            &mut view.board.movement.ratsnest_builds,
+        );
         let mut state = BoardState {
             target: Some(target),
             active_layer: view.board.active_layer.clone(),
@@ -399,6 +459,12 @@ impl PcbApp {
             // Previews draw the same airwires the view does, per-net and per-class filters included.
             ratsnest_nets: view.board.ratsnest_nets.clone(),
             ratsnest_classes: view.board.ratsnest_classes.clone(),
+            preview_ratsnest_cache: Some(preview_ratsnest.clone()),
+            force_vectors_cache: view
+                .board
+                .force_vectors_visible()
+                .then(|| draft.as_mut().and_then(|d| d.preview_forces.take()).or_else(|| view.board.force_vectors_cache.clone()))
+                .flatten(),
             selection: items.footprints,
             preview_selection: true,
             ..Default::default()
@@ -408,7 +474,7 @@ impl PcbApp {
         state.zones.select_many(items.zones);
         state.tracks.selected = items.tracks.iter().chain(&items.vias).chain(&items.arcs).copied().collect();
         if (self.preferences.hatch_unconfirmed_previews || state.force_vectors_visible())
-            && !Arc::ptr_eq(shown, &original)
+            && !Arc::ptr_eq(&shown, &original)
             && let Some(orig_board) = original.board_view(target)
         {
             let orig_footprints: std::collections::BTreeMap<_, _> =
@@ -466,6 +532,15 @@ impl PcbApp {
             None,
             self.preferences.hatch_unconfirmed_previews,
         );
+        #[cfg(test)]
+        {
+            view.board.movement.force_vectors_solved += state.force_vectors_solved;
+            view.board.movement.ratsnest_builds += state.ratsnest_builds;
+        }
+        if let Some(d) = &mut draft {
+            d.preview_ratsnest = Some(preview_ratsnest);
+            d.preview_forces = state.force_vectors_cache.take();
+        }
         view.board.rotate_requested = 0;
         view.board.flip_requested = false;
         if view.board.movement.cancelled {

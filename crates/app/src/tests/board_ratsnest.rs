@@ -751,6 +751,137 @@ fn force_vectors_suppress_moving_footprints_in_group_move_and_keep_stationary() 
     assert_eq!(force_vectors(&h).len(), 3);
 }
 
+/// Group-move previews reuse cached ratsnest and force vectors across unchanged preview draws,
+/// skip moving footprints before solving, and only re-solve stationary footprints whose incident
+/// airwires changed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn force_vectors_cache_group_move_previews_and_skip_moving_footprints() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let positions = [(0, 0), (10_000_000, 15_000_000), (20_000_000, 0), (0, 30_000_000), (20_000_000, 30_000_000)];
+    let mut symbols = Vec::new();
+    for (index, (x_nm, y_nm)) in positions.into_iter().enumerate() {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}),
+        );
+    }
+    for (a, b, pin) in [(0, 1, "1"), (1, 2, "2"), (3, 4, "1")] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[a],"terminal":pin},"to":{"symbol":symbols[b],"terminal":pin},"expected_revision":revision}),
+        );
+    }
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().views.active.board.set_force_vectors_visible(true);
+    h.run();
+
+    let (ids, origins) = {
+        let snapshot = h.state().session.snapshot().unwrap();
+        let board = snapshot.board_view(snapshot.board_target().unwrap()).unwrap();
+        let fps: Vec<_> = board.footprints().collect();
+        assert_eq!(fps.len(), 5);
+        (
+            [fps[0].id.clone(), fps[1].id.clone(), fps[2].id.clone(), fps[3].id.clone(), fps[4].id.clone()],
+            [fps[0].position, fps[1].position, fps[2].position, fps[3].position, fps[4].position],
+        )
+    };
+    let screen = |h: &Harness<'_, PcbApp>, point: Point| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        h.state().views.active.camera.screen(point, canvas)
+    };
+
+    assert_eq!(force_vectors(&h).len(), 5);
+    assert_eq!(h.state().views.active.board.force_vectors_solved, 5);
+    h.run();
+    assert_eq!(h.state().views.active.board.force_vectors_solved, 5, "unchanged idle redraw reuses cached force vectors");
+
+    // Start a group move of R1 and R2; before pointer motion, the preview reuses the idle cache.
+    h.state_mut().views.active.board.selection = [ids[0].clone(), ids[1].clone()].into();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    assert_eq!(force_vectors(&h).len(), 3);
+    assert_eq!(h.state().views.active.board.movement.ratsnest_builds, 0, "initial group preview reuses idle ratsnest");
+    assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 0, "initial group preview reuses idle forces");
+
+    // Moving R1 and R2 updates only affected stationary R3; moving R1/R2 are skipped before solving
+    // and unrelated stationary R4/R5 reuse their cached force vectors.
+    let shifted = Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm };
+    h.hover_at(screen(&h, shifted));
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+    assert_eq!(h.state().views.active.board.movement.ratsnest_builds, 1);
+    assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 1);
+
+    // Repeated redraws and camera motion with the same preview snapshot do no solver work.
+    h.run();
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 12_000_000, y_nm: 12_000_000 });
+    h.run();
+    assert_eq!(h.state().views.active.board.movement.ratsnest_builds, 1, "unchanged group preview reuses cached ratsnest");
+    assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 1, "unchanged group preview reuses cached forces");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 5);
+    assert_eq!(h.state().views.active.board.force_vectors_solved, 5, "cancelling group move keeps idle force cache");
+
+    // Moving all connected footprints on a cold cache solves zero footprints.
+    h.state_mut().views.active.board.selection = ids.iter().cloned().collect();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.state_mut().views.active.board.force_vectors_cache = None;
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    h.hover_at(screen(&h, Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm }));
+    h.run();
+    h.run();
+    assert!(force_vectors(&h).is_empty());
+    assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 1, "fully moving group solves zero footprints");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 5);
+    let solved_before_single = h.state().views.active.board.force_vectors_solved;
+
+    // A cold single-footprint move skips the moving footprint before solving, and Escape solves
+    // only that one missing footprint when returning to idle.
+    h.state_mut().views.active.board.selection = [ids[0].clone()].into();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.state_mut().views.active.board.force_vectors_cache = None;
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.draft.is_some());
+    assert_eq!(force_vectors(&h).len(), 4);
+    assert_eq!(h.state().views.active.board.force_vectors_solved, solved_before_single + 4);
+    h.run();
+    assert_eq!(h.state().views.active.board.force_vectors_solved, solved_before_single + 4);
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 5);
+    assert_eq!(h.state().views.active.board.force_vectors_solved, solved_before_single + 5);
+}
+
 /// Proposed connections are neither drawn nor counted until the board has accepted inputs.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
