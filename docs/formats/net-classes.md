@@ -241,8 +241,9 @@ Older project headers reject class records; formats 20/21 reject missing, null,
 empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
-A plated drill or slot width override on any class selects `pcbcraft-project/84`
-and `pcbcraft-net-classes/7`, even in a schematic-only project. Both versions require
+A plated drill or slot width override on any class selects `pcbcraft-project/84` (`/85` while a
+project without a board has [matching groups](matching-groups.md#groups-before-there-is-a-board))
+and `pcbcraft-net-classes/7`, even in a schematic-only project. Project format 84 and catalog format 7 require
 at least one such override, and earlier versions reject these properties. Under
 `pcbcraft-project/84`, projects that own review comments carry `"comments": true`.
 Decoupling, voltage rating rules, ERC waivers and custom placement columns are optional in format 84.

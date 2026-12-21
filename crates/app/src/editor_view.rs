@@ -1870,6 +1870,8 @@ impl EditorView {
     /// retaining the displayed transforms of both cameras. Excluded-object hints are dropped.
     pub(super) fn release_input(&mut self) {
         self.cancel_gesture();
+        // A focus change can transfer the Browser before this pane sees the pointer leave.
+        self.board.zones.browser_hover = None;
         self.camera.cancel_zoom();
         self.parked_camera.cancel_zoom();
         for panel in &mut self.panels {

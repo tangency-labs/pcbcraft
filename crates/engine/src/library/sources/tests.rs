@@ -40,7 +40,7 @@ fn git(docs: Documents) -> Arc<NativeSource> {
 }
 
 /// I2 No poisoning: once the provider loads, `good` validates alone with no alone-valid rival and
-/// restores, while `bad` stays out. I3 No arbitration: two alone-valid rivals both stay out.
+/// restores, while `bad` stays out. If both are usable, the earlier ID wins.
 #[test]
 fn offline_restore_rechecks_deferred_conflicts_after_provider_loads() {
     let mut session = Session::default();
@@ -53,14 +53,14 @@ fn offline_restore_rechecks_deferred_conflicts_after_provider_loads() {
     let mut part: Value = serde_json::from_str(&bad["parts/resistor.json"]).unwrap();
     part["name"] = json!("Conflicting resistor");
     bad.insert("parts/resistor.json".into(), part.to_string());
-    // With both snapshots independently usable, do not pick a winner by source ID.
+    // With both snapshots independently usable, arbitrate by source ID.
     let mut tied = Session::default();
     tied.install_library_source("provider", git(provider.clone())).unwrap();
     let mut peers: BTreeMap<String, _> = BTreeMap::from([("a".into(), git(good.clone())), ("b".into(), git(bad.clone()))]);
-    let generation = tied.libraries().generation();
-    assert_eq!(tied.restore_git_sources(&mut peers).len(), 2);
-    assert_eq!(peers.len(), 2);
-    assert_eq!(tied.libraries().generation(), generation);
+    let (errors, _) = restore_checked(&mut tied, &mut peers);
+    assert_eq!(peers.keys().collect::<Vec<_>>(), ["b"]);
+    assert!(errors["b"].contains("Conflicting"), "{errors:?}");
+    assert!(tied.libraries().has_available_source("a"));
 
     bad.remove("footprints/resistor-0603.json");
     let mut deferred: BTreeMap<String, _> = BTreeMap::from([("bad".into(), git(bad)), ("good".into(), git(good))]);
@@ -196,10 +196,9 @@ fn offline_restore_installs_a_deferred_provider_and_dependent_beside_an_inadmiss
     check_provider_rival(false, true);
 }
 
-/// I3 No arbitration: the provider and its rival each validate alone and dispute each other, so
-/// neither is chosen, the dependent waits and the generation is unchanged.
+/// Either provider can supply the symbol. The earlier ID wins and the dependent loads.
 #[test]
-fn offline_restore_defers_a_dependent_of_a_tied_provider() {
+fn offline_restore_loads_a_dependent_of_a_tied_provider() {
     check_provider_rival(false, false);
 }
 
@@ -233,17 +232,12 @@ fn check_provider_rival(live: bool, broken: bool) {
     } else {
         deferred.insert("provider".into(), provider);
     }
-    let generation = session.libraries().generation();
     let errors = session.restore_git_sources(&mut deferred);
     if !live && !broken {
-        // The provider and its rival are both usable, so neither wins and the dependent waits.
-        assert_eq!(errors.len(), 3, "{errors:?}");
-        assert_eq!(deferred.len(), 3);
-        assert!(errors["provider"].starts_with("Conflicting Symbol parts-demo/resistor r1 in cached library bad"), "{errors:?}");
-        assert!(errors["bad"].starts_with("Conflicting Symbol parts-demo/resistor r1 in cached library provider"), "{errors:?}");
-        assert!(errors["good"].contains("Unavailable Symbol"), "{errors:?}");
-        assert_eq!(session.libraries().generation(), generation);
-        assert!(session.execute("library.resolve_part", &reference).is_err());
+        assert_eq!(deferred.keys().collect::<Vec<_>>(), ["provider"]);
+        assert!(errors["provider"].contains("Conflicting Symbol"), "{errors:?}");
+        assert!(session.libraries().has_available_source("bad"));
+        session.execute("library.resolve_part", &reference).unwrap();
         return;
     }
     assert_eq!(errors.len(), 1, "{errors:?}");
@@ -384,11 +378,9 @@ fn check_broken_provider(dispute: bool) {
     session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":"resistor","definition_revision":1})).unwrap();
 }
 
-/// Accepted consequence 2 (I3 No arbitration, I5 Joint load): `left` and `right` need each other
-/// and `bad` disputes `left`, so all three stay unavailable with their reasons and the catalog is
-/// unchanged. Once the user removes `bad`, the next restore installs the pair together.
+/// Ascending order picks `bad` without the footprint; descending order restores the pair.
 #[test]
-fn offline_restore_keeps_a_dependent_pair_blocked_by_a_disputing_library_until_removal() {
+fn offline_restore_repeats_the_same_choice_for_a_disputed_dependent_pair() {
     let mut left = resistor_documents();
     let mut part: Value = serde_json::from_str(&left["parts/resistor.json"]).unwrap();
     part["id"] = json!("additional");
@@ -402,38 +394,24 @@ fn offline_restore_keeps_a_dependent_pair_blocked_by_a_disputing_library_until_r
     part["name"] = json!("Conflicting resistor");
     bad.insert("parts/resistor.json".into(), part.to_string());
     bad.remove("footprints/resistor-0603.json");
-    let mut session = Session::default();
-    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("left".into(), git(left)), ("bad".into(), git(bad)), ("right".into(), git(right))]);
-    for (id, source) in &deferred {
-        assert!(session.install_library_source(id, source.clone()).is_err());
-    }
-    let generation = session.libraries().generation();
-    let errors = session.restore_git_sources(&mut deferred);
-    assert_eq!(errors.keys().collect::<Vec<_>>(), ["bad", "left", "right"], "{errors:?}");
-    assert_eq!(deferred.len(), 3);
-    for id in ["bad", "left", "right"] {
-        assert!(errors[id].contains("Unavailable"), "{errors:?}");
-    }
-    assert!(
-        errors["left"].contains("Conflicting") && errors["left"].contains("parts-demo/resistor r1") && errors["left"].contains("bad"),
-        "{errors:?}"
-    );
-    assert!(
-        errors["bad"].contains("Conflicting") && errors["bad"].contains("parts-demo/resistor r1") && errors["bad"].contains("left"),
-        "{errors:?}"
-    );
-    assert_eq!(session.libraries().generation(), generation);
-    for id in ["resistor", "additional"] {
-        assert!(session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).is_err());
-    }
-    // The user removes the disputing library, and the restore runs again.
-    deferred.remove("bad");
-    let errors = session.restore_git_sources(&mut deferred);
-    assert!(errors.is_empty(), "{errors:?}");
-    assert!(deferred.is_empty());
-    for id in ["resistor", "additional"] {
-        session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
-    }
+    let cached: BTreeMap<String, _> = BTreeMap::from([("left".into(), git(left)), ("bad".into(), git(bad)), ("right".into(), git(right))]);
+    let start = || {
+        let (mut session, _) = project_with_git_resistor();
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut deferred = cached.clone();
+        for (id, source) in &deferred {
+            assert!(session.install_library_source(id, source.clone()).is_err());
+        }
+        let (errors, _) = restore_checked(&mut session, &mut deferred);
+        assert_eq!(deferred.keys().collect::<Vec<_>>(), ["bad"]);
+        assert!(errors["bad"].contains("Conflicting") && errors["bad"].contains("parts-demo/resistor r1"), "{errors:?}");
+        for id in ["resistor", "additional"] {
+            session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
+        }
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+        errors
+    };
+    assert_eq!(start(), start());
 }
 
 /// I5 Joint load: the pair that needs each other restores together once the library that breaks
@@ -727,11 +705,9 @@ fn offline_restore_leaves_the_project_pins_and_caches_unchanged() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
 }
 
-/// I3 No arbitration under the catalog budget: `a` and `b` each fit and validate alone and dispute
-/// each other, but the two do not fit together. Refusing `b` for its size in the batch does not
-/// choose `a`: both stay out with a conflict status, and the generation is unchanged.
+/// Both fit alone. Priority resolves the tie without exceeding the live budget.
 #[test]
-fn offline_restore_does_not_choose_a_rival_that_the_budget_admits_first() {
+fn offline_restore_chooses_a_rival_within_budget() {
     let mut rival = resistor_documents();
     let mut part: Value = serde_json::from_str(&rival["parts/resistor.json"]).unwrap();
     part["name"] = json!("Conflicting resistor");
@@ -745,23 +721,21 @@ fn offline_restore_does_not_choose_a_rival_that_the_budget_admits_first() {
     assert!(session.libraries().check_budget("probe", large).is_ok());
     assert!(session.libraries().check_budget("probe", small + large).is_err());
     let mut deferred = BTreeMap::from([("a".into(), a), ("b".into(), b)]);
-    let generation = session.libraries().generation();
     let (errors, passes) = restore_checked(&mut session, &mut deferred);
-    assert_eq!(passes, 1);
-    assert_eq!(deferred.len(), 2);
-    assert!(errors["a"].starts_with("Conflicting Part parts-demo/resistor r1 in cached library b"), "{errors:?}");
-    assert!(errors["b"].starts_with("Conflicting Part parts-demo/resistor r1 in cached library a"), "{errors:?}");
-    assert_eq!(session.libraries().generation(), generation);
+    assert_eq!(passes, 2);
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["b"]);
+    assert!(!errors["b"].is_empty());
+    assert!(session.libraries().has_available_source("a"));
 }
 
-/// I3 No arbitration when validation misses a dispute (reviews 11A 19752 and 11B 19753): `a` gives
+/// Even when validation misses a dispute, priority checks field meanings: `a` gives
 /// field `probe:x` one meaning, `b` another, and `c` holds `b`'s category with different content.
 /// On the batch the category key conflict hides the field dispute, so only `b` and `c` fail
 /// validation; `a` leaves the batch with them because it disputes `b`. All three validate alone and
-/// each has an alone-valid rival, so none is installed and the generation is unchanged. The second
+/// each has an alone-valid rival. The priority pass keeps `a` and any compatible peer. The second
 /// form gives `c` the same meaning as `a`, so `a` and `c` do not dispute each other.
 #[test]
-fn offline_restore_does_not_choose_a_field_rival_hidden_by_a_key_conflict() {
+fn offline_restore_checks_a_field_rival_hidden_by_a_key_conflict() {
     let category = |id: &str, quantity: &str, unit: &str, name: &str| {
         snapshot(vec![example("categories/resistor.json", |category| {
             category["id"] = json!(id);
@@ -781,16 +755,11 @@ fn offline_restore_does_not_choose_a_field_rival_hidden_by_a_key_conflict() {
             Session::default().install_library_source(id, source.clone()).unwrap();
         }
         let mut session = Session::default();
-        let generation = session.libraries().generation();
-        let (errors, passes) = restore_checked(&mut session, &mut deferred);
-        assert_eq!(errors.keys().collect::<Vec<_>>(), ["a", "b", "c"], "{errors:?}");
+        let (errors, _) = restore_checked(&mut session, &mut deferred);
         assert!(errors.values().all(|error| error.starts_with("Conflicting")), "{errors:?}");
-        assert_eq!(deferred.len(), 3);
-        assert_eq!(passes, 1);
-        assert_eq!(session.libraries().generation(), generation);
-        for id in ["a", "b", "c"] {
-            assert!(session.libraries().source_items(id).is_empty(), "{id}");
-        }
+        assert!(session.libraries().has_available_source("a"));
+        assert!(deferred.contains_key("b"));
+        assert_eq!(session.libraries().has_available_source("c"), same_as_a);
     }
 }
 
@@ -843,8 +812,7 @@ fn offline_restore_names_the_live_record_and_library_a_cached_library_conflicts_
     }
 }
 
-#[test]
-fn place_resistor_pins_the_latest_git_symbol_offline() {
+fn project_with_git_resistor() -> (Session, u32) {
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
     let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
@@ -865,8 +833,14 @@ fn place_resistor_pins_the_latest_git_symbol_offline() {
         snapshot_sha256: "b".repeat(64),
     });
     session.install_library_source("resistors", Arc::new(source)).unwrap();
-    let selected = session.libraries().symbol("basic-components", "resistor", revision).unwrap();
     session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    (session, revision)
+}
+
+#[test]
+fn place_resistor_pins_the_latest_git_symbol_offline() {
+    let (mut session, revision) = project_with_git_resistor();
+    let selected = session.libraries().symbol("basic-components", "resistor", revision).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     session.execute(REMOVE, &json!({"source":"resistors"})).unwrap();
     let reopened = decode_documents(&saved).unwrap();

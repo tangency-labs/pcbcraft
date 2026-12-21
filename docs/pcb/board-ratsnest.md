@@ -102,7 +102,7 @@ a pad and a track connect when they share a copper layer and the track's copper
 overlaps the land, either with an end on the land or with its centerline within half
 its width of a land edge; two tracks on one layer connect when their copper overlaps.
 A through via connects, on every layer, to the tracks, vias and pad lands its round
-pad overlaps. Prim's algorithm selects the shortest Euclidean pair of pads connecting
+pad overlaps; a blind or buried one does so on the layers it reaches. Prim's algorithm selects the shortest Euclidean pair of pads connecting
 each remaining unjoined island to the growing tree (using exact overflow-free squared
 distance and deterministic `(from, to)` tie-breaking), so K unjoined islands produce
 K−1 shortest airwires and zero once fully routed. For P placed pads on a net this costs

@@ -73,6 +73,21 @@ pub(super) fn describe(view: BoardView<'_>, object: &clearance::Object) -> Strin
     }
 }
 
+/// The copper to name when a probe is refused. Copper that touches several nets puts all of them in
+/// conflict, its `own` end pad included, so copper of other nets comes first and then the nearest.
+/// `None` when nothing conflicts.
+pub(super) fn blocking<'a>(
+    query: &clearance::ClearanceQuery,
+    decisions: &'a [clearance::Decision],
+    own: &[usize],
+) -> Option<&'a clearance::Decision> {
+    let is_own = |decision: &clearance::Decision| query.objects()[decision.second].intended_nets.iter().any(|net| own.contains(net));
+    decisions
+        .iter()
+        .filter(|decision| decision.conflicting_nets || decision.clearance_violation)
+        .min_by(|a, b| is_own(a).cmp(&is_own(b)).then(a.gap_nm.total_cmp(&b.gap_nm)))
+}
+
 /// Phrase how close a bump comes to `what`: `overlap <what>` when the copper meets or
 /// crosses it (gap at or below zero), otherwise `come <gap> nm from <what>` with the real
 /// edge-to-edge gap rounded to whole nanometres.
@@ -418,15 +433,16 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     let edge_clearance = query.authority().rules().values.edge_clearance_nm;
     for pair in plan.points.windows(2).filter(|pair| !on_line(track.start, track.end, pair)) {
         let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
-        for decision in query.probe(&contour, &[track.layer], Some(index))?.decisions {
+        let decisions = query.probe(&contour, &[track.layer], Some(index))?.decisions;
+        if let Some(decision) = blocking(&query, &decisions, &source.intended_nets) {
+            return Err(CommandError::InvalidParams(format!(
+                "the meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side, set from_nm and to_nm or tune another segment",
+                approach(decision.gap_nm, &describe(view, &query.objects()[decision.second])),
+                decision.clearance_nm
+            )));
+        }
+        for decision in decisions {
             let object = &query.objects()[decision.second];
-            if decision.conflicting_nets || decision.clearance_violation {
-                return Err(CommandError::InvalidParams(format!(
-                    "the meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side, set from_nm and to_nm or tune another segment",
-                    approach(decision.gap_nm, &describe(view, object)),
-                    decision.clearance_nm
-                )));
-            }
             // A pad or via the segment already joins would join a bump that reaches into it
             // too, and the route would then cut through its copper to that bump, so the
             // measured length would not grow by the planned amount.

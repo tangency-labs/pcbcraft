@@ -9,11 +9,11 @@ mod tests;
 
 use crate::{Project, board::track};
 pub(crate) use commands::{clearances_schema, parse_clearances, parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
-pub(crate) use resolve::pair_clearance;
 pub use resolve::{
     ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution,
     ThermalSetting,
 };
+pub(crate) use resolve::{pair_clearance, relationships};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
