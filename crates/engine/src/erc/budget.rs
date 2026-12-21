@@ -105,6 +105,10 @@ pub(super) fn fit(report: &mut Report, limit: usize) {
             RuleResult::UndrivenInputCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::MultiplyDrivenCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::PinConflictCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
+            RuleResult::CapacitorPolarity(r) => {
+                trim(&mut r.not_checked, &mut excess, &mut r.truncated);
+                trim(&mut r.findings, &mut excess, &mut r.truncated);
+            }
             RuleResult::VoltageRating(r) => {
                 trim(&mut r.not_checked, &mut excess, &mut r.truncated);
                 trim(&mut r.findings, &mut excess, &mut r.truncated);

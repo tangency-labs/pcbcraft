@@ -117,7 +117,8 @@ The file does not have:
 
 - which nets are in a class, differential pairs, matching groups, zones, keepouts, decoupling and
   waivers, because they belong to one design;
-- the working voltage of a class. An import keeps the one the project has;
+- electrical intent such as a class's working voltage or per-net electrical length bounds. An
+  import keeps what the project has;
 - [fabrication profiles](fabrication-profiles.md), the stackup and other board setup.
 
 ## How records are matched

@@ -237,7 +237,17 @@ fn unnamed_bus_is_one_warning() {
     assert_eq!(erc.bus().unwrap().total_findings, 1);
     assert_eq!(
         erc.rules.iter().map(|run| run.rule).collect::<Vec<_>>(),
-        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating", "multiple_net_names"]
+        [
+            "no_connect",
+            "bus",
+            "hierarchy_pairing",
+            "undriven_input",
+            "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "capacitor_polarity",
+            "multiple_net_names"
+        ]
     );
 }
 
