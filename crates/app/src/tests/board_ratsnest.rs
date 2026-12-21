@@ -590,6 +590,161 @@ fn force_vectors_are_view_local_and_exposed_to_live_control() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
 
+/// Moving footprints suppress their force vectors during both single-footprint and group-move
+/// previews, including dimension followers even when preview hatching is off, while stationary
+/// footprints keep theirs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn force_vectors_suppress_moving_footprints_in_group_move_and_keep_stationary() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let positions = [(0, 0), (10_000_000, 15_000_000), (20_000_000, 0)];
+    let mut symbols = Vec::new();
+    for (index, (x_nm, y_nm)) in positions.into_iter().enumerate() {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}),
+        );
+    }
+    for (a, b, pin) in [(0, 1, "1"), (1, 2, "2")] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[a],"terminal":pin},"to":{"symbol":symbols[b],"terminal":pin},"expected_revision":revision}),
+        );
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().views.active.board.set_force_vectors_visible(true);
+    h.run();
+
+    let (ids, origins, pad1s, silk_layer) = {
+        let snapshot = h.state().session.snapshot().unwrap();
+        let board = snapshot.board_view(snapshot.board_target().unwrap()).unwrap();
+        let fps: Vec<_> = board.footprints().collect();
+        assert_eq!(fps.len(), 3);
+        let silk = board.layers().into_iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen).unwrap().id.to_string();
+        (
+            [fps[0].id.clone(), fps[1].id.clone(), fps[2].id.clone()],
+            [fps[0].position, fps[1].position, fps[2].position],
+            [
+                fps[0].pads.iter().find(|p| p.number == "1").unwrap().center,
+                fps[1].pads.iter().find(|p| p.number == "1").unwrap().center,
+                fps[2].pads.iter().find(|p| p.number == "1").unwrap().center,
+            ],
+            silk,
+        )
+    };
+    let screen = |h: &Harness<'_, PcbApp>, point: Point| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        h.state().views.active.camera.screen(point, canvas)
+    };
+
+    // Idle board (including with a multi-footprint selection) shows all three force vectors.
+    assert_eq!(force_vectors(&h).len(), 3);
+    h.state_mut().views.active.board.selection = [ids[0].clone(), ids[1].clone()].into();
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+
+    // Group-moving R1 and R2 suppresses their arrows while keeping stationary R3's arrow.
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    assert_eq!(force_vectors(&h).len(), 1, "moving group members hide arrows before pointer motion");
+    h.hover_at(screen(&h, Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm }));
+    h.run();
+    let arrows = force_vectors(&h);
+    assert_eq!(arrows.len(), 1, "only the stationary footprint keeps its arrow during a group move: {arrows:?}");
+    let r3_screen = screen(&h, origins[2]);
+    assert!(arrows[0][0].distance(r3_screen) < 1.5, "remaining arrow belongs to stationary R3: {:?} vs {r3_screen:?}", arrows[0]);
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.movement.active());
+    assert_eq!(force_vectors(&h).len(), 3);
+
+    // Group-moving all connected footprints suppresses every arrow.
+    h.state_mut().views.active.board.selection = ids.iter().cloned().collect();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    assert!(force_vectors(&h).is_empty(), "all moving footprints suppress their arrows");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+
+    // Single-footprint move still suppresses only the moved footprint.
+    h.state_mut().views.active.board.selection = [ids[0].clone()].into();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.draft.is_some());
+    assert_eq!(force_vectors(&h).len(), 2);
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+
+    // A dimension follower moving with a group also suppresses its arrow even with hatching off.
+    h.state_mut().preferences.hatch_unconfirmed_previews = false;
+    click_ribbon(&mut h, "Add a dimension between two features", "Place", "Dimension");
+    click_ribbon(&mut h, "Add dimensions as driving", "Place", "Driving");
+    let p0 = screen(&h, pad1s[0]);
+    let p2 = screen(&h, pad1s[2]);
+    click_canvas_at(&mut h, p0);
+    click_canvas_at(&mut h, p2);
+    assert_eq!(h.state().message, None, "driving dimension should succeed");
+    h.key_press(Key::Escape);
+    h.run();
+
+    let rev = h.state().session.revision();
+    let d0 = Point { x_nm: 0, y_nm: -4_000_000 };
+    let d1 = Point { x_nm: 3_000_000, y_nm: -2_000_000 };
+    let d2 = Point { x_nm: d1.x_nm, y_nm: d0.y_nm };
+    let d3 = Point { x_nm: d0.x_nm, y_nm: d1.y_nm };
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer":silk_layer,"points":[d0, d2, d1, d3],"closed":true,"stroke_nm":250_000,"expected_revision":rev}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let drawing_id = h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].id;
+    {
+        let board = &mut h.state_mut().views.active.board;
+        board.selection = [ids[0].clone()].into();
+        board.drawing.select_many([drawing_id].into());
+    }
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    h.hover_at(screen(&h, Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm }));
+    h.run();
+    let arrows = force_vectors(&h);
+    assert_eq!(arrows.len(), 1, "selected R1 and follower R3 hide arrows; stationary R2 keeps its arrow: {arrows:?}");
+    let r2_screen = screen(&h, origins[1]);
+    assert!(arrows[0][0].distance(r2_screen) < 1.5, "remaining arrow belongs to stationary R2: {:?} vs {r2_screen:?}", arrows[0]);
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+}
+
 /// Proposed connections are neither drawn nor counted until the board has accepted inputs.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

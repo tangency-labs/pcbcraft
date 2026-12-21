@@ -1442,7 +1442,12 @@ pub(super) fn show(
         && let Some(ratsnest) = &ratsnest
     {
         let forces = state.placement_forces(project, ratsnest);
-        for force in forces.iter().filter(|force| force.length_nm > 0 && shown.is_none_or(|draft| draft.footprint != force.footprint)) {
+        let moving = |id: &str| {
+            shown.is_some_and(|draft| draft.footprint == id)
+                || (state.preview_selection && state.selection.contains(id))
+                || state.preview_footprints.contains(id)
+        };
+        for force in forces.iter().filter(|force| force.length_nm > 0 && !moving(&force.footprint)) {
             board::force_vector(&p, camera.screen(force.position, rect), camera.screen(force.target, rect));
         }
     }
