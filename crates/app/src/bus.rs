@@ -281,8 +281,8 @@ pub(crate) fn paint(
 /// entry tools own pointer input until cancelled. Without a tool, a click or drag on a bus or
 /// entry selects or moves it unless `occupied` reports another object under the pointer, which
 /// keeps wires, pins and labels first. A drag on an item of a larger `selected` group moves the
-/// whole group, and Shift or Ctrl clicks add or toggle the item in it, as for other objects;
-/// modified drags still start a box. Returns `None` to let other handlers run.
+/// whole group, and Shift or Ctrl clicks add or toggle the item in it while keeping an inspected
+/// pin, as for other objects; modified drags still start a box. Returns `None` to let other handlers run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn input(
     ui: &Ui,
@@ -332,7 +332,8 @@ pub(crate) fn input(
                     && !occupied(point)
                     && let Some(item) = at(project, camera, rect, point)
                 {
-                    return Some(Some(Click::SelectItems(selected.combine(&item.selection(), add, toggle))));
+                    // Like other modified object clicks, keep an inspected pin while extending the selection.
+                    return Some(Some(Click::SelectWithInspection(selected.combine(&item.selection(), add, toggle))));
                 }
                 return None;
             }

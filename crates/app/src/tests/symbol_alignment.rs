@@ -292,3 +292,25 @@ fn canvas_menu_omits_align_for_a_single_selected_symbol() {
     assert!(rows.contains(&(format!("canvas_menu:{view}:schematic:Delete selected items"), true)), "the group menu is open: {rows:?}");
     assert!(!rows.iter().any(|(name, _)| name.contains(":Align")), "{rows:?}");
 }
+
+/// A right click on a bus that is part of a larger selection opens the group menu with Delete
+/// selected items, as it does on a selected symbol, rather than the empty-canvas menu (#1901).
+#[test]
+fn canvas_menu_on_a_selected_bus_opens_the_group_menu() {
+    let (mut h, _) = harness_with_capacitors();
+    let view = h.state().views.active.id().0;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::buses::DRAW,
+        &json!({"points":[{"x_nm":0,"y_nm":-10 * G},{"x_nm":12 * G,"y_nm":-10 * G}],"expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    h.state_mut().select_all_schematic();
+    h.run();
+    assert_eq!(h.state().views.active.schematic.selection.buses.len(), 1);
+    let projected = command(&mut h, "ui.project", json!({"view":view,"at":{"x_nm":6 * G,"y_nm":-10 * G}})).unwrap();
+    assert_eq!((projected["on_canvas"].clone(), projected["uncovered"].clone()), (json!(true), json!(true)), "{projected}");
+    live_input(&mut h, json!({"window":0,"button":"right","target":{"x":projected["x"],"y":projected["y"]}}));
+    let rows = handles(&mut h, &format!("canvas_menu:{view}:"));
+    assert!(rows.contains(&(format!("canvas_menu:{view}:schematic:Delete selected items"), true)), "the group menu is open: {rows:?}");
+}

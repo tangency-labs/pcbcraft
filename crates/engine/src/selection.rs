@@ -350,6 +350,7 @@ impl Selection {
                 *point = translated(*point, delta)?;
             }
         }
+        self.check_entry_attachments(&next)?;
         for (index, wire) in project.wires().iter().enumerate() {
             if !self.wires.contains(&wire.id()) {
                 continue;
@@ -427,8 +428,9 @@ impl Selection {
 
     /// Map every selected bus point and entry in a candidate, keeping identities. Entries take
     /// `turn` for their direction, so a reflection keeps each wire end the image of the old one.
-    /// The results are checked as individual bus edits check them, and a moved entry's wire end
-    /// may not land on a no-connect mark of the candidate. Unselected buses and entries stay.
+    /// The results are checked as individual bus edits check them; the no-connect check waits for
+    /// [`Self::check_entry_attachments`] once every selected object is in place. Unselected buses
+    /// and entries stay.
     fn map_buses(
         &self,
         next: &mut Project,
@@ -447,12 +449,19 @@ impl Selection {
                 entry.direction = turn(entry.direction);
                 entry.validate().map_err(CommandError::InvalidParams)?;
             }
-            let policy = next.wire_attachment_policy();
-            for entry in next.bus_entries().iter().filter(|entry| self.bus_entries.contains(&entry.object_id())) {
-                policy.check(entry.wire_end())?;
-            }
         }
         Ok(())
+    }
+
+    /// Refuse a candidate in which a selected entry's wire end lands on a no-connect mark, as Set
+    /// Bus Entry does. Call it after selected symbols and wire ends reach their final positions,
+    /// so a mark that moves with the group is checked where it ends up, not where it started.
+    fn check_entry_attachments(&self, next: &Project) -> Result<(), CommandError> {
+        if self.bus_entries.is_empty() {
+            return Ok(());
+        }
+        let policy = next.wire_attachment_policy();
+        next.bus_entries().iter().filter(|entry| self.bus_entries.contains(&entry.object_id())).try_for_each(|entry| policy.check(entry.wire_end()))
     }
 
     /// Free points and shared junctions owned by the selected wire routes.
@@ -611,6 +620,7 @@ impl Selection {
                 *point = reflect(*point)?;
             }
         }
+        self.check_entry_attachments(&next)?;
         next.sheet_mut().connectivity = Arc::default();
         next.named_graph = Arc::default();
         for (index, wire) in base.wires().iter().enumerate() {

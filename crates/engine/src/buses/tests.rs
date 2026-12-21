@@ -679,6 +679,32 @@ fn a_moved_bus_or_entry_moves_rigidly_and_alone() {
     assert!(Arc::ptr_eq(&marked, &s.snapshot().unwrap()));
 }
 
+/// A selected entry may move or mirror onto the place a selected marked wire end leaves: the
+/// no-connect check sees the mark where the group puts it, not where it started.
+#[test]
+fn an_entry_may_take_the_place_of_a_mark_that_moves_with_it() {
+    let mut s = session();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_left"}));
+    let entry = s.project().unwrap().bus_entries()[0].clone();
+    let end = entry.wire_end();
+    // Ten grid steps right of the entry's wire end: a Move by that much, or a horizontal Mirror
+    // about the group's center, puts the entry's wire end where this mark starts.
+    let mark = Point { x_nm: end.x_nm + 10 * G, y_nm: end.y_nm };
+    apply(&mut s, DRAW_WIRE, json!({"from":point(mark.x_nm, mark.y_nm),"to":point(mark.x_nm, mark.y_nm - 6 * G),"bends":[]}));
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == mark).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let wire = s.project().unwrap().wires()[0].id();
+    let items = json!({"wires":[wire],"bus_entries":[entry.object_id()],"no_connects":[target]});
+    let marks = |s: &Session| s.project().unwrap().no_connect_appearances().map(|(_, at)| at).collect::<Vec<_>>();
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":items.clone(),"dx_nm":10 * G,"dy_nm":0}));
+    assert_eq!(s.project().unwrap().bus_entries()[0].wire_end(), mark);
+    assert_eq!(marks(&s), [Point { x_nm: mark.x_nm + 10 * G, ..mark }]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    apply(&mut s, crate::MIRROR_ITEMS, json!({"items":items,"axis":"horizontal"}));
+    assert_eq!(s.project().unwrap().bus_entries()[0].wire_end(), mark);
+    assert_eq!(marks(&s), [end]);
+}
+
 /// Deleting everything leaves no bus or entry behind (#1901), in one undo step.
 #[test]
 fn deleting_everything_removes_buses_and_entries() {
@@ -732,6 +758,38 @@ fn copy_paste_and_cut_carry_buses_and_entries() {
     let p = s.project().unwrap();
     assert_eq!((p.buses().len(), p.bus_entries().len()), (1, 4));
     assert!(p.buses().iter().all(|b| b.object_id() != bus) && p.bus_entries().iter().all(|e| e.object_id() != entries[0]));
+}
+
+/// A pasted entry whose wire end would land on a no-connect mark is refused, as Place Bus
+/// Entry refuses it: the paste command leaves the sheet unchanged and the paste preview reports
+/// the refusal at that position, while other positions still paste.
+#[test]
+fn pasting_an_entry_onto_a_no_connect_mark_is_refused() {
+    let mut s = session();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_right"}));
+    let entry = s.project().unwrap().bus_entries()[0].clone();
+    let copied = apply(&mut s, crate::clipboard::COPY, json!({"items":{"symbols":[],"wires":[],"bus_entries":[entry.object_id()]}}));
+    let text = copied["clipboard"].as_str().unwrap().to_owned();
+    apply(&mut s, DRAW_WIRE, json!({"from":point(6 * G, -2 * G),"to":point(6 * G, -8 * G),"bends":[]}));
+    let mark = Point { x_nm: 6 * G, y_nm: -2 * G };
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == mark).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let marked = s.snapshot().unwrap();
+    // The fragment anchors on the entry, so pasting here puts its wire end on the mark.
+    let (dx, dy) = (entry.wire_end().x_nm - entry.at.x_nm, entry.wire_end().y_nm - entry.at.y_nm);
+    let blocked = Point { x_nm: mark.x_nm - dx, y_nm: mark.y_nm - dy };
+    let params = json!({"text":text,"x_nm":blocked.x_nm,"y_nm":blocked.y_nm,"expected_revision":s.revision()});
+    let error = s.execute(crate::clipboard::PASTE, &params).unwrap_err();
+    assert!(error.to_string().contains(no_connect::WIRE_BLOCKED), "{error}");
+    assert!(Arc::ptr_eq(&marked, &s.snapshot().unwrap()));
+    let fragment = crate::clipboard::Fragment::from_text(&text).unwrap();
+    let project = s.project().unwrap();
+    let preview = fragment.preview(project, project.allocation_high_water() + 1, &Default::default()).unwrap();
+    let error = preview.at(blocked, 0).unwrap_err();
+    assert!(error.to_string().contains(no_connect::WIRE_BLOCKED), "{error}");
+    assert!(preview.at(Point { x_nm: blocked.x_nm, y_nm: blocked.y_nm - 10 * G }, 0).is_ok());
+    apply(&mut s, crate::clipboard::PASTE, json!({"text":text,"x_nm":blocked.x_nm,"y_nm":blocked.y_nm - 10 * G}));
+    assert_eq!(s.project().unwrap().bus_entries().len(), 2);
 }
 
 /// Splitting everything onto a new sheet takes the bus, its entries and its label along (#1901):

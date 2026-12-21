@@ -19,7 +19,7 @@ impl Fragment {
     pub fn preview(&self, destination: &Project, first_id: u64, options: &PasteOptions) -> Result<SchematicPastePreview, CommandError> {
         let mut policy = options.clone();
         policy.quarter_turns = 0;
-        let (project, selected) = self.placed(destination, self.anchor, first_id, &policy)?;
+        let (project, selected) = self.placed_unchecked(destination, self.anchor, first_id, &policy)?;
         let junctions = project.junctions.keys().filter(|id| !destination.junctions.contains_key(id)).copied().collect();
         let labels = project.labels.iter().filter(|l| !destination.labels.iter().any(|old| old.id == l.id)).map(|l| l.id).collect();
         let blocks = project.subsheets.iter().filter(|b| !destination.subsheets.iter().any(|old| old.id == b.id)).map(|b| b.id).collect();
@@ -37,6 +37,8 @@ impl SchematicPastePreview {
     }
     /// Translate/rotate introduced root geometry only, retaining cached child sheets, IDs and
     /// package/reference choices. Sheet symbols retain their model-supported orientation.
+    /// Refuses a position where a pasted bus entry's wire end lands on a no-connect mark, as
+    /// the paste command would.
     pub fn at(&self, at: Point, turns: u8) -> Result<Arc<Project>, CommandError> {
         if (!self.blocks.is_empty() || !self.labels.is_empty()) && !turns.is_multiple_of(4) {
             return Err(invalid("hierarchical sheet symbols and interfaces retain their orientation"));
@@ -101,6 +103,7 @@ impl SchematicPastePreview {
         }
         sheet.connectivity = Arc::default();
         next.named_graph = Arc::default();
+        check_pasted_entries(&next, &self.selected)?;
         next.validate_hierarchy().map_err(invalid)?;
         Ok(Arc::new(next))
     }

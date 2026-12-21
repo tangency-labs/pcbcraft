@@ -139,9 +139,13 @@ then take them along with the wires and labels, so a bus keeps its label and its
 entries stay on their wires. A bus or entry carries no contact, so it moves
 rigidly and nothing unselected follows it: moving a bus without its label or
 entries leaves them where they were. Mirroring flips each entry's direction, and
-a pasted quarter turn turns it. A group move that would put an entry's wire end
-on a no-connect mark is refused, and a reusable block captured from a selection
-cannot hold buses; capture the whole sheet instead.
+a pasted quarter turn turns it. A group move, mirror or paste that would put an
+entry's wire end on a no-connect mark is refused. A reusable block captured from
+a selection that includes a hierarchical label is wrapped in its own sheet, so it
+can hold the selected buses and entries. Without a hierarchical label the
+selection would be inserted flat, and capturing it with buses or entries is
+refused; add a hierarchical label to the selection or capture the whole sheet
+instead.
 
 A bus never merges nets and never connects to a pin, wire, junction or label.
 Each entry reaches the member whose net its wire is on, so name the wire with an

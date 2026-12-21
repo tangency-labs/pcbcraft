@@ -141,6 +141,17 @@ pub(crate) fn transform_bus(bus: &mut crate::buses::Bus, anchor: Point, at: Poin
     bus.validate().map_err(invalid)
 }
 
+/// Refuse a paste whose introduced bus entries, named in `pasted`, put a wire end on a
+/// no-connect mark of `project`, pasted or already there; the attachment policy of Place and
+/// Set Bus Entry. Other entries are not checked, so an existing conflict never blocks a paste.
+pub(crate) fn check_pasted_entries(project: &Project, pasted: &Selection) -> Result<(), CommandError> {
+    if pasted.bus_entries.is_empty() {
+        return Ok(());
+    }
+    let policy = project.wire_attachment_policy();
+    project.bus_entries().iter().filter(|entry| pasted.bus_entries.contains(&entry.object_id())).try_for_each(|entry| policy.check(entry.wire_end()))
+}
+
 /// Move and turn one pasted bus entry with the whole-group transform, turning its direction
 /// by the same quarter turns so its wire end follows the group, and check it again.
 pub(crate) fn transform_bus_entry(entry: &mut crate::buses::BusEntry, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
@@ -487,7 +498,23 @@ impl Fragment {
     /// separate from existing geometry except for explicitly retained named-net semantics;
     /// the paste command connects touching pins afterwards.
     /// A newly copied locked part adopts its required storage metadata in the candidate.
+    /// A pasted bus entry whose wire end lands on a no-connect mark is refused, as Place and Set
+    /// Bus Entry refuse it.
     pub fn placed(&self, destination: &Project, at: Point, first_id: u64, options: &PasteOptions) -> Result<(Project, Selection), CommandError> {
+        let (next, selected) = self.placed_unchecked(destination, at, first_id, options)?;
+        check_pasted_entries(&next, &selected)?;
+        Ok((next, selected))
+    }
+
+    /// Build the placement candidate of [`Self::placed`] without the bus entry attachment
+    /// check, so a preview prepared at the copy anchor can apply it at each pointer position.
+    fn placed_unchecked(
+        &self,
+        destination: &Project,
+        at: Point,
+        first_id: u64,
+        options: &PasteOptions,
+    ) -> Result<(Project, Selection), CommandError> {
         if !options.net_name_suffix.is_empty() {
             // A suffix cannot rename a bus: `D[0..7]_A` breaks the grammar, and no spelling
             // could rename its members `D0_A`..`D7_A`.

@@ -1170,11 +1170,17 @@ pub(crate) fn show(
         if !wire_picked && let Some(current) = selected.single_symbol().filter(|current| choices.iter().any(|(id, _)| id == current)) {
             target = Some(current.to_owned());
         }
+        // A selected bus or entry under the pointer opens the group menu too; ordinary selection
+        // picking never returns them, so check the bus pick only where nothing else is hit.
         let mut group = selected.len() > 1
             && (pressed.is_none()
                 || pressed.is_some_and(|p| {
                     let hit = selection::at(ui, project, camera, rect, p, filters, &appearances);
-                    !hit.is_empty() && hit.is_subset(selected)
+                    if hit.is_empty() {
+                        filters.wires && crate::bus::at(project, camera, rect, p).is_some_and(|item| item.is_selected(selected))
+                    } else {
+                        hit.is_subset(selected)
+                    }
                 }));
         // Capture the menu's hit once. An empty-space menu must not turn into the selected
         // symbol's menu on the next frame, or clear that selection just to keep its rows stable.
