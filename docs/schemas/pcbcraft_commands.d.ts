@@ -2926,6 +2926,10 @@ export interface CommandSignatures {
     "board"?: string;
     "dry_run"?: boolean;
   }): unknown;
+  "pcb.export_print_set"(options: {
+    "board"?: string;
+    "print_set": string;
+  }): unknown;
   "pcb.export_specctra_dsn"(options: {
     "board"?: string;
   }): unknown;
@@ -5058,6 +5062,38 @@ export interface CommandSignatures {
       "x_nm": number;
       "y_nm": number;
     });
+  }): unknown;
+  "pcb.set_print_set"(options: {
+    "content": (null | {
+      "name": string;
+      "pages": Array<{
+        "board": string;
+        "id": string;
+        "layers": Array<string>;
+        "mirrored": boolean;
+        "orientation": ("landscape" | "portrait");
+        "paper": ("a4" | "a3" | "letter" | "tabloid");
+        "presentation": {
+          "line_weight_nm": number;
+          "mode": ("monochrome" | "colour");
+        };
+        "scale": string;
+        "side": ("top" | "bottom");
+        "title_block": {
+          "notes"?: (string | {
+            "property": string;
+          });
+          "revision"?: (string | {
+            "property": string;
+          });
+          "title": (string | {
+            "property": string;
+          });
+        };
+      }>;
+    });
+    "expected_revision": number;
+    "print_set": string;
   }): unknown;
   "pcb.set_rules"(options: {
     "board": string;
