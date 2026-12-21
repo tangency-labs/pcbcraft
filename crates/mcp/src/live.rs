@@ -270,10 +270,13 @@ impl Remote {
     /// another port or credential is a new editor session: the bridge switches to it, drops the
     /// cached catalog and refuses everything but reads with `stale_revision` until
     /// `project.inspect` or `editor.inspect` succeeds, because the client's view of the old session
-    /// no longer holds. A bridge started with an explicit port never changes its target.
-    fn follow_connection_file(&mut self, method: &str, params: &Value) -> Result<(), Failure> {
+    /// no longer holds. That refusal carries `session_changed` in its details and no
+    /// `current_revision`: a revision of the old session means nothing in the new one. Returns
+    /// whether this call switched sessions. A bridge started with an explicit port never changes
+    /// its target.
+    fn follow_connection_file(&mut self, method: &str, params: &Value) -> Result<bool, Failure> {
         let Some(path) = &self.connection_file else {
-            return Ok(());
+            return Ok(false);
         };
         let (port, token) = match path.try_exists() {
             Ok(false) => {
@@ -285,7 +288,8 @@ impl Remote {
             _ => read_connection_file(path)
                 .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("The PCBCraft editor is unavailable: {error}")))?,
         };
-        if port != self.port || token.secret() != self.token.secret() {
+        let switched = port != self.port || token.secret() != self.token.secret();
+        if switched {
             self.port = port;
             self.token = token;
             self.catalog = CatalogCache::default();
@@ -295,9 +299,10 @@ impl Remote {
             return Err(Failure::new(
                 ErrorCode::StaleRevision,
                 "The PCBCraft editor session changed: the editor was restarted or reopened. Call `inspect_project` or `inspect_editor` before editing; an edit that was interrupted is not repeated.",
-            ));
+            )
+            .with_details(serde_json::Map::from_iter([("session_changed".to_owned(), Value::Bool(true))])));
         }
-        Ok(())
+        Ok(switched)
     }
 
     /// Wait up to `seconds` (at least the default five, at most [`MAX_WAIT`]) for each reply, for
@@ -308,13 +313,25 @@ impl Remote {
     }
 
     /// Follow the connection file, then send one request. A successful project or editor
-    /// inspection is what lets edits reach a new editor session.
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
-        if let Err(failure) = self.follow_connection_file(method, &params) {
-            if self.timing_enabled {
-                self.last_timing = Some(PhaseDetails::default());
+    /// inspection is what lets edits reach a new editor session. A catalog revision held from the
+    /// earlier session is not offered to a new one, so its first discovery answers the whole
+    /// catalog with that session's own metadata.
+    fn request(&mut self, method: &str, mut params: Value) -> Result<Value, Failure> {
+        match self.follow_connection_file(method, &params) {
+            Ok(switched) => {
+                if switched
+                    && method == "engine.commands"
+                    && let Some(params) = params.as_object_mut()
+                {
+                    params.remove(IF_NONE_MATCH);
+                }
             }
-            return Err(failure);
+            Err(failure) => {
+                if self.timing_enabled {
+                    self.last_timing = Some(PhaseDetails::default());
+                }
+                return Err(failure);
+            }
         }
         let reply = if self.timing_enabled { self.request_timed(method, params) } else { self.send(method, params) };
         if reply.is_ok() && matches!(method, "project.inspect" | "editor.inspect") {
@@ -573,11 +590,18 @@ fn read_connection_file(path: &Path) -> Result<(u16, Token), String> {
 }
 
 /// Whether a request only reads, so it may reach a new editor session before an inspection:
-/// catalog discovery, project and editor inspection, and engine read commands.
+/// catalog discovery, project and editor inspection, the pin and pad lookups, the ticketed design
+/// check and engine read commands.
 #[cfg(not(target_arch = "wasm32"))]
 fn reads_only(method: &str, params: &Value) -> bool {
     match method {
-        "engine.commands" | "project.inspect" | "project.inspect_page" | "editor.inspect" => true,
+        "engine.commands"
+        | "project.inspect"
+        | "project.inspect_page"
+        | "project.cross_probe"
+        | "project.resolve_counterparts"
+        | "editor.inspect"
+        | crate::design_check::METHOD => true,
         "engine.execute" => params["command"].as_str().is_some_and(pcbcraft_engine::is_read_command),
         _ => false,
     }

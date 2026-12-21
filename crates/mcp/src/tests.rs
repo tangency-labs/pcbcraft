@@ -3958,6 +3958,47 @@ fn a_connection_file_bridge_follows_the_editor_across_a_restart() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// After a restart every read-only tool still reaches the new session before an inspection, the
+/// refusal of an edit says in its details that the session changed, and the catalog revision held
+/// from the earlier session is never offered to the new one.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_restarted_session_serves_every_read_and_gets_a_whole_catalog_discovery() {
+    use crate::Backend;
+    let dir = std::env::temp_dir().join(format!("pcbcraft-mcp-restart-reads-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("editor.json");
+    let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
+
+    let first = SyntheticEditor::start();
+    publish(first.port, &"a".repeat(64));
+    let mut remote = crate::live::Remote::from_connection_file(&file).unwrap();
+    remote.catalog().unwrap();
+    drop(first);
+    std::fs::remove_file(&file).unwrap();
+
+    let second = SyntheticEditor::start();
+    publish(second.port, &"b".repeat(64));
+    remote.catalog().unwrap();
+    let mut wrong = Vec::new();
+    for method in ["project.cross_probe", "project.resolve_counterparts", crate::design_check::METHOD] {
+        if let Err(failure) = remote.call(method, json!({})) {
+            wrong.push(format!("the read `{method}` was refused: {}", failure.code()));
+        }
+    }
+    let refused = remote.execute(json!({"command": "project.rename", "params": {"name": "Renamed"}})).unwrap_err();
+    assert_eq!(refused.code(), "stale_revision", "{refused}");
+    if refused.details() != &json!({"session_changed": true}) {
+        wrong.push(format!("the refusal details are {}", refused.details()));
+    }
+    if second.requests.lock().unwrap().iter().any(|request| request["params"].get(crate::live::IF_NONE_MATCH).is_some()) {
+        wrong.push("the earlier session's catalog revision was offered to the new session".to_owned());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(remote.execute(json!({"command": "project.rename", "params": {"name": "Renamed"}})).is_err(), "a read is not an inspection");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Headless clients discover exact package metadata, assign without copper and place later
 /// through the same revision-checked transactions, preserving explicit swapped mappings.
 #[test]
