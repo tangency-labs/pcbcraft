@@ -134,10 +134,14 @@ pub struct CacheLease {
 }
 
 impl CacheLease {
+    pub(super) fn history_dir() -> Option<std::path::PathBuf> {
+        eframe::storage_dir(crate::STORAGE_NAME).filter(|path| path.is_absolute()).map(|path| path.join("git-history"))
+    }
+
     /// Coordinate all desktop instances sharing the personal Git cache.
     pub fn acquire() -> Option<Self> {
         let mut lease = Self::open(cache().ok()?).ok()?;
-        lease.history = eframe::storage_dir(crate::APP_ID).filter(|path| path.is_absolute()).map(|path| path.join("git-history"));
+        lease.history = Self::history_dir();
         Some(lease)
     }
 

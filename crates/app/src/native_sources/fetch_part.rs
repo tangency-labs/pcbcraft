@@ -147,6 +147,7 @@ impl PcbApp {
         if !manager.fetch.running() && !manager.registered.iter().any(|r| r.path.starts_with(git::PREFIX)) {
             return;
         }
+        let mut accepted = false;
         ui.collapsing("Fetch part with dependencies", |ui| {
             if let Some(worker) = &manager.fetch.worker {
                 ui.horizontal(|ui| {
@@ -206,10 +207,11 @@ impl PcbApp {
                                 ui.label(row);
                             }
                         });
-                        if controls::named_button(ui, idle, "Use connections in Parts Catalog", "library:accept_part_fetch").clicked()
-                            && let Err(error) = manager.accept_part(&mut self.session)
-                        {
-                            manager.fetch.message = error;
+                        if controls::named_button(ui, idle, "Use connections in Parts Catalog", "library:accept_part_fetch").clicked() {
+                            match manager.accept_part(&mut self.session) {
+                                Ok(()) => accepted = true,
+                                Err(error) => manager.fetch.message = error,
+                            }
                         }
                     }
                 }
@@ -218,5 +220,8 @@ impl PcbApp {
                 ui.label(&manager.fetch.message);
             }
         });
+        if accepted {
+            self.repaint_editors(ui.ctx());
+        }
     }
 }

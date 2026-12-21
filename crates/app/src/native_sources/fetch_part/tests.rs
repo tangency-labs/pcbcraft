@@ -354,3 +354,117 @@ fn ambiguous_part_fetch_requires_one_provider_and_rejects_changed_registration()
     assert!(!session.libraries().has_available_source("first"));
     assert!(manager.start_part_fetch(&session, &egui::Context::default()).unwrap_err().contains("Missing Git connection"));
 }
+
+#[test]
+fn cache_lease_uses_app_storage_dir_for_git_history() {
+    assert_eq!(crate::STORAGE_NAME, "PCBCraft");
+    let expected = eframe::storage_dir(crate::STORAGE_NAME).filter(|path| path.is_absolute()).map(|path| path.join("git-history"));
+    assert_eq!(git::CacheLease::history_dir(), expected);
+    if let Some(lease) = git::CacheLease::acquire() {
+        assert_eq!(lease.history, expected);
+    }
+}
+
+#[test]
+fn placement_rejects_conflicting_catalog_symbol_category() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({"create_board": true}));
+    let manager = &mut app.library_sources;
+    let session = &mut app.session;
+    manager.git.test_cache = Some(root.join("cache"));
+    manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
+    register(manager, root, "parts", false, true);
+
+    let mut symbol: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/resistor.json")).unwrap();
+    symbol["category"]["definition"]["id"] = json!("drawing");
+    let mut drawing: serde_json::Value = serde_json::from_str(
+        &include_str!("../../../../../examples/native-parts/categories/resistor.json").replace("resistor", "drawing"),
+    )
+    .unwrap();
+    drawing["fields"]["parts-demo:drawing-note"] = json!({"name": "Drawing note", "value_type": {"type": "text"}});
+
+    for (id, path, text) in [
+        ("symbols", "symbols/resistor.json", symbol.to_string()),
+        ("categories", "categories/drawing.json", drawing.to_string()),
+    ] {
+        let repo = root.join(id);
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "--template="], "");
+        let file = repo.join("native").join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(repo.join("native/library.json"), include_str!("../../../../../examples/native-parts/library.json"))
+            .unwrap();
+        fs::write(file, text).unwrap();
+        revision(&repo, None);
+        let selection = Selection {
+            origin: repo.to_str().unwrap().into(),
+            reference: "refs/heads/stable".into(),
+            folder: "native".into(),
+        };
+        let (_, pin) = fetch(&root.join("cache"), selection, None, &AtomicBool::new(false), |_| {}).unwrap();
+        let path = format!("git-snapshot:{}", serde_json::to_string(&pin).unwrap());
+        manager.registered.push(Registration { source: id.into(), path, name: id.into(), writable: false });
+        manager.fetch.chosen.insert(id.into());
+    }
+    run_fetch(manager, session, false);
+    manager.accept_part(session).unwrap();
+
+    // Seed a standalone symbol so the project already holds drawing r1; a conflicting catalog must
+    // still reject new placement rather than silently reusing the project copy.
+    let sym = session.libraries().symbol("parts-demo", "resistor", 1).unwrap();
+    let sym_digest = sources::symbol_digest(&sym).unwrap();
+    session
+        .apply(
+            "schematic.place_symbol",
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                "definition_digest":sym_digest,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let seeded = encode_documents(session.snapshot().unwrap()).unwrap();
+
+    let mut conflicting_drawing = drawing.clone();
+    conflicting_drawing["name"] = json!("Conflicting drawing");
+    let mut other_cat = drawing;
+    other_cat["id"] = json!("other");
+    other_cat["name"] = json!("Other");
+    other_cat["fields"] = json!({"parts-demo:drawing-note": {"name": "Drawing note", "value_type": {"type": "boolean"}}});
+
+    let cases = [
+        ("conflict-category", "categories/drawing.json", conflicting_drawing, "Conflicting Category parts-demo/drawing r1"),
+        (
+            "conflict-field",
+            "categories/other.json",
+            other_cat,
+            "Conflicting type definitions for category field parts-demo:drawing-note",
+        ),
+    ];
+    let params = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    for (source_id, rel_path, record, expected_err) in cases {
+        let mut s = Session::default();
+        s.open_snapshot(decode_documents(&seeded).unwrap());
+        run_fetch(manager, &s, false);
+        manager.accept_part(&mut s).unwrap();
+        let conflict_source = NativeSource::load(&std::collections::BTreeMap::from([
+            ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").as_bytes().to_vec()),
+            (rel_path.into(), record.to_string().into_bytes()),
+        ]))
+        .unwrap();
+        s.install_library_source(source_id, Arc::new(conflict_source)).unwrap();
+        let resolved = s.execute("library.resolve_part", &params).unwrap();
+        let before = s.revision();
+        let err = s
+            .apply(
+                "schematic.place_part",
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                    "definition_digest":resolved["digest"],"x_nm":25000000,"y_nm":0,"expected_revision":before}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected_err), "{err}");
+        assert_eq!(s.revision(), before);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), seeded);
+    }
+}

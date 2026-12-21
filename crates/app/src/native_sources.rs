@@ -290,7 +290,7 @@ impl Sources {
         ctx: &egui::Context,
         catalog: pcbcraft_engine::library::sources::Catalog,
     ) -> Result<(), String> {
-        if self.job.is_some() || self.mutation.is_some() {
+        if !self.can_add() {
             return Err("A library read is already running".into());
         }
         let generation = catalog.generation();

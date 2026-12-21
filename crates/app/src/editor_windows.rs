@@ -38,6 +38,10 @@ impl EditorWindows {
 /// The application name in native window titles, shown alone or after the window's document.
 pub const APP_TITLE: &str = "PCBCraft";
 
+/// The name eframe has always stored settings and personal app data under. Settings and
+/// retained Git history stay in this folder now that native windows carry [`APP_ID`].
+pub const STORAGE_NAME: &str = "PCBCraft";
+
 /// The desktop application ID shared by every native PCBcraft window.
 ///
 /// It names the Linux desktop entry (`io.tangencylabs.pcbcraft.desktop`) and its icon, so it is
