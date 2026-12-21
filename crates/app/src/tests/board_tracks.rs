@@ -3868,6 +3868,8 @@ fn drc_collapsed_zero_match_cancel_and_edit_keep_truthful_status() {
     assert_eq!(h.state().message, None);
     h.run();
     assert!(h.query_by_label_contains(&expected_summary).is_none());
+    h.run();
+    assert!(h.query_by_label_contains(&expected_summary).is_none());
     assert!(h.query_by_label_contains("This check is out of date").is_some());
 }
 
