@@ -137,6 +137,16 @@ export interface CommandSignatures {
     "view": number;
   }): unknown;
   /** Window command. */
+  "app.library_import_kicad_symbols"(options: {
+    "dry_run"?: boolean;
+    "path": string;
+    "source": string;
+    "symbols": Array<{
+      "copy_as"?: string;
+      "name": string;
+    }>;
+  }): unknown;
+  /** Window command. */
   "app.library_import_model"(options: {
     "allow_older"?: boolean;
     "base_revision"?: number;
@@ -201,11 +211,14 @@ export interface CommandSignatures {
   }): unknown;
   /** Window command. */
   "app.library_source"(options: {
-    "action": ("new" | "add" | "refresh" | "relocate" | "remove" | "delete" | "export");
+    "action": ("new" | "add" | "refresh" | "relocate" | "remove" | "delete" | "export" | "git" | "cancel_git");
+    "folder"?: string;
     "library_id"?: string;
     "license"?: string;
     "name"?: string;
+    "origin"?: string;
     "path"?: string;
+    "reference"?: string;
     "source"?: string;
     "view": number;
   }): unknown;
@@ -916,6 +929,7 @@ export interface CommandSignatures {
   "library.preview_pin_table"(options: {
     "delimiter"?: ("auto" | "comma" | "tab" | "semicolon");
     "has_header"?: boolean;
+    "item"?: Record<string, unknown>;
     "mapping"?: {
       "electrical_type"?: number;
       "name"?: number;
@@ -1118,9 +1132,13 @@ export interface CommandSignatures {
     "rules": {
       "clearance_nm"?: number;
       "edge_clearance_nm"?: number;
+      "max_plated_drill_nm"?: number;
+      "max_plated_slot_width_nm"?: number;
       "max_via_diameter_nm"?: number;
       "max_via_drill_nm"?: number;
       "min_annular_ring_nm"?: number;
+      "min_plated_drill_nm"?: number;
+      "min_plated_slot_width_nm"?: number;
       "min_track_width_nm"?: number;
       "min_via_diameter_nm"?: number;
       "min_via_drill_nm"?: number;
@@ -1154,9 +1172,13 @@ export interface CommandSignatures {
     "rules": {
       "clearance_nm"?: number;
       "edge_clearance_nm"?: number;
+      "max_plated_drill_nm"?: number;
+      "max_plated_slot_width_nm"?: number;
       "max_via_diameter_nm"?: number;
       "max_via_drill_nm"?: number;
       "min_annular_ring_nm"?: number;
+      "min_plated_drill_nm"?: number;
+      "min_plated_slot_width_nm"?: number;
       "min_track_width_nm"?: number;
       "min_via_diameter_nm"?: number;
       "min_via_drill_nm"?: number;
@@ -1804,6 +1826,10 @@ export interface CommandSignatures {
     };
     "board"?: string;
     "expected_revision": number;
+    "span"?: {
+      "end": string;
+      "start": string;
+    };
     "target"?: ({
       "anchor"?: never;
       "kind": "persistent";
@@ -1842,6 +1868,10 @@ export interface CommandSignatures {
       "y_nm": number;
     };
     "radius_nm"?: number;
+    "span"?: {
+      "end": string;
+      "start": string;
+    };
     "step"?: {
       "x_nm": number;
       "y_nm": number;
@@ -2195,10 +2225,18 @@ export interface CommandSignatures {
     "hole_to_copper_nm"?: number;
     "hole_to_hole_nm"?: number;
     "limit"?: number;
+    "max_non_plated_drill_nm"?: number;
+    "max_non_plated_slot_width_nm"?: number;
+    "max_plated_drill_nm"?: number;
+    "max_plated_slot_width_nm"?: number;
     "max_via_diameter_nm"?: number;
     "max_via_drill_nm"?: number;
     "min_annular_ring_nm"?: number;
     "min_mask_sliver_nm"?: number;
+    "min_non_plated_drill_nm"?: number;
+    "min_non_plated_slot_width_nm"?: number;
+    "min_plated_drill_nm"?: number;
+    "min_plated_slot_width_nm"?: number;
     "min_track_width_nm"?: number;
     "min_via_diameter_nm"?: number;
     "min_via_drill_nm"?: number;
@@ -2792,6 +2830,10 @@ export interface CommandSignatures {
         "x_nm": number;
         "y_nm": number;
       });
+      "placement_columns"?: Array<{
+        "field": ("reference" | "value" | "footprint" | "x_mm" | "y_mm" | "rotation_deg" | "side" | "component_id");
+        "title"?: string;
+      }>;
       "test_netlist"?: boolean;
       "units": ("mm" | "in");
     } & ({
@@ -2799,6 +2841,12 @@ export interface CommandSignatures {
     } | {
       "gerber_layers"?: unknown;
     })));
+    "dry_run"?: boolean;
+    "placement_columns"?: Array<{
+      "field": ("reference" | "value" | "footprint" | "x_mm" | "y_mm" | "rotation_deg" | "side" | "component_id");
+      "title"?: string;
+    }>;
+    "recipe"?: string;
     "variant"?: (null | string);
   }): unknown;
   "pcb.export_assembly_drawing"(options: {
@@ -2852,6 +2900,10 @@ export interface CommandSignatures {
         "x_nm": number;
         "y_nm": number;
       });
+      "placement_columns"?: Array<{
+        "field": ("reference" | "value" | "footprint" | "x_mm" | "y_mm" | "rotation_deg" | "side" | "component_id");
+        "title"?: string;
+      }>;
       "test_netlist"?: boolean;
       "units": ("mm" | "in");
     } & ({
@@ -4325,7 +4377,9 @@ export interface CommandSignatures {
     })>;
     "expected_revision": number;
     "gap_nm": number;
+    "keep_start_spacing"?: boolean;
     "layer": string;
+    "pair_gap_nm"?: number;
     "sideways_steps"?: Array<{
       "at": number;
       "early"?: boolean;
@@ -4349,6 +4403,8 @@ export interface CommandSignatures {
       "track": string;
       "via"?: never;
     })>;
+    "wide_gap_nm"?: number;
+    "wide_starts"?: Array<number>;
     "width_nm"?: number;
   }): unknown;
   "pcb.route_circular_guide"(options: {
@@ -4421,10 +4477,18 @@ export interface CommandSignatures {
     "dry_run"?: boolean;
     "end_converge"?: ("pads" | "pair");
     "end_negative"?: {
+      "at"?: {
+        "x_nm": number;
+        "y_nm": number;
+      };
       "footprint": string;
       "pad": string;
     };
     "end_positive"?: {
+      "at"?: {
+        "x_nm": number;
+        "y_nm": number;
+      };
       "footprint": string;
       "pad": string;
     };
@@ -4442,10 +4506,18 @@ export interface CommandSignatures {
     }>;
     "start_converge"?: ("pads" | "pair");
     "start_negative": {
+      "at"?: {
+        "x_nm": number;
+        "y_nm": number;
+      };
       "footprint": string;
       "pad": string;
     };
     "start_positive": {
+      "at"?: {
+        "x_nm": number;
+        "y_nm": number;
+      };
       "footprint": string;
       "pad": string;
     };
@@ -4948,6 +5020,10 @@ export interface CommandSignatures {
         "x_nm": number;
         "y_nm": number;
       });
+      "placement_columns"?: Array<{
+        "field": ("reference" | "value" | "footprint" | "x_mm" | "y_mm" | "rotation_deg" | "side" | "component_id");
+        "title"?: string;
+      }>;
       "test_netlist"?: boolean;
       "units": ("mm" | "in");
     } & ({
@@ -4989,6 +5065,14 @@ export interface CommandSignatures {
       "hole_to_copper_nm"?: number;
       "hole_to_hole_nm"?: number;
     };
+    "max_non_plated_drill_nm"?: number;
+    "max_non_plated_slot_width_nm"?: number;
+    "max_plated_drill_nm"?: number;
+    "max_plated_slot_width_nm"?: number;
+    "min_non_plated_drill_nm"?: number;
+    "min_non_plated_slot_width_nm"?: number;
+    "min_plated_drill_nm"?: number;
+    "min_plated_slot_width_nm"?: number;
     "parallel_runs"?: Array<{
       "classes": Array<(null | string)>;
       "gap_nm": number;
@@ -4998,9 +5082,17 @@ export interface CommandSignatures {
     "rules": (null | {
       "clearance_nm": number;
       "edge_clearance_nm": number;
+      "max_non_plated_drill_nm"?: number;
+      "max_non_plated_slot_width_nm"?: number;
+      "max_plated_drill_nm"?: number;
+      "max_plated_slot_width_nm"?: number;
       "max_via_diameter_nm": number;
       "max_via_drill_nm": number;
       "min_annular_ring_nm": number;
+      "min_non_plated_drill_nm"?: number;
+      "min_non_plated_slot_width_nm"?: number;
+      "min_plated_drill_nm"?: number;
+      "min_plated_slot_width_nm"?: number;
       "min_track_width_nm": number;
       "min_via_diameter_nm": number;
       "min_via_drill_nm": number;
@@ -5089,6 +5181,15 @@ export interface CommandSignatures {
     "expected_revision": number;
     "via_diameter_nm": number;
     "via_drill_nm": number;
+    "vias": Array<string>;
+  }): unknown;
+  "pcb.set_via_span"(options: {
+    "board"?: string;
+    "expected_revision": number;
+    "span": ({
+      "end": string;
+      "start": string;
+    } | null);
     "vias": Array<string>;
   }): unknown;
   "pcb.set_via_stitch_group"(options: ({
@@ -5406,7 +5507,7 @@ export interface CommandSignatures {
         "y_nm": number;
       };
       "items": Array<string>;
-      "kind": ("zone_disconnected" | "thermal_spokes" | "short" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "annular_ring" | "hole_to_hole" | "hole_to_copper" | "unconnected" | "outside_board" | "edge_clearance" | "courtyard_overlap" | "silkscreen_clearance" | "solder_mask_bridge" | "mask_sliver" | "parallel_run" | "decoupling_distance" | "rule_area");
+      "kind": ("zone_disconnected" | "thermal_spokes" | "short" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "plated_drill" | "plated_slot_width" | "non_plated_drill" | "non_plated_slot_width" | "annular_ring" | "hole_to_hole" | "hole_to_copper" | "unconnected" | "outside_board" | "edge_clearance" | "courtyard_overlap" | "silkscreen_clearance" | "solder_mask_bridge" | "mask_sliver" | "parallel_run" | "decoupling_distance" | "rule_area");
       "measure"?: {
         "crosses"?: boolean;
         "gap_limit"?: number;
@@ -5459,9 +5560,29 @@ export interface CommandSignatures {
     "format"?: ("csv" | "tsv" | "xlsx" | "html");
     "variant"?: (null | string);
   }): unknown;
-  "project.compare_netlist"(options: {
-    "netlist": string;
-  }): unknown;
+  "project.compare_netlist"(options: ({
+    "inputs"?: Array<("open" | {
+      "netlist": string;
+    })>;
+    "netlist"?: string;
+    "pin_map"?: Array<{
+      "reference": {
+        "part": string;
+        "terminal": string;
+      };
+      "twin": {
+        "part": string;
+        "terminal": string;
+      };
+    }>;
+    "report"?: ("summary" | "full");
+  } & ({
+    "inputs"?: never;
+    "netlist": unknown;
+  } | {
+    "inputs": unknown;
+    "netlist"?: never;
+  }))): unknown;
   "project.create_variant"(options: {
     "expected_revision": number;
     "name": string;
@@ -5478,6 +5599,11 @@ export interface CommandSignatures {
   }): unknown;
   "project.export_netlist"(options: {
     "dry_run"?: boolean;
+  }): unknown;
+  "project.export_variant_matrix"(options: Record<string, never>): unknown;
+  "project.import_altium_schematic"(options: {
+    "name"?: string;
+    "text": string;
   }): unknown;
   "project.import_kicad_schematic"(options: {
     "name"?: string;
@@ -5559,13 +5685,49 @@ export interface CommandSignatures {
       "scope": {
         "boards"?: Array<string>;
         "net_classes"?: Array<string>;
+        "nets"?: Array<string>;
       };
       "value_nm": number;
     };
     "expected_revision": number;
   }): unknown;
-  "rules.inspect"(options: Record<string, never>): unknown;
+  "rules.export_set"(options: {
+    "board"?: string;
+    "name"?: string;
+  }): unknown;
+  "rules.import_set"(options: {
+    "acceptance": string;
+    "apply_looser_limits"?: boolean;
+    "board"?: string;
+    "document": {
+      "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3");
+      "name": unknown;
+      "source_board": unknown;
+      [key: string]: unknown;
+    };
+    "expected_revision": number;
+    "remove_missing"?: boolean;
+  }): unknown;
+  "rules.inspect"(options: {
+    "resolve"?: {
+      "board": string;
+      "kind": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
+      "mode": ("live" | "full");
+      "net"?: string;
+    };
+  }): unknown;
   "rules.kinds"(options: Record<string, never>): unknown;
+  "rules.preview_set_import"(options: {
+    "apply_looser_limits"?: boolean;
+    "board"?: string;
+    "document": {
+      "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3");
+      "name": unknown;
+      "source_board": unknown;
+      [key: string]: unknown;
+    };
+    "remove_missing"?: boolean;
+  }): unknown;
   "rules.remove"(options: {
     "expected_revision": number;
     "rule": string;
@@ -5582,6 +5744,7 @@ export interface CommandSignatures {
       "scope": {
         "boards"?: Array<string>;
         "net_classes"?: Array<string>;
+        "nets"?: Array<string>;
       };
       "value_nm": number;
     };
@@ -6172,6 +6335,7 @@ export interface CommandSignatures {
   }): unknown;
   "schematic.mirror_items"(options: {
     "axis": ("horizontal" | "vertical");
+    "connect_pins"?: boolean;
     "dry_run"?: boolean;
     "expected_revision": number;
     "items": {
@@ -6190,17 +6354,21 @@ export interface CommandSignatures {
       "texts"?: Array<string>;
       "wires"?: Array<string>;
     };
+    "join_nets"?: boolean;
     "sheet"?: string;
   }): unknown;
   "schematic.mirror_symbol"(options: {
     "axis": ("horizontal" | "vertical");
+    "connect_pins"?: boolean;
     "dry_run"?: boolean;
     "expected_revision": number;
+    "join_nets"?: boolean;
     "sheet"?: string;
     "symbol": string;
   }): unknown;
   "schematic.move_items"(options: {
     "auto_heal"?: boolean;
+    "connect_pins"?: boolean;
     "disconnect"?: boolean;
     "dry_run"?: boolean;
     "dx_nm": number;
@@ -6222,6 +6390,7 @@ export interface CommandSignatures {
       "texts"?: Array<string>;
       "wires"?: Array<string>;
     };
+    "join_nets"?: boolean;
     "sheet"?: string;
   }): unknown;
   "schematic.move_junction"(options: {
@@ -6251,9 +6420,11 @@ export interface CommandSignatures {
   }): unknown;
   "schematic.move_symbol"(options: {
     "auto_heal"?: boolean;
+    "connect_pins"?: boolean;
     "disconnect"?: boolean;
     "dry_run"?: boolean;
     "expected_revision": number;
+    "join_nets"?: boolean;
     "rotation"?: (0 | 90 | 180 | 270);
     "sheet"?: string;
     "symbol": string;
@@ -6290,7 +6461,9 @@ export interface CommandSignatures {
     "wire": string;
   }): unknown;
   "schematic.paste"(options: {
+    "connect_pins"?: boolean;
     "expected_revision": number;
+    "join_nets"?: boolean;
     "net_name_suffix"?: string;
     "references"?: ("renumber" | "preserve");
     "reuse_sheets"?: boolean;
@@ -6367,10 +6540,12 @@ export interface CommandSignatures {
   "schematic.place_part"(options: {
     "auto_heal"?: boolean;
     "columns"?: number;
+    "connect_pins"?: boolean;
     "definition": string;
     "definition_digest": string;
     "definition_revision": number;
     "expected_revision": number;
+    "join_nets"?: boolean;
     "library": string;
     "manufacturer"?: (null | {
       "id": string;
@@ -6425,7 +6600,9 @@ export interface CommandSignatures {
   }): unknown;
   "schematic.place_resistor"(options: {
     "auto_heal"?: boolean;
+    "connect_pins"?: boolean;
     "expected_revision": number;
+    "join_nets"?: boolean;
     "sheet"?: string;
     "x_nm": number;
     "y_nm": number;
@@ -6439,10 +6616,12 @@ export interface CommandSignatures {
   }): unknown;
   "schematic.place_symbol"(options: {
     "auto_heal"?: boolean;
+    "connect_pins"?: boolean;
     "definition": string;
     "definition_digest"?: string;
     "definition_revision"?: number;
     "expected_revision": number;
+    "join_nets"?: boolean;
     "library"?: string;
     "rotation"?: (0 | 90 | 180 | 270);
     "sheet"?: string;
@@ -6464,7 +6643,9 @@ export interface CommandSignatures {
   "schematic.place_unit"(options: {
     "auto_heal"?: boolean;
     "component": string;
+    "connect_pins"?: boolean;
     "expected_revision": number;
+    "join_nets"?: boolean;
     "rotation"?: (0 | 90 | 180 | 270);
     "sheet"?: string;
     "unit": string;
@@ -6559,8 +6740,10 @@ export interface CommandSignatures {
     "y_nm": number;
   }): unknown;
   "schematic.rotate_symbol"(options: {
+    "connect_pins"?: boolean;
     "dry_run"?: boolean;
     "expected_revision": number;
+    "join_nets"?: boolean;
     "sheet"?: string;
     "symbol": string;
   }): unknown;
@@ -6692,6 +6875,7 @@ export interface CommandSignatures {
   }): unknown;
   "schematic.set_symbol_fields"(options: {
     "auto_heal"?: boolean;
+    "connect_pins"?: boolean;
     "designator_locked"?: boolean;
     "dry_run"?: boolean;
     "expected_revision": number;
@@ -6706,6 +6890,7 @@ export interface CommandSignatures {
       "show_name": boolean;
       "visible": boolean;
     }>;
+    "join_nets"?: boolean;
     "metadata"?: {
       "attributes": {
         "do_not_populate": boolean;
@@ -7247,7 +7432,7 @@ export interface CommandSignatures {
   /** Window command. */
   "view.set_panel_position"(options: {
     "height"?: number;
-    "panel": ("layers" | "properties" | "selection_filters" | "preview");
+    "panel": ("layers" | "properties" | "selection_filters" | "preview" | "net_inspector" | "comments" | "pour_inspector" | "browser");
     "position": ("left" | "right" | "floating");
     "view": number;
     "width"?: number;
@@ -7287,6 +7472,13 @@ export interface CommandSignatures {
   "view.set_render_card"(options: {
     "card": ("browser" | "layers" | "visibility_filters");
     "collapsed": boolean;
+    "view": number;
+  }): unknown;
+  /** Window command. */
+  "view.set_render_opacity"(options: {
+    "filter"?: ("substrate" | "tracks" | "pours" | "smd" | "through_hole" | "vias" | "plating" | "components");
+    "layer"?: string;
+    "percent": number;
     "view": number;
   }): unknown;
   /** Window command. */
@@ -7357,7 +7549,7 @@ export interface CommandSignatures {
   "window.set_panel"(options: {
     "collapsed"?: boolean;
     "open"?: boolean;
-    "panel": ("browser" | "parts" | "nets" | "comments" | "properties" | "selection_filters");
+    "panel": ("browser" | "parts" | "nets" | "comments" | "properties" | "selection_filters" | "layers" | "pours");
     "window": number;
   }): unknown;
   /** Window command. */

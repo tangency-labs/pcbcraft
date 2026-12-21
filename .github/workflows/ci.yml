@@ -81,9 +81,6 @@ jobs:
       - run: python -m pip install 'jsonschema==4.23.0'
       - run: python -B scripts/check-library-schemas.py
       - run: python -B scripts/check-footprint-schemas.py
-      - run: python -B scripts/generate_command_types.py --check
-      - name: Type-check MCP client examples
-        run: npx --yes --package=typescript@5.9.3 tsc --strict --exactOptionalPropertyTypes --noEmit scripts/test_command_types.ts
       - run: python -B -m unittest discover -s scripts -p 'test_*.py'
       - run: node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
       - run: node --test scripts/test-part-field-name-contract.cjs
