@@ -632,6 +632,32 @@ fn different_zone_nets_are_refused_until_one_is_chosen() {
     assert_eq!(view(&s).vias().iter().find(|v| v.id == chosen).unwrap().net_assignment.map(|a| a.net), Some(second));
 }
 
+/// The nets offered for a blind via are those of zones it reaches, each with the reached layers only.
+#[test]
+fn a_blind_via_is_offered_only_the_zones_it_reaches() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let first_target = targets(&s).remove(0);
+    let first = zone(&mut s, &first_target, layers[0], &square(-30_000_000, 5_000_000));
+    let second_target = other_target(&s, first);
+    let second = zone(&mut s, &second_target, layers[1], &square(-30_000_000, 5_000_000));
+    let id = via(&mut s, Some(&first_target), -30_000_000);
+    let project = s.project().unwrap();
+    let mut placed = project.board.vias.iter().find(|via| via.id == id).unwrap().clone();
+    let offered = |via: &super::super::track::Via| {
+        super::zone_net_choices(project, via, &Default::default(), |_| None)
+            .iter()
+            .map(|choice| json!(choice)["target"]["net"].clone())
+            .collect::<Vec<_>>()
+    };
+    let mut both = vec![json!(first), json!(second)];
+    both.sort_by_key(|net| net.to_string());
+    assert_eq!(offered(&placed), both);
+    let inner = Uuid::from_u128(9);
+    placed.span = super::super::via_span::ViaSpan::between(layers[0], inner, &[layers[0], inner, layers[1]]).unwrap();
+    assert_eq!(offered(&placed), [json!(first)]);
+}
+
 /// The several-nets refusal carries one typed choice per net with its persistent `target`, its
 /// readable name and each containing zone with that zone's copper layer, so a chooser never
 /// reads the message. A choice's `target` places the via on that net.

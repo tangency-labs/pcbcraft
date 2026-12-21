@@ -18,6 +18,845 @@ fn documents() -> Documents {
     ])
 }
 
+fn resistor_documents() -> Documents {
+    Documents::from([
+        ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").into()),
+        ("symbols/resistor.json".into(), include_str!("../../../../../examples/native-parts/symbols/resistor.json").into()),
+        ("footprints/resistor-0603.json".into(), include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json").into()),
+        ("categories/resistor.json".into(), include_str!("../../../../../examples/native-parts/categories/resistor.json").into()),
+        ("parts/resistor.json".into(), include_str!("../../../../../examples/native-parts/parts/resistor.json").into()),
+    ])
+}
+
+fn git(docs: Documents) -> Arc<NativeSource> {
+    let mut source = NativeSource::load(&docs).unwrap();
+    source.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/resistors.git".into(),
+        commit: "a".repeat(40),
+        folder: "native".into(),
+        snapshot_sha256: "b".repeat(64),
+    });
+    Arc::new(source)
+}
+
+/// I2 No poisoning: once the provider loads, `good` validates alone with no alone-valid rival and
+/// restores, while `bad` stays out. If both are usable, the earlier ID wins.
+#[test]
+fn offline_restore_rechecks_deferred_conflicts_after_provider_loads() {
+    let mut session = Session::default();
+    let mut good = resistor_documents();
+    let provider = Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("symbols/resistor.json".into(), good.remove("symbols/resistor.json").unwrap()),
+    ]);
+    let mut bad = good.clone();
+    let mut part: Value = serde_json::from_str(&bad["parts/resistor.json"]).unwrap();
+    part["name"] = json!("Conflicting resistor");
+    bad.insert("parts/resistor.json".into(), part.to_string());
+    // With both snapshots independently usable, arbitrate by source ID.
+    let mut tied = Session::default();
+    tied.install_library_source("provider", git(provider.clone())).unwrap();
+    let mut peers: BTreeMap<String, _> = BTreeMap::from([("a".into(), git(good.clone())), ("b".into(), git(bad.clone()))]);
+    let (errors, _) = restore_checked(&mut tied, &mut peers);
+    assert_eq!(peers.keys().collect::<Vec<_>>(), ["b"]);
+    assert!(errors["b"].contains("Conflicting"), "{errors:?}");
+    assert!(tied.libraries().has_available_source("a"));
+
+    bad.remove("footprints/resistor-0603.json");
+    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("bad".into(), git(bad)), ("good".into(), git(good))]);
+    assert_eq!(session.restore_git_sources(&mut deferred).len(), 2);
+    assert_eq!(deferred.len(), 2);
+    session.install_library_source("provider", git(provider)).unwrap();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting"));
+    assert!(!deferred.contains_key("good"));
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    session.execute("library.resolve_part", &reference).unwrap();
+}
+
+/// I2 No poisoning: two identical copies validate alone and do not dispute each other, so both
+/// restore beside the split group that disputes them.
+#[test]
+fn offline_restore_installs_duplicate_copies_beside_a_split_rival() {
+    check_split_rival(false);
+}
+
+/// Accepted consequence 1 (I2): libraries that validate alone restore even though a group of
+/// cached libraries that could only load together disputes them. That group stays unavailable
+/// with a conflict status.
+#[test]
+fn offline_restore_installs_alone_valid_libraries_beside_a_disputing_joint_group() {
+    check_split_rival(true);
+}
+
+fn check_split_rival(distinct: bool) {
+    let mut good = resistor_documents();
+    let provider = git(Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("symbols/resistor.json".into(), good.remove("symbols/resistor.json").unwrap()),
+    ]));
+    let mut rival = good.clone();
+    let mut part: Value = serde_json::from_str(&rival["parts/resistor.json"]).unwrap();
+    part["packages"]["0603"]["footprint"]["id"] = json!("alt");
+    rival.insert("parts/resistor.json".into(), part.to_string());
+    let mut footprint: Value = serde_json::from_str(&rival.remove("footprints/resistor-0603.json").unwrap()).unwrap();
+    footprint["id"] = json!("alt");
+    part["id"] = json!("additional");
+    let alt = Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("footprints/alt.json".into(), footprint.to_string()),
+        ("parts/additional.json".into(), part.to_string()),
+    ]);
+    let mut second = good.clone();
+    if distinct {
+        let mut additional: Value = serde_json::from_str(&second.remove("parts/resistor.json").unwrap()).unwrap();
+        additional["id"] = json!("additional");
+        second.insert("parts/additional.json".into(), additional.to_string());
+    }
+    let copies: BTreeMap<String, _> = BTreeMap::from([("a1".into(), git(good)), ("a2".into(), git(second))]);
+    let split = BTreeMap::from([("b".into(), git(rival)), ("c".into(), git(alt))]);
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let additional = json!({"library":"parts-demo","definition":"additional","definition_revision":1});
+    for mut side in [copies.clone(), split.clone()] {
+        let mut control = Session::default();
+        control.install_library_source("provider", provider.clone()).unwrap();
+        assert!(control.restore_git_sources(&mut side).is_empty());
+        control.execute("library.resolve_part", &reference).unwrap();
+        if distinct {
+            control.execute("library.resolve_part", &additional).unwrap();
+        }
+    }
+
+    let mut deferred = copies;
+    deferred.extend(split);
+    let mut session = Session::default();
+    assert_eq!(session.restore_git_sources(&mut deferred).len(), 4);
+    assert_eq!(deferred.len(), 4);
+    session.install_library_source("provider", provider).unwrap();
+    let errors = session.restore_git_sources(&mut deferred);
+    for id in ["a1", "a2"] {
+        assert!(!session.libraries().source_items(id).is_empty(), "{id}: {errors:?}");
+    }
+    session.execute("library.resolve_part", &reference).unwrap();
+    session.execute("library.resolve_part", &additional).unwrap();
+    // `b` breaks the restored resistor. With distinct copies `c` breaks the restored additional
+    // part too. With identical copies `c` needs only the category `a1` restored, so it validates
+    // alone in the next pass of the same restore.
+    let unavailable: &[&str] = if distinct { &["b", "c"] } else { &["b"] };
+    assert_eq!(errors.keys().collect::<Vec<_>>(), unavailable, "{errors:?}");
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), unavailable);
+    for id in unavailable {
+        assert!(errors[*id].contains("Conflicting"), "{errors:?}");
+        assert!(session.libraries().source_items(id).is_empty());
+    }
+    if !distinct {
+        assert!(!session.libraries().source_items("c").is_empty());
+    }
+}
+
+/// I2 No poisoning: `good` validates alone and its rival does not, so `good` restores and the
+/// rival stays out with a conflict.
+#[test]
+fn offline_restore_rejects_a_rival_that_also_conflicts_with_the_live_catalog() {
+    let mut good = resistor_documents();
+    let mut bad = good.clone();
+    let provider = git(Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("symbols/resistor.json".into(), good.remove("symbols/resistor.json").unwrap()),
+    ]));
+    for path in ["symbols/resistor.json", "parts/resistor.json"] {
+        let mut record: Value = serde_json::from_str(&bad[path]).unwrap();
+        record["name"] = json!("Rival");
+        bad.insert(path.into(), record.to_string());
+    }
+    let mut session = Session::default();
+    session.install_library_source("provider", provider).unwrap();
+    let mut deferred = BTreeMap::from([("good".into(), git(good)), ("bad".into(), git(bad))]);
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting"));
+    assert!(!session.libraries().source_items("good").is_empty());
+    assert!(session.libraries().source_items("bad").is_empty());
+}
+
+/// I2 No poisoning: the dependent validates alone once its provider is live, whatever its
+/// provider's inadmissible rival does.
+#[test]
+fn offline_restore_installs_a_dependent_beside_an_inadmissible_rival_of_its_live_provider() {
+    for broken in [false, true] {
+        check_provider_rival(true, broken);
+    }
+}
+
+/// I2 No poisoning and I4 Progress: the provider restores in one pass and its dependent in the
+/// next pass of the same call.
+#[test]
+fn offline_restore_installs_a_deferred_provider_and_dependent_beside_an_inadmissible_rival() {
+    check_provider_rival(false, true);
+}
+
+/// Either provider can supply the symbol. The earlier ID wins and the dependent loads.
+#[test]
+fn offline_restore_loads_a_dependent_of_a_tied_provider() {
+    check_provider_rival(false, false);
+}
+
+/// `bad` disputes only the symbol that `good` needs from `provider`, so it is not a rival of `good`.
+fn check_provider_rival(live: bool, broken: bool) {
+    let mut good = resistor_documents();
+    let symbol = good.remove("symbols/resistor.json").unwrap();
+    let provider = git(Documents::from([("library.json".into(), good["library.json"].clone()), ("symbols/resistor.json".into(), symbol.clone())]));
+    let mut record: Value = serde_json::from_str(&symbol).unwrap();
+    record["name"] = json!("Rival");
+    let mut bad = Documents::from([("library.json".into(), good["library.json"].clone()), ("symbols/resistor.json".into(), record.to_string())]);
+    if broken {
+        let mut part: Value = serde_json::from_str(&good["parts/resistor.json"]).unwrap();
+        part["id"] = json!("broken");
+        part["packages"]["0603"]["footprint"]["id"] = json!("missing");
+        bad.insert("parts/broken.json".into(), part.to_string());
+    }
+    let good = git(good);
+    let bad = git(bad);
+    assert!(!good.git_rivals()(&bad) && !bad.git_rivals()(&good));
+    assert!(provider.git_rivals()(&bad));
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+
+    let mut session = Session::default();
+    let mut deferred = BTreeMap::from([("good".into(), good.clone()), ("bad".into(), bad)]);
+    if live {
+        session.install_library_source("provider", provider.clone()).unwrap();
+        let mut control = Session::default();
+        control.install_library_source("provider", provider).unwrap();
+        control.install_library_source("good", good).unwrap();
+    } else {
+        deferred.insert("provider".into(), provider);
+    }
+    let errors = session.restore_git_sources(&mut deferred);
+    if !live && !broken {
+        assert_eq!(deferred.keys().collect::<Vec<_>>(), ["provider"]);
+        assert!(errors["provider"].contains("Conflicting Symbol"), "{errors:?}");
+        assert!(session.libraries().has_available_source("bad"));
+        session.execute("library.resolve_part", &reference).unwrap();
+        return;
+    }
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting") || (broken && errors["bad"].contains("Unavailable")), "{errors:?}");
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["bad"]);
+    for id in ["good", "provider"] {
+        assert!(!session.libraries().source_items(id).is_empty(), "{id}");
+    }
+    assert!(session.libraries().source_items("bad").is_empty());
+    session.execute("library.resolve_part", &reference).unwrap();
+}
+
+/// I2 No poisoning: a field rival that cannot validate alone does not keep `good` out.
+#[test]
+fn offline_restore_rechecks_incompatible_fields_before_missing_footprints() {
+    for library in ["parts-demo", "other-demo"] {
+        let mut bad = resistor_documents();
+        bad.remove("footprints/resistor-0603.json");
+        let mut category: Value = serde_json::from_str(&bad["categories/resistor.json"]).unwrap();
+        category["id"] = json!("incompatible");
+        category["fields"]["pcbcraft:resistance"]["value_type"] = json!({"type":"quantity","quantity":"voltage","unit":"V"});
+        bad.insert("categories/resistor.json".into(), category.to_string());
+        let mut part: Value = serde_json::from_str(&bad["parts/resistor.json"]).unwrap();
+        part["id"] = json!("broken");
+        part["category"]["definition"]["id"] = json!("incompatible");
+        part["packages"]["0603"]["footprint"]["id"] = json!("missing");
+        bad.insert("parts/resistor.json".into(), part.to_string());
+        for text in bad.values_mut() {
+            *text = text.replace("parts-demo", library);
+        }
+        // Keep the dispute between the deferred peers, not the bundled resistor.
+        let mut good = resistor_documents();
+        for text in good.values_mut().chain(bad.values_mut()) {
+            *text = text.replace("pcbcraft:resistance", "probe:resistance");
+        }
+        let good = git(good);
+        let bad = git(bad);
+        assert!(good.git_rivals()(&bad));
+        let mut session = Session::default();
+        let error = session.install_library_source("bad", bad.clone()).unwrap_err().to_string();
+        assert!(error.contains("Unavailable Footprint"), "{error}");
+        let mut deferred = BTreeMap::from([("good".into(), good), ("bad".into(), bad)]);
+        let errors = session.restore_git_sources(&mut deferred);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors["bad"].contains("Conflicting type definitions"));
+        assert!(!session.libraries().source_items("good").is_empty());
+    }
+}
+
+/// I2 No poisoning: a lifecycle-assertion rival that cannot validate alone does not keep `good` out.
+#[test]
+fn offline_restore_excludes_assertion_rivals_without_git_history() {
+    let mut good = resistor_documents();
+    let mut assertion = lifecycle::Assertion {
+        format: lifecycle::FORMAT.into(),
+        address: Reference { library: "parts-demo".into(), id: "drawing-assessment".into(), revision: 1 },
+        target: Key { library: "parts-demo".into(), kind: Kind::Symbol, id: "resistor".into(), revision: 1 },
+        scheme: lifecycle::Policy::standard().scheme,
+        state: "draft".into(),
+        reason: "Pending review".into(),
+        provenance: lifecycle::Provenance { publisher: "Parts demo".into() },
+    };
+    let path = "lifecycle-assertions/drawing-assessment.r1.json";
+    good.insert(path.into(), assertion.encode().unwrap());
+    let mut bad = good.clone();
+    assertion.reason = "Different review".into();
+    bad.insert(path.into(), assertion.encode().unwrap());
+    bad.remove("footprints/resistor-0603.json");
+    let good = git(good);
+    let bad = git(bad);
+    assert!(good.git_rivals()(&bad));
+    let mut deferred = BTreeMap::from([("good".into(), good), ("bad".into(), bad)]);
+    let mut session = Session::default();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting Git lifecycle assertion"));
+    assert!(!session.libraries().source_items("good").is_empty());
+}
+
+/// I2 No poisoning: a rival that only works through a broken provider does not keep `good` out.
+#[test]
+fn offline_restore_rechecks_rivals_after_pruning_a_broken_provider() {
+    check_broken_provider(false);
+}
+
+/// I2 No poisoning: as above, with another dispute among the failing libraries.
+#[test]
+fn offline_restore_prunes_a_broken_provider_despite_an_earlier_dispute() {
+    check_broken_provider(true);
+}
+
+fn check_broken_provider(dispute: bool) {
+    let mut good = resistor_documents();
+    let provider = git(Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("symbols/resistor.json".into(), good.remove("symbols/resistor.json").unwrap()),
+    ]));
+    let mut bad = good.clone();
+    let mut part: Value = serde_json::from_str(&bad["parts/resistor.json"]).unwrap();
+    part["packages"]["0603"]["footprint"]["id"] = json!("alt");
+    bad.insert("parts/resistor.json".into(), part.to_string());
+    let mut footprint: Value = serde_json::from_str(&bad.remove("footprints/resistor-0603.json").unwrap()).unwrap();
+    footprint["id"] = json!("alt");
+    let mut alt = Documents::from([("library.json".into(), good["library.json"].clone()), ("footprints/alt.json".into(), footprint.to_string())]);
+    // The rival really would work if its footprint provider were admissible.
+    let mut control = Session::default();
+    control.install_library_source("provider", provider.clone()).unwrap();
+    control.install_library_source("alt", git(alt.clone())).unwrap();
+    control.install_library_source("bad", git(bad.clone())).unwrap();
+
+    part["id"] = json!("broken");
+    part["symbol"]["id"] = json!("missing");
+    alt.insert("parts/broken.json".into(), part.to_string());
+    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("bad".into(), git(bad)), ("good".into(), git(good))]);
+    if dispute {
+        footprint["id"] = json!("disputed");
+        alt.insert("footprints/disputed.json".into(), footprint.to_string());
+        footprint["name"] = json!("Other footprint");
+        let other =
+            Documents::from([("library.json".into(), alt["library.json"].clone()), ("footprints/disputed.json".into(), footprint.to_string())]);
+        deferred.insert("other".into(), git(other));
+    }
+    deferred.insert("alt".into(), git(alt));
+    let mut session = Session::default();
+    if !dispute {
+        assert_eq!(session.restore_git_sources(&mut deferred).len(), 3);
+        assert_eq!(deferred.len(), 3);
+    }
+    session.install_library_source("provider", provider).unwrap();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for id in ["alt", "bad"] {
+        assert!(errors.contains_key(id));
+        assert!(session.libraries().source_items(id).is_empty());
+    }
+    assert!(!deferred.contains_key("good"));
+    assert!(!session.libraries().source_items("good").is_empty());
+    session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":"resistor","definition_revision":1})).unwrap();
+}
+
+/// Ascending order picks `bad` without the footprint; descending order restores the pair.
+#[test]
+fn offline_restore_repeats_the_same_choice_for_a_disputed_dependent_pair() {
+    let mut left = resistor_documents();
+    let mut part: Value = serde_json::from_str(&left["parts/resistor.json"]).unwrap();
+    part["id"] = json!("additional");
+    let right = Documents::from([
+        ("library.json".into(), left["library.json"].clone()),
+        ("symbols/resistor.json".into(), left.remove("symbols/resistor.json").unwrap()),
+        ("parts/additional.json".into(), part.to_string()),
+    ]);
+    let mut bad = left.clone();
+    part["id"] = json!("resistor");
+    part["name"] = json!("Conflicting resistor");
+    bad.insert("parts/resistor.json".into(), part.to_string());
+    bad.remove("footprints/resistor-0603.json");
+    let cached: BTreeMap<String, _> = BTreeMap::from([("left".into(), git(left)), ("bad".into(), git(bad)), ("right".into(), git(right))]);
+    let start = || {
+        let (mut session, _) = project_with_git_resistor();
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut deferred = cached.clone();
+        for (id, source) in &deferred {
+            assert!(session.install_library_source(id, source.clone()).is_err());
+        }
+        let (errors, _) = restore_checked(&mut session, &mut deferred);
+        assert_eq!(deferred.keys().collect::<Vec<_>>(), ["bad"]);
+        assert!(errors["bad"].contains("Conflicting") && errors["bad"].contains("parts-demo/resistor r1"), "{errors:?}");
+        for id in ["resistor", "additional"] {
+            session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
+        }
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+        errors
+    };
+    assert_eq!(start(), start());
+}
+
+/// I5 Joint load: the pair that needs each other restores together once the library that breaks
+/// the folder part is taken out of the batch. I1 Publication: the folder part still resolves.
+#[test]
+fn offline_restore_isolates_a_peer_conflict_from_a_dependent_pair() {
+    let mut session = Session::default();
+    let mut deferred = dependent_pair(&mut session);
+    for (id, source) in &deferred {
+        assert!(session.install_library_source(id, source.clone()).is_err());
+    }
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let before = session.execute("library.resolve_part", &reference).unwrap();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["middle"].contains("Conflicting type definitions"));
+    // The library that breaks the folder part stays cached and is retried on the next change.
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["middle"]);
+    assert_eq!(session.execute("library.resolve_part", &reference).unwrap(), before);
+    for id in ["resistor", "additional"] {
+        session.execute("library.resolve_part", &json!({"library":"pair-demo","definition":id,"definition_revision":1})).unwrap();
+    }
+}
+
+/// I5 Joint load: a cached library that only fails to validate, and disputes nothing, is taken out
+/// of the batch, and the pair that needs each other still restores together in the same call.
+#[test]
+fn offline_restore_loads_a_dependent_pair_beside_a_broken_library() {
+    let mut session = Session::default();
+    let mut deferred = dependent_pair(&mut session);
+    deferred.remove("middle");
+    let orphan = snapshot(vec![example_part("broken", "missing")]);
+    assert!(deferred.values().all(|source| !orphan.git_rivals()(source) && !source.git_rivals()(&orphan)));
+    deferred.insert("orphan".into(), orphan);
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let before = session.execute("library.resolve_part", &reference).unwrap();
+    let (errors, passes) = restore_checked(&mut session, &mut deferred);
+    assert_eq!(errors.keys().collect::<Vec<_>>(), ["orphan"], "{errors:?}");
+    assert!(errors["orphan"].contains("Unavailable Footprint"), "{errors:?}");
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["orphan"]);
+    assert_eq!(passes, 2);
+    assert_eq!(session.execute("library.resolve_part", &reference).unwrap(), before);
+    for id in ["resistor", "additional"] {
+        session.execute("library.resolve_part", &json!({"library":"pair-demo","definition":id,"definition_revision":1})).unwrap();
+    }
+}
+
+/// I7 Bounded: the batch is tried at most twice in a pass. `broken` fails to validate, `linked`
+/// only fails once `broken` is gone, and `left` and `right` need each other. The first round takes
+/// out `broken`, the second fails on `linked`, and none of the four loads alone, so the pass
+/// installs nothing. It staged and validated 4 + 3 libraries in the batch and 4 alone: 11, within
+/// the cap of `GIT_RESTORE_CHECKS * 4`. All four stay unavailable with a reason, and the catalog is
+/// unchanged. I5 Joint load: once the user removes `broken`, the next restore installs the pair.
+#[test]
+fn offline_restore_tries_the_batch_twice_per_pass_beside_a_failing_chain() {
+    let mut session = Session::default();
+    let mut deferred = dependent_pair(&mut session);
+    deferred.remove("middle");
+    let (_, footprint) = example("footprints/resistor-0603.json", |footprint| footprint["id"] = json!("chain"));
+    deferred.insert("broken".into(), snapshot(vec![("footprints/chain.json".into(), footprint), example_part("broken", "missing")]));
+    deferred.insert("linked".into(), snapshot(vec![example_part("linked", "chain")]));
+    let generation = session.libraries().generation();
+    let (errors, passes, work) = restore_counted(&mut session, &mut deferred);
+    assert_eq!(errors.keys().collect::<Vec<_>>(), ["broken", "left", "linked", "right"], "{errors:?}");
+    assert_eq!(deferred.len(), 4);
+    assert_eq!(passes, 1);
+    assert_eq!((work.stagings, work.validations), (11, 11));
+    assert_eq!(session.libraries().generation(), generation);
+    deferred.remove("broken");
+    let (errors, _, work) = restore_counted(&mut session, &mut deferred);
+    assert_eq!(errors.keys().collect::<Vec<_>>(), ["linked"], "{errors:?}");
+    assert!(work.validations <= GIT_RESTORE_CHECKS * 3);
+    for id in ["resistor", "additional"] {
+        session.execute("library.resolve_part", &json!({"library":"pair-demo","definition":id,"definition_revision":1})).unwrap();
+    }
+}
+
+/// Install the folder library in `session` and return three cached Git libraries: `left` and
+/// `right` need each other, and `middle` would break the folder part with a field conflict.
+fn dependent_pair(session: &mut Session) -> BTreeMap<String, Arc<NativeSource>> {
+    let folder = resistor_documents();
+    session.install_library_source("folder", Arc::new(NativeSource::load(&folder).unwrap())).unwrap();
+    let mut category: Value = serde_json::from_str(&folder["categories/resistor.json"]).unwrap();
+    category["id"] = json!("incompatible-field");
+    category["fields"]["pcbcraft:resistance"]["value_type"] = json!({"type":"quantity","quantity":"voltage","unit":"V"});
+    let conflict =
+        git(Documents::from([("library.json".into(), folder["library.json"].clone()), ("categories/other.json".into(), category.to_string())]));
+    // The left part needs the right symbol; the right part needs the left category and footprint.
+    let mut left = Documents::new();
+    let mut right = Documents::new();
+    for (path, text) in folder {
+        let text = text.replace("parts-demo", "pair-demo").replace("pcbcraft:resistance", "pair:resistance");
+        if path == "symbols/resistor.json" {
+            right.insert(path, text);
+        } else {
+            left.insert(path, text);
+        }
+    }
+    right.insert("library.json".into(), left["library.json"].clone());
+    let mut part: Value = serde_json::from_str(&left["parts/resistor.json"]).unwrap();
+    part["id"] = json!("additional");
+    right.insert("parts/additional.json".into(), part.to_string());
+    BTreeMap::from([("left".into(), git(left)), ("middle".into(), conflict), ("right".into(), git(right))])
+}
+
+/// Run one offline restore and check I1 Publication and I6 No side effects on it. Every library
+/// it installed validates on the published catalog, and every part that resolved before resolves
+/// to the same definitions. The project, its revision and every cached snapshot left are unchanged,
+/// and each library left has a reason. I7 Bounded is checked as in [`restore_counted`].
+fn restore_checked(session: &mut Session, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize) {
+    let (errors, passes, _) = restore_counted(session, deferred);
+    (errors, passes)
+}
+
+/// [`restore_checked`], also returning the most work one pass did. I7 Bounded: with D libraries
+/// deferred, the restore ran at most D passes, and no pass staged or validated more than
+/// `GIT_RESTORE_CHECKS * D` libraries.
+fn restore_counted(session: &mut Session, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize, RestoreWork) {
+    let before = session.libraries().clone();
+    let cached = deferred.clone();
+    let project = session.snapshot();
+    let revision = session.revision();
+    let result = session.restore_git_passes(deferred);
+    let cap = cached.len();
+    assert!(result.1 <= cap, "{} passes for {cap} libraries", result.1);
+    assert!(result.2.validations <= GIT_RESTORE_CHECKS * cap, "{:?} for {cap} libraries", result.2);
+    assert!(result.2.stagings <= GIT_RESTORE_CHECKS * cap, "{:?} for {cap} libraries", result.2);
+    let after = session.libraries();
+    for (id, source) in &cached {
+        if let Some(left) = deferred.get(id) {
+            assert!(Arc::ptr_eq(left, source), "{id}");
+            assert!(result.0.contains_key(id), "{id} needs a reason: {:?}", result.0);
+        } else {
+            assert!(after.validate_git(source).is_ok(), "{id}");
+            assert!(!after.source_items(id).is_empty(), "{id}");
+        }
+    }
+    for (_, item) in before.search_revisions("", Some(Kind::Part)) {
+        let reference = item.part().unwrap().reference();
+        if let Ok(resolved) = before.resolve_part(&reference) {
+            assert_eq!(after.resolve_part(&reference), Ok(resolved), "{reference:?}");
+        }
+    }
+    let now = session.snapshot();
+    assert_eq!(project.is_some(), now.is_some());
+    if let (Some(project), Some(now)) = (&project, &now) {
+        assert!(Arc::ptr_eq(project, now));
+    }
+    assert_eq!(session.revision(), revision);
+    result
+}
+
+/// One record of the example library, edited, under its own path.
+fn example(path: &str, edit: impl FnOnce(&mut Value)) -> (String, String) {
+    let mut record: Value = serde_json::from_str(&resistor_documents()[path]).unwrap();
+    edit(&mut record);
+    (path.into(), record.to_string())
+}
+
+/// The example resistor part as part `id` on footprint `footprint`.
+fn example_part(id: &str, footprint: &str) -> (String, String) {
+    let (_, text) = example("parts/resistor.json", |part| {
+        part["id"] = json!(id);
+        part["packages"]["0603"]["footprint"]["id"] = json!(footprint);
+    });
+    (format!("parts/{id}.json"), text)
+}
+
+/// A Git snapshot of the example library that holds only `records`.
+fn snapshot(records: Vec<(String, String)>) -> Arc<NativeSource> {
+    let mut docs: Documents = records.into_iter().collect();
+    docs.insert("library.json".into(), resistor_documents()["library.json"].clone());
+    git(docs)
+}
+
+fn rival(path: &str) -> (String, String) {
+    example(path, |record| record["name"] = json!("Rival"))
+}
+
+/// Review 11B fixture (visit 19639): `provider` holds the symbol, and `m` the footprint, the
+/// category and a part that needs the symbol. `good` holds a second part that needs all three.
+/// `bad` and `bad2` dispute the symbol and the footprint, and each carries a part that never resolves.
+fn provider_chain() -> (Arc<NativeSource>, BTreeMap<String, Arc<NativeSource>>) {
+    let provider = snapshot(vec![example("symbols/resistor.json", |_| {})]);
+    let m = [example("footprints/resistor-0603.json", |_| {}), example("categories/resistor.json", |_| {}), example("parts/resistor.json", |_| {})];
+    let deferred = BTreeMap::from([
+        ("m".into(), snapshot(m.into())),
+        ("good".into(), snapshot(vec![example_part("second", "resistor-0603")])),
+        ("bad".into(), snapshot(vec![rival("symbols/resistor.json"), example_part("broken", "missing")])),
+        ("bad2".into(), snapshot(vec![rival("footprints/resistor-0603.json"), example_part("broken2", "missing2")])),
+    ]);
+    (provider, deferred)
+}
+
+/// I1 Publication: the library that would break the folder part stays out, the other one is
+/// published on a validated catalog, and a restore that installs nothing leaves the catalog as it was.
+#[test]
+fn offline_restore_publishes_only_validated_catalogs() {
+    let mut session = Session::default();
+    let folder = resistor_documents();
+    session.install_library_source("folder", Arc::new(NativeSource::load(&folder).unwrap())).unwrap();
+    let mut breaker = folder.clone();
+    let mut part: Value = serde_json::from_str(&breaker["parts/resistor.json"]).unwrap();
+    part["name"] = json!("Conflicting resistor");
+    breaker.insert("parts/resistor.json".into(), part.to_string());
+    let addition: Documents = folder.iter().map(|(path, text)| (path.clone(), text.replace("parts-demo", "other-demo"))).collect();
+    let mut deferred = BTreeMap::from([("addition".into(), git(addition)), ("breaker".into(), git(breaker))]);
+    let (errors, _) = restore_checked(&mut session, &mut deferred);
+    assert_eq!(errors.keys().collect::<Vec<_>>(), ["breaker"], "{errors:?}");
+    assert!(errors["breaker"].contains("Conflicting Part parts-demo/resistor r1"), "{errors:?}");
+    assert!(!session.libraries().source_items("addition").is_empty());
+    session.execute("library.resolve_part", &json!({"library":"other-demo","definition":"resistor","definition_revision":1})).unwrap();
+    let generation = session.libraries().generation();
+    let (errors, passes) = restore_checked(&mut session, &mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(passes, 1);
+    assert_eq!(session.libraries().generation(), generation);
+}
+
+/// Review 11A trace (visit 19636), regression for I2 No poisoning and I4 Progress. The provider
+/// restores in the first pass and `good` in the second pass of the same call, beside inadmissible
+/// rivals of the provider's symbol and of the live footprint.
+#[test]
+fn offline_restore_installs_a_dependent_after_its_provider_beside_rivals_of_both_records() {
+    let mut session = Session::default();
+    let live = snapshot(vec![example("footprints/resistor-0603.json", |_| {}), example("categories/resistor.json", |_| {})]);
+    session.install_library_source("live", live).unwrap();
+    let mut deferred = BTreeMap::from([
+        ("provider".into(), snapshot(vec![example("symbols/resistor.json", |_| {}), example_part("m", "resistor-0603")])),
+        ("good".into(), snapshot(vec![example("parts/resistor.json", |_| {})])),
+        ("bad".into(), snapshot(vec![rival("symbols/resistor.json"), example_part("broken", "missing")])),
+        ("bad2".into(), snapshot(vec![rival("footprints/resistor-0603.json")])),
+    ]);
+    let (errors, passes) = restore_checked(&mut session, &mut deferred);
+    assert_eq!(errors.keys().collect::<Vec<_>>(), ["bad", "bad2"], "{errors:?}");
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["bad", "bad2"]);
+    assert!(errors.values().all(|error| error.contains("Conflicting")), "{errors:?}");
+    assert_eq!(passes, 3);
+    for id in ["good", "provider"] {
+        assert!(!session.libraries().source_items(id).is_empty(), "{id}");
+    }
+    for id in ["resistor", "m"] {
+        session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
+    }
+}
+
+/// Review 11B trace (visit 19639), regression for I2 No poisoning, I4 Progress and I7 Bounded.
+/// The provider, `m` and `good` restore in successive passes of one call, within the cap of one
+/// pass per deferred library, while `bad` and `bad2` dispute the symbol and the footprint. The
+/// second form has the provider already live.
+#[test]
+fn offline_restore_installs_a_provider_chain_beside_rivals_in_one_call() {
+    for live_provider in [false, true] {
+        let (provider, mut deferred) = provider_chain();
+        let mut session = Session::default();
+        if live_provider {
+            session.install_library_source("provider", provider).unwrap();
+        } else {
+            deferred.insert("provider".into(), provider);
+        }
+        let cap = deferred.len();
+        let (errors, passes) = restore_checked(&mut session, &mut deferred);
+        assert_eq!(errors.keys().collect::<Vec<_>>(), ["bad", "bad2"], "{errors:?}");
+        assert_eq!(deferred.keys().collect::<Vec<_>>(), ["bad", "bad2"]);
+        assert!(errors.values().all(|error| error.contains("Conflicting")), "{errors:?}");
+        // One pass for each link of the chain, then one that installs nothing.
+        assert_eq!(passes, if live_provider { 3 } else { 4 });
+        assert!(passes <= cap);
+        for id in ["good", "m", "provider"] {
+            assert!(!session.libraries().source_items(id).is_empty(), "{id}");
+        }
+        for id in ["resistor", "second"] {
+            session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
+        }
+    }
+}
+
+/// I6 No side effects: with a project open and a placed, pinned part, a restore that installs some
+/// cached libraries and leaves others out changes neither the project, its revision, its saved
+/// pins nor any cached snapshot. The restore itself reads no file and makes no network request.
+#[test]
+fn offline_restore_leaves_the_project_pins_and_caches_unchanged() {
+    let (provider, mut deferred) = provider_chain();
+    deferred.insert("provider".into(), provider);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let (errors, _) = restore_checked(&mut session, &mut deferred);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Both fit alone. Priority resolves the tie without exceeding the live budget.
+#[test]
+fn offline_restore_chooses_a_rival_within_budget() {
+    let mut rival = resistor_documents();
+    let mut part: Value = serde_json::from_str(&rival["parts/resistor.json"]).unwrap();
+    part["name"] = json!("Conflicting resistor");
+    rival.insert("parts/resistor.json".into(), part.to_string());
+    let (a, b) = (git(resistor_documents()), git(rival));
+    assert!(a.git_rivals()(&b));
+    let mut session = Session::default();
+    let live: usize = session.libraries().sources.values().map(|source| source.bytes()).sum();
+    let (small, large) = (a.bytes().min(b.bytes()), a.bytes().max(b.bytes()));
+    Arc::make_mut(&mut session.libraries).budget = Some(live + large + small - 1);
+    assert!(session.libraries().check_budget("probe", large).is_ok());
+    assert!(session.libraries().check_budget("probe", small + large).is_err());
+    let mut deferred = BTreeMap::from([("a".into(), a), ("b".into(), b)]);
+    let (errors, passes) = restore_checked(&mut session, &mut deferred);
+    assert_eq!(passes, 2);
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["b"]);
+    assert!(!errors["b"].is_empty());
+    assert!(session.libraries().has_available_source("a"));
+}
+
+/// Even when validation misses a dispute, priority checks field meanings: `a` gives
+/// field `probe:x` one meaning, `b` another, and `c` holds `b`'s category with different content.
+/// On the batch the category key conflict hides the field dispute, so only `b` and `c` fail
+/// validation; `a` leaves the batch with them because it disputes `b`. All three validate alone and
+/// each has an alone-valid rival. The priority pass keeps `a` and any compatible peer. The second
+/// form gives `c` the same meaning as `a`, so `a` and `c` do not dispute each other.
+#[test]
+fn offline_restore_checks_a_field_rival_hidden_by_a_key_conflict() {
+    let category = |id: &str, quantity: &str, unit: &str, name: &str| {
+        snapshot(vec![example("categories/resistor.json", |category| {
+            category["id"] = json!(id);
+            category["name"] = json!(name);
+            category["fields"] = json!({"probe:x": {"name": "X", "value_type": {"type": "quantity", "quantity": quantity, "unit": unit}}});
+        })])
+    };
+    for same_as_a in [false, true] {
+        let a = category("probe-a", "resistance", "Ohm", "Probe A");
+        let b = category("probe-b", "voltage", "V", "Probe B");
+        let c = if same_as_a { category("probe-b", "resistance", "Ohm", "Rival") } else { category("probe-b", "voltage", "V", "Rival") };
+        assert!(a.git_rivals()(&b) && b.git_rivals()(&a));
+        assert!(b.git_rivals()(&c) && c.git_rivals()(&b));
+        assert_eq!(a.git_rivals()(&c), !same_as_a);
+        let mut deferred: BTreeMap<String, _> = BTreeMap::from([("a".into(), a), ("b".into(), b), ("c".into(), c)]);
+        for (id, source) in &deferred {
+            Session::default().install_library_source(id, source.clone()).unwrap();
+        }
+        let mut session = Session::default();
+        let (errors, _) = restore_checked(&mut session, &mut deferred);
+        assert!(errors.values().all(|error| error.starts_with("Conflicting")), "{errors:?}");
+        assert!(session.libraries().has_available_source("a"));
+        assert!(deferred.contains_key("b"));
+        assert_eq!(session.libraries().has_available_source("c"), same_as_a);
+    }
+}
+
+/// Rule step 4: a cached library that conflicts with a record of a live library, which no resolving
+/// consumer uses, stays out with a status that names the record and the live library holding it.
+/// The forms cover a different content, a conflicting revision history and a different lifecycle
+/// assertion.
+#[test]
+fn offline_restore_names_the_live_record_and_library_a_cached_library_conflicts_with() {
+    let symbol = || example("symbols/resistor.json", |_| {});
+    let assertion = |reason: &str| {
+        let assertion = lifecycle::Assertion {
+            format: lifecycle::FORMAT.into(),
+            address: Reference { library: "parts-demo".into(), id: "drawing-assessment".into(), revision: 1 },
+            target: Key { library: "parts-demo".into(), kind: Kind::Symbol, id: "resistor".into(), revision: 1 },
+            scheme: lifecycle::Policy::standard().scheme,
+            state: "draft".into(),
+            reason: reason.into(),
+            provenance: lifecycle::Provenance { publisher: "Parts demo".into() },
+        };
+        ("lifecycle-assertions/drawing-assessment.r1.json".to_string(), assertion.encode().unwrap())
+    };
+    let with_history = |source: Arc<NativeSource>| {
+        let mut source = (*source).clone();
+        source.extend_git_history(GitHistory::default()).unwrap();
+        Arc::new(source)
+    };
+    let cases = [
+        (snapshot(vec![symbol()]), snapshot(vec![rival("symbols/resistor.json")]), "Conflicting Git revision Symbol parts-demo/resistor r1"),
+        (
+            with_history(snapshot(vec![symbol()])),
+            with_history(snapshot(vec![rival("symbols/resistor.json")])),
+            "Conflicting Git revision history across sources: Symbol parts-demo/resistor r1",
+        ),
+        (
+            snapshot(vec![symbol(), assertion("Pending review")]),
+            snapshot(vec![symbol(), assertion("Different review")]),
+            "Conflicting Git lifecycle assertion parts-demo/drawing-assessment r1",
+        ),
+    ];
+    for (live, cached, conflict) in cases {
+        let mut session = Session::default();
+        session.install_library_source("live", live).unwrap();
+        let mut deferred = BTreeMap::from([("cached".into(), cached)]);
+        let generation = session.libraries().generation();
+        let (errors, _) = restore_checked(&mut session, &mut deferred);
+        assert!(errors["cached"].contains(&format!("{conflict} in library source live")), "{errors:?}");
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(session.libraries().generation(), generation);
+    }
+}
+
+fn project_with_git_resistor() -> (Session, u32) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
+    let revision = session.libraries().latest_symbol("basic-components", "resistor").unwrap().revision() + 1;
+    symbol["revision"] = json!(revision);
+    let docs = Documents::from([
+        (
+            "library.json".into(),
+            json!({"format":"pcbcraft-library/1","id":"basic-components","name":"Git resistors","license":"MIT OR Apache-2.0"}).to_string(),
+        ),
+        ("symbols/git-resistor.json".into(), symbol.to_string()),
+    ]);
+    let mut source = NativeSource::load(&docs).unwrap();
+    source.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/resistors.git".into(),
+        commit: "a".repeat(40),
+        folder: "native".into(),
+        snapshot_sha256: "b".repeat(64),
+    });
+    session.install_library_source("resistors", Arc::new(source)).unwrap();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    (session, revision)
+}
+
+#[test]
+fn place_resistor_pins_the_latest_git_symbol_offline() {
+    let (mut session, revision) = project_with_git_resistor();
+    let selected = session.libraries().symbol("basic-components", "resistor", revision).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.execute(REMOVE, &json!({"source":"resistors"})).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.symbols()[0].definition.revision(), revision);
+    let offline = encode_documents(reopened).unwrap();
+    assert_eq!(offline, saved);
+    let local: Value = serde_json::from_slice(&offline["library/project-items.json"]).unwrap();
+    let pin = &local["git_pins"][0];
+    assert_eq!(pin["key"]["revision"], revision);
+    assert_eq!(pin["repository"]["origin"], "https://example.invalid/resistors.git");
+    assert_eq!(pin["repository"]["commit"], "a".repeat(40));
+    assert_eq!(pin["repository"]["folder"], "native");
+    assert_eq!(pin["path"], "symbols/git-resistor.json");
+    assert_eq!(pin["definition_sha256"], symbol_digest(&selected).unwrap());
+}
+
 /// Source commands preserve the project pointer/history; only an explicit placement creates an undo step.
 #[test]
 fn source_commands_place_and_pin_offline_through_the_existing_command_path() {
@@ -401,6 +1240,127 @@ fn revision_history_limit_rejects_reload_atomically() {
     assert_eq!(catalog.generation(), generation);
     assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
     assert_eq!(catalog.search("sot-23", Some(Kind::Model))[0].1.file, current_path);
+}
+
+/// Merging retained Git history into a registration already at `MAX_FILES` enforces the cap even
+/// for a manifest-only replacement: an identical retained key still fits, while a distinct key
+/// fails without changing the prior registration or catalog generation.
+#[test]
+fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
+    let mut files = documents();
+    files.retain(|path, _| path == "library.json");
+    let mut record: Value = serde_json::from_str(&model("local-demo", 'a')).unwrap();
+    for revision in 1..MAX_FILES {
+        record["revision"] = json!(revision);
+        files.insert(format!("models/sot-23.r{revision}.json"), record.to_string());
+    }
+    let mut catalog = Catalog::default();
+    let initial = Arc::new(NativeSource::load(&files).unwrap());
+    catalog.install("personal", initial.clone()).unwrap();
+    let existing_key = initial.items()[0].key.clone();
+    let existing_hex = format!("{:x}", initial.items()[0].digest);
+
+    files.retain(|path, _| path == "library.json");
+    record["revision"] = json!(MAX_FILES);
+    files.insert(format!("models/sot-23.r{MAX_FILES}.json"), record.to_string());
+    catalog.install("personal", Arc::new(NativeSource::load(&files).unwrap())).unwrap();
+    assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
+
+    // A manifest-only Git snapshot retaining an already-observed key fits within MAX_FILES.
+    let manifest_only: Documents = Documents::from([("library.json".into(), files["library.json"].clone())]);
+    let mut same_history = GitHistory::default();
+    same_history.items.push((existing_key, existing_hex.clone()));
+    let mut same_source = NativeSource::load(&manifest_only).unwrap();
+    same_source.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/lib.git".into(),
+        commit: "a".repeat(40),
+        folder: String::new(),
+        snapshot_sha256: "1".repeat(64),
+    });
+    same_source.extend_git_history(same_history).unwrap();
+    catalog.install("personal", Arc::new(same_source)).unwrap();
+    assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
+
+    // A manifest-only Git snapshot retaining an already-observed key with a conflicting
+    // fingerprint is refused without changing the prior registration or catalog generation.
+    let generation = catalog.generation();
+    let snapshot = catalog.sources["personal"].clone();
+    let existing_key = initial.items()[0].key.clone();
+    let conflicting_hex = match existing_hex.strip_prefix('0') {
+        Some(rest) => format!("1{rest}"),
+        None => format!("0{}", &existing_hex[1..]),
+    };
+    let mut conflicting_history = GitHistory::default();
+    conflicting_history.items.push((existing_key.clone(), conflicting_hex));
+    let mut conflicting_source = NativeSource::load(&manifest_only).unwrap();
+    conflicting_source.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/lib.git".into(),
+        commit: "c".repeat(40),
+        folder: String::new(),
+        snapshot_sha256: "3".repeat(64),
+    });
+    conflicting_source.extend_git_history(conflicting_history).unwrap();
+    let error = catalog.install("personal", Arc::new(conflicting_source)).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("Conflicting Git revision history")), "{error}");
+    assert_eq!(catalog.generation(), generation);
+    assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
+    assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
+    assert_eq!(catalog.observed["personal"].get(&existing_key), Some(&Some(initial.items()[0].digest)));
+
+    // A manifest-only Git snapshot introducing one distinct retained key exceeds MAX_FILES and
+    // leaves the previous registration and generation unchanged.
+    let generation = catalog.generation();
+    let snapshot = catalog.sources["personal"].clone();
+    let mut extra_history = GitHistory::default();
+    extra_history
+        .items
+        .push((Key { library: "local-demo".into(), kind: Kind::Model, id: "sot-23".into(), revision: (MAX_FILES + 1) as u32 }, existing_hex));
+    let mut over_cap = NativeSource::load(&manifest_only).unwrap();
+    over_cap.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/lib.git".into(),
+        commit: "b".repeat(40),
+        folder: String::new(),
+        snapshot_sha256: "2".repeat(64),
+    });
+    over_cap.extend_git_history(extra_history).unwrap();
+    let error = catalog.install("personal", Arc::new(over_cap)).unwrap_err();
+    assert!(matches!(error, CommandError::CapExceeded(message) if message.contains("distinct revisions")));
+    assert_eq!(catalog.generation(), generation);
+    assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
+    assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
+}
+
+/// Offline restore never overwrites a live source already loaded under the same ID (for example
+/// via `library.load_source` after startup deferred an older cached snapshot), and keeps the
+/// deferred snapshot ready to restore offline if that temporary live occupant is later removed.
+#[test]
+fn offline_restore_does_not_overwrite_live_source_installed_under_same_id() {
+    let mut consumer = resistor_documents();
+    let symbol = consumer.remove("symbols/resistor.json").unwrap();
+    let provider = Documents::from([("library.json".into(), consumer["library.json"].clone()), ("symbols/resistor.json".into(), symbol)]);
+    let mut session = Session::default();
+    let mut deferred = BTreeMap::from([("shared-id".into(), git(consumer))]);
+    assert!(session.install_library_source("shared-id", deferred["shared-id"].clone()).is_err());
+
+    // A live engine command installs a different source under the same ID and satisfies dependencies.
+    let live_docs = documents();
+    session.execute(LOAD, &json!({"source":"shared-id","documents":live_docs})).unwrap();
+    session.execute(LOAD, &json!({"source":"provider","documents":provider})).unwrap();
+    let live_generation = session.libraries().generation();
+    let live_source = session.libraries().sources["shared-id"].clone();
+
+    let errors = session.restore_git_sources(&mut deferred);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(deferred.contains_key("shared-id"), "occupied deferred entry must stay retained for later offline restore");
+    assert_eq!(session.libraries().generation(), live_generation);
+    assert!(Arc::ptr_eq(&session.libraries().sources["shared-id"], &live_source));
+
+    // Removing the temporary live occupant lets the retained deferred Git snapshot restore offline.
+    session.execute(REMOVE, &json!({"source":"shared-id"})).unwrap();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(deferred.is_empty(), "deferred Git snapshot should install once live occupant is removed");
+    assert!(session.libraries().sources["shared-id"].git.is_some());
 }
 
 /// The session has no source-count cap: forty distinct external libraries load and stay searchable.

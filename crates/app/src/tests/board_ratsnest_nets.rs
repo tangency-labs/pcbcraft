@@ -1080,8 +1080,22 @@ fn route_from_coincident_bottom_pad_updates_only_the_snapped_net() {
         matches!(h.state().views.active.board.tracks.route_contact(), Some(crate::board_appearance::RouteContact::Pad { membership, .. }) if *membership == pad(2).net_membership)
     );
     // Check the canvas consumes the snap, not just that the contact stored it.
+    // Level with the end pad the dashed alignment line stands in for the airwire.
     h.hover_at(start.lerp(end, 0.5));
     h.run_steps(60);
+    let tip = h.state().views.active.board.tracks.live_route_preview().unwrap().tip;
+    assert_eq!(h.state().views.active.board.tracks.lined_up_for_test(), (Some(tip), Some(pad(3).center)));
+    assert!(airwires(&h).is_empty(), "an airwire would fill the gaps of the alignment line");
+    // Also in each frame while the pointer moves and the planned route may still end behind it.
+    for step in 1..=10 {
+        h.hover_at(start.lerp(end, 0.5 + step as f32 * 0.02));
+        h.step();
+        assert_eq!(h.state().views.active.board.tracks.lined_up_for_test().1, Some(pad(3).center));
+        assert!(airwires(&h).is_empty(), "step {step}");
+    }
+    h.hover_at(start.lerp(end, 0.5) + egui::vec2(0., 20.));
+    h.run_steps(60);
+    assert_eq!(h.state().views.active.board.tracks.lined_up_for_test().1, None);
     let tip = h.state().views.active.board.tracks.live_route_preview().unwrap().tip;
     let tip_px = h.state().views.active.camera.screen(tip, rect);
     assert!(tip_px.distance(start) > 2. && tip_px.distance(end) > 2.);
@@ -1369,6 +1383,8 @@ fn net_inspector_visibility_controls_fit_at_default_panel_width() {
         click(&mut h, "Choose workspace");
         click(&mut h, "PCB Layout");
     }
+    // Properties shares the column; folded, it leaves the Net Inspector room for every row.
+    h.state_mut().views.active.board.properties_collapsed = true;
     click(&mut h, "View");
     click(&mut h, "Toggle Net Inspector");
     h.run_steps(2);

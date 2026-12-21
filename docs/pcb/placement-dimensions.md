@@ -251,17 +251,34 @@ dimension-connected group as one rigid body:
 
 ## Storage
 
-A board where a dimension stores a slanted edge saves as `pcbcraft-board/87`,
-even when it also has a driving dimension, via stitch groups, drawing arcs,
-reference intent or exact lineage. A board whose rules set a minimum solder mask
-sliver saves as `pcbcraft-board/88` instead, which accepts all of these. A board set to
-[Keep layout](#keep-layout) saves as `pcbcraft-board/90`, which accepts all of these too; a
-board with Least movement does not store the setting and keeps its format and bytes. With readable reference text enabled, `pcbcraft-board/94` carries all these records, and with a hatched zone `pcbcraft-board/95` does.
-Without those features, via stitch groups save
-as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
-reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
-lineage), ahead of the driving formats. Otherwise a board with a driving dimension
-saves as board format `pcbcraft-board/80`, or `pcbcraft-board/82` when a zone
-also sets an unconnected-island area limit. Boards with reference dimensions only
-and no slanted edge keep their earlier format and bytes. See
+For boards with dimensions, the first applicable feature in this list selects
+the board format:
+
+- A hatched copper zone (95), non-default readable reference text (94), pair
+  members or pair skew limits in matching groups (93), parallel run rules (92),
+  or code drawings (91).
+- [Keep layout](#keep-layout) (90) or path members in matching groups (89).
+  Least movement does not store a setting or change the format or bytes.
+- A minimum solder mask sliver (88), a dimension on a slanted edge (87),
+  via stitch groups (86), or drawing arcs (85).
+- Reference intent with exact lineage (84) or other reference intent (83).
+
+Otherwise, boards with only reference dimensions save as `pcbcraft-board/96`.
+Boards with a driving dimension save as `pcbcraft-board/80`, or
+`pcbcraft-board/82` when a zone also sets an unconnected-island area limit.
+Boards without dimensions keep their earlier format and bytes.
+
+If a board with reference dimensions predates format 59, save a copy in a
+release with reference dimensions but without format 96 before upgrading.
+If a format 96 folder save was interrupted, keep the journal and reopen with
+a build that reads format 96, even if the board file still looks older.
+
+If desktop **Recovery snapshots** recorded a format 96 board before Save, an
+older build cannot replay the entry. Choose **Keep for later** rather than
+**Discard**: a project backup does not include those unsaved edits.
+Before opening another project, recover the entry with a build that reads
+format 96 or copy the recovery files to a separate location. Even after
+**Keep for later**, opening another project with recovery enabled can delete
+an unlocked entry without asking if it is more than 14 days old or falls
+outside the newest 16 entries. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).

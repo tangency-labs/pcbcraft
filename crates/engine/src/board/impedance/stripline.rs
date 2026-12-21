@@ -10,7 +10,7 @@ use crate::schematic::MAX_CENTER_NM;
 const COHN: &str = "S. B. Cohn, Characteristic Impedance of the Shielded-Strip Transmission Line (1954), doi:10.1109/TMTT.1954.1124875";
 const OFFSET: &str = "AAVICO, Stripline impedance calculator, Off-centre strip (two half-capacitances); centred terms: S. B. Cohn (1954), doi:10.1109/TMTT.1954.1124875";
 // Intrinsic impedance of vacuum in ohms (2022 CODATA): https://physics.nist.gov/cgi-bin/cuu/Value?z0
-const VACUUM_IMPEDANCE_OHM: f64 = 376.730_313_412;
+pub(super) const VACUUM_IMPEDANCE_OHM: f64 = 376.730_313_412;
 const TARGET_TOLERANCE: f64 = 0.001;
 
 /// Single-ended symmetric and offset stripline in a homogeneous dielectric.
@@ -196,7 +196,7 @@ pub(super) fn centered_impedance(width_ratio: f64, thickness_ratio: f64, dk: f64
 }
 
 /// Within the width envelope the positive moduli converge to f64 precision within 12 steps.
-fn agm_one(mut b: f64) -> f64 {
+pub(super) fn agm_one(mut b: f64) -> f64 {
     let mut a = 1.0;
     for _ in 0..12 {
         (a, b) = ((a + b) / 2.0, (a * b).sqrt());

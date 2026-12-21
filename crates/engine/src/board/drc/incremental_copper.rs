@@ -264,7 +264,7 @@ fn collect_shorts<'a>(query: &ClearanceQuery, view: BoardView<'_>, islands: impl
     let geometry = query.geometry();
     let copper = CopperItems { lands: &geometry.lands, tracks: view.tracks(), vias: view.vias(), arcs: &[] };
     let intent = view.project().board_intent_memberships();
-    view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), found);
+    view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), false, found);
 }
 
 #[cfg(test)]

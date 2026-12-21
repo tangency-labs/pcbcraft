@@ -1,9 +1,28 @@
 # Review comments
 
 A review comment is a note pinned to an object or a spot on a sheet or the board, with
-replies and an open or resolved state. This page covers the commands and the storage from
-the first slice of [#1459](https://github.com/tangency-labs/pcbcraft/issues/1459). There is
-no marker on the canvas and no comment list in the editor yet.
+replies and an open or resolved state.
+
+## In the editor
+
+**View → Panels → Comments** opens the Comments panel on sheets and in PCB Layout. It has its
+own place below Properties and the Net Inspector, so all three can be open together. Like the
+other side panels it can dock left or right, or float, and you can drag its edge to resize it.
+
+- The list shows open, resolved or all comments. Click one to center its object and read the
+  thread. A comment on another sheet or on the board opens that document.
+- **Add comment…** attaches to the selected part, pin, pad, track, via or zone. With nothing
+  selected, click a spot on the canvas. While a net is highlighted, the comment is on that net and
+  marked at the spot. This needs a net that the project stores something about, such as a net
+  class or a pair; on any other net the comment is on the spot. The card shows what the comment
+  will be on.
+- In a thread you can reply, resolve, reopen and delete. Each is one undo step.
+- A speech bubble marks each comment in the list on the canvas. Resolved ones are outlines.
+  Click a bubble to open its thread. Comments on the same point share one bubble with their number, and
+  clicking it lists them. **Show on canvas** hides the bubbles.
+- A comment whose object was deleted stays in the list, as `Deleted footprint` for example.
+
+The name you enter is kept in this computer's preferences for the next comment.
 
 ## Commands
 
@@ -66,11 +85,26 @@ Each comment is a file of its own, `comments/<comment-uuid>.json`, with its repl
 `format` is `pcbcraft-comment/1`. Adding a comment changes no sheet or board file, and
 moving an object changes no comment.
 
-`project.json` uses `pcbcraft-project/79` from the first saved comment on, and does not list the
-comments. Two branches that each add a comment therefore change `project.json` in the same way
+From the first saved comment on, `project.json` owns the `comments` folder without listing the
+comments. `pcbcraft-project/79` implies ownership. While a net class overrides a plated drill or
+slot width limit, the project uses `pcbcraft-project/84`. With matching groups and no board it uses
+`pcbcraft-project/85`. Clearing the last such override returns
+a project that owns comments to `pcbcraft-project/79`, `/80` with decoupling data, `/81` with
+voltage rating rules, `/82` with ERC waivers, or `/83` with custom placement columns.
+
+Two branches that each add a comment therefore change `project.json` in the same way
 and add two different files, so Git merges them. Two branches that reply to the same comment
-can still conflict in that comment's file. Deleting the last comment keeps the format, so a
+can still conflict in that comment's file. Deleting the last comment keeps ownership, so a
 comment that another branch adds is still there after a merge.
+
+A project that needs a newer format, `pcbcraft-project/80` through `/84`, has `"comments": true` in
+`project.json` from its first saved comment on, also after the last one is deleted. The field is
+omitted while the project does not own the `comments` folder; `false` is refused, and so is the
+field in `/79` and earlier formats.
+
+When one branch adds the first comment and another makes the project need the newer format, Git
+reports a conflict in `project.json`. Keep the newer format and add `"comments": true`. Without it
+the comment files stay in the folder, but PCBCraft does not read them.
 
 Builds that do not know the format refuse the project instead of dropping the comments. A
 project folder is reported as a newer project. A packed `.pc` export is refused with an
