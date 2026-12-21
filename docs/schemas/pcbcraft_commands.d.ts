@@ -5495,6 +5495,12 @@ export interface CommandSignatures {
       "pad": string;
     };
   }): unknown;
+  "pcb.unroute_part"(options: {
+    "board": string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "footprint": string;
+  }): unknown;
   "pcb.voltage_drop_context"(options: {
     "board": string;
     "track": string;
