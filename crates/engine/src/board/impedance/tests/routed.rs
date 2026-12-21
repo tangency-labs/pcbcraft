@@ -895,3 +895,33 @@ fn routed_impedance_job_observes_cancellation() {
     assert!(job.step());
     assert!(job.take_report().unwrap().is_none());
 }
+
+/// Matching a net to the board happens in the job's first step, so a pending board update is
+/// reported by the job, with the same refusal as a direct call, and not while capturing it.
+#[test]
+fn routed_impedance_job_resolves_board_net_in_first_step() {
+    let mut f = four_layer_fixture();
+    let before: Vec<_> = f.session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    f.session.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 101_600_000, "expected_revision": f.session.revision()})).unwrap();
+    let added = f.session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).find(|id| !before.contains(id)).unwrap();
+    let params = json!({
+        "from": {"symbol": added, "terminal": "1"},
+        "to": {"symbol": before[1], "terminal": "2"},
+        "expected_revision": f.session.revision(),
+    });
+    f.session.apply(CONNECT_PINS, &params).unwrap();
+
+    let mut pending = 0;
+    for target in [&f.net_a, &f.net_b] {
+        let params = json!({"board": f.board, "target": target});
+        let mut job = f.session.routed_impedance_job(&params).expect("capture must not resolve the board net");
+        while !job.step() {}
+        if let Err(message) = job.take_report() {
+            assert!(message.contains("board update is pending"), "{message}");
+            let direct = f.session.execute(SOLVE_ROUTED_NET, &params).unwrap_err();
+            assert!(matches!(&direct, CommandError::Unavailable(text) if *text == message), "{direct:?}");
+            pending += 1;
+        }
+    }
+    assert_eq!(pending, 1, "only the extended net waits for a board update");
+}

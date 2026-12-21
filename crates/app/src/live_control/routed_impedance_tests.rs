@@ -117,12 +117,7 @@ fn admit(app: &mut PcbApp, ctx: &egui::Context, params: &Value) -> Connection {
 fn deferred_routed_impedance_pages_large_board_off_ui_thread() {
     let (mut app, ctx, base_params) = large_board_fixture();
     let before = app.session.snapshot().unwrap();
-    let expected_p0 = app.session.execute(SOLVE_ROUTED_NET, &base_params).unwrap();
-    assert_eq!(expected_p0["routed_impedance"]["group_count"], 120);
-    assert_eq!(expected_p0["routed_impedance"]["returned_groups"], 100);
-    assert_eq!(expected_p0["routed_impedance"]["next_offset"], 100);
-    assert_eq!(expected_p0["routed_impedance"]["truncated"], true);
-
+    // No direct call has run yet, so the worker must build the board geometry itself.
     let mut client0 = admit(&mut app, &ctx, &base_params);
     let deadline = Instant::now() + Duration::from_secs(10);
     while app.remote_check.queue.busy() {
@@ -131,6 +126,11 @@ fn deferred_routed_impedance_pages_large_board_off_ui_thread() {
         thread::yield_now();
     }
     let reply0 = client0.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+    let expected_p0 = app.session.execute(SOLVE_ROUTED_NET, &base_params).unwrap();
+    assert_eq!(expected_p0["routed_impedance"]["group_count"], 120);
+    assert_eq!(expected_p0["routed_impedance"]["returned_groups"], 100);
+    assert_eq!(expected_p0["routed_impedance"]["next_offset"], 100);
+    assert_eq!(expected_p0["routed_impedance"]["truncated"], true);
     assert_eq!(reply0["result"], expected_p0, "{reply0}");
 
     // Page 1 fetches the remaining 20 groups through the same deferred worker.

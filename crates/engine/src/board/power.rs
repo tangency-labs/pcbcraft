@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     CommandError, Project, Session,
-    nets::{ClassTarget, State},
+    nets::{Anchor, ClassTarget, State},
 };
 use pcbcraft_units::quantity::{Quantity, decimal};
 use serde_json::{Value, json};
@@ -218,14 +218,10 @@ pub(crate) fn resolve_net_membership(project: &Project, view: BoardView<'_>, tar
     resolve_net_membership_using(project, target, |index| view.net_counterparts().schematic_to_board(index))
 }
 
-/// Resolve a net using the correspondence of this snapshot. Batch readers may supply one
-/// shared correspondence while preserving the same target validation and intent fallback.
-pub(crate) fn resolve_net_membership_using(
-    project: &Project,
-    target: &ClassTarget,
-    counterpart: impl FnOnce(usize) -> NetCounterpart,
-) -> Result<(usize, Option<Uuid>), CommandError> {
-    let (anchor, persistent) = match target {
+/// Validate a scoped net target's project, scope and identity state without reading connectivity.
+/// These checks only look up the registry record, so callers may run them before queueing work.
+pub(crate) fn net_target_anchor(project: &Project, target: &ClassTarget) -> Result<(Anchor, Option<Uuid>), CommandError> {
+    match target {
         ClassTarget::Persistent { project: owner, scope, net } => {
             if *owner != project.id || *scope != project.net_scope() {
                 return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
@@ -242,7 +238,17 @@ pub(crate) fn resolve_net_membership_using(
             }
             (anchor.clone(), None)
         }
-    };
+    }
+}
+
+/// Resolve a net using the correspondence of this snapshot. Batch readers may supply one
+/// shared correspondence while preserving the same target validation and intent fallback.
+pub(crate) fn resolve_net_membership_using(
+    project: &Project,
+    target: &ClassTarget,
+    counterpart: impl FnOnce(usize) -> NetCounterpart,
+) -> Result<(usize, Option<Uuid>), CommandError> {
+    let (anchor, persistent) = net_target_anchor(project, target)?;
     let connectivity = project.borrowed_electrical_connectivity();
     let index = project
         .anchor_endpoint(&anchor)

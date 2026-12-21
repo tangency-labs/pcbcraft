@@ -44,7 +44,7 @@ use crate::{
         arc::ArcTrack,
         clearance::{BoardGeometry, ObjectKind},
         padstack::copper_order,
-        power::{resolve_net_membership, voltage_drop::graph::track_length_nm},
+        power::{net_target_anchor, resolve_net_membership, voltage_drop::graph::track_length_nm},
         reference_intent::ReferenceProfile,
         setup::{BoardSetup, CopperRole, Side, Stratum},
         track::Track,
@@ -528,6 +528,7 @@ enum JobState {
         cached_geometry: Option<Arc<BoardGeometry>>,
     },
     Solving {
+        membership: usize,
         geometry: Arc<BoardGeometry>,
         built_geometry: bool,
         groups: Vec<PreparedGroup>,
@@ -549,11 +550,13 @@ enum JobState {
 }
 
 /// Cancellable background job for `pcb.solve_routed_net`. Capturing the job validates parameters
-/// and resolves the net target on the caller's thread; geometry preparation, grouping, hatched
-/// reference checks, impedance solves, and proximity scans run incrementally in [`Self::step`].
+/// and the target's identity on the caller's thread; board-net resolution, geometry preparation,
+/// grouping, hatched reference checks, impedance solves, and proximity scans run incrementally in
+/// [`Self::step`].
 pub struct RoutedImpedanceJob {
     source: Source,
-    membership: usize,
+    target: ClassTarget,
+    /// Board net name, known once preparation has resolved the target.
     net_name: Option<String>,
     target_json: Value,
     selector: DielectricSelector,
@@ -589,8 +592,8 @@ impl RoutedImpedanceJob {
         Arc::clone(&self.canceled)
     }
 
-    /// Advance one phase (geometry preparation + grouping, or one segment group) and report
-    /// whether the job has finished.
+    /// Advance one phase (net resolution, geometry preparation and grouping, or one segment group)
+    /// and report whether the job has finished.
     pub fn step(&mut self) -> bool {
         if self.canceled.load(Ordering::Acquire) {
             return true;
@@ -602,6 +605,22 @@ impl RoutedImpedanceJob {
                     self.state = JobState::Failed("Board unavailable.".to_owned());
                     return true;
                 };
+                // Matching the net to the board reads every schematic terminal, so it runs here.
+                let membership = match resolve_net_membership(&self.source.snapshot, view, &self.target) {
+                    Ok((membership, _persistent)) => membership,
+                    Err(CommandError::Unavailable(message)) => {
+                        self.state = JobState::Failed(message);
+                        return true;
+                    }
+                    Err(error) => {
+                        self.state = JobState::Failed(error.to_string());
+                        return true;
+                    }
+                };
+                self.net_name = view.net_membership_name(membership);
+                if self.canceled.load(Ordering::Acquire) {
+                    return true;
+                }
                 let (geometry, built_geometry) = match cached_geometry {
                     Some(geometry) => (geometry, false),
                     None => match BoardGeometry::try_with_arcs(view) {
@@ -633,7 +652,7 @@ impl RoutedImpedanceJob {
                 let mut total_length_nm = 0.0_f64;
 
                 for (index, item) in geometry.items.iter().enumerate() {
-                    if item.mechanical || item.kind != ObjectKind::Track || !item.intended_nets.contains(&self.membership) {
+                    if item.mechanical || item.kind != ObjectKind::Track || !item.intended_nets.contains(&membership) {
                         continue;
                     }
                     let Ok(id) = item.name.parse::<Uuid>() else {
@@ -708,6 +727,7 @@ impl RoutedImpedanceJob {
                 }
 
                 self.state = JobState::Solving {
+                    membership,
                     geometry,
                     built_geometry,
                     groups: page_groups,
@@ -727,6 +747,7 @@ impl RoutedImpedanceJob {
                 false
             }
             JobState::Solving {
+                membership,
                 geometry,
                 built_geometry,
                 groups,
@@ -773,7 +794,7 @@ impl RoutedImpedanceJob {
                 };
                 let coupling = nearest_other_net_gap(
                     &geometry,
-                    self.membership,
+                    membership,
                     group.layer,
                     &group.item_indices,
                     self.search_nm,
@@ -1035,7 +1056,8 @@ impl Session {
     }
 
     /// Capture a cancellable background job for `pcb.solve_routed_net`. Validates parameters and
-    /// resolves the net target immediately without building board geometry on the caller's thread.
+    /// checks the target's identity immediately; [`RoutedImpedanceJob::step`] resolves the
+    /// board net and prepares geometry.
     pub fn routed_impedance_job(&self, params: &Value) -> Result<RoutedImpedanceJob, CommandError> {
         self.routed_impedance_job_within(params, MAX_REPLY_BYTES)
     }
@@ -1104,8 +1126,7 @@ impl Session {
 
         let target_json = params.get("target").ok_or_else(|| invalid("A scoped net target is required."))?.clone();
         let target = ClassTarget::parse(&target_json)?;
-        let (membership, _persistent) = resolve_net_membership(&snapshot, view, &target)?;
-        let net_name = view.net_membership_name(membership);
+        net_target_anchor(&snapshot, &target)?;
         let cached_geometry = self.cached_board_geometry(&snapshot, board);
         let effective = view.effective_rules();
 
@@ -1120,8 +1141,8 @@ impl Session {
                 target: board,
                 effective,
             },
-            membership,
-            net_name,
+            target,
+            net_name: None,
             target_json,
             selector,
             cover,

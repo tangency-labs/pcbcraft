@@ -183,10 +183,11 @@ headless MCP (`inspect: false`) and the live editor.
   and 1,024 arc UUIDs alongside exact `track_count`, `arc_count`,
   `segments_truncated` and total copper `length_nm` (matching
   `pcb.measure_routes`). `solved_groups`, `unsolved_groups` and `not_solved`
-  describe the returned page. In the live editor, geometry preparation,
-  grouping, hatched-reference checks, solving and proximity scans run on the
-  deferred snapshot worker off the UI thread and reuse the session's clearance
-  geometry cache across repeated reads and pages on the same snapshot.
+  describe the returned page. In the live editor, board-net resolution,
+  geometry preparation, grouping, hatched-reference checks, solving and
+  proximity scans run on the deferred snapshot worker off the UI thread and
+  reuse the session's clearance geometry cache across repeated reads and pages on the same snapshot. Compare
+  `revision` between pages: if it changed, start again from `offset: 0`.
 - **Per-group model dispatch:**
   - Outer copper layers with an adjacent reference plane (from an explicit
     board-local `profile` or an inward non-`signal` stackup copper stratum,
@@ -211,9 +212,9 @@ headless MCP (`inspect: false`) and the live editor.
   (`nearest_unknown_gap_nm`) and conflicting-net islands
   (`nearest_conflicting_gap_nm`). It always sets `basis: "geometry_only"` and
   `coupled_impedance_calculated: false`; no coupled or crosstalk impedance is
-  computed. The scan shares 65,536 segment–object visits across groups, including
-  objects rejected by layer, distance or net. With `truncated: true`, the group
-  may have closer neighbours than those reported, or a gap may be missing.
+  computed. Each page has its own 65,536 segment–object visits,
+  shared across its groups and including objects rejected by layer, distance or
+  net. With `truncated: true`, the group may have closer neighbours than those reported, or a gap may be missing.
   Filled-zone copper is excluded. `zones_omitted: true` means the layer has a
   zone and proximity coverage is incomplete even when `truncated` is false.
   A null gap does not rule out nearby zone copper.
