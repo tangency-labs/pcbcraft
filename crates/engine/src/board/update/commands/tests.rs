@@ -1749,6 +1749,7 @@ fn removal_limit_can_be_edited_on_boards_with_arcs_and_teardrops() {
 
     for arc in [true, false] {
         let mut s = initialized();
+        edit(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
         let board = s.project().unwrap().board_target().unwrap().board;
         let layer = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
         if arc {
