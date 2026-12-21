@@ -172,7 +172,10 @@ impl Planning {
             self.cancel();
             return;
         };
-        let fixed_points = slid_prefix(&draft.points, &draft.changes, at, bend.posture, sizes.0).unwrap_or_else(|| draft.points.clone());
+        // A route continued past a contact keeps that vertex on the copper it joined.
+        let fixed_points = slid_prefix(&draft.points, &draft.changes, at, bend.posture, sizes.0)
+            .filter(|slid| draft.contacts.iter().all(|(index, _)| slid.get(*index) == draft.points.get(*index)))
+            .unwrap_or_else(|| draft.points.clone());
         let head = fixed_points.last().copied().unwrap_or(at);
         let request = Request {
             mode: draft.mode,
@@ -1976,6 +1979,24 @@ mod tests {
         }
         let Adoption { points, .. } = result.unwrap().unwrap();
         assert_eq!(points, expected);
+    }
+
+    /// Continuing past a same-net contact must not slide the contacted vertex off its copper,
+    /// while an ordinary clicked corner in the same place still slides.
+    #[test]
+    fn a_corner_on_a_contact_stays_put_when_the_route_continues() {
+        let (_, view, mut draft) = fixture();
+        let contact = pt(1_000_000, 1_000_000);
+        draft.points.push(contact);
+        let sizes = (250_000, 600_000, 300_000);
+        let end = pt(5_000_000, 1_100_000);
+        let mut p = Planning::default();
+        p.request(&draft, view.board.target.unwrap(), end, Bend::default(), sizes, None);
+        assert_eq!(p.wanted.as_ref().unwrap().key.request.head, pt(1_100_000, 1_100_000));
+        draft.contacts.push((1, Default::default()));
+        p.request(&draft, view.board.target.unwrap(), end, Bend::default(), sizes, None);
+        assert_eq!(p.wanted.as_ref().unwrap().key.request.head, contact);
+        assert_eq!(p.wanted.as_ref().unwrap().key.fixed_points, draft.points);
     }
 
     /// After a via the next section starts at the via on the new layer and, with nothing in the
