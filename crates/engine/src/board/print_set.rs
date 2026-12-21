@@ -2,7 +2,10 @@
 //! one scale, with its own title block. A print set is authored project data like an output
 //! recipe; [`EXPORT_PRINT_SET`] turns one into a vector PDF without editing the project.
 
-use super::output_recipe::{Keyed, LAYER_ID_PATTERN, RECIPE_NAME_PATTERN, is_edge_whitespace, keyed};
+use super::{
+    assembly_profile::normalize_number,
+    output_recipe::{Keyed, LAYER_ID_PATTERN, RECIPE_NAME_PATTERN, is_edge_whitespace, keyed},
+};
 use crate::{Command, CommandError, Param, ParamKind, Project, Session};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize, de};
@@ -14,11 +17,6 @@ use uuid::Uuid;
 pub const SET_PRINT_SET: &str = "pcb.set_print_set";
 /// Draw one saved print set as a vector PDF, without editing the project.
 pub const EXPORT_PRINT_SET: &str = "pcb.export_print_set";
-
-/// Allocate an identity for a new saved print set.
-pub fn new_id() -> Result<Uuid, CommandError> {
-    crate::fresh_id()
-}
 
 const MAX_PRINT_SETS: usize = 32;
 const MAX_PAGES: usize = 32;
@@ -435,11 +433,24 @@ pub(crate) fn schema() -> Value {
 }
 
 /// Decode the same content type used in native documents and apply its intrinsic bounds.
+/// Integer-valued JSON numbers in `presentation.line_weight_nm` are accepted, as the published
+/// integer schema allows them; native documents keep their exact integer syntax.
 pub(super) fn parse(value: &Value) -> Result<Option<Content>, String> {
     if !canonical_layer_ids(value) {
         return Err("Print set layer UUIDs must use the lowercase hyphenated spelling.".into());
     }
-    let content = serde_json::from_value::<Option<Keyed<Content>>>(value.clone()).map_err(|error| error.to_string())?.map(|Keyed(content)| content);
+    let mut value = value.clone();
+    if let Some(pages) = value.as_object_mut().and_then(|object| object.get_mut("pages")).and_then(Value::as_array_mut) {
+        if pages.len() > MAX_PAGES {
+            return Err(format!("A print set has from 1 to {MAX_PAGES} pages."));
+        }
+        for page in pages.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(weight) = page.get_mut("presentation").and_then(Value::as_object_mut).and_then(|p| p.get_mut("line_weight_nm")) {
+                normalize_number(weight);
+            }
+        }
+    }
+    let content = serde_json::from_value::<Option<Keyed<Content>>>(value).map_err(|error| error.to_string())?.map(|Keyed(content)| content);
     if let Some(content) = &content {
         content.validate()?;
     }

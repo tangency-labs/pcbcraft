@@ -671,6 +671,37 @@ fn presentation_modes_require_strings_in_commands_and_documents() {
 }
 
 #[test]
+fn line_weight_accepts_integer_valued_numbers_in_commands_only() {
+    let (mut s, layers) = fixture();
+    let mut content = two_pages(&s, &layers);
+    content["pages"][1]["presentation"]["line_weight_nm"] = json!(250_000.0);
+    for (input, expected) in [(json!(180_000.0), 180_000_u32), (json!(1e5), 100_000_u32), (json!(1e6), 1_000_000_u32)] {
+        content["pages"][0]["presentation"]["line_weight_nm"] = input;
+        assert!(valid_content(&content));
+        set(&mut s, ID, &content).unwrap();
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["print_sets"][0]["content"]["pages"][0]["presentation"]["line_weight_nm"].as_u64(), Some(u64::from(expected)));
+        assert_eq!(entry["print_sets"][0]["content"]["pages"][1]["presentation"]["line_weight_nm"].as_u64(), Some(250_000));
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(reopened.print_sets()[0].content.pages[0].presentation.line_weight_nm, expected);
+        assert_eq!(reopened.print_sets()[0].content.pages[1].presentation.line_weight_nm, 250_000);
+    }
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    for bad in [json!(180_000.5), json!(99_999.0), json!(1_000_001.0), json!(-180_000.0), json!("180000")] {
+        let mut invalid = content.clone();
+        invalid["pages"][0]["presentation"]["line_weight_nm"] = bad;
+        assert!(!valid_content(&invalid));
+        assert!(set(&mut s, ID, &invalid).is_err());
+        assert_eq!(s.revision(), revision);
+    }
+    let malformed = replace_entry(&saved, |e| e["print_sets"][0]["content"]["pages"][0]["presentation"]["line_weight_nm"] = json!(180_000.0));
+    assert!(decode_documents(&malformed).is_err());
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
+#[test]
 fn unfitted_part_cross_follows_page_mode() {
     let (mut s, layers) = fixture();
     let symbol = s.project().unwrap().symbols()[0].id();
