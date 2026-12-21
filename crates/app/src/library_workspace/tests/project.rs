@@ -211,10 +211,8 @@ fn where_used_keeps_last_page_after_dragging_expanded_below_compact() {
     h.get_by_label(last).scroll_to_me();
     h.run();
     let offset = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_label(label).rect().top() - h.get_by_label("Clear filter").rect().bottom();
-    let top_row = (0..24)
-        .map(|i| format!("Controller {i} · 0 instances"))
-        .find(|label| h.query_by_label(label).is_some() && offset(&h, label) >= 0.)
-        .unwrap();
+    let top_row =
+        (0..24).map(|i| format!("Controller {i} · 0 instances")).find(|label| h.query_by_label(label).is_some() && offset(&h, label) >= 0.).unwrap();
     assert_ne!(top_row, "Controller 0 · 0 instances");
     let before_top = offset(&h, &top_row);
     let before_last = offset(&h, last);
