@@ -2110,11 +2110,8 @@ fn unroute_part_net_tie_validation_respects_via_span() {
         let mut session = Session::default();
         session.apply("project.new", &json!({"create_board": true})).unwrap();
         session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": session.revision()})).unwrap();
-        let headers: Vec<_> = [(0, 0), (20_000_000, 0)]
-            .into_iter()
-            .enumerate()
-            .map(|(index, (x, y))| header(&mut session, index as i64, x, y))
-            .collect();
+        let headers: Vec<_> =
+            [(0, 0), (20_000_000, 0)].into_iter().enumerate().map(|(index, (x, y))| header(&mut session, index as i64, x, y)).collect();
         session
             .apply(
                 CONNECT_PINS,
