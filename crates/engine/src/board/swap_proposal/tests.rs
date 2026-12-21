@@ -642,12 +642,8 @@ fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
 
     // (a) Direct pad net tie on non-moving supply pins 13 and 14 stays unrouted without a ready
     // fill and does not block swapping gates A and B; removing the tie makes the overlap routed.
-    let fixture_fixed = fixture(&[
-        ("a", "1", at(12 * MM, 0)),
-        ("b", "4", at(-2 * MM, 0)),
-        ("a", "13", at(5 * MM, -10 * MM)),
-        ("power", "14", at(5 * MM, 35 * MM)),
-    ]);
+    let fixture_fixed =
+        fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0)), ("a", "13", at(5 * MM, -10 * MM)), ("power", "14", at(5 * MM, 35 * MM))]);
     let mut project = fixture_fixed.session.project().unwrap().clone();
     let target = project.board_target().unwrap();
     let board = std::sync::Arc::make_mut(&mut project.board);
@@ -696,11 +692,7 @@ fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
 
     // (b2) A `CopperOwner::NetTie` bridge touching moving pin 2 (in both gate A and pin group
     // [2, 3]) skips both unit A and pin 2 as `incompatible_mapping` even with `include_routed`.
-    let mut fixture_bridge = fixture(&[
-        ("a", "2", at(-2 * MM, 2 * MM)),
-        ("a", "3", at(-2 * MM, MM)),
-        ("power", "14", at(5 * MM, 35 * MM)),
-    ]);
+    let mut fixture_bridge = fixture(&[("a", "2", at(-2 * MM, 2 * MM)), ("a", "3", at(-2 * MM, MM)), ("power", "14", at(5 * MM, 35 * MM))]);
     let mut snapshot = fixture_bridge.session.snapshot().unwrap();
     let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
     let key = board.footprints()[board.by_component[&fixture_bridge.quad]].key().unwrap();
