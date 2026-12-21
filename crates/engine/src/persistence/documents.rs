@@ -7660,15 +7660,19 @@ mod tests {
         assert_eq!(override_with_docs[&board_path].len() - override_without_docs[&board_path].len(), override_omitted);
 
         // Omitted instances and board bytes count against their own destination documents and
-        // folder total, not against project.json.
+        // folder total, not against project.json. Keep each fixture within the 48 MiB folder total
+        // while project.json sits at MAX_DOCUMENT_BYTES so any charge to project.json would fail.
         let instances_path = plain.instances_document_path().unwrap();
         let mut docs = Documents::new();
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES]);
         docs.insert(instances_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 8]);
+        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 8)), None).is_ok());
+        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 9)), None).unwrap_err().contains(&instances_path));
+
+        docs.remove(&instances_path);
         docs.insert(board_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 10]);
-        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 8)), Some((&board_path, 10))).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 9)), Some((&board_path, 10))).unwrap_err().contains(&instances_path));
-        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 8)), Some((&board_path, 11))).unwrap_err().contains(&board_path));
+        assert!(check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 10))).is_ok());
+        assert!(check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 11))).unwrap_err().contains(&board_path));
 
         // When instances are embedded in project.json (schematic-only), omitted instances bytes
         // share project.json's per-document limit with omitted entry bytes.
@@ -7794,13 +7798,14 @@ mod tests {
         }
 
         fn assert_instances_delta_exact(full: &Project) -> usize {
-            let mut stripped = full.clone();
-            stripped.net_registry = Arc::default();
-            let full_docs = encode_documents(Arc::new(full.clone())).unwrap();
-            let stripped_docs = encode_documents(Arc::new(stripped.clone())).unwrap();
-            let home = super::project_instances_path(&full_docs[ENTRY_POINT]).unwrap().unwrap_or_else(|| ENTRY_POINT.to_owned());
-            let expected = full_docs[&home].len() - stripped_docs[&home].len();
-            let counted = omitted_instances_bytes(full, &stripped).unwrap();
+            let with_registry = strip_like_clipboard(full);
+            let mut without_registry = with_registry.clone();
+            without_registry.net_registry = Arc::default();
+            let with_docs = encode_documents(Arc::new(with_registry.clone())).unwrap();
+            let without_docs = encode_documents(Arc::new(without_registry.clone())).unwrap();
+            let home = super::project_instances_path(&with_docs[ENTRY_POINT]).unwrap().unwrap_or_else(|| ENTRY_POINT.to_owned());
+            let expected = with_docs[&home].len() - without_docs[&home].len();
+            let counted = omitted_instances_bytes(full, &without_registry).unwrap();
             assert_eq!(counted, expected, "instances home {home}");
             counted
         }
