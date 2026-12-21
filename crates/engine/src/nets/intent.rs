@@ -31,9 +31,9 @@ pub struct IntentV1 {
     current_a: Option<ExactDecimal>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     rise_k: Option<ExactDecimal>,
-    /// Without a voltage, keep the same owner split baseline here instead.
+    /// Split branches of the owning net known when current or rise was last saved.
     #[serde(default, skip_serializing_if = "is_zero")]
-    net_splits_seen: u32,
+    sizing_net_splits_seen: u32,
 }
 
 /// Validated exact decimal; the containing field supplies the dimension.
@@ -63,26 +63,53 @@ struct WorkingVoltage {
     reference_splits_seen: u32,
 }
 
-impl IntentV1 {
-    /// Why the declaration may no longer describe the nets it was made for: one reason for the
-    /// owning net, unless a class owns it, and one for the reference net. Empty while it is current.
+/// Why one owning or reference net may no longer match the declaration that named it.
+fn net_review_reason(project: &Project, net: Uuid, seen: u32, role: &str) -> Option<String> {
+    match project.net_registry.record(net).map(|record| &record.state) {
+        Some(State::Active {}) if splits_of(project, net) > seen => Some(format!("{role}_split")),
+        Some(State::Active {}) => None,
+        Some(State::Ambiguous { .. }) => Some(format!("{role}_ambiguous")),
+        Some(State::Retired { reason: Retirement::Merged, .. }) => Some(format!("{role}_merged")),
+        Some(State::Retired { reason: Retirement::Resolution, .. }) => Some(format!("{role}_resolved")),
+        Some(State::Retired { reason: Retirement::Removed, .. }) | None => Some(format!("{role}_retired")),
+    }
+}
+
+impl WorkingVoltage {
+    /// Why this working voltage may no longer describe the nets it was made for: one reason for
+    /// the owning net, unless a class owns it, and one for the reference net. Empty while current.
     fn review_reasons(&self, project: &Project, owner: Option<Uuid>) -> Vec<String> {
         let mut reasons = Vec::new();
-        let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
-            Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
-            Some(State::Active {}) => {}
-            Some(State::Ambiguous { .. }) => reasons.push(format!("{role}_ambiguous")),
-            Some(State::Retired { reason: Retirement::Merged, .. }) => reasons.push(format!("{role}_merged")),
-            Some(State::Retired { reason: Retirement::Resolution, .. }) => reasons.push(format!("{role}_resolved")),
-            Some(State::Retired { reason: Retirement::Removed, .. }) | None => reasons.push(format!("{role}_retired")),
-        };
-        if let Some(net) = owner {
-            check(net, self.owner_baseline(), "net");
+        if let Some(net) = owner
+            && let Some(reason) = net_review_reason(project, net, self.net_splits_seen, "net")
+        {
+            reasons.push(reason);
+        }
+        if let Reference::Net { net } = self.reference
+            && let Some(reason) = net_review_reason(project, net, self.reference_splits_seen, "reference")
+        {
+            reasons.push(reason);
+        }
+        reasons
+    }
+}
+
+impl IntentV1 {
+    /// Why the declaration may no longer describe the nets it was made for: one reason for the
+    /// owning net across authored voltage and sizing baselines, unless a class owns it, and one
+    /// for a voltage reference net. Empty while every authored target group is current.
+    fn review_reasons(&self, project: &Project, owner: Option<Uuid>) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if let Some(net) = owner
+            && let Some(reason) = net_review_reason(project, net, self.owner_baseline(), "net")
+        {
+            reasons.push(reason);
         }
         if let Some(voltage) = &self.voltage
             && let Reference::Net { net } = voltage.reference
+            && let Some(reason) = net_review_reason(project, net, voltage.reference_splits_seen, "reference")
         {
-            check(net, voltage.reference_splits_seen, "reference");
+            reasons.push(reason);
         }
         reasons
     }
@@ -104,8 +131,8 @@ impl Project {
     /// that measures against this very net says nothing about it.
     pub(crate) fn declared_voltage(&self, net: Uuid) -> Declared {
         let Some(record) = self.net_registry.record(net) else { return Declared::Missing };
-        let resolve = |intent: &IntentV1, voltage: &WorkingVoltage, owner: Option<Uuid>| {
-            if !intent.review_reasons(self, owner).is_empty() {
+        let resolve = |voltage: &WorkingVoltage, owner: Option<Uuid>| {
+            if !voltage.review_reasons(self, owner).is_empty() {
                 return Declared::Unclear;
             }
             let reference = match voltage.reference {
@@ -115,7 +142,7 @@ impl Project {
             Declared::Voltage { volts: voltage.magnitude_volts.0.clone(), peak: voltage.basis == VoltageBasis::PeakAc, reference }
         };
         if let Some(voltage) = &record.authored_intent.voltage {
-            return resolve(&record.authored_intent, voltage, Some(net));
+            return resolve(voltage, Some(net));
         }
         let mut agreed = Declared::Missing;
         for binding in &record.class_bindings {
@@ -124,7 +151,7 @@ impl Project {
             if matches!(voltage.reference, Reference::Net { net: reference } if reference == net) {
                 continue;
             }
-            let declared = resolve(&class.authored_intent, voltage, None);
+            let declared = resolve(voltage, None);
             match &agreed {
                 Declared::Missing => agreed = declared,
                 earlier if *earlier != declared => return Declared::Unclear,
@@ -400,9 +427,20 @@ impl IntentV1 {
         self.voltage.is_none() && self.current_a.is_none() && self.rise_k.is_none()
     }
 
-    /// Use the voltage's owner split count when present, otherwise the sizing-only count.
+    /// Whether either current or temperature-rise sizing target is authored.
+    fn has_sizing(&self) -> bool {
+        self.current_a.is_some() || self.rise_k.is_some()
+    }
+
+    /// Return the lowest owner split count among authored target groups so inspection keeps
+    /// reporting `net_split` until both voltage and sizing (when present) are reviewed.
     fn owner_baseline(&self) -> u32 {
-        self.voltage.as_ref().map_or(self.net_splits_seen, |v| v.net_splits_seen)
+        match (&self.voltage, self.has_sizing()) {
+            (Some(voltage), true) => voltage.net_splits_seen.min(self.sizing_net_splits_seen),
+            (Some(voltage), false) => voltage.net_splits_seen,
+            (None, true) => self.sizing_net_splits_seen,
+            (None, false) => 0,
+        }
     }
 
     /// Exact values for the resolver. Never combine incomplete targets from different owners.
@@ -412,9 +450,9 @@ impl IntentV1 {
         (current.is_some() || rise.is_some()).then_some((current, rise))
     }
 
-    /// A new split of the owning net makes its sizing targets uncertain until reviewed.
+    /// A new split of the owning net makes its sizing targets uncertain until sizing is reviewed.
     pub(crate) fn needs_width_review(&self, project: &Project, net: Uuid) -> bool {
-        splits_of(project, net) > self.owner_baseline()
+        splits_of(project, net) > self.sizing_net_splits_seen
     }
 
     /// Validate saved references using the local registry, retaining historical IDs but refusing
@@ -442,7 +480,7 @@ impl IntentV1 {
             return Ok(());
         }
         let owner_splits = owner.map_or(0, &mut splits);
-        if self.net_splits_seen > owner_splits {
+        if self.sizing_net_splits_seen > owner_splits {
             return Err("Authored intent records more net splits than the local net registry.".into());
         }
         let Some(voltage) = &self.voltage else { return Ok(()) };
@@ -457,8 +495,13 @@ impl IntentV1 {
     }
 
     /// Validate local values and foreign scopes before creating a candidate snapshot. The split
-    /// baselines come from the current registry, so saving marks the declaration as reviewed.
+    /// baselines come from the current registry, so saving marks the submitted target groups as
+    /// reviewed.
     fn checked(input: IntentInput, project: &Project, target: Target) -> Result<Self, CommandError> {
+        let owner_splits = match target {
+            Target::Net { address } => splits_of(project, address.net),
+            Target::NetClass { .. } => 0,
+        };
         let voltage = input
             .working_voltage
             .map(|input| {
@@ -467,10 +510,7 @@ impl IntentV1 {
                     ReferenceInput::Earth {} => Reference::Earth {},
                     ReferenceInput::Net { address } => Reference::Net { net: local_net(project, address)? },
                 };
-                let net_splits_seen = match target {
-                    Target::Net { address } => splits_of(project, address.net),
-                    Target::NetClass { .. } => 0,
-                };
+                let net_splits_seen = owner_splits;
                 let reference_splits_seen = match reference {
                     Reference::Net { net } => splits_of(project, net),
                     Reference::Earth {} => 0,
@@ -480,14 +520,8 @@ impl IntentV1 {
             .transpose()?;
         let current_a = input.maximum_continuous_current.map(|v| ExactDecimal::positive(v, Quantity::Current)).transpose()?;
         let rise_k = input.allowed_temperature_rise.map(|v| ExactDecimal::positive(v, Quantity::Temperature)).transpose()?;
-        let mut intent = Self { voltage, current_a, rise_k, net_splits_seen: 0 };
-        if intent.voltage.is_none()
-            && !intent.is_empty()
-            && let Target::Net { address } = target
-        {
-            intent.net_splits_seen = splits_of(project, address.net);
-        }
-        Ok(intent)
+        let sizing_net_splits_seen = if current_a.is_some() || rise_k.is_some() { owner_splits } else { 0 };
+        Ok(Self { voltage, current_a, rise_k, sizing_net_splits_seen })
     }
 
     /// Read only authored intent. Null is explicitly unset, including on a historical net.
@@ -643,20 +677,17 @@ impl Session {
         let project = self.open_project()?;
         let mut intent = IntentV1::checked(request.intent, project, request.target)?;
         let before = request.target.existing(project, !intent.is_empty())?;
-        // A v1 voltage editor cannot review or clear sizing it does not know about.
+        // A v1 voltage editor reviews or replaces voltage without reviewing or clearing sizing it
+        // does not know about.
         let fields = &params["intent"];
-        if fields.get("maximum_continuous_current").is_none() && fields.get("allowed_temperature_rise").is_none() && before.width_inputs().is_some() {
+        if fields.get("maximum_continuous_current").is_none() && fields.get("allowed_temperature_rise").is_none() && before.has_sizing() {
             if intent.is_empty() {
                 // A historical owner only accepts a complete clear, not retained sizing.
                 request.target.existing(project, true)?;
             }
             intent.current_a.clone_from(&before.current_a);
             intent.rise_k.clone_from(&before.rise_k);
-            if let Some(voltage) = &mut intent.voltage {
-                voltage.net_splits_seen = before.owner_baseline();
-            } else {
-                intent.net_splits_seen = before.owner_baseline();
-            }
+            intent.sizing_net_splits_seen = before.sizing_net_splits_seen;
         }
         if before == &intent {
             return Ok(());
@@ -704,7 +735,7 @@ impl Project {
 pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(de: D) -> Result<IntentV1, D::Error> {
     let intent: IntentV1 = named(de)?;
     if intent.is_empty()
-        || (intent.voltage.is_some() && intent.net_splits_seen != 0)
+        || (!intent.has_sizing() && intent.sizing_net_splits_seen != 0)
         || [&intent.current_a, &intent.rise_k].into_iter().flatten().any(|v| !v.valid(false) || v.0 == "0")
         || intent.voltage.as_ref().is_some_and(|v| !v.magnitude_volts.valid(v.basis == VoltageBasis::Dc))
     {

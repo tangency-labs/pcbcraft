@@ -1,4 +1,4 @@
-use super::{INSPECT, SET};
+use super::{Declared, INSPECT, SET};
 use crate::persistence::{Documents, ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed};
 use crate::{
     CommandError, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, net_classes, net_labels,
@@ -1039,8 +1039,15 @@ fn saved_split_baselines_cannot_exceed_registry_lineage() {
     for field in ["net_splits_seen", "reference_splits_seen"] {
         refused(&saved_intent(&saved, |intent| intent["voltage"][field] = json!(1)), reason);
     }
+    refused(&saved_intent(&saved, |intent| intent["sizing_net_splits_seen"] = json!(1)), "canonical values");
+    let (_, _, sizing_class) =
+        class_with_intent(&json!({"maximum_continuous_current":{"value":"2","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}}));
+    refused(&saved_intent(&sizing_class, |intent| intent["sizing_net_splits_seen"] = json!(1)), reason);
 }
 
+/// A sizing-only declaration tracks owner split review without a voltage. Adding voltage via a
+/// legacy voltage-only save marks the new voltage current for ERC while keeping sizing flagged
+/// until a sizing-aware save reviews it.
 #[test]
 fn current_only_declaration_tracks_split_review_without_a_voltage() {
     let (mut session, pins) = pin_circuit(4);
@@ -1048,6 +1055,7 @@ fn current_only_declaration_tracks_split_review_without_a_voltage() {
     let middle = wire(&mut session, &pins[1], &pins[2]);
     wire(&mut session, &pins[2], &pins[3]);
     let target = promoted(&mut session, &pins[0]);
+    let net: Uuid = serde_json::from_value(target["address"]["net"].clone()).unwrap();
     let intent = json!({"maximum_continuous_current":{"value":"2","unit":"A"},"allowed_temperature_rise":{"value":"12","unit":"K"}});
     let args = request(&session, &target, &intent);
     session.apply(SET, &args).unwrap();
@@ -1058,14 +1066,101 @@ fn current_only_declaration_tracks_split_review_without_a_voltage() {
     assert_eq!(report["requirement"]["reasons"], json!(["net_split"]));
     let legacy = request(&session, &target, &volts("12"));
     session.apply(SET, &legacy).unwrap();
+    let project = session.project().unwrap();
+    assert_eq!(project.declared_voltage(net), Declared::Voltage { volts: "12".into(), peak: false, reference: None });
+    assert!(project.net_registry.record(net).unwrap().authored_intent.needs_width_review(project, net));
     assert_eq!(session.execute(INSPECT, &query).unwrap()["requirement"]["reasons"], json!(["net_split"]));
     let args = request(&session, &target, &intent);
     session.apply(SET, &args).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     session.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened = session.project().unwrap();
+    assert_eq!(reopened.declared_voltage(net), Declared::Missing);
+    assert!(!reopened.net_registry.record(net).unwrap().authored_intent.needs_width_review(reopened, net));
     assert_eq!(session.execute(INSPECT, &query).unwrap()["requirement"]["review"], "current");
     wire(&mut session, &pins[1], &pins[2]);
     let merged = session.execute(INSPECT, &query).unwrap();
     assert_eq!(merged["requirement"]["reasons"], json!(["net_merged"]));
     assert_eq!(merged["intent"]["maximum_continuous_current"], intent["maximum_continuous_current"]);
+}
+
+/// Resubmitting voltage from a v1 voltage-only client after an active net splits restores
+/// `declared_voltage` for ERC while preserving authored sizing and its pending width review.
+/// Reopening, Undo/Redo, idempotent replay and a full sizing-aware review all stay consistent.
+#[test]
+fn legacy_voltage_resubmit_restores_declared_voltage_after_split_without_clearing_sizing_review() {
+    let (mut session, pins) = pin_circuit(4);
+    wire(&mut session, &pins[0], &pins[1]);
+    let middle = wire(&mut session, &pins[1], &pins[2]);
+    wire(&mut session, &pins[2], &pins[3]);
+    let target = promoted(&mut session, &pins[0]);
+    let net: Uuid = serde_json::from_value(target["address"]["net"].clone()).unwrap();
+    let query = json!({"version":1,"target":target});
+    let mut full = volts("12");
+    full["maximum_continuous_current"] = json!({"value":"2","unit":"A"});
+    full["allowed_temperature_rise"] = json!({"value":"12","unit":"K"});
+    let args = request(&session, &target, &full);
+    session.apply(SET, &args).unwrap();
+
+    // Before the split both voltage and sizing are current.
+    let initial = session.project().unwrap();
+    let expected_voltage = Declared::Voltage { volts: "12".into(), peak: false, reference: None };
+    assert_eq!(initial.declared_voltage(net), expected_voltage);
+    assert!(!initial.net_registry.record(net).unwrap().authored_intent.needs_width_review(initial, net));
+
+    // Splitting the active net flags both voltage and sizing for review.
+    apply(&mut session, crate::DELETE_WIRE, json!({"wire":middle}));
+    let split_project = session.project().unwrap();
+    assert_eq!(split_project.declared_voltage(net), Declared::Unclear);
+    assert!(split_project.net_registry.record(net).unwrap().authored_intent.needs_width_review(split_project, net));
+    assert_eq!(session.execute(INSPECT, &query).unwrap()["requirement"]["reasons"], json!(["net_split"]));
+
+    // A v1 voltage-only resubmit restores declared_voltage for ERC while keeping sizing flagged.
+    let before_resubmit = session.revision();
+    let legacy = request(&session, &target, &volts("12"));
+    assert_eq!(session.apply(SET, &legacy).unwrap(), before_resubmit + 1);
+    let after_legacy = session.snapshot().unwrap();
+    assert_eq!(after_legacy.declared_voltage(net), expected_voltage);
+    assert!(after_legacy.net_registry.record(net).unwrap().authored_intent.needs_width_review(&after_legacy, net));
+    let inspected = session.execute(INSPECT, &query).unwrap();
+    assert_eq!(inspected["intent"], full);
+    assert_eq!(inspected["requirement"]["reasons"], json!(["net_split"]));
+
+    // Replaying the same voltage-only payload is now a strict no-op.
+    let replay = request(&session, &target, &volts("12"));
+    assert_eq!(session.apply(SET, &replay).unwrap(), before_resubmit + 1);
+    assert!(Arc::ptr_eq(&after_legacy, &session.snapshot().unwrap()));
+
+    // Persistence preserves the independent voltage (reviewed) and sizing (unreviewed) baselines.
+    let saved = encode_documents(after_legacy.clone()).unwrap();
+    let mut reader = Session::default();
+    reader.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened = reader.project().unwrap();
+    assert_eq!(reopened.declared_voltage(net), expected_voltage);
+    assert!(reopened.net_registry.record(net).unwrap().authored_intent.needs_width_review(reopened, net));
+    assert_eq!(reader.execute(INSPECT, &query).unwrap()["requirement"]["reasons"], json!(["net_split"]));
+
+    // A saved sizing baseline above registry lineage is still refused.
+    let too_high = altered(&saved, ENTRY_POINT, |v| {
+        let records = v["schematic_instances"]["net_registry"]["records"].as_array_mut().unwrap();
+        let record = records.iter_mut().find(|record| record["id"] == json!(net)).unwrap();
+        record["authored_intent"]["sizing_net_splits_seen"] = json!(2);
+    });
+    refused(&too_high, "more net splits than the local net registry");
+
+    // Undo restores the unreviewed voltage state; Redo restores declared_voltage again.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().declared_voltage(net), Declared::Unclear);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(session.project().unwrap().declared_voltage(net), expected_voltage);
+
+    // A sizing-aware resubmit reviews sizing too, clearing width review and inspect status.
+    let reviewed = request(&session, &target, &full);
+    session.apply(SET, &reviewed).unwrap();
+    let saved_current = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved_current).unwrap());
+    let current = session.project().unwrap();
+    assert_eq!(current.declared_voltage(net), expected_voltage);
+    assert!(!current.net_registry.record(net).unwrap().authored_intent.needs_width_review(current, net));
+    assert_eq!(session.execute(INSPECT, &query).unwrap()["requirement"]["review"], "current");
 }

@@ -437,7 +437,9 @@ impl Edit {
         self.error = None;
         Ok(())
     }
-    /// Build the `electrical_intent.set` replacement. An undeclared requirement clears it.
+    /// Build the `electrical_intent.set` replacement. Setting `declared = false` clears only
+    /// `working_voltage` while retaining nonblank current and rise targets; clearing all targets
+    /// also requires blank current and temperature-rise fields.
     fn voltage_intent(&self, fields: &VoltageFields) -> Value {
         let mut intent = json!({"working_voltage": null, "maximum_continuous_current": null, "allowed_temperature_rise": null});
         for (key, text, unit) in [("maximum_continuous_current", &fields.current, "A"), ("allowed_temperature_rise", &fields.rise, "K")] {

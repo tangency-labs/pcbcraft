@@ -286,7 +286,7 @@ only while a class has them, with a nested `pcbcraft-net-classes/2` header unles
 class-to-class clearance entries select `pcbcraft-net-classes/6`. There is no
 extra file, and physical board, sheet and archive container versions are unchanged.
 
-The payload may contain `current_a` and `rise_k`, positive canonical decimal strings in amperes and kelvin. Without voltage, the owner split count lives directly on the payload; with voltage it stays inside `voltage` for compatibility. Existing voltage-only records are unchanged. Older readers reject unknown fields rather than discarding them.
+The payload may contain `current_a` and `rise_k`, positive canonical decimal strings in amperes and kelvin, plus an optional `sizing_net_splits_seen` (present only when nonzero and `current_a` or `rise_k` is authored) recording the owning net's split count when sizing was last saved or reaffirmed, independent of `voltage.net_splits_seen`. Existing voltage-only records are unchanged. Older readers reject unknown fields rather than discarding them.
 
 Optional `voltage` contains `magnitude_volts`, `basis` and
 `reference`. The magnitude is an exact canonical decimal string, including `"0"`.
@@ -295,8 +295,8 @@ number of registry records whose lineage named the owning or reference net when
 the declaration was saved or reaffirmed, so a later split is reported for review.
 Saving the project does not update those counts or acknowledge a split. A smaller
 count than the registry records opens as needing review; a larger one is refused.
-A net-class owner and an Earth reference have no lineage, so `net_splits_seen` on a
-class and `reference_splits_seen` on an Earth reference must be 0. A class with a net
+A net-class owner and an Earth reference have no lineage, so `net_splits_seen` and
+`sizing_net_splits_seen` on a class and `reference_splits_seen` on an Earth reference must be 0. A class with a net
 reference keeps a valid `reference_splits_seen`, up to that net's lineage count. A `reference` is
 `{"kind":"earth"}` or `{"kind":"net","net":UUID}` in the same persistent net
 registry. An existing historical reference is retained, not resolved to a new
