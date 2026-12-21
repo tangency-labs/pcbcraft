@@ -168,14 +168,14 @@ impl ModelPlacement {
     }
 }
 
-/// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
+/// Grouping must preserve the redistribution decision as well as the geometry and source frame.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>);
+pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>, Redistribution);
 
 impl ModelGroupKey {
     /// Include the coordinate correction applied when building the shared mesh.
     fn new(record: &ModelRecord, embedded: bool) -> Self {
-        Self(record.reference(), record.geometry.sha256.clone(), record.geometry.size_bytes, embedded, record.source_frame)
+        Self(record.reference(), record.geometry.sha256.clone(), record.geometry.size_bytes, embedded, record.source_frame, record.redistribution)
     }
 }
 

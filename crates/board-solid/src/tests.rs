@@ -558,6 +558,10 @@ fn step_origin_moves_the_whole_assembly() {
     let parts = [AssemblyPart { name: "a", bodies: &[&a] }, AssemblyPart { name: "b", bodies: &[&b] }];
     let pad = Body::cuboid("foil", [0, -1_000_000, 0], [1_000_000, 1_000_000, 35_000]).unwrap();
     let fixed = [AssemblyPart { name: "top", bodies: &[&pad] }];
+    let cancelled = BoardAssembly::build_parts_checked(view(&session), "fixture", &parts, &bindings(&ids), &fixed, [0; 3], || {
+        Err(AssemblyError::ModelIntegrity("checkpoint".into()))
+    });
+    assert_eq!(cancelled.unwrap_err(), AssemblyError::ModelIntegrity("checkpoint".into()));
     let build = |origin| BoardAssembly::build_parts_at(view(&session), "fixture", &parts, &bindings(&ids), &fixed, origin);
     let baseline = build([0; 3]).unwrap();
     assert_eq!(baseline.step, BoardAssembly::build_parts(view(&session), "fixture", &parts, &bindings(&ids), &fixed).unwrap().step);
@@ -696,6 +700,15 @@ fn shared_or_empty_references_are_told_apart_by_footprint() {
         ("footprint-5", " C1 "),
     ]);
     assert_eq!(names, ["R1", "R? (footprint-2)", "R? (footprint-3)", "footprint-4", "C1"]);
+    let names = crate::assembly::occurrence_names([
+        ("footprint-1", ""),
+        ("footprint-2", "footprint-1"),
+        ("footprint-3", "footprint-1 (2)"),
+        ("a", "R?"),
+        ("b", "R?"),
+        ("c", "R? (a)"),
+    ]);
+    assert_eq!(names, ["footprint-1 (3)", "footprint-1", "footprint-1 (2)", "R? (a) (2)", "R? (b)", "R? (a)"]);
 }
 
 /// A board with no Board Outline is refused with a message that says what to draw, before

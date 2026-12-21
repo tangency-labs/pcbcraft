@@ -93,9 +93,8 @@ fn example_board_exports_every_placed_part() {
     assert_eq!(read.placed_bodies().unwrap().len(), 1 + footprints.len());
 }
 
-/// A bound model whose embedded bytes the project does not carry, or whose bytes differ from its
-/// record, is listed as unbound with that reason rather than as having no model; every other
-/// part is still written.
+/// Missing embedded geometry omits its placements; mismatched geometry stops a component
+/// export but does not prevent a board-only export.
 #[test]
 fn damaged_embedded_models_are_reported_with_their_reason() {
     let native = encode_documents(example().snapshot().unwrap()).unwrap();
@@ -105,17 +104,20 @@ fn damaged_embedded_models_are_reported_with_their_reason() {
     missing.remove(&path);
     let mut tampered = native.clone();
     tampered.insert(path.clone(), native[&other].clone());
-    for (documents, reason) in [(missing, format!("the project does not carry {path}")), (tampered, format!("{path} differs from the record"))] {
-        let mut session = Session::default();
-        session.open_snapshot(decode_documents(&documents).unwrap());
-        let export = run(&session, Options::default()).unwrap();
-        assert!(!export.unbound.is_empty(), "{path} is bound by at least one part");
-        assert!(export.unbound.iter().all(|part| part.reason.as_deref() == Some(reason.as_str())), "{:?}", export.unbound);
-        assert_eq!(export.components.len() + export.unbound.len(), 14);
-        let names = occurrences(&export);
-        assert_eq!(names.len(), 1 + export.components.len());
-        assert!(export.unbound.iter().all(|part| !names.contains(&part.reference)), "{names:?}");
-    }
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(&tampered).unwrap());
+    assert!(matches!(run(&session, Options::default()), Err(AssemblyError::ModelIntegrity(reason)) if reason.contains(&path)));
+    let board = run(&session, Options { include_components: false, ..Options::default() }).unwrap();
+    assert_eq!(occurrences(&board), ["board"]);
+    let reason = format!("the project does not carry {path}");
+    session.open_snapshot(decode_documents(&missing).unwrap());
+    let export = run(&session, Options::default()).unwrap();
+    assert!(!export.unbound.is_empty(), "{path} is bound by at least one part");
+    assert!(export.unbound.iter().all(|part| part.reason.as_deref() == Some(reason.as_str())), "{:?}", export.unbound);
+    assert_eq!(export.components.len() + export.unbound.len(), 14);
+    let names = occurrences(&export);
+    assert_eq!(names.len(), 1 + export.components.len());
+    assert!(export.unbound.iter().all(|part| !names.contains(&part.reference)), "{names:?}");
 }
 
 /// A linked body can disappear between import and reopen. Do not present a partial
@@ -157,15 +159,28 @@ fn offline_step_body_omits_the_whole_imported_footprint() {
     let mut session = Session::default();
     session.open_snapshot(project);
     let export = run(&session, Options::default()).unwrap();
-    assert_eq!(occurrences(&export), ["board", "H3"]);
+    assert_eq!(occurrences(&export), ["board"]);
+    assert_eq!(export.excluded.len(), 1);
+    assert_eq!(export.excluded[0].reference, "H3");
+    assert_eq!(export.excluded[0].reason.as_deref(), Some("redistribution_unknown"));
     let summary = export.summary();
     assert_eq!(summary["unbound"].as_array().unwrap().len(), 2);
     for part in &export.unbound {
         assert_eq!(part.reason.as_deref(), Some("linked STEP body unavailable"));
     }
     let notices = export.omissions();
-    assert_eq!(notices.len(), 1);
+    assert_eq!(notices.len(), 2);
+    assert!(notices[1].contains("H3") && notices[1].contains("redistribution"));
     assert!(notices[0].contains("H1") && notices[0].contains("H2") && notices[0].contains("linked STEP body unavailable"));
+}
+
+/// Model geometry is opt-in for publication, not opt-out.
+#[test]
+fn only_allowed_models_can_be_published() {
+    use super::{Redistribution, redistribution_exclusion};
+    assert_eq!(redistribution_exclusion(Redistribution::Allowed), None);
+    assert_eq!(redistribution_exclusion(Redistribution::NotAllowed), Some("redistribution_not_allowed"));
+    assert_eq!(redistribution_exclusion(Redistribution::Unknown), Some("redistribution_unknown"));
 }
 
 /// The same snapshot and options give the same bytes, from a fresh session too.
@@ -248,6 +263,7 @@ fn unavailable_pours_are_not_absent_or_intentionally_removed() {
     assert_eq!(error, AssemblyError::Copper("zone fill failed: invalid zone geometry".into()));
 }
 
+/// The blind via has a front annulus on its reached face; the buried via has no outer copper.
 #[test]
 fn outer_copper_only_opens_the_reached_face_of_a_blind_via() {
     let mut session = Session::default();

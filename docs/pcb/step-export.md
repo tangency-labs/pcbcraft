@@ -50,6 +50,13 @@ Only placed footprints participate; schematic-only parts have no position.
 
 ## What is reported
 
+Only models whose records explicitly allow redistribution can be included.
+The export lists other placements as `redistribution_not_allowed` or
+`redistribution_unknown`. Imported STEP bodies without a permission record
+fall into the latter group, even if they appear in the preview. If a selected
+model's bytes differ in size or hash from its record, the export stops without
+writing an assembly. Board-only export does not check component bytes.
+
 An unbound part never fails the export, and a model with a refused solid is
 left out whole rather than written in part. If a visible imported STEP body
 is bound but unavailable (for example, a linked file is offline), the whole
@@ -57,12 +64,12 @@ footprint is omitted and reported even if another body is readable.
 Unbound reasons follow the words of
 the [model states](../design/3d-model-records.md#model-states) where they
 apply: no model is bound, the package has no 3D body, the project does not pin
-the model record, the project does not carry the model bytes, the bytes differ
-from the record, or the STEP reader refused one of its solids.
+the model record, the project does not carry the model bytes, or the STEP
+reader refused one of its solids.
 
 - **MCP (`pcb.export_step`)** returns structured lists of `components` (each
   written part's reference and placement ID), `excluded` (parts left out by
-  `exclude_dnp`, each with `do_not_populate` or `pending_removal`, or all
+  redistribution policy or by `exclude_dnp`, each with `do_not_populate` or `pending_removal`, or all
   placements with `components_disabled` for board-only export), and
   `unbound` (each placed footprint that got no body, with `reason`), together
   with `origin_nm`, `copper_layers`, `thickness_nm`, `bytes` and `path`.

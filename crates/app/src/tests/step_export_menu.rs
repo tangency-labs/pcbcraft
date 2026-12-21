@@ -142,7 +142,10 @@ fn unbound_parts_appear_only_after_saving_and_not_after_cancelling() {
     assert!(h.state().message.is_none(), "unbound parts must not use the error slot: {:?}", h.state().message);
     assert!(h.query_by_label_contains("No 3D model was written").is_none(), "notice waits until saving completes");
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.state_mut().collect_export_completion();
+    h.state_mut().file_notice = Some("Saved project".into());
     h.run();
+    assert!(h.state().file_notice.as_deref().unwrap().contains("Saved project"));
     assert!(h.state().message.is_none(), "error slot stays clear after save: {:?}", h.state().message);
     assert!(h.state().step_export_note.is_none());
     assert!(h.query_by_label_contains(&saved_notice).is_some(), "expected `{saved_notice}` in status bar, got {:?}", h.state().file_notice);

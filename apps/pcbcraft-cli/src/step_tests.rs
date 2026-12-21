@@ -117,7 +117,7 @@ fn export_step_refusals_are_coded() {
     std::fs::create_dir(&source).unwrap();
 
     assert_eq!(code(&export(&mut cli(SessionScope::ReadOnly), json!({"path": root.join("a.step")}))), "out_of_scope");
-    let mut edit = cli(SessionScope::Edit).with_protected_folder(Some(source.clone()));
+    let mut edit = cli(SessionScope::Edit).with_protected_folder(Some(pcbcraft_storage::PreviewFolder::for_project(&source).unwrap()));
     assert_eq!(code(&export(&mut edit, json!({"path": "relative.step"}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": root.join("b.step"), "include_copper": "yes"}))), "invalid_params");
@@ -149,6 +149,7 @@ fn export_step_refuses_a_board_without_an_outline() {
     assert!(!path.exists());
 }
 
+/// Accept each export option once and reject repeated flags.
 #[test]
 fn export_step_flags_parse_once_each() {
     let options = |flags: &[&str]| step_options(&flags.iter().map(OsString::from).collect::<Vec<_>>());

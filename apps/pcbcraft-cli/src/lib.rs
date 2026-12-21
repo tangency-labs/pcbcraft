@@ -164,7 +164,8 @@ fn usage() -> String {
     )
 }
 
-/// Dispatch the CLI and report file or server errors on stderr.
+/// Dispatch the CLI and report file or server errors on stderr. `export-step` takes a project,
+/// a new output path and optional flags; invalid arguments or a refused export exit unsuccessfully.
 pub fn run(args: Vec<OsString>) -> ExitCode {
     let result = match args.as_slice() {
         [command, options @ ..] if command == "preroute-check" => {
@@ -250,7 +251,13 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             };
             let project = path.map(|path| load_project(path, scope)).transpose();
             project.and_then(|project| {
-                let output_guard = path.and_then(project_folder);
+                let output_guard = project
+                    .as_ref()
+                    .and_then(|opened| opened.saved.as_ref())
+                    .filter(|(_, baseline)| baseline.encoding() == Encoding::Json)
+                    .map(|(_, baseline)| pcbcraft_storage::PreviewFolder::for_project(baseline.path()))
+                    .transpose()
+                    .map_err(|error| format!("could not protect the opened project folder: {error}"))?;
                 serve(Box::new(CliHeadless::new(headless(scope, path, project)).with_protected_folder(output_guard)))
             })
         }
@@ -416,7 +423,7 @@ fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
 struct CliHeadless {
     inner: Headless,
     /// The opened split project folder, which `pcb.export_step` never writes into.
-    protected: Option<PathBuf>,
+    protected: Option<pcbcraft_storage::PreviewFolder>,
 }
 
 impl CliHeadless {
@@ -425,7 +432,7 @@ impl CliHeadless {
     }
 
     /// Refuse `pcb.export_step` destinations inside `folder`, the opened project's own folder.
-    fn with_protected_folder(mut self, folder: Option<PathBuf>) -> Self {
+    fn with_protected_folder(mut self, folder: Option<pcbcraft_storage::PreviewFolder>) -> Self {
         self.protected = folder;
         self
     }
@@ -488,18 +495,14 @@ impl CliHeadless {
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err(invalid(format!("{} already exists; existing files are never replaced. Choose an unused destination.", path.display())));
         }
-        if let Some(folder) = &self.protected
-            && nearest_existing_ancestor(&path).is_some_and(|ancestor| ancestor.starts_with(folder))
-        {
-            return Err(invalid(format!("{} is inside the opened project folder; choose a destination outside it.", path.display())));
-        }
+        let destination = NewOutput::bind(&path, self.protected.as_ref(), "STEP output").map_err(invalid)?;
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
         let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
         let catalog = self.inner.model_catalog();
         let export = step_export::export(&project, board, Some(&*catalog), options)
             .map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
-        write_new_file(&path, &export.step).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        destination.write(&export.step).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let mut reply = export.summary();
         reply["path"] = json!(path.display().to_string());
         Ok(reply)
@@ -1378,8 +1381,9 @@ fn step_options(options: &[OsString]) -> Option<StepOptions> {
 /// input's split project folder, as [`NewOutput`] does, and say what it holds. Models come from
 /// the project and the bundled libraries, as in a headless session.
 fn write_step(project: &Path, output: &Path, options: StepOptions) -> Result<(), String> {
-    let (opened, folder_root) =
-        pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
+    let refused = |error: String| format!("could not open {}: {error}", project.display());
+    let resolved = if project.is_dir() { std::fs::canonicalize(project).map_err(|error| refused(error.to_string()))? } else { project.to_owned() };
+    let (opened, folder_root) = pcbcraft_storage::preview_with_folder_root(&resolved).map_err(refused)?;
     let destination = NewOutput::bind(output, folder_root.as_ref(), "STEP output")?;
     let target = opened.board_target().ok_or("the project has no addressed board")?;
     let board = opened.board_view(target).ok_or("the project has no addressed board")?;
@@ -1392,21 +1396,6 @@ fn write_step(project: &Path, output: &Path, options: StepOptions) -> Result<(),
     }
     for line in export.omissions() {
         println!("{line}");
-    }
-    Ok(())
-}
-
-/// Create `path` with `bytes`; an existing file is refused and left as it is, and a file that
-/// could not be written completely is removed.
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = std::fs::File::create_new(path).map_err(|error| match error.kind() {
-        io::ErrorKind::AlreadyExists => format!("{} already exists", path.display()),
-        _ => format!("could not create {}: {error}", path.display()),
-    })?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(format!("could not write {}: {error}", path.display()));
     }
     Ok(())
 }

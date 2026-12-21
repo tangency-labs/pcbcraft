@@ -471,6 +471,14 @@ pub(super) fn same_open_file(_: &File, _: &File) -> io::Result<bool> {
 pub struct PreviewFolder(pub(super) Directory);
 
 impl PreviewFolder {
+    /// Hold an opened split project's directory for external output checks in an edit session.
+    ///
+    /// # Errors
+    /// Returns the resolution or open error instead of silently dropping protection.
+    pub fn for_project(path: &Path) -> io::Result<Self> {
+        Self::open(&std::fs::canonicalize(path)?)
+    }
+
     /// Windows uses paths for child opens, so keep every ancestor pinned during bound reads.
     pub(super) fn open(resolved: &Path) -> io::Result<Self> {
         #[cfg(windows)]
@@ -665,7 +673,7 @@ impl ExternalOutput {
         let write_result = output_checkpoint("before_write").and_then(|()| io::Write::write_all(&mut file, bytes));
         #[cfg(not(test))]
         let write_result = io::Write::write_all(&mut file, bytes);
-        if let Err(error) = write_result {
+        if let Err(error) = write_result.and_then(|()| file.sync_all()) {
             return Err(Self::left_in_place(error, file));
         }
         #[cfg(unix)]

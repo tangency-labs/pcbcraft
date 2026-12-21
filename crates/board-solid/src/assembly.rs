@@ -55,6 +55,8 @@ pub enum AssemblyError {
     UnknownFootprint(String),
     /// A binding names a model that was not supplied.
     UnknownModel { footprint: String, model: usize },
+    /// A model selected for export differs from its pinned record.
+    ModelIntegrity(String),
     /// Requested copper cannot be represented completely.
     Copper(String),
     /// The board solid or the STEP writer refused.
@@ -68,6 +70,7 @@ impl fmt::Display for AssemblyError {
             Self::NoFinishedThickness => f.write_str("declare the finished board thickness in Board Setup before exporting the assembly"),
             Self::UnknownFootprint(id) => write!(f, "a model is bound to {id}, which is not on the board"),
             Self::UnknownModel { footprint, model } => write!(f, "{footprint} is bound to model {model}, which was not supplied"),
+            Self::ModelIntegrity(reason) => write!(f, "STEP model integrity check failed: {reason}"),
             Self::Copper(reason) => write!(f, "cannot export STEP copper: {reason}"),
             Self::Geometry(e) => fmt::Display::fmt(e, f),
         }
@@ -147,8 +150,24 @@ impl BoardAssembly {
         fixed: &[AssemblyPart<'_>],
         origin_nm: [i64; 3],
     ) -> Result<Self, AssemblyError> {
+        Self::build_parts_checked(board, name, models, bindings, fixed, origin_nm, || Ok(()))
+    }
+
+    /// As [`Self::build_parts_at`], with a cancellation checkpoint after building the board.
+    ///
+    /// # Errors
+    /// Propagates assembly errors or the checkpoint error without starting the STEP writer.
+    pub fn build_parts_checked<E: From<AssemblyError>>(
+        board: BoardView<'_>,
+        name: &str,
+        models: &[AssemblyPart<'_>],
+        bindings: &BTreeMap<String, Binding>,
+        fixed: &[AssemblyPart<'_>],
+        origin_nm: [i64; 3],
+        before_write: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Self, E> {
         let thickness_nm = exportable_thickness(board)?;
-        let relative = |mut pose: Transform| -> Result<Transform, GeometryError> {
+        let relative = |mut pose: Transform| -> Result<Transform, AssemblyError> {
             for (value, origin) in pose.translation_nm.iter_mut().zip(origin_nm) {
                 *value = value
                     .checked_sub(origin)
@@ -165,13 +184,13 @@ impl BoardAssembly {
                 continue;
             };
             if binding.model >= models.len() {
-                return Err(AssemblyError::UnknownModel { footprint: footprint.id, model: binding.model });
+                return Err(AssemblyError::UnknownModel { footprint: footprint.id, model: binding.model }.into());
             }
             let transform = component_pose(footprint.position, footprint.rotation, footprint.bottom, thickness_nm, &binding.alignment);
             placed.push((footprint.id, footprint.reference.into_owned(), binding.model, relative(transform)?));
         }
         if let Some(id) = bindings.keys().find(|id| !placed.iter().any(|(footprint, ..)| footprint == *id)) {
-            return Err(AssemblyError::UnknownFootprint(id.clone()));
+            return Err(AssemblyError::UnknownFootprint(id.clone()).into());
         }
         let names = occurrence_names(placed.iter().map(|(footprint, reference, ..)| (footprint.as_str(), reference.as_str())));
         let components: Vec<_> = placed
@@ -180,7 +199,7 @@ impl BoardAssembly {
             .map(|((footprint, _, model, transform), name)| PlacedComponent { footprint, name, model, transform })
             .collect();
 
-        let solid = BoardSolid::build(board)?;
+        let solid = BoardSolid::build(board).map_err(AssemblyError::from)?;
         let board_bodies = [&solid.body];
         // Only pass bound models to the STEP writer, in caller order. Keep caller indices in
         // `components`, and remap only the STEP occurrences (whose part 0 is the board and whose
@@ -195,7 +214,8 @@ impl BoardAssembly {
         let mut occurrences = vec![Occurrence { part: 0, name: BOARD_NAME, transform: substrate }];
         occurrences.extend(fixed.iter().enumerate().map(|(i, part)| Occurrence { part: i + 1, name: part.name, transform: substrate }));
         occurrences.extend(components.iter().map(|c| Occurrence { part: part_indices[&c.model], name: &c.name, transform: c.transform }));
-        let step = write_step_assembly(name, &parts, &occurrences)?;
+        before_write()?;
+        let step = write_step_assembly(name, &parts, &occurrences).map_err(AssemblyError::from)?;
         Ok(Self { target: solid.target, thickness_nm, components, unbound, step })
     }
 }
@@ -216,19 +236,30 @@ pub fn exportable_thickness(board: BoardView<'_>) -> Result<i64, AssemblyError> 
 /// The occurrence name of each `(footprint ID, reference designator)`, in the order given: the
 /// reference designator itself. A reference that is empty, or that another given footprint
 /// also has, cannot name one part alone, so it is followed by the footprint ID in parentheses
-/// (`R? (footprint-12)`); an empty one is the footprint ID.
+/// (`R? (footprint-12)`); an empty one is the footprint ID. Reserve ordinary references
+/// first, then suffix generated labels that would collide with them or an earlier label.
 pub fn occurrence_names<'a>(footprints: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
     let footprints: Vec<_> = footprints.into_iter().collect();
     let mut uses = BTreeMap::<&str, usize>::new();
     for (_, reference) in &footprints {
         *uses.entry(reference.trim()).or_default() += 1;
     }
+    let mut taken: std::collections::BTreeSet<_> = uses.keys().map(|name| (*name).to_owned()).collect();
     footprints
         .iter()
-        .map(|(footprint, reference)| match reference.trim() {
-            "" => (*footprint).to_owned(),
-            name if uses[name] > 1 => format!("{name} ({footprint})"),
-            name => name.to_owned(),
+        .map(|(footprint, reference)| {
+            let base = match reference.trim() {
+                "" => (*footprint).to_owned(),
+                name if uses[name] > 1 => format!("{name} ({footprint})"),
+                name => return name.to_owned(),
+            };
+            let mut candidate = base.clone();
+            let mut suffix = 2;
+            while !taken.insert(candidate.clone()) {
+                candidate = format!("{base} ({suffix})");
+                suffix += 1;
+            }
+            candidate
         })
         .collect()
 }

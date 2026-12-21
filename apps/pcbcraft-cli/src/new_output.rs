@@ -46,7 +46,10 @@ impl<'a> NewOutput<'a> {
                     ErrorKind::AlreadyExists => exists(),
                     _ => format!("could not create {}: {error}", path.display()),
                 })?;
-                file.write_all(bytes).map_err(|error| format!("could not write {}: {error}", path.display()))
+                // A replacement may now occupy the name. Do not unlink it on failure.
+                file.write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|error| format!("could not write {}: {error}; a partial file may remain; inspect it before retrying", path.display()))
             }
         }
     }

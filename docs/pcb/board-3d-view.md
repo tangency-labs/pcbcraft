@@ -54,9 +54,9 @@ If a placement exceeds the remaining budget, the viewer skips that whole
 occurrence. Models assigned to a package come first, so footprint defaults are
 left out before them. Headless snapshots still show the bare board.
 
-To take the board and its parts to a mechanical CAD program, use
-[**File → Export STEP…**](step-export.md), which poses each model as this view
-does and names it by reference designator.
+On desktop, use [**File → Export STEP…**](step-export.md) to take the board and
+its parts to a mechanical CAD program. Exported models keep their pose from this
+view and use their reference designators. Browser builds cannot export STEP.
 
 On desktop, **Recent projects** includes the primary board’s embedded STEP
 models in the thumbnail. Home skips linked models so that browsing recent files

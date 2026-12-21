@@ -49,6 +49,22 @@ fn occurrences(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Resolve nameless directory inputs without changing where relative outputs are written.
+#[test]
+fn split_project_from_current_or_parent_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("source");
+    let docs = pcbcraft_engine::persistence::encode_documents(example().snapshot().unwrap()).unwrap();
+    pcbcraft_storage::save(&project, None, &docs, &mut |_| Ok(())).unwrap();
+    let child = project.join("child");
+    fs::create_dir(&child).unwrap();
+    for (cwd, input, output) in [(&project, ".", "../a.step"), (&child, "..", "../../b.step")] {
+        let result = run(cwd, &["export-step", input, output]);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        assert_eq!(occurrences(&cwd.join(output)).len(), 15);
+    }
+}
+
 /// The example exports as the board and its 14 parts named by reference; a rerun writes the
 /// same bytes; an existing output is refused and kept; the project file is never changed.
 #[test]

@@ -192,17 +192,13 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Append any pending STEP export detail to the saved notice once saving completes, and
-    /// drop it on cancellation or failure.
+    /// Show the STEP result after project polling, preserving a simultaneous save notice.
     pub(super) fn finish_step_export_notice(&mut self) {
-        if self.fabrication_exports.busy() {
-            return;
-        }
-        let Some(note) = self.step_export_note.take() else { return };
-        let saved = format!("Saved {}", board_outputs::Kind::Step.label());
-        if self.file_notice.as_deref() == Some(saved.as_str()) {
-            self.file_notice = Some(format!("{saved}. {note}"));
-        }
+        let Some(saved) = self.saved_step_notice.take() else { return };
+        self.file_notice = Some(match self.file_notice.take() {
+            Some(project) => format!("{project} · {saved}"),
+            None => saved,
+        });
     }
 }
 

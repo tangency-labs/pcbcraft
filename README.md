@@ -103,8 +103,8 @@ in the browser.
 
 **Not there yet**
 
-- Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
-  STEP export of the assembled board remain in development.
+- Full ERC and DRC coverage, the remaining copper-zone output and advanced routing
+  remain in development.
 - The Outline Gerber carries the board outline only, not slot contours.
 - Specctra DSN export skips pads with curved edges outside the basic shapes, openings or several
   copper regions.

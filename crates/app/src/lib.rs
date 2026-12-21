@@ -653,6 +653,9 @@ pub struct PcbApp {
     /// saving completes and cleared on cancellation or failure.
     #[cfg(not(target_arch = "wasm32"))]
     step_export_note: Option<String>,
+    /// A completed STEP save awaiting the next painted pass, independent of project notices.
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_step_notice: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pending_package: Option<Box<output_setup::ReplacePackage>>,
     // Only Output Setup can dispatch a folder job, so another cannot start before paint.
@@ -4653,7 +4656,21 @@ impl PcbApp {
     /// Release a finished export slot before project saves. Queue collisions for a painted pass;
     /// a logic-only tick must not open a modal.
     fn collect_export_completion(&mut self) {
-        match self.fabrication_exports.poll() {
+        let completion = self.fabrication_exports.poll();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(board_outputs::Completed { kind: board_outputs::Kind::Step, result }) = &completion {
+            let note = self.step_export_note.take();
+            if matches!(result, Ok(board_outputs::Outcome::Saved(_))) {
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                let saved = format!("Saved {}", board_outputs::Kind::Step.label());
+                self.saved_step_notice = Some(match note {
+                    Some(note) => format!("{saved}. {note}"),
+                    None => saved,
+                });
+                return;
+            }
+        }
+        match completion {
             #[cfg(not(target_arch = "wasm32"))]
             Some(board_outputs::Completed { kind: kind @ board_outputs::Kind::FabricationPackage, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
                 self.package_status = Some(Ok(format!("Saved {}", kind.label())));
