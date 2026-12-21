@@ -382,7 +382,7 @@ fn attaching_excluded_terminal_invalidates_single_pin_waiver() {
     .unwrap();
     let first = session.project().unwrap().symbols()[0].terminals()[0];
     let nc = session.project().unwrap().symbols()[1].terminals()[0];
-    apply(&mut session, DRAW_WIRE, json!({"from":nc.inspect(),"to":first.inspect(),"bends":[]})).unwrap();
+    apply(&mut session, crate::CONNECT_PINS, json!({"from":nc.inspect(),"to":first.inspect()})).unwrap();
 
     let changed = report(&session);
     let single = changed.single_pin_net().unwrap();
