@@ -49,7 +49,7 @@ pub mod part_instances;
 pub mod persistence;
 pub mod phase_timing;
 pub mod pin_functions;
-#[cfg(feature = "plugins")]
+#[cfg(feature = "plugin-host")]
 pub mod plugin_host;
 pub mod project_merge;
 pub mod query;
