@@ -692,6 +692,9 @@ fn limited_net_partly_missing_from_accepted_connectivity_is_not_measured() {
     assert_eq!(json!(job.take_report().unwrap()), report);
 }
 
+/// Via count findings on nets with many vias keep the page cursor bounded: each cursor stays
+/// within the limit and parses again, and paging one finding at a time lists every finding in
+/// the order of the full report.
 #[test]
 fn via_count_findings_with_many_vias_keep_the_cursor_bounded() {
     let s = routed_fixture();
