@@ -701,20 +701,22 @@ impl Drc {
     }
 
     /// A status-bar summary: not run, clean or the finding count, with the number of waived
-    /// findings when there are any. When collapsed, filtered, waiting, or showing a notice, any
-    /// retained current report for this board keeps its verdict, incomplete indicator, overall
-    /// total and filtered match count visible. A result that is out of date or for another board
-    /// is never shown as current.
+    /// findings when there are any. When the card is collapsed or closed, any retained current
+    /// report for this board keeps its verdict, incomplete indicator, overall total and filtered
+    /// match count visible—including while a rerun is pending or showing a notice. While expanded,
+    /// the card toolbar owns that summary so the status bar does not duplicate it. A result that
+    /// is out of date or for another board is never shown as current.
     pub(super) fn status(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> String {
         let current = self.result.as_ref().filter(|ran| ran.current(session, board));
+        let card_hidden = self.collapsed || !self.open;
         if self.waiting {
-            return match current {
+            return match current.filter(|_| card_hidden) {
                 Some(ran) => format!("DRC checking… · {}", Self::report_summary(&ran.report)),
                 None => "DRC checking…".into(),
             };
         }
         if let Some(notice) = &self.notice {
-            return match current {
+            return match current.filter(|_| card_hidden) {
                 Some(ran) => format!("DRC: {notice} · {}", Self::report_summary(&ran.report)),
                 None => format!("DRC: {notice}"),
             };
@@ -730,7 +732,14 @@ impl Drc {
                     1 => format!("DRC 1 issue{waived}"),
                     total => format!("DRC {total} issues{waived}"),
                 };
-                if self.collapsed || ran.report.filter.active() { format!("{status} · {}", Self::report_summary(&ran.report)) } else { status }
+                if card_hidden {
+                    format!("{status} · {}", Self::report_summary(&ran.report))
+                } else if ran.report.filter.active() {
+                    let overall = &ran.report.overall;
+                    format!("{status} · {} errors · {} warnings · {} matches", overall.errors, overall.warnings, ran.report.total)
+                } else {
+                    status
+                }
             }
             None => "DRC not run".into(),
         }
