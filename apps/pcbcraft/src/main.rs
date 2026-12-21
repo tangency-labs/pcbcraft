@@ -109,6 +109,9 @@ fn desktop() -> eframe::Result {
         }
     };
     let _diagnostics = pcbcraft_app::diagnostics::start(eframe::storage_dir(STORAGE_NAME), startup.stderr, startup.file);
+    // Keep the lease through eframe's final storage flush, not just App::drop.
+    let lease = pcbcraft_app::GitCacheLease::acquire();
+    let app_lease = lease.clone();
     eframe::run_native(
         STORAGE_NAME,
         native_options(),
@@ -126,6 +129,7 @@ fn desktop() -> eframe::Result {
             // Configure the heap-owned app in place: by-value builder chains retain
             // additional full-sized temporaries on Windows' 1 MiB debug startup stack.
             let mut app = Box::new(PcbApp::new(cc));
+            app.set_git_cache_lease(app_lease);
             app.set_integrated_titlebar(true);
             // A launch driven by an MCP client starts straight at the window it will control.
             app.set_launch_splash(startup.connection_file.is_none());

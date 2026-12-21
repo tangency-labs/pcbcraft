@@ -14,6 +14,10 @@ cancelling the form changes no project data.
 | Minimum annular ring | 0.1 mm | Minimum radial copper around the drill of a via or plated pad, or around a plated slot |
 | Minimum / maximum via diameter | 0.050001 / 10 mm | Supported outer-diameter bounds |
 | Minimum / maximum via drill | 0.05 / 9.999999 mm | Supported drill-diameter bounds |
+| Minimum / maximum plated pad drill | 0 / 100 mm | Plated circular pad drill bounds (0 disables minimum) |
+| Minimum / maximum plated slot width | 0 / 100 mm | Plated slot finished width bounds (0 disables minimum) |
+| Minimum / maximum non-plated drill | 0 / 100 mm | Non-plated circular hole diameter bounds (0 disables minimum) |
+| Minimum / maximum non-plated slot width | 0 / 100 mm | Non-plated mechanical slot finished width bounds (0 disables minimum) |
 | Preferred track width | 0.25 mm | Initial width for upcoming routes |
 | Preferred via diameter / drill | 0.6 / 0.3 mm | Initial dimensions for upcoming vias |
 | Hole to hole (optional) | Not checked | Minimum drill edge to drill edge distance |
@@ -138,9 +142,16 @@ from its built-in value. Board inspection includes `rules.authored` and
 board supplies the scope. DRC reports the values and sources it actually used.
 
 `pcb.set_rules` requires `board`, `expected_revision` and `rules`. The latter is
-a complete object containing the eight `LIMIT_FIELDS` and three
+a complete object containing the eight core limit fields and three
 `PREFERENCE_FIELDS` listed by command discovery, or explicit `null` to remove
-authored defaults. The optional `hole_spacing` parameter holds the drill-spacing
+authored defaults. You can edit `rules.effective.values` from project inspection
+and pass that object directly as `rules`. The optional limits (`min_plated_drill_nm`,
+`max_plated_drill_nm`, `min_plated_slot_width_nm`, `max_plated_slot_width_nm`,
+`min_non_plated_drill_nm`, `max_non_plated_drill_nm`,
+`min_non_plated_slot_width_nm`, `max_non_plated_slot_width_nm`) set per-hole-kind
+drill size ranges. Supply each limit inside `rules` or at the top level, not
+both. Omitted limits revert to built-ins. A `null` reset accepts no limits.
+The optional `hole_spacing` parameter holds the drill-spacing
 minimums `hole_to_hole_nm` and `hole_to_copper_nm`, integer nanometres from 0 to the
 board coordinate range. A given `hole_spacing` replaces both: an omitted field (or
 `{}`) leaves that rule unchecked, and explicit `null` fields are refused. Omitting the
@@ -165,8 +176,10 @@ defaults, minimums may only increase and maximums may only decrease; contradicti
 are refused. A request may enable a hole or mask minimum the board leaves unset. Such an
 override does not change the saved values or routing preferences. Without authored
 defaults, diagnostic thresholds retain the earlier coordinate-range validation,
-even when no legal routing dimensions could satisfy them. Saved defaults still
-require feasible dimensions. Direct query overrides must be an object containing
+even when no legal routing dimensions could satisfy them. Request-local drill and
+slot limits are the exception: with or without authored defaults, each minimum must
+be 0 to 100 mm, each maximum 1 nm to 100 mm, and each maximum at least its minimum,
+as for `pcb.set_rules`. Saved defaults still require feasible dimensions. Direct query overrides must be an object containing
 recognized hard-limit fields; unknown keys are refused.
 The older explicit-clearance query API follows the same resolver.
 
@@ -182,7 +195,7 @@ existing session revision. They do not claim to implement background checking.
 
 ## Storage
 
-An authored board-default record has `format: "pcbcraft-rules/1"`, an independent
+An authored board-default record normally has `format: "pcbcraft-rules/1"`, an independent
 UUID `id`, and the typed `values` object. It lives in `board.json` under board
 format 19 or later. Zone outlines require at least 20, a placement origin 21,
 assembly profile adoptions 22, and copper roles, base copper, copper thickness
@@ -195,8 +208,14 @@ headers reject it, and higher compatible formats permit omission. An explicitly
 null or invalid rule record is refused before adoption. Removing the record
 returns to the format required by the board's remaining data.
 
+A non-default plated or non-plated drill diameter or slot width limit selects
+`pcbcraft-rules/2` inside `pcbcraft-board/98` (`/99` when the board also has a blind or buried via). Only non-default bounds are written.
+Older rule records reject these keys, even when set to their default values. Resetting
+all eight bounds restores `pcbcraft-rules/1` and the board format required by the
+remaining data. Via limits alone do not change the format.
+
 The drill-spacing minimums are written as an optional `hole_spacing` object beside
-`values`, only when at least one is set, under the same `pcbcraft-rules/1` record and
+`values`, only when at least one is set, under the same rule record and
 board format; they add no format number. An empty, null or out-of-range
 `hole_spacing` is refused on load. A board whose rules leave them unset keeps its
 exact bytes. Builds older than this field refuse a record that sets them as an
@@ -225,7 +244,7 @@ the same intent. The legacy diagnostic single-document encoder refuses to discar
 rules. This slice does not change the project, board-folder or archive layout.
 
 Scoped [design rules](design-rules.md), with a stable id, a kind, a project,
-board or net-class scope, a priority and live/full enabling, are saved in the
+board, net-class or persistent-net scope, a priority and live/full enabling, are saved in the
 project beside the net classes; they do not change these defaults.
 
 The [net-class catalog and explicit-set resolver](../formats/net-classes.md) are available

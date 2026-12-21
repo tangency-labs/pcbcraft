@@ -37,7 +37,7 @@ mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
 mod board_outline_dimensions;
-mod board_pair_route;
+pub(crate) mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
