@@ -31,8 +31,8 @@ pub use updates::adoption::{
     is_footprint_revision,
 };
 pub(crate) use updates::adoption::{
-    BATCH_COMMAND as FOOTPRINT_REVISIONS_COMMAND, updates_schema as footprint_revision_updates_schema,
-    validate_updates as validate_footprint_revision_updates,
+    BATCH_COMMAND as FOOTPRINT_REVISIONS_COMMAND, UpdatesRefusal as FootprintRevisionUpdatesRefusal,
+    updates_schema as footprint_revision_updates_schema, validate_updates as validate_footprint_revision_updates,
 };
 
 /// Maximum files in a source, including its manifest.

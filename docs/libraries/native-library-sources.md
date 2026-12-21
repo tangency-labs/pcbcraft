@@ -400,8 +400,12 @@ optional `unconnected_pads` that `pcb.apply_footprint_revision` takes for that
 instance, from an unfiltered preview at the current revision. Each part instance
 may appear once. Every update is checked against the same project, with the same
 rules as the single command; if any is refused, nothing is applied and the error
-starts with `Update N (part-instance):` and keeps that update's error code. When
-all pass, the replacements are one edit, and one Undo reverts the whole batch.
+starts with `Update N (part-instance):` and keeps that update's error code. A
+malformed update, such as a `mapping` of the wrong shape, is refused the same way
+before any work starts. When all pass, the replacements are one edit, and one Undo
+reverts the whole batch. In the live editor the batch is prepared a few updates at
+a time on a worker, so a cancelled or expired request stops between updates and
+leaves the project and its Undo history unchanged.
 The desktop app has no menu command for footprint revisions, one or many; both
 commands run through MCP, the live editor or headless sessions.
 

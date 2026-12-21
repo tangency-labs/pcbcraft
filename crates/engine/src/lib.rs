@@ -1627,7 +1627,11 @@ impl ParamKind {
                 .map(|_| ())
                 .map_err(|_| "must contain valid independent source settings or null"),
             Self::PartFieldEdits => part_instances::fields::validate_edits(value),
-            Self::FootprintRevisionUpdates => library::sources::validate_footprint_revision_updates(value),
+            // `check_params` reports a refusal of one update with its own number and part instance.
+            Self::FootprintRevisionUpdates => library::sources::validate_footprint_revision_updates(value).map_err(|refusal| match refusal {
+                library::sources::FootprintRevisionUpdatesRefusal::List(message) => message,
+                library::sources::FootprintRevisionUpdatesRefusal::Update(_) => "must list valid reviewed updates",
+            }),
             Self::ReferenceText => serde_json::from_value::<Option<board::reference::Text>>(value.clone())
                 .ok()
                 .filter(|text| text.as_ref().is_none_or(|text| text.validate().is_ok()))
@@ -13734,6 +13738,14 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             board::land_pattern::generate::validate_request_value(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::AnnotationOptions) {
             annotation::options::parse(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::FootprintRevisionUpdates) {
+            // A refusal of one update already reads `Update N (part-instance): ...`; report it as
+            // it is, without the parameter name. A refusal of the whole list keeps the name.
+            match library::sources::validate_footprint_revision_updates(value) {
+                Err(library::sources::FootprintRevisionUpdatesRefusal::Update(message)) => return Err(CommandError::InvalidParams(message)),
+                Err(library::sources::FootprintRevisionUpdatesRefusal::List(message)) => Err(message.to_owned()),
+                Ok(()) => Ok(()),
+            }
         } else if matches!(param.kind, ParamKind::PartMetadata) {
             // Name the broken field rule rather than only saying the metadata is invalid.
             param.kind.validate(value).map_err(|shape| {

@@ -950,7 +950,7 @@ fn footprint_revision_batch_applies_all_or_nothing_in_one_undo_step() {
     let mut repeated = params.clone();
     repeated["updates"][1] = params["updates"][0].clone();
     let error = session.execute(APPLY_FOOTPRINT_REVISIONS, &repeated).unwrap_err();
-    assert!(error.to_string().contains("again"), "{error}");
+    assert!(error.to_string().starts_with(&format!("Update 2 ({}): this part instance is already listed", parts[0])), "{error}");
     assert_history_unchanged(&session, &before, before_history);
     let mut empty = params.clone();
     empty["updates"] = json!([]);
@@ -972,4 +972,79 @@ fn footprint_revision_batch_applies_all_or_nothing_in_one_undo_step() {
     assert_eq!(revisions(&session), [2, 2]);
     assert!(crate::is_footprint_revision(APPLY_FOOTPRINT_REVISIONS) && crate::is_footprint_revision(APPLY_FOOTPRINT_REVISION));
     assert!(session.prepare_footprint_revisions(ADD_TRACKS, &params).is_err());
+}
+
+/// Preparation yields between updates: with a budget of one update a step, a three-update batch
+/// stops after each update, and dropping the job part-way leaves the session, its revision and
+/// its Undo history unchanged. A whole run still applies the batch (review of #1824).
+#[test]
+fn footprint_revision_batch_preparation_yields_and_cancels_without_changes() {
+    use crate::APPLY_FOOTPRINT_REVISIONS;
+    let (mut session, _, target) = package_fixture(|pad| pad.center.x_nm += 200_000, false, false);
+    let mut parts = vec![target["part_instance"].as_str().unwrap().to_owned()];
+    for x in [5_000_000, 10_000_000] {
+        connect_another_part(&mut session);
+        let part = session.project().unwrap().components().last().unwrap().id();
+        edit(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":part,"x_nm":x,"y_nm":0}));
+        parts.push(part);
+    }
+    let updates: Vec<Value> = parts
+        .iter()
+        .map(|part| {
+            let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":target["board"],"part_instance":part})).unwrap();
+            json!({"part_instance":part,"acceptance":report["acceptance"],"mapping":{"1":"1","2":"2"}})
+        })
+        .collect();
+    let params = json!({"board":target["board"],"expected_revision":session.revision(),"updates":updates});
+    let before = session.snapshot().unwrap();
+    let before_history = history(&session);
+    let revision = session.revision();
+
+    let mut job = session.prepare_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, &params).unwrap();
+    assert_eq!((job.progress().completed, job.progress().total), (0, 1));
+    assert!(!job.step(1));
+    let progress = job.progress();
+    assert_eq!((progress.stage, progress.completed, progress.total), ("Applying reviewed footprint revisions", 1, 4));
+    assert!(!job.step(1));
+    assert_eq!(job.progress().completed, 2, "one update a step, so two of three are applied");
+    drop(job);
+    assert_eq!(session.revision(), revision);
+    assert_history_unchanged(&session, &before, before_history);
+
+    let mut job = session.prepare_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, &params).unwrap();
+    while !job.step(1) {}
+    session.commit_footprint_revision(job.take_result().unwrap().unwrap()).unwrap();
+    assert!(session.snapshot().unwrap().board.footprints().iter().all(|f| f.definition_revision == 2));
+}
+
+/// A malformed second update is refused before any work with its number and part instance, and
+/// without the `updates` parameter prefix; a malformed list keeps the prefix (review of #1824).
+#[test]
+fn footprint_revision_batch_names_an_invalid_second_update() {
+    use crate::APPLY_FOOTPRINT_REVISIONS;
+    let (mut session, _, target) = package_fixture(|pad| pad.center.x_nm += 200_000, false, false);
+    let first = target["part_instance"].as_str().unwrap().to_owned();
+    let before = session.snapshot().unwrap();
+    let before_history = history(&session);
+    let acceptance = "0".repeat(64);
+    for (second, expected) in [
+        (json!({"part_instance":"part-instance-9","acceptance":acceptance,"mapping":"1:1"}), "Update 2 (part-instance-9): `mapping` "),
+        (json!({"part_instance":"part-instance-9","acceptance":"not-a-digest","mapping":{"1":"1"}}), "Update 2 (part-instance-9): `acceptance` "),
+        (
+            json!({"part_instance":"part-instance-9","acceptance":acceptance,"mapping":{"1":"1"},"extra":1}),
+            "Update 2 (part-instance-9): an update takes ",
+        ),
+        (json!({"acceptance":acceptance,"mapping":{"1":"1"}}), "Update 2 (): an update needs a part_instance"),
+    ] {
+        let updates = json!([{"part_instance":first,"acceptance":acceptance,"mapping":{"1":"1","2":"2"}}, second]);
+        let params = json!({"board":target["board"],"expected_revision":session.revision(),"updates":updates});
+        let error = session.execute(APPLY_FOOTPRINT_REVISIONS, &params).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams);
+        assert!(error.to_string().starts_with(expected), "{error}");
+        assert!(!error.to_string().contains("`updates`"), "{error}");
+        assert_history_unchanged(&session, &before, before_history);
+    }
+    let params = json!({"board":target["board"],"expected_revision":session.revision(),"updates":[]});
+    let error = session.execute(APPLY_FOOTPRINT_REVISIONS, &params).unwrap_err().to_string();
+    assert!(error.starts_with("`updates` must list 1 to 1024"), "{error}");
 }

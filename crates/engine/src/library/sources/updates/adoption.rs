@@ -65,24 +65,39 @@ pub(crate) fn updates_schema() -> Value {
             "mapping":ParamKind::FootprintMapping.schema(),"unconnected_pads":ParamKind::UnconnectedPads.schema()}}})
 }
 
+/// A refusal of a batch's `updates` from [`validate_updates`]: about the whole list, which the
+/// parameter check reports under the `updates` name, or about one update, whose message
+/// already names it as `Update N (part-instance): ...` and is reported as it is.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UpdatesRefusal {
+    List(&'static str),
+    Update(String),
+}
+
 /// Check a batch's `updates` for catalog validation: 1 to [`MAX_FOOTPRINT_REVISIONS`] objects
-/// with exactly the per-instance members, each valid as the single command's parameter.
-pub(crate) fn validate_updates(value: &Value) -> Result<(), &'static str> {
-    let items =
-        value.as_array().filter(|items| (1..=MAX_FOOTPRINT_REVISIONS).contains(&items.len())).ok_or("must list 1 to 1024 reviewed updates")?;
-    for item in items {
-        let item = item.as_object().ok_or("each update must be an object")?;
+/// with exactly the per-instance members, each valid as the single command's parameter. A
+/// refusal about one update names its number and part instance (empty when that is missing).
+pub(crate) fn validate_updates(value: &Value) -> Result<(), UpdatesRefusal> {
+    let items = value
+        .as_array()
+        .filter(|items| (1..=MAX_FOOTPRINT_REVISIONS).contains(&items.len()))
+        .ok_or(UpdatesRefusal::List("must list 1 to 1024 reviewed updates"))?;
+    for (index, item) in items.iter().enumerate() {
+        let instance = item["part_instance"].as_str().unwrap_or_default();
+        let refuse = |message: &str| UpdatesRefusal::Update(format!("{}{message}", update_prefix(index, instance)));
+        let item = item.as_object().ok_or_else(|| refuse("an update must be an object"))?;
         if item.keys().any(|key| !matches!(key.as_str(), "part_instance" | "acceptance" | "mapping" | "unconnected_pads")) {
-            return Err("updates take part_instance, acceptance, mapping and unconnected_pads");
+            return Err(refuse("an update takes part_instance, acceptance, mapping and unconnected_pads"));
         }
         if !item.get("part_instance").is_some_and(Value::is_string) {
-            return Err("each update needs a part_instance");
+            return Err(refuse("an update needs a part_instance"));
         }
         for (name, kind) in [("acceptance", ParamKind::LibraryDigest), ("mapping", ParamKind::FootprintMapping)] {
-            kind.validate(item.get(name).ok_or("each update needs acceptance and mapping")?)?;
+            let value = item.get(name).ok_or_else(|| refuse("an update needs acceptance and mapping"))?;
+            kind.validate(value).map_err(|message| refuse(&format!("`{name}` {message}")))?;
         }
         if let Some(pads) = item.get("unconnected_pads") {
-            ParamKind::UnconnectedPads.validate(pads)?;
+            ParamKind::UnconnectedPads.validate(pads).map_err(|message| refuse(&format!("`unconnected_pads` {message}")))?;
         }
     }
     Ok(())
@@ -104,9 +119,32 @@ pub struct FootprintRevisionJob {
     defer_net_reconciliation: bool,
     relation_stage: crate::board::relations::RelationStage,
     params: Value,
+    /// The updates applied so far, while the candidate is built a few updates per step.
+    building: Option<Box<Building>>,
+    /// How many updates the job applies, once [`Self::start_building`] has listed them.
+    update_count: usize,
     pending: Option<(Arc<Project>, u64, DocumentsEncoder, ModelRefusals)>,
     result: Option<Result<PreparedFootprintRevision, CommandError>>,
     done: bool,
+}
+
+/// Budget units one reviewed update costs, against the encoder's record units: a step of
+/// 256 units applies 8 updates, and any step applies at least one.
+const UPDATE_UNITS: usize = 32;
+
+/// A candidate part-way through its updates. It's dropped with the job, so cancelling between
+/// steps leaves the session and its history untouched.
+struct Building {
+    /// The catalog the reviews were made against, with the project's local library drafts.
+    catalog: Arc<Catalog>,
+    /// Each update's per-instance parameters, in request order.
+    updates: Vec<Value>,
+    /// The index of the next update to apply.
+    next: usize,
+    /// The captured project with updates `..next` applied.
+    candidate: Project,
+    /// Whether an applied update changed a part instance's native selection.
+    pins_changed: bool,
 }
 
 /// A candidate that passed the complete shared transaction and persistence checks.
@@ -173,6 +211,8 @@ impl Session {
             defer_net_reconciliation: self.defer_net_reconciliation,
             relation_stage: self.relation_stage,
             params: params.clone(),
+            building: None,
+            update_count: 0,
             pending: None,
             result: None,
             done: false,
@@ -214,19 +254,20 @@ impl FootprintRevisionJob {
         &self.source
     }
 
-    /// Report completed phases, not an estimated time to completion.
+    /// Report completed phases, not an estimated time to completion: each applied update, then
+    /// the save-limit check. Before the updates are listed the total is 1.
     pub fn progress(&self) -> Progress {
-        Progress {
-            stage: if self.done {
-                "Prepared footprint revision"
-            } else if self.pending.is_some() {
-                "Checking project save limits"
-            } else {
-                "Preparing footprint revision"
-            },
-            completed: if self.done { 2 } else { usize::from(self.pending.is_some()) },
-            total: 2,
-        }
+        let total = self.update_count + 1;
+        let (stage, completed) = if self.done {
+            ("Prepared footprint revision", total)
+        } else if self.pending.is_some() {
+            ("Checking project save limits", self.update_count)
+        } else if let Some(building) = &self.building {
+            ("Applying reviewed footprint revisions", building.next)
+        } else {
+            ("Preparing footprint revision", 0)
+        };
+        Progress { stage, completed, total }
     }
 
     /// Construct the candidate once on the worker, then check the final documents in batches.
@@ -240,6 +281,7 @@ impl FootprintRevisionJob {
             Ok(Some(edit)) => self.result = Some(Ok(edit)),
             Err(error) => self.result = Some(Err(error)),
         }
+        self.building = None;
         self.pending = None;
         self.done = true;
         true
@@ -250,7 +292,8 @@ impl FootprintRevisionJob {
         self.result.take().transpose()
     }
 
-    /// Yield before the first encode batch and return a candidate only after the final batch.
+    /// Apply the updates a few per step, then encode the candidate in batches, yielding between
+    /// steps so a host can cancel. Return a candidate only after the final encode batch.
     fn advance(&mut self, budget: usize) -> Result<Option<PreparedFootprintRevision>, CommandError> {
         if let Some((_, _, encoder, _)) = &mut self.pending {
             if encoder.step(budget).map_err(CommandError::InvalidParams)?.is_none() {
@@ -268,8 +311,33 @@ impl FootprintRevisionJob {
                 model_refusals,
             }));
         }
-        let project = &self.source.snapshot;
-        let (candidate, model_refusals) = self.candidate(project, &self.params)?;
+        let project = self.source.snapshot.clone();
+        let mut building = match self.building.take() {
+            Some(building) => building,
+            None => {
+                let building = self.start_building(&project)?;
+                self.update_count = building.updates.len();
+                Box::new(building)
+            }
+        };
+        for _ in 0..(budget / UPDATE_UNITS).max(1) {
+            let Some(update) = building.updates.get(building.next) else { break };
+            match self.apply_update(&project, &building.catalog, update, &mut building.candidate) {
+                Ok(pinned) => building.pins_changed |= pinned,
+                Err(error) if self.command == APPLY_FOOTPRINT_REVISION => return Err(error),
+                Err(error) => {
+                    let instance = update["part_instance"].as_str().unwrap_or_default();
+                    return Err(in_update(error, &update_prefix(building.next, instance)));
+                }
+            }
+            building.next += 1;
+        }
+        if building.next < building.updates.len() {
+            self.building = Some(building);
+            return Ok(None);
+        }
+        let project = &project;
+        let (candidate, model_refusals) = Self::finish_candidate(project, *building)?;
         // Finalize relation references on the worker, as ordinary edits do, before the exact
         // encoder sees the candidate. No review here can accept a staged loss or remap.
         let (mut candidate, highest) = Session::prepare_change_from_snapshot(
@@ -301,7 +369,10 @@ impl FootprintRevisionJob {
             .map(|(index, update)| {
                 let instance = update["part_instance"].as_str().unwrap_or_default();
                 if !seen.insert(instance) {
-                    return Err(invalid(format!("Update {} names part instance {instance} again; list each part instance once.", index + 1)));
+                    return Err(invalid(format!(
+                        "{}this part instance is already listed; list each part instance once.",
+                        update_prefix(index, instance)
+                    )));
                 }
                 let mut update = update.clone();
                 update["board"] = params["board"].clone();
@@ -310,27 +381,23 @@ impl FootprintRevisionJob {
             .collect()
     }
 
-    /// Check every update against the captured project, then apply them all to one candidate.
-    /// The first refusal refuses the whole job; in a batch its message names the update.
-    fn candidate(&self, project: &Project, params: &Value) -> Result<(Project, ModelRefusals), CommandError> {
-        let catalog = &*project.library_updates(&self.catalog).map_err(CommandError::InvalidParams)?;
-        let updates = self.updates(params)?;
-        let mut candidate = project.clone();
-        let mut pins_changed = false;
-        for (index, update) in updates.iter().enumerate() {
-            let applied = self.apply_update(project, catalog, update, &mut candidate);
-            match applied {
-                Ok(pinned) => pins_changed |= pinned,
-                Err(error) if self.command == APPLY_FOOTPRINT_REVISION => return Err(error),
-                Err(error) => {
-                    let instance = update["part_instance"].as_str().unwrap_or_default();
-                    return Err(in_update(error, &format!("Update {} ({instance}): ", index + 1)));
-                }
-            }
-        }
-        // A revision can pin another model; embed it from the captured catalog, as edits do.
+    /// Resolve the catalog the reviews were made against and list the updates, before any is
+    /// applied. A batch that names a part instance twice is refused here.
+    fn start_building(&self, project: &Arc<Project>) -> Result<Building, CommandError> {
+        let catalog = match project.library_updates(&self.catalog).map_err(CommandError::InvalidParams)? {
+            std::borrow::Cow::Borrowed(_) => self.catalog.clone(),
+            std::borrow::Cow::Owned(catalog) => Arc::new(catalog),
+        };
+        let updates = self.updates(&self.params)?;
+        Ok(Building { catalog, updates, next: 0, candidate: (**project).clone(), pins_changed: false })
+    }
+
+    /// Embed models the applied updates newly pin, from the captured catalog as edits do, then
+    /// check the whole candidate. Returns it with the reasons any model wasn't embedded.
+    fn finish_candidate(project: &Project, building: Building) -> Result<(Project, ModelRefusals), CommandError> {
+        let Building { catalog, mut candidate, pins_changed, .. } = building;
         let model_refusals =
-            if pins_changed { crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, catalog) } else { Vec::new() };
+            if pins_changed { crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, &catalog) } else { Vec::new() };
         if let Some(baseline) = &candidate.board.baseline {
             baseline.validate_assets(&candidate).map_err(CommandError::InvalidParams)?;
         }
@@ -385,6 +452,11 @@ fn footprint_command(command: &str) -> Result<&'static str, CommandError> {
         .into_iter()
         .find(|id| *id == command)
         .ok_or_else(|| CommandError::Unknown(format!("`{command}` does not apply footprint revisions")))
+}
+
+/// The `Update N (part-instance): ` prefix of a batch refusal about update `index` (from 0).
+fn update_prefix(index: usize, instance: &str) -> String {
+    format!("Update {} ({instance}): ", index + 1)
 }
 
 /// `error` with `prefix` before its message, keeping its kind, so a batch refusal names the
