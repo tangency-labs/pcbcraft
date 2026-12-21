@@ -154,11 +154,8 @@ fn custom_marker_with_literal_comma_and_backslash_references() {
         assert_eq!(diff["changes"][0]["before"]["references"], json!(["\\J1,A"]));
         assert_eq!(diff["changes"][0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
     }
-    let legacy = concat!(
-        "References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n",
-        "\"J1,A\",Conn,,,,,1\n",
-        "\"\\J1,A\",Bracket,0402,,,Yes,1\n"
-    );
+    let legacy =
+        concat!("References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n", "\"J1,A\",Conn,,,,,1\n", "\"\\J1,A\",Bracket,0402,,,Yes,1\n");
     let side = side_of(read(legacy).unwrap()).unwrap();
     assert!(side.parts.iter().all(|part| !part.bom_only));
     assert_eq!(side.parts[1].reference, "\\J1,A");
