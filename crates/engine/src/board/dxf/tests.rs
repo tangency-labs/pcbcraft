@@ -303,8 +303,8 @@ fn zones_need_a_current_fill() {
     assert!(found.iter().map(Entity::area).fold(0., f64::max) > 3_000., "{}", found.len());
 }
 
-/// Match this fixture's disjoint boundaries by their vertices, independent of entity order
-/// and starting corner. Its only circular boundary is the isolated via.
+/// Match this fixture's disjoint boundaries independently of entity order.
+/// Its only circular boundary is the isolated via.
 fn matches_loop(entity: &Entity, edges: &[Edge]) -> bool {
     if entity.kind == "CIRCLE" {
         return edges.iter().all(|edge| {
@@ -314,11 +314,57 @@ fn matches_loop(entity: &Entity, edges: &[Edge]) -> bool {
                 && (radius_nm * 1e-6 - entity.values(40)[0]).abs() < 1e-6)
         });
     }
-    let vertices = entity.closed_vertices();
-    edges.iter().all(|edge| {
-        let (Edge::Line { start_nm } | Edge::Arc { start_nm, .. }) = edge;
-        vertices.iter().any(|[x, y, _]| (x * 1e6 - start_nm[0]).hypot(y * 1e6 + start_nm[1]) < 1.)
-    })
+    matches_polyline(&entity.closed_vertices(), edges)
+}
+
+/// Consecutive starts determine the chord, and the signed sweep fixes the arc on it.
+/// Compare in board coordinates, undoing the drawing's Y reflection and change of units.
+fn matches_polyline(vertices: &[[f64; 3]], edges: &[Edge]) -> bool {
+    let mut expected = Vec::new();
+    for &edge in edges {
+        match edge {
+            Edge::Line { start_nm } => expected.push((start_nm, 0.)),
+            Edge::Arc { start_nm, center_nm: [cx, cy], radius_nm, sweep_rad } if sweep_rad.abs() > PI + 1e-9 => {
+                // The exporter bisects arcs longer than a semicircle.
+                let half = sweep_rad / 2.;
+                let angle = (start_nm[1] - cy).atan2(start_nm[0] - cx) + half;
+                expected.push((start_nm, half));
+                expected.push(([cx + radius_nm * angle.cos(), cy + radius_nm * angle.sin()], half));
+            }
+            Edge::Arc { start_nm, sweep_rad, .. } => expected.push((start_nm, sweep_rad)),
+        }
+    }
+    vertices.len() == expected.len()
+        && (0..vertices.len()).any(|offset| {
+            expected.iter().enumerate().all(|(i, &([sx, sy], sweep))| {
+                let [x, y, bulge] = vertices[(offset + i) % vertices.len()];
+                (x * 1e6 - sx).hypot(y * 1e6 + sy) < 1. && (4. * bulge.atan() + sweep).abs() < 1e-11
+            })
+        })
+}
+
+#[test]
+fn copper_edges_match_up_to_rotation_but_not_cancelling_bulges() {
+    let mut window = [[0., 0., 0.], [4., 0., 0.], [4., 3., 0.], [0., 3., 0.]];
+    let edges = window.map(|[x, y, _]| Edge::Line { start_nm: [x * 1e6, -y * 1e6] });
+    window.rotate_left(1);
+    assert!(matches_polyline(&window, &edges));
+    let [a, b, c, d] = window;
+    assert!(!matches_polyline(&[a, c, b, d], &edges));
+    assert!(!matches_polyline(&[a, b, c, d, a], &edges));
+    window[0][2] = 0.1;
+    window[2][2] = -0.1;
+    assert!(!matches_polyline(&window, &edges));
+
+    // A 270° arc followed by its closing chord, starting the drawing at the split.
+    let arc = Edge::Arc { start_nm: [1e6, 0.], center_nm: [0., 0.], radius_nm: 1e6, sweep_rad: 1.5 * PI };
+    let edges = [arc, Edge::Line { start_nm: [0., -1e6] }];
+    let bulge = (-3. * PI / 16.).tan();
+    let mid = -std::f64::consts::FRAC_1_SQRT_2;
+    let mut split = [[mid, mid, bulge], [0., 1., 0.], [1., 0., bulge]];
+    assert!(matches_polyline(&split, &edges));
+    split[0][2] = -bulge;
+    assert!(!matches_polyline(&split, &edges));
 }
 
 #[test]
