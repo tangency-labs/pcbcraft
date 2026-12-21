@@ -134,7 +134,8 @@ never silent:
   `unsupported` as ambiguous.
 - **Track ends inside a pad or via** join the land at the track's own end,
   wherever inside the land it lies; the land's copper is ideal and shorts track
-  pieces drawn wholly inside it. The same copper connectivity, without
+  pieces drawn wholly inside it. An end just outside the land counts as inside
+  when the track's copper around it reaches the land. The same copper connectivity, without
   resistances, backs [route length](route-length.md), which counts those
   pieces as drawn track length.
 - **Pad and pin barrels are not modeled**; vias are.

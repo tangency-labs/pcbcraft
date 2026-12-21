@@ -1392,9 +1392,11 @@ fn join_pair(
 }
 
 /// The land contact of a track with an end inside a pad or via land: the land's node and
-/// every end of the track inside it with its depth. `None` when `track` is not a track,
-/// `land` is not a pad or via, or no end of the track lies inside the land. A via's node is
-/// its node on the track's layer, which marks that layer as contacted.
+/// every end of the track inside it with its depth. An end counts as inside when the
+/// track's copper around it reaches the land, that is within half the track width outside
+/// the land's boundary, where its depth is negative. `None` when `track` is not a track,
+/// `land` is not a pad or via, or no end of the track reaches the land. A via's node is its
+/// node on the track's layer, which marks that layer as contacted.
 fn land_contact(
     builder: &mut Builder,
     geometry: &BoardGeometry,
@@ -1409,15 +1411,19 @@ fn land_contact(
     }
     let Some(&layer) = item.layers.first() else { return Ok(None) };
     let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
-    let (start, end) = match (tracks.get(&id), arcs.get(&id)) {
-        (Some(track), _) => (track.start, track.end),
-        (_, Some(arc)) => (arc.start, arc.end),
+    let (start, end, width_nm) = match (tracks.get(&id), arcs.get(&id)) {
+        (Some(track), _) => (track.start, track.end, track.width_nm),
+        (_, Some(arc)) => (arc.start, arc.end, arc.width_nm),
         _ => return Err(CommandError::InvalidParams("unknown copper identity".into())),
     };
+    // An end whose round cap reaches the land counts as inside it, so a joint drawn on or
+    // just past the land's edge behaves like one just inside it rather than splitting the
+    // next track at the overlap.
+    let reach = -(width_nm as f64 / 2.);
     let inside: Vec<(Point, f64)> = (if start == end { vec![start] } else { vec![start, end] })
         .into_iter()
         .map(|point| (point, other.contour.boundary_margin_nm(point)))
-        .filter(|(_, margin)| *margin >= 0.)
+        .filter(|(_, margin)| *margin >= reach)
         .collect();
     if inside.is_empty() {
         return Ok(None);

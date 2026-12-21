@@ -83,7 +83,9 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
   reaches the land along both halves of it, so that path is `ambiguous`. A
   track that passes straight through a land, with copper arriving on both sides
   and no free end inside, reaches it at the deepest end of a track arriving
-  from outside, however the piece inside the land is split.
+  from outside, however the piece inside the land is split. A track end counts
+  as inside a land when the track's copper around it reaches the land, so a
+  joint drawn on or just past a pad's edge measures like one just inside it.
 - **Junctions.** Tracks split where another track meets them, so a T-junction
   counts each side once, and the branch is a stub.
 - **Arcs** count their swept centerline length (radius times sweep).

@@ -268,6 +268,44 @@ fn a_short_piece_ending_at_a_via_centre_counts() {
     assert_eq!(path["stub_total"], 0, "{}", path["stubs"]);
 }
 
+/// A route drawn from each pad centre with a first joint just inside, exactly on or just past
+/// the edge of the 0.6 mm square land measures the drawn copper from the pad centres in all
+/// three cases. Past the edge the next track's copper still reaches the land, so that joint
+/// counts as reaching the land like one inside it, rather than the land joining the next
+/// track at the overlap and closing a loop with the first piece.
+#[test]
+fn a_first_joint_at_the_pad_edge_measures_from_the_centre() {
+    for lead in [290_000, 300_000, 302_000] {
+        let mut session = routed_fixture();
+        let layer = copper_layers(&session)[0];
+        let (_, pads, target) = net_pads(&session);
+        let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+        let (a, b) = (center(&session, &from), center(&session, &to));
+        let low = a.y_nm - 3_000_000;
+        route(
+            &mut session,
+            layer,
+            &[
+                a,
+                Point { x_nm: a.x_nm, y_nm: a.y_nm - lead },
+                Point { x_nm: a.x_nm, y_nm: low },
+                Point { x_nm: b.x_nm, y_nm: low },
+                Point { x_nm: b.x_nm, y_nm: b.y_nm - lead },
+                b,
+            ],
+        );
+        let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+        let report = &reply["route_length"];
+        let path = &report["path"];
+        assert_eq!(path["status"], "measured", "lead {lead}, reasons: {}", path["reasons"]);
+        let length = 6_000_000 + (b.x_nm - a.x_nm);
+        assert_eq!(nm(&path["length_nm"]), length, "lead {lead}: the path runs from the pad centres");
+        assert_eq!(nm(&report["totals"]["length_nm"]), length, "lead {lead}");
+        assert_eq!(path["object_total"], 5, "lead {lead}: every drawn track is on the path");
+        assert_eq!(path["stub_total"], 0, "lead {lead}: {}", path["stubs"]);
+    }
+}
+
 /// A piece drawn inside both a pad and a via placed in that pad is one piece of the route,
 /// not two parallel ones: it counts once, from its own free end, even though the track
 /// leaving the land starts deeper inside it.
@@ -329,9 +367,11 @@ fn a_track_ending_on_a_piece_inside_a_via_is_ambiguous() {
 /// A track passing straight through a via's land, with copper arriving on both sides and no
 /// free end inside, reaches the via at the deeper of the two ends arriving from outside,
 /// whether or not the piece inside the land is split at the via's centre. The top route
-/// enters the 0.25 mm land 0.1 mm before the centre, the inner piece ends 0.05 mm past it,
-/// and a 0.95 mm stub leaves from there: the deeper entry is the inner piece's far end, so
-/// the path counts the whole 0.15 mm piece in both drawings.
+/// enters the first via's 0.5 mm land 0.3 mm before the centre, the inner piece ends
+/// 0.25 mm past it, and a 0.75 mm stub leaves from there: the deeper entry is the inner
+/// piece's far end, so the path counts the whole 0.55 mm piece in both drawings. The land is
+/// wide enough that no two of the 0.2 mm tracks' copper touches except at shared ends, so
+/// the pieces meet only where they are drawn to meet.
 #[test]
 fn a_track_through_a_via_land_measures_the_same_when_split() {
     let measured = |split: bool| {
@@ -343,16 +383,16 @@ fn a_track_through_a_via_land_measures_the_same_when_split() {
         let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
         let (a, b) = (center(&session, &from), center(&session, &to));
         let (mid_a, mid_b) = (Point { x_nm: a.x_nm, y_nm: a.y_nm - 3_000_000 }, Point { x_nm: b.x_nm, y_nm: a.y_nm - 3_000_000 });
-        for at in [mid_a, mid_b] {
+        for (at, diameter) in [(mid_a, 1_000_000), (mid_b, 500_000)] {
             session
                 .apply(
                     ADD_VIA,
-                    &json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+                    &json!({"board":board,"at":at,"via_diameter_nm":diameter,"via_drill_nm":300_000,"expected_revision":session.revision()}),
                 )
                 .unwrap();
         }
-        let enter = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm + 100_000 };
-        let leave = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm - 50_000 };
+        let enter = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm + 300_000 };
+        let leave = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm - 250_000 };
         let stub_end = Point { x_nm: mid_a.x_nm, y_nm: mid_a.y_nm - 1_000_000 };
         let top: Vec<Point> = if split { vec![a, enter, mid_a, leave, stub_end] } else { vec![a, enter, leave, stub_end] };
         route(&mut session, layers[0], &top);
@@ -362,8 +402,8 @@ fn a_track_through_a_via_land_measures_the_same_when_split() {
         let path = reply["route_length"]["path"].clone();
         assert_eq!(path["status"], "measured", "split {split}, reasons: {}", path["reasons"]);
         assert_eq!(path["stub_total"], 1, "split {split}: {}", path["stubs"]);
-        assert_eq!(nm(&path["stubs"][0]["length_nm"]), 950_000, "split {split}");
-        (nm(&path["length_nm"]), 6_050_000 + (b.x_nm - a.x_nm))
+        assert_eq!(nm(&path["stubs"][0]["length_nm"]), 750_000, "split {split}");
+        (nm(&path["length_nm"]), 6_250_000 + (b.x_nm - a.x_nm))
     };
     let (whole, expected) = measured(false);
     let (split, _) = measured(true);
