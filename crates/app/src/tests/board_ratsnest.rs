@@ -715,7 +715,10 @@ fn force_vectors_suppress_moving_footprints_in_group_move_and_keep_stationary() 
     click_canvas_at(&mut h, p2);
     assert_eq!(h.state().message, None, "driving dimension should succeed");
     h.key_press(Key::Escape);
+    // Hide the dimension overlay so its 1.5 px lines are not mistaken for force-vector shafts.
+    h.state_mut().views.active.board.set_dimensions_visible(false);
     h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
 
     let rev = h.state().session.revision();
     let d0 = Point { x_nm: 0, y_nm: -4_000_000 };
