@@ -331,10 +331,13 @@ fn net_population_findings_can_be_waived_including_strict_passive_only() {
 #[test]
 fn attaching_excluded_terminal_invalidates_single_pin_waiver() {
     let mut session = stub();
+    let pin_at = session.project().unwrap().symbols()[0].pins()[0];
+    apply(&mut session, crate::net_labels::ADD, json!({"name":"STUB","style":"local","x_nm":pin_at.x_nm,"y_nm":pin_at.y_nm})).unwrap();
     let before = report(&session);
     let before_finding = &before.single_pin_net().unwrap().findings[0];
     let single_key = before_finding.key.clone();
     let before_names = before_finding.net_names.clone();
+    assert!(single_key.starts_with("single_pin_net/net/"), "{single_key}");
     waive(&mut session, &single_key, "Test point stub").unwrap();
     let waived = report(&session);
     assert_eq!((waived.single_pin_net().unwrap().total_findings, waived.waived.len()), (0, 1));
