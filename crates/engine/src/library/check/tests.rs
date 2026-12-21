@@ -3720,15 +3720,7 @@ fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
         },
     };
     let rect_courtyard = |width_nm, height_nm, rotation| Primitive::Outline {
-        graphic: GraphicRect {
-            height_min_nm: None,
-            height_max_nm: None,
-            purpose: GraphicPurpose::Courtyard,
-            center,
-            width_nm,
-            height_nm,
-            rotation,
-        },
+        graphic: GraphicRect { height_min_nm: None, height_max_nm: None, purpose: GraphicPurpose::Courtyard, center, width_nm, height_nm, rotation },
     };
     let poly_courtyard = |right| Primitive::Artwork {
         artwork: Artwork {
