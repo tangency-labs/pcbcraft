@@ -231,7 +231,7 @@ struct PlatedDrills {
 impl PlatedDrills {
     /// Collect only authored round plated openings, excluding unplated mounting holes.
     fn collect(board: BoardView<'_>, visibility: Visibility) -> Self {
-        let vias = board.vias().iter().filter(|via| visibility.vias && via.span.is_none()).map(|via| (board1_xy(via.at), via.drill_nm));
+        let vias = board.vias().iter().filter(|_| visibility.vias).map(|via| (board1_xy(via.at), via.drill_nm));
         let pads = board
             .footprints()
             .filter(|_| visibility.through_hole)

@@ -49,8 +49,16 @@ pub(super) struct Face {
     layer: Option<uuid::Uuid>,
 }
 
-/// Resolve selected copper faces through the same physical order for every copper primitive.
-pub(super) fn visible_faces(stack: &[&Layer], thickness_nm: i64, offset_mm: f64, visible_layers: u128) -> BTreeMap<uuid::Uuid, Face> {
+/// Resolve selected copper faces through the same physical order for every copper primitive. Inner
+/// layers lie at the depths that via holes and the exported board use.
+pub(super) fn visible_faces(
+    board: BoardView<'_>,
+    stack: &[&Layer],
+    thickness_nm: i64,
+    offset_mm: f64,
+    visible_layers: u128,
+) -> BTreeMap<uuid::Uuid, Face> {
+    let depths = pcbcraft_board_solid::copper_depths_nm(board, thickness_nm);
     let front = Face { side: Side::Front, z: offset_mm, layer: None };
     let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm, layer: None };
     stack
@@ -64,8 +72,8 @@ pub(super) fn visible_faces(stack: &[&Layer], thickness_nm: i64, offset_mm: f64,
                 Some(Side::Front) => front,
                 Some(Side::Back) => back,
                 None => {
-                    let fraction = index as f64 / (stack.len() - 1) as f64;
-                    Face { side: Side::Front, z: -thickness_nm as f64 * MM_PER_NM * fraction, layer: None }
+                    let depth = depths.iter().find(|(id, _)| *id == layer.id).map_or(0, |(_, nm)| *nm);
+                    Face { side: Side::Front, z: -depth as f64 * MM_PER_NM, layer: None }
                 }
             };
             Some((layer.id, Face { layer: Some(layer.id), ..face }))
@@ -86,7 +94,7 @@ pub(super) fn visit(
     let front = Face { side: Side::Front, z: offset_mm, layer: None };
     let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm, layer: None };
     let stack = layers(board);
-    let faces = visible_faces(&stack, thickness_nm, offset_mm, visible_layers);
+    let faces = visible_faces(board, &stack, thickness_nm, offset_mm, visible_layers);
     if !stack.is_empty() && faces.is_empty() {
         return Ok(());
     }
