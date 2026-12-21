@@ -386,10 +386,12 @@ fn curved_outline_past_the_point_budget_leaves_fill_unavailable() {
     assert_fill_unavailable(&mut s, "needs more than 4096 points");
 }
 
-/// Overlapping straight outlines that union into one board keep pouring and exporting when a
-/// separate curved cut-out is added, while outer edges and the curved cut-out stay enforced.
+/// Overlapping straight outlines that union into one board keep pouring cleanly when a separate
+/// curved cut-out is added, while outer edges and the curved cut-out stay enforced. Gerber pour
+/// export refuses the crossing profile loops so Manufacturing never receives an uncheckable
+/// curved-pour package.
 #[test]
-fn overlapping_straight_outlines_with_curved_cutout_pour_and_export() {
+fn overlapping_straight_outlines_with_curved_cutout_pour_and_refuse_crossing_export() {
     let mut s = fixture(Connection::Solid, 0);
     let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     let first_outline = view(&s).drawings().into_iter().find(|drawing| drawing.closed).unwrap().id;
@@ -434,11 +436,17 @@ fn overlapping_straight_outlines_with_curved_cutout_pour_and_export() {
         problems.iter().all(|p| !matches!(p.kind, ProblemKind::BoardEdge | ProblemKind::Unavailable)),
         "unexpected board-edge or unavailable problems: {problems:?}"
     );
-    assert!(v.fabrication().is_ok(), "Gerber export must accept clearance-compliant fill across the internal union edge");
+    let report = v.check_design(v.effective_rules().values);
+    assert!(
+        report.violations.iter().any(|violation| violation.kind == super::super::drc::Kind::AmbiguousOutline),
+        "DRC still reports ambiguous_outline for meeting closed outlines"
+    );
+    let error = v.fabrication().err().expect("Gerber export must refuse crossing profile loops on a poured curved board");
+    assert!(error.contains("meet or cross") && error.contains("Profile"), "{error}");
 }
 
-/// Overlapping curved outlines also validate against their resolved union boundary rather than
-/// internal arcs while keeping outer-boundary enforcement intact.
+/// Overlapping curved outlines also validate against their resolved union boundary during fill
+/// and DRC while Gerber pour export refuses the crossing profile loops cleanly.
 #[test]
 fn overlapping_curved_outlines_pour_across_internal_arc() {
     let mut s = fixture(Connection::Solid, 0);
@@ -472,6 +480,81 @@ fn overlapping_curved_outlines_pour_across_internal_arc() {
     let (geometry, _, _) = BoardGeometry::try_with_physical_islands(v).unwrap();
     let problems = diagnostics_for_fill(v, &geometry, v.effective_rules().values, &fill);
     assert!(problems.iter().all(|p| !matches!(p.kind, ProblemKind::BoardEdge | ProblemKind::Unavailable)), "{problems:?}");
+    let error = v.fabrication().err().expect("Gerber export must refuse crossing curved profile loops");
+    assert!(error.contains("meet or cross") && error.contains("Profile"), "{error}");
+}
+
+/// An open Board Outline path inside a closed board keeps the board-edge clearance in zone fill,
+/// DRC diagnostics and Gerber pour export on both curved and straight boards, while `Outline.gbr`
+/// still omits open paths.
+#[test]
+fn open_outline_path_keeps_clearance_in_fill_drc_and_export() {
+    for curved_board in [false, true] {
+        let mut s = fixture(Connection::Solid, 0);
+        if curved_board {
+            round_outline_corners(&mut s);
+        }
+        let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        // Open straight Board Outline path at x = 15 mm, y in [10, 14] mm and an open circular-arc
+        // Board Outline path centered at (15, 24) mm, radius 2 mm (y in [22, 24] mm on Y-down).
+        let open_line = [Point { x_nm: 15_000_000, y_nm: 10_000_000 }, Point { x_nm: 15_000_000, y_nm: 14_000_000 }];
+        s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":open_line,"closed":false,"expected_revision":s.revision()})).unwrap();
+        let open_arc_pts = [Point { x_nm: 13_000_000, y_nm: 24_000_000 }, Point { x_nm: 17_000_000, y_nm: 24_000_000 }];
+        let open_arc = [DrawingArc { edge: 0, center: Point { x_nm: 15_000_000, y_nm: 24_000_000 }, direction: Direction::Clockwise }];
+        s.apply(
+            ADD_DRAWING,
+            &json!({"layer":outline_layer,"points":open_arc_pts,"closed":false,"arcs":open_arc,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+
+        let ready = s.execute(REFILL_ZONES, &json!({})).unwrap();
+        assert_eq!(ready["zone_fill"]["result"]["state"], "ready", "curved={curved_board}: {ready:#}");
+        let v = view(&s);
+        let fill = v.filled_zones().unwrap().unwrap();
+        let clearance = v.effective_rules().values.edge_clearance_nm;
+        assert!(!fill.zones[0].islands.is_empty());
+        // Valid poured copper keeps clear of both open paths and passes DRC and Gerber export.
+        for island in &fill.zones[0].islands {
+            assert!(
+                v.outline_edges().clears_open_edges(&island.region, clearance).unwrap(),
+                "curved={curved_board}: fill island must keep edge clearance from open outline paths"
+            );
+            assert_eq!(island.region.contains([15_000_000, 12_000_000]).unwrap(), Some(false));
+            assert_eq!(island.region.contains([15_000_000, 22_000_000]).unwrap(), Some(false));
+        }
+        let (geometry, _, _) = BoardGeometry::try_with_physical_islands(v).unwrap();
+        let problems = diagnostics_for_fill(v, &geometry, v.effective_rules().values, &fill);
+        assert!(problems.iter().all(|p| p.kind != ProblemKind::BoardEdge), "curved={curved_board}: {problems:?}");
+        let fabrication = v.fabrication().expect("valid fill with open outline paths must export");
+        let profile = fabrication.files.iter().find(|file| file.name.ends_with("-Outline.gbr")).unwrap();
+        assert_eq!(
+            profile.content.lines().filter(|line| line.ends_with("D02*")).count(),
+            1,
+            "curved={curved_board}: Outline.gbr must plot only the closed board contour"
+        );
+
+        // Tampering an island to cross or sit 1 nm inside the open-path clearance (straight or arc)
+        // must fail DRC diagnostics on both curved and straight boards, while exact clearance passes.
+        let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+        for (region, violates) in [
+            (rect(14_000_000, 11_000_000, 16_000_000, 13_000_000), true),
+            (rect(15_000_000 + clearance - 1, 11_000_000, 17_000_000, 13_000_000), true),
+            (rect(15_000_000 + clearance, 11_000_000, 17_000_000, 13_000_000), false),
+            (rect(14_500_000, 20_000_000, 15_500_000, 22_000_000 - clearance + 1), true),
+            (rect(14_500_000, 20_000_000, 15_500_000, 22_000_000 - clearance), false),
+        ] {
+            let mut tampered = (*fill).clone();
+            tampered.zones.truncate(1);
+            tampered.zones[0].islands.truncate(1);
+            tampered.zones[0].islands[0].region = region;
+            let findings = diagnostics_for_fill(v, &geometry, v.effective_rules().values, &tampered);
+            assert_eq!(
+                findings.iter().any(|p| p.kind == ProblemKind::BoardEdge),
+                violates,
+                "curved={curved_board}, violates={violates}: {findings:?}"
+            );
+        }
+    }
 }
 
 /// Even a closed curved drawing on a different layer is not a fill boundary.

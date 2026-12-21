@@ -49,6 +49,16 @@ impl Outline {
         self.polygons.iter().any(|contour| contour.curved)
     }
 
+    /// Whether the Board Outline includes any open path edges.
+    pub(in crate::board) fn has_open_edges(&self) -> bool {
+        self.edges.iter().any(|edge| !edge.closed)
+    }
+
+    /// Whether any closed Board Outline contours meet or cross.
+    pub(in crate::board) fn has_ambiguous_contours(&self) -> bool {
+        !self.ambiguous.is_empty()
+    }
+
     /// Return any footprint cut-out resolution failure recorded on the outline.
     pub(in crate::board) fn check_cutouts(&self) -> Result<(), String> {
         if let Some((_, _, error)) = &self.cutout_error {
@@ -57,35 +67,78 @@ impl Outline {
         Ok(())
     }
 
-    /// Validate each connected piece against the original outline's resolved component boundaries,
-    /// never the pour polygon. Single-contour components check their original contour edges
-    /// directly; multi-contour components whose drawings meet are unioned exactly first so internal
-    /// unioned edges do not reject clearance-compliant copper while every outer and hole boundary
-    /// of the union is still enforced. Since no physical boundary edge may cross the copper, one
-    /// on-board witness per piece also excludes copper wholly outside the board or wholly inside a
-    /// cut-out.
+    /// Build exact planar clearance exclusions around every open Board Outline edge, or
+    /// `None` when the outline has no open paths.
+    ///
+    /// # Errors
+    /// Refuses non-positive clearance, invalid open arc edges, or geometry the planar kernel
+    /// cannot construct or union.
+    pub(in crate::board) fn open_edge_exclusions(&self, clearance_nm: i64) -> Result<Option<Regions>, String> {
+        let mut exclusions = Vec::new();
+        for edge in self.edges.iter().filter(|edge| !edge.closed) {
+            if clearance_nm <= 0 {
+                return Err("Open Board Outline clearance exclusion requires a positive margin.".into());
+            }
+            let region = match edge.arc {
+                None => Regions::rounded_core(&[[edge.start.x_nm, edge.start.y_nm], [edge.end.x_nm, edge.end.y_nm]], clearance_nm as f64)
+                    .map_err(|error| error.to_string())?,
+                Some(arc) => {
+                    let geometry = crate::board::arc::geometry::ArcGeometry::from_edge(arc)?;
+                    crate::board::fill::arcs::exclusion(&geometry, clearance_nm)?
+                }
+            };
+            exclusions.push(region);
+        }
+        if exclusions.is_empty() {
+            return Ok(None);
+        }
+        Regions::union_all(&exclusions).map(Some).map_err(|error| error.to_string())
+    }
+
+    /// Validate `copper` against every open Board Outline edge using the original straight
+    /// segments and circular arcs, matching DRC's outline contract. Returns `Ok(true)` when
+    /// there are no open edges.
+    ///
+    /// # Errors
+    /// Propagates planar clearance-query failures.
+    pub(in crate::board) fn clears_open_edges(&self, copper: &Regions, clearance_nm: i64) -> Result<bool, String> {
+        use crate::board::geometry::radial_join;
+
+        let xy = |p: Point| [p.x_nm as f64, p.y_nm as f64];
+        for edge in self.edges.iter().filter(|edge| !edge.closed) {
+            let violation = match edge.arc {
+                None => segment_violates_copper(copper, xy(edge.start), xy(edge.end), clearance_nm)?,
+                Some(arc) => {
+                    if let Some(((x, y), (u, v))) = radial_join(arc)
+                        && segment_violates_copper(copper, [x, y], [u, v], clearance_nm)?
+                    {
+                        return Ok(false);
+                    }
+                    let (start, sweep, sign) = arc_angles(arc);
+                    arc_violates_copper(copper, xy(arc.center), arc_radius(arc), start, sign * sweep, clearance_nm)?
+                }
+            };
+            if violation {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Validate each connected piece against the original outline's resolved component boundaries
+    /// and open Board Outline edges, never the pour polygon. Single-contour components check their
+    /// original contour edges directly; multi-contour components whose drawings meet are unioned
+    /// exactly first so internal unioned edges do not reject clearance-compliant copper while
+    /// every outer and hole boundary of the union is still enforced. Open Board Outline edges are
+    /// checked against the same copper to match DRC's outline contract. Since no physical boundary
+    /// edge may cross the copper, one on-board witness per piece also excludes copper wholly
+    /// outside the board or wholly inside a cut-out.
     pub(in crate::board) fn clears_copper(&self, copper: &Regions, clearance_nm: i64) -> Result<bool, String> {
-        use crate::board::{arc::geometry::CONTACT_TOLERANCE_NM, geometry::radial_join};
+        use crate::board::geometry::radial_join;
 
         self.check_cutouts()?;
         let unions = self.resolved_component_unions()?;
-
         let xy = |p: Point| [p.x_nm as f64, p.y_nm as f64];
-        let required = clearance_nm as f64 - CONTACT_TOLERANCE_NM;
-        let line = |a, b| {
-            if clearance_nm == 0 {
-                copper.segment_penetrates(a, b)
-            } else {
-                copper.segment_gap_nm(a, b).map(|gap| gap.is_some_and(|distance| distance < required))
-            }
-        };
-        let arc_violates = |center, radius, start, sweep| {
-            if clearance_nm == 0 {
-                copper.arc_penetrates(center, radius, start, sweep)
-            } else {
-                copper.arc_gap_nm(center, radius, start, sweep).map(|gap| gap.is_some_and(|distance| distance < required))
-            }
-        };
 
         // Check every single-contour component against its original authored edges.
         for (contour, &component) in self.polygons.iter().zip(&self.component) {
@@ -94,18 +147,18 @@ impl Outline {
             }
             for edge in &contour.edges {
                 let violation = match *edge {
-                    ContourEdge::Line(a, b) => line(xy(a), xy(b)),
+                    ContourEdge::Line(a, b) => segment_violates_copper(copper, xy(a), xy(b), clearance_nm)?,
                     ContourEdge::Arc(arc) => {
                         if let Some(((x, y), (u, v))) = radial_join(arc)
-                            && line([x, y], [u, v]).map_err(|e| e.to_string())?
+                            && segment_violates_copper(copper, [x, y], [u, v], clearance_nm)?
                         {
                             return Ok(false);
                         }
                         let (start, sweep, sign) = arc_angles(arc);
-                        arc_violates(xy(arc.center), arc_radius(arc), start, sign * sweep)
+                        arc_violates_copper(copper, xy(arc.center), arc_radius(arc), start, sign * sweep, clearance_nm)?
                     }
                 };
-                if violation.map_err(|e| e.to_string())? {
+                if violation {
                     return Ok(false);
                 }
             }
@@ -121,19 +174,24 @@ impl Outline {
                         let violation = match edge {
                             Edge::Line { start_nm } => {
                                 let (Edge::Line { start_nm: end_nm } | Edge::Arc { start_nm: end_nm, .. }) = loop_edges[(index + 1) % count];
-                                line(start_nm, end_nm)
+                                segment_violates_copper(copper, start_nm, end_nm, clearance_nm)?
                             }
                             Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
                                 let start = (start_nm[1] - center_nm[1]).atan2(start_nm[0] - center_nm[0]);
-                                arc_violates(center_nm, radius_nm, start, sweep_rad)
+                                arc_violates_copper(copper, center_nm, radius_nm, start, sweep_rad, clearance_nm)?
                             }
                         };
-                        if violation.map_err(|e| e.to_string())? {
+                        if violation {
                             return Ok(false);
                         }
                     }
                 }
             }
+        }
+
+        // Open Board Outline paths still count as clearance edges (see `Outline` and `check_outline`).
+        if !self.clears_open_edges(copper, clearance_nm)? {
+            return Ok(false);
         }
 
         // At zero clearance even every vertex can lie on the outline (for example,
@@ -308,6 +366,36 @@ impl Outline {
             })
             .collect()
     }
+}
+
+/// Whether a straight edge penetrates `copper` (at zero clearance) or comes closer than
+/// `clearance_nm` (within [`crate::board::arc::geometry::CONTACT_TOLERANCE_NM`]).
+///
+/// # Errors
+/// Propagates planar clearance-query failures.
+fn segment_violates_copper(copper: &Regions, a: [f64; 2], b: [f64; 2], clearance_nm: i64) -> Result<bool, String> {
+    let result = if clearance_nm == 0 {
+        copper.segment_penetrates(a, b)
+    } else {
+        let required = clearance_nm as f64 - crate::board::arc::geometry::CONTACT_TOLERANCE_NM;
+        copper.segment_gap_nm(a, b).map(|gap| gap.is_some_and(|distance| distance < required))
+    };
+    result.map_err(|error| error.to_string())
+}
+
+/// Whether a circular arc penetrates `copper` (at zero clearance) or comes closer than
+/// `clearance_nm` (within [`crate::board::arc::geometry::CONTACT_TOLERANCE_NM`]).
+///
+/// # Errors
+/// Propagates planar clearance-query failures.
+fn arc_violates_copper(copper: &Regions, center: [f64; 2], radius: f64, start: f64, sweep: f64, clearance_nm: i64) -> Result<bool, String> {
+    let result = if clearance_nm == 0 {
+        copper.arc_penetrates(center, radius, start, sweep)
+    } else {
+        let required = clearance_nm as f64 - crate::board::arc::geometry::CONTACT_TOLERANCE_NM;
+        copper.arc_gap_nm(center, radius, start, sweep).map(|gap| gap.is_some_and(|distance| distance < required))
+    };
+    result.map_err(|error| error.to_string())
 }
 
 /// Build the exact planar region inside one closed contour without approximating its arcs.

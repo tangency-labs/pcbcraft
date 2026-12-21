@@ -20,7 +20,7 @@ use std::{
 };
 use uuid::Uuid;
 
-mod arcs;
+pub(in crate::board) mod arcs;
 mod batch;
 mod cache;
 pub(in crate::board) mod coverage;
@@ -336,6 +336,19 @@ pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
     Ok(board)
 }
 
+/// Resolve closed components and nested cutouts from an already-captured outline, returning the
+/// flattened board material and its maximum chord error (zero for straight outlines).
+///
+/// # Errors
+/// Refuses missing closure, unresolved footprint cut-outs, or outlines exceeding the point budget.
+fn board_from_outline(outline: &super::drc::Outline, clearance_nm: i64) -> Result<(Regions, i64), String> {
+    let material = outline.flattened_material(clearance_nm)?;
+    if material.board.is_empty() {
+        return Err("Zone fill needs a closed Board Outline.".into());
+    }
+    Ok((material.board, material.chord_error_nm))
+}
+
 /// Resolve the same closed components and nested cutouts used by DRC and fabrication, with the
 /// largest distance between the returned material's edges and the authored outline. Curved
 /// edges, including those of cut-outs, are flattened to chords within that distance of the true
@@ -343,11 +356,7 @@ pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
 /// distance also holds from the authored curves. Missing closure makes fill unavailable; zone
 /// outlines never substitute for it.
 fn board_with_error(view: BoardView<'_>) -> Result<(Regions, i64), String> {
-    let material = view.outline_edges().flattened_material(view.effective_rules().values.edge_clearance_nm)?;
-    if material.board.is_empty() {
-        return Err("Zone fill needs a closed Board Outline.".into());
-    }
-    Ok((material.board, material.chord_error_nm))
+    board_from_outline(&view.outline_edges(), view.effective_rules().values.edge_clearance_nm)
 }
 
 /// Choose a camera target on retained copper, falling back to the authored zone when
@@ -898,8 +907,10 @@ pub(in crate::board) fn compute_cancellable(
         zone_rules.insert(zone.net, rules);
     }
     let mut solids = Solids::new();
-    let (board, chord_error_nm) = board_with_error(view)?;
-    let original = (chord_error_nm != 0).then(|| view.outline_edges());
+    let outline = view.outline_edges();
+    let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
+    let (board, chord_error_nm) = board_from_outline(&outline, edge_clearance_nm)?;
+    let has_open_edges = outline.has_open_edges();
     let inset = std::sync::OnceLock::new();
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
@@ -923,8 +934,12 @@ pub(in crate::board) fn compute_cancellable(
                     .get_or_init(|| {
                         // Flattened curved edges can lie up to the chord error outside the true
                         // curve, so keep that much farther away to hold the clearance from it.
-                        let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM + chord_error_nm;
-                        keep_away(&board, -edge)
+                        let edge = edge_clearance_nm + CLEARANCE_RESERVE_NM + chord_error_nm;
+                        let inset = keep_away(&board, -edge)?;
+                        match outline.open_edge_exclusions(edge_clearance_nm + CLEARANCE_RESERVE_NM)? {
+                            Some(open) => clip(&inset, &open, Operation::Difference),
+                            None => Ok(inset),
+                        }
                     })
                     .as_ref()
                     .map_err(Clone::clone)?;
@@ -947,13 +962,20 @@ pub(in crate::board) fn compute_cancellable(
                 check_cancel(canceled)?;
                 if let Some(layers) = result? {
                     for (layer, problems, solid) in layers {
-                        if let Some(outline) = &original {
+                        if chord_error_nm != 0 || has_open_edges {
                             for island in &layer.islands {
                                 check_cancel(canceled)?;
                                 // At zero rule retain 1 nm of the numerical reserve, so rounding
                                 // the containment witness cannot move it across the boundary.
-                                if !outline.clears_copper(&island.region, view.effective_rules().values.edge_clearance_nm.max(1))? {
-                                    return Err(format!("Zone {} cannot keep its clearance from the original curved Board Outline.", zone.id));
+                                let required = edge_clearance_nm.max(1);
+                                let clear = if chord_error_nm != 0 {
+                                    outline.clears_copper(&island.region, required)?
+                                } else {
+                                    outline.clears_open_edges(&island.region, required)?
+                                };
+                                if !clear {
+                                    let target = if chord_error_nm != 0 { "original curved Board Outline" } else { "open Board Outline path" };
+                                    return Err(format!("Zone {} cannot keep its clearance from the {target}.", zone.id));
                                 }
                             }
                         }
@@ -1169,11 +1191,16 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         // the authored rule, independently of the polygon used to construct the pour.
         let authored_rules = view.effective_rules().values;
         let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
-        let may_be_curved = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| !d.arcs.is_empty());
-        let original = may_be_curved.then(|| view.outline_edges()).filter(super::drc::Outline::has_curved_contours);
-        let inset = (original.is_none() && rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
+        let needs_outline = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| !d.arcs.is_empty() || !d.closed);
+        let outline = needs_outline.then(|| view.outline_edges());
+        let curved = outline.as_ref().is_some_and(super::drc::Outline::has_curved_contours);
+        let has_open = outline.as_ref().is_some_and(super::drc::Outline::has_open_edges);
+        let inset = (!curved && rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| {
-                let (board, chord_error_nm) = board_with_error(view)?;
+                let (board, chord_error_nm) = match &outline {
+                    Some(outline) => board_from_outline(outline, authored_rules.edge_clearance_nm)?,
+                    None => board_with_error(view)?,
+                };
                 board.offset(-(rules.edge_clearance_nm + chord_error_nm)).map_err(|e| e.to_string())
             })
             .transpose()?;
@@ -1184,10 +1211,18 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         for (index, zone) in fill.zones.iter().enumerate() {
             let authored = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)).ok_or("Missing authored fill zone")?;
             for island in &zone.islands {
-                let violates_edge = match (&original, &inset) {
-                    (Some(outline), _) => !outline.clears_copper(&island.region, rules.edge_clearance_nm)?,
-                    (_, Some(inset)) => !clip(&island.region, inset, Operation::Difference)?.is_empty(),
-                    _ => false,
+                let violates_edge = if let Some(outline) = outline.as_ref().filter(|_| curved) {
+                    !outline.clears_copper(&island.region, rules.edge_clearance_nm)?
+                } else {
+                    let violates_closed = match &inset {
+                        Some(inset) => !clip(&island.region, inset, Operation::Difference)?.is_empty(),
+                        None => false,
+                    };
+                    let violates_open = match outline.as_ref().filter(|_| has_open) {
+                        Some(outline) => !outline.clears_open_edges(&island.region, rules.edge_clearance_nm)?,
+                        None => false,
+                    };
+                    violates_closed || violates_open
                 };
                 if violates_edge {
                     problems.push(Problem {

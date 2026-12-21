@@ -759,6 +759,74 @@ fn pours_export_refuses_copper_violating_a_curved_cut_out_against_the_original_a
     assert!(Pours::new(v, with_island(exact), frame, false, |_, _| "zone".into()).is_ok());
 }
 
+/// Pour export enforces open Board Outline paths on both straight and curved boards: copper
+/// crossing or 1 nm inside the edge clearance from an open path is refused, while copper at the
+/// exact clearance is accepted.
+#[test]
+fn pours_export_refuses_copper_violating_an_open_board_outline_path() {
+    use super::super::pours::Pours;
+    use pcbcraft_geometry::planar::Regions;
+
+    for curved_board in [false, true] {
+        let mut s = notched_board();
+        let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        if curved_board {
+            let center = at(19_500_000, 29_500_000);
+            let points = [at(17 * MM, 29_500_000), at(22 * MM, 29_500_000)];
+            let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
+            s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()}))
+                .unwrap();
+        }
+        // Open straight Board Outline path inside the board at x = 8 mm, y in [18, 24] mm.
+        let open = [at(8 * MM, 18 * MM), at(8 * MM, 24 * MM)];
+        add_fabrication_drawing(&mut s, LayerPurpose::Outline, &open, false);
+        add_pours(&mut s, Connection::Solid, true);
+
+        let v = view(&s);
+        let clearance = v.effective_rules().values.edge_clearance_nm;
+        let frame = v.placement_origin().map_or(crate::board::origin::Frame::BOARD_ZERO, |origin| origin.frame());
+        let base_fill = v.fill_for_check().unwrap();
+        let with_island = |region: Regions| {
+            let mut fill = (*base_fill).clone();
+            fill.zones.truncate(1);
+            fill.zones[0].islands.truncate(1);
+            fill.zones[0].islands[0].region = region;
+            crate::board::fill::CapturedZoneFill::Enabled(Some(Ok(std::sync::Arc::new(fill))))
+        };
+        let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+
+        let crossing = rect(7 * MM, 20 * MM, 9 * MM, 22 * MM);
+        assert!(Pours::new(v, with_island(crossing), frame, false, |_, _| "zone".into()).is_err(), "curved={curved_board}");
+
+        let too_close = rect(8 * MM + clearance - 1, 20 * MM, 10 * MM, 22 * MM);
+        assert!(Pours::new(v, with_island(too_close), frame, false, |_, _| "zone".into()).is_err(), "curved={curved_board}");
+
+        let exact = rect(8 * MM + clearance, 20 * MM, 10 * MM, 22 * MM);
+        assert!(Pours::new(v, with_island(exact), frame, false, |_, _| "zone".into()).is_ok(), "curved={curved_board}");
+    }
+}
+
+/// Gerber pour export refuses a curved board whose closed Board Outline drawings meet or cross,
+/// because `-Outline.gbr` plots the individual crossing loops and Manufacturing cannot reconstruct
+/// board stock from them.
+#[test]
+fn pours_export_refuses_crossing_closed_outlines_on_curved_board() {
+    let mut s = notched_board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    // Overlapping straight outline loop crossing the notched board outline.
+    let overlap = [(16, 24), (27, 24), (27, 34), (16, 34)].map(|(x, y)| at(x * MM, y * MM));
+    add_fabrication_drawing(&mut s, LayerPurpose::Outline, &overlap, true);
+    // Separate circular cut-out making the board's closed outline curved.
+    let center = at(19_500_000, 29_500_000);
+    let points = [at(18_500_000, 29_500_000), at(20_500_000, 29_500_000)];
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    add_pours(&mut s, Connection::Solid, true);
+
+    let error = view(&s).fabrication().err().expect("curved board with crossing closed outlines must refuse pour export");
+    assert!(error.contains("meet or cross") && error.contains("Profile"), "{error}");
+}
+
 /// A cut-out inside two overlapping outlines remains void under the shared outline classifier.
 #[test]
 fn a_cut_out_inside_overlapping_outlines_does_not_export_with_copper() {

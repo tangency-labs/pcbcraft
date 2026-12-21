@@ -365,10 +365,12 @@ pub(super) fn write_material(gerber: &mut Gerber, material: &Regions, function: 
 }
 
 /// Export's board-outline and cut-out guard for poured islands. Straight-only outlines retain
-/// the existing grown-void intersection; outlines with any curved closed contour check each
-/// island directly against the original lines and circular arcs instead of flattened chords.
+/// the existing grown-void intersection and also enforce open Board Outline paths; outlines with
+/// any curved closed contour check each island directly against the original lines, circular arcs
+/// and open edges instead of flattened chords, and refuse crossing/meeting closed outlines whose
+/// individual loops cannot be verified by Manufacturing.
 enum OutlineGuard {
-    Straight(Regions),
+    Straight { cut_outs: Regions, open_edges: Option<Outline>, clearance_nm: i64 },
     Curved { outline: Outline, clearance_nm: i64 },
 }
 
@@ -377,40 +379,60 @@ impl OutlineGuard {
     /// edge-clearance rule.
     ///
     /// # Errors
-    /// Propagates unresolved footprint cut-outs for curved outlines, and invalid closed-outline or
-    /// void-offset geometry for straight-only outlines.
+    /// Propagates unresolved footprint cut-outs and refuses meeting or crossing closed contours on
+    /// curved outlines (whose plotted Profile retains crossing loops that Manufacturing cannot
+    /// verify), and propagates invalid closed-outline or void-offset geometry for straight-only
+    /// outlines.
     fn new(view: BoardView<'_>) -> Result<Self, String> {
         let outline = view.outline_edges();
         let clearance_nm = view.effective_rules().values.edge_clearance_nm;
         if outline.has_curved_contours() {
             outline.check_cutouts()?;
+            if outline.has_ambiguous_contours() {
+                return Err(
+                    "Cannot export copper pours on a curved board whose closed Board Outline drawings meet or cross: \
+                     the Profile file keeps the individual loops, so Manufacturing cannot reconstruct board stock from it. \
+                     Redraw the Board Outline as non-crossing closed loops before exporting. No fabrication files were generated."
+                        .into(),
+                );
+            }
             return Ok(Self::Curved { outline, clearance_nm });
         }
         let (_, voids) = outline.closed_material()?;
-        let grown = if voids.is_empty() { voids } else { voids.offset(clearance_nm).map_err(|error| error.to_string())? };
-        Ok(Self::Straight(grown))
+        let cut_outs = if voids.is_empty() { voids } else { voids.offset(clearance_nm).map_err(|error| error.to_string())? };
+        let open_edges = outline.has_open_edges().then_some(outline);
+        Ok(Self::Straight { cut_outs, open_edges, clearance_nm })
     }
 
     /// Verify that `island` stays on the board and keeps the effective edge clearance from every
-    /// boundary edge and cut-out before export writes it to Gerber.
+    /// closed boundary edge, cut-out and open Board Outline path before export writes it to Gerber.
     ///
     /// # Errors
     /// Returns a [`PourRefusal`] located on the offending overlap or island when the island enters
-    /// a cut-out, violates the required edge clearance, or cannot be validated against the outline.
+    /// a cut-out, violates the required edge clearance from closed or open outline edges, or
+    /// cannot be validated against the outline.
     fn check(&self, island: &Regions) -> Result<(), PourRefusal> {
         let at = |region: &Regions| board_point(middle(region));
         match self {
-            Self::Straight(cut_outs) => {
-                if cut_outs.is_empty() {
-                    return Ok(());
+            Self::Straight { cut_outs, open_edges, clearance_nm } => {
+                if !cut_outs.is_empty() {
+                    let inside =
+                        island.boolean(cut_outs, Operation::Intersection).map_err(|error| PourRefusal { reason: error.to_string(), at: at(island) })?;
+                    if !inside.is_empty() {
+                        return Err(PourRefusal {
+                            reason: "Its fill reaches a board cut-out or comes closer to it than the edge clearance.".into(),
+                            at: at(&inside),
+                        });
+                    }
                 }
-                let inside =
-                    island.boolean(cut_outs, Operation::Intersection).map_err(|error| PourRefusal { reason: error.to_string(), at: at(island) })?;
-                if !inside.is_empty() {
-                    return Err(PourRefusal {
-                        reason: "Its fill reaches a board cut-out or comes closer to it than the edge clearance.".into(),
-                        at: at(&inside),
-                    });
+                if let Some(outline) = open_edges {
+                    let clear = outline.clears_open_edges(island, *clearance_nm).map_err(|reason| PourRefusal { reason, at: at(island) })?;
+                    if !clear {
+                        return Err(PourRefusal {
+                            reason: "Its fill reaches an open Board Outline path or comes closer to it than the edge clearance.".into(),
+                            at: at(island),
+                        });
+                    }
                 }
                 Ok(())
             }

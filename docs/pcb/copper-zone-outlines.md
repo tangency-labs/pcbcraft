@@ -127,10 +127,13 @@ stay within 498 nm and the board material is inset by 500 nm before applying
 that clearance, so the approximation adds no stock outside the board.
 A cut-out is a void of the board, and fill keeps the same clearance around it.
 Before a curved-board pour becomes available, each retained island is checked
-against the original lines and circular arcs, including the edges of cut-outs.
+against the original lines and circular arcs, including the edges of cut-outs
+and open Board Outline paths.
 Even at zero clearance the pour keeps 1 nm for the containment check. If the
 check fails, the fill is unavailable. DRC and fabrication export measure zone
-copper against those original edges too, not against the chords. The authored
+copper against those original edges too, not against the chords. Open Board
+Outline paths keep the same board-edge clearance in fill, DRC and Gerber pour
+export on straight and curved boards alike. The authored
 and manufacturing outlines keep their arcs. A curved outline needing more than
 4096 chord points in total makes fill unavailable with that reason rather than
 a coarser pour.
@@ -145,7 +148,10 @@ take different amounts of time to fill. **Cancel** or Escape retires the job
 and leaves zone outlines available for editing. Automatic
 refills run in the background and offer **Cancel pour** in the board status bar.
 After cancellation, use **Pour copper** to resume pouring.
-Multiple closed outlines use the board checker's existing union interpretation.
+Multiple closed outlines use the board checker's existing union interpretation
+for fill and DRC; Gerber pour export refuses a curved board whose closed Board
+Outline drawings meet or cross because the Profile file keeps the individual
+loops.
 
 Foreign and unknown copper is cleared by the larger applicable board, object
 class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are

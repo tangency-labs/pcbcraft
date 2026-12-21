@@ -254,3 +254,47 @@ fn clears_copper_unions_meeting_contours_and_still_enforces_true_boundaries() {
     let outside_curved = Regions::circle([19_900_000, 0], 400_000).unwrap();
     assert!(!curved_union.clears_copper(&outside_curved, 250_000).unwrap());
 }
+
+/// Open Board Outline edges (straight and circular-arc) are enforced by `clears_open_edges` and
+/// `clears_copper` at zero clearance (penetration) and positive clearance thresholds, and
+/// `open_edge_exclusions` reserves clearance around them while leaving distant copper clear.
+#[test]
+fn clears_copper_and_clears_open_edges_enforce_open_outline_paths() {
+    use super::super::OutlineEdge;
+
+    let mut board = outline(vec![circle(p(0, 0), 20_000_000)]);
+    let open_line = OutlineEdge { drawing: Uuid::nil(), closed: false, start: p(-5_000_000, 0), end: p(5_000_000, 0), arc: None };
+    let open_arc = ArcEdge { center: p(0, 10_000_000), start: p(-3_000_000, 10_000_000), end: p(3_000_000, 10_000_000), direction: Direction::Clockwise };
+    board.edges.push(open_line);
+    board.edges.push(OutlineEdge { drawing: Uuid::nil(), closed: false, start: open_arc.start, end: open_arc.end, arc: Some(open_arc) });
+    assert!(board.has_open_edges());
+
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    // Copper crossing the open straight path fails at both 0 nm and 250 µm.
+    let crosses_line = rect(-1_000_000, -1_000_000, 1_000_000, 1_000_000);
+    assert!(!board.clears_open_edges(&crosses_line, 0).unwrap());
+    assert!(!board.clears_copper(&crosses_line, 0).unwrap());
+    assert!(!board.clears_copper(&crosses_line, 250_000).unwrap());
+
+    // Straight open path threshold: 1 nm below fails, exact clearance passes.
+    let below_line = rect(-1_000_000, 249_999, 1_000_000, 1_249_999);
+    let at_line = rect(-1_000_000, 250_000, 1_000_000, 1_250_000);
+    assert!(!board.clears_open_edges(&below_line, 250_000).unwrap());
+    assert!(!board.clears_copper(&below_line, 250_000).unwrap());
+    assert!(board.clears_open_edges(&at_line, 250_000).unwrap());
+    assert!(board.clears_copper(&at_line, 250_000).unwrap());
+
+    // Curved open arc (top semicircle y = 10 - 3 = 7 mm at x = 0): 1 nm below fails, exact passes.
+    let below_arc = rect(-500_000, 5_750_000, 500_000, 6_750_001);
+    let at_arc = rect(-500_000, 5_750_000, 500_000, 6_750_000);
+    assert!(!board.clears_open_edges(&below_arc, 250_000).unwrap());
+    assert!(!board.clears_copper(&below_arc, 250_000).unwrap());
+    assert!(board.clears_open_edges(&at_arc, 250_000).unwrap());
+    assert!(board.clears_copper(&at_arc, 250_000).unwrap());
+
+    // Exclusion regions cover both open paths and stay clear of distant copper.
+    let exclusion = board.open_edge_exclusions(250_002).unwrap().unwrap();
+    assert_eq!(exclusion.contains([0, 0]).unwrap(), Some(true));
+    assert_eq!(exclusion.contains([0, 7_000_000]).unwrap(), Some(true));
+    assert_eq!(exclusion.contains([0, -5_000_000]).unwrap(), Some(false));
+}
