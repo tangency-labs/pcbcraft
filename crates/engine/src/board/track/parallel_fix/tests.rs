@@ -1132,10 +1132,10 @@ fn copper_edit_job_steps_parallel_fix_within_budget_and_cancels_between_steps() 
 /// stalling on third-net candidate admission (regression test for budget=1 progress).
 #[test]
 fn step_one_converges_on_three_net_fixture() {
-    let mut s = fixture_with_pairs(2, &[(55, 5), (55, 25), (55, 45)]);
+    let mut s = fixture_with_pairs(2, &[(55, 5), (55, 25), (55, 1)]);
     route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
     route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
-    route(&mut s, 45, &[(8 * MM, 14_350_000), (48 * MM, 14_350_000)]);
+    route_via_x(&mut s, 1, 9 * MM, &[(9 * MM, 14_320_000), (48 * MM, 14_320_000)]);
     set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
     assert_eq!(parallel_findings(&s).len(), 1);
 
