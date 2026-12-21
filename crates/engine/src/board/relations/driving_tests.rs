@@ -299,7 +299,8 @@ fn driving_rows_combine_with_format_75_and_79_records() {
     layers.sort();
     let net = s.project().unwrap().net_registry.records[0].id;
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
-    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layers":layers,"net":net,"points":points})).unwrap();
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layers":layers,"net":net,"points":points,"options":crate::board::zones::Options::default()}))
+        .unwrap();
     let zone = s.project().unwrap().board.zones[0].id;
     assert_eq!(board_format(&s), "pcbcraft-board/79");
     let a0 = pick(&mut s, 0, "fp.origin", None);
@@ -404,7 +405,8 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     let layer = crate::board::track::tests::copper_layers(&s)[0];
     let net = s.project().unwrap().net_registry.records[0].id;
     let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":5_000_000},{"x_nm":0,"y_nm":5_000_000}]);
-    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"net":net,"points":points})).unwrap();
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"net":net,"points":points,"options":crate::board::zones::Options::default()}))
+        .unwrap();
     let zone = s.project().unwrap().board.zones[0].id;
     let plain = s.project().unwrap().board.zones[0].options.clone();
     let limited = crate::board::zones::Options { min_unconnected_island_area_nm2: 2_000_000_000_000, remove_unconnected_islands: false, ..plain };
@@ -432,13 +434,15 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     };
     let error = as_header("pcbcraft-board/80");
     assert!(
-        error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96"),
+        error.contains(
+            "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 or 99"
+        ),
         "{error}"
     );
     for header in ["pcbcraft-board/73", "pcbcraft-board/81"] {
         let error = as_header(header);
         assert!(
-            error.contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"),
+            error.contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98 or 99"),
             "{header}: {error}"
         );
     }

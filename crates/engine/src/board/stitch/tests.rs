@@ -248,7 +248,7 @@ fn stitch_groups_coexist_with_zone_holes() {
     run(
         &mut s,
         crate::board::zones::ADD_ZONE,
-        json!({"layer": copper, "points": outer, "holes": [hole], "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
+        json!({"layer": copper, "points": outer, "holes": [hole], "options": crate::board::zones::Options::default(), "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
     )
     .unwrap();
     let with_zone_hole = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -284,7 +284,7 @@ fn add_multi_layer_zone(s: &mut Session) -> Uuid {
     run(
         s,
         crate::board::zones::ADD_ZONE,
-        json!({"layers": copper, "points": outer, "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
+        json!({"layers": copper, "points": outer, "options": crate::board::zones::Options::default(), "target": {"kind": "derived", "anchor": nets["nets"][0]["anchor"]}}),
     )
     .unwrap();
     s.project().unwrap().board.zones.iter().find(|zone| !before.contains(&zone.id)).unwrap().id
@@ -724,7 +724,7 @@ fn stitch_groups_coexist_with_curved_drawings() {
 /// the via member. Every earlier header refuses the member (including the reference-intent
 /// headers 83 and 84; the curved-drawing header 85 is checked with a drawing arc in
 /// `stitch_groups_coexist_with_curved_drawings`), format 86 refuses a board without a group,
-/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 96
+/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 98
 /// is reported as newer.
 #[test]
 fn grouped_boards_use_a_header_above_format_85() {
@@ -757,8 +757,8 @@ fn grouped_boards_use_a_header_above_format_85() {
         Err(error) if error.contains("relation witnesses on slanted edges require pcbcraft-board/87")
     ));
     assert!(matches!(
-        relabel(&grouped, "pcbcraft-board/97"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/97; this version reads formats up to pcbcraft-board/96")
+        relabel(&grouped, "pcbcraft-board/100"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/100; this version reads formats up to pcbcraft-board/99")
     ));
 }
 

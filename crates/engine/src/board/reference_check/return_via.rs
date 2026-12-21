@@ -377,19 +377,20 @@ fn no_reference_message(profile: Option<Uuid>, signal_layer: Uuid) -> String {
 }
 
 /// Enumerate centered straight-route layer changes at either end of the selected track.
-/// An endpoint with several coincident through vias is ambiguous, not a passing transition.
+/// An endpoint with several coincident vias that reach the track is ambiguous, not a passing
+/// transition. A blind or buried via only leads to the layers it reaches.
 pub(super) fn transitions<'a>(vias: &'a [Via], tracks: &[Track], track: &Track) -> Result<Vec<(&'a Via, Uuid)>, &'static str> {
     let mut result = Vec::new();
     let endpoints = if track.start == track.end { vec![track.start] } else { vec![track.start, track.end] };
     for endpoint in endpoints {
-        let mut at = vias.iter().filter(|via| via.at == endpoint);
+        let mut at = vias.iter().filter(|via| via.at == endpoint && via.reaches(track.layer));
         let Some(via) = at.next() else { continue };
         if at.next().is_some() {
-            return Err("More than one through via occupies a signal endpoint.");
+            return Err("More than one via occupies a signal endpoint.");
         }
         let other_layers: BTreeSet<_> = tracks
             .iter()
-            .filter(|other| other.layer != track.layer && (other.start == endpoint || other.end == endpoint))
+            .filter(|other| other.layer != track.layer && via.reaches(other.layer) && (other.start == endpoint || other.end == endpoint))
             .map(|other| other.layer)
             .collect();
         result.extend(other_layers.into_iter().map(|layer| (via, layer)));

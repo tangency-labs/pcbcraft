@@ -105,7 +105,7 @@ impl Budget {
     }
 
     /// Account for the report envelope even when there are no findings: the digest, stage,
-    /// counts, `blocks_publish`, `truncated`, `omitted` and one total per rule, about 560 bytes
+    /// counts, `blocks_publish`, `truncated`, `omitted` and one total per rule, about 660 bytes
     /// with every number at 20 digits.
     pub(super) fn envelope(&mut self) -> Result<(), CheckError> {
         self.charge(1024)
