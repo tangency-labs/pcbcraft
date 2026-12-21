@@ -209,3 +209,61 @@ fn registration_features_are_not_repeated_and_overlaps_are_pairwise() {
     config["panel"]["spacing_nm"] = json!(-11_000_000);
     assert!(s.export_fabrication(&json!({"configuration":config})).unwrap_err().to_string().contains("overlaps a rail"));
 }
+
+/// Blind and buried via layer-pair drill files replicate across panel copies alongside through drills.
+#[test]
+fn blind_and_buried_via_span_files_replicate_across_panel_copies() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": s.revision()})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap();
+    let layers = s.project().unwrap().board_view(board).unwrap().layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "closed": true,
+            "points": [at(0, 0), at(10, 0), at(10, 5), at(0, 5)],
+            "stroke_nm": 100_000,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let stack = crate::board::track::copper_stack(s.project().unwrap());
+    for (pt, span) in [(at(2, 1), None), (at(4, 1), Some([0, 1])), (at(6, 1), Some([1, 2]))] {
+        let mut params = json!({"at": pt, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()});
+        if let Some([start, end]) = span {
+            params["span"] = json!({"start": stack[start], "end": stack[end]});
+        }
+        s.apply(crate::ADD_VIA, &params).unwrap();
+    }
+    let config = json!({
+        "board": board.board,
+        "name": "SpanPanel",
+        "file_stem": "span-panel",
+        "units": "mm",
+        "drill": true,
+        "gerber_layers": [outline],
+        "origin": {"kind": "board_zero"},
+        "panel": {"rows": 1, "columns": 2, "spacing_nm": 1_000_000, "rotations": [0, 90]},
+    });
+    let params = json!({"configuration": config});
+    let report = s.execute(EXPORT_FABRICATION, &params).unwrap();
+    let census = &report["fabrication"]["drill_census"];
+    assert_eq!(census["matched"], json!(true), "{census}");
+    assert_eq!(census["board_plated_total"], json!(6));
+    assert_eq!(census["file_plated_total"], json!(6));
+    let outputs = s.export_fabrication(&params).unwrap();
+    for (suffix, expected) in [
+        ("-PTH.drl", [at(2, -1), at(15, -2)]),
+        ("-PTH-L1-L2.drl", [at(4, -1), at(15, -4)]),
+        ("-PTH-L2-L3.drl", [at(6, -1), at(15, -6)]),
+    ] {
+        let text = file(&outputs, suffix);
+        assert!(text.contains("Panel copy 1 origin "), "{text}");
+        assert!(text.contains("Panel copy 2 origin X16000000 Y0 nm clockwise 90 deg"), "{text}");
+        let hits: Vec<_> = text.lines().filter(|l| l.starts_with('X')).map(xnc_nm).collect();
+        assert_eq!(hits, expected, "{suffix}: {hits:?}");
+    }
+}
