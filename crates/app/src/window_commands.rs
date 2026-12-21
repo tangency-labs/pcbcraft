@@ -1552,6 +1552,27 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.set_render_opacity",
+            title: "Set 3D Render Opacity",
+            summary: "Set the opacity of one layer or geometry category in a 3D Render pane. Layer and category percentages multiply.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "filter",
+                    summary: "Geometry category instead of a layer",
+                    required: false,
+                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "components"]),
+                },
+                Param { name: "layer", summary: "Renderable layer UUID instead of a category", required: false, kind: Kind::Object },
+                Param {
+                    name: "percent",
+                    summary: "Opacity from transparent to opaque",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: 100, step: 1 },
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.set_render_visibility",
             title: "Set 3D Render Visibility Filter",
             summary: "Apply a visibility filter or the layout copper color option in the addressed 3D Render pane.",
@@ -1922,7 +1943,7 @@ mod live {
         WindowCommand {
             id: "view.highlight_net",
             title: "Highlight Net",
-            summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
+            summary: "Highlight a net across schematic, PCB and 3D views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
             params: &[
                 VIEW,
                 Param { name: "target", summary: "Wire, sheet net index, pad, routed copper, or clear", required: true, kind: Kind::NetHighlight },
@@ -2691,7 +2712,7 @@ mod live {
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
                 }
-                entry["highlighted_net"] = view.target().and_then(|target| {
+                entry["highlighted_net"] = crate::net_highlight::probe_target(view).and_then(|target| {
                     app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
                 }).unwrap_or(Value::Null);
                 Some(entry)
@@ -2929,6 +2950,8 @@ mod live {
                         "view.set_render_orientation"
                             | "view.set_render_card"
                             | "view.set_render_visibility"
+                            | "view.highlight_net"
+                            | "view.set_render_opacity"
                             | "view.set_layer"
                             | "view.zoom_to_selection"
                             | "view.select_footprints"
@@ -3033,7 +3056,11 @@ mod live {
                         self.fit_view(view);
                     }
                 }
-                ("view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility", Some((view, _)), _) => {
+                (
+                    "view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility" | "view.set_render_opacity",
+                    Some((view, _)),
+                    _,
+                ) => {
                     return self.set_render_presentation(ctx, view, id, params);
                 }
                 ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,

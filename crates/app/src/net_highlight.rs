@@ -62,12 +62,23 @@ impl Probe {
     }
 }
 
+/// Prefer the render pane’s board, reject other auxiliary panes and otherwise use the editor target.
+pub(super) fn probe_target(view: &EditorView) -> Option<DocumentTarget> {
+    if let Some(render) = &view.render {
+        render.target().map(DocumentTarget::Board)
+    } else if view.auxiliary() {
+        None
+    } else {
+        view.target()
+    }
+}
+
 impl EditorViews {
     /// Resolve a net or clear the existing probe. Only the addressed source's view state changes.
     /// A failed or stale action preserves the current probe.
     pub(super) fn set_net_probe(&mut self, id: ViewId, session: &Session, source: Option<Source>, policy: SelectionFollow) -> Result<(), String> {
-        let view = self.view(id).filter(|view| self.owner(id).is_some() && !view.auxiliary()).ok_or("The source pane is unavailable.")?;
-        let target = view.target().filter(|target| target.available(session)).ok_or("The source document is unavailable.")?;
+        let view = self.view(id).filter(|_| self.owner(id).is_some()).ok_or("The source pane is unavailable.")?;
+        let target = probe_target(view).filter(|target| target.available(session)).ok_or("The source document is unavailable.")?;
         let Some(source) = source else {
             self.clear_net_probe();
             return Ok(());
@@ -134,15 +145,15 @@ impl EditorViews {
             probe.revision == session.revision()
                 && probe.opening == session.history_root_revision()
                 && self.owner(probe.source).is_some()
-                && self.view(probe.source).is_some_and(|view| !view.auxiliary() && view.target() == Some(probe.target))
+                && self.view(probe.source).is_some_and(|view| probe_target(view) == Some(probe.target))
         })
     }
 
     /// Return a probe only for panes displaying one of its endpoints.
     pub(super) fn net_probe_for(&self, id: ViewId, session: &Session) -> Option<&Probe> {
         let probe = self.net_probe.as_ref().filter(|_| self.net_probe_current(session))?;
-        let view = self.view(id).filter(|view| !view.auxiliary())?;
-        match view.target()? {
+        let view = self.view(id)?;
+        match probe_target(view)? {
             DocumentTarget::Sheet(sheet) => {
                 let project = view.snapshot(session)?;
                 (project.sheet_target() == sheet
@@ -231,7 +242,7 @@ impl Request {
             return Ok(None);
         }
         let project = session.project().ok_or("Open a project first.")?;
-        let target = view.target().ok_or("The source document is unavailable.")?;
+        let target = probe_target(view).ok_or("The source document is unavailable.")?;
         let source = match (self, target) {
             (Self::Wire { wire }, DocumentTarget::Sheet(_)) => {
                 let sheet = view.snapshot(session).ok_or("The source sheet is unavailable.")?;

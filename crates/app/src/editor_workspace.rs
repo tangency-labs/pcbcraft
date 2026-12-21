@@ -837,13 +837,16 @@ impl EditorViews {
     /// Queue a net probe through the same directional policy and view lifetime as selection.
     pub(super) fn schedule_net_follow(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) {
         self.pending_reveal.clear();
-        if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
+        if let Some(source) = self
+            .view(id)
+            .and_then(|view| if view.render.is_some() { view.layer_color_input(session).map(|(input, _)| input) } else { view.input(session) })
+        {
             self.schedule_follow(source, session, policy, FollowEvent::Net);
         }
     }
 
-    /// Queue a single reveal for each eligible visible pane. Net probes only follow across
-    /// workspaces, while ordinary selection also follows between views of the same workspace.
+    /// Queue one reveal per eligible visible pane. Editor net probes cross workspaces.
+    /// Render probes and ordinary selections can also reach editors in the same workspace.
     fn schedule_follow(&mut self, source: ViewInput, session: &Session, policy: SelectionFollow, event: FollowEvent) {
         let net = event == FollowEvent::Net;
         let from_primary = self.in_primary_pane(source.view());
@@ -861,7 +864,9 @@ impl EditorViews {
                     // Read-only board token, not permission to edit through the auxiliary pane.
                     view.layer_color_input(session).filter(|_| event == FollowEvent::Selection).map(|(input, _)| input)
                 } else {
-                    view.input(session).filter(|_| self.view(source.view()).is_some_and(|origin| !net || origin.workspace != view.workspace))
+                    view.input(session).filter(|_| {
+                        self.view(source.view()).is_some_and(|origin| !net || origin.render.is_some() || origin.workspace != view.workspace)
+                    })
                 }
             {
                 let inspection = !net && self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
@@ -1262,7 +1267,10 @@ impl EditorViews {
                 .is_some_and(|pose| self.view(id).and_then(|v| v.render.as_ref()).is_none_or(|state| state.reveal_camera() != pose))
             || self.owner(id).is_none()
             || self.owner(pending.source.view()).is_none()
-            || !self.view(pending.source.view()).is_some_and(|view| view.accepts(pending.source, session))
+            || !self.view(pending.source.view()).is_some_and(|view| {
+                view.accepts(pending.source, session)
+                    || (pending.net && view.render.is_some() && view.layer_color_input(session).is_some_and(|(input, _)| input == pending.source))
+            })
             || pending.inspection && self.view(pending.source.view()).is_some_and(|view| view.inspection.is_empty())
             || target != Some(pending.target)
         {
