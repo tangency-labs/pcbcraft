@@ -8,6 +8,7 @@
 
 use crate::Error;
 use std::borrow::Cow;
+use std::ops::Range;
 
 #[cfg(test)]
 mod tests;
@@ -109,10 +110,26 @@ impl<'a> Node<'a> {
     }
 }
 
+/// Reads `text` as one word or list, such as the bytes [`Reader::next_item_at`] gave for an
+/// item, with the same limits as an item of a file. Fails when anything but whitespace follows.
+pub(crate) fn read_node(text: &str) -> Result<Node<'_>, Error> {
+    let mut reader = Reader { text, bom: 0, at: 0, nodes: 0 };
+    reader.skip_space();
+    let node = reader.node(0)?;
+    reader.skip_space();
+    if reader.peek().is_some() {
+        return Err(reader.error("text after the item"));
+    }
+    Ok(node)
+}
+
 /// Reads the items of one outer list, one at a time.
 #[derive(Debug)]
 pub(crate) struct Reader<'a> {
     text: &'a str,
+    /// The length of the byte-order mark left out of `text`, so places count from the start
+    /// of the text as given.
+    bom: usize,
     at: usize,
     /// How many words and lists the item being read has so far.
     nodes: usize,
@@ -122,7 +139,8 @@ impl<'a> Reader<'a> {
     /// Starts reading `text`, which must be one list, and returns the word it starts with. A
     /// leading byte-order mark is skipped. Fails when the text doesn't start with `(` and a word.
     pub(crate) fn open(text: &'a str) -> Result<(Reader<'a>, Cow<'a, str>), Error> {
-        let mut reader = Reader { text: text.strip_prefix('\u{feff}').unwrap_or(text), at: 0, nodes: 0 };
+        let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut reader = Reader { text: stripped, bom: text.len() - stripped.len(), at: 0, nodes: 0 };
         reader.skip_space();
         if reader.peek() != Some(b'(') {
             return Err(reader.error("expected `(`"));
@@ -139,6 +157,12 @@ impl<'a> Reader<'a> {
     /// unclosed list or string, nesting beyond [`MAX_DEPTH`] or an item of more than
     /// [`MAX_NODES`] parts is an error.
     pub(crate) fn next_item(&mut self) -> Result<Option<Node<'a>>, Error> {
+        Ok(self.next_item_at()?.map(|(item, _)| item))
+    }
+
+    /// [`Self::next_item`] with the bytes it was read from, counted from the start of the text
+    /// given to [`Self::open`]; [`read_node`] reads them again on their own.
+    pub(crate) fn next_item_at(&mut self) -> Result<Option<(Node<'a>, Range<usize>)>, Error> {
         self.nodes = 0;
         self.skip_space();
         if self.peek() == Some(b')') {
@@ -146,7 +170,9 @@ impl<'a> Reader<'a> {
             self.skip_space();
             return if self.peek().is_none() { Ok(None) } else { Err(self.error("text after the end of the file's list")) };
         }
-        self.node(0).map(Some)
+        let start = self.at;
+        let item = self.node(0)?;
+        Ok(Some((item, self.bom + start..self.bom + self.at)))
     }
 
     /// The byte at the current place; `None` at the end.

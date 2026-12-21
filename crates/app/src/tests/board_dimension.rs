@@ -147,7 +147,11 @@ fn automatic_review_waits_for_the_dimension_reference_offer() {
         pick(&mut h, edge);
         manufacturing::finish_canvas_export(&mut h, dir.path());
         pick(&mut h, second);
+        let refusal = h.state().message.clone().unwrap();
+        h.state_mut().package_status = Some(Ok("Saved fabrication package folder".into()));
         h.run_steps(3);
+        assert_eq!(h.state().message.as_ref(), Some(&refusal));
+        assert!(h.state().file_notice.as_deref().unwrap().contains("Saved fabrication package folder"));
         assert_eq!(h.state().views.active.id(), board);
         assert!(h.query_by_label("Add as reference").is_some());
         if action == "detached" {

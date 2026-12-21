@@ -228,6 +228,8 @@ impl Fragment {
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
         fragment.decoupling = Arc::new(project.decoupling.within(&components));
+        fragment.rating_rules = Arc::default();
+        fragment.erc_waivers = Arc::default();
         fragment.simulation_setups = Arc::default();
         fragment.review_comments = Arc::default();
         fragment.owns_comments = false;
@@ -460,7 +462,8 @@ impl Fragment {
     }
 
     /// Build a cancellable placement candidate and its new selection. Copied connectivity remains
-    /// separate from existing geometry except for explicitly retained named-net semantics.
+    /// separate from existing geometry except for explicitly retained named-net semantics;
+    /// the paste command connects touching pins afterwards.
     /// A newly copied locked part adopts its required storage metadata in the candidate.
     pub fn placed(&self, destination: &Project, at: Point, first_id: u64, options: &PasteOptions) -> Result<(Project, Selection), CommandError> {
         if !options.net_name_suffix.is_empty() {
@@ -826,6 +829,8 @@ impl Session {
 
     /// Validate and publish one complete paste against the captured revision; failed validation
     /// consumes neither IDs nor undo history. Native codecs check the whole resulting project.
+    /// Pasted pins that touch pins already on the sheet connect to them as `connect_pins` and
+    /// `join_nets` say.
     pub(crate) fn paste_schematic(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let fragment = Fragment::from_text(params["text"].as_str().unwrap_or_default())?;
@@ -836,8 +841,9 @@ impl Session {
             reuse_sheets: params["reuse_sheets"].as_bool().unwrap_or(false),
         };
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let (next, _) = fragment.placed(self.open_project()?, at, self.next_object_id()?, &options)?;
-        let next = validate_candidate(next)?;
+        let project = self.open_project()?;
+        let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
+        let next = validate_candidate(next.landed(project, crate::wire::Landing::from_params(params))?)?;
         self.change(next)?;
         Ok(())
     }
@@ -849,19 +855,24 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
-/// Matching groups also name registry nets, so the geometry check omits them too.
+/// Matching groups and design rules can also name registry nets, so omit both from the geometry check.
+/// The rules' exact saved bytes still count against the document limits; their scopes are not
+/// checked against the temporary registry. Like the writer, an expanded membership encoding that
+/// exceeds a limit with those bytes restarts with compact memberships, at most once in total.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
+    let rule_bytes = crate::persistence::design_rules_entry(&project.design_rules).map_err(invalid)?.len();
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
+    geometry.design_rules = Arc::default();
     let board = Arc::make_mut(&mut geometry.board);
     board.zones.clear();
     board.pour_keepouts.clear();
     board.matching_groups = Arc::default();
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
-    let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
+    let documents = crate::persistence::encode_documents_with_omitted_entry_bytes(Arc::new(geometry), rule_bytes).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)
 }

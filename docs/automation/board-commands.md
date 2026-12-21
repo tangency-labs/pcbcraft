@@ -377,12 +377,17 @@ project data, revision or undo history. A successful run returns `revision`,
 `status` (set to `"current"`) and `erc_report`.
 
 The `erc_report` object contains `project`, the `revision` it ran on,
-`total_findings` and a `rules` array. Each entry has a stable `rule` id,
+`total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
+are left out of the rules and the counts; the report lists them in `waived` and
+waivers that no longer apply in `stale_waivers`, both omitted when empty. Each rule has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
 The rules, in this order, are:
 
 - `no_connect`: `result.no_connect_check` matches what `schematic.check_no_connects`
-  returns under that key.
+  returns under that key, except that waived findings are left out of its lists and
+  counts and appear in `waived`. `schematic.check_no_connects` ignores waivers, so use
+  it when a decision must count every no-connect finding; use `schematic.run_erc`
+  for the result after accepted findings.
 - `bus`: `result.bus_check` lists bus and bus entry findings with `key`, `rule`,
   `severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
   any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
@@ -393,7 +398,6 @@ The rules, in this order, are:
   parent sheet-symbol placement. Findings name the label and give its sheet path and
   position. The result includes at most 256 detailed findings, with the exact
   `total_findings` and a `truncated` flag.
-
 - `undriven_input`: `result.undriven_input_check` warns once per wired or named net
   with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
   `open_emitter` or `power_out` driver. The selected function determines the
@@ -413,6 +417,13 @@ The rules, in this order, are:
   [pin-type conflict table](../schematic/erc-pin-conflict-table.md), with exact
   totals and bounded participating-endpoint lists. A conflicting driver pair can
   appear here as a cell and in `multiply_driven` as part of the net summary.
+- `voltage_rating`: `result.voltage_rating` compares part voltage ratings with the
+  declared net voltages, for the part categories that have a
+  [rating rule](../schematic/voltage-ratings.md). `findings` lists the parts over
+  their limit, `not_checked` the parts that could not be compared, each with a
+  `reason`. Unchecked parts do not count as findings or as passes. A part over its
+  limit with a pair of nets that could not be compared is in both lists (or in
+  `waived` and `not_checked`).
 
 Two runs on one revision return identical bytes.
 
@@ -425,6 +436,32 @@ ERC dialog shows the same report and allows live MCP to read it while the
 dialog is open; edits remain blocked by the dialog.
 
 ## Differential pairs
+
+`nets.propose_pairs` reads `expected_revision` (encoded as an unsigned 64-bit
+JSON integer token without a fraction or exponent) and returns `revision` and
+`pair_proposal` even with `inspect: false`. It is also available in a
+`--read-only` session and runs through the live editor's deferred worker queue
+without consuming a commit grant. The proposal has `pairs` (each with `name`,
+`positive` and `negative` net UUIDs, and the two literal suffixes in `pattern`)
+and `skipped` (each with a matched `name`, `net` UUID or `null`, typed `anchor`,
+and `reason`). Omit both suffix arguments for `_P`/`_N`, `+`/`-`, `_DP`/`_DN`;
+supply both `positive_suffix` and `negative_suffix` to replace the defaults with
+one custom pattern. Suffixes are case-sensitive literal text of 1–32 Unicode
+code points, without surrounding Unicode whitespace or control characters, and
+neither suffix can end with the other. Names without a matching suffix are not
+listed. Local labels and ports match only within their declaring sheet
+occurrence; explicitly global labels and power names use the project-wide
+namespace.
+
+Skipped reasons are `missing_partner`, `already_paired`, `partner_already_paired`,
+`needs_persistent_id`, `partner_needs_persistent_id`, `ambiguous_match` or
+`invalid_pair_name`. Competing spellings and distinct electrical partners are
+ambiguous, even when one partner is local and the other is global. Equivalent
+local, hierarchical cross-sheet, or global declarations for the same two
+electrical nets count as one match. More than 4096 matching nets returns
+`cap_exceeded` instead of an incomplete list. The query never creates a pair,
+changes history, or promotes a derived net; create any reviewed pair separately
+with `nets.create_pair` and a current revision.
 
 `nets.create_pair`, `nets.update_pair` and `nets.remove_pair` take
 `expected_revision` and a `pair` UUID. Encode the revision as an unsigned
@@ -498,7 +535,28 @@ applying reviewed choices with `part_instances.set_groups`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
-for target shapes and protected removal/rebind. `pcb.route_rules` inspects effective
+for target shapes and protected removal/rebind. Removal commands for net classes
+and [part groups](../formats/part-groups.md) accept `dry_run: true` to return references
+without editing, including with `inspect: false`; the current `expected_revision`
+is still required, and a supplied `rebind` must name a different existing destination.
+A preview without rebind succeeds. Real class/group removal with authored references
+and no rebind is an MCP tool error with readable text and
+`structuredContent.error = {code: "invalid_params", message, details: {references}}`;
+the code is unchanged from earlier builds and `details.references` is the added key.
+Net references are `net_assignment` records with `{project, scope, net}` addresses;
+group references are `part_membership` records with `part_instance` addresses.
+The preview and `details.references` list only authored net assignments and
+part memberships. Board parallel run limits also block net class removal unless
+`rebind` updates them. A `clearance_to` entry in another class that names the
+source blocks removal even with `rebind`.
+Preview success/refusal preserves the snapshot and both history stacks;
+it queries references rather than simulating final edit validation. Both live and
+headless calls use the same coded failure contract. Only the engine's typed
+refusal supplies references; diagnostic text is never parsed as error data.
+These are command-response records, not saved project formats. Live calls additionally obey the
+editor's refusal policy; loopback transport coverage does not establish OS-window
+or rendered-platform behavior.
+`pcb.route_rules` inspects effective
 sizes, clearance and conflicts at an addressed copper contact without mutation,
 including with `inspect: false`. Omitted routing sizes use that contact's class
 preferences; explicit changed copper must satisfy applicable hard dimensions.
@@ -712,7 +770,7 @@ Optional parameters:
 - `layer`: one copper layer UUID of that board. Other layers are refused.
   Tracks, arcs and zones must be on the layer (a zone on any of its layers) and
   pads must have copper on it.
-  Through vias span every layer and are always included. A footprint is
+  Vias must reach it, as a through via always does. A footprint is
   included when the box around its pads' copper on that layer meets the
   rectangle, so a region between two of its pads still lists it.
 - `kinds`: a nonempty list from `footprints`, `pads`, `tracks`, `arcs`, `vias`
@@ -883,7 +941,9 @@ append their key, such as `:anchor:center`.
 
 `pcb.set_outline_dimension` sets one dimension of a closed outline drawing
 (outer contour, cut-out, or other closed non-text drawing) by moving its
-vertices. Drawings with arc edges are refused. It keeps the vertex count and order, so edge and corner indices stay
+vertices. A drawing with arc edges, such as a board with rounded corners, takes
+only `width` and `height`: the straight edges along that axis change length,
+everything between them moves as one piece, and every radius stays. It keeps the vertex count and order, so edge and corner indices stay
 the same, and it writes ordinary vertices with no file-format change: the
 dimension itself is not stored. It takes `drawing` (UUID), `dimension`, and
 `expected_revision`, plus optional `board` (UUID) and `dry_run`:
