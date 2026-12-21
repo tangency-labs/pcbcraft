@@ -476,6 +476,7 @@ fn fractional_gap_rounds_once_and_invalid_results_are_rejected() {
 #[test]
 fn jumper_reports_validate_active_waived_stale_and_reject_invalid_fields() {
     use crate::board::update::{APPLY_UPDATE, PREVIEW_UPDATE};
+    type Mutation = (&'static str, fn(&mut Value));
 
     let mut s = super::jumper_tests::report_board();
     let board = view(&s).target.board;
@@ -502,7 +503,7 @@ fn jumper_reports_validate_active_waived_stale_and_reject_invalid_fields() {
     assert_eq!(stale_envelope["design_check"]["stale_waivers"][0]["status"], "nets_changed");
     assert_eq!(stale_envelope["design_check"]["stale_waivers"][0]["waiver"]["jumper_conflict"].as_array().unwrap().len(), 32);
 
-    let finding_cases: [(&str, fn(&mut Value)); 6] = [
+    let finding_cases: [Mutation; 6] = [
         ("rule_id", |row| {
             row.as_object_mut().unwrap().remove("rule_id").unwrap();
         }),
@@ -524,7 +525,7 @@ fn jumper_reports_validate_active_waived_stale_and_reject_invalid_fields() {
         }
     }
 
-    let stale_cases: [(&str, fn(&mut Value)); 3] = [
+    let stale_cases: [Mutation; 3] = [
         ("short_conflict", |entry| entry["waiver"]["jumper_conflict"] = json!(vec![0u8; 31])),
         ("bad_conflict_byte", |entry| entry["waiver"]["jumper_conflict"][0] = json!(256)),
         ("bad_status", |entry| entry["status"] = json!("unknown_status")),
