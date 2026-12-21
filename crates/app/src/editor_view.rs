@@ -680,6 +680,12 @@ pub(super) struct LiveMoveRatsnestCache {
     pub(super) lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]>,
 }
 
+/// Cached idle ratsnest entry keyed to view input authority and ready zone fill.
+pub(super) type RatsnestCacheEntry = (ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>);
+
+/// Inter-footprint airwires grouped by numeric footprint ID as `(its pad, other pad)` pairs.
+type IncidentAirwires = std::collections::BTreeMap<u64, Vec<(pcbcraft_engine::schematic::Point, pcbcraft_engine::schematic::Point)>>;
+
 /// Force vectors derived from one resolved ratsnest, along with the moving footprints skipped
 /// before solving. Reused unchanged while the same ratsnest stays active and every previously
 /// skipped footprint remains suppressed; when the ratsnest changes, stationary footprints whose
@@ -704,10 +710,8 @@ pub(super) struct PreviewRatsnestCache {
 
 /// Group inter-footprint airwires by footprint ID as `(its pad, other pad)` pairs so unchanged
 /// stationary footprints can reuse cached force vectors across ratsnest updates.
-fn incident_airwires(
-    ratsnest: &pcbcraft_engine::board::ratsnest::Ratsnest,
-) -> std::collections::BTreeMap<u64, Vec<(pcbcraft_engine::schematic::Point, pcbcraft_engine::schematic::Point)>> {
-    let mut by_footprint = std::collections::BTreeMap::<u64, Vec<(pcbcraft_engine::schematic::Point, pcbcraft_engine::schematic::Point)>>::new();
+fn incident_airwires(ratsnest: &pcbcraft_engine::board::ratsnest::Ratsnest) -> IncidentAirwires {
+    let mut by_footprint = IncidentAirwires::new();
     for line in &ratsnest.lines {
         let (Some(from), Some(to)) = (parse_footprint_id(&line.from.footprint), parse_footprint_id(&line.to.footprint)) else {
             continue;
@@ -953,7 +957,7 @@ pub(super) struct BoardState {
     pub(super) clipboard: crate::board_clipboard::State,
     pub(super) movement: crate::board_move::State,
     pub(super) nudge: crate::board_nudge::State,
-    pub(super) ratsnest_cache: Option<(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
+    pub(super) ratsnest_cache: Option<RatsnestCacheEntry>,
     /// Snapshot-keyed ratsnest supplied by disposable preview canvases when `source` is `None`.
     pub(super) preview_ratsnest_cache: Option<PreviewRatsnestCache>,
     /// Force vectors derived from the cached ratsnest, reused while that ratsnest is unchanged.
@@ -1269,9 +1273,7 @@ impl BoardState {
                     .collect();
                 for &id in &needed {
                     let unchanged = prev_by_id.get(&id).is_some_and(|row| {
-                        let same_meta = cur_meta
-                            .get(&id)
-                            .is_some_and(|&(position, reference)| row.position == position && row.reference.as_deref() == Some(reference));
+                        let same_meta = cur_meta.get(&id).is_some_and(|&(pos, name)| row.position == pos && row.reference.as_deref() == Some(name));
                         same_meta && prev_incident.get(&id) == cur_incident.get(&id)
                     });
                     if unchanged {

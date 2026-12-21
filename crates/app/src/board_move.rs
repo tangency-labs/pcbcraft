@@ -2,7 +2,7 @@
 use crate::{
     Dialog, PcbApp, ViewId,
     canvas_camera::pointer_release,
-    editor_view::{BoardState, ForceVectorsCache, PreviewRatsnestCache, ViewInput},
+    editor_view::{BoardState, ForceVectorsCache, PreviewRatsnestCache, RatsnestCacheEntry, ViewInput},
 };
 use egui::{Context, PointerButton, Rect, Ui};
 use pcbcraft_engine::{
@@ -124,7 +124,7 @@ fn resolve_preview_ratsnest(
     shown: &Arc<Project>,
     original: &Arc<Project>,
     view_input: Option<ViewInput>,
-    view_ratsnest: Option<&(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
+    view_ratsnest: Option<&RatsnestCacheEntry>,
     board: pcbcraft_engine::board::view::BoardView<'_>,
     #[cfg(test)] builds: &mut usize,
 ) -> PreviewRatsnestCache {
@@ -452,6 +452,11 @@ impl PcbApp {
             #[cfg(test)]
             &mut view.board.movement.ratsnest_builds,
         );
+        let preview_forces = if view.board.force_vectors_visible() {
+            draft.as_mut().and_then(|d| d.preview_forces.take()).or_else(|| view.board.force_vectors_cache.clone())
+        } else {
+            None
+        };
         let mut state = BoardState {
             target: Some(target),
             active_layer: view.board.active_layer.clone(),
@@ -460,11 +465,7 @@ impl PcbApp {
             ratsnest_nets: view.board.ratsnest_nets.clone(),
             ratsnest_classes: view.board.ratsnest_classes.clone(),
             preview_ratsnest_cache: Some(preview_ratsnest.clone()),
-            force_vectors_cache: view
-                .board
-                .force_vectors_visible()
-                .then(|| draft.as_mut().and_then(|d| d.preview_forces.take()).or_else(|| view.board.force_vectors_cache.clone()))
-                .flatten(),
+            force_vectors_cache: preview_forces,
             selection: items.footprints,
             preview_selection: true,
             ..Default::default()
