@@ -655,10 +655,7 @@ fn net_class_edge_clearance_override_is_enforced() {
 
     let drc_before = s.check_design(&json!({})).unwrap();
     let violations_before = drc_before["violations"].as_array().unwrap();
-    assert!(
-        !violations_before.iter().any(|v| v["kind"] == "edge_clearance"),
-        "expected clean initial edge clearance: {violations_before:#?}"
-    );
+    assert!(!violations_before.iter().any(|v| v["kind"] == "edge_clearance"), "expected clean initial edge clearance: {violations_before:#?}");
     assert_eq!(parallel_findings(&s).len(), 1);
 
     let err = propose(&mut s, json!({"nets": [net0.clone(), net1.clone()], "move_net": net0})).unwrap_err().to_string();
@@ -729,8 +726,5 @@ fn multi_segment_unresolvable_run_refuses_within_bounded_trials() {
     let net0 = net_target(&s, 0);
     let net1 = net_target(&s, 1);
     let err = propose(&mut s, json!({"nets": [net0.clone(), net1], "move_net": net0})).unwrap_err().to_string();
-    assert!(
-        err.contains(&format!("{MAX_VERIFY_TRIALS}-trial verification limit")),
-        "expected bounded verification trial-limit refusal, got: {err}"
-    );
+    assert!(err.contains(&format!("{MAX_VERIFY_TRIALS}-trial verification limit")), "expected bounded verification trial-limit refusal, got: {err}");
 }

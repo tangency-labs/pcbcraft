@@ -931,15 +931,9 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value, canceled
                                 )));
                                 break;
                             };
-                            if let Err(error) = check_candidate_space(
-                                view,
-                                &query,
-                                run,
-                                side.mover_net,
-                                side.other_net,
-                                target.layers == ParallelLayers::Same,
-                                &jog,
-                            ) {
+                            if let Err(error) =
+                                check_candidate_space(view, &query, run, side.mover_net, side.other_net, target.layers == ParallelLayers::Same, &jog)
+                            {
                                 record_error(error);
                                 break;
                             }
