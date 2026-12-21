@@ -36,7 +36,7 @@ pub struct Figure<T> {
 
 impl<T> Figure<T> {
     /// Keep a failure's reason beside the absent value.
-    fn from_result(result: Result<Option<T>, String>) -> Self {
+    pub(super) fn from_result(result: Result<Option<T>, String>) -> Self {
         match result {
             Ok(value) => Self { value, unavailable: None },
             Err(reason) => Self { value: None, unavailable: Some(reason) },

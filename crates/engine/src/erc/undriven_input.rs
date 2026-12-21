@@ -9,6 +9,7 @@
 //! are not flooded with false positives. Only wired or named nets qualify; bare shared contacts
 //! stay with `no_connect`. [`super::multiply_driven`] checks contention separately.
 
+use super::waivers::Screen;
 use crate::{Project, schematic::ElectricalType};
 use serde::Serialize;
 
@@ -65,11 +66,18 @@ pub struct Report {
 
 /// Evaluate the undriven-input rule over hierarchy-resolved connectivity without editing the project.
 pub fn check(project: &Project, revision: u64) -> Report {
-    let (findings, total_findings) = super::net_pins::findings(
+    screen(project, revision, &mut Screen::default())
+}
+
+/// The same check, leaving out the findings `screen` covers.
+pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
+    // Every finding is a warning.
+    let (findings, total_findings, _) = super::net_pins::findings(
         project,
         RULE_ID,
         super::net_pins::NetScope::WiredOrNamed,
-        |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(()),
+        screen,
+        |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(((), false)),
         |(), kind| is_receiver(kind),
         |(), net| Finding {
             key: net.key,
