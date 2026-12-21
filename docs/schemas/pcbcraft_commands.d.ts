@@ -1544,6 +1544,15 @@ export interface CommandSignatures {
         "mpn": string;
         "note"?: string;
       }>;
+      "bom_parts"?: Array<{
+        "datasheet"?: string;
+        "description"?: string;
+        "fields"?: Record<string, string>;
+        "manufacturer"?: string;
+        "mpn"?: string;
+        "quantity": number;
+        "value": string;
+      }>;
       "component": string;
       "fields"?: Record<string, (null | {
         "name": string;
