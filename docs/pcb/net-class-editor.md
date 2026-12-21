@@ -69,8 +69,9 @@ reference, and choose **Save working voltage**. Clearing the check removes only 
 verified it. When the net or its reference was removed, split or merged, or when
 resolving a split retired its provisional identity, a **Needs review** notice
 names the reason. The original value and reference stay selected until you change
-them. After a split that kept the identities, choose **Save working voltage** to
-record the review. An ambiguous or retired net that still carries a declaration
+them. After a split that kept the owner's identity, choose **Save working voltage** to
+record the split review even if a retained voltage reference still needs review;
+any remaining reference warning stays active until addressed. An ambiguous or retired net that still carries a declaration
 is listed under **Declared on** as **Former net**; its declaration can be reviewed
 and cleared, but not changed. If resolving a split restored the original net,
 declare the voltage on that net or select it as a reference if it still applies.
