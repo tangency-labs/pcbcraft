@@ -53,6 +53,8 @@ pub(super) fn install_git(session: &mut Session, id: &str, documents: &Documents
         folder: String::new(),
         snapshot_sha256: commit.repeat(64),
     });
+    let previous = session.libraries().sources.get(id).map(|old| old.git_history.clone()).unwrap_or_default();
+    source.extend_git_history(previous).unwrap();
     session.install_library_source(id, Arc::new(source)).unwrap();
 }
 

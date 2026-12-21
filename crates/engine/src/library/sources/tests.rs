@@ -1573,3 +1573,82 @@ fn a_refresh_counts_the_replacement_in_place_of_the_old_source_and_an_over_budge
     assert_eq!(catalog.inspect().as_array().unwrap().iter().find(|s| s["source"] == "a").unwrap()["name"], "A");
     assert!(searchable(&catalog, "lib-a") && searchable(&catalog, "lib-b"));
 }
+
+#[test]
+fn git_history_tracks_noted_revisions_through_refresh_restore_and_note_conflict() {
+    use crate::library::revision_change::{Change, Reason};
+
+    let plain_docs = documents();
+    let native_symbol = plain_docs["symbols/resistor.json"].clone();
+    let plain_source = NativeSource::load(&plain_docs).unwrap();
+    let plain_item = plain_source.items().iter().find(|item| item.key.kind == Kind::Symbol).unwrap();
+
+    let change_a = Change { reason: Reason::ErrorFix, note: "Fix datasheet pin label".into() };
+    let mut noted_docs = plain_docs.clone();
+    noted_docs.remove("symbols/resistor.json");
+    noted_docs.insert("symbols/resistor.pcrelease.json".into(), change_a.encode_record(&native_symbol).unwrap());
+
+    let origin = |commit: &str| GitOrigin {
+        origin: "[https://example.invalid/lib.git](https://example.invalid/lib.git)".into(),
+        commit: commit.repeat(40),
+        folder: String::new(),
+        snapshot_sha256: commit.repeat(64),
+    };
+
+    // Initial noted Git install exercises extend_git_history before install, succeeds without
+    // self-conflicting, and keeps the native-only item digest unchanged for project pins.
+    let mut initial = NativeSource::load(&noted_docs).unwrap();
+    initial.set_git_origin(origin("a"));
+    let noted_item = initial.items().iter().find(|item| item.key.kind == Kind::Symbol).unwrap();
+    assert_eq!(noted_item.digest(), plain_item.digest());
+    assert_ne!(noted_item.source_digest_hex(), noted_item.digest());
+    let key = noted_item.key.clone();
+    let cached_history = initial.extend_git_history(GitHistory::default()).unwrap().clone();
+    assert!(cached_history.items.iter().any(|(k, h)| k == &key && h == &noted_item.source_digest_hex()));
+
+    let mut session = Session::default();
+    session.install_library_source("team", Arc::new(initial)).unwrap();
+    assert!(!session.libraries().conflicting(&key));
+
+    // Unchanged refresh carries the cached history cleanly.
+    let mut refresh = NativeSource::load(&noted_docs).unwrap();
+    refresh.set_git_origin(origin("b"));
+    assert_eq!(refresh.extend_git_history(cached_history.clone()).unwrap(), &cached_history);
+    session.install_library_source("team", Arc::new(refresh)).unwrap();
+    assert!(!session.libraries().conflicting(&key));
+
+    // Offline cache restore on a fresh session validates extend_git_history and installs cleanly.
+    let mut restored = NativeSource::load(&noted_docs).unwrap();
+    restored.set_git_origin(origin("a"));
+    assert_eq!(restored.extend_git_history(cached_history.clone()).unwrap(), &cached_history);
+    let mut offline = Session::default();
+    let mut deferred = BTreeMap::from([("team".into(), Arc::new(restored))]);
+    let errors = offline.restore_git_sources(&mut deferred);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(deferred.is_empty());
+    assert!(!offline.libraries().conflicting(&key));
+
+    // Note-only mutation at the same address is refused both when extending history and on install.
+    let change_b = Change { reason: Reason::ErrorFix, note: "Different publisher note".into() };
+    let mut mutated_docs = plain_docs.clone();
+    mutated_docs.remove("symbols/resistor.json");
+    mutated_docs.insert("symbols/resistor.pcrelease.json".into(), change_b.encode_record(&native_symbol).unwrap());
+
+    let mut mutated = NativeSource::load(&mutated_docs).unwrap();
+    mutated.set_git_origin(origin("c"));
+    let err = mutated.extend_git_history(cached_history.clone()).unwrap_err();
+    assert!(err.contains("Conflicting Git revision"), "{err}");
+
+    let mut mutated_fresh = NativeSource::load(&mutated_docs).unwrap();
+    mutated_fresh.set_git_origin(origin("c"));
+    mutated_fresh.extend_git_history(GitHistory::default()).unwrap();
+    assert!(session.libraries().sources["team"].git_dispute()(&mutated_fresh).is_some());
+    let err = session.install_library_source("team", Arc::new(mutated_fresh)).unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(message) if message.contains("Conflicting Git revision")), "{err}");
+
+    // Dropping the note at the same address is also refused as a note-only mutation.
+    let mut unnoted = NativeSource::load(&plain_docs).unwrap();
+    unnoted.set_git_origin(origin("d"));
+    let err = unnoted.extend_git_history(cached_history).unwrap_err();
+    assert!(err.contains("Conflicting Git revision"), "{err}");
+}
