@@ -32,6 +32,9 @@ fn session() -> Session {
 
 mod polarity;
 
+/// Build a test session with capacitor definitions in `LIBRARY`, using bundled
+/// `capacitor-polarized` r1 for `"electrolytic"` and custom `pcbcraft-part/8` roles for
+/// `"tantalum"` and `"ambiguous"`.
 fn with_parts(parts: &[(&str, Option<&str>)]) -> Session {
     use crate::library::parts::CapacitorPolarity;
     let mut session = Session::default();

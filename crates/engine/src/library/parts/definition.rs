@@ -32,10 +32,13 @@ impl PartLink {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapacitorPolarity {
+    /// Polarized part whose terminal roles are not yet known and need review.
     Unknown {},
+    /// Explicit logical terminal IDs on the part's exact symbol for the positive and negative leads.
     Terminals { positive: String, negative: String },
 }
 
+/// Reject explicit JSON `null` while decoding an authored capacitor polarity declaration.
 fn polarity<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<CapacitorPolarity>, D::Error> {
     CapacitorPolarity::deserialize(deserializer).map(Some)
 }
