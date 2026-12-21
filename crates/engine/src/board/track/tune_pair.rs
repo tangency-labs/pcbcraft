@@ -77,16 +77,15 @@ fn across_nm(positive: &Track, negative: &Track) -> (f64, f64) {
     (geometry::dot(relative(negative.start), normal), geometry::dot(relative(negative.end), normal))
 }
 
-/// Whether `pcb.tune_pair_length` accepts `positive` and `negative` as parallel: both ends of
-/// `negative` lie within [`PARALLEL_TOLERANCE_NM`] of one distance from `positive`'s line. False
-/// when `positive` has no length. Clients picking a pair's tracks apply the same rule, so they
-/// never offer a pair the command refuses as not parallel.
-pub fn tracks_run_parallel(positive: &Track, negative: &Track) -> bool {
-    if positive.start == positive.end {
-        return false;
-    }
-    let (across_start, across_end) = across_nm(positive, negative);
-    (across_start - across_end).abs() <= PARALLEL_TOLERANCE_NM
+/// The edge-to-edge gap, in nanometres, at which `pcb.tune_pair_length` would tune `positive`
+/// and `negative` as one coupled run, measured as the command measures it: the mean distance of
+/// `negative`'s two ends from `positive`'s line, less the track width. `None` whenever the command
+/// refuses the two tracks as a run ([`coupled_run`]): other layers or widths, not parallel, a gap
+/// under 1 nm (touching or overlapping), wider than [`widest_coupled_gap_nm`], or not side by
+/// side. Clients picking a pair's tracks use this, so they never offer a pair the command refuses
+/// for its geometry.
+pub fn coupled_gap_nm(positive: &Track, negative: &Track) -> Option<f64> {
+    coupled_run(positive, negative).ok().map(|run| run.offset_nm.abs() - positive.width_nm as f64)
 }
 
 /// One track of the pair as the tuner resolves it.

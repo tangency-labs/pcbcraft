@@ -215,10 +215,12 @@ tracks are replaced in one undo step and keep the pair's gap through every bump.
 ```
 
 - `positive_track` and `negative_track` are straight segments of the pair's positive and
-  negative nets, unlocked, on one layer and at one width, parallel, and side by side over some
-  stretch. The pair's gap is what the two tracks already have: their centre-to-centre distance
-  less the width. A gap wider than four track widths or 1 mm, whichever is larger, is not a
-  coupled pair and is refused. Only the stretch where both run side by side is meandered; each
+  negative nets, unlocked, on one layer and at one width, parallel (both ends of the negative
+  track within 2 nm of one distance from the positive track's line), and side by side over some
+  stretch. The pair's gap is what the two tracks already have: the mean distance of the negative
+  track's ends from the positive track's line, less the width. Tracks under 1 nm apart edge to
+  edge touch and are refused, and a gap wider than four track widths or 1 mm, whichever is
+  larger, is not a coupled pair and is refused. Only the stretch where both run side by side is meandered; each
   track's part beyond it stays straight.
 - Give exactly one of:
   - `add_length_nm`: the length to add to each track;
@@ -275,11 +277,11 @@ gets, in one undo step.
 
 1. Start the tool. Straight, unlocked tracks on the active layer highlight under the pointer.
    On a saved [differential pair](route-planning.md#differential-pairs), the track of the other
-   net that runs beside it, parallel as `pcb.tune_pair_length` requires (both ends within 2 nm
-   of one distance from the positive track's line), on the same layer and at the same width, along at least a
-   quarter of its length and no further away than a coupled pair allows (the gap
-   `pcb.tune_pair_length` accepts, below), highlights too, and both are tuned together. A short
-   stub of the other net beside one end does not count. Without such a track the hovered track
+   net that runs beside it along at least a quarter of its length and that
+   `pcb.tune_pair_length` accepts as a coupled run with it (same layer and width, parallel, apart
+   by a gap of at least 1 nm and no more than the widest coupled gap, measured from the positive
+   track's line as described below), highlights too, and both are tuned together. A short stub
+   of the other net beside one end, or a track touching the hovered one, does not count. Without such a track the hovered track
    is tuned by itself, as for skew matching within the pair. A track stays the target while the pointer moves away from it,
    until the pointer is over another track or another layer becomes active.
 2. Move along the track and to one side of it. The meander is previewed on that side. Its
@@ -287,7 +289,8 @@ gets, in one undo step.
    of 10 µm, up to what the target needs.
    The preview takes the place of the straight track it replaces.
 3. Click to add it, as one undo step. The meander placed is the one for the pointer's position
-   at the click, once its check has passed. The tool stays active for the next track. **Esc** leaves
+   at the click, once its check has passed; while that check runs, a meander previewed for an
+   earlier position is not shown. The tool stays active for the next track. **Esc** leaves
    it.
 
 A label at the pointer shows the net or pair, its length before and after, and what remains to

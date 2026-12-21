@@ -613,3 +613,26 @@ fn the_widest_coupled_gap_is_four_widths_or_one_millimetre() {
     assert_eq!(widest_coupled_gap_nm(500_000), 2_000_000);
     assert_eq!(widest_coupled_gap_nm(0), 1_000_000);
 }
+
+/// The gap clients use to pick a pair's tracks is the command's own: the mean offset of the
+/// negative track's ends from the positive track's line less the width, and `None` exactly where
+/// [`coupled_run`] refuses, touching tracks and a gap just over the widest coupled one included.
+#[test]
+fn the_coupled_gap_matches_the_runs_the_command_accepts() {
+    let positive = track(1, 200_000, p(0, 0), p(10 * MM, 0));
+    assert_eq!(coupled_gap_nm(&positive, &track(1, 200_000, p(10 * MM, 500_000), p(0, 500_000))), Some(300_000.));
+    assert_eq!(coupled_gap_nm(&positive, &track(1, 200_000, p(0, -1_200_000), p(10 * MM, -1_200_000))), Some(1_000_000.));
+    // Within the 2 nm parallel tolerance the gap is taken from the mean of both ends.
+    assert_eq!(coupled_gap_nm(&positive, &track(1, 200_000, p(0, 400_000), p(10 * MM, 400_002))), Some(200_001.));
+    for refused in [
+        track(1, 200_000, p(0, 200_000), p(10 * MM, 200_000)),
+        track(1, 200_000, p(0, 100_000), p(10 * MM, 100_000)),
+        track(1, 200_000, p(0, 1_200_001), p(10 * MM, 1_200_001)),
+        track(1, 200_000, p(0, 400_000), p(10 * MM, 403_000)),
+        track(2, 200_000, p(0, 400_000), p(10 * MM, 400_000)),
+        track(1, 200_000, p(11 * MM, 400_000), p(20 * MM, 400_000)),
+    ] {
+        assert!(!run_refusal(&positive, &refused).is_empty());
+        assert_eq!(coupled_gap_nm(&positive, &refused), None, "{refused:?}");
+    }
+}

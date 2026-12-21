@@ -25,7 +25,7 @@ use crate::board_appearance::Connectivity;
 use pcbcraft_chrome::units::Unit;
 use pcbcraft_engine::board::{
     matching_groups::Member,
-    track::{PairRole, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, pair_for_membership, tracks_run_parallel, widest_coupled_gap_nm},
+    track::{PairRole, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, coupled_gap_nm, pair_for_membership},
 };
 use serde_json::Value;
 
@@ -192,6 +192,35 @@ impl TuneTool {
         }
     }
 
+    /// Hold a click on `params`, the request built at the click's position, until its dry run
+    /// answers. A shown meander planned for another request is dropped, so the canvas never shows
+    /// geometry other than what the click will commit while it waits.
+    fn latch(&mut self, params: &Value) {
+        if self.shown.as_ref().is_some_and(|shown| &shown.params != params) {
+            self.shown = None;
+        }
+        self.pending = Some(params.clone());
+    }
+
+    /// Adopt the copper worker's dry-run `report` (the whole reply) answering `params` as the
+    /// shown meander, with its label, and stop awaiting it. Does nothing without a target.
+    fn adopt(&mut self, params: Value, report: &Value) {
+        let Some(target) = &self.target else { return };
+        let (command, _) = command_for(&target.copper);
+        let report = &report[if command == TUNE_PAIR_LENGTH { "tune_pair_length" } else { "tune_track_length" }];
+        let paths: Vec<Vec<Point>> = match &target.copper {
+            Copper::Track(_) => vec![serde_json::from_value(report["points"].clone()).unwrap_or_default()],
+            Copper::Pair { .. } => {
+                ["positive", "negative"].iter().map(|role| serde_json::from_value(report[*role]["points"].clone()).unwrap_or_default()).collect()
+            }
+        };
+        let width_nm = target.copper.tracks().first().map_or(0, |track| track.width_nm);
+        let group = chosen(&target.groups, self.choice).map(|group| group.name.as_str());
+        let label = label(&target.name, report, group, self.unit);
+        self.shown = Some(Shown { params, paths, width_nm, label });
+        self.awaiting = false;
+    }
+
     /// The group whose target sets the length, if the target is in any.
     fn group(&self) -> Option<&Group> {
         self.target.as_ref().and_then(|target| chosen(&target.groups, self.choice))
@@ -315,12 +344,12 @@ pub(crate) fn side(offset_nm: f64, both: bool) -> &'static str {
 }
 
 /// The track of `candidates` that runs beside `track`, which plays `role` in its pair, as the
-/// other half of the pair: same layer and width, parallel as `pcb.tune_pair_length` requires
-/// ([`tracks_run_parallel`], with the positive track's line as the reference), beside at least
-/// [`MIN_OVERLAP_SHARE`] of `track`'s length, no further apart edge to edge than a coupled pair
-/// allows ([`widest_coupled_gap_nm`]), and nearest to it. Candidates the command would refuse are
-/// left out before the nearest is chosen, so a nearer one that is not quite parallel cannot hide
-/// one that is. `None` when none qualifies.
+/// other half of the pair: one that `pcb.tune_pair_length` accepts as a coupled run with `track`
+/// ([`coupled_gap_nm`], with the positive track as its reference: same layer and width, parallel,
+/// not touching and within the widest coupled gap), beside at least [`MIN_OVERLAP_SHARE`] of
+/// `track`'s length, and with the smallest gap. Candidates the command would refuse are left out
+/// before the nearest is chosen, so a nearer one that is not quite parallel, or touches, cannot
+/// hide one that qualifies. `None` when none qualifies, so the track is tuned by itself.
 pub(crate) fn partner_track<'a>(track: &Track, role: PairRole, candidates: impl IntoIterator<Item = &'a Track>) -> Option<&'a Track> {
     let (dx, dy) = ((track.end.x_nm - track.start.x_nm) as f64, (track.end.y_nm - track.start.y_nm) as f64);
     let length = dx.hypot(dy);
@@ -328,21 +357,18 @@ pub(crate) fn partner_track<'a>(track: &Track, role: PairRole, candidates: impl 
         return None;
     }
     let (ux, uy) = (dx / length, dy / length);
-    let widest = widest_coupled_gap_nm(track.width_nm) as f64;
     let along = |p: Point| (p.x_nm - track.start.x_nm) as f64 * ux + (p.y_nm - track.start.y_nm) as f64 * uy;
     candidates
         .into_iter()
-        .filter(|other| other.id != track.id && other.layer == track.layer && other.width_nm == track.width_nm && other.start != other.end)
-        .filter(|other| match role {
-            PairRole::Positive => tracks_run_parallel(track, other),
-            PairRole::Negative => tracks_run_parallel(other, track),
-        })
+        .filter(|other| other.id != track.id)
         .filter_map(|other| {
+            let gap = match role {
+                PairRole::Positive => coupled_gap_nm(track, other),
+                PairRole::Negative => coupled_gap_nm(other, track),
+            }?;
             let (a, b) = (along(other.start), along(other.end));
             let overlap = a.max(b).min(length) - a.min(b).max(0.);
-            let apart = left_of((track.start, track.end), track.start, other.start).abs();
-            let gap = apart - track.width_nm as f64;
-            (overlap > 0. && overlap >= MIN_OVERLAP_SHARE * length && gap <= widest).then_some((apart, other))
+            (overlap > 0. && overlap >= MIN_OVERLAP_SHARE * length).then_some((gap, other))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, other)| other)
@@ -715,10 +741,11 @@ fn settle_click(state: &mut State, out: &mut Interaction) {
         tune.pending = None;
         return;
     }
-    if state.preparation.ready_report().is_none() {
-        return;
-    }
-    let (Some(mut params), Some(target)) = (tune.pending.take(), tune.target.as_ref()) else { return };
+    let Some(report) = state.preparation.ready_report() else { return };
+    let Some(mut params) = tune.pending.take() else { return };
+    // Show the meander being committed, which the latch may have cleared while it waited.
+    tune.adopt(params.clone(), report);
+    let Some(target) = tune.target.as_ref() else { return };
     if let Some(params) = params.as_object_mut() {
         params.remove("dry_run");
     }
@@ -805,22 +832,10 @@ pub(super) fn prepare_preview(
     tune.awaiting = true;
     if click {
         // Committed by `settle_click` once the dry run of exactly this request passes.
-        tune.pending = Some(params.clone());
+        tune.latch(&params);
     }
-    let Some(target) = &tune.target else { return };
-    let key = if command == TUNE_PAIR_LENGTH { "tune_pair_length" } else { "tune_track_length" };
-    if let Some(report) = state.preparation.ready_report().map(|report| &report[key]) {
-        let paths: Vec<Vec<Point>> = match &target.copper {
-            Copper::Track(_) => vec![serde_json::from_value(report["points"].clone()).unwrap_or_default()],
-            Copper::Pair { .. } => {
-                ["positive", "negative"].iter().map(|role| serde_json::from_value(report[*role]["points"].clone()).unwrap_or_default()).collect()
-            }
-        };
-        let width_nm = target.copper.tracks().first().map_or(0, |track| track.width_nm);
-        let group = chosen(&target.groups, tune.choice).map(|group| group.name.as_str());
-        let label = label(&target.name, report, group, tune.unit);
-        tune.shown = Some(Shown { params, paths, width_nm, label });
-        tune.awaiting = false;
+    if let Some(report) = state.preparation.ready_report() {
+        tune.adopt(params, report);
     }
 }
 
@@ -867,8 +882,13 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         // The last validated label stays while a newer request is planned, as its meander does.
         label_at(painter, pointer, &shown.label);
     } else if let Some(target) = &tune.target {
-        // On the track itself there is no height yet.
-        label_at(painter, pointer, &format!("{} · move to one side", target.name));
+        if tune.pending.is_some() {
+            // A click waits for its own dry run; the earlier meander was dropped (see `latch`).
+            label_at(painter, pointer, &target.name);
+        } else {
+            // On the track itself there is no height yet.
+            label_at(painter, pointer, &format!("{} · move to one side", target.name));
+        }
     }
 }
 

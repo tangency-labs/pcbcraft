@@ -127,6 +127,30 @@ fn a_distant_track_of_the_other_net_is_not_the_partner() {
     assert_eq!(partner_track(&wide, PairRole::Positive, [&wide_partner]).map(|t| t.id), Some(wide_partner.id));
 }
 
+/// The partner follows the coupled-run rule of `pcb.tune_pair_length` exactly, whichever track of
+/// the pair is hovered: a track touching the hovered one (under 1 nm apart edge to edge) or just
+/// beyond the widest coupled gap is no partner, so the hovered track is tuned by itself instead
+/// of offering a pair the command refuses; a track at a valid gap is the partner.
+#[test]
+fn the_partner_gap_follows_the_pair_command_for_both_roles() {
+    let layer = fresh_id();
+    let own = track(layer, p(0, 0), p(10_000_000, 0));
+    // 0.2 mm tracks 0.2 mm apart centre to centre touch edge to edge; 0.1 mm apart they overlap.
+    let touching = track(layer, p(0, 200_000), p(10_000_000, 200_000));
+    let overlapping = track(layer, p(10_000_000, -100_000), p(0, -100_000));
+    // The widest coupled gap for 0.2 mm tracks is 1 mm edge to edge: 1.2 mm centre to centre.
+    let beyond = track(layer, p(0, 1_200_001), p(10_000_000, 1_200_001));
+    let valid = track(layer, p(10_000_000, -500_000), p(0, -500_000));
+    for role in [PairRole::Positive, PairRole::Negative] {
+        assert!(partner_track(&own, role, [&touching]).is_none(), "{role:?}");
+        assert!(partner_track(&own, role, [&overlapping]).is_none(), "{role:?}");
+        assert!(partner_track(&own, role, [&beyond]).is_none(), "{role:?}");
+        assert_eq!(partner_track(&own, role, [&valid]).map(|t| t.id), Some(valid.id), "{role:?}");
+        // A touching track nearer than the valid one does not hide it.
+        assert_eq!(partner_track(&own, role, [&touching, &beyond, &valid]).map(|t| t.id), Some(valid.id), "{role:?}");
+    }
+}
+
 /// The groups listing a member, in order, and the choice that G steps wraps around them.
 #[test]
 fn groups_hold_the_member_and_g_cycles_through_them() {
@@ -323,4 +347,23 @@ fn an_unadopted_dry_run_waits_for_a_repaint() {
     tool.awaiting = true;
     tool.cancel();
     assert!(!tool.awaiting_preview(), "a disarmed tool waits for nothing");
+}
+
+/// A click latched on a request other than the shown meander's drops that meander, so the canvas
+/// does not show geometry the click will not commit while it waits for its own dry run; a click on
+/// the shown request keeps it. Either way the click waits on the latched request.
+#[test]
+fn a_click_on_another_request_drops_the_earlier_meander() {
+    let earlier = json!({"amplitude_max_nm": 500_000, "side": "left", "dry_run": true});
+    let clicked = json!({"amplitude_max_nm": 900_000, "side": "left", "dry_run": true});
+    let shown = |params: &Value| Shown { params: params.clone(), paths: Vec::new(), width_nm: 200_000, label: String::new() };
+    let mut tune = TuneTool { shown: Some(shown(&earlier)), ..TuneTool::default() };
+    tune.latch(&clicked);
+    assert!(tune.shown.is_none());
+    assert_eq!(tune.pending.as_ref(), Some(&clicked));
+
+    let mut tune = TuneTool { shown: Some(shown(&clicked)), ..TuneTool::default() };
+    tune.latch(&clicked);
+    assert_eq!(tune.shown.as_ref().map(|shown| &shown.params), Some(&clicked));
+    assert_eq!(tune.pending.as_ref(), Some(&clicked));
 }
