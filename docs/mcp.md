@@ -218,6 +218,24 @@ Disable connection** revokes the credential and removes the file. Closing the
 editor normally does the same. If a crash leaves a stale file, remove it before
 reusing the path.
 
+The bridge follows the file and outlives the editor. While the file is gone, every
+tool answers `unavailable`; the bridge never starts, closes or raises a window.
+When a new launch publishes the same path, the bridge reads the new port and
+credential. Until `inspect_project` or `inspect_editor` succeeds, it refuses
+everything but reads with `stale_revision`, because the new session may hold a
+different project or revision. This refusal carries `details.session_changed`
+set to `true` and no `current_revision`: a revision of the earlier session means
+nothing in the new one. A preview that replaces a pending review
+(`pcb.preview_board_setup`, `pcb.preview_update`, `annotate.preview`) waits for
+the inspection like an edit, so a request made for the earlier session cannot
+displace a proposal under review in the new one. A read of the
+`pcbcraft://project` resource is a project inspection too. Send the inspection on its own and build the next edit from its
+answer; an edit placed after it in the same batch runs without that check. An
+edit or save cut off by the restart ends in
+`no_reply` or `connection_failed` and is never sent again: inspect the project to
+see whether it ran. The previous launch's credential stops working when that
+editor closes.
+
 ### Editing through live MCP
 
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
@@ -712,7 +730,9 @@ pair member's mean side length with its intra-pair skew, the target (the longest
 deviation and whether it is within tolerance, each pair's skew against the
 group's optional `max_pair_skew_nm`, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
-The read-only report is identical headless and live for the same board and
+A path member's row also lists each crossed net's routed length in `segments`
+and, in `tuning`, the length it still needs and the track `pcb.tune_track_length`
+meanders by default. The read-only report is identical headless and live for the same board and
 zone fill state, and kept with `inspect: false`. Zone contacts come from the
 current fill, so check that `pcb.inspect_zone_fill` reports `ready` first; see
 [Evaluating groups](formats/matching-groups.md#evaluating-groups).
@@ -741,6 +761,8 @@ kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, or a matching-group `member` to its `group`'s target as
 `pcb.matching_group_report` computes it, in one undo step through `pcb.replace_track_path`.
+`track` names the segment; for a signal path member it may be left out to tune
+the path's default segment, the one the group report names.
 `side` is seen looking from the segment's start point to its end point on
 screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
 that would break clearance, the spacing to same-net copper the segment does not
