@@ -192,6 +192,7 @@ fn build_five_track_proposal(fixture: &BoardFixture, query: &ClearanceQuery) -> 
                     locked: false,
                     stitch_group: None,
                     protection: None,
+                    span: None,
                     at,
                     diameter_nm: DEFAULT_VIA_DIAMETER_NM,
                     drill_nm: DEFAULT_VIA_DRILL_NM,
@@ -365,6 +366,203 @@ fn proposal_refuses_invalid_source_index_and_mismatched_query_rules() {
 
     let err = proposal.check_overlay(&different_rules).err().expect("different rules must be rejected");
     assert!(matches!(err, CommandError::InvalidParams(_)), "expected InvalidParams for mismatched rules, got {err:?}");
+}
+
+fn example_run(outcome: RoutingJobOutcome) -> RoutingRun {
+    RoutingRun {
+        outcome,
+        runtime_ms: 12,
+        peak_memory_bytes: Some(1024),
+        workload: Some(RoutingWorkload {
+            package: "synthetic pair".into(),
+            pad_count: 2,
+            ball_pitch_nm: 500_000,
+            stackup: "two copper layers".into(),
+            fabrication_profile: "test only".into(),
+            unmet_milestones: vec![],
+        }),
+        reference: Some(ReferenceLimits {
+            review: "unit test limits".into(),
+            max_through_vias: 2,
+            max_added_length_nm: 100_000_000,
+            max_runtime_ms: 12,
+            max_peak_memory_bytes: 1024,
+        }),
+    }
+}
+
+#[test]
+fn routing_job_report_measures_only_reviewed_additions_and_rechecks_authority() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let run = example_run(RoutingJobOutcome::Finished);
+    let report = fixture.session.routing_job_report(proposal.clone(), run.clone()).unwrap();
+    let value = json!(report);
+    assert_eq!(value["added_length_nm"], proposal.tracks().map(Track::length_nm).sum::<i64>());
+    assert_eq!(value["added_through_vias"], 2);
+    assert_eq!(value["via_technology"], "through");
+    assert_eq!(value["unrouted_before_after"], json!([1, 0]));
+    assert_eq!(value["within_reference"], true);
+    assert!(value["unsupported_checks"].as_array().unwrap().len() >= 2);
+    assert!(value.get("proposal").is_none());
+    assert!(report.drc().unwrap().introduces_no_new_findings());
+    let mut slow = run.clone();
+    slow.runtime_ms += 1;
+    let exceeded = fixture.session.routing_job_report(proposal.clone(), slow).unwrap();
+    assert_eq!(json!(exceeded)["within_reference"], false);
+    let mut unknown = run.clone();
+    unknown.peak_memory_bytes = None;
+    let unmeasured = fixture.session.routing_job_report(proposal.clone(), unknown).unwrap();
+    assert!(json!(unmeasured)["within_reference"].is_null());
+    let revision = fixture.session.revision();
+    assert_eq!(report.apply(&mut fixture.session).unwrap(), revision + 1);
+    let current = fixture.session.revision();
+    assert_eq!(report.apply(&mut fixture.session), Err(CommandError::StaleRevision { current }));
+    assert_eq!(fixture.session.routing_job_report(proposal, run).unwrap_err(), CommandError::StaleRevision { current });
+    assert_eq!(fixture.session.project().unwrap().board.tracks.len(), 5);
+}
+
+#[test]
+fn routing_job_report_distinguishes_blocked_and_exhausted_searches() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let before = fixture.session.snapshot().unwrap();
+    let revision = fixture.session.revision();
+    for (reason, label) in [(UnresolvedReason::Blocked, "blocked"), (UnresolvedReason::BudgetExhausted, "budget_exhausted")] {
+        let unresolved = UnresolvedConnection { net: "signal".into(), from: "R1.1".into(), to: "R2.1".into(), reason };
+        let proposal = build_five_track_proposal(&fixture, &query);
+        let run = example_run(RoutingJobOutcome::Incomplete(vec![unresolved]));
+        let report = fixture.session.routing_job_report(proposal, run).unwrap();
+        let value = json!(report);
+        assert_eq!(value["run"]["outcome"]["incomplete"], json!([{"net":"signal","from":"R1.1","to":"R2.1","reason":label}]));
+        assert_eq!(value["added_through_vias"], 2);
+        assert!(value["within_reference"].is_null());
+        assert!(value.get("proposal").is_none());
+        assert!(report.drc().is_none());
+        assert!(matches!(report.apply(&mut fixture.session), Err(CommandError::Unavailable(_))));
+        assert_eq!(fixture.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+    }
+}
+
+#[test]
+fn routing_job_report_accepts_clean_candidate_despite_paginated_baseline() {
+    use crate::board::drc::{Cursor, MAX_LISTED};
+    use base64::Engine as _;
+
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let mut drc = proposal.check_drc().unwrap();
+    assert_eq!(drc.candidate.total, 0);
+    // Simulate a truncated listing without building a thousand extra board objects.
+    let key = serde_json::to_vec(&(Kind::Unconnected, 0, 0, ["pad"], 0)).unwrap();
+    drc.baseline.next = Some(Cursor::parse(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)).unwrap());
+    drc.baseline.total = MAX_LISTED + 1;
+    drc.baseline.counts.insert(Kind::Unconnected, MAX_LISTED + 1);
+    assert!(drc.checks_complete());
+    assert!(drc.introduces_no_new_findings());
+    let mut nonempty = drc.clone();
+    nonempty.candidate.total = 1;
+    nonempty.candidate.counts.insert(Kind::Unconnected, 1);
+    assert!(!nonempty.introduces_no_new_findings());
+    nonempty.baseline.counts.insert(Kind::UnconnectedUnavailable, 1);
+    assert!(!nonempty.checks_complete());
+    let run = example_run(RoutingJobOutcome::Finished);
+    let report = fixture.session.assemble_routing_job_report(proposal, run, Some(drc)).unwrap();
+    let value = json!(report);
+    assert_eq!(value["unrouted_before_after"], json!([1, 0]));
+    assert_eq!(value["within_reference"], true);
+    let revision = fixture.session.revision();
+    assert_eq!(report.apply(&mut fixture.session).unwrap(), revision + 1);
+}
+
+#[test]
+fn routing_job_report_refuses_floating_track_on_unassigned_pad() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = build_five_track_proposal(&fixture, &query);
+    let tip = Point { x_nm: fixture.pad_a_other.x_nm, y_nm: -4_000_000 };
+    proposal.add_track(segment(fixture.front, fixture.pad_a_other, tip), None, None).unwrap();
+    let result = fixture.session.routing_job_report(proposal.clone(), example_run(RoutingJobOutcome::Finished));
+    assert!(matches!(result, Err(CommandError::InvalidParams(message)) if message.contains("contacts unassigned pad")));
+    assert_refused(&mut fixture.session, &proposal);
+}
+
+#[test]
+fn routing_job_report_does_not_certify_missing_terminals() {
+    let mut fixture = routing_fixture();
+    let session = &mut fixture.session;
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let id = project.board_view(target).unwrap().footprints().next().unwrap().id;
+    session.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[id],"expected_revision":session.revision()})).unwrap();
+    let proposal = RoutingProposal::new(&session.clearance_query(target, 200_000).unwrap());
+    let report = session.routing_job_report(proposal, example_run(RoutingJobOutcome::Finished)).unwrap();
+    assert!(report.drc().unwrap().checks_complete());
+    assert_eq!(report.drc().unwrap().candidate.total, 0);
+    let value = json!(report);
+    for index in 0..2 {
+        let counts = &value["drc"]["connectivity_before_after"][index];
+        assert_eq!(counts["airwires"], 0);
+        assert!(counts["missing"].as_u64().unwrap() > 0);
+    }
+    assert!(value["unrouted_before_after"].is_null());
+    assert!(value["within_reference"].is_null());
+}
+
+#[test]
+fn routing_job_report_keeps_orphan_vias_out_of_airwire_counts() {
+    let mut fixture = routing_fixture();
+    let project = fixture.session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let initial = fixture.session.clearance_query(target, 200_000).unwrap();
+    let pad = &initial.objects()[RoutingProposal::source_index_at(&initial, fixture.front, fixture.pad_a).unwrap()];
+    let net = project.board_view(target).unwrap().net_class_target_for_copper(&pad.name).unwrap().unwrap();
+    let (promoted, address) = project.with_via_target(&json!(net)).unwrap();
+    fixture.session.change(promoted).unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = build_five_track_proposal(&fixture, &query);
+    let mut orphan = proposal.vias().next().unwrap().clone();
+    orphan.id = fresh_id().unwrap();
+    orphan.at = Point { x_nm: 18_000_000, y_nm: 8_000_000 };
+    orphan.net_assignment = Some(address);
+    proposal.add_via(orphan, None, None).unwrap();
+    let mut run = example_run(RoutingJobOutcome::Finished);
+    run.reference.as_mut().unwrap().max_through_vias = 3;
+    let report = fixture.session.routing_job_report(proposal, run).unwrap();
+    let candidate = &report.drc().unwrap().candidate;
+    assert_eq!(candidate.total, 1);
+    assert_eq!(candidate.violations[0].kind, Kind::Unconnected);
+    let value = json!(report);
+    assert_eq!(value["unrouted_before_after"], json!([1, 0]));
+    assert_eq!(value["within_reference"], false);
+}
+
+#[test]
+fn routing_job_report_refuses_diagnostic_rules_and_aborted_results() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let diagnostic = fixture.session.clearance_query(target, 300_000).unwrap();
+    let before = fixture.session.snapshot().unwrap();
+    let revision = fixture.session.revision();
+    let different = build_five_track_proposal(&fixture, &diagnostic);
+    assert!(matches!(fixture.session.routing_job_report(different, example_run(RoutingJobOutcome::Finished)), Err(CommandError::InvalidParams(_))));
+    for outcome in [RoutingJobOutcome::Canceled, RoutingJobOutcome::Failed("no path".into())] {
+        let proposal = build_five_track_proposal(&fixture, &query);
+        let report = fixture.session.routing_job_report(proposal, example_run(outcome)).unwrap();
+        assert!(report.drc().is_none());
+        assert!(json!(report)["within_reference"].is_null());
+        assert!(matches!(report.apply(&mut fixture.session), Err(CommandError::Unavailable(_))));
+        assert_eq!(fixture.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+    }
 }
 
 /// Editing the board after capture invalidates proposal authority and apply is refused with no
@@ -1327,6 +1525,47 @@ fn shared_pour_revocation_after_preparation_rolls_back_publication() {
 }
 
 #[test]
+fn census_gate_rechecks_shared_pour_before_acceptance() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    fixture.session.apply_routing_proposal(&proposal).unwrap();
+    fixture.session.apply("edit.undo", &json!({})).unwrap();
+    let snapshot = fixture.session.snapshot().unwrap();
+    let mut other = Session::default();
+    other.open_snapshot(snapshot.clone());
+    let log = Arc::new(EditLog::default());
+    fixture.session.observe_edits(Some(log.clone()));
+    for empty in [false, true] {
+        let query = fixture.session.clearance_query(target, 200_000).unwrap();
+        let proposal = if empty { RoutingProposal::new(&query) } else { build_five_track_proposal(&fixture, &query) };
+        let session = &mut fixture.session;
+        let current = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let mut refreshed = None;
+        // Interleave a repour at the end of a successful traversal, before accepting its proof.
+        let result = session.apply_routing_proposal_inner(
+            &proposal,
+            || {
+                other.prepare_zone_fill(target, true).unwrap();
+                refreshed = Some(snapshot.fill_authority());
+            },
+            |prepared| prepared,
+        );
+        assert_eq!(result, Err(CommandError::StaleRevision { current }));
+        assert_eq!(session.revision(), current);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert!(Arc::ptr_eq(&refreshed.unwrap(), &snapshot.fill_authority()));
+        assert!(!query.authority().fill_is_current());
+        assert!(log.0.lock().unwrap().is_empty());
+    }
+    fixture.session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(fixture.session.project().unwrap().board.tracks.len(), 5);
+}
+
+#[test]
 fn preview_refuses_revoked_pour_authority_even_after_refill() {
     use crate::board::{fill, track::tests::view, zones::Connection};
     let mut session = fill::tests::fixture(Connection::Solid, 0);
@@ -1352,4 +1591,419 @@ fn preview_refuses_revoked_pour_authority_even_after_refill() {
             assert!(after.is_none());
         }
     }
+}
+
+/// Build a fixture with existing locked track, locked via, zone, outline and two connected nets,
+/// plus one clean proposal on net 1 that leaves all existing copper untouched.
+fn census_gate_fixture() -> (BoardFixture, Uuid, Uuid, Uuid) {
+    use crate::board::zones::ADD_ZONE;
+
+    let mut fixture = build_routing_fixture(true);
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+
+    // Existing locked track and locked through via on net 2 (pad_a_other).
+    let stub_end = Point { x_nm: fixture.pad_a_other.x_nm, y_nm: -4_000_000 };
+    fixture
+        .session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "board": fixture.board,
+                "layer": fixture.front,
+                "width_nm": DEFAULT_WIDTH_NM,
+                "points": [fixture.pad_a_other, stub_end],
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    fixture
+        .session
+        .apply(
+            crate::ADD_VIA,
+            &json!({
+                "board": fixture.board,
+                "at": stub_end,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let locked_track = fixture.session.project().unwrap().board.tracks[0].id;
+    let locked_via = fixture.session.project().unwrap().board.vias[0].id;
+    fixture
+        .session
+        .apply(
+            SET_COPPER_LOCKED,
+            &json!({
+                "board": fixture.board,
+                "tracks": [locked_track],
+                "vias": [locked_via],
+                "locked": true,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Authored copper zone on net 2 well clear of the net-1 route.
+    let initial = fixture.session.clearance_query(target, 200_000).unwrap();
+    let other_pad_idx = RoutingProposal::source_index_at(&initial, fixture.front, fixture.pad_a_other).unwrap();
+    let other_pad_name = &initial.objects()[other_pad_idx].name;
+    let net2 = fixture.session.project().unwrap().board_view(target).unwrap().net_class_target_for_copper(other_pad_name).unwrap().unwrap();
+    let zone_points = [
+        Point { x_nm: -9_000_000, y_nm: -9_000_000 },
+        Point { x_nm: -5_000_000, y_nm: -9_000_000 },
+        Point { x_nm: -5_000_000, y_nm: -5_000_000 },
+        Point { x_nm: -9_000_000, y_nm: -5_000_000 },
+    ];
+    fixture
+        .session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "board": fixture.board,
+                "layer": fixture.back,
+                "target": net2,
+                "points": zone_points,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let zone_id = fixture.session.project().unwrap().board.zones[0].id;
+    (fixture, locked_track, locked_via, zone_id)
+}
+
+#[test]
+fn census_gate_proves_existing_copper_untouched_across_apply_undo_redo_and_reopen() {
+    let (mut fixture, locked_track, locked_via, _zone_id) = census_gate_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let before_rev = fixture.session.revision();
+    let before_census = fixture.session.snapshot_census(target).unwrap().census;
+    let before_bytes = encode_documents(fixture.session.snapshot().unwrap()).unwrap();
+
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let applied = fixture.session.apply_routing_proposal_with_census(&proposal).unwrap();
+    assert_eq!(applied.revision, before_rev + 1);
+    assert_eq!(applied.census.before, before_census);
+    assert_eq!(applied.census.after, fixture.session.snapshot_census(target).unwrap().census);
+    assert_eq!(applied.census.added_tracks, 5);
+    assert_eq!(applied.census.added_vias, 2);
+    assert_eq!(applied.census.preserved_arcs, 0);
+
+    // Non-track/non-via digests and lock counts stay identical.
+    assert_eq!(applied.census.after.digests.footprints, before_census.digests.footprints);
+    assert_eq!(applied.census.after.digests.drawings, before_census.digests.drawings);
+    assert_eq!(applied.census.after.digests.zones, before_census.digests.zones);
+    assert_eq!(applied.census.after.locked, before_census.locked);
+    assert_eq!(applied.census.after.locked.tracks, 1);
+    assert_eq!(applied.census.after.locked.vias, 1);
+
+    // Only track (+5) and via (+2) counts advance; existing locked records stay identical.
+    assert_eq!(applied.census.after.by_kind.tracks, before_census.by_kind.tracks + 5);
+    assert_eq!(applied.census.after.by_kind.vias, before_census.by_kind.vias + 2);
+    assert_eq!(applied.census.after.by_kind.footprints, before_census.by_kind.footprints);
+    assert_eq!(applied.census.after.by_kind.pads, before_census.by_kind.pads);
+    assert_eq!(applied.census.after.by_kind.drawings, before_census.by_kind.drawings);
+    assert_eq!(applied.census.after.by_kind.zones, before_census.by_kind.zones);
+    assert_eq!(applied.census.after.by_net[&fixture.net_name].tracks, before_census.by_net[&fixture.net_name].tracks + 5);
+    assert_eq!(applied.census.after.by_net[&fixture.net_name].vias, before_census.by_net[&fixture.net_name].vias + 2);
+    assert_eq!(applied.census.after.unresolved, before_census.unresolved);
+    let board = &fixture.session.project().unwrap().board;
+    assert!(board.tracks.iter().any(|track| track.id == locked_track && track.locked));
+    assert!(board.vias.iter().any(|via| via.id == locked_via && via.locked));
+
+    // One undo restores the exact pre-apply census content and serialized project bytes.
+    fixture.session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(fixture.session.snapshot().unwrap()).unwrap(), before_bytes);
+    let undone = fixture.session.snapshot_census(target).unwrap().census;
+    assert_eq!(undone.by_kind, before_census.by_kind);
+    assert_eq!(undone.by_layer, before_census.by_layer);
+    assert_eq!(undone.by_net, before_census.by_net);
+    assert_eq!(undone.unresolved, before_census.unresolved);
+    assert_eq!(undone.locked, before_census.locked);
+    assert_eq!(undone.digests, before_census.digests);
+
+    // Redo restores the exact post-apply census and digests.
+    fixture.session.apply("edit.redo", &json!({})).unwrap();
+    let redone = fixture.session.snapshot_census(target).unwrap().census;
+    assert_eq!(redone.by_kind, applied.census.after.by_kind);
+    assert_eq!(redone.by_layer, applied.census.after.by_layer);
+    assert_eq!(redone.by_net, applied.census.after.by_net);
+    assert_eq!(redone.unresolved, applied.census.after.unresolved);
+    assert_eq!(redone.locked, applied.census.after.locked);
+    assert_eq!(redone.digests, applied.census.after.digests);
+
+    // Save and reopen preserves the exact accepted census and refuses replaying the old proposal.
+    let saved = encode_documents(fixture.session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened_census = reopened.snapshot_census(target).unwrap().census;
+    assert_eq!(reopened_census.by_kind, applied.census.after.by_kind);
+    assert_eq!(reopened_census.by_layer, applied.census.after.by_layer);
+    assert_eq!(reopened_census.by_net, applied.census.after.by_net);
+    assert_eq!(reopened_census.unresolved, applied.census.after.unresolved);
+    assert_eq!(reopened_census.locked, applied.census.after.locked);
+    assert_eq!(reopened_census.digests, applied.census.after.digests);
+    assert_eq!(reopened.apply_routing_proposal_with_census(&proposal), Err(CommandError::StaleRevision { current: reopened.revision() }));
+    assert_eq!(reopened.snapshot_census(target).unwrap().census, reopened_census);
+}
+
+#[test]
+fn census_gate_preserves_and_guards_existing_circular_arcs_across_apply() {
+    use crate::board::arc::{ArcTrack, Direction};
+
+    let mut fixture = routing_fixture();
+    let mut project = fixture.session.project().unwrap().clone();
+    let target = project.board_target().unwrap();
+    let arc = ArcTrack {
+        id: fresh_id().unwrap(),
+        layer: fixture.front,
+        width_nm: DEFAULT_WIDTH_NM,
+        center: Point { x_nm: 6_000_000, y_nm: -5_000_000 },
+        start: Point { x_nm: 5_000_000, y_nm: -5_000_000 },
+        end: Point { x_nm: 7_000_000, y_nm: -5_000_000 },
+        direction: Direction::Clockwise,
+    };
+    Arc::make_mut(&mut project.board).arcs.push(arc.clone());
+    fixture.session.open_snapshot(Arc::new(project));
+
+    let before_snapshot = fixture.session.snapshot().unwrap();
+    let before_rev = fixture.session.revision();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+
+    // Mutating or dropping an existing circular arc during publication must roll back cleanly.
+    type Tamper = Box<dyn FnOnce(&mut Project)>;
+    let arc_tampers: [Tamper; 2] = [
+        Box::new(|project| {
+            Arc::make_mut(&mut project.board).arcs[0].direction = Direction::Counterclockwise;
+        }),
+        Box::new(|project| {
+            Arc::make_mut(&mut project.board).arcs.clear();
+        }),
+    ];
+    for tamper in arc_tampers {
+        let err = fixture.session.apply_routing_proposal_with_prepared_transform(&proposal, tamper).unwrap_err();
+        assert!(matches!(err, CommandError::Unavailable(ref msg) if msg.contains("circular arc")), "unexpected error: {err:?}");
+        assert_eq!(fixture.session.revision(), before_rev);
+        assert!(Arc::ptr_eq(&before_snapshot, &fixture.session.snapshot().unwrap()));
+        assert_eq!(fixture.session.project().unwrap().board.arcs, std::slice::from_ref(&arc));
+    }
+
+    // Untampered apply succeeds and proves the arc stayed unchanged by SHA-256 digest.
+    let applied = fixture.session.apply_routing_proposal_with_census(&proposal).unwrap();
+    assert_eq!(applied.census.preserved_arcs, 1);
+    assert_eq!(applied.census.arcs_digest.len(), 64);
+    assert!(applied.census.arcs_digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert_eq!(applied.census.added_tracks, 5);
+    assert_eq!(applied.census.added_vias, 2);
+    assert_eq!(fixture.session.project().unwrap().board.arcs, [arc]);
+}
+
+#[test]
+fn census_gate_catches_and_rolls_back_tampering_without_partial_edits() {
+    use crate::board::{teardrop, zones::Hatch};
+
+    let (mut fixture, locked_track, locked_via, _zone_id) = census_gate_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query_initial = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal_initial = build_five_track_proposal(&fixture, &query_initial);
+    // Create a redo stack entry so rollback must also preserve existing undo and redo history.
+    fixture.session.apply_routing_proposal(&proposal_initial).unwrap();
+    fixture.session.apply("edit.undo", &json!({})).unwrap();
+
+    let log = Arc::new(EditLog::default());
+    fixture.session.observe_edits(Some(log.clone()));
+
+    let before_rev = fixture.session.revision();
+    let before_snapshot = fixture.session.snapshot().unwrap();
+    let before_census = fixture.session.snapshot_census(target).unwrap().census;
+    let before_bytes = encode_documents(before_snapshot.clone()).unwrap();
+    let before_history = (fixture.session.undo.len(), fixture.session.redo.len());
+    assert!(before_history.0 > 0 && before_history.1 > 0);
+
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let proposed_track_id = proposal.tracks().next().unwrap().id;
+    let proposed_via_id = proposal.vias().next().unwrap().id;
+    let front = fixture.front;
+
+    type Tamper = Box<dyn FnOnce(&mut Project)>;
+    let cases: Vec<(&str, Tamper)> = vec![
+        (
+            "mutate existing track geometry",
+            Box::new(move |project| {
+                let track = Arc::make_mut(&mut project.board).tracks.iter_mut().find(|t| t.id == locked_track).unwrap();
+                track.end.y_nm -= 1;
+            }),
+        ),
+        (
+            "unlock existing locked track",
+            Box::new(move |project| {
+                let track = Arc::make_mut(&mut project.board).tracks.iter_mut().find(|t| t.id == locked_track).unwrap();
+                track.locked = false;
+            }),
+        ),
+        (
+            "delete existing track",
+            Box::new(move |project| {
+                Arc::make_mut(&mut project.board).tracks.retain(|t| t.id != locked_track);
+            }),
+        ),
+        (
+            "mutate existing locked via",
+            Box::new(move |project| {
+                let via = Arc::make_mut(&mut project.board).vias.iter_mut().find(|v| v.id == locked_via).unwrap();
+                via.locked = false;
+            }),
+        ),
+        (
+            "mutate existing footprint",
+            Box::new(move |project| {
+                let footprint = &mut Arc::make_mut(&mut project.board).footprints_mut()[0];
+                footprint.locked = !footprint.locked;
+            }),
+        ),
+        (
+            "mutate existing drawing",
+            Box::new(move |project| {
+                let drawings = Arc::make_mut(&mut project.board).drawings.as_mut().unwrap();
+                drawings.items[0].points[0].x_nm -= 1;
+            }),
+        ),
+        (
+            "mutate existing zone",
+            Box::new(move |project| {
+                Arc::make_mut(&mut project.board).zones[0].options.priority += 1;
+            }),
+        ),
+        (
+            "mutate existing zone hatch",
+            Box::new(move |project| {
+                let hatch = Hatch { line_width_nm: 300_000, gap_nm: 500_000, angle_mdeg: 45_000 };
+                Arc::make_mut(&mut project.board).zones[0].options.hatch = Some(hatch);
+            }),
+        ),
+        (
+            "inject undeclared extra track",
+            Box::new(move |project| {
+                Arc::make_mut(&mut project.board).tracks.push(Track {
+                    id: Uuid::from_u128(0xdead_beef_0001),
+                    locked: false,
+                    layer: front,
+                    width_nm: DEFAULT_WIDTH_NM,
+                    start: Point { x_nm: 0, y_nm: -8_000_000 },
+                    end: Point { x_nm: 1_000_000, y_nm: -8_000_000 },
+                });
+            }),
+        ),
+        (
+            "drop declared proposed track",
+            Box::new(move |project| {
+                Arc::make_mut(&mut project.board).tracks.retain(|t| t.id != proposed_track_id);
+            }),
+        ),
+        (
+            "alter declared proposed track width",
+            Box::new(move |project| {
+                let track = Arc::make_mut(&mut project.board).tracks.iter_mut().find(|t| t.id == proposed_track_id).unwrap();
+                track.width_nm += 1;
+            }),
+        ),
+        (
+            "inject undeclared extra via",
+            Box::new(move |project| {
+                Arc::make_mut(&mut project.board).vias.push(Via {
+                    id: Uuid::from_u128(0xdead_beef_0002),
+                    net_assignment: None,
+                    locked: false,
+                    stitch_group: None,
+                    protection: None,
+                    span: None,
+                    at: Point { x_nm: 0, y_nm: -7_000_000 },
+                    diameter_nm: 600_000,
+                    drill_nm: 300_000,
+                    test_points: Default::default(),
+                });
+            }),
+        ),
+        (
+            "drop declared proposed via",
+            Box::new(move |project| {
+                Arc::make_mut(&mut project.board).vias.retain(|v| v.id != proposed_via_id);
+            }),
+        ),
+        (
+            "inject unsupported teardrop",
+            Box::new(move |project| {
+                Arc::make_mut(&mut project.board).teardrops.push(teardrop::Record {
+                    id: Uuid::from_u128(0xdead_beef_0003),
+                    via: locked_via,
+                    track: locked_track,
+                    parameters: teardrop::Parameters {
+                        length: teardrop::Length::Percent(20),
+                        max_length_nm: None,
+                        width_pct: 100,
+                        max_width_nm: None,
+                    },
+                });
+            }),
+        ),
+        (
+            "drop accepted baseline net membership",
+            Box::new(move |project| {
+                if let Some(baseline) = Arc::make_mut(&mut project.board).baseline.as_mut() {
+                    Arc::make_mut(baseline).nets.clear();
+                }
+            }),
+        ),
+    ];
+
+    for (label, tamper) in cases {
+        let err = fixture.session.apply_routing_proposal_with_prepared_transform(&proposal, tamper).unwrap_err();
+        assert!(matches!(err, CommandError::Unavailable(_)), "case `{label}` expected Unavailable, got {err:?}");
+        assert_eq!(fixture.session.revision(), before_rev, "case `{label}` advanced revision");
+        assert!(Arc::ptr_eq(&before_snapshot, &fixture.session.snapshot().unwrap()), "case `{label}` mutated live snapshot");
+        assert_eq!((fixture.session.undo.len(), fixture.session.redo.len()), before_history, "case `{label}` corrupted history stacks");
+        assert!(log.0.lock().unwrap().is_empty(), "case `{label}` emitted committed edit");
+        assert_eq!(fixture.session.snapshot_census(target).unwrap().census, before_census, "case `{label}` changed live census");
+        assert_eq!(encode_documents(fixture.session.snapshot().unwrap()).unwrap(), before_bytes, "case `{label}` changed project bytes");
+    }
+
+    // Retry with the untampered proposal succeeds cleanly after all rolled-back attempts.
+    let applied = fixture.session.apply_routing_proposal_with_census(&proposal).unwrap();
+    assert_eq!(applied.revision, before_rev + 1);
+    assert_eq!(applied.census.before, before_census);
+    assert_eq!(applied.census.added_tracks, 5);
+    assert_eq!(applied.census.added_vias, 2);
+    assert_eq!(log.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn census_gate_handles_empty_proposal_and_readonly_or_stale_refusals() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let before_rev = fixture.session.revision();
+    let before_snapshot = fixture.session.snapshot().unwrap();
+    let before_census = fixture.session.snapshot_census(target).unwrap().census;
+
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let empty = RoutingProposal::new(&query);
+    let report = fixture.session.apply_routing_proposal_with_census(&empty).unwrap();
+    assert_eq!(report.revision, before_rev);
+    assert_eq!(report.census.before, before_census);
+    assert_eq!(report.census.after, before_census);
+    assert_eq!(report.census.added_tracks, 0);
+    assert_eq!(report.census.added_vias, 0);
+    assert!(Arc::ptr_eq(&before_snapshot, &fixture.session.snapshot().unwrap()));
+
+    // Read-only sessions cannot apply proposals and leave census untouched.
+    let mut readonly = Session::with_scope(crate::SessionScope::ReadOnly);
+    readonly.open_snapshot(before_snapshot.clone());
+    let ro_query = readonly.clearance_query(target, 200_000).unwrap();
+    let ro_proposal = build_five_track_proposal(&fixture, &ro_query);
+    assert!(readonly.apply_routing_proposal_with_census(&ro_proposal).is_err());
+    assert_eq!(readonly.snapshot_census(target).unwrap().census.digests, before_census.digests);
+    assert!(Arc::ptr_eq(&before_snapshot, &readonly.snapshot().unwrap()));
 }

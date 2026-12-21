@@ -180,6 +180,7 @@ impl Courtyard {
                         items: vec![owner.into(), self.id.clone()],
                         clearance: None,
                         nets: Vec::new(),
+                        measure: None,
                     }),
                     Err(message) => BoardView::rule_area_error(message, found),
                     _ => {}
@@ -238,6 +239,7 @@ impl Courtyard {
             items: vec![self.id.clone(), other.id.clone()],
             clearance: None,
             nets: Vec::new(),
+            measure: None,
         })
     }
 }

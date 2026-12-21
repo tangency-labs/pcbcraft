@@ -224,12 +224,18 @@ impl PcbApp {
     fn unload_project(&mut self) {
         self.checkpoint_arrangements();
         self.arrangements.release_project();
+        #[cfg(target_arch = "wasm32")]
+        let recovery_error = self.browser_recovery.discard_open().err();
+        #[cfg(not(target_arch = "wasm32"))]
+        let recovery_error: Option<String> = None;
         self.session.close_project();
         self.files.release_project();
         self.views.bind_opened_project(&self.session);
         self.file_notice = None;
-        self.message = None;
+        self.message = recovery_error.map(|error| format!("Project closed, but its recovery copy could not be removed: {error}"));
         self.show_home();
+        #[cfg(target_arch = "wasm32")]
+        self.warn_before_leaving();
     }
 
     /// Draw the question and act on the answer. Save starts the ordinary save, which asks for a

@@ -254,7 +254,7 @@ dimension-connected group as one rigid body:
 For boards with dimensions, the first applicable feature in this list selects
 the board format:
 
-- A non-default Update PCB removal limit (97).
+- A non-default Update PCB removal limit (101), jumper waivers (100), blind or buried vias (99), drill or slot limits or their waivers (98), or waived findings (97).
 - A hatched copper zone (95), non-default readable reference text (94), pair
   members or pair skew limits in matching groups (93), parallel run rules (92),
   or code drawings (91).

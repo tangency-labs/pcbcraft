@@ -108,8 +108,8 @@ Each pane's navigation bar publishes `canvas_navigation:VIEW_ID:ACTION`, where
 `ACTION` is `zoom_out`, `zoom_in`, `fit` or `zoom_selection`; a button folded
 into **More** keeps its name and appears once **More**
 (`canvas_navigation:VIEW_ID:more`) is open. **Zoom to selection** exists only on
-schematic and PCB canvases and is reported as disabled while the view has no
-selection. A click acts on that view's camera without focusing its pane.
+schematic, PCB and 3D Render canvases and is reported as disabled while the view
+has no selection; a 3D Render pane counts the parts it outlines. A click acts on that view's camera without focusing its pane.
 
 In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 `board_layer:VIEW_ID:LAYER_ID:visibility` toggles its visibility, and
@@ -236,6 +236,8 @@ Over a pad, copper or airwire with a persistent net, the `board` menu also has
 `ratsnest:hide` or `ratsnest:show`, `ratsnest:only` and `ratsnest:all`, for
 example `canvas_menu:VIEW_ID:board:ratsnest:only`; `all` is disabled while the
 view's filter is in its default state, with no net hidden and no show-only choice.
+Over a pad or via it has `test_point:mark`, or `test_point:remove` for one that is
+[marked](../pcb/test-points.md#mark-a-single-pad-or-via).
 In PCB Layout the Net Inspector publishes `net_inspector:VIEW_ID:net:NET` for each
 row and, once the board has accepted connectivity, `net_inspector:VIEW_ID:ratsnest:NET`
 for its ratsnest eye, keyed by persistent net UUID, and
@@ -257,8 +259,17 @@ In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
 fields for a symbol, text note, net label, or sheet. Sheet parameter fields
 include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
 under the sheet prefix.
+Dismissible workspace cards publish `panel:TITLE:close` on the header ×, including
+when collapsed. Use the displayed title, such as `panel:Browser:close` or
+`panel:Net Inspector:close`. This leaves existing body actions available when expanded.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
+Browser uses these controls and retains `browser:VIEW_ID:collapse` for compatibility.
+Net Inspector, Comments and Pour Inspector use these too. Pour Inspector
+collapses through `panel:Pour Inspector:collapse` or the legacy
+`pour_inspector:VIEW_ID:collapse` handle and keeps its rows, overview
+and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
+`:reset_size` to the Position menu where they apply.
 Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
 by the typed net selection. Discover the current prefix with `ui.handles`
 after selecting the nets. Definition editors use
@@ -336,7 +347,11 @@ name, such as `copper:mounting:mode` or `opening:mounting_mask:width`.
 Custom dimensions appear after choosing Custom. The pad modal also exposes
 `cancel`. The inline footprint inspector uses
 `footprint_transform:VIEW_ID:FOOTPRINT_ID:KEY` for pose controls and
-`silkscreen`.
+`silkscreen`. For one selected capacitor, its **Placement constraints**, in the schematic
+and in PCB Layout, publish
+`properties:decoupling:VIEW_ID:KEY` with `pin`, `limit` and `clear`. Open `pin`
+before clicking `pin:component-N:PIN` for a pin of part `component-N`; see
+[decoupling distance](../pcb/decoupling.md#in-properties).
 
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
@@ -349,7 +364,10 @@ clicking a choice: `via_protection:board_default` or
 value such as `via_protection:filled_capped`. Selected circular arcs add
 `arc_width` and `arc_layer`; open `arc_layer` before clicking
 `arc_layer:LAYER_ID` for a copper layer. After changing the selection,
-discover its handles again.
+discover its handles again. A single selected via or pad also has a
+[test point](../pcb/test-points.md#mark-a-single-pad-or-via) side for each purpose under
+`test_point:VIEW_ID:VIA_ID` or `test_point:VIEW_ID:FOOTPRINT_ID:PAD`, such as
+`assembly`; open it before clicking a choice such as `assembly:top`.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
 `toolbar:Checks:Voltage Drop`. The trial publishes named controls under

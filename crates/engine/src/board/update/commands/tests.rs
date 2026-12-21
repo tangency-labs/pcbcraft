@@ -210,7 +210,7 @@ fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
     (0..count)
         .map(|index| {
-            edit(session, PLACE_RESISTOR, json!({"x_nm":20_000_000 + index * 10_000_000,"y_nm":0}));
+            edit(session, PLACE_RESISTOR, json!({"x_nm":20_000_000 + index * 10_000_000,"y_nm":0,"connect_pins":false}));
             let id = *session.project().unwrap().components.last_key_value().unwrap().0;
             if assign {
                 edit(

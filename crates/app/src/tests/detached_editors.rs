@@ -2996,6 +2996,29 @@ fn chamfer_dialog_renders_in_detached_board_window() {
     child_rect(&peer, "Chamfer Outline Corners");
 }
 
+#[test]
+fn outline_preview_closes_only_with_its_owner() {
+    for close_owner in [false, true] {
+        let (mut h, _peer) = multi_window();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "Open PCB Layout in new window");
+        h.run_steps(4);
+        let view = h.state().views.hosts[&HostId(1)].focused;
+        let revision = h.state().session.revision();
+        h.state_mut().dialog = Dialog::OutlinePreview { view, params: json!({}), loops: 1, replaced: 1 };
+        let host = if close_owner { HostId(1) } else { h.state().views.main };
+        let ctx = h.ctx.clone();
+        h.state_mut().close_editor_host(host, &ctx);
+        if close_owner {
+            assert!(matches!(h.state().dialog, Dialog::None));
+        } else {
+            assert!(matches!(h.state().dialog, Dialog::OutlinePreview { .. }));
+            assert_eq!(h.state().dialog_host(), HostId(1));
+        }
+        assert_eq!(h.state().session.revision(), revision);
+    }
+}
+
 /// Statistics opened from a detached board window draw there, and a click on a smallest feature
 /// frames the board in that view, leaving the main window's schematic where it was.
 #[test]

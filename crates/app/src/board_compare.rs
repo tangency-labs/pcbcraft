@@ -334,7 +334,7 @@ impl State {
         let mut action = None;
         let mut close = false;
         let id = ui.scope_id().with("board_compare");
-        let (rect, collapse) =
+        let (rect, collapse, header_close) =
             workspace::named_floating_card_width(ui, id, "Compare boards", area, self.collapsed, true, CARD_WIDTH, "board_compare:collapse", |ui| {
                 properties::inspector_body(ui);
                 if let Some(earlier) = &self.earlier {
@@ -398,7 +398,7 @@ impl State {
         if collapse {
             self.collapsed = !self.collapsed;
         }
-        if close {
+        if close || header_close {
             self.close();
             return None;
         }
@@ -564,6 +564,7 @@ fn data_name(data: BoardData) -> &'static str {
         BoardData::Setup => "layers and stackup",
         BoardData::Rules => "design rules",
         BoardData::MatchingGroups => "length-matching groups",
+        BoardData::Waivers => "waived findings",
         BoardData::PourKeepouts => "pour keepouts",
         BoardData::ViaProtection => "via protection",
         BoardData::SilkscreenStyle => "silkscreen style",
@@ -771,6 +772,7 @@ impl PcbApp {
                     &self.keymap,
                     None,
                     None,
+                    false,
                 )
             })
         });
