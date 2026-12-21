@@ -277,11 +277,8 @@ fn test_point_plot_preserves_circular_arc_outlines_and_straight_edges() {
         assert!(close(outline[1], map(20_000_000, -8_000_000, mirrored)));
         assert!(close(outline[n - 2], map(20_000_000, 12_000_000, mirrored)));
         assert!(close(outline[n - 1], map(-10_000_000, 12_000_000, mirrored)));
-        let peak_x = if mirrored {
-            outline.iter().map(|p| p[0]).fold(f64::MAX, f64::min)
-        } else {
-            outline.iter().map(|p| p[0]).fold(f64::MIN, f64::max)
-        };
+        let peak_x =
+            if mirrored { outline.iter().map(|p| p[0]).fold(f64::MAX, f64::min) } else { outline.iter().map(|p| p[0]).fold(f64::MIN, f64::max) };
         assert!((peak_x - map(30_000_000, 2_000_000, mirrored)[0]).abs() < 0.1);
         assert_eq!(dots.len(), 1);
         assert!(close(dots[0], map(pad_center.x_nm, pad_center.y_nm, mirrored)));
