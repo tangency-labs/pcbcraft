@@ -792,7 +792,7 @@ fn legacy_unrecorded_license_symbol_preview_and_apply_preserve_inferred_simulati
     assert_eq!(binding.model, crate::library::SimulationModel::VoltageSource);
     assert_eq!(binding.terminals, vec!["1".to_owned(), "2".to_owned()]);
 
-    let reopened = decode_documents(&encode_documents(after).unwrap()).unwrap();
+    let reopened = decode_documents(&encode_documents(after.clone()).unwrap()).unwrap();
     let reopened_def = &reopened.components[&ordinal].definition;
     assert_eq!(reopened_def.simulation, def.simulation);
     assert_eq!(reopened_def.provenance, def.provenance);
