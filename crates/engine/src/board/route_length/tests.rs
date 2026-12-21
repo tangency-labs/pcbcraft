@@ -348,6 +348,14 @@ fn serpentine_of_thousands_of_segments_measures_exactly() {
     assert_eq!(path["object_total"], reply["route_length"]["totals"]["tracks"]);
     assert_eq!(path["objects"].as_array().unwrap().len(), 1000);
     assert_eq!(path["stub_total"], 0);
+
+    // Internal callers measure the same path with every object listed; only the reply is capped.
+    let snapshot = session.snapshot().unwrap();
+    let internal = super::measure_routes(&snapshot, &json!({"target": target, "from": from, "to": to})).unwrap();
+    let objects = internal["path"]["objects"].as_array().unwrap();
+    assert_eq!(objects.len() as u64, path["object_total"].as_u64().unwrap(), "the internal path lists every object");
+    assert!(objects.len() > 1000);
+    assert_eq!(&objects[..1000], path["objects"].as_array().unwrap().as_slice(), "the reply lists the first objects in walking order");
 }
 
 /// A track duplicating part of a path segment overlaps it over a length: both

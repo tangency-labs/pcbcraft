@@ -189,7 +189,9 @@ not counted, and segment copper ending inside the pad is measured from its own
 end, as for `pcb.measure_routes`. Pin and package delays and tuning are not part of this command. A
 [matching group](../formats/matching-groups.md) can store a signal path as a
 `path` member; `pcb.matching_group_report` measures it with this command's
-automatic chain.
+automatic chain, lists each segment's length, and names the segment
+[`pcb.tune_track_length`](length-tuning.md#tuning-to-a-matching-group) meanders to bring the
+whole path to the group's target.
 
 ## How it is computed
 
