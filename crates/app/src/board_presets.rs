@@ -478,19 +478,32 @@ impl PcbApp {
                 }
             }
         }
+        // The same ribbon dropdown as the track width and via size pickers, so it sits on their
+        // line with their caption and fits their slot.
         const SIDES: &str = "Bumps";
+        let handle = format!("routing_size:{}:tune_sides", view.0);
+        let choices = [(false, "one", "One side"), (true, "both", "Both sides")];
+        let current = choices.iter().find(|(both, _, _)| *both == tune.both_sides).map_or("", |(_, _, name)| *name);
         let mut both = tune.both_sides;
         workspace::ribbon_field(ui, SIDES, compact, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
-                pcbcraft_chrome::menu::named_choice(
-                    ui,
-                    SIDES,
-                    &mut both,
-                    &[(false, "one", "One side"), (true, "both", "Both sides")],
-                    &format!("routing_size:{}:tune_sides", view.0),
-                );
+                let response = controls::Choice::from_id_salt(SIDES)
+                    .selected_text(current)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for (value, key, name) in choices {
+                            let response = ui.selectable_label(value == both, name);
+                            automation::publish(ui, &response, format!("{handle}:{key}"));
+                            if response.clicked() {
+                                both = value;
+                            }
+                        }
+                    })
+                    .response;
+                automation::publish(ui, &response, &handle);
+                response.accessible_name("Meander bumps")
             })
-            .response
+            .inner
         });
         tune.both_sides = both;
     }

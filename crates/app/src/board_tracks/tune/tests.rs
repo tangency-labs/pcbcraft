@@ -74,6 +74,20 @@ fn the_pair_partner_is_the_nearest_parallel_track_beside_it() {
     assert!(partner_track(&own, [&beyond]).is_none());
 }
 
+/// A short stub of the other net beside one end of a long track is not its partner, even when it
+/// is nearer than the track that runs beside the whole length; a stub alone gives no partner.
+#[test]
+fn a_short_stub_beside_one_end_is_not_the_partner() {
+    let layer = fresh_id();
+    let own = track(layer, p(0, 0), p(20_000_000, 0));
+    let stub = track(layer, p(0, 300_000), p(1_500_000, 300_000));
+    let beside = track(layer, p(0, 600_000), p(20_000_000, 600_000));
+    assert_eq!(partner_track(&own, [&stub, &beside]).map(|t| t.id), Some(beside.id));
+    assert!(partner_track(&own, [&stub]).is_none());
+    // Hovering the stub, the long track beside all of it is its partner.
+    assert_eq!(partner_track(&stub, [&own]).map(|t| t.id), Some(own.id));
+}
+
 /// The groups listing a member, in order, and the choice that G steps wraps around them.
 #[test]
 fn groups_hold_the_member_and_g_cycles_through_them() {
@@ -148,11 +162,84 @@ fn the_label_reads_lengths_and_refusals() {
     assert_eq!(label("CLK", &json!({"added_nm": 2_540_000}), None, Unit::Mil), "CLK +100.0 mil");
 
     let reason = "the meander would come 50000 nm from track abc (net GND), inside the 200000 nm clearance; lower amplitude_max_nm, change side";
-    assert_eq!(readable(reason, Unit::Mm), "The meander would come 0.05 mm from track abc (net GND), inside the 0.2 mm clearance");
+    assert_eq!(readable(reason, Unit::Mm), "The meander would come 0.05 mm from track abc (net GND), inside the 0.20 mm clearance");
+    assert_eq!(readable("inside the 254000 nm clearance", Unit::Mil), "Inside the 10.0 mil clearance");
+}
+
+/// Every figure of a list sharing one trailing unit is converted, at the label's precision, and
+/// parameter names read as words, including names the tool has no wording for.
+#[test]
+fn refusals_convert_ranges_and_name_parameters_in_words() {
+    assert_eq!(
+        readable("the window is 1500000 to 1600000 nm, or 1000000, 2000000 and 3000000 nm wide", Unit::Mm),
+        "The window is 1.50 to 1.60 mm, or 1.00, 2.00 and 3.00 mm wide"
+    );
+    assert_eq!(
+        readable(
+            "amplitude_min_nm must be at least 450000 nm (width plus spacing plus one corner cut) so the bump's corners keep the spacing",
+            Unit::Mm
+        ),
+        "The smallest bump height must be at least 0.45 mm (width plus spacing plus one corner cut) so the bump's corners keep the spacing"
+    );
+    assert_eq!(readable("from_nm 0 to 5000000 nm leaves 0 nm for bumps", Unit::Mm), "From 0.00 to 5.00 mm leaves 0.00 mm for bumps");
+    assert_eq!(readable("between 1 and 2 bumps", Unit::Mm), "Between 1 and 2 bumps", "counts without a unit stay");
+    assert_eq!(readable("track abc (net clk_in) is 100000 nm away", Unit::Mm), "Track abc (net clk_in) is 0.10 mm away", "net names stay");
+}
+
+/// The planner refusals the pointer meets most say what to do there: move further out, lower the
+/// spacing, or tune a longer stretch.
+#[test]
+fn common_refusals_say_what_to_do() {
     assert_eq!(
         readable("amplitude_max_nm 100000 nm is below the minimum amplitude 450000 nm", Unit::Mm),
-        "The meander height 0.1 mm is below the minimum amplitude 0.45 mm"
+        "Move further out: a bump needs at least 0.45 mm of height"
     );
+    assert_eq!(
+        readable("2403124 nm falls between 1 and 2 bumps within amplitudes 1500000 to 1600000 nm; widen the amplitude range", Unit::Mm),
+        "2.40 mm to add falls between 1 and 2 bumps: move further out for 1, or lower the spacing for 2"
+    );
+    let full = "the side-by-side stretch of the two tracks holds at most 1 bumps, which add at most 2000000 nm at amplitude_max_nm \
+        1000000 nm; 3000000 nm is needed. Raise amplitude_max_nm or tune a longer side-by-side stretch";
+    assert_eq!(
+        readable(full, Unit::Mm),
+        "The side-by-side stretch of the two tracks holds 1 bump, 2.00 mm at this height; 3.00 mm is needed: move further out or tune a longer stretch"
+    );
+}
+
+/// A refused request draws no meander, so the last good one cannot linger deeper than the label
+/// says; a newer request dims it, a commit keeps it, and on the track itself nothing is drawn.
+/// While a meander is drawn, the copper painter leaves out the tracks it replaces.
+#[test]
+fn a_refusal_leaves_no_earlier_meander_behind() {
+    let (old, new) = (json!({"amplitude_max_nm": 1_000_000}), json!({"amplitude_max_nm": 2_000_000}));
+    assert_eq!(shown_ink(&old, Some(&old), false, false), Some(true));
+    assert_eq!(shown_ink(&old, Some(&new), false, false), Some(false), "dimmed while the newer request is planned");
+    assert_eq!(shown_ink(&old, Some(&new), false, true), None, "refused: drawn not at all");
+    assert_eq!(shown_ink(&old, Some(&old), true, true), Some(true), "a pending commit keeps its meander");
+    assert_eq!(shown_ink(&old, None, false, false), None, "no height on the track itself");
+
+    let layer = fresh_id();
+    let original = track(layer, p(0, 0), p(10_000_000, 0));
+    let mut tool = TuneTool { tool: true, unit: Unit::Mm, ..TuneTool::default() };
+    tool.target = Some(Target {
+        source: ViewInput::picture(BoardTarget { project: fresh_id(), board: fresh_id() }),
+        copper: Copper::Track(original.clone()),
+        name: "RXD2".into(),
+        groups: Vec::new(),
+        member: None,
+    });
+    tool.shown =
+        Some(Shown { params: old.clone(), paths: vec![vec![original.start, original.end]], width_nm: original.width_nm, label: String::new() });
+    tool.requested = Some(old);
+    assert_eq!(tool.replaced(false, false), [original.id]);
+    assert!(tool.replaced(false, true).is_empty(), "the straight track shows again after a refusal");
+    assert_eq!(
+        tool.refusal(Some("the meander would come 50000 nm from track abc")).as_deref(),
+        Some("The meander would come 0.05 mm from track abc")
+    );
+    assert_eq!(tool.refusal(None), None);
+    tool.off = Some("This track is locked. Unlock it to tune it.".into());
+    assert_eq!(tool.refusal(None).as_deref(), Some("This track is locked. Unlock it to tune it."), "the tool's own advice stays");
 }
 
 /// The spacing field reads Auto or empty as the rules' spacing and refuses zero.

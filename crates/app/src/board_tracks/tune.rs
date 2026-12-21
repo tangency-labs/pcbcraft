@@ -8,7 +8,8 @@
 //! **Target.** A straight, unlocked track on the active layer highlights under the pointer and
 //! stays the target while the pointer moves away from it, until the pointer is over another
 //! track. A track of a saved differential pair takes the pair's other track with it: the parallel
-//! track of the other net beside it on the same layer, both highlighted and tuned together.
+//! track of the other net beside it on the same layer, along at least [`MIN_OVERLAP_SHARE`] of
+//! its length, both highlighted and tuned together.
 //!
 //! **Height and side.** The pointer's distance from the track (from the pair's centerline) is the
 //! meander's `amplitude_max_nm`, in steps of [`HEIGHT_STEP_NM`], and the side of the track it is on
@@ -38,6 +39,10 @@ pub(crate) const HEIGHT_STEP_NM: i64 = 10_000;
 
 /// Two tracks count as parallel when the sine of the angle between them is at most this.
 const PARALLEL_SINE: f64 = 1e-3;
+
+/// A pair track's partner must run beside at least this share of its length, so a short pad
+/// stub of the other net next to one end does not stand in for the partner of a long track.
+pub(crate) const MIN_OVERLAP_SHARE: f64 = 0.25;
 
 /// A matching group the target is a member of.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,6 +208,47 @@ impl TuneTool {
     pub(crate) fn spacing_label(&self, unit: Unit) -> String {
         self.spacing_nm.map_or_else(|| "Auto".to_owned(), |spacing| units::edit_label(spacing, unit))
     }
+
+    /// Why a click at the pointer adds nothing, in the words the pointer label and the status bar
+    /// both use ([`readable`]): why the track under the pointer cannot be tuned, or else the copper
+    /// worker's `refusal` while it answers a request for the target. `None` when neither applies.
+    pub(crate) fn refusal(&self, refusal: Option<&str>) -> Option<String> {
+        if let Some(reason) = &self.off {
+            return Some(readable(reason, self.unit));
+        }
+        refusal.filter(|_| self.requested.is_some() && self.target.is_some()).map(|reason| readable(reason, self.unit))
+    }
+
+    /// The meander to draw and whether at full strength, as [`shown_ink`] decides from whether a
+    /// commit is pending and whether the latest request was refused. `None` draws none.
+    fn visible(&self, committing: bool, refused: bool) -> Option<(&Shown, bool)> {
+        let shown = self.shown.as_ref().filter(|_| self.target.is_some())?;
+        shown_ink(&shown.params, self.requested.as_ref(), committing, refused).map(|full| (shown, full))
+    }
+
+    /// The tracks a drawn meander replaces, which the copper painter leaves out so the preview is
+    /// not drawn over the straight original; empty while no meander is drawn (see [`Self::visible`]).
+    pub(crate) fn replaced(&self, committing: bool, refused: bool) -> Vec<Uuid> {
+        match (&self.target, self.visible(committing, refused)) {
+            (Some(target), Some(_)) if self.tool => target.copper.tracks().iter().map(|track| track.id).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// How [`paint`] draws the last validated meander, planned for `shown`: `Some(true)` at full
+/// strength while it is being committed or answers the latest request, `Some(false)` dimmed while
+/// a newer request is planned, and `None` (not at all) once the latest request was refused or
+/// while nothing is requested, as with the pointer on the track itself. So a refusal never leaves
+/// an earlier, deeper meander behind its label.
+pub(crate) fn shown_ink(shown: &Value, requested: Option<&Value>, committing: bool, refused: bool) -> Option<bool> {
+    if committing {
+        return Some(true);
+    }
+    if refused {
+        return None;
+    }
+    requested.map(|requested| requested == shown)
 }
 
 /// Parse the spacing field: empty or `auto` is the rules' spacing (`None`), anything else a
@@ -257,7 +303,8 @@ pub(crate) fn side(offset_nm: f64, both: bool) -> &'static str {
 }
 
 /// The track of `candidates` that runs beside `track` as the other half of a pair: same layer and
-/// width, parallel, overlapping it along its length, and nearest to it. `None` when none does.
+/// width, parallel, beside at least [`MIN_OVERLAP_SHARE`] of `track`'s length, and nearest to it.
+/// `None` when none does; the commands then check the gap and the stretch both share.
 pub(crate) fn partner_track<'a>(track: &Track, candidates: impl IntoIterator<Item = &'a Track>) -> Option<&'a Track> {
     let (dx, dy) = ((track.end.x_nm - track.start.x_nm) as f64, (track.end.y_nm - track.start.y_nm) as f64);
     let length = dx.hypot(dy);
@@ -277,7 +324,8 @@ pub(crate) fn partner_track<'a>(track: &Track, candidates: impl IntoIterator<Ite
             }
             let (a, b) = (along(other.start), along(other.end));
             let overlap = a.max(b).min(length) - a.min(b).max(0.);
-            (overlap > 0.).then(|| (left_of((track.start, track.end), track.start, other.start).abs(), other))
+            (overlap > 0. && overlap >= MIN_OVERLAP_SHARE * length)
+                .then(|| (left_of((track.start, track.end), track.start, other.start).abs(), other))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, other)| other)
@@ -301,7 +349,7 @@ pub(crate) fn groups_of(inspected: &[Value], member: Member) -> Vec<Group> {
 /// with no partner track beside it, with a reason for the pointer label.
 fn resolve(view: BoardView<'_>, connectivity: Option<&Connectivity>, track: &Track, source: ViewInput) -> Result<Target, String> {
     if track.locked {
-        return Err("This track is locked; unlock it to tune it.".into());
+        return Err("This track is locked. Unlock it to tune it.".into());
     }
     let identity = connectivity.and_then(|connectivity| connectivity.copper_identity(&track.id));
     let name = connectivity.and_then(|connectivity| connectivity.nets.get(&track.id).cloned()).unwrap_or_else(|| "Track".into());
@@ -313,11 +361,11 @@ fn resolve(view: BoardView<'_>, connectivity: Option<&Connectivity>, track: &Tra
         let other = pair.partner(role);
         let candidates = view.tracks().iter().filter(|candidate| connectivity.and_then(|c| c.copper_membership(&candidate.id)) == Some(other));
         let partner = partner_track(track, candidates).ok_or_else(|| {
-            format!("No track of the other net of pair {} runs beside this one; tune a stretch where both run side by side.", pair.name)
+            format!("No track of the other net of pair {} runs beside this one. Tune a stretch where both run side by side.", pair.name)
         })?;
         let (positive, negative) = if role == PairRole::Positive { (track, partner) } else { (partner, track) };
         if positive.locked || negative.locked {
-            return Err("A track of this pair is locked; unlock it to tune the pair.".into());
+            return Err("A track of this pair is locked. Unlock it to tune the pair.".into());
         }
         let member = Member::Pair { pair: pair.id };
         return Ok(Target {
@@ -403,33 +451,125 @@ pub(crate) fn label(name: &str, report: &Value, group: Option<&str>, unit: Unit)
     }
 }
 
-/// A command refusal as the pointer label shows it: the first sentence part, before any advice
-/// for MCP clients after a semicolon, with `amplitude_max_nm` called the meander's height and
-/// whole nanometre figures (`50000 nm`) given in `unit`.
+/// `nm` in `unit` with the label's fixed decimals ([`fixed`]) and the unit's symbol.
+fn length(nm: i64, unit: Unit) -> String {
+    format!("{} {}", fixed(nm, unit), unit.symbol())
+}
+
+/// Engine parameter names a refusal can mention, in the words the pointer label uses.
+const PARAMETER_WORDS: [(&str, &str); 6] = [
+    ("amplitude_max_nm", "the meander height"),
+    ("amplitude_min_nm", "the smallest bump height"),
+    ("spacing_nm", "the spacing"),
+    ("add_length_nm", "the length to add"),
+    ("target_length_nm", "the target length"),
+    ("chamfer_nm", "the corner cut"),
+];
+
+/// Words that join the figures of one list sharing a trailing unit, as in `1500000 to 1600000 nm`.
+const LIST_JOINS: [&str; 4] = ["to", "and", "or", "-"];
+
+/// A command refusal as the pointer label and the status bar show it. Refusals the tool can
+/// explain better are reworded with what to do about them ([`advice`]); any other keeps its first
+/// part, before advice for MCP clients after a semicolon, with parameter names in words
+/// ([`PARAMETER_WORDS`], other `…_nm` names spelled out), amplitudes called heights, and
+/// nanometre figures in `unit` ([`lengths`]).
 pub(crate) fn readable(reason: &str, unit: Unit) -> String {
-    let reason = reason.split("; ").next().unwrap_or(reason).replace("amplitude_max_nm", "the meander height");
-    let words: Vec<&str> = reason.split(' ').collect();
+    let text = advice(reason, unit).unwrap_or_else(|| {
+        let first = reason.split("; ").next().unwrap_or(reason);
+        let named = PARAMETER_WORDS.iter().fold(first.to_owned(), |text, &(name, words)| text.replace(name, words));
+        let spelled: Vec<String> = named.split(' ').map(spelled_out).collect();
+        lengths(&spelled.join(" ").replace("amplitudes", "heights").replace("amplitude", "height"), unit)
+    });
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// A `snake_case` length parameter name in `word` (as `from_nm,`) spelled as words without its
+/// `_nm` unit suffix (`from,`); any other word, such as a net name, unchanged.
+fn spelled_out(word: &str) -> String {
+    let name = word.trim_end_matches(|c: char| c.is_ascii_punctuation());
+    let is_name = name.ends_with("_nm") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_') && !name.starts_with('_');
+    if !is_name {
+        return word.to_owned();
+    }
+    format!("{}{}", name.trim_end_matches("_nm").replace('_', " "), &word[name.len()..])
+}
+
+/// A whole-nanometre figure in `word`, as `(50000` or `1500000,`: its opening bracket, value and
+/// trailing comma. `None` for any other word.
+fn figure(word: &str) -> Option<(&str, i64, &str)> {
+    let (open, rest) = word.strip_prefix('(').map_or(("", word), |rest| ("(", rest));
+    let (digits, trail) = rest.strip_suffix(',').map_or((rest, ""), |digits| (digits, ","));
+    Some((open, digits.parse().ok()?, trail))
+}
+
+/// `text` with every nanometre figure in `unit`: a figure followed by `nm`, and each figure of a
+/// list that shares one trailing `nm` (`1500000 to 1600000 nm`, `1, 2 and 3 nm`), the unit's
+/// symbol written once after the last. Punctuation after `nm` stays.
+fn lengths(text: &str, unit: Unit) -> String {
+    let words: Vec<&str> = text.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let mut index = 0;
     while index < words.len() {
-        let word = words[index];
-        let (open, digits) = word.strip_prefix('(').map_or(("", word), |rest| ("(", rest));
-        let next = words.get(index + 1).copied().unwrap_or_default();
-        if let (Ok(nm), Some(rest)) = (digits.parse::<i64>(), next.strip_prefix("nm"))
-            && rest.chars().all(|c| c.is_ascii_punctuation())
-        {
-            out.push(format!("{open}{}{rest}", units::label(nm, unit)));
-            index += 2;
-            continue;
+        if figure(words[index]).is_some() {
+            // The list runs over figures and the words joining them, ending at its last figure.
+            let (mut last, mut next) = (index, index + 1);
+            while let Some(word) = words.get(next) {
+                if figure(word).is_some() {
+                    last = next;
+                } else if !LIST_JOINS.contains(word) {
+                    break;
+                }
+                next += 1;
+            }
+            let unit_word =
+                words.get(last + 1).and_then(|word| word.strip_prefix("nm")).filter(|rest| rest.chars().all(|c| c.is_ascii_punctuation()));
+            if let Some(rest) = unit_word {
+                for (at, word) in words.iter().enumerate().take(last + 1).skip(index) {
+                    out.push(match figure(word) {
+                        Some((open, nm, _)) if at == last => format!("{open}{}{rest}", length(nm, unit)),
+                        Some((open, nm, trail)) => format!("{open}{}{trail}", fixed(nm, unit)),
+                        None => (*word).to_owned(),
+                    });
+                }
+                index = last + 2;
+                continue;
+            }
         }
-        out.push(word.to_owned());
+        out.push(words[index].to_owned());
         index += 1;
     }
-    let mut text = out.join(" ");
-    if let Some(first) = text.get(..1) {
-        text = first.to_uppercase() + &text[1..];
+    out.join(" ")
+}
+
+/// Designer-facing wording, with what to do at the pointer, for the planner refusals the tool
+/// meets most: a pointer too close to the track for the smallest bump, a length that falls
+/// between two bump counts, and more length than the stretch holds at the pointer's height.
+/// `None` for any other reason.
+fn advice(reason: &str, unit: Unit) -> Option<String> {
+    let nm = |text: &str| text.strip_suffix(" nm").unwrap_or(text).parse::<i64>().ok().map(|nm| length(nm, unit));
+    if let Some(rest) = reason.strip_prefix("amplitude_max_nm ")
+        && let Some((_, least)) = rest.split_once(" is below the minimum amplitude ")
+    {
+        return Some(format!("Move further out: a bump needs at least {} of height", nm(least)?));
     }
-    text
+    if let Some((head, tail)) = reason.split_once(" falls between ") {
+        let add = nm(head.rsplit(' ').nth(1).unwrap_or(head))?;
+        let (fewer, more) = tail.split_once(" bumps")?.0.split_once(" and ")?;
+        let (fewer, more) = (fewer.parse::<u32>().ok()?, more.parse::<u32>().ok()?);
+        return Some(format!("{add} to add falls between {fewer} and {more} bumps: move further out for {fewer}, or lower the spacing for {more}"));
+    }
+    let (subject, rest) = reason.split_once(" holds at most ")?;
+    let (bumps, rest) = rest.split_once(" bumps, which add at most ")?;
+    let (most, rest) = rest.split_once(" at amplitude_max_nm ")?;
+    let needed = rest.split_once("; ")?.1.split_once(" is needed")?.0;
+    let noun = if bumps == "1" { "bump" } else { "bumps" };
+    Some(format!(
+        "{subject} holds {bumps} {noun}, {} at this height; {} is needed: move further out or tune a longer stretch",
+        nm(most)?,
+        nm(needed)?
+    ))
 }
 
 /// The tune context menu's actions.
@@ -633,42 +773,45 @@ pub(super) fn prepare_preview(
     }
 }
 
-/// Paint the tool: the target's tracks highlighted, the latest validated meander (dimmed while a
-/// newer request is pending or was refused) and the label beside the pointer, in the refusal
-/// colour with the command's reason when the meander does not fit there.
+/// Paint the tool: the target's tracks highlighted, the meander [`TuneTool::visible`] allows
+/// (dimmed while a newer request is planned; none after a refusal, so no earlier meander stays
+/// behind the refusal) with the highlight along it in place of the straight tracks it replaces,
+/// and the label beside the pointer, in the refusal colour with [`TuneTool::refusal`] when the
+/// meander does not fit there.
 pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
     let rect = response.rect;
     let pointer = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
     let tune = &state.tune;
     let selection = pcbcraft_chrome::canvas_scheme::active().selection;
+    let refused = state.preparation.refusal().is_some();
     if let Some(target) = &tune.target {
-        for track in target.copper.tracks() {
-            let ends = vec![camera.screen(track.start, rect), camera.screen(track.end, rect)];
-            pcbcraft_chrome::board::selection_halo(painter, ends, false, width_px(camera, rect, track.width_nm), selection);
-        }
-        if let Some(shown) = &tune.shown {
-            let current = match state.preparation.committing_params() {
-                Some(_) => true,
-                None => Some(&shown.params) == tune.requested.as_ref() && state.preparation.refusal().is_none(),
-            };
-            let dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
-            let p = if current { painter } else { &dimmed };
-            let layer = target.copper.tracks().first().map(|track| track.layer.to_string()).unwrap_or_default();
-            let color = layer_color(view, appearance, &layer);
-            for path in &shown.paths {
-                let points = path.iter().map(|point| camera.screen(*point, rect)).collect();
-                pcbcraft_chrome::board::routing_path(p, points, width_px(camera, rect, shown.width_nm), None, color);
+        let width = target.copper.tracks().first().map_or(0, |track| track.width_nm);
+        match tune.visible(state.preparation.committing_params().is_some(), refused) {
+            Some((shown, full)) => {
+                let dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
+                let p = if full { painter } else { &dimmed };
+                let layer = target.copper.tracks().first().map(|track| track.layer.to_string()).unwrap_or_default();
+                let color = layer_color(view, appearance, &layer);
+                let paths: Vec<Vec<Pos2>> = shown.paths.iter().map(|path| path.iter().map(|point| camera.screen(*point, rect)).collect()).collect();
+                // Every highlight goes under every path, so a pair's second halo cannot cover the first path.
+                for points in &paths {
+                    pcbcraft_chrome::board::selection_halo(painter, points.clone(), false, width_px(camera, rect, width), selection);
+                }
+                for points in paths {
+                    pcbcraft_chrome::board::routing_path(p, points, width_px(camera, rect, shown.width_nm), None, color);
+                }
+            }
+            None => {
+                for track in target.copper.tracks() {
+                    let ends = vec![camera.screen(track.start, rect), camera.screen(track.end, rect)];
+                    pcbcraft_chrome::board::selection_halo(painter, ends, false, width_px(camera, rect, track.width_nm), selection);
+                }
             }
         }
     }
     let Some(pointer) = pointer else { return };
-    if let Some(reason) = &tune.off {
-        refusal_at(painter, pointer, &readable(reason, tune.unit));
-        return;
-    }
-    let refusal = state.preparation.refusal().filter(|_| tune.requested.is_some() && tune.target.is_some());
-    if let Some(reason) = refusal {
-        refusal_at(painter, pointer, &readable(reason, tune.unit));
+    if let Some(reason) = tune.refusal(state.preparation.refusal()) {
+        refusal_at(painter, pointer, &reason);
     } else if let Some(shown) = tune.shown.as_ref().filter(|_| tune.requested.is_some()) {
         // The last validated label stays while a newer request is planned, as its meander does.
         label_at(painter, pointer, &shown.label);

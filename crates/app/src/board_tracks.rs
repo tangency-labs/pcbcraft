@@ -1084,6 +1084,17 @@ impl State {
             self.preparation.status().or_else(|| self.planning.status())
         }
     }
+    /// The tracks Route › Tune length's drawn meander replaces ([`tune::TuneTool::replaced`]),
+    /// which copper painting leaves out; empty while the tool draws no meander.
+    pub(super) fn tune_replaced(&self) -> Vec<Uuid> {
+        self.tune.replaced(self.preparation.committing_params().is_some(), self.preparation.refusal().is_some())
+    }
+    /// What the status bar adds to Route › Tune length's prompt: why a click at the pointer adds
+    /// nothing, in the pointer label's words ([`tune::TuneTool::refusal`]). The copper worker's
+    /// own lifecycle text ("Route prepared") is not shown for this tool.
+    pub(crate) fn tune_status(&self) -> Option<String> {
+        self.tune.refusal(self.preparation.refusal())
+    }
     /// Property controls remain read-only until the accepted copper edit is published or canceled.
     pub(super) fn committing(&self) -> bool {
         self.preparation.committing() || self.planning.committing()
@@ -2894,6 +2905,8 @@ pub(super) fn paint(
         draft.map_or((replacements, visible_moves), |draft| state.planning.immediate(draft, state.width_nm, state.first_only(ui.ctx())));
     let replacements = shove_ink(replacements, immediate, draft.map_or(&[], |d| d.replacements.as_slice()), |r| r.track, hatch_unconfirmed_previews);
     let working = |id: &Uuid, selected| dragged.contains_key(id) || dragged.is_empty() && selected || replacements.contains_key(id);
+    // The tune tool draws its meander in place of these tracks.
+    let tuned = state.tune_replaced();
     // Selected and dragged tracks keep rising above ordinary copper, so they join the active pass.
     let upper = |layer: Uuid, selected: bool, stroke: &Result<&Track, &ArcTrack>| {
         Some(layer) == active_layer || selected || drag_active && stroke.is_ok_and(|track| working(&track.id, selected))
@@ -2919,6 +2932,9 @@ pub(super) fn paint(
             Ok(track) => &track.id,
             Err(arc) => &arc.id,
         };
+        if tuned.contains(id) {
+            continue;
+        }
         let ink = net_colors.and_then(|palette| palette.track(id)).unwrap_or_else(|| layer_color(view, appearance, &layer.to_string()));
         // Dim inactive layers fades copper off the active layer before any net emphasis, so a
         // highlight dim multiplies with it; names keep the base ink and use the faded painter.

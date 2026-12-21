@@ -274,19 +274,24 @@ gets, in one undo step.
 
 1. Start the tool. Straight, unlocked tracks on the active layer highlight under the pointer.
    On a saved [differential pair](route-planning.md#differential-pairs), the track of the other
-   net that runs beside it, parallel, on the same layer and at the same width, highlights too,
-   and both are tuned together. A track stays the target while the pointer moves away from it,
+   net that runs beside it, parallel, on the same layer and at the same width, along at least a
+   quarter of its length, highlights too, and both are tuned together. A short stub of the other
+   net beside one end does not count. A track stays the target while the pointer moves away from it,
    until the pointer is over another track.
 2. Move along the track and to one side of it. The meander is previewed on that side. Its
    height is the pointer's distance from the track (for a pair, from its centerline), in steps
    of 10 µm, up to what the target needs.
+   The preview takes the place of the straight track it replaces.
 3. Click to add it, as one undo step. The tool stays active for the next track. **Esc** leaves
    it.
 
 A label at the pointer shows the net or pair, its length before and after, and what remains to
 the target, for example `RXD2 41.20 → 46.20 mm` and `group RX 0.00 mm left` (or `over`, past
-the target). If the meander does not fit, the label gives the command's reason in red, such as
-the track that is too close, and a click does nothing.
+the target). If the meander does not fit, the label gives the reason in red, lengths in the
+display unit, such as the track that is too close, and no meander is previewed; a click does
+nothing. Common reasons say what to do: move further out for taller bumps, lower the spacing,
+or tune a longer stretch. The status bar shows the same text. Long reasons wrap beside the
+pointer inside the canvas.
 
 - **Target.** When the net or pair is a member of a
   [matching group](../formats/matching-groups.md), the group's target sets the length: the tool
@@ -295,7 +300,8 @@ the track that is too close, and a click does nothing.
   switches between them. Signal-path members are not offered; tune them with the command.
   Otherwise the meander fills the segment with bumps of the pointer's height (`add_length_nm`
   with `at_most`), and the label shows the length added, such as `CLK +5.00 mm`.
-- **Options**, in the ribbon in place of the track and via sizes: **Spacing**, the meander's
+- **Options**, in the ribbon in place of the track and via sizes, under **Layer & tuning**:
+  **Spacing**, the meander's
   `spacing_nm` (**Auto** follows the rules as the command's default does), and **Bumps**, on
   **One side** (the pointer's) or alternating on **Both sides**.
 

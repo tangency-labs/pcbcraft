@@ -2005,7 +2005,7 @@ impl PcbApp {
                 workspaces: workspace::Workspaces { entries: &entries, search: Some(&search), ..WORKSPACES },
                 quick: &quick,
                 pinned_fields: if board { self.pinned_board_fields() } else { 0 },
-                controls_label: "Layer & sizes",
+                controls_label: if board && self.views.active.board.tracks.tune.tool { "Layer & tuning" } else { "Layer & sizes" },
             },
             |ui, section| match section {
                 workspace::RibbonSection::Commands(shown) => {
@@ -2676,9 +2676,13 @@ impl PcbApp {
                         ui.label(dim(self.views.active.board.tracks.bundle.prompt(&self.keymap)));
                     }
                     if self.views.active.board.tracks.tune.tool {
+                        // The tune tool's refusal in the pointer label's words, never the copper
+                        // worker's raw reason or route lifecycle text.
                         ui.label(dim(self.views.active.board.tracks.tune.prompt()));
-                    }
-                    if let Some(status) = self.views.active.board.tracks.preparation_status() {
+                        if let Some(status) = self.views.active.board.tracks.tune_status() {
+                            ui.label(dim(status));
+                        }
+                    } else if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
                     }
                     if !empty {

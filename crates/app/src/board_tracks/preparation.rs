@@ -604,7 +604,8 @@ impl PcbApp {
                                 if tracks.bundle.tool {
                                     tracks.bundle.notice = Some(error.clone());
                                 }
-                                self.message = Some(error);
+                                // A refused meander reads as the tune tool's pointer label does.
+                                self.message = Some(if tracks.tune.tool { super::tune::readable(&error, tracks.tune.unit) } else { error });
                             }
                         }
                     }
