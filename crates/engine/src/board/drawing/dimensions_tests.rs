@@ -173,9 +173,10 @@ fn self_intersection_collapse_and_fold_are_refused() {
     }
 }
 
-/// An outline with an arc edge is refused whole, since moving vertices would break the arc.
+/// With an arc edge only the width and height can be set. A rounded end counts towards the width,
+/// and it can't be made higher or lower without changing its radius.
 #[test]
-fn outlines_with_arc_edges_are_refused() {
+fn a_rounded_end_keeps_its_radius_and_refuses_edits_that_would_break_it() {
     let mut s = configured_session();
     let outline = layer(&s, LayerPurpose::Outline);
     let params = json!({"layer": outline, "points": [pt(0, 0), pt(40, 0), pt(40, 30), pt(0, 30)], "closed": true,
@@ -183,12 +184,135 @@ fn outlines_with_arc_edges_are_refused() {
     s.apply(ADD_DRAWING, &params).unwrap();
     let curved = s.project().unwrap().boards().next().unwrap().drawings()[0].id;
     let (revision, original) = (s.revision(), bytes(&s));
-    for params in [json!({"dimension": "width", "value_nm": 50 * MM}), json!({"dimension": "edge_length", "edge": 0, "value_nm": 50 * MM})] {
+    for (params, text) in [
+        (json!({"dimension": "height", "value_nm": 50 * MM}), "no straight edge"),
+        (json!({"dimension": "width", "value_nm": 15 * MM}), "more than 15 mm"),
+        (json!({"dimension": "edge_length", "edge": 0, "value_nm": 50 * MM}), "arc edges"),
+        (json!({"dimension": "corner", "vertex": 0, "x_nm": MM, "y_nm": MM}), "arc edges"),
+    ] {
         let error = set(&mut s, curved, params).unwrap_err().to_string();
-        assert!(error.contains("arc edges"), "{error}");
+        assert!(error.contains(text), "{error}");
         assert_eq!(s.revision(), revision);
         assert_eq!(bytes(&s), original);
     }
+    // 40 mm of straight edge and a radius of 15 mm: 55 mm wide.
+    set(&mut s, curved, json!({"dimension": "width", "value_nm": 50 * MM})).unwrap();
+    let drawing = s.project().unwrap().boards().next().unwrap().drawings()[0].clone();
+    assert_eq!(drawing.points, [pt(0, 0), pt(35, 0), pt(35, 30), pt(0, 30)]);
+    assert_eq!(drawing.arcs[0].center, pt(35, 15));
+    assert_eq!(drawing.extent(0), Some((0, 50 * MM)));
+}
+
+/// An 80 x 50 mm board with rounded corners of 2, 5, 30 and 10 mm, clockwise from the origin, or
+/// 0 for a sharp one.
+fn rounded(s: &mut Session, radii: [i64; 4]) -> Uuid {
+    use crate::EDIT_OUTLINE_CORNERS;
+    let outline = layer(s, LayerPurpose::Outline);
+    let id = add(s, outline, &[(0, 0), (80, 0), (80, 50), (0, 50)], true);
+    // From the last corner back, so a rounded corner doesn't renumber the ones still to do.
+    for (corner, radius) in radii.into_iter().enumerate().rev().filter(|(_, radius)| *radius > 0) {
+        let params = json!({"drawing": id, "style": "round", "size_nm": radius * MM, "corners": [corner], "expected_revision": s.revision()});
+        s.execute(EDIT_OUTLINE_CORNERS, &params).unwrap();
+    }
+    id
+}
+
+/// Every arc's radius in millimetres, checked to be tangent to the straight edges beside it.
+fn tangent_radii(s: &Session, id: Uuid) -> Vec<i64> {
+    let drawing = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.id == id).unwrap();
+    let n = drawing.points.len();
+    let across = |center: Point, a: Point, b: Point| (b.x_nm - a.x_nm) * (b.x_nm - center.x_nm) + (b.y_nm - a.y_nm) * (b.y_nm - center.y_nm);
+    drawing
+        .arcs
+        .iter()
+        .map(|arc| {
+            let [before, start, end, after] = [arc.edge + n - 1, arc.edge, arc.edge + 1, arc.edge + 2].map(|i| drawing.points[i % n]);
+            assert_eq!(across(arc.center, before, start), 0);
+            assert_eq!(across(arc.center, after, end), 0);
+            segment_length_nm(arc.center, start) / MM
+        })
+        .collect()
+}
+
+/// Width and height keep the other dimension, every radius and the anchored side, and Undo takes
+/// the whole edit back. One, four equal and four different corners work, also after a reload, and
+/// also where a corner is wider than half the board.
+#[test]
+fn a_board_with_rounded_corners_keeps_its_radii_when_resized() {
+    for radii in [[0, 2, 0, 0], [2; 4], [2, 5, 30, 10]] {
+        let mut s = configured_session();
+        let id = rounded(&mut s, radii);
+        let wanted: Vec<i64> = radii.into_iter().filter(|radius| *radius > 0).collect();
+        assert_eq!(tangent_radii(&s, id), wanted);
+        let original = bytes(&s);
+        let result = set(&mut s, id, json!({"dimension": "width", "value_nm": 85 * MM})).unwrap();
+        assert_eq!(result["outline_dimension"]["arcs"].as_array().unwrap().len(), wanted.len());
+        let drawing = |s: &Session| s.project().unwrap().boards().next().unwrap().drawings()[0].clone();
+        assert_eq!([drawing(&s).extent(0), drawing(&s).extent(1)], [Some((0, 85 * MM)), Some((0, 50 * MM))]);
+        assert_eq!(tangent_radii(&s, id), wanted);
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(bytes(&s), original);
+
+        // The other side stays with the end anchor, and a reloaded outline is still editable.
+        s.open_snapshot(decode_documents(&bytes(&s)).unwrap());
+        set(&mut s, id, json!({"dimension": "height", "value_nm": 60 * MM, "anchor": "end"})).unwrap();
+        assert_eq!([drawing(&s).extent(0), drawing(&s).extent(1)], [Some((0, 80 * MM)), Some((-10 * MM, 50 * MM))]);
+        assert_eq!(tangent_radii(&s, id), wanted);
+    }
+}
+
+/// A size its corners don't fit in names the limit, and a resize onto a cutout is refused. Neither
+/// changes the project.
+#[test]
+fn a_rounded_board_refuses_a_size_without_room() {
+    let mut s = configured_session();
+    let id = rounded(&mut s, [2, 5, 30, 10]);
+    let outline = layer(&s, LayerPurpose::Outline);
+    add(&mut s, outline, &[(60, 5), (70, 5), (70, 10), (60, 10)], true);
+    let (revision, original) = (s.revision(), bytes(&s));
+    for (params, text) in [
+        // The bottom edge holds 30 + 10 mm of corners, the right one 5 + 30 mm.
+        (json!({"dimension": "width", "value_nm": 40 * MM}), "more than 40 mm"),
+        (json!({"dimension": "height", "value_nm": 35 * MM}), "more than 35 mm"),
+        (json!({"dimension": "width", "value_nm": 65 * MM}), "another outline or cutout"),
+        (json!({"dimension": "width", "value_nm": 50 * MM}), "another outline or cutout"),
+    ] {
+        let error = set(&mut s, id, params).unwrap_err().to_string();
+        assert!(error.contains(text), "{error}");
+        assert_eq!(s.revision(), revision);
+        assert_eq!(bytes(&s), original);
+    }
+}
+
+/// An open chain with an arc has no size to set, and a size is refused when a part of the outline that
+/// stays reaches past it. A larger size that every part fits in still applies.
+#[test]
+fn a_curved_size_needs_a_closed_outline_and_is_reached() {
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let draw = |s: &mut Session, points: Vec<Point>, center: Point, closed: bool| {
+        let params = json!({"layer": outline, "points": points, "closed": closed,
+            "arcs": [{"edge": 1, "center": center, "direction": "clockwise"}], "expected_revision": s.revision()});
+        s.apply(ADD_DRAWING, &params).unwrap();
+        s.project().unwrap().boards().next().unwrap().drawings().last().unwrap().id
+    };
+    let open = draw(&mut s, vec![pt(0, 0), pt(40, 0), pt(40, 30), pt(0, 30)], pt(40, 15), false);
+    let error = set(&mut s, open, json!({"dimension": "width", "value_nm": 50 * MM})).unwrap_err().to_string();
+    assert!(error.contains("not a closed chain"), "{error}");
+
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let points = [(0, 0), (98, 0), (100, 2), (100, 20), (10, 20), (10, 40), (90, 50), (0, 60)].map(|(x, y)| pt(x, y));
+    let params = json!({"layer": outline, "points": points, "closed": true,
+        "arcs": [{"edge": 1, "center": pt(98, 2), "direction": "clockwise"}], "expected_revision": s.revision()});
+    s.apply(ADD_DRAWING, &params).unwrap();
+    let stepped = s.project().unwrap().boards().next().unwrap().drawings()[0].id;
+    let original = bytes(&s);
+    let error = set(&mut s, stepped, json!({"dimension": "width", "value_nm": 80 * MM})).unwrap_err().to_string();
+    assert!(error.contains("reaches farther"), "{error}");
+    assert_eq!(bytes(&s), original);
+    set(&mut s, stepped, json!({"dimension": "width", "value_nm": 110 * MM})).unwrap();
+    assert_eq!(s.project().unwrap().boards().next().unwrap().drawings()[0].extent(0), Some((0, 110 * MM)));
 }
 
 /// Shrinking an outer outline is refused when its new edge would cross a cut-out, and also when
