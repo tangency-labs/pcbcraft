@@ -907,6 +907,7 @@ fn wide_converter_materializes_each_output_only_once() {
     let nets: Vec<_> = (0..2 * WIDTH)
         .map(|index| NetInfo {
             index,
+            wired_or_named: true,
             net_id: None,
             rail_key: index.to_string(),
             name: format!("R{index}"),
