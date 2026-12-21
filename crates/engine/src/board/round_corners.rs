@@ -36,9 +36,29 @@ const PARALLEL_SINE: f64 = 1e-6;
 /// How far rounding the two ends of a segment to whole nanometres can move one end sideways
 /// against the other.
 const ENDS_ROUNDING_NM: f64 = 2.0;
-/// A new arc may come this much closer than the replaced corner did: integer centres and
-/// tangent points each round by up to about a nanometre.
+/// A new arc may come this much closer than the replaced corner did, when that corner was already
+/// inside the rule: integer centres and tangent points each round by up to about a nanometre.
 const CLEARANCE_SLACK_NM: f64 = 2.0;
+/// How much farther apart than the sharp pitch the outer arc of a pair bend is kept, so float
+/// noise in measuring two concentric integer arcs cannot read as a gap below the sharp one.
+const PAIR_ARC_MARGIN_NM: f64 = 1e-3;
+
+/// Whether new copper `gap_nm` from an obstacle breaks a `required_nm` rule that it is inside,
+/// where the sharp corner it replaces was `before_nm` from that obstacle. Only a corner that was
+/// already inside the rule may be followed by copper up to [`CLEARANCE_SLACK_NM`] closer still;
+/// copper that was clear must stay clear as stored, so an accepted rounding passes the design
+/// check (#1870).
+fn comes_nearer(before_nm: f64, gap_nm: f64, required_nm: f64) -> bool {
+    before_nm >= required_nm || before_nm > gap_nm + CLEARANCE_SLACK_NM
+}
+
+/// Whether `point` lies off the line through `track`'s ends, exactly in integer arithmetic. A leg
+/// whose new end is on that line lies within the old segment and needs no new clearance check.
+fn off_line(track: &Track, point: Point) -> bool {
+    let (dx, dy) = (track.end.x_nm as i128 - track.start.x_nm as i128, track.end.y_nm as i128 - track.start.y_nm as i128);
+    let (px, py) = (point.x_nm as i128 - track.start.x_nm as i128, point.y_nm as i128 - track.start.y_nm as i128);
+    dx * py - dy * px != 0
+}
 /// Endpoint overlap tolerance after rounding a single tangent point to whole nanometres.
 const MIN_REMAINING_NM: f64 = 2.0;
 /// Base overlap tolerance when both ends of the segment were rounded.
@@ -616,6 +636,72 @@ fn arc_end(centre: Point, start: Point, ideal: Vec2) -> Point {
     best.map_or(base, |(_, point)| point)
 }
 
+/// Which way the integer tangent points of an arc may round off their ideal positions.
+#[derive(Clone, Copy, Debug)]
+enum Keep {
+    /// The nearest integer points that keep the arc valid, as for a single corner.
+    Nearest,
+    /// The inner conductor of a pair bend: tangent points on their segment lines or inside them
+    /// (toward the bend centre), and the arc's end no farther from its centre than its start.
+    Inner,
+    /// The outer conductor of a pair bend: tangent points on their segment lines or outside them,
+    /// both at least `least_nm` from the arc's integer centre.
+    Outer { least_nm: f64 },
+}
+
+/// The integer point nearest `ideal`, within three nanometres of it, that `keep` allows: on or
+/// beyond its segment line on the side `keep` names, where `outward` is the unit direction from
+/// the bend centre through `ideal`, and within the radial bounds about `centre`. With `circle`
+/// (the start's squared distance from `centre`, and its square root) the point is an arc end
+/// and must stay within 0.9 nm of the start's circle, preferably within half a nanometre, so the
+/// arc validates. Returns `None` for [`Keep::Nearest`] and when no point qualifies.
+fn kept_point(centre: Point, ideal: Vec2, outward: Vec2, keep: Keep, circle: Option<(i128, f64)>) -> Option<Point> {
+    let (sign, least, most) = match keep {
+        Keep::Nearest => return None,
+        Keep::Inner => (-1., f64::NEG_INFINITY, circle.map_or(f64::INFINITY, |(_, radius)| radius)),
+        Keep::Outer { least_nm } => (1., least_nm, f64::INFINITY),
+    };
+    let base = rounded(ideal);
+    let mut best: Option<((bool, f64), Point)> = None;
+    for dx in -3..=3 {
+        for dy in -3..=3 {
+            let candidate = Point { x_nm: base.x_nm + dx, y_nm: base.y_nm + dy };
+            // Points within a micro-nanometre of the line count as on it: float noise in `ideal`.
+            let side = dot(sub(float(candidate), ideal), outward) * sign;
+            let distance = (squared(centre, candidate) as f64).sqrt();
+            if side < -1e-6 || distance < least || distance > most {
+                continue;
+            }
+            let loose = match circle {
+                Some((target, radius)) => {
+                    // |r² - R²| ≈ 2R·|r - R|.
+                    let radial = (squared(centre, candidate) - target).abs() as f64;
+                    if radial > 1.8 * radius {
+                        continue;
+                    }
+                    radial > radius
+                }
+                None => false,
+            };
+            let key = (loose, norm(sub(float(candidate), ideal)));
+            if best.as_ref().is_none_or(|(best, _)| if key.0 != best.0 { best.0 } else { key.1 < best.1 }) {
+                best = Some((key, candidate));
+            }
+        }
+    }
+    best.map(|(_, point)| point)
+}
+
+/// The least distance from the shared integer centre that the outer arc of a pair bend may have
+/// at its ends: the inner arc's radius plus the sharp pitch. When either is not a whole number,
+/// [`PAIR_ARC_MARGIN_NM`] is added, so float noise in measuring the stored arcs cannot read as a
+/// gap below the sharp one; whole numbers compare exactly and need none.
+fn outer_least(inner: &ArcTrack, pitch_nm: f64) -> f64 {
+    let radius = (squared(inner.center, inner.start) as f64).sqrt();
+    let whole = |value: f64| (value - value.round()).abs() < 1e-9;
+    radius + pitch_nm + if whole(radius) && whole(pitch_nm) { 0. } else { PAIR_ARC_MARGIN_NM }
+}
+
 /// Plan the arc of `radius` about `centre` (whose integer form is `centre_nm`) inside `corner`:
 /// its tangent points are the projections of the centre onto the two segment lines. Refuses
 /// when the centre is not at `radius` from both lines within [`PITCH_TOLERANCE_NM`], which only
@@ -623,6 +709,20 @@ fn arc_end(centre: Point, start: Point, ideal: Vec2) -> Point {
 /// does not validate, or when its ends are too close together for Gerber export. `radius` is the
 /// requested radius plus `offset`, the pitch on the outer conductor of a pair.
 fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, (radius, offset): (f64, f64), id: Uuid) -> Result<Planned, CommandError> {
+    plan_kept_arc(corner, centre, centre_nm, (radius, offset), Keep::Nearest, id)
+}
+
+/// [`plan_arc`], with the integer tangent points rounded as `keep` allows. When no integer point
+/// near an ideal tangent point qualifies, that point rounds to the nearest one instead; the
+/// clearance check on the stored geometry then decides.
+fn plan_kept_arc(
+    corner: &Corner,
+    centre: Vec2,
+    centre_nm: Point,
+    (radius, offset): (f64, f64),
+    keep: Keep,
+    id: Uuid,
+) -> Result<Planned, CommandError> {
     let vertex = float(corner.at);
     let back = dot(sub(centre, vertex), corner.d1);
     let ahead = dot(sub(centre, vertex), corner.d2);
@@ -637,8 +737,10 @@ fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, (radius, offset): (
             ),
         });
     }
-    let start = rounded(t_in);
-    let end = arc_end(centre_nm, start, t_out);
+    let start = kept_point(centre_nm, t_in, unit(sub(t_in, centre)), keep, None).unwrap_or_else(|| rounded(t_in));
+    let target = squared(centre_nm, start);
+    let end = kept_point(centre_nm, t_out, unit(sub(t_out, centre)), keep, Some((target, (target as f64).sqrt())))
+        .unwrap_or_else(|| arc_end(centre_nm, start, t_out));
     let arc = ArcTrack { id, layer: corner.layer, width_nm: corner.width_nm, center: centre_nm, start, end, direction: corner.direction() };
     arc.validate().map_err(|error| CommandError::InvalidValue {
         reason: "arc_geometry",
@@ -972,11 +1074,16 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
         check_radius(corner.width_nm, r, Some(corner.at))?;
         let centre = corner.centre(r);
         let centre_nm = rounded(centre);
-        planned[index] = Some(plan_arc(corner, centre, centre_nm, (r, 0.), crate::fresh_id()?)?);
+        // A pair bend's conductors round their tangent points away from each other, so neither
+        // the concentric arcs nor the legs between bends come closer than the sharp pitch (#1870).
+        let keep = if inner.is_some() { Keep::Inner } else { Keep::Nearest };
+        let plan = plan_kept_arc(corner, centre, centre_nm, (r, 0.), keep, crate::fresh_id()?)?;
         if let Some(bend) = inner {
             let outer = &corners[bend.outer];
-            planned[bend.outer] = Some(plan_arc(outer, centre, centre_nm, (r + bend.pitch_nm, bend.pitch_nm), crate::fresh_id()?)?);
+            let keep = Keep::Outer { least_nm: outer_least(&plan.arc, bend.pitch_nm) };
+            planned[bend.outer] = Some(plan_kept_arc(outer, centre, centre_nm, (r + bend.pitch_nm, bend.pitch_nm), keep, crate::fresh_id()?)?);
         }
+        planned[index] = Some(plan);
     }
     let mut planned: Vec<Planned> = planned.into_iter().flatten().collect();
     let (shortened, mut dropped) = shorten(tracks, &planned, radius, Remainders::Preserve, |track| format!("track {}", track.id))?;
@@ -1104,9 +1211,11 @@ fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, [Uuid; 2])]) -> R
     Err(CommandError::InvalidParams(refused))
 }
 
-/// Check the candidate `after` against the source `before`: every new arc keeps the effective
-/// clearance (board rules and net-class rules) to copper of other nets, unless the sharp corner
-/// it replaces was already at least as close to that object. The same holds for edge clearance to
+/// Check the candidate `after` against the source `before`: every new arc, and every kept segment
+/// whose new integer end left its old line, keeps the effective clearance (board rules and
+/// net-class rules) to copper of other nets as stored, unless the sharp corner it replaces was
+/// already inside the rule and at least as close to that object (see [`comes_nearer`]). So an
+/// accepted rounding passes the design check. The same holds for edge clearance to
 /// each edge of the outline and its cutouts, and no new arc enters a footprint area that forbids tracks, unless the area allows the net of a
 /// pad the arc is on. No
 /// two objects that shared a copper island before are separated afterwards, and neither is
@@ -1134,8 +1243,23 @@ fn check_candidate(
         arcs.iter().map(|(id, _, tracks)| (id.to_string(), tracks.iter().map(Uuid::to_string).collect())).collect();
     let origin = |name: &str| origins.get(name).cloned().unwrap_or_else(|| vec![name.to_owned()]);
     let outline = after.outline_edges();
-    for (id, corner, _) in arcs {
-        let Some(&i) = after_index.get(&id.to_string()) else { continue };
+    // Each new arc, then each kept segment that an arc shortened to a new integer end, with the
+    // corner that changed it and how a refusal names it.
+    let mut changed: Vec<(String, Point, &str)> = arcs.iter().map(|(id, corner, _)| (id.to_string(), *corner, "the arc rounding")).collect();
+    let corner_of: BTreeMap<Uuid, Point> = arcs.iter().flat_map(|(_, corner, tracks)| tracks.iter().map(move |id| (*id, *corner))).collect();
+    let old_tracks = before.tracks();
+    for track in after.tracks() {
+        let Some(&corner) = corner_of.get(&track.id) else { continue };
+        let moved = old_tracks.binary_search_by_key(&track.id, |old| old.id).is_ok_and(|index| {
+            let old = &old_tracks[index];
+            (track.start != old.start || track.end != old.end) && (off_line(old, track.start) || off_line(old, track.end))
+        });
+        if moved {
+            changed.push((track.id.to_string(), corner, "the track shortened by rounding"));
+        }
+    }
+    for (name, corner, subject) in &changed {
+        let Some(&i) = after_index.get(name) else { continue };
         let item = &geometry.items[i];
         let required = context.as_ref().map_or(limits, |context| context.limits_for(&item.name, limits)).edge_clearance_nm;
         if !outline.allows_copper(&item.contour, required) {
@@ -1155,7 +1279,7 @@ fn check_candidate(
                         .iter()
                         .map(|&old| super::drc::edge_gap(edge, &source.items[old].contour))
                         .fold((f64::INFINITY, false), |(gap, crosses), (next, also)| (gap.min(next), crosses || also));
-                    (old_gap > gap + CLEARANCE_SLACK_NM || crosses && !old_crosses).then_some((gap, crosses))
+                    (comes_nearer(old_gap, gap, required as f64) || crosses && !old_crosses).then_some((gap, crosses))
                 })
                 .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.total_cmp(&b.0)));
             if let Some((gap, crosses)) = worst {
@@ -1166,7 +1290,7 @@ fn check_candidate(
                 };
                 return Err(CommandError::InvalidValue {
                     reason: "corner_edge_clearance",
-                    message: format!("the arc rounding the corner at {} {what}; use a smaller radius", at(*corner)),
+                    message: format!("{subject} the corner at {} {what}; use a smaller radius", at(*corner)),
                 });
             }
         }
@@ -1186,7 +1310,7 @@ fn check_candidate(
                 .filter_map(|(a, b)| source.evaluate(a, b, decision.clearance_nm))
                 .map(|old| old.gap_nm)
                 .fold(f64::INFINITY, f64::min);
-            if earlier <= decision.gap_nm + CLEARANCE_SLACK_NM {
+            if !comes_nearer(earlier, decision.gap_nm, decision.clearance_nm as f64) {
                 continue;
             }
             let what = if decision.touches {
@@ -1196,7 +1320,7 @@ fn check_candidate(
             };
             return Err(CommandError::InvalidValue {
                 reason: "corner_clearance",
-                message: format!("the arc rounding the corner at {} {what}; use a smaller radius or move the obstacle", at(*corner)),
+                message: format!("{subject} the corner at {} {what}; use a smaller radius or move the obstacle", at(*corner)),
             });
         }
     }
