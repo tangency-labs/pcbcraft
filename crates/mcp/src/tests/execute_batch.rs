@@ -8,7 +8,7 @@ use crate::{Backend, EXECUTE_BATCH, Failure, MAX_BATCH_STEPS, Server, tool_defin
 use pcbcraft_engine::{
     ADD_DRAWING, PLACE_SYMBOL, SET_DRAWING, annotation,
     error_codes::ErrorCode,
-    plugin_host::{BATCH_COMMANDS, COMMANDS},
+    plugin_host::{BATCH_COMMANDS, COMMANDS, MAX_BATCH_REPLY_BYTES},
     schematic::sheet_inspect::INSPECT_SHEET,
 };
 
@@ -414,6 +414,40 @@ fn serve_cancellable_stops_and_joins_reader_on_output_error() {
     assert!(dropped.load(Ordering::Acquire), "reader thread must be stopped and joined before serve_cancellable returns");
 }
 
+#[test]
+fn batch_caps_encoded_mcp_success_and_failure_without_losing_step_status() {
+    let mut s = server();
+    call(&mut s, "execute", json!({"command": "project.new", "params": {}}));
+    let placements: Vec<_> =
+        (0..3).map(|i| json!({"command": PLACE_SYMBOL, "args": {"definition": "resistor", "x_nm": i * 2_540_000, "y_nm": 0}})).collect();
+    assert_eq!(body(&call(&mut s, EXECUTE_BATCH, json!({"steps": placements})))["committed"], true);
+    let mut steps = vec![json!({"command": INSPECT_SHEET}); MAX_BATCH_STEPS];
+    let success = call(&mut s, EXECUTE_BATCH, json!({"steps": steps}));
+    assert!(success.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    let result = body(&success);
+    assert_eq!(result["committed"], false);
+    assert_eq!(result["steps"][255]["result"]["truncated"], true);
+
+    let mut args = json!({"name": "NeverApplied"});
+    args["\u{0001}".repeat(5000)] = json!(1);
+    steps[254] = json!({"command": "project.rename", "args": args});
+    let failure = call(&mut s, EXECUTE_BATCH, json!({"steps": steps}));
+    assert!(failure.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_eq!(failure["isError"], true);
+    let error: Value = serde_json::from_str(failure["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(error, failure["structuredContent"]);
+    let details = &error["error"]["details"];
+    assert_eq!(details["committed"], false);
+    assert_eq!(details["failed_step"], 254);
+    let report = details["steps"].as_array().unwrap();
+    assert_eq!(report.len(), MAX_BATCH_STEPS);
+    assert!(report[..254].iter().all(|step| step["ok"] == true));
+    assert!(report[0]["result"].get("truncated").is_none());
+    assert_eq!(report[253]["result"]["truncated"], true);
+    assert_eq!(report[254]["error"]["code"], "invalid_params");
+    assert_eq!(report[255]["not_run"], true);
+}
+
 /// `engine.execute_batch` forwards publication warnings (such as `model_not_embedded`) in the
 /// same second text part and `structuredContent.warnings` envelope as `execute`.
 #[test]
@@ -456,6 +490,15 @@ fn batch_forwards_model_not_embedded_warnings_in_mcp_envelope() {
     assert_eq!(second, json!({"warnings": [warning.clone()]}));
     assert_eq!(reply["structuredContent"]["result"], first);
     assert_eq!(reply["structuredContent"]["warnings"], json!([warning]));
+
+    let mut s = Server::new(Box::new(WarnedBatchBackend(vec![json!({"message": "\"".repeat(100_000)})])));
+    let limited = call(&mut s, EXECUTE_BATCH, json!({"steps": [{"command": PLACE_SYMBOL}]}));
+    assert!(limited.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_eq!(body(&limited)["committed"], true);
+    assert_eq!(body(&limited), limited["structuredContent"]["result"]);
+    let metadata: Value = serde_json::from_str(limited["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["warnings"], json!([{"truncated": true, "count": 1}]));
+    assert_eq!(metadata["warnings"], limited["structuredContent"]["warnings"]);
 }
 
 /// Through MCP `tools/call`, `annotate.preview` is marked display-only with no approval token,

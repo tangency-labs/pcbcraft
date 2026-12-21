@@ -286,12 +286,61 @@ pub(crate) fn mark_refused(command: &mut Value, admits: &dyn Fn(&str) -> bool) {
 /// stays the first text part as clients have always read it; the second part and the
 /// structured result carry the stable code and details.
 pub(crate) fn failure(failure: &Failure) -> Value {
-    let error = json!({"error": failure.to_json()});
+    failure_content(failure.message(), &json!({"error": failure.to_json()}))
+}
+
+fn failure_content(message: &str, error: &Value) -> Value {
     json!({
         "isError": true,
-        "content": [{"type": "text", "text": failure.message()}, {"type": "text", "text": error.to_string()}],
+        "content": [{"type": "text", "text": message}, {"type": "text", "text": error.to_string()}],
         "structuredContent": error,
     })
+}
+
+/// Charge the actual MCP tool result, not just the engine body. Replacing a JSON subtree
+/// saves its escaped size in text plus its compact size when structured content is present.
+fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
+    const LIMIT: usize = 256 * 1024;
+    let (mut body, mut warnings, message) = match result {
+        Ok((body, warnings)) => (body, warnings, None),
+        Err(error) => (json!({"error": error.to_json()}), Vec::new(), Some(error.message().to_owned())),
+    };
+    let render = |body: &Value, warnings: &[Value]| match &message {
+        Some(message) => failure_content(message, body),
+        None => text_with_warnings(body, warnings.to_vec()),
+    };
+    let reply = render(&body, &warnings);
+    let mut excess = reply.to_string().len().saturating_sub(LIMIT);
+    if excess == 0 {
+        return reply;
+    }
+
+    let duplicated = message.is_some() || !warnings.is_empty();
+    let cost = |raw: &str| serde_json::to_string(raw).unwrap().len() + if duplicated { raw.len() } else { 0 };
+    let steps = if message.is_some() { body.pointer_mut("/error/details/steps") } else { body.get_mut("steps") };
+    if let Some(steps) = steps.and_then(Value::as_array_mut) {
+        for step in steps.iter_mut().rev() {
+            let Some(result) = step.get_mut("result") else { continue };
+            if result["truncated"] == true && result["bytes"].is_u64() && result.as_object().is_some_and(|obj| obj.len() == 2) {
+                continue;
+            }
+            let raw = result.to_string();
+            let marker = json!({"truncated": true, "bytes": raw.len()});
+            let saved = cost(&raw).saturating_sub(cost(&marker.to_string()));
+            if saved > 0 {
+                *result = marker;
+                excess = excess.saturating_sub(saved);
+                if excess == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    // Only publication warnings can overflow the remaining bounded step/status envelope.
+    if excess > 0 && !warnings.is_empty() {
+        warnings = vec![json!({"truncated": true, "count": warnings.len()})];
+    }
+    render(&body, &warnings)
 }
 
 /// Validate a bounded, non-empty array of command ID strings for `describe_commands`.
@@ -618,10 +667,7 @@ pub(crate) fn call_tool_with_cancel(
         "execute" => execute(backend, args, recorder),
         EXECUTE_BATCH => {
             let result = on_backend(backend, recorder, |backend| backend.execute_batch(args.clone(), cancelled.unwrap_or_default()));
-            measure(recorder, serialize_slot, || match result {
-                Ok((value, warnings)) => text_with_warnings(&value, warnings),
-                Err(error) => failure(&error),
-            })
+            measure(recorder, serialize_slot, || batch_reply(result))
         }
         "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_project_page" | "design_check_job" | "inspect_editor" => {
             let (method, params) = match name {

@@ -1142,8 +1142,12 @@ this release; live editor sessions do not list it and return `unavailable`).
   `warnings` second text part and `structuredContent.warnings` as `execute`.
 - **Bounded result:** `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`.
   Each step's `result` (or `error`) is capped at 4 KiB (`4096` bytes) and the
-  total batch reply payload at 256 KiB (`262144` bytes); oversized step results
-  become `{"truncated": true, "bytes": N}`.
+  compact JSON encoding of the MCP tool result at 256 KiB (`262144` bytes), including
+  escaped text, warnings and any structured copy, excluding the JSON-RPC wrapper.
+  Oversized step results become `{"truncated": true, "bytes": N}`. To fit the total,
+  later results are shortened first, without dropping step or commit status. If the
+  warnings still do not fit, both warning lists contain one `{"truncated": true,
+  "count": N}` entry giving the original warning count.
 - **Timing:** When `PCBCRAFT_MCP_TIMING` is set, the record adds
   `batch_begin_ns`, `batch_steps_ns` and `batch_commit_ns` (and separate
   `stdio_queue_wait_ns` for queued frames on the cancellable transport) under
