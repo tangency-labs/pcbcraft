@@ -219,6 +219,25 @@ impl Work for pcbcraft_engine::board::route::PlanningJob {
     }
 }
 
+impl Work for pcbcraft_engine::board::routing_proposal::RoutingJob {
+    type Output = Result<pcbcraft_engine::board::routing_proposal::RoutingJobReport, pcbcraft_engine::CommandError>;
+    type Source = CheckSource;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// Yield between indivisible review phases for progress and cancellation on both hosts.
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget.min(1))
+    }
+    /// Keep review refusals in the completed output, distinct from worker failures.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
 impl Work for pcbcraft_engine::nets::PairEditJob {
     type Output = Result<pcbcraft_engine::nets::PreparedPairEdit, pcbcraft_engine::CommandError>;
     type Source = pcbcraft_engine::nets::PairEditSource;
@@ -1295,6 +1314,41 @@ mod tests {
         q.cancel();
         assert!(q.poll().unwrap().report.unwrap().is_none());
         assert!(!q.busy());
+    }
+
+    /// A routing review runs on the same bounded queue as checks, publishes nothing and
+    /// completes with the report the synchronous engine review returns.
+    #[test]
+    fn routing_review_completes_on_the_snapshot_queue_without_publication() {
+        use pcbcraft_engine::board::routing_proposal::{RoutingJob, RoutingJobOutcome, RoutingProposal, RoutingRun};
+        let mut s = session();
+        s.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let target = s.project().unwrap().board_target().unwrap();
+        let proposal = RoutingProposal::new(&s.clearance_query_with_rules(target, &json!({})).unwrap());
+        let run = RoutingRun { outcome: RoutingJobOutcome::Finished, runtime_ms: 1, peak_memory_bytes: None, workload: None, reference: None };
+        let expected = serde_json::to_value(s.routing_job_report(proposal.clone(), run.clone()).unwrap()).unwrap();
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+
+        let mut q: Queue<RoutingJob> = Queue::default();
+        q.submit(Request { id: 1, job: s.routing_job(proposal, run).unwrap() });
+        assert!(q.current(&s, Some(target)));
+        assert_eq!(q.progress_for(1).unwrap().total, 4);
+        let mut completion = None;
+        for _ in 0..8 {
+            if let Some(done) = q.poll() {
+                completion = Some(done);
+                break;
+            }
+        }
+        let completion = completion.expect("the routing review must finish within eight polls");
+        assert_eq!(completion.id, 1);
+        assert!(completion.source.is_current(&s));
+        let report = completion.report.unwrap().unwrap().unwrap();
+        assert_eq!(serde_json::to_value(report).unwrap(), expected);
+        assert!(!q.busy());
+        assert_eq!(s.revision(), revision);
+        assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }
 
     /// The real native worker reports the same snapshot, supports cancellation and never needs

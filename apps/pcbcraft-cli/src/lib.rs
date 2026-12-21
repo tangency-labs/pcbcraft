@@ -61,7 +61,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
-                        --connection-file reads the port and credential from a desktop startup file.
+                        --connection-file reads the port and credential from a desktop startup file
+                        and reads it again when the editor restarts.
        pcbcraft-cli preroute-check --project FILE_OR_FOLDER [--board UUID] [--grid-nm NM]
                         Run read-only pre-route checks on a saved project; exits 0 when clean
                         and 1 when findings are reported.
