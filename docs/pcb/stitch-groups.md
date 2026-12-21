@@ -25,7 +25,11 @@ is no editor control for stitch groups yet; use the commands.
 layers with stitching vias in one group. Vias are placed on a grid at the requested pitch,
 only where the whole via lies inside every zone's filled copper. A site whose via would add
 a design-check finding is skipped and reported, so the stitched vias keep the check clean.
-Remove them all with `pcb.remove_stitch_group`. Pour copper first if pours were removed.
+The placement report lists only the vias placed by that request, whereas
+`pcb.remove_stitch_group` deletes every via on the board carrying that `group` UUID,
+including earlier vias already assigned to it. Choose a fresh group UUID that no existing
+via carries if you want `pcb.remove_stitch_group` to remove only that batch, or use
+**Undo** to revert only that placement step. Pour copper first if pours were removed.
 Both placed and skipped sites are reported row by row (increasing Y, then X).
 With `dry_run: true`, each proposed via has only its position (`at`). Applying the same
 request at the same revision returns those positions with the new via IDs (`id`).

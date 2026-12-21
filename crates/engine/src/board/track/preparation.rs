@@ -652,7 +652,7 @@ impl Session {
     }
 }
 impl CopperEditJob {
-    /// Whether this routing job is a dry run whose validated candidate is dropped
+    /// Whether this copper edit is a dry run whose candidate (if any) is dropped
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
         matches!(
@@ -664,6 +664,7 @@ impl CopperEditJob {
                 | super::bundle_route::ROUTE_BUNDLE
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
+                | crate::STITCH_ZONES
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 

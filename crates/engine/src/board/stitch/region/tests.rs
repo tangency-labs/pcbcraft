@@ -327,6 +327,39 @@ fn dry_run_reports_without_editing() {
     }
 }
 
+/// Prepared zone stitching reports `dry_run()` according to the request flag without publishing previews.
+#[test]
+fn prepared_stitch_dry_run_flag_matches_request() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let board_id = view(&s).target.board;
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    for dry_run in [Some(true), Some(false), None] {
+        let mut params = json!({
+            "board": board_id,
+            "expected_revision": revision,
+            "zones": zones,
+            "pitch_nm": 2_000_000,
+            "group": Uuid::from_u128(12),
+        });
+        if let Some(flag) = dry_run {
+            params["dry_run"] = json!(flag);
+        }
+        let mut job = s.synchronous_stitch_job(&params).unwrap();
+        while !job.step(128) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        let expected_dry_run = dry_run == Some(true);
+        assert_eq!(prepared.dry_run(), expected_dry_run, "dry_run={dry_run:?}");
+        assert_eq!(prepared.is_effectful(), !expected_dry_run, "dry_run={dry_run:?}");
+        if expected_dry_run {
+            let (after_rev, report) = s.commit_copper_edit_with_report(prepared).unwrap();
+            assert_eq!(after_rev, revision);
+            assert_eq!(s.snapshot().unwrap().board, before.board);
+            assert_eq!(report.unwrap()["stitching"]["dry_run"], true);
+        }
+    }
+}
+
 /// The derived target of a new global net label, placed in the schematic away from the circuit.
 fn label_target(s: &mut Session, name: &str) -> Value {
     s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":-50_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();

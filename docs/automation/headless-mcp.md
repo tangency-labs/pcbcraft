@@ -350,7 +350,10 @@ isolated so placed vias never add a design-check finding. The result's `stitchin
 object reports `sites`, `placed`, `occupied` (sites that already hold a via), the
 placed `vias` (`at` in preview, `at` and `id` on apply) and `skipped` (`at`, `rule`).
 Applying the preview at the same revision uses the same coordinates. One undo step; a request that
-places nothing does not change the revision. When the board already has more design
+places nothing does not change the revision. Reusing a `group` UUID already present on the board
+appends the new vias to that group while reporting only the newly placed vias, so a later
+`pcb.remove_stitch_group` deletes earlier vias carrying that UUID as well; pass a fresh group UUID
+for isolated group removal, or use Undo to revert only that placement step. When the board already has more design
 findings than the check lists, or when any design check is incomplete (such as
 unavailable zone fill, missing outline, unsupported geometry, unrouted connections,
 silkscreen clearance, solder-mask slivers, parallel-run limits, decoupling ties, or

@@ -241,6 +241,8 @@ struct BaselineSummary {
 }
 
 impl BaselineSummary {
+    /// Summarize a baseline DRC report by kind counts, per-net unconnected counts, and item-keyed
+    /// counts for all other findings so later candidate reports can detect regressions.
     fn from_report(report: &Report) -> Self {
         let mut unconnected_by_net = BTreeMap::new();
         let mut other_findings = BTreeMap::new();

@@ -8025,7 +8025,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "group",
                 required: true,
-                summary: "Stitch group UUID chosen by the caller for the placed vias",
+                summary: "Stitch group UUID chosen by the caller; use a fresh UUID for isolated removal with pcb.remove_stitch_group",
                 kind: ParamKind::StitchGroupId,
             },
             Param {

@@ -399,6 +399,7 @@ fn layer_message(view: BoardView<'_>, zone: &Zone, layer: Uuid, message: String)
 
 type ZoneRules = BTreeMap<Uuid, (i64, Vec<Uuid>)>;
 
+/// Resolve each active zone net's clearance rules once, skipping duplicate or inactive nets.
 fn pour_rules(view: BoardView<'_>) -> Result<ZoneRules, String> {
     // Zones address persistent nets directly, even when no pad or via projects that net.
     let project = view.project();
@@ -413,6 +414,8 @@ fn pour_rules(view: BoardView<'_>) -> Result<ZoneRules, String> {
     Ok(zone_rules)
 }
 
+/// Collect placed footprint pour keepouts with the persistent nets each area allows through;
+/// skips persistent-net lookup when no area carries exceptions, and omits unmapped or ambiguous nets.
 fn pour_keepouts(view: BoardView<'_>) -> Result<Vec<(PourKeepout, BTreeSet<Uuid>)>, String> {
     use super::footprint_rule_area::Restriction;
     let areas = super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?;
@@ -1056,6 +1059,7 @@ async fn join_contacts_incremental(
     let islands: Vec<_> = fill.zones.iter().flat_map(|z| z.islands.iter().map(move |i| (z, i))).collect();
     let base = fill.members.len();
     let mut parent: Vec<_> = (0..base + islands.len()).collect();
+    /// Find the disjoint-set root of `i`, compressing visited links in `parent` to the root.
     fn find(parent: &mut [usize], i: usize) -> usize {
         if parent[i] != i {
             parent[i] = find(parent, parent[i]);
