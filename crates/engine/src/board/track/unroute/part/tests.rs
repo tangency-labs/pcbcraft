@@ -2242,12 +2242,15 @@ fn unroute_part_one_junction_respects_via_span_on_four_layer_bypass() {
             .collect();
         let board = view(&session).target.board;
         // Face selected header's pin 1 toward the common junction without crossing pins 2..6.
-        session
-            .apply(
-                SET_FOOTPRINT_TRANSFORM,
-                &json!({"board": board, "footprint": headers[0].1, "x_nm": 0, "y_nm": -25_000_000, "rotation": 180, "expected_revision": session.revision()}),
-            )
-            .unwrap();
+        let transform = json!({
+            "board": board,
+            "footprint": headers[0].1,
+            "x_nm": 0,
+            "y_nm": -25_000_000,
+            "rotation": 180,
+            "expected_revision": session.revision(),
+        });
+        session.apply(SET_FOOTPRINT_TRANSFORM, &transform).unwrap();
         session
             .apply(
                 CONNECT_PINS,
@@ -2307,12 +2310,8 @@ fn unroute_part_one_junction_respects_via_span_on_four_layer_bypass() {
         let before_l4: BTreeSet<_> = view(&session).tracks().iter().map(|t| t.id).collect();
         route(&mut session, l4, &[remote, common]).unwrap();
         let locked_l4 = view(&session).tracks().iter().find(|t| !before_l4.contains(&t.id)).unwrap().id;
-        session
-            .apply(
-                SET_COPPER_LOCKED,
-                &json!({"board": board, "tracks": [locked_l4], "vias": [common_via], "locked": true, "expected_revision": session.revision()}),
-            )
-            .unwrap();
+        let lock = json!({"board": board, "tracks": [locked_l4], "vias": [common_via], "locked": true, "expected_revision": session.revision()});
+        session.apply(SET_COPPER_LOCKED, &lock).unwrap();
 
         let reserved_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
         let reserved_vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
