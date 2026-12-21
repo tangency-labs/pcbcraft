@@ -898,7 +898,8 @@ a path.
   from its net classes or the board rules, so widths can differ within a bundle.
 - **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
   straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
-  together than the tracks. Where the pads do not leave room for `gap_nm`, the fans come closer
+  together than the tracks. Where a 45° leg would cross the pad beside it, as on a fine-pitch chip,
+  the tracks first run straight to the end of the longest pad. Where the pads do not leave room for `gap_nm`, the fans come closer
   than that, but never within clearance.
 - **Rounded bends.** `corner_radius_nm` turns every bend of the bundle into one arc per track about
   the same centre. The innermost track gets this radius and each other track as much more as it lies
