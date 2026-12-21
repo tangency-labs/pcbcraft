@@ -1404,6 +1404,13 @@ on, the pointer moves onto that line and the line is shown dashed, so the last r
 This works for a route started on a pad. Hold **Ctrl**, or turn **Snap to grid**
 off, to place a point freely.
 
+When the next leg would end with a sideways step shorter than the track width, for example a
+point clicked or a pad centre a little off the run, the last corner slides along its own leg so
+the run goes straight (or at exactly 45°) into the point instead. Vertices on that run move with
+the corner, and the earlier legs keep their directions. The preview shows the moved corner, and a
+click places what the preview shows. A corner with a via, a corner whose leg would reverse and
+the route's start never move.
+
 **Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
 **.** and **,** make it larger and smaller, and so does the wheel over the canvas with
 **Alt** held. Every corner of
