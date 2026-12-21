@@ -835,7 +835,7 @@ fn working_voltage_page_confirms_split_sizing_while_reference_is_retired() {
     assert_eq!(after["requirement"]["review"], "needs_review");
     assert_eq!(after["requirement"]["reasons"], json!(["reference_retired"]));
 
-    let resolved_width = h.state().session.execute(design_rules::INSPECT, &width_query).unwrap();
+    let resolved_width = h.state_mut().session.execute(design_rules::INSPECT, &width_query).unwrap();
     assert!(resolved_width["value_nm"].as_i64().is_some());
     assert_eq!(resolved_width["derived"]["status"], "unverified");
 
