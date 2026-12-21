@@ -616,6 +616,9 @@ fn analyze_pair_core(
     Ok(PairAnalysis { is_differential_pair, unavailable_limits, applicable_limits, evaluations })
 }
 
+/// Violated parallel-run lengths keyed by `(limit_index, other_net, upper_layer_id, lower_layer_id)`.
+pub(in crate::board) type NetViolations = BTreeMap<(usize, usize, Uuid, Uuid), f64>;
+
 /// Violated parallel-run lengths involving `net` against every net other than `exclude_other`,
 /// keyed by `(limit_index, other_net, upper_layer_id, lower_layer_id)`. Used so spacing one
 /// net away from `exclude_other` does not introduce or worsen a parallel-run violation with a
@@ -628,7 +631,7 @@ pub(in crate::board) fn net_violations_excluding(
     net: usize,
     exclude_other: usize,
     canceled: &AtomicBool,
-) -> Result<BTreeMap<(usize, usize, Uuid, Uuid), f64>, AnalysisCanceled> {
+) -> Result<NetViolations, AnalysisCanceled> {
     let mut observer = NoopObserver;
     let mut budget = CancelBudget::new(canceled);
     budget.check_now(&mut observer)?;
