@@ -48,10 +48,13 @@ impl Sheet {
         self.state["project"]["schematic"]["symbols"].as_array().cloned().unwrap_or_default()
     }
 
-    /// Place a bundled resistor centred at `at` and return its symbol ID.
+    /// Place a bundled resistor centred at `at`, unconnected from pins it touches, and return its symbol ID.
     fn resistor(&mut self, at: Value, rotation: i64) -> String {
         let before: Vec<_> = self.symbols().iter().map(|symbol| symbol["id"].clone()).collect();
-        self.apply(pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":at["x_nm"],"y_nm":at["y_nm"],"rotation":rotation}));
+        self.apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            json!({"definition":"resistor","x_nm":at["x_nm"],"y_nm":at["y_nm"],"rotation":rotation,"connect_pins":false}),
+        );
         let placed = self.symbols().into_iter().find(|symbol| !before.contains(&symbol["id"])).expect("a new symbol");
         placed["id"].as_str().unwrap().to_owned()
     }
@@ -151,7 +154,7 @@ fn moving_a_part_off_a_wire_disconnects_its_pin() {
     assert!(sheet.net(&r1, "2").is_some(), "a plain move keeps its wire attached, as a drag does");
 }
 
-/// Two pin ends placed on the same point stay apart until joined: `schematic.draw_wire`
+/// Two pin ends placed on the same point with `connect_pins` off stay apart until joined: `schematic.draw_wire`
 /// joins them with a zero-length wire, which survives moving both parts together and goes
 /// when one part is rotated away with `disconnect`.
 #[test]

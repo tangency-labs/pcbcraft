@@ -12,13 +12,12 @@ mod writer;
 use super::{
     Footprint,
     arc::Direction,
-    clearance::{BoardGeometry, index::Tree},
     definition::{FootprintDefinition, GraphicPurpose},
     drawing::{Drawing, DrawingArc},
     drc::silkscreen::{artwork_with_arcs, curve_ink, curve_sweep, mask_openings},
     fabrication::{DEFAULT_SILK_NM, OUTLINE_NM, Output, file_part, zip},
-    fill::{CapturedZoneFill, ProblemKind, region},
     geometry::Contour,
+    layer_copper::{joined, layer_copper, material},
     origin::{Anchor, Frame, Resolved, Source},
     setup::{Layer, LayerPurpose, Side},
     slot::ResolvedPlatedSlot,
@@ -234,50 +233,13 @@ fn arc_sweep(arc: &DrawingArc, start: Point, end: Point) -> f64 {
     }
 }
 
-/// Join overlapping shapes and write the outlines of the result. Shapes whose boxes do not meet
-/// are joined apart from each other, so the work follows how tangled the copper is, not the size
-/// of the board.
+/// Join overlapping shapes and write the outlines of the result.
 fn merged(placer: Placer, parts: Vec<Regions>) -> Result<Vec<Shape>, String> {
-    let parts: Vec<_> = parts.into_iter().filter_map(|part| part.bounds_nm().map(|bounds| (part, bounds))).collect();
-    let tree = Tree::new(parts.iter().map(|(_, bounds)| *bounds).collect());
-    let mut seen = vec![false; parts.len()];
     let mut shapes = Vec::new();
-    for first in 0..parts.len() {
-        if std::mem::replace(&mut seen[first], true) {
-            continue;
-        }
-        let mut group = vec![first];
-        let mut next = 0;
-        // Shapes drawn on top of each other have one box; search it once.
-        let mut searched = BTreeSet::new();
-        while let Some(&index) = group.get(next) {
-            next += 1;
-            if !searched.insert(parts[index].1.map(f64::to_bits)) {
-                continue;
-            }
-            for other in tree.candidates(parts[index].1, 0.) {
-                if !std::mem::replace(&mut seen[other], true) {
-                    group.push(other);
-                }
-            }
-        }
-        if let [only] = group.as_slice() {
-            placer.material(&parts[*only].0, &mut shapes)?;
-        } else {
-            group.sort_unstable();
-            let inputs: Vec<_> = group.into_iter().map(|index| parts[index].0.clone()).collect();
-            placer.material(&Regions::union_all(&inputs).map_err(|error| error.to_string())?, &mut shapes)?;
-        }
+    for region in joined(parts)? {
+        placer.material(&region, &mut shapes)?;
     }
     Ok(shapes)
-}
-
-/// The exact material of one contour, circular sweeps included.
-fn material(contour: &Contour) -> Result<Regions, String> {
-    match contour.arc_geometry() {
-        Some(arc) => arc.stroke_regions(0.).map_err(|error| error.to_string()),
-        None => region(contour, 0),
-    }
 }
 
 /// A finished hole: a circle, or the outline of a slot.
@@ -310,14 +272,19 @@ struct Sources<'a> {
 }
 
 impl Sources<'_> {
-    /// The shapes of one layer, chosen by its purpose: copper, the openings of a sided mask
-    /// layer, the legend of a sided silkscreen layer, the outline paths drawn on this outline
-    /// layer, and the drawn lines of any other layer. Refuses with the reason when the layer's
-    /// content cannot be resolved, such as an invalid board profile or an unresolved mask
-    /// opening, and as each source refuses.
+    /// The shapes of one layer as the export writes them. Copper is the layer's joined copper and
+    /// mask the joined openings of its side; silkscreen is the printed ink of its side; outline
+    /// layers give their Board Outline paths; every other layer, and a mask or silkscreen layer
+    /// without a side, gives its drawn lines.
+    ///
+    /// # Errors
+    ///
+    /// A sentence saying why the layer cannot be exported exactly: copper that is not completely
+    /// known, such as unpoured zones or a teardrop, mask openings or ink that cannot be derived, or
+    /// a Board Outline that does not resolve.
     fn layer(&self, layer: &Layer) -> Result<Vec<Shape>, String> {
         match (layer.purpose, layer.side) {
-            (LayerPurpose::Copper, _) => self.copper(layer.id),
+            (LayerPurpose::Copper, _) => merged(self.placer, layer_copper(self.view, layer.id, "exporting a copper layer")?),
             (LayerPurpose::Mask, Some(side)) => {
                 let openings = mask_openings(self.view, side, layer.id)?;
                 merged(self.placer, openings.iter().map(material).collect::<Result<_, _>>()?)
@@ -335,47 +302,6 @@ impl Sources<'_> {
             }
             _ => self.lines(layer),
         }
-    }
-
-    /// Pads, tracks, vias, etched footprint copper and the current zone fill of one layer.
-    fn copper(&self, layer: Uuid) -> Result<Vec<Shape>, String> {
-        // A teardrop is copper of its track's layer.
-        let on_layer = |id: Uuid| self.view.tracks().iter().find(|track| track.id == id).is_none_or(|track| track.layer == layer);
-        if self.view.teardrops().iter().any(|teardrop| on_layer(teardrop.track)) {
-            self.view.require_no_teardrops()?;
-        }
-        let (geometry, _, _) = BoardGeometry::try_with_physical_islands(self.view)?;
-        let mut parts = geometry
-            .items
-            .iter()
-            .filter(|item| !item.mechanical && item.layers.contains(&layer))
-            .map(|item| material(&item.contour))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (_, path) in self.view.etched_footprint_copper()?.iter().filter(|(_, path)| path.layer == layer) {
-            parts.push(region(&Contour::polygon(path.points.clone().into(), 0), 0)?);
-        }
-        if self.view.zones().iter().any(|zone| zone.layers.contains(&layer)) {
-            let fill = match self.view.capture_zone_fill() {
-                CapturedZoneFill::Disabled => return Err("Copper pours are removed. Use Pour copper before exporting a copper layer.".into()),
-                CapturedZoneFill::Enabled(Some(Ok(fill))) if fill.board == self.view.target => fill,
-                CapturedZoneFill::Enabled(Some(Err(message))) => return Err(format!("Copper zones could not be poured: {message}")),
-                CapturedZoneFill::Enabled(_) => {
-                    return Err(
-                        "Copper zones are not poured for the current board yet. Use Pour copper and let it finish before exporting a copper layer."
-                            .into(),
-                    );
-                }
-            };
-            let unfilled = fill.problems.iter().find(|problem| {
-                matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)
-                    && self.view.zones().iter().any(|zone| zone.id == problem.zone && zone.layers.contains(&layer))
-            });
-            if let Some(problem) = unfilled {
-                return Err(format!("A copper zone has no fill: {}", problem.message));
-            }
-            parts.extend(fill.zones.iter().filter(|zone| zone.layer == layer).flat_map(|zone| &zone.islands).map(|island| island.region.clone()));
-        }
-        merged(self.placer, parts)
     }
 
     /// The printed ink of one side: footprint legends and board drawings with their stroke width.
@@ -480,8 +406,8 @@ impl BoardView<'_> {
     ///
     /// # Errors
     /// Refuses a choice without layers and holes, only holes on a board that has none, an unknown or unsupported layer, a missing
-    /// origin, copper with teardrops or without a current fill, and shapes the geometry kernel
-    /// cannot join. Nothing is returned then.
+    /// origin, copper with teardrops or without a current fill, holes on a board with blind or buried
+    /// vias, and shapes the geometry kernel cannot join. Nothing is returned then.
     pub fn dxf(self, options: &Options) -> Result<Export, String> {
         let layers = self.dxf_layers();
         if let Some(id) = options.layers.iter().find(|id| !layers.iter().any(|layer| layer.id == **id)) {
@@ -489,6 +415,9 @@ impl BoardView<'_> {
                 Some(layer) => format!("DXF export does not include the {} layer.", layer.name),
                 None => format!("Layer {id} is not on this board."),
             });
+        }
+        if options.holes {
+            self.require_through_vias("DXF export of holes")?;
         }
         if options.layers.is_empty() && !options.holes {
             return Err("Choose at least one layer or the holes to export.".into());

@@ -23,11 +23,13 @@ pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
 const DIMENSIONS_KEY: &str = "dimensions";
 /// Present when this view hides the board's alignment relations.
 const RELATIONS_KEY: &str = "relations";
+/// Present when this view hides the rings round marked test points.
+const TEST_POINTS_KEY: &str = "test_points";
 
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
 pub(super) fn view_overlay(id: &str) -> bool {
-    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
+    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY | TEST_POINTS_KEY)
 }
 
 /// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
@@ -413,6 +415,10 @@ pub(super) struct ViewState {
     schematic: Option<SheetTarget>,
     hidden_layers: std::collections::BTreeSet<String>,
     active_layer: Option<String>,
+    #[serde(default)]
+    layers_panel_hidden: bool,
+    #[serde(default)]
+    properties_panel_hidden: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
     properties_collapsed: bool,
@@ -539,6 +545,8 @@ impl AirwireNets {
 /// Schematic interaction state is separate from board selection and input handling.
 #[derive(Debug, Default)]
 pub(super) struct SchematicState {
+    /// Empty is Base. This is neither a project property nor an output choice.
+    pub(super) variant_preview: String,
     /// Derived drawing warnings follow this view's lifetime, outside project files and history.
     pub(super) overlap_cache: crate::schematic_canvas::OverlapCache,
     /// Last drag preview, preserved across sync while a drag tool stays active.
@@ -934,6 +942,8 @@ pub(super) struct BoardState {
     pub(super) matching_menu: Option<(ViewInput, String)>,
     /// The net under the last right click, offered by the context menu's ratsnest rows.
     pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
+    /// The pad or via under the last right click, for the context menu's test point rows.
+    pub(super) test_point_menu: Option<(ViewInput, crate::board_test_points::marks::Object)>,
     pub(super) move_requested: bool,
     /// Counterclockwise degrees on screen; the board camera converts this intent to model space.
     pub(super) rotate_requested: u16,
@@ -946,6 +956,15 @@ pub(super) struct BoardState {
     /// Each airwire's persistent net for the per-net ratsnest filter, reused between frames.
     pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
+    /// True on disposable clipboard-paste and mixed-move canvases where selected items are
+    /// unconfirmed previews rather than already-placed geometry.
+    pub(super) preview_selection: bool,
+    /// Additional footprints that move with a preview (such as dimension followers) and commit on
+    /// release without being part of the explicit selection.
+    pub(super) preview_footprints: std::collections::BTreeSet<String>,
+    /// Additional straight tracks that move or reshape with a preview (such as carried pad ends or
+    /// contact-preserving reshaped legs) and commit on release without being explicitly selected.
+    pub(super) preview_tracks: std::collections::BTreeSet<uuid::Uuid>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     /// The view preset last applied here, for the menu's check mark. Not saved with the view.
     pub(super) view_preset: Option<crate::board_view_presets::Applied>,
@@ -965,6 +984,8 @@ pub(super) struct BoardState {
     pub(super) active_layer: Option<String>,
     /// An outline chosen as the only default before copper is available.
     pub(super) default_outline_active: bool,
+    pub(super) layers_panel_hidden: bool,
+    pub(super) properties_panel_hidden: bool,
     pub(super) layers_collapsed: bool,
     pub(super) browser_collapsed: bool,
     pub(super) properties_collapsed: bool,
@@ -1112,6 +1133,20 @@ impl BoardState {
             self.hidden_layers.remove(RELATIONS_KEY);
         } else {
             self.hidden_layers.insert(RELATIONS_KEY.into());
+        }
+    }
+
+    /// Whether this view rings the board's marked test points. On by default.
+    pub(super) fn test_points_visible(&self) -> bool {
+        !self.hidden_layers.contains(TEST_POINTS_KEY)
+    }
+
+    /// Show or hide the test point rings in this view only, saved with its other overlay keys.
+    pub(super) fn set_test_points_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(TEST_POINTS_KEY);
+        } else {
+            self.hidden_layers.insert(TEST_POINTS_KEY.into());
         }
     }
 
@@ -1454,6 +1489,8 @@ impl EditorView {
             ratsnest_nets: self.board.ratsnest_nets.clone(),
             ratsnest_classes: self.board.ratsnest_classes.clone(),
             active_layer: self.board.active_layer.clone(),
+            layers_panel_hidden: self.board.layers_panel_hidden,
+            properties_panel_hidden: self.board.properties_panel_hidden,
             layers_collapsed: self.board.layers_collapsed,
             browser_collapsed: self.board.browser_collapsed,
             properties_collapsed: self.board.properties_collapsed,
@@ -1496,6 +1533,8 @@ impl EditorView {
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;
+        view.board.layers_panel_hidden = state.layers_panel_hidden;
+        view.board.properties_panel_hidden = state.properties_panel_hidden;
         view.board.layers_collapsed = state.layers_collapsed;
         view.board.browser_collapsed = state.browser_collapsed;
         view.board.properties_collapsed = state.properties_collapsed;
@@ -1584,6 +1623,8 @@ impl EditorView {
             unavailable: self.unavailable.clone(),
             board: BoardState {
                 target: self.board.target,
+                layers_panel_hidden: self.board.layers_panel_hidden,
+                properties_panel_hidden: self.board.properties_panel_hidden,
                 layers_collapsed: self.board.layers_collapsed,
                 browser_collapsed: self.board.browser_collapsed,
                 properties_collapsed: self.board.properties_collapsed,
@@ -1697,7 +1738,6 @@ impl EditorView {
 
     /// Capture a board appearance target and revision, including a read-only 3D view.
     pub(super) fn layer_color_input(&self, session: &Session) -> Option<(ViewInput, BoardTarget)> {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(render) = &self.render {
             let target = render.target()?;
             session.project()?.board_view(target)?;

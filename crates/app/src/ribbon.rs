@@ -273,6 +273,7 @@ const CAPTURE: &[Group] = &[
             tool(Action::Delete, "Delete", Icon::Delete, "Delete selected items", Some(keymap::EDIT_DELETE)),
             tool(Action::Slice, "Slice", Icon::Slice, "Slice selected wire", None),
             tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", None),
+            tool(Action::Components, "Edit Component Fields", Icon::Bom, "Review and edit component fields in a table", None),
             tool(Action::LabelPins, "Label Pins…", Icon::NetLabel, "Add a wire and a label to the pins of the selected symbol", None),
             tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", None),
             tool(
@@ -308,7 +309,6 @@ const ANALYZE: &[Group] = &[
     Group {
         title: "Reports",
         tools: &[
-            tool(Action::Components, "Fields", Icon::Bom, "Review and edit component fields in a table", None),
             tool(Action::Bom, "BOM", Icon::Bom, crate::assembly_export::BOM_DESCRIPTION, None),
             tool(Action::Variants, "Variants", Icon::Bom, crate::assembly_variants::VARIANTS_DESCRIPTION, None),
         ],
@@ -773,6 +773,15 @@ impl PcbApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The browser help names the ribbon path that replaces Ctrl+Alt+F there.
+    #[test]
+    fn browser_find_and_replace_help_names_the_capture_modify_menu() {
+        let modify = CAPTURE.iter().find(|group| group.title == "Modify").expect("Capture has a Modify group");
+        let tool = modify.tools.iter().chain(modify.extras).find(|tool| tool.action == Action::ReplaceText).expect("Modify offers Find and Replace");
+        let path = format!("{} → {} → {}", crate::RIBBON_TABS[0], modify.title, tool.label);
+        assert!(crate::preferences::BROWSER_SHORTCUT_HELP.contains(&path), "{path}");
+    }
 
     /// Editing and project actions have one tab owner, even when planned controls are disabled.
     #[test]
