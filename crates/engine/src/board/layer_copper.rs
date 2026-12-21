@@ -79,6 +79,14 @@ pub(super) fn joined(parts: Vec<Regions>) -> Result<Vec<Regions>, String> {
 /// Shapes in different groups cannot share any point, so each group can be joined on its own.
 /// Groups come in the order of their first shape, each listing its shapes in ascending order.
 pub(in crate::board) fn touching_groups(bounds: &[[f64; 4]]) -> Vec<Vec<usize>> {
+    touching_groups_within(bounds, &mut |_| true).unwrap_or_default()
+}
+
+/// [`touching_groups`] that reports its work to `charge` before doing more: one unit for each
+/// box search plus one for each candidate the search returns, including shapes already grouped.
+/// When `charge` answers `false` the grouping stops and returns `None`, so a caller with a work
+/// budget is not held by many mutually overlapping boxes.
+pub(in crate::board) fn touching_groups_within(bounds: &[[f64; 4]], charge: &mut dyn FnMut(usize) -> bool) -> Option<Vec<Vec<usize>>> {
     let tree = Tree::new(bounds.to_vec());
     let mut seen = vec![false; bounds.len()];
     let mut groups = Vec::new();
@@ -95,7 +103,14 @@ pub(in crate::board) fn touching_groups(bounds: &[[f64; 4]]) -> Vec<Vec<usize>> 
             if !searched.insert(bounds[index].map(f64::to_bits)) {
                 continue;
             }
-            for other in tree.candidates(bounds[index], 0.) {
+            if !charge(1) {
+                return None;
+            }
+            let candidates = tree.candidates(bounds[index], 0.);
+            if !charge(candidates.len()) {
+                return None;
+            }
+            for other in candidates {
                 if !std::mem::replace(&mut seen[other], true) {
                     group.push(other);
                 }
@@ -104,7 +119,7 @@ pub(in crate::board) fn touching_groups(bounds: &[[f64; 4]]) -> Vec<Vec<usize>> 
         group.sort_unstable();
         groups.push(group);
     }
-    groups
+    Some(groups)
 }
 
 /// The exact material of one contour, circular sweeps included.

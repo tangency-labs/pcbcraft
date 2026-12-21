@@ -296,3 +296,28 @@ fn a_blind_drill_joins_only_the_layers_it_reaches() {
     let blind = compare(&nets, &extract(&board(Some([1, 2]))).unwrap());
     assert_eq!(blind.verdict, Verdict::Match, "{blind:#?}");
 }
+
+/// Grouping marks by their boxes is charged to the work budget: boxes that all overlap cost a
+/// search and every candidate it returns, already grouped ones included, and the grouping stops
+/// as soon as the charge is refused.
+#[test]
+fn grouping_overlapping_boxes_stops_when_the_work_runs_out() {
+    use crate::board::layer_copper::touching_groups_within;
+    let bounds: Vec<[f64; 4]> = (0..8).map(|i| [f64::from(i) * 100., 0., 20e6 + f64::from(i) * 100., 20e6]).collect();
+    let mut spent = 0;
+    let groups = touching_groups_within(&bounds, &mut |cost| {
+        spent += cost;
+        true
+    });
+    assert_eq!(groups, Some(vec![(0..8).collect::<Vec<usize>>()]));
+    assert_eq!(spent, 8 * (1 + 8), "eight searches, each returning all eight boxes");
+    let mut left = 20usize;
+    let stopped = touching_groups_within(&bounds, &mut |cost| match left.checked_sub(cost) {
+        Some(rest) => {
+            left = rest;
+            true
+        }
+        None => false,
+    });
+    assert_eq!(stopped, None);
+}

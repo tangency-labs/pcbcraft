@@ -15,7 +15,7 @@
 
 use super::super::{LayerRole, Mark, Package, gerber::trapezoids};
 use super::{Gap, GapKind, PadKey, contact::Outline};
-use crate::board::{clearance::index::Tree, layer_copper::touching_groups};
+use crate::board::{clearance::index::Tree, layer_copper::touching_groups_within};
 use crate::schematic::Point;
 use pcbcraft_geometry::{
     GeometryError,
@@ -30,7 +30,8 @@ const PROFILE_BUDGET: usize = 1_000_000;
 /// `unsupported_geometry` gap, which makes the verdict incomplete. The check cannot be
 /// interrupted once it runs, so this bounds it for the desktop worker and for MCP alike.
 ///
-/// A unit is one mark entering one geometry-kernel union attempt (a union refused for its size
+/// A unit is one box search while marks are grouped by their boxes, or one candidate such a
+/// search returns, one mark entering one geometry-kernel union attempt (a union refused for its size
 /// and retried in halves charges its marks again at each level), one island built, one search of
 /// a layer's island index for a pad or hole mark, or one exact contact test between a mark and
 /// an island whose boxes meet. The reader admits at most `MAX_MARKS` (1,000,000) marks per
@@ -163,7 +164,7 @@ pub(super) fn extract_within(package: &Package, budget: usize) -> Result<Extract
     let geometry = |error: GeometryError| unsupported(format!("The copper geometry could not be evaluated: {error}"));
     let over = |_: OverBudget| {
         unsupported(format!(
-            "The copper needs more work than the check allows ({budget} units of marks united, islands built and contacts tested), so its connectivity was not evaluated."
+            "The copper needs more work than the check allows ({budget} units of boxes grouped, marks united, islands built and contacts tested), so its connectivity was not evaluated."
         ))
     };
     let failed = |failure: Failure| match failure {
@@ -199,7 +200,9 @@ pub(super) fn extract_within(package: &Package, budget: usize) -> Result<Extract
         let mut islands = Vec::new();
         // Groups whose boxes do not meet share no copper, so each is united, cut and clipped on
         // its own and yields islands of its own.
-        for group in touching_groups(&bounds) {
+        // Grouping is charged too: many mutually overlapping boxes cost a search each.
+        let grouped = touching_groups_within(&bounds, &mut |cost| work.charge(cost).is_ok());
+        for group in grouped.ok_or(Failure::OverBudget).map_err(failed)? {
             let mut members: Vec<_> = group.iter().map(|&index| pieces[index]).collect();
             let envelope = envelope(&members);
             let mut material = united(&mut members, &mut work).map_err(failed)?;
