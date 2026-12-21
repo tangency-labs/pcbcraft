@@ -21,7 +21,10 @@ use crate::{
     },
     nets::ClassTarget,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Propose or apply a single-undo-step geometric spacing fix for a same-layer or
 /// neighbouring-layer parallel-run DRC violation between two nets.

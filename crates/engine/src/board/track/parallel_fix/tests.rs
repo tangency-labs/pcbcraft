@@ -1087,7 +1087,7 @@ fn copper_edit_job_steps_parallel_fix_within_budget_and_cancels_between_steps() 
     let mut s = fixture(2);
     route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
     route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
-    set_rules(&mut s, 100_000, 200, 20);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
     assert_eq!(parallel_findings(&s).len(), 1);
 
     let rev_before = s.revision();
