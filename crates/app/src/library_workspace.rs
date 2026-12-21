@@ -1028,37 +1028,59 @@ impl PcbApp {
             return Err("wait applies only to refresh".into());
         }
         let id = source.ok_or("Choose a library first")?;
-        if !self.has_registered_folder(id) {
+        if self.has_git_registration(id) {
+            return Err(format!(
+                "wait applies only to refreshing a local library folder; `{id}` is a Git connection, whose refresh can be cancelled and keep its old snapshot"
+            ));
+        }
+        if !self.has_local_folder(id) {
             return Err(format!("wait needs a library folder registered on this desktop; `{id}` has none, so refresh would ask for a folder"));
         }
         Ok(())
     }
 
-    /// Whether `source` has a library folder registered on this desktop, so a refresh rereads
-    /// it on a worker. A source without one (for example loaded through `library.load_source`)
-    /// would make a refresh open the folder picker instead.
+    /// Whether `source` has a local library folder registered on this desktop, so a refresh
+    /// rereads it from disk on a worker. A source without one (for example loaded through
+    /// `library.load_source`) would make a refresh open the folder picker instead, and a Git
+    /// connection's refresh fetches from its remote.
     #[cfg(not(target_arch = "wasm32"))]
-    fn has_registered_folder(&self, source: &str) -> bool {
-        self.library_sources.registered.iter().any(|r| r.source == source && !r.path.is_empty())
+    fn has_local_folder(&self, source: &str) -> bool {
+        self.library_sources
+            .registered
+            .iter()
+            .any(|r| r.source == source && !r.path.is_empty() && !r.path.starts_with(crate::native_sources::git::PREFIX))
+    }
+
+    /// Whether `source` is registered on this desktop as a Git connection, whose refresh fetches
+    /// from the stored origin instead of rereading a local folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_git_registration(&self, source: &str) -> bool {
+        self.library_sources.registered.iter().any(|r| r.source == source && r.path.starts_with(crate::native_sources::git::PREFIX))
     }
 
     /// Live source management invokes the same host operations and confirmations as the ribbon.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn library_workspace_command(&mut self, ctx: &egui::Context, id: &str, params: &Value) -> Result<(), String> {
-        // Refreshing a named source reloads its folder from disk and touches no pane, so a script
-        // can pick up library files written on disk without opening a Library workspace.
+        // Refreshing a named source reloads its local folder from disk and touches no pane, so a
+        // script can pick up library files written on disk without opening a Library workspace.
+        // It never fetches a Git connection or opens a folder picker.
         if id == "app.library_source" && params.get("view").is_none_or(Value::is_null) {
             let source = params["source"].as_str();
             return match (params["action"].as_str(), source) {
                 (Some("refresh"), Some(source)) => {
-                    if ["path", "name", "library_id", "license"].iter().any(|field| params.get(*field).is_some()) {
-                        return Err("refresh takes only source; path, name, library_id and license apply to new, add and relocate".into());
+                    if ["path", "name", "library_id", "license", "origin", "reference", "folder"].iter().any(|field| params.get(*field).is_some()) {
+                        return Err("refresh takes only source; path, name, library_id and license apply to new, add and relocate, and origin, reference and folder to git".into());
                     }
-                    // A busy, built-in or unknown source gets its own refusal first. Then, as
-                    // without a pane nobody can answer a folder picker, the folder must be
-                    // registered whether or not the request waits.
+                    // A busy, built-in or unknown source gets its own refusal first. Without a pane
+                    // the reload is limited to a local folder: a Git connection would contact its
+                    // remote, and nobody can answer a folder picker.
                     self.check_source_target(&Action::Refresh, Some(source))?;
-                    if !self.has_registered_folder(source) {
+                    if self.has_git_registration(source) {
+                        return Err(format!(
+                            "refresh without a view reloads only a local library folder; `{source}` is a Git connection, so refresh it from a Library pane (pass view)"
+                        ));
+                    }
+                    if !self.has_local_folder(source) {
                         return Err(format!(
                             "refresh without a view needs a library folder registered on this desktop; `{source}` has none, so refresh would ask for a folder"
                         ));
@@ -1107,6 +1129,10 @@ impl PcbApp {
             }
             if params["action"] != "git" && ["origin", "reference", "folder"].iter().any(|field| params.get(*field).is_some()) {
                 return Err("origin, reference and folder apply only to git".into());
+            }
+            // Refuse an unsupported wait before any action, including the Git branches below.
+            if params["wait"] == true && params["action"] != "refresh" {
+                return Err("wait applies only to refresh".into());
             }
             if matches!(params["action"].as_str(), Some("git" | "cancel_git")) && params.get("source").is_some() {
                 return Err("source does not apply to Git connection or cancellation".into());

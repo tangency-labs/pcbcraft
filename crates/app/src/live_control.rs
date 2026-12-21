@@ -538,8 +538,10 @@ fn is_netlist_comparison(body: &Value) -> bool {
 }
 
 /// Whether the editor runs this request on a background worker instead of answering it in the
-/// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
-/// an expired one has changed nothing.
+/// frame that receives it, and the socket worker gives it the long deferred wait. A project job
+/// publishes only through its commit grant or is read-only, so an expired one has changed
+/// nothing. A waited library job ([`LibraryWait`]) has no grant: it carries on after expiry and
+/// may still publish, so its expiry reply is `no_reply`.
 fn is_deferred_job(body: &Value) -> bool {
     CheckKind::from_request(body).is_some()
         || is_copper_job(body)
@@ -585,7 +587,7 @@ impl LibraryWait {
                 "The model import request ended before the import did; the import continues and may still save the model. Wait until library_editors.publication.busy is false, then read library_editors.notice"
             }
             Self::SourceRefresh => {
-                "The library refresh request ended before the reload did; the refresh continues and may still reload the source. Poll library.search or library.available_revisions until it answers"
+                "The library refresh request ended before the reload did; the refresh continues and may still reload the source. Poll library.available_revisions, which is refused while the reload runs, until it answers"
             }
         }
     }
@@ -1245,8 +1247,10 @@ fn with_warnings(mut reply: Value, warnings: Vec<Value>) -> Value {
 }
 
 impl PcbApp {
-    /// Answer a dispatched request, except an accepted `ui.screenshot`, which is held until its
-    /// picture is ready. `chat`: the request came from the Assistant's chat.
+    /// Answer a dispatched request, or hold it: an accepted `ui.screenshot` until its picture is
+    /// ready, and a started library job sent with `wait: true` until its worker finishes (see
+    /// [`Self::poll_remote_library_waits`]). A library job that didn't start is answered at once.
+    /// `chat`: the request came from the Assistant's chat.
     pub(super) fn answer_or_hold(&mut self, request: Request, result: Result<Value, Failure>, chat: bool) {
         // A started library job asked to wait is answered when its worker finishes; see
         // `poll_remote_library_waits`.
@@ -3057,6 +3061,8 @@ mod tests {
             assert_eq!(reply["code"], "no_reply", "{reply}");
             let error = reply["error"].as_str().unwrap();
             assert!(error.contains(job) && !error.contains("nothing changed"), "{reply}");
+            // `library.search` can answer with the old catalog while a reload runs.
+            assert!(!error.contains("library.search"), "{reply}");
         }
         Ok(())
     }

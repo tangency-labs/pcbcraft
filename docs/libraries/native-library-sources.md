@@ -1146,12 +1146,14 @@ the ordinary confirmation. Source folder I/O never runs on the editor thread.
 Each action addresses a Library workspace `view`, except `refresh` with an
 explicit `source`: omit `view` and it reloads that registered folder from disk
 without a Library pane, so a script can pick up library files it wrote and then
-preview or apply the new footprint revisions. That reload needs a folder
+preview or apply the new footprint revisions. That reload needs a local folder
 registered on this desktop, with or without `wait`, so it never opens a folder
-picker. The command returns when the
+picker. It never fetches a Git connection: refreshing one needs its Library pane
+`view`. Without `view`, refresh takes only `source`. The command returns when the
 reload starts on a worker; pass `wait: true` (below) to have it return when the
-reload has finished, or poll `library.available_revisions` or `library.search`
-until the new revision appears before previewing it.
+reload has finished, or poll `library.available_revisions` until the new
+revision appears before previewing it. That command is refused while the reload
+runs; `library.search` is not, and can still return the old catalog.
 
 On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
 the picker, so an agent can finish the step without a person. `new` with `path`
@@ -1176,8 +1178,10 @@ Pass `wait: true` with it to have the reply wait for the reload instead: the
 usual reply then also carries `library_source` with the `source`, its `name`,
 `state: "available"` and its `symbols`, `footprints`, `models` and `parts`
 counts plus the number of `problems`, or the command fails (code `unavailable`)
-with the source's load error. `wait` applies only to `refresh` of a folder
-registered on this desktop, which never opens a picker. The editor holds such a
+with the source's load error. `wait` applies only to `refresh` of a local folder
+registered on this desktop, which never opens a picker; it is refused before
+anything starts for other actions, including `git` and `cancel_git`, and for a
+Git connection, whose refresh can be cancelled and keep its old snapshot. The editor holds such a
 reply for up to 10 minutes, so start `pcbcraft-cli mcp` with a `--wait` at least
 that long (the configuration the editor copies uses 630 seconds); the default
 5-second client wait gives up first. The reply reports the outcome of the read

@@ -2525,3 +2525,47 @@ fn waited_refresh_reports_its_own_read_after_another_read_starts() {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+/// Refresh without a Library pane reloads only a local folder: it never fetches a registered Git
+/// connection, takes no Git target fields, and `wait` is refused for Git connections and for the
+/// `git` and `cancel_git` actions before anything starts (review of #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn view_less_and_waited_refresh_never_start_git_work() {
+    let ctx = egui::Context::default();
+    let (mut app, _temp, shelf) = app_with_registered_shelf(&ctx);
+    let view = app.views.active.id().0;
+    let locator = format!(
+        "{}{}",
+        crate::native_sources::git::PREFIX,
+        json!({
+            "selection": {"origin": "https://example.invalid/shelf.git", "reference": "refs/heads/main", "folder": ""},
+            "commit": "a".repeat(40),
+            "object": "a".repeat(40),
+            "digest": "b".repeat(64)
+        })
+    );
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "git-shelf".into(),
+        path: locator,
+        name: "Git shelf".into(),
+        writable: false,
+    });
+    let git = json!({"origin":"https://example.invalid/other.git","reference":"refs/heads/main"});
+    for (params, reason) in [
+        (json!({"action":"refresh","source":"git-shelf"}), "`git-shelf` is a Git connection, so refresh it from a Library pane"),
+        (json!({"action":"refresh","source":"git-shelf","wait":true}), "`git-shelf` is a Git connection, so refresh it from a Library pane"),
+        (json!({"view":view,"action":"refresh","source":"git-shelf","wait":true}), "wait applies only to refreshing a local library folder"),
+        (json!({"view":view,"action":"git","origin":git["origin"],"reference":git["reference"],"wait":true}), "wait applies only to refresh"),
+        (json!({"view":view,"action":"cancel_git","wait":true}), "wait applies only to refresh"),
+        (json!({"action":"refresh","source":shelf,"origin":git["origin"]}), "origin, reference and folder to git"),
+        (json!({"action":"refresh","source":shelf,"reference":git["reference"]}), "origin, reference and folder to git"),
+        (json!({"action":"refresh","source":shelf,"folder":"parts"}), "origin, reference and folder to git"),
+    ] {
+        let error = app.run_window_command(&ctx, "app.library_source", &params).unwrap_err();
+        assert!(error.contains(reason), "{params}: {error}");
+        assert!(!app.library_sources.busy(), "{params}: no read or fetch may start");
+        assert!(matches!(app.dialog, Dialog::None), "{params}");
+    }
+    assert_eq!(app.library_sources.registered.iter().filter(|r| r.source == "git-shelf" || r.source == shelf).count(), 2);
+}
