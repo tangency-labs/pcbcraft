@@ -25,7 +25,7 @@ pub use presets::StackupPreset;
 pub use solder_mask::SolderMask;
 
 /// Resource limits for the first format, not identities or fixed layer-number assignments.
-const MAX_LAYERS: usize = 128;
+pub(crate) const MAX_LAYERS: usize = 128;
 pub(crate) const MAX_COPPER: usize = 64;
 pub(super) const MAX_NAME: usize = 80;
 /// Maximum supported laminate thickness, in nanometers (100 mm).
@@ -962,8 +962,12 @@ impl Session {
             if let Some(mut data) = project.board.drawings.clone() {
                 data.validate(&project).map_err(CommandError::InvalidParams)?;
             }
-            crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
-                .map_err(CommandError::InvalidParams)?;
+            let mut vias = project.board.vias.clone();
+            crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut vias).map_err(CommandError::InvalidParams)?;
+            // Blind and buried vias follow the layers between their ends.
+            if vias.iter().chain(&project.board.vias).any(|via| via.span.is_some()) {
+                Arc::make_mut(&mut project.board).vias = vias;
+            }
             crate::board::arc::validate(&project, &project.board.arcs).map_err(CommandError::InvalidParams)?;
             return Ok(Some((project, reference_only)));
         }

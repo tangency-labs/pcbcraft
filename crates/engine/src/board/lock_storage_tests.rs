@@ -328,8 +328,8 @@ fn arc_and_footprint_lock_edits_keep_current_format_and_bytes() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), lock_docs);
 }
 
-/// Relations are an optional record beside arcs and footprint locks: the board keeps the current
-/// format, and relations are not an edit permission.
+/// Relations are an optional record beside arcs and footprint locks: the board saves board/96
+/// while it has one, and relations are not an edit permission.
 #[test]
 fn a_format_f1_composes_with_native_arc_lock_corpus() {
     use crate::board::relations::{
@@ -371,8 +371,8 @@ fn a_format_f1_composes_with_native_arc_lock_corpus() {
         let path = test_board_path(&saved);
         let f1: Value = serde_json::from_slice(&saved[&path]).unwrap();
         let native_board: Value = serde_json::from_slice(&native[&path]).unwrap();
-        assert_eq!(f1["format"], native_board["format"]);
-        assert_eq!(f1["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+        assert_eq!(native_board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+        assert_eq!(f1["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
         assert_eq!(f1.get("arcs").is_some(), arcs);
         assert_eq!(f1["footprints"][0].get("locked").is_some(), lock);
         // The unreleased board/58 label is not a format.
@@ -401,7 +401,7 @@ fn a_format_f1_composes_with_native_arc_lock_corpus() {
 }
 
 /// Check via net assignments and material reports independently of the arc/lock corpus; both
-/// save in the current format.
+/// save in the current format, and board/96 while a relation exists.
 #[test]
 fn a_format_f1_composes_with_assigned_via_and_material_report() {
     use crate::board::relations::{
@@ -432,7 +432,8 @@ fn a_format_f1_composes_with_assigned_via_and_material_report() {
         let id = add(&mut s, "horizontal", origin(), reference);
         let composed = bytes(&s);
         let mut b: Value = serde_json::from_slice(&composed[&path]).unwrap();
-        assert_eq!(b["format"], native_board["format"]);
+        assert_eq!(b["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
+        b["format"] = native_board["format"].clone();
         assert_eq!(b.as_object_mut().unwrap().remove("relations").unwrap()["relations"][0]["id"], id);
         assert_eq!(b, native_board);
         for (file, data) in &native {
@@ -455,7 +456,7 @@ fn a_format_f1_composes_with_assigned_via_and_material_report() {
     }
 }
 
-/// Relations ride beside named layer groups in the current format without changing it; an empty
+/// Relations ride beside named layer groups under board/96 without changing the groups; an empty
 /// group list is still refused, and deleting the last relation returns the exact native bytes.
 #[test]
 fn a_format_f1_composes_with_named_layer_groups() {
@@ -474,11 +475,12 @@ fn a_format_f1_composes_with_named_layer_groups() {
     let id = add(&mut s, "horizontal", origin(), reference);
     let composed = bytes(&s);
     let board: Value = serde_json::from_slice(&composed[&path]).unwrap();
-    assert_eq!(board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+    assert_eq!(board["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert_eq!(board["setup"]["stackup"]["layer_groups"], json!([group]));
     assert_eq!(board["relations"]["relations"][0]["id"], id);
     let mut stripped = board.clone();
     stripped.as_object_mut().unwrap().remove("relations");
+    stripped["format"] = native_board["format"].clone();
     assert_eq!(stripped, native_board);
     for (file, data) in &native {
         if *file != path {
@@ -496,7 +498,7 @@ fn a_format_f1_composes_with_named_layer_groups() {
     assert_eq!(bytes(&s), native);
 }
 
-/// Relations ride beside teardrops in the current format. Relation edits on a teardrop board are refused like every
+/// Relations ride beside teardrops under board/96. Relation edits on a teardrop board are refused like every
 /// other non-teardrop board edit, so the exact teardrop control is reached by removing the teardrop.
 #[test]
 fn a_format_f1_composes_with_teardrops() {
@@ -552,15 +554,16 @@ fn a_format_f1_composes_with_teardrops() {
     assert_eq!(bytes(&s), control);
     teardrop(&mut s, &[], &[record.id]);
     assert_eq!(bytes(&s), native);
-    // The relation first, then the teardrop, under the same current header.
+    // The relation first, then the teardrop, under the relations header.
     s.open_snapshot(untouched);
     let id = add(&mut s, "horizontal", origin(), reference);
     let related = bytes(&s);
     teardrop(&mut s, &[record], &[]);
     let saved = bytes(&s);
     let mut f1: Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(f1["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+    assert_eq!(f1["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert_eq!(f1["teardrops"], control_board["teardrops"]);
+    f1["format"] = control_board["format"].clone();
     assert_eq!(f1.as_object_mut().unwrap().remove("relations").unwrap()["relations"][0]["id"], id);
     assert_eq!(f1, control_board);
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);

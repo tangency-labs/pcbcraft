@@ -112,7 +112,7 @@ impl Checks {
         } else if let Some(report) = &self.report {
             match report {
                 Ok(Rows { rows, omitted: 0 }) if rows.is_empty() => {
-                    ui.label("No duplicate-pad or package-map findings.");
+                    ui.label("No library check findings.");
                 }
                 Ok(Rows { rows, omitted }) => {
                     ui.label(format!("Library findings: {}", (rows.len() as u64).saturating_add(*omitted)));
@@ -162,9 +162,35 @@ fn omitted_notice(listed: usize, omitted: u64) -> Option<String> {
     })
 }
 
-/// Format the rule, revision-qualified subject and measured/allowed quantity outside the render
-/// loop. The subject is a footprint, pad, paste window, package pad or terminal, or symbol
-/// contact with the number, name (when it has one) and electrical type of every terminal it joins.
+/// Format nanometres in millimetres without rounding sub-micrometre values up onto a limit.
+fn format_mm(nm: i64) -> String {
+    let sign = if nm < 0 { "-" } else { "" };
+    let abs = nm.unsigned_abs();
+    let whole = abs / 1_000_000;
+    let frac = abs % 1_000_000;
+    if frac.is_multiple_of(1_000) {
+        format!("{sign}{whole}.{:03} mm", frac / 1_000)
+    } else {
+        let decimals = format!("{frac:06}");
+        format!("{sign}{whole}.{} mm", decimals.trim_end_matches('0'))
+    }
+}
+
+/// Format parts per million as a percentage without rounding failing values onto a limit.
+fn format_ppm_percent(ppm: i64) -> String {
+    let sign = if ppm < 0 { "-" } else { "" };
+    let abs = ppm.unsigned_abs();
+    let whole = abs / 10_000;
+    let frac = abs % 10_000;
+    if frac.is_multiple_of(1_000) {
+        format!("{sign}{whole}.{}%", frac / 1_000)
+    } else {
+        let decimals = format!("{frac:04}");
+        format!("{sign}{whole}.{}%", decimals.trim_end_matches('0'))
+    }
+}
+
+/// Format the rule, revision-qualified subject and measured/allowed value outside the render loop.
 fn finding_text(finding: &Value) -> String {
     let subject = &finding["subject"];
     let identity = |label: &str| {
@@ -172,12 +198,10 @@ fn finding_text(finding: &Value) -> String {
         format!("{}/{} r{}", item["library"].as_str().unwrap_or_default(), item["id"].as_str().unwrap_or_default(), item["revision"])
     };
     let text = |field| subject[field].as_str().unwrap_or_default();
-    let target = if subject["footprint"].is_object() {
-        match (subject["number"].as_str(), subject["window"].as_u64()) {
-            (Some(number), Some(window)) => format!("{} · pad {number} · window {window}", identity("footprint")),
-            (Some(number), None) => format!("{} · pad {number}", identity("footprint")),
-            (None, _) => identity("footprint"),
-        }
+    let target = if subject["kind"] == "hole" {
+        format!("{} · hole {} · pad {}", identity("footprint"), subject["hole"], text("number"))
+    } else if subject["footprint"].is_object() {
+        subject["number"].as_str().map_or_else(|| identity("footprint"), |number| format!("{} · pad {number}", identity("footprint")))
     } else if subject["symbol"].is_object() {
         let terminals: Vec<_> = subject["terminals"]
             .as_array()
@@ -197,23 +221,37 @@ fn finding_text(finding: &Value) -> String {
         let pad_or_terminal = subject["terminal"].as_str().map_or_else(|| format!("pad {}", text("number")), |n| format!("terminal {n}"));
         format!("{} · {} · {}", identity("part"), text("package"), pad_or_terminal)
     };
-    let comparator = finding["limit"]["comparator"].as_str().unwrap_or_default();
-    let measurement = match finding["measured"]["unit"].as_str() {
-        Some("ppm") => {
-            let measured = finding["measured"]["value"].as_i64().unwrap_or(0) as f64 / 10_000.0;
-            let limit = finding["limit"]["value"].as_i64().unwrap_or(0) as f64 / 10_000.0;
-            format!("{measured:.1}%, {comparator} {limit:.1}%")
-        }
-        Some("milli") => {
-            let measured = finding["measured"]["value"].as_i64().unwrap_or(0) as f64 / 1_000.0;
-            let limit = finding["limit"]["value"].as_i64().unwrap_or(0) as f64 / 1_000.0;
-            // The folder job uses the library checker's default stencil thickness.
-            let thickness = f64::from(pcbcraft_engine::library::check::DEFAULT_STENCIL_THICKNESS_NM) / 1_000_000.0;
-            format!("ratio {measured:.2}, {comparator} {limit:.2}, assumed {thickness:.2} mm stencil")
-        }
-        _ => format!("count {}, {comparator} {}", finding["measured"]["value"], finding["limit"]["value"]),
+    let comparator = match finding["limit"]["comparator"].as_str().unwrap_or_default() {
+        "exclusive_min" => ">",
+        other => other,
     };
-    format!("{} · {}: {} ({measurement})", finding["severity"].as_str().unwrap_or_default(), finding["rule"].as_str().unwrap_or_default(), target,)
+    let format_quantity = |value: &Value, unit: &str| match (value.as_i64(), unit) {
+        (Some(nm), "nm") => format_mm(nm),
+        (Some(per_mille), "per_mille") => format!("{:.3}", per_mille as f64 / 1_000.0),
+        (Some(ppm), "ppm") => format_ppm_percent(ppm),
+        (_, "count") => format!("count {value}"),
+        (_, "") => value.to_string(),
+        (_, unit) => format!("{value} {unit}"),
+    };
+    let measured = format_quantity(&finding["measured"]["value"], finding["measured"]["unit"].as_str().unwrap_or_default());
+    let limit = format_quantity(&finding["limit"]["value"], finding["limit"]["unit"].as_str().unwrap_or_default());
+    let limit = limit.strip_prefix("count ").unwrap_or(&limit);
+    let basis = if finding["basis"]["kind"] == "standard" {
+        let doc = finding["basis"]["doc"].as_str().unwrap_or_default();
+        let clause = finding["basis"]["clause"].as_str().unwrap_or_default();
+        match finding["basis"]["table"].as_str() {
+            Some(table) => format!(" · {doc} {clause} Table {table}"),
+            None => format!(" · {doc} {clause}"),
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "{} · {}: {} ({measured}, {comparator} {limit}{basis})",
+        finding["severity"].as_str().unwrap_or_default(),
+        finding["rule"].as_str().unwrap_or_default(),
+        target,
+    )
 }
 
 #[cfg(test)]
@@ -364,7 +402,7 @@ mod tests {
         fs::write(dir("symbols").join("tps62130.json"), symbol.to_string()).unwrap();
         let pads: Vec<Value> = (1..=17i64)
             .map(|n| {
-                json!({"number": n.to_string(), "center": {"x_nm": n * 500_000, "y_nm": 0}, "width_nm": 250_000, "height_nm": 250_000,
+                json!({"number": n.to_string(), "center": {"x_nm": n * 500_000, "y_nm": 0}, "width_nm": 400_000, "height_nm": 400_000,
                        "rotation": 0, "shape": "rectangle", "copper": "component_side"})
             })
             .collect();
@@ -403,6 +441,75 @@ mod tests {
         assert_eq!(omitted_notice(3, 0), None);
     }
 
+    /// Geometry findings show their exact units, comparators and standard clauses without rounding
+    /// sub-micrometre values up onto the limit.
+    #[test]
+    fn finding_text_formats_measured_geometry_rules_without_rounding_up() {
+        use serde_json::json;
+        let fp = json!({"library":"acme","id":"fp","revision":1});
+        let src = json!({"kind":"document","path":"footprints/fp.json"});
+        let plated = json!({
+            "rule": "pad.annular_ring.plated",
+            "severity": "warning",
+            "subject": {"kind":"pad","footprint":fp,"number":"4","source":src},
+            "measured": {"value":49_999,"unit":"nm"},
+            "limit": {"value":50_000,"unit":"nm","comparator":"min"},
+            "basis": {"kind":"standard","doc":"IPC-2221A","edition":"2003","clause":"9.1.2","table":"9-2","condition":"external layer, supported (plated) hole"}
+        });
+        assert_eq!(
+            finding_text(&plated),
+            "warning · pad.annular_ring.plated: acme/fp r1 · pad 4 (0.049999 mm, min 0.050 mm · IPC-2221A 9.1.2 Table 9-2)"
+        );
+        let hole = json!({
+            "rule": "hole.annular_ring.non_plated",
+            "severity": "warning",
+            "subject": {"kind":"hole","footprint":fp,"hole":2,"number":"4","source":src},
+            "measured": {"value":100_000,"unit":"nm"},
+            "limit": {"value":150_000,"unit":"nm","comparator":"min"},
+            "basis": {"kind":"standard","doc":"IPC-2221A","edition":"2003","clause":"9.1.2","table":"9-2","condition":"external layer, unsupported (non-plated) hole"}
+        });
+        assert_eq!(
+            finding_text(&hole),
+            "warning · hole.annular_ring.non_plated: acme/fp r1 · hole 2 · pad 4 (0.100 mm, min 0.150 mm · IPC-2221A 9.1.2 Table 9-2)"
+        );
+        let paste = json!({
+            "rule": "pad.paste.area_ratio",
+            "severity": "warning",
+            "subject": {"kind":"pad","footprint":fp,"number":"5","source":src},
+            "measured": {"value":500,"unit":"per_mille"},
+            "limit": {"value":660,"unit":"per_mille","comparator":"exclusive_min"},
+            "basis": {"kind":"standard","doc":"IPC-7525","edition":"May 2000","clause":"3.2.1.1","condition":"resolved paste aperture on a 0.125 mm foil (Table 1 thickness range)"}
+        });
+        assert_eq!(finding_text(&paste), "warning · pad.paste.area_ratio: acme/fp r1 · pad 5 (0.500, > 0.660 · IPC-7525 3.2.1.1)");
+        let coverage_high = json!({
+            "rule": "paste.pad.coverage",
+            "severity": "warning",
+            "subject": {"kind":"pad","footprint":fp,"number":"EP","source":src},
+            "measured": {"value":800_040,"unit":"ppm"},
+            "limit": {"value":800_000,"unit":"ppm","comparator":"max"},
+            "basis": {"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Paste coverage"}
+        });
+        assert_eq!(finding_text(&coverage_high), "warning · paste.pad.coverage: acme/fp r1 · pad EP (80.004%, max 80.0%)");
+        let coverage_low = json!({
+            "rule": "paste.pad.coverage",
+            "severity": "warning",
+            "subject": {"kind":"pad","footprint":fp,"number":"EP","source":src},
+            "measured": {"value":499_960,"unit":"ppm"},
+            "limit": {"value":500_000,"unit":"ppm","comparator":"min"},
+            "basis": {"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Paste coverage"}
+        });
+        assert_eq!(finding_text(&coverage_low), "warning · paste.pad.coverage: acme/fp r1 · pad EP (49.996%, min 50.0%)");
+        let repeated = json!({
+            "rule": "pad.number.repeated",
+            "severity": "error",
+            "subject": {"kind":"pad","footprint":fp,"number":"3","source":src},
+            "measured": {"value":2,"unit":"count"},
+            "limit": {"value":1,"unit":"count","comparator":"max"},
+            "basis": {"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Semantic validation"}
+        });
+        assert_eq!(finding_text(&repeated), "error · pad.number.repeated: acme/fp r1 · pad 3 (count 2, max 1)");
+    }
+
     /// Footprint-level findings (such as `footprint.courtyard.missing`) format cleanly without a
     /// blank pad suffix.
     #[test]
@@ -422,46 +529,5 @@ mod tests {
             "limit": {"value": 1, "unit": "count", "comparator": "min"}
         });
         assert_eq!(finding_text(&finding), "warning · footprint.courtyard.missing: acme/r0603 r1 (count 0, min 1)");
-    }
-
-    /// Paste coverage (`ppm`) and window area-ratio (`milli`) findings format with percent and
-    /// decimal ratio units and name the pad and 1-based window index.
-    #[test]
-    fn finding_text_formats_paste_coverage_and_window_area_ratio() {
-        use serde_json::json;
-
-        let coverage = json!({
-            "rule": "paste.pad.coverage",
-            "severity": "warning",
-            "subject": {
-                "kind": "pad",
-                "footprint": {"library": "acme", "id": "qfn16-ep", "revision": 1},
-                "number": "EP",
-                "source": {"kind": "document", "path": "footprints/qfn16-ep.json"}
-            },
-            "occurrences": [{"index": 16, "ordinal": 1}],
-            "measured": {"value": 1_000_000, "unit": "ppm"},
-            "limit": {"value": 800_000, "unit": "ppm", "comparator": "max"}
-        });
-        assert_eq!(finding_text(&coverage), "warning · paste.pad.coverage: acme/qfn16-ep r1 · pad EP (100.0%, max 80.0%)");
-
-        let area_ratio = json!({
-            "rule": "paste.window.area_ratio",
-            "severity": "warning",
-            "subject": {
-                "kind": "paste_window",
-                "footprint": {"library": "acme", "id": "qfn16-ep", "revision": 1},
-                "number": "EP",
-                "window": 3,
-                "source": {"kind": "document", "path": "footprints/qfn16-ep.json"}
-            },
-            "occurrences": [{"index": 16, "ordinal": 1}],
-            "measured": {"value": 416, "unit": "milli"},
-            "limit": {"value": 660, "unit": "milli", "comparator": "min"}
-        });
-        assert_eq!(
-            finding_text(&area_ratio),
-            "warning · paste.window.area_ratio: acme/qfn16-ep r1 · pad EP · window 3 (ratio 0.42, min 0.66, assumed 0.12 mm stencil)"
-        );
     }
 }

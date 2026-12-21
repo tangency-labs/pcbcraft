@@ -209,91 +209,111 @@ fn boundaries_perimeter_nm(boundaries: &[Boundary]) -> Result<f64, String> {
     Ok(total)
 }
 
-/// Stencil aperture area ratio `Area / (Perimeter * StencilThickness)` in thousandths, floored.
-/// Flooring guarantees `area_ratio_milli < min_milli` holds if and only if the exact real ratio
-/// is strictly below `min_milli / 1000`.
-pub(crate) fn area_ratio_milli(area: Area, perimeter: Perimeter, stencil_thickness_nm: u32) -> Result<i64, String> {
+/// Exact stencil aperture area-ratio check against `min_per_mille / 1000` (strictly greater).
+/// Returns `Ok(Some(floored_per_mille))` if and only if the exact real ratio is less than or equal
+/// to `min_per_mille / 1000`, using exact `i128` cross-multiplication before flooring so exact
+/// equality (such as `0.660`) fails while any ratio strictly above it (such as `0.6605`) passes.
+pub(crate) fn undersized_area_ratio_per_mille(
+    area: Area,
+    perimeter: Perimeter,
+    stencil_thickness_nm: u32,
+    min_per_mille: u32,
+) -> Result<Option<i64>, String> {
     if perimeter.0 <= 0 || stencil_thickness_nm == 0 {
         return Err("Area ratio requires a positive opening perimeter and stencil thickness.".into());
     }
     let wall = perimeter.0.checked_mul(i128::from(stencil_thickness_nm)).ok_or("Aperture wall area exceeds numeric range.")?;
     let scaled_area = area.0.checked_mul(MILLI).ok_or("Opening area exceeds numeric range.")?;
+    let threshold = wall.checked_mul(i128::from(min_per_mille)).ok_or("Area ratio limit exceeds numeric range.")?;
+    if scaled_area > threshold {
+        return Ok(None);
+    }
     let ratio = scaled_area / wall;
-    Ok(i64::try_from(ratio).unwrap_or(i64::MAX))
+    Ok(Some(i64::try_from(ratio).unwrap_or(i64::MAX)))
 }
 
-/// Resolved mounting-face copper area, total paste area, and explicit paste windows for one
-/// authored definition pad.
+/// Resolved mounting-face copper area and total paste area for one authored definition pad.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DefinitionPaste {
     pub(crate) copper: Area,
     /// Total paste area across all resolved openings, summed at full fixed-point precision.
     pub(crate) total_paste: Area,
-    /// Explicit split paste windows (`pad_stack.mounting_paste_openings`) in authored order,
-    /// each with exact `(area, perimeter)`. Empty when the pad does not use split windows.
-    pub(crate) windows: Vec<(Area, Perimeter)>,
+    /// Number of resolved paste windows summed into `total_paste` (for work budgeting).
+    pub(crate) window_count: usize,
 }
 
 /// Resolve a footprint definition pad's mounting-face copper area and paste openings using the
 /// same precedence as fabrication and `pcb.inspect_pad_openings`:
 /// 1. Through-hole / `AllCopper` pads receive no default paste (`Ok(None)`).
-/// 2. Explicit `pad_stack.mounting_paste_openings` (windowed stencil).
-/// 3. Explicit `pad_stack.mounting_paste` (`Shape` or `Omitted`).
-/// 4. Inherited process paste margin / ratio (`pad.process` over `footprint_process`).
-/// 5. Default 1:1 paste matching the mounting copper land.
-pub(crate) fn definition_paste(pad: &RectPad, footprint_process: Process) -> Result<Option<DefinitionPaste>, String> {
-    if pad.copper != CopperBinding::ComponentSide {
+/// 2. Invalid surface pads or invalid inherited footprint processes are skipped (`Ok(None)`)
+///    so structural library checks still run on unpublished drafts.
+/// 3. Explicit `pad_stack.mounting_paste_openings` (windowed stencil).
+/// 4. Explicit `pad_stack.mounting_paste` (`Shape` or `Omitted`).
+/// 5. Inherited process paste margin / ratio (`pad.process` over `footprint_process`).
+/// 6. Default 1:1 paste matching the mounting copper land.
+pub(crate) fn definition_paste(pad: &RectPad, footprint_process: Option<Process>) -> Result<Option<DefinitionPaste>, String> {
+    if pad.copper != CopperBinding::ComponentSide || pad.drill_nm.is_some() || pad.plated_slot.is_some() {
         return Ok(None);
     }
-    // Library checks also accept structurally decoded, unpublished documents. Do not
-    // project unchecked dimensions or count overlapping windows as disjoint areas.
+    // Library checks also accept structurally decoded, unpublished documents. Skip invalid
+    // pad geometry rather than aborting structural rules or counting overlapping windows.
     if !pad.valid() {
-        return Err(format!("Invalid surface pad geometry for pad {}", pad.number));
+        return Ok(None);
     }
     let Some(copper_offset) = pad.mounting_land() else {
         return Ok(None);
     };
     let identity = |point| point;
-    let copper_placed = copper_offset.place(pad.center, &identity).ok_or("Copper land offset is outside native bounds.")?;
+    let Some(copper_placed) = copper_offset.place(pad.center, &identity) else {
+        return Ok(None);
+    };
     let copper = Area::of(&copper_placed)?;
 
     if let Some(stack) = &pad.pad_stack {
         let authored_windows = stack.paste_openings(true);
         if !authored_windows.is_empty() {
-            let mut windows = Vec::with_capacity(authored_windows.len());
             let mut total_paste = Area::ZERO;
             for window in authored_windows {
-                let placed = window.place(pad.center, &identity).ok_or("Paste window offset is outside native bounds.")?;
-                let area = Area::of(&placed)?;
-                let perimeter = Perimeter::of(&placed)?;
-                total_paste = total_paste.checked_add(area)?;
-                windows.push((area, perimeter));
+                let Some(placed) = window.place(pad.center, &identity) else {
+                    return Ok(None);
+                };
+                total_paste = total_paste.checked_add(Area::of(&placed)?)?;
             }
-            return Ok(Some(DefinitionPaste { copper, total_paste, windows }));
+            return Ok(Some(DefinitionPaste { copper, total_paste, window_count: authored_windows.len() }));
         }
         if let Some(feature) = &stack.mounting_paste {
             return match feature {
-                LayerFeature::Omitted => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, windows: Vec::new() })),
+                LayerFeature::Omitted => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, window_count: 0 })),
                 LayerFeature::Shape { land } => {
-                    let placed = land.place(pad.center, &identity).ok_or("Paste opening offset is outside native bounds.")?;
-                    Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, windows: Vec::new() }))
+                    let Some(placed) = land.place(pad.center, &identity) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, window_count: 1 }))
                 }
             };
         }
     }
 
-    let effective_process = pad.process.unwrap_or_default().inherit(footprint_process);
-    if let Some(derived) = effective_process.derived_aperture(pad, true, true).map_err(str::to_owned)? {
+    if footprint_process.is_some_and(|process| !process.valid()) {
+        return Ok(None);
+    }
+    let effective_process = pad.process.unwrap_or_default().inherit(footprint_process.unwrap_or_default());
+    let Ok(derived) = effective_process.derived_aperture(pad, true, true) else {
+        return Ok(None);
+    };
+    if let Some(derived) = derived {
         return match derived {
-            None => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, windows: Vec::new() })),
+            None => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, window_count: 0 })),
             Some(land) => {
-                let placed = land.place(pad.center, &identity).ok_or("Derived paste opening offset is outside native bounds.")?;
-                Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, windows: Vec::new() }))
+                let Some(placed) = land.place(pad.center, &identity) else {
+                    return Ok(None);
+                };
+                Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, window_count: 1 }))
             }
         };
     }
 
-    Ok(Some(DefinitionPaste { copper, total_paste: copper, windows: Vec::new() }))
+    Ok(Some(DefinitionPaste { copper, total_paste: copper, window_count: 1 }))
 }
 
 #[cfg(test)]
@@ -442,9 +462,22 @@ mod tests {
         let rect = land(PadShape::Rectangle, (200_000, 200_000), 0);
         assert_eq!(Perimeter::of(&rect)?.nm()?, 800_000);
         // 0.2 x 0.2 mm at 0.12 mm stencil thickness: 0.04 / (0.8 * 0.12) = 0.4166... -> floored 416.
-        assert_eq!(area_ratio_milli(Area::of(&rect)?, Perimeter::of(&rect)?, 120_000)?, 416);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&rect)?, Perimeter::of(&rect)?, 120_000, 660)?, Some(416));
         // Same window at 0.08 mm stencil thickness: 0.04 / (0.8 * 0.08) = 0.625 -> exact 625.
-        assert_eq!(area_ratio_milli(Area::of(&rect)?, Perimeter::of(&rect)?, 80_000)?, 625);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&rect)?, Perimeter::of(&rect)?, 80_000, 660)?, Some(625));
+        // Strict > 0.660 boundary: exact 0.660 fails (660), 1 nm wider passes (None).
+        let exact_125 = land(PadShape::Rectangle, (330_000, 330_000), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&exact_125)?, Perimeter::of(&exact_125)?, 125_000, 660)?, Some(660));
+        let above_125 = land(PadShape::Rectangle, (330_001, 330_001), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&above_125)?, Perimeter::of(&above_125)?, 125_000, 660)?, None);
+        let exact_120 = land(PadShape::Rectangle, (316_800, 316_800), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&exact_120)?, Perimeter::of(&exact_120)?, 120_000, 660)?, Some(660));
+        let above_120 = land(PadShape::Rectangle, (316_801, 316_801), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&above_120)?, Perimeter::of(&above_120)?, 120_000, 660)?, None);
+        let exact_circle = land(PadShape::Circle, (330_000, 330_000), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&exact_circle)?, Perimeter::of(&exact_circle)?, 125_000, 660)?, Some(660));
+        let above_circle = land(PadShape::Circle, (330_001, 330_001), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&above_circle)?, Perimeter::of(&above_circle)?, 125_000, 660)?, None);
 
         let circle = land(PadShape::Circle, (1_000_000, 1_000_000), 0);
         assert_within_per_mille(Perimeter::of(&circle)?.nm()?, std::f64::consts::PI * 1_000_000., "circle perimeter");

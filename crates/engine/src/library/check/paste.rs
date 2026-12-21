@@ -1,5 +1,5 @@
-//! Read-only mounting-face paste checks. Keep just the largest candidate and runner-up
-//! while walking a footprint; explicit selections replace the heuristic, not the window checks.
+//! Read-only mounting-face exposed-pad paste coverage checks. Keep just the largest candidate
+//! and runner-up while walking a footprint; explicit selections replace the heuristic.
 use super::*;
 
 pub(super) fn evaluate(
@@ -29,21 +29,20 @@ pub(super) fn evaluate(
         let mut found = BTreeSet::new();
         for pad in &footprint.pads {
             work.checkpoint()?;
-            let Some(paste) = opening_area::definition_paste(&pad.pad, footprint.process.unwrap_or_default()).map_err(malformed)? else {
+            if pad.pad.copper != CopperBinding::ComponentSide || pad.pad.drill_nm.is_some() || pad.pad.plated_slot.is_some() {
+                continue;
+            }
+            if selected.contains(&pad.number) {
+                found.insert(&pad.number);
+            }
+            let Some(paste) = opening_area::definition_paste(&pad.pad, footprint.process).map_err(malformed)? else {
                 continue;
             };
-            for (index, &(area, perimeter)) in paste.windows.iter().enumerate() {
-                work.charge(32)?;
-                let ratio = opening_area::area_ratio_milli(area, perimeter, options.stencil_thickness_nm).map_err(malformed)?;
-                if ratio < i64::from(options.area_ratio_min_milli) {
-                    let window = u16::try_from(index + 1).map_err(|_| malformed("Too many paste windows".into()))?;
-                    let limit = Limit { value: i64::from(options.area_ratio_min_milli), unit: Unit::Milli, comparator: Comparator::Min };
-                    offer(listing, footprint, pad, Some(window), ratio, limit)?;
-                }
+            if paste.window_count > 0 {
+                work.charge(paste.window_count.saturating_mul(32))?;
             }
             if options.exposed_pads.is_some() {
                 if selected.contains(&pad.number) {
-                    found.insert(&pad.number);
                     coverage(footprint, pad, &paste, options, listing)?;
                 }
             } else if paste.copper > largest {
@@ -57,7 +56,8 @@ pub(super) fn evaluate(
         if let Some(number) = selected.difference(&found).next() {
             return Err(malformed(format!("Unknown exposed surface pad {number:?}")));
         }
-        if largest >= Area::ONE_MM2
+        if options.exposed_pads.is_none()
+            && largest >= Area::ONE_MM2
             && largest.is_at_least_multiple_of(second, 2)
             && let Some((pad, paste)) = candidate
         {
@@ -89,29 +89,13 @@ fn coverage(
         return Ok(());
     };
     let measured = i64::try_from(ppm).map_err(|_| malformed("Paste coverage exceeds numeric range".into()))?;
-    offer(listing, footprint, pad, None, measured, Limit { value: i64::from(value), unit: Unit::Ppm, comparator })
-}
-
-fn offer(
-    listing: &mut Listing<'_>,
-    capture: &FootprintCapture,
-    pad: &PadOccurrence,
-    window: Option<u16>,
-    measured: i64,
-    limit: Limit,
-) -> Result<(), CheckError> {
-    let (footprint, number, source) = (&capture.reference, pad.number.as_str(), &capture.source);
-    let (rule, key) = match window {
-        None => (RuleId::PastePadCoverage, SubjectKey::Pad { footprint, number, source }),
-        Some(window) => (RuleId::PasteWindowAreaRatio, SubjectKey::PasteWindow { footprint, number, source, window }),
-    };
+    let limit = Limit { value: i64::from(value), unit: Unit::Ppm, comparator };
+    let (reference, number, source) = (&footprint.reference, pad.number.as_str(), &footprint.source);
+    let key = SubjectKey::Pad { footprint: reference, number, source };
     let occurrence = PadOccurrenceRef { index: pad.index, ordinal: pad.ordinal };
-    let bytes = Budget::finding_bytes(footprint, source, None, number, 1);
-    listing.offer(rule, key, Some(&occurrence), bytes, || {
-        let subject = match window {
-            Some(window) => Subject::PasteWindow { footprint: footprint.clone(), number: number.into(), source: source.clone(), window },
-            None => Subject::Pad { footprint: footprint.clone(), number: number.into(), source: source.clone() },
-        };
-        Finding::with_limit(rule, subject, Quantity { value: measured, unit: limit.unit }, limit, vec![occurrence])
+    let bytes = Budget::finding_bytes(reference, source, None, number, 1);
+    listing.offer(RuleId::PastePadCoverage, key, Some(&occurrence), bytes, || {
+        let subject = Subject::Pad { footprint: reference.clone(), number: number.into(), source: source.clone() };
+        Finding::with_limit(RuleId::PastePadCoverage, subject, Quantity { value: measured, unit: Unit::Ppm }, limit, vec![occurrence])
     })
 }

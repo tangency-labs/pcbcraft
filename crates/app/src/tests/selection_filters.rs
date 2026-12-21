@@ -401,7 +401,10 @@ fn compact_filter_rows_remain_reachable_and_do_not_overlap_properties() {
     let property = h.get_by_label("Collapse Properties").rect();
     let filters = h.get_by_label("Collapse Selection filters").rect();
     assert!(property.bottom() < filters.top());
-    assert!(h.get_by_label("Reset").rect().right() <= filters.right() + 1.0, "Reset must stay inside the narrow card");
+    assert!(
+        h.get_by_label("Reset").rect().right() <= h.get_by_label("Close Selection filters").rect().right() + 1.0,
+        "Reset must stay inside the narrow card"
+    );
     h.get_by_label("Select sheets").scroll_to_me();
     h.run();
     click(&mut h, "Select sheets");

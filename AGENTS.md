@@ -2,11 +2,20 @@
 
 Read [VISION.md](VISION.md) first. PRs are written by agents; keep them small, and say what the user sees.
 
+## Document features in the same PR
+
 Use the [documentation map](docs/README.md) to select the guides and contracts
 for the affected area. Update the relevant topic page and keep related
 descriptions consistent. Mark proposals and historical plans clearly, and
 link canonical contracts instead of duplicating their rules. Add a link from
 the relevant guide or the map when a new document needs a reading path.
+
+For each new user-facing feature, [update the user guide](CONTRIBUTING.md#document-features-in-the-same-pr)
+in the feature PR. Explain where to find it, how to use it and any important
+limits. For interactive or visually complex workflows, include a walkthrough
+with screenshots from PCBcraft and a downloadable example when it helps
+readers follow along. Link the documentation in the PR description.
+Small fixes and self-explanatory UI changes can skip the walkthrough.
 
 ## Changelog and release notes
 
