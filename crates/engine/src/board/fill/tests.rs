@@ -441,7 +441,7 @@ fn overlapping_straight_outlines_with_curved_cutout_pour_and_refuse_crossing_exp
         report.violations.iter().any(|violation| violation.kind == super::super::drc::Kind::AmbiguousOutline),
         "DRC still reports ambiguous_outline for meeting closed outlines"
     );
-    let error = v.fabrication().err().expect("Gerber export must refuse crossing profile loops on a poured curved board");
+    let error = v.fabrication().expect_err("Gerber export must refuse crossing profile loops on a poured curved board");
     assert!(error.contains("meet or cross") && error.contains("Profile"), "{error}");
 }
 
@@ -480,7 +480,7 @@ fn overlapping_curved_outlines_pour_across_internal_arc() {
     let (geometry, _, _) = BoardGeometry::try_with_physical_islands(v).unwrap();
     let problems = diagnostics_for_fill(v, &geometry, v.effective_rules().values, &fill);
     assert!(problems.iter().all(|p| !matches!(p.kind, ProblemKind::BoardEdge | ProblemKind::Unavailable)), "{problems:?}");
-    let error = v.fabrication().err().expect("Gerber export must refuse crossing curved profile loops");
+    let error = v.fabrication().expect_err("Gerber export must refuse crossing curved profile loops");
     assert!(error.contains("meet or cross") && error.contains("Profile"), "{error}");
 }
 

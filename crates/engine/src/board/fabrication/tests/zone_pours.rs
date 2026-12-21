@@ -822,7 +822,7 @@ fn pours_export_refuses_crossing_closed_outlines_on_curved_board() {
     s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
     add_pours(&mut s, Connection::Solid, true);
 
-    let error = view(&s).fabrication().err().expect("curved board with crossing closed outlines must refuse pour export");
+    let error = view(&s).fabrication().expect_err("curved board with crossing closed outlines must refuse pour export");
     assert!(error.contains("meet or cross") && error.contains("Profile"), "{error}");
 }
 
