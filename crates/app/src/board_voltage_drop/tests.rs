@@ -128,8 +128,6 @@ fn disconnected_island_overlay_follows_trial_lifetime() {
 #[test]
 fn island_via_rings_follow_via_span_visibility() {
     let (mut h, target, track, load, source) = trial_fixture_with_layers(true, 4);
-    let context = h.state_mut().session.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":target.board,"track":track})).unwrap();
-    let net_target = context["voltage_drop_context"]["net"]["target"].clone();
     let copper: Vec<Uuid> = h
         .state()
         .session
@@ -145,11 +143,17 @@ fn island_via_rings_follow_via_span_visibility() {
     assert_eq!(copper.len(), 4);
     let through_at = pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 4_000_000 };
     let blind_at = pcbcraft_engine::schematic::Point { x_nm: 10_000_000, y_nm: 4_000_000 };
-    for mut params in [
-        json!({"board":target.board,"target":net_target,"at":through_at}),
-        json!({"board":target.board,"target":net_target,"at":blind_at,"span":{"start":copper[2],"end":copper[3]}}),
-    ] {
-        params["expected_revision"] = json!(h.state().session.revision());
+    for (at, span) in [(through_at, None), (blind_at, Some(json!({"start":copper[2],"end":copper[3]})))] {
+        let context = h.state_mut().session.execute(CONTEXT, &json!({"board":target.board,"track":track})).unwrap();
+        let mut params = json!({
+            "board": target.board,
+            "target": context["voltage_drop_context"]["net"]["target"],
+            "at": at,
+            "expected_revision": h.state().session.revision(),
+        });
+        if let Some(span) = span {
+            params["span"] = span;
+        }
         h.state_mut().run(ADD_VIA, &params);
         assert!(h.state().message.is_none(), "{ADD_VIA}: {:?}", h.state().message);
     }
@@ -177,8 +181,9 @@ fn island_via_rings_follow_via_span_visibility() {
         output.shapes
     };
     let has_via_ring = |shapes: &[egui::epaint::ClippedShape], center: egui::Pos2| {
-        shapes.iter().any(|item| {
-            matches!(&item.shape, egui::Shape::Circle(circle) if (circle.radius - 6.).abs() < 1e-3 && (circle.center - center).length() < 1e-2)
+        shapes.iter().any(|item| match &item.shape {
+            egui::Shape::Circle(circle) => (circle.radius - 6.).abs() < 1e-3 && (circle.center - center).length() < 1e-2,
+            _ => false,
         })
     };
     let all_visible = paint(&BTreeSet::new());
