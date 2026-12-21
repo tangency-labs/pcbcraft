@@ -747,7 +747,7 @@ fn legacy_unrecorded_license_symbol_preview_and_apply_preserve_inferred_simulati
     legacy_json["library"] = json!("simulation");
     legacy_json["revision"] = json!(1);
     legacy_json.as_object_mut().unwrap().remove("simulation");
-    let legacy = Arc::new(crate::library::read_saved_copy(legacy_json).unwrap());
+    let legacy = crate::library::read_saved_copy(legacy_json).unwrap();
     assert!(legacy.provenance.is_none());
     assert!(legacy.simulation.is_none());
     assert_eq!(Draft::symbol_license(&legacy), "Not recorded");
@@ -808,9 +808,7 @@ fn terminal_rename_refused_when_it_breaks_an_assembly_variant_substitution() {
 
     let (mut session, _, first, second) = two_native_parts(false);
     let variant_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0042);
-    session
-        .apply(CREATE_VARIANT, &json!({"variant": variant_id.to_string(), "name": "Lite", "expected_revision": session.revision()}))
-        .unwrap();
+    session.apply(CREATE_VARIANT, &json!({"variant": variant_id.to_string(), "name": "Lite", "expected_revision": session.revision()})).unwrap();
     let resolved = session.execute(RESOLVE_PART, &json!({"library": LIB, "definition": "sensor-2p", "definition_revision": 1})).unwrap();
     let mpn_record = session.libraries().manufacturer_part(&Reference { library: LIB.into(), id: "sensor-2p-mpn".into(), revision: 1 }).unwrap();
     let substitute = json!({
