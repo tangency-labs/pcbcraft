@@ -12,6 +12,251 @@ fn close(actual: f64, expected: f64) -> bool {
     (actual - expected).abs() <= expected.abs() * TOLERANCE
 }
 
+/// Exercise the report independently of the solver: a branch can carry more
+/// current relative to capacity in the thick-plating run than in the thin one.
+#[test]
+fn via_utilization_keeps_the_plating_run_in_rows_and_findings() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+
+    let object = Uuid::from_u128(1);
+    let graph = RoutedGraph {
+        node_count: 2,
+        edges: vec![GraphEdge {
+            from: 0,
+            to: 1,
+            pessimistic_ohm: 0.002,
+            optimistic_ohm: 0.001,
+            object,
+            kind: EdgeKind::ViaBarrel,
+            layer: Uuid::from_u128(2),
+            barrel_to: Some(Uuid::from_u128(3)),
+        }],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(object, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let voltage_drop::BarrelCapacity::Range { pessimistic_a, optimistic_a } = voltage_drop::via_barrel_capacity_bounds_a(300_000, 10.0) else {
+        panic!("expected a feasible barrel");
+    };
+    let flow = |amps| voltage_drop::Flow { edge_currents_a: vec![amps], load_drops_v: vec![], has_cycle: false };
+    for (ratio, status) in [(0.8, "straddles"), (1.1, "exceeded")] {
+        let (rows, findings) = build_via_current_table(&graph, &flow(pessimistic_a * ratio), &flow(optimistic_a * 1.5), 10.0, [0, 1]);
+        assert_eq!(rows[0]["status"], status);
+        let utilization = &rows[0]["utilization"];
+        assert!(close(utilization["optimistic"].as_f64().unwrap(), 1.5));
+        assert!(close(utilization["pessimistic"].as_f64().unwrap(), ratio));
+        assert_eq!(&findings[0]["detail"]["utilization"], utilization);
+        assert!(findings[0]["message"].as_str().unwrap().contains("150% of optimistic"));
+    }
+}
+
+#[test]
+fn mixed_plating_can_overload_a_via_below_limit_in_both_uniform_scenarios() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+    use voltage_drop::{Barrel, BarrelCapacity, Load, NetworkEdge, solve_network};
+
+    let [small, large, top, bottom] = [1, 2, 3, 4].map(Uuid::from_u128);
+    let drills = BTreeMap::from([(small, 300_000), (large, 1_260_000)]);
+    let mut edges = Vec::new();
+    for (&object, &drill) in &drills {
+        let Barrel::Range { pessimistic_ohm, optimistic_ohm } = voltage_drop::via_barrel_bounds_ohm(drill, 1_600_000, 10.) else {
+            panic!("expected a feasible barrel");
+        };
+        edges.push(GraphEdge {
+            from: 0,
+            to: 1,
+            object,
+            kind: EdgeKind::ViaBarrel,
+            layer: top,
+            barrel_to: Some(bottom),
+            pessimistic_ohm,
+            optimistic_ohm,
+        });
+    }
+    let graph = RoutedGraph { node_count: 2, edges, pads: BTreeMap::new(), via_drills_nm: drills, refusals: vec![], reasons: vec![] };
+    let BarrelCapacity::Range { pessimistic_a, optimistic_a } = voltage_drop::via_barrel_capacity_bounds_a(300_000, 10.) else {
+        panic!("expected a feasible barrel");
+    };
+    // At 20 µm the small via carries 1/5 of the total. Set it just below its limit.
+    let solve = |small_thick: bool, large_thick: bool, ratio: f64| {
+        let mut branches = Vec::new();
+        for (edge, thick) in graph.edges.iter().zip([small_thick, large_thick]) {
+            let resistance_ohm = if thick { edge.optimistic_ohm } else { edge.pessimistic_ohm };
+            branches.push(NetworkEdge { from: 0, to: 1, is_via: true, resistance_ohm });
+        }
+        solve_network(2, &branches, 0, &[Load { node: 1, current_a: 5. * pessimistic_a * ratio }]).unwrap()
+    };
+    assert!(solve(true, false, 0.99).edge_currents_a[0] > optimistic_a);
+    for (ratio, status) in [(0.99, "no_observed_overload"), (1.1, "over_one_scenario"), (2., "over_both_scenarios")] {
+        let thin = solve(false, false, ratio);
+        let thick = solve(true, true, ratio);
+        let (rows, findings) = build_via_current_table(&graph, &thin, &thick, 10., [0, 1]);
+        let row = rows.iter().find(|row| row["object"] == json!(small)).unwrap();
+        assert_eq!(row["status"], status);
+        let finding = findings.iter().find(|f| f["items"][0] == json!(small));
+        if ratio < 1. {
+            assert!(finding.is_none());
+        } else {
+            let finding = finding.unwrap();
+            assert_eq!(finding["detail"]["status"], status);
+            assert!(finding["message"].as_str().unwrap().contains("scenario"));
+        }
+    }
+}
+
+#[test]
+fn unloaded_inner_stub_preserves_parallel_share_but_a_load_splits_the_transition() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+    let [via, other, stub, top, inner, bottom] = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
+    let edge = |object, from, to, layer, barrel_to: Option<Uuid>| GraphEdge {
+        from,
+        to,
+        object,
+        kind: if barrel_to.is_some() { EdgeKind::ViaBarrel } else { EdgeKind::Track },
+        layer,
+        barrel_to,
+        pessimistic_ohm: 1.,
+        optimistic_ohm: 0.6,
+    };
+    let graph = RoutedGraph {
+        node_count: 4,
+        edges: vec![
+            edge(stub, 1, 3, inner, None),
+            edge(via, 0, 1, top, Some(inner)),
+            edge(via, 1, 2, inner, Some(bottom)),
+            edge(other, 0, 2, top, Some(bottom)),
+        ],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(via, 300_000), (other, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let flow = |tap| voltage_drop::Flow { edge_currents_a: vec![tap, 1. + tap, 1., 2.], load_drops_v: vec![], has_cycle: true };
+    let table = |tap| {
+        let loads = [voltage_drop::Load { node: 2, current_a: 3. }, voltage_drop::Load { node: 3, current_a: tap }];
+        build_via_current_table(&graph, &flow(tap), &flow(tap), 10., share_terminals(0, &loads))
+    };
+    let (rows, _) = table(0.);
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["parallel_vias"], 2);
+        assert_eq!(row["from_layer"], json!(top));
+        assert_eq!(row["to_layer"], json!(bottom));
+        let expected = if row["object"] == json!(via) { 1. / 3. } else { 2. / 3. };
+        for run in ["optimistic", "pessimistic"] {
+            assert!(close(row["share"][run].as_f64().unwrap(), expected));
+        }
+    }
+    let (rows, _) = table(9.);
+    let tapped = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
+    assert_eq!(tapped["parallel_vias"], 1);
+    assert_eq!(tapped["to_layer"], json!(inner));
+    assert_eq!(tapped["status"], "over_both_scenarios");
+}
+
+/// The middle contact feeds both ends. Two lower barrels compete with a
+/// fixed-resistance bypass, so only the thick run peaks on the lower segment.
+#[test]
+fn via_peak_moves_between_transitions_with_plating() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+    use voltage_drop::{Load, NetworkEdge, solve_network};
+
+    let via = Uuid::from_u128(1);
+    let other = Uuid::from_u128(2);
+    let layers = [3, 4, 5].map(Uuid::from_u128);
+    let barrel = |object, from: usize, to: usize| GraphEdge {
+        from,
+        to,
+        object,
+        kind: EdgeKind::ViaBarrel,
+        layer: layers[from],
+        barrel_to: Some(layers[to]),
+        pessimistic_ohm: 1.,
+        optimistic_ohm: 20. * 320. / (35. * 335.),
+    };
+    let graph = RoutedGraph {
+        node_count: 3,
+        edges: vec![
+            barrel(via, 0, 1),
+            barrel(via, 1, 2),
+            barrel(other, 1, 2),
+            GraphEdge {
+                from: 1,
+                to: 2,
+                object: Uuid::from_u128(6),
+                kind: EdgeKind::Track,
+                layer: layers[1],
+                barrel_to: None,
+                pessimistic_ohm: 0.5,
+                optimistic_ohm: 0.5,
+            },
+        ],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(via, 300_000), (other, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let solve = |thin: bool| {
+        let edges: Vec<_> = graph
+            .edges
+            .iter()
+            .map(|edge| NetworkEdge {
+                from: edge.from,
+                to: edge.to,
+                is_via: edge.kind == EdgeKind::ViaBarrel,
+                resistance_ohm: if thin { edge.pessimistic_ohm } else { edge.optimistic_ohm },
+            })
+            .collect();
+        solve_network(3, &edges, 1, &[Load { node: 0, current_a: 1.98 }, Load { node: 2, current_a: 7.8 }]).unwrap()
+    };
+    let (rows, findings) = build_via_current_table(&graph, &solve(true), &solve(false), 10., [0, 1, 2]);
+    let row = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
+    assert_eq!(row["status"], "over_both_scenarios");
+    assert_eq!(row["from_layer"], json!(layers[0]));
+    assert_eq!(row["parallel_vias"], 1);
+    assert_eq!(row["optimistic_transition"], json!({"from_layer": layers[1], "to_layer": layers[2], "parallel_vias": 2}));
+    assert_eq!(row["share"], json!({"optimistic": 0.5, "pessimistic": 1.0}));
+    let detail = &findings.iter().find(|f| f["items"][0] == json!(via)).unwrap()["detail"];
+    assert!(close(detail["current_a"]["pessimistic"].as_f64().unwrap(), 1.98));
+    assert!(close(detail["current_a"]["optimistic"].as_f64().unwrap(), 2.5229));
+    assert_eq!(detail["optimistic_transition"], row["optimistic_transition"]);
+}
+
+/// Equal barrels in series with unequal tracks push more current through
+/// the shorter track as plating thickens. Its optimistic drop is larger.
+#[test]
+fn unequal_track_paths_keep_each_edge_drop_with_its_current() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge};
+    use voltage_drop::{Load, NetworkEdge, solve_network};
+
+    let track = GraphEdge {
+        from: 0,
+        to: 1,
+        object: Uuid::from_u128(1),
+        kind: EdgeKind::Track,
+        layer: Uuid::from_u128(2),
+        barrel_to: None,
+        pessimistic_ohm: 0.002,
+        optimistic_ohm: 0.002,
+    };
+    let solve = |barrel| {
+        let edges = [
+            NetworkEdge { from: 0, to: 1, resistance_ohm: 0.002, is_via: false },
+            NetworkEdge { from: 0, to: 2, resistance_ohm: 0.004, is_via: false },
+            NetworkEdge { from: 1, to: 3, resistance_ohm: barrel, is_via: true },
+            NetworkEdge { from: 2, to: 3, resistance_ohm: barrel, is_via: true },
+        ];
+        solve_network(4, &edges, 0, &[Load { node: 3, current_a: 1. }]).unwrap().edge_currents_a[0]
+    };
+    let row = edge_row(&track, solve(0.002), solve(0.001));
+    for (run, expected) in [("pessimistic", 0.6), ("optimistic", 0.625)] {
+        let value = |field: &str| row[field][run]["value"].as_str().unwrap().parse::<f64>().unwrap();
+        assert!((value("current_a") - expected).abs() < 1e-12);
+        assert!((value("drop_v") - expected * 0.002).abs() < 1e-12);
+    }
+}
+
 /// A 0.5 mm wide, 35 µm thick outer trace at a 10 K rise carries about
 /// 1.447 A: area ≈ 27.125 mil², 10^0.44 ≈ 2.7542, 27.125^0.725 ≈ 10.945.
 #[test]
@@ -1156,7 +1401,7 @@ pub(crate) mod command {
             assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
             let rho = 1.724e-8 * 1.0393;
             let tracks = rho * ((2. * (a.y_nm as f64) + (b.x_nm - a.x_nm) as f64) * 1e-9) / (0.0002 * 0.000035);
-            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (300e-6 - plating));
+            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (300e-6 + plating));
             let expected_low = 0.5 * (tracks + 2. * barrel(35e-6));
             let expected_high = 0.5 * (tracks + 2. * barrel(20e-6));
             let low: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
@@ -1164,8 +1409,68 @@ pub(crate) mod command {
             assert!((low - expected_low).abs() < 1e-12, "low was {low}, expected {expected_low}");
             assert!((high - expected_high).abs() < 1e-12, "high was {high}, expected {expected_high}");
             assert!(high > low);
+            assert_eq!(report["method"]["via"]["barrel_formula"], "R = rho * h / (pi * t * (d + t))");
             let kinds: Vec<&str> = report["edges"].as_array().unwrap().iter().map(|edge| edge["kind"].as_str().unwrap()).collect();
             assert!(kinds.contains(&"via_barrel"));
+        }
+
+        /// A minimum-size 50 um finished hole via is not rejected by an inward-plating
+        /// cutoff and reports both resistance drop and barrel capacity from A = pi*t*(d+t).
+        #[test]
+        fn minimum_finished_hole_via_is_calculated() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let mid_a = crate::schematic::Point { x_nm: a.x_nm, y_nm: 0 };
+            let mid_b = crate::schematic::Point { x_nm: b.x_nm, y_nm: 0 };
+            for at in [mid_a, mid_b] {
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":200_000,"via_drill_nm":50_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,mid_a],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[mid_a,mid_b],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[mid_b,b],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let tracks = rho * ((2. * (a.y_nm as f64) + (b.x_nm - a.x_nm) as f64) * 1e-9) / (0.0002 * 0.000035);
+            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (50e-6 + plating));
+            let expected_low = 0.5 * (tracks + 2. * barrel(35e-6));
+            let expected_high = 0.5 * (tracks + 2. * barrel(20e-6));
+            let low: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let high: f64 = report["loads"][0]["drop_v"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((low - expected_low).abs() < 1e-12, "low was {low}, expected {expected_low}");
+            assert!((high - expected_high).abs() < 1e-12, "high was {high}, expected {expected_high}");
+            let vias = report["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 2);
+            let cap_pess: f64 = vias[0]["capacity_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let cap_opt: f64 = vias[0]["capacity_a"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((cap_pess - 0.53162921).abs() < 1e-6, "pessimistic capacity was {cap_pess}");
+            assert!((cap_opt - 0.91821432).abs() < 1e-6, "optimistic capacity was {cap_opt}");
         }
 
         /// A load with no copper path from the source is unsupported, not zero.
@@ -1759,6 +2064,295 @@ pub(crate) mod command {
             assert_eq!(report["edge_total"], 2002);
             assert_eq!(report["edges"].as_array().unwrap().len(), 1000);
             assert_eq!(report["edges_omitted"], 1002);
+        }
+
+        /// Build a single layer-change fixture with the load footprint flipped to the
+        /// back layer and 4 symmetric parallel vias connecting Top and Bottom.
+        fn parallel_four_via_fixture(drills_nm: [i64; 4]) -> (crate::Session, Value, Value, Value, Vec<uuid::Uuid>) {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads_before, _) = net_pads(&session);
+            let load_fp_name = pads_before[2].1["footprint"].as_str().unwrap().to_owned();
+            let load_fp = view(&session).footprints().find(|fp| fp.id == load_fp_name).unwrap();
+            let (fx, fy, frot) = (load_fp.position.x_nm, load_fp.position.y_nm, load_fp.rotation);
+            session
+                .apply(
+                    crate::SET_FOOTPRINT_TRANSFORM,
+                    &json!({
+                        "board": board,
+                        "footprint": load_fp_name,
+                        "x_nm": fx,
+                        "y_nm": fy,
+                        "rotation": frot,
+                        "side": "back",
+                        "expected_revision": session.revision()
+                    }),
+                )
+                .unwrap();
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let hub = crate::schematic::Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: 0 };
+            let offsets = [(-2_000_000, -2_000_000), (2_000_000, -2_000_000), (-2_000_000, 2_000_000), (2_000_000, 2_000_000)];
+            let mut via_ids = Vec::with_capacity(4);
+            for ((dx, dy), drill_nm) in offsets.into_iter().zip(drills_nm) {
+                let at = crate::schematic::Point { x_nm: hub.x_nm + dx, y_nm: hub.y_nm + dy };
+                let before: std::collections::BTreeSet<_> = view(&session).vias().iter().map(|v| v.id).collect();
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({
+                            "board": board,
+                            "at": at,
+                            "via_diameter_nm": drill_nm + 400_000,
+                            "via_drill_nm": drill_nm,
+                            "expected_revision": session.revision()
+                        }),
+                    )
+                    .unwrap();
+                let added = view(&session).vias().iter().find(|v| !before.contains(&v.id)).unwrap().id;
+                via_ids.push(added);
+            }
+            // Top tree: source pad -> hub, plus 4 equal spokes from hub to each via.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,hub],"width_nm":500_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            // Bottom tree: hub -> load pad, plus 4 equal spokes from hub to each via.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[hub,b],"width_nm":500_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            for (dx, dy) in offsets {
+                let at = crate::schematic::Point { x_nm: hub.x_nm + dx, y_nm: hub.y_nm + dy };
+                for layer in [layers[0], layers[1]] {
+                    session
+                        .apply(
+                            ADD_TRACKS,
+                            &json!({"board":board,"layer":layer,"points":[hub,at],"width_nm":500_000,"expected_revision":session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+            (session, source, load, target, via_ids)
+        }
+
+        /// A 10 A net changing layer through 4 equal vias splits into 2.5 A +/- 2% per
+        /// via within barrel limits; removing 3 vias leaves the remaining via carrying
+        /// 10 A and flagged against its barrel limit. Also verifies the 2 A 4-via share sum.
+        #[test]
+        fn parallel_four_via_array_10a_and_single_via_over_limit() {
+            let (mut session, source, load, target, via_ids) = parallel_four_via_fixture([800_000; 4]);
+            let rev_before = session.revision();
+
+            // Issue #1270 check: 2 A through 4 equal vias reports 4 shares summing to 2 A.
+            let reply_2a = drop_query(&mut session, &target, &source, &[(load.clone(), "2")]).unwrap();
+            assert_eq!(session.revision(), rev_before, "voltage drop analysis must be read-only");
+            let report_2a = &reply_2a["voltage_drop"];
+            assert_eq!(report_2a["status"], "calculated", "reasons: {}", report_2a["reasons"]);
+            assert_eq!(report_2a["version"], 2, "calculated v1 promises bounds, not scenarios");
+            assert_eq!(report_2a["uniform_plating_scenarios_only"], true);
+            let vias_2a = report_2a["vias"].as_array().unwrap();
+            assert_eq!(vias_2a.len(), 4);
+            let sum_2a: f64 = vias_2a.iter().map(|v| v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+            let share_sum_2a: f64 = vias_2a.iter().map(|v| v["share"]["pessimistic"].as_f64().unwrap()).sum();
+            assert!((sum_2a - 2.0).abs() < 1e-6, "sum was {sum_2a}");
+            assert!((share_sum_2a - 1.0).abs() < 1e-9, "share sum was {share_sum_2a}");
+
+            // Done test part 1: 10 A through 4 equal 0.8 mm vias -> 2.5 A +/- 2% each, no overload in either run.
+            let reply_10a = drop_query(&mut session, &target, &source, &[(load.clone(), "10")]).unwrap();
+            assert_eq!(session.revision(), rev_before);
+            let report_10a = &reply_10a["voltage_drop"];
+            assert_eq!(report_10a["status"], "calculated", "reasons: {}", report_10a["reasons"]);
+            let low = report_10a["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap();
+            assert!(low > 0.01, "both scenarios exceed the requested budget");
+            assert!(report_10a["findings"].as_array().unwrap().iter().all(|f| f["kind"] != "voltage_drop"));
+            let vias = report_10a["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 4);
+            assert_eq!(report_10a["via_total"], 4);
+            assert_eq!(report_10a["vias_omitted"], 0);
+            for via in vias {
+                let pess: f64 = via["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+                let opt: f64 = via["current_a"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+                assert!((pess - 2.5).abs() <= 2.5 * 0.02, "pessimistic current was {pess}");
+                assert!((opt - 2.5).abs() <= 2.5 * 0.02, "optimistic current was {opt}");
+                assert_eq!(via["parallel_vias"], 4);
+                assert!((via["share"]["pessimistic"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+                assert_eq!(via["status"], "no_observed_overload");
+            }
+            let via_findings_4: Vec<_> = report_10a["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
+            assert!(via_findings_4.is_empty(), "4 equal 0.8 mm vias at 2.5 A should not be flagged: {via_findings_4:?}");
+
+            // Done test part 2: remove 3 vias; the remaining via carries 10 A and is flagged.
+            let board = view(&session).target.board;
+            session
+                .apply(
+                    crate::board::clipboard::DELETE,
+                    &json!({"board": board, "items": {"vias": &via_ids[1..]}, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+            let reply_1 = drop_query(&mut session, &target, &source, &[(load.clone(), "10")]).unwrap();
+            let report_1 = &reply_1["voltage_drop"];
+            assert_eq!(report_1["status"], "calculated", "reasons: {}", report_1["reasons"]);
+            assert_eq!(report_1["version"], 1);
+            assert_eq!(report_1["uniform_plating_scenarios_only"], false);
+            let vias_1 = report_1["vias"].as_array().unwrap();
+            assert_eq!(vias_1.len(), 1);
+            let sole = &vias_1[0];
+            assert_eq!(sole["object"].as_str().unwrap(), via_ids[0].to_string());
+            let sole_cur: f64 = sole["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((sole_cur - 10.0).abs() < 1e-6, "sole via current was {sole_cur}");
+            assert_eq!(sole["parallel_vias"], 1);
+            assert!((sole["share"]["pessimistic"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+            assert_eq!(sole["status"], "exceeded");
+            assert!(sole["utilization"]["optimistic"].as_f64().unwrap() > 2.0);
+            assert!(sole["utilization"]["pessimistic"].as_f64().unwrap() > 3.0);
+            let via_findings_1: Vec<_> = report_1["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
+            assert_eq!(via_findings_1.len(), 1);
+            assert_eq!(via_findings_1[0]["items"], json!([via_ids[0].to_string()]));
+            assert_eq!(via_findings_1[0]["detail"]["status"], "exceeded");
+        }
+
+        /// Unequal parallel vias divide current by conductance, sort by descending
+        /// pessimistic utilization, and distinguish straddling from exceeded status.
+        #[test]
+        fn unequal_parallel_vias_sort_by_utilization_and_flag_straddling() {
+            // One 0.3 mm drill via and three 0.8 mm drill vias sharing a 7 A transition.
+            let (mut session, source, load, target, via_ids) = parallel_four_via_fixture([300_000, 800_000, 800_000, 800_000]);
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "7")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let vias = report["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 4);
+            // Total current sums to 7 A under both plating bounds.
+            let sum_pess: f64 = vias.iter().map(|v| v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+            let sum_opt: f64 = vias.iter().map(|v| v["current_a"]["optimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+            assert!((sum_pess - 7.0).abs() < 1e-6, "pessimistic sum {sum_pess}");
+            assert!((sum_opt - 7.0).abs() < 1e-6, "optimistic sum {sum_opt}");
+            // Sorted by descending pessimistic utilization.
+            for pair in vias.windows(2) {
+                assert!(pair[0]["utilization"]["pessimistic"].as_f64().unwrap() >= pair[1]["utilization"]["pessimistic"].as_f64().unwrap());
+            }
+            // A 0.3 mm drill carries less absolute current than each 0.8 mm drill.
+            let small = vias.iter().find(|v| v["object"] == via_ids[0].to_string()).unwrap();
+            let large = vias.iter().find(|v| v["object"] == via_ids[1].to_string()).unwrap();
+            let small_i: f64 = small["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let large_i: f64 = large["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!(large_i > small_i, "expected 0.8 mm via ({large_i}) to carry more than 0.3 mm via ({small_i})");
+
+            // Now test straddling on a single 0.3 mm finished hole via (capacity 1.600 – 2.482 A at 10 K) at 1.7 A.
+            let board = view(&session).target.board;
+            session
+                .apply(
+                    crate::board::clipboard::DELETE,
+                    &json!({"board": board, "items": {"vias": &via_ids[1..]}, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+            let reply_straddle = drop_query(&mut session, &target, &source, &[(load.clone(), "1.7")]).unwrap();
+            let report_straddle = &reply_straddle["voltage_drop"];
+            let sole = &report_straddle["vias"][0];
+            assert_eq!(sole["status"], "straddles");
+            let via_findings: Vec<_> = report_straddle["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
+            assert_eq!(via_findings.len(), 1);
+            assert_eq!(via_findings[0]["detail"]["status"], "straddles");
+        }
+
+        /// Two separate layer transitions on the same net (Top->Bottom via 4 vias, then
+        /// Bottom->Top via 2 vias) report independent parallel group sizes and shares.
+        #[test]
+        fn separate_layer_transitions_keep_independent_parallel_shares() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let hub_y = a.y_nm.min(b.y_nm) - 8_000_000;
+            let hub_a = crate::schematic::Point { x_nm: a.x_nm - 4_000_000, y_nm: hub_y };
+            let hub_b = crate::schematic::Point { x_nm: b.x_nm + 4_000_000, y_nm: hub_y };
+            let off4 = [(-1_500_000, -1_500_000), (1_500_000, -1_500_000), (-1_500_000, 1_500_000), (1_500_000, 1_500_000)];
+            let off2 = [(-1_500_000, -1_500_000), (1_500_000, -1_500_000)];
+            for (dx, dy) in off4 {
+                let at = crate::schematic::Point { x_nm: hub_a.x_nm + dx, y_nm: hub_a.y_nm + dy };
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":900_000,"via_drill_nm":500_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                for layer in [layers[0], layers[1]] {
+                    session
+                        .apply(
+                            ADD_TRACKS,
+                            &json!({"board":board,"layer":layer,"points":[hub_a,at],"width_nm":400_000,"expected_revision":session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+            for (dx, dy) in off2 {
+                let at = crate::schematic::Point { x_nm: hub_b.x_nm + dx, y_nm: hub_b.y_nm + dy };
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":900_000,"via_drill_nm":500_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                for layer in [layers[0], layers[1]] {
+                    session
+                        .apply(
+                            ADD_TRACKS,
+                            &json!({"board":board,"layer":layer,"points":[hub_b,at],"width_nm":400_000,"expected_revision":session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+            let bend_a = crate::schematic::Point { x_nm: hub_a.x_nm, y_nm: a.y_nm - 4_000_000 };
+            let bend_b = crate::schematic::Point { x_nm: hub_b.x_nm, y_nm: b.y_nm - 4_000_000 };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,bend_a,hub_a],"width_nm":400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[hub_a,hub_b],"width_nm":400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[hub_b,bend_b,b],"width_nm":400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "4")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let vias = report["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 6);
+            let group2: Vec<_> = vias.iter().filter(|v| v["parallel_vias"] == 2).collect();
+            let group4: Vec<_> = vias.iter().filter(|v| v["parallel_vias"] == 4).collect();
+            assert_eq!(group2.len(), 2);
+            assert_eq!(group4.len(), 4);
+            for v in group2 {
+                let i: f64 = v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+                assert!((i - 2.0).abs() < 1e-3, "2-via group current was {i}");
+                assert!((v["share"]["pessimistic"].as_f64().unwrap() - 0.5).abs() < 1e-3);
+            }
+            for v in group4 {
+                let i: f64 = v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+                assert!((i - 1.0).abs() < 1e-3, "4-via group current was {i}");
+                assert!((v["share"]["pessimistic"].as_f64().unwrap() - 0.25).abs() < 1e-3);
+            }
         }
     }
 }

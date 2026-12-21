@@ -17,7 +17,7 @@ use pcbcraft_engine::board::{
 use pcbcraft_engine::schematic::Point;
 use pcbcraft_geometry::{
     Body, ErrorCode, GeometryError, Result, Transform,
-    substrate::{self, BoardPoint, OutlinePath, Recess, RecessProfile, RoundDrill, SlotDrill},
+    substrate::{self, BoardPoint, DepthDrill, OutlinePath, Recess, RecessProfile, RoundDrill, SlotDrill},
 };
 
 /// The nominal fallback used when the stackup has no finished thickness declaration.
@@ -64,21 +64,25 @@ impl BoardSolid {
     pub fn build(board: BoardView<'_>) -> Result<Self> {
         let (thickness, outline, drills) = board_profile(board, Profile::Exact)?;
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
-        let body = substrate::build_with_recesses(&outline, &drills, &slot_drills(board), &recesses(board), thickness.nm())?
+        let depths = depth_drills(board, thickness.nm());
+        let body = substrate::build_with_depth_drills(&outline, &drills, &slot_drills(board), &recesses(board), &depths, thickness.nm())?
             .transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
         Ok(Self { target: board.target, thickness, body })
     }
 }
 
-/// Build a disposable 3D display mesh and report the same thickness source as the solid.
+/// Build a disposable 3D display mesh and report the same thickness source as the solid. Blind and
+/// buried via holes are triangulated with the through drills when they are apart from other
+/// openings and the outline; recesses and touching openings use the solid kernel.
 pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::BoardMesh, Thickness)> {
     let (thickness, outline, drills) = board_profile(board, Profile::Display)?;
     let recesses = recesses(board);
     let slots = slot_drills(board);
+    let depths = depth_drills(board, thickness.nm());
     let mesh = if recesses.is_empty() {
-        substrate::display_board_with_slots(&outline, &drills, &slots, thickness.nm(), chord_nm)?
+        substrate::display_board_with_depth_drills(&outline, &drills, &slots, &depths, thickness.nm(), chord_nm)?
     } else {
-        let body = substrate::build_with_recesses(&outline, &drills, &slots, &recesses, thickness.nm())?;
+        let body = substrate::build_with_depth_drills(&outline, &drills, &slots, &recesses, &depths, thickness.nm())?;
         let mut mesh = substrate::tessellate(&body, chord_nm)?;
         for point in &mut mesh.positions_nm {
             point[2] -= thickness.nm();
@@ -244,10 +248,11 @@ fn board_profile(board: BoardView<'_>, profile: Profile) -> Result<(Thickness, V
     Ok((thickness, outline, round_drills(board)))
 }
 
-/// Round openings shared by exact solids, display meshes and measurements, before tessellation.
+/// Round openings shared by exact solids and display meshes, before tessellation.
 /// Centres are in board/1 XY nanometres; the top surface is at Z = 0. Slots are not round drills.
+/// Holes of blind and buried vias are left out, since they don't go through the board.
 pub fn round_drills(board: BoardView<'_>) -> Vec<RoundDrill> {
-    let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
+    let vias = board.vias().iter().filter(|via| via.span.is_none()).map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
     let footprints = board.footprints().flat_map(|footprint| {
         let pads = footprint.pads.into_iter().filter_map(|pad| Some(RoundDrill { center: board1_point(pad.center), diameter_nm: pad.drill_nm? }));
         let holes =
@@ -255,6 +260,55 @@ pub fn round_drills(board: BoardView<'_>) -> Vec<RoundDrill> {
         pads.chain(holes)
     });
     vias.chain(footprints).collect()
+}
+
+/// The depth of each copper layer below the top face, in stack order, for a board `thickness_nm`
+/// thick. The outer layers lie on the faces. Inner layers lie at the middle of their copper by the
+/// stackup's thicknesses, scaled to `thickness_nm`; while any thickness is unknown, the layers are
+/// spaced evenly. Empty without a board setup.
+pub fn copper_depths_nm(board: BoardView<'_>, thickness_nm: i64) -> Vec<(uuid::Uuid, i64)> {
+    use pcbcraft_engine::board::setup::Stratum;
+    let Some(setup) = board.setup() else { return Vec::new() };
+    let strata = &setup.stackup().strata;
+    let mut middles = Vec::new();
+    let mut below_top = Some(0_i64);
+    for stratum in strata {
+        let thickness = stratum.thickness_nm().filter(|nm| *nm >= 0);
+        if let Stratum::Copper { layer, .. } = stratum {
+            middles.push((*layer, below_top.zip(thickness).map(|(above, own)| above + own / 2)));
+        }
+        below_top = below_top.zip(thickness).map(|(above, own)| above.saturating_add(own));
+    }
+    let last = middles.len().saturating_sub(1);
+    let known: Option<Vec<i64>> = middles.iter().map(|(_, middle)| *middle).collect();
+    let scaled = known.filter(|known| last > 0 && known[last] > known[0]).map(|known| {
+        let span = (known[last] - known[0]) as f64;
+        known.iter().map(|at| ((at - known[0]) as f64 / span * thickness_nm as f64).round() as i64).collect::<Vec<_>>()
+    });
+    middles
+        .iter()
+        .enumerate()
+        .map(|(index, (layer, _))| {
+            let even = if last == 0 { 0 } else { (thickness_nm as f64 * index as f64 / last as f64).round() as i64 };
+            (*layer, scaled.as_ref().map_or(even, |depths| depths[index]))
+        })
+        .collect()
+}
+
+/// The holes of blind and buried vias, from their first to their last copper layer. A via whose
+/// layers are not both in the stack is left out.
+pub fn depth_drills(board: BoardView<'_>, thickness_nm: i64) -> Vec<DepthDrill> {
+    let depths = copper_depths_nm(board, thickness_nm);
+    let depth = |layer: uuid::Uuid| depths.iter().find(|(id, _)| *id == layer).map(|(_, nm)| *nm);
+    board
+        .vias()
+        .iter()
+        .filter_map(|via| {
+            let span = via.span.as_ref()?;
+            let (a, b) = (depth(span.start())?, depth(span.end())?);
+            Some(DepthDrill { drill: RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm }, top_nm: a.min(b), bottom_nm: a.max(b) })
+        })
+        .collect()
 }
 
 /// Convert an editor point to board/1 XY in nanometres. Exchange and display share the

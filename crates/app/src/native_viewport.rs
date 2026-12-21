@@ -1,9 +1,17 @@
-//! Native offscreen viewport adapter shared by read-only board and model previews.
+//! Offscreen viewport adapter shared by read-only board and model previews.
 use eframe::egui_wgpu::{self, RenderState, wgpu};
 use egui::{Rect, Ui};
 use solidcore_record::Vec3;
 use solidcraft_viewport::{Camera, vec::Bounds};
-use solidcraft_viewport_gpu::view::{Frame, GpuTarget, Renderer, SceneSlot};
+use solidcraft_viewport_gpu::view::{Frame, SceneSlot};
+#[cfg(not(target_arch = "wasm32"))]
+use solidcraft_viewport_gpu::view::{GpuTarget, Renderer};
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod transparency;
+#[cfg(target_arch = "wasm32")]
+use browser::Renderer;
 use std::sync::{Arc, Mutex};
 
 /// Convert the shared camera vector to the GPU vertex layout.
@@ -15,14 +23,29 @@ pub(crate) type Pipeline = Arc<Mutex<Renderer>>;
 
 /// Build a renderer with its own offscreen depth buffer. Each pane has a separate picture and
 /// camera, because the shared callback resource supports only one prepared frame per render pass.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn pipeline(rs: &RenderState) -> Pipeline {
     let window = GpuTarget { format: rs.target_format, depth: None, samples: 1, tess: false, oit: false, edges: false };
     let scene = GpuTarget { depth: Some(wgpu::TextureFormat::Depth24Plus), ..window };
     Arc::new(Mutex::new(Renderer::with_window_target(&rs.device, scene, window, None)))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn pipeline(rs: &RenderState) -> Pipeline {
+    Arc::new(Mutex::new(Renderer::new(&rs.device, rs.target_format)))
+}
+
 /// Pass a pane's camera and the current mesh to the shared offscreen renderer.
-pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, bounds: &Bounds, key: u64, slot: &SceneSlot, pipeline: &Pipeline) {
+pub(crate) fn paint(
+    ui: &Ui,
+    rect: Rect,
+    camera: &Camera,
+    bounds: &Bounds,
+    key: u64,
+    slot: &SceneSlot,
+    pipeline: &Pipeline,
+    #[cfg(target_arch = "wasm32")] navigating: bool,
+) {
     let projection = camera.view_proj_bounds(f64::from(rect.width() / rect.height()), bounds);
     let eye = vector(camera.eye());
     let empty = Arc::new(Mutex::new(None));
@@ -62,7 +85,10 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, bounds: &Bounds, key: 
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         occlusion: false,
         // The shared viewport falls back to native resolution when the target budget is exceeded.
+        #[cfg(not(target_arch = "wasm32"))]
         ssaa: 2.0,
+        #[cfg(target_arch = "wasm32")]
+        ssaa: if navigating { 1.0 } else { 2.0 },
         hover_tint: [0.0; 3],
         selection_tint: [0.0; 3],
         hatch: Default::default(),

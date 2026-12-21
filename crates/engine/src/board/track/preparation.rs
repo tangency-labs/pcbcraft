@@ -39,6 +39,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
+            | SET_VIA_SPAN
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
@@ -118,6 +119,19 @@ pub struct CopperPreparation {
     defer_net_reconciliation: bool,
     replacement_source: Arc<Mutex<crate::board::clearance::preparation::Preparation>>,
 }
+
+/// What to call `command` in a refusal, when it plans with through vias only and so needs a board
+/// without blind or buried vias.
+fn through_vias_only(command: &str) -> Option<&'static str> {
+    Some(match command {
+        super::pair_route::ROUTE_PAIR => "Differential pair routing",
+        super::bundle_route::ROUTE_BUNDLE => "Group routing",
+        super::tune::TUNE_TRACK_LENGTH | super::tune_pair::TUNE_PAIR_LENGTH => "Length tuning",
+        crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE => "Routing along a guide",
+        _ => return None,
+    })
+}
+
 impl std::fmt::Debug for CopperPreparation {
     /// Do not format project contents or lock a worker's projection state for diagnostics.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -294,6 +308,12 @@ pub struct CopperEditJob {
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
+    /// The zone fills a straightening asks the browser for while it is planned.
+    host_fill: super::host_fill::HostFill,
+    /// The zone fill an isolated browser worker is calculating for this edit.
+    fill_worker: Option<crate::board::fill::FillJob>,
+    /// That worker's fill, or why the zones could not be filled.
+    worker_fill: Option<Result<Arc<crate::board::fill::Fill>, String>>,
     merge_report_budget: usize,
     report: Option<Value>,
     created: Option<CreatedCopper>,
@@ -505,6 +525,9 @@ impl Session {
             unroute: None,
             merge: None,
             fanout: None,
+            host_fill: Default::default(),
+            fill_worker: None,
+            worker_fill: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             created: None,
@@ -723,8 +746,14 @@ impl CopperEditJob {
                 Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Track obstacle preparation failed.".into())),
             };
             let Some(query) = query else { return Ok(false) };
-            self.merge =
-                Some(merge::Planner::straighten(source.snapshot.clone(), source.target(), query, self.params.clone(), self.canceled.clone()));
+            self.merge = Some(merge::Planner::straighten(
+                source.snapshot.clone(),
+                source.target(),
+                query,
+                self.params.clone(),
+                self.canceled.clone(),
+                self.host_fill.clone(),
+            ));
             return Ok(false);
         }
         let planner = self.merge.get_or_insert_with(|| {
@@ -767,6 +796,7 @@ impl CopperEditJob {
             };
             let Some(query) = query else { return Ok(false) };
             let source = &self.context.source;
+            let fill = self.worker_fill.take();
             self.fanout = Some(fanout::Planning::new(
                 source.snapshot.clone(),
                 source.target(),
@@ -774,6 +804,7 @@ impl CopperEditJob {
                 self.params.clone(),
                 self.canceled.clone(),
                 self.command,
+                fill,
             ));
             return Ok(false);
         }
@@ -797,6 +828,76 @@ impl CopperEditJob {
         self.phase = 1;
         self.work = 0;
         Ok(false)
+    }
+
+    /// The zone fill a fan-out may need, as a request for an isolated browser worker, so that the
+    /// browser never calculates it on the page's own thread. `None` when no fill is needed before
+    /// planning: any other command, a board without a zone on an inner layer, or a fill that is
+    /// already calculated. Call this once, before the first [`Self::step`], and then
+    /// [`Self::next_browser_fill_request`] after every unfinished step.
+    ///
+    /// # Errors
+    /// Why the board could not be encoded for the worker.
+    pub fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
+        if self.command == super::straighten::STRAIGHTEN_TRACKS {
+            self.host_fill.serve();
+            return None;
+        }
+        if self.command != fanout::FANOUT_PADS {
+            return None;
+        }
+        let source = &self.context.source;
+        if !source.snapshot.board_view(source.target()).is_some_and(fanout::has_plane) {
+            return None;
+        }
+        let mut job = crate::board::fill::FillJob::for_source(source)?;
+        let request = job.worker_request();
+        self.fill_worker = request.is_ok().then_some(job);
+        Some(request)
+    }
+
+    /// The zone fill a straightening now waits for, as a request for an isolated browser worker.
+    /// It compares the fill of the board with the fill around the planned tracks, so it can ask
+    /// several times. A board that can't be encoded for the worker, or is too large for it, is
+    /// filled in a later step.
+    pub fn next_browser_fill_request(&mut self) -> Option<String> {
+        let mut snapshot = self.host_fill.take_wanted()?;
+        // The planned board still lists the tracks it removes in these records, which publication
+        // cleans up or refuses. The worker would not open such a board, and a fill needs no relations.
+        let board = &snapshot.board;
+        let local_nets = board.local_nets.without_deleted_objects(board);
+        if local_nets.is_some() || board.relations.is_some() {
+            let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+            board.relations = None;
+            if let Some(nets) = local_nets {
+                board.local_nets = Arc::new(nets);
+            }
+        }
+        let source = Source { fill_authority: snapshot.fill_authority(), snapshot, ..self.context.source.clone() };
+        let request = crate::board::fill::FillJob::for_source(&source).and_then(|mut job| job.worker_request().ok().map(|request| (job, request)));
+        let Some((job, request)) = request else {
+            self.host_fill.answer(None);
+            return None;
+        };
+        self.fill_worker = Some(job);
+        Some(request)
+    }
+
+    /// Keep the worker's fill for the planner, then [`Self::step`] as usual. Zones that could not
+    /// be filled refuse a fan-out only if a pad's plane connection depends on them. A straightening
+    /// leaves the tracks that reach a zone alone.
+    ///
+    /// # Errors
+    /// A malformed, foreign or obsolete response, or no request.
+    pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
+        let mut job = self.fill_worker.take().ok_or("No isolated zone fill was requested.")?;
+        let fill = job.accept_worker_fill(response)?;
+        if self.command == super::straighten::STRAIGHTEN_TRACKS {
+            self.host_fill.answer(Some(fill));
+        } else {
+            self.worker_fill = Some(fill);
+        }
+        Ok(())
     }
 
     /// Captured source authority; the host also owns and validates its input generation.
@@ -887,6 +988,8 @@ impl CopperEditJob {
     /// `Ok(None)` like other cancelled snapshot jobs.
     fn finish_canceled(&mut self) -> bool {
         self.fanout = None;
+        self.fill_worker = None;
+        self.worker_fill = None;
         self.escape_documents = None;
         self.regeneration = None;
         self.finalize = None;
@@ -1278,6 +1381,7 @@ impl CopperEditJob {
                 | REPLACE_TRACK_PATH
                 | SET_TRACK_WIDTH
                 | SET_VIA_SIZE
+                | SET_VIA_SPAN
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
                 | super::straighten::STRAIGHTEN_TRACKS
@@ -1437,6 +1541,13 @@ impl CopperEditJob {
     /// through the synchronous command's `move_candidate`, then needs only relation contacts.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
         // Radius authoring reuses the source query across superseded pointer requests.
+        if self.phase == 0
+            && let Some(operation) = through_vias_only(self.command)
+        {
+            let source = &self.context.source;
+            let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            view.require_through_vias(operation).map_err(CommandError::Unavailable)?;
+        }
         if matches!(self.command, crate::board::radius_route::ROUTE_RADIUS | crate::board::circular_guide::ROUTE_GUIDE) && self.phase == 0 {
             let query = match self.context.replacement_source.try_lock() {
                 Ok(mut pending) => pending.step(budget)?,
@@ -2914,6 +3025,7 @@ mod tests {
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
                 protection: None,
+                span: None,
                 test_points: Default::default(),
                 stitch_group: None,
             }];
