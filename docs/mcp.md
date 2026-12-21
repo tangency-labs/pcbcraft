@@ -218,6 +218,16 @@ Disable connection** revokes the credential and removes the file. Closing the
 editor normally does the same. If a crash leaves a stale file, remove it before
 reusing the path.
 
+The bridge follows the file and outlives the editor. While the file is gone, every
+tool answers `unavailable`; the bridge never starts, closes or raises a window.
+When a new launch publishes the same path, the bridge reads the new port and
+credential. Until `inspect_project` or `inspect_editor` succeeds, it refuses
+everything but reads with `stale_revision`, because the new session may hold a
+different project or revision. An edit or save cut off by the restart ends in
+`no_reply` or `connection_failed` and is never sent again: inspect the project to
+see whether it ran. The previous launch's credential stops working when that
+editor closes.
+
 ### Editing through live MCP
 
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use

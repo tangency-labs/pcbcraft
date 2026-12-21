@@ -3849,6 +3849,115 @@ fn a_connection_file_requires_a_valid_port_and_keeps_contents_out_of_errors() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A synthetic editor for bridge tests: it answers every request with `{"result":{}}` and keeps
+/// the requests it received, until it is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct SyntheticEditor {
+    port: u16,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SyntheticEditor {
+    /// Listen on a fresh loopback port and answer each request on its own connection.
+    fn start() -> Self {
+        use std::{io::Write, sync::atomic::Ordering};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen, stopped) = (std::sync::Arc::clone(&requests), std::sync::Arc::clone(&stop));
+        let worker = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("could not accept a synthetic request: {error}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                let mut reader = std::io::BufReader::new(socket);
+                let craft_control::Frame::Message(bytes) = craft_control::read_frame(&mut reader, 64 * 1024).unwrap().unwrap() else {
+                    panic!("request should fit")
+                };
+                seen.lock().unwrap().push(serde_json::from_slice::<Value>(&bytes).unwrap());
+                reader.get_mut().write_all(b"{\"result\":{}}\n").unwrap();
+            }
+        });
+        Self { port, requests, stop, worker: Some(worker) }
+    }
+
+    /// The methods and tokens of the requests received so far.
+    fn received(&self) -> Vec<(String, String)> {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().map(|request| (request["method"].as_str().unwrap().to_owned(), request["token"].as_str().unwrap().to_owned())).collect()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SyntheticEditor {
+    /// Stop listening, so the port refuses connections like a closed editor.
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// A `--connection-file` bridge outlives the editor: while the file names no session the editor
+/// is reported unavailable, a new session's credentials are picked up, and edits wait for a fresh
+/// inspection of the new session. Nothing is sent to the new editor before that inspection.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_connection_file_bridge_follows_the_editor_across_a_restart() {
+    use crate::Backend;
+    let dir = std::env::temp_dir().join(format!("pcbcraft-mcp-restart-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("editor.json");
+    let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
+    let (first_token, second_token) = ("a".repeat(64), "b".repeat(64));
+    let rename = || json!({"command": "project.rename", "params": {"name": "Renamed"}});
+
+    let first = SyntheticEditor::start();
+    publish(first.port, &first_token);
+    let mut remote = crate::live::Remote::from_connection_file(&file).unwrap();
+    remote.call("editor.inspect", json!({})).unwrap();
+    remote.execute(rename()).unwrap();
+    assert_eq!(first.received().len(), 2);
+
+    // The editor closes: it stops listening and removes its file.
+    drop(first);
+    std::fs::remove_file(&file).unwrap();
+    for failure in [remote.call("project.inspect", json!({})).unwrap_err(), remote.execute(rename()).unwrap_err()] {
+        assert_eq!(failure.code(), "unavailable", "{failure}");
+        assert!(failure.message().starts_with("The PCBCraft editor is unavailable"), "{failure}");
+    }
+
+    // A new launch publishes a new port and credential under the same path.
+    let second = SyntheticEditor::start();
+    publish(second.port, &second_token);
+    let refused = remote.execute(rename()).unwrap_err();
+    assert_eq!(refused.code(), "stale_revision", "{refused}");
+    assert!(refused.message().starts_with("The PCBCraft editor session changed"), "{refused}");
+    assert!(second.received().is_empty(), "an edit reached the new session before an inspection");
+    remote.execute(json!({"command": pcbcraft_engine::erc::RUN, "params": {}})).unwrap();
+    assert!(remote.execute(rename()).is_err(), "a read command is not an inspection");
+    remote.call("project.inspect", json!({})).unwrap();
+    remote.execute(rename()).unwrap();
+    let received = second.received();
+    let methods: Vec<&str> = received.iter().map(|(method, _)| method.as_str()).collect();
+    assert_eq!(methods, ["engine.execute", "project.inspect", "engine.execute"]);
+    assert!(received.iter().all(|(_, token)| *token == second_token), "the new session's credential is used");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Headless clients discover exact package metadata, assign without copper and place later
 /// through the same revision-checked transactions, preserving explicit swapped mappings.
 #[test]

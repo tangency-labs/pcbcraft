@@ -4,7 +4,7 @@
 use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -138,6 +138,10 @@ pub struct Remote {
     last_timing: Option<PhaseDetails>,
     /// The editor's catalog as last discovered, revalidated by revision before every use.
     catalog: CatalogCache,
+    /// The desktop connection file this bridge follows, read again before every request.
+    connection_file: Option<PathBuf>,
+    /// The connection file named a new editor session that has not been inspected yet.
+    session_changed: bool,
 }
 
 /// A discovered live catalog and the session scope it was read under.
@@ -239,6 +243,8 @@ impl Remote {
             timing_enabled: false,
             last_timing: None,
             catalog: CatalogCache::default(),
+            connection_file: None,
+            session_changed: false,
         })
     }
 
@@ -248,20 +254,50 @@ impl Remote {
         Self::new(port, read_credential_file(path, "token")?.trim())
     }
 
-    /// Read a desktop launch's port and credential together. Invalid descriptor
-    /// errors deliberately omit input content, which may include the credential.
+    /// Read a desktop launch's port and credential together, and keep following the file: before
+    /// every request it is read again, so the bridge outlives the editor and reaches its next
+    /// launch. Invalid descriptor errors deliberately omit input content, which may include the
+    /// credential.
     pub fn from_connection_file(path: &Path) -> Result<Self, String> {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Descriptor<'a> {
-            port: u16,
-            token: &'a str,
-        }
+        let (port, token) = read_connection_file(path)?;
+        let mut remote = Self::new(port, token.secret())?;
+        remote.connection_file = Some(path.to_owned());
+        Ok(remote)
+    }
 
-        let text = read_credential_file(path, "connection")?;
-        let bad_file = || format!("invalid editor connection file {}", path.display());
-        let descriptor: Descriptor<'_> = serde_json::from_str(&text).map_err(|_| bad_file())?;
-        Self::new(descriptor.port, descriptor.token).map_err(|_| bad_file())
+    /// Follow the connection file before a request. A missing or unreadable file means no editor
+    /// answers: the request is refused as `unavailable` and nothing is sent. A file that names
+    /// another port or credential is a new editor session: the bridge switches to it, drops the
+    /// cached catalog and refuses everything but reads with `stale_revision` until
+    /// `project.inspect` or `editor.inspect` succeeds, because the client's view of the old session
+    /// no longer holds. A bridge started with an explicit port never changes its target.
+    fn follow_connection_file(&mut self, method: &str, params: &Value) -> Result<(), Failure> {
+        let Some(path) = &self.connection_file else {
+            return Ok(());
+        };
+        let (port, token) = match path.try_exists() {
+            Ok(false) => {
+                return Err(Failure::new(
+                    ErrorCode::Unavailable,
+                    "The PCBCraft editor is unavailable: no editor session is open. This bridge reconnects when PCBCraft starts again with the same connection file.",
+                ));
+            }
+            _ => read_connection_file(path)
+                .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("The PCBCraft editor is unavailable: {error}")))?,
+        };
+        if port != self.port || token.secret() != self.token.secret() {
+            self.port = port;
+            self.token = token;
+            self.catalog = CatalogCache::default();
+            self.session_changed = true;
+        }
+        if self.session_changed && !reads_only(method, params) {
+            return Err(Failure::new(
+                ErrorCode::StaleRevision,
+                "The PCBCraft editor session changed: the editor was restarted or reopened. Call `inspect_project` or `inspect_editor` before editing; an edit that was interrupted is not repeated.",
+            ));
+        }
+        Ok(())
     }
 
     /// Wait up to `seconds` (at least the default five, at most [`MAX_WAIT`]) for each reply, for
@@ -271,13 +307,26 @@ impl Remote {
         self
     }
 
+    /// Follow the connection file, then send one request. A successful project or editor
+    /// inspection is what lets edits reach a new editor session.
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        if let Err(failure) = self.follow_connection_file(method, &params) {
+            if self.timing_enabled {
+                self.last_timing = Some(PhaseDetails::default());
+            }
+            return Err(failure);
+        }
+        let reply = if self.timing_enabled { self.request_timed(method, params) } else { self.send(method, params) };
+        if reply.is_ok() && matches!(method, "project.inspect" | "editor.inspect") {
+            self.session_changed = false;
+        }
+        reply
+    }
+
     /// Open one authenticated connection per call. Never retry a call after a lost reply.
     /// A connect or send failure reports `connection_failed`; a lost or unreadable reply
     /// reports `no_reply`. Either can follow a delivered request, so inspect before retrying.
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
-        if self.timing_enabled {
-            return self.request_timed(method, params);
-        }
+    fn send(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         // An older editor ignores new fields on engine.execute. It refuses this distinct
         // method instead, so a pinned edit never runs without a version check.
         let method = if method == "engine.execute" && !params["version"].is_null() { VERSIONED_EXECUTE } else { method };
@@ -501,6 +550,37 @@ fn read_credential_file(path: &Path, kind: &str) -> Result<String, String> {
         return Err(format!("{} is too large to be a {kind} file", path.display()));
     }
     Ok(text)
+}
+
+/// Read a desktop connection file: the editor's port and credential. A zero port, an invalid
+/// credential or any other content is refused without quoting the file, which holds the secret.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_connection_file(path: &Path) -> Result<(u16, Token), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Descriptor<'a> {
+        port: u16,
+        token: &'a str,
+    }
+
+    let text = read_credential_file(path, "connection")?;
+    let bad_file = || format!("invalid editor connection file {}", path.display());
+    let descriptor: Descriptor<'_> = serde_json::from_str(&text).map_err(|_| bad_file())?;
+    if descriptor.port == 0 {
+        return Err(bad_file());
+    }
+    Ok((descriptor.port, Token::parse(descriptor.token).map_err(|_| bad_file())?))
+}
+
+/// Whether a request only reads, so it may reach a new editor session before an inspection:
+/// catalog discovery, project and editor inspection, and engine read commands.
+#[cfg(not(target_arch = "wasm32"))]
+fn reads_only(method: &str, params: &Value) -> bool {
+    match method {
+        "engine.commands" | "project.inspect" | "project.inspect_page" | "editor.inspect" => true,
+        "engine.execute" => params["command"].as_str().is_some_and(pcbcraft_engine::is_read_command),
+        _ => false,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
