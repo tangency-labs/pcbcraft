@@ -2616,12 +2616,14 @@ fn unroute_part_removes_unlocked_arm_from_selected_tht_pad_on_dual_layer_trunks(
         (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
             (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined")))
         (footprint "Original:Test" (layer "F.Cu") (at 20 0) (property "Reference" "R2")
-            (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined")))
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "B.Cu") (at 24 0) (property "Reference" "R3")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "B.Cu") (net "joined")))
         (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U1")
             (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined"))
             (pad "2" smd circle (at 0 8) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
         (segment (start 0 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1))
-        (segment (start 0 0) (end 20 0) (width 0.25) (layer "B.Cu") (net 1))
+        (segment (start 0 0) (end 24 0) (width 0.25) (layer "B.Cu") (net 1))
         (segment (start 10 0) (end 10 8) (width 0.25) (layer "F.Cu") (net 1)))"#;
     let mut session = import_standalone_session(source);
     let board = view(&session);
