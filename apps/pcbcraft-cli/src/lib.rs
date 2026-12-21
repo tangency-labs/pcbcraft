@@ -2095,7 +2095,8 @@ mod tests {
         let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
 
         for x_nm in [2_540_000_i64, 5_080_000_i64] {
-            let move_cmd = json!({"command":MOVE_SYMBOL,"params":{"symbol":sheet1_symbol,"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}});
+            let move_cmd = json!({"command":MOVE_SYMBOL,"params":{
+                "sheet":sheets[0].id(),"symbol":sheet1_symbol,"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}});
             let moved = pcbcraft_mcp::call_tool(&mut session, "execute", &move_cmd, None);
             assert_ne!(moved["isError"], true, "{moved}");
             let written = save(&mut session);
