@@ -721,8 +721,9 @@ fn multi_segment_unresolvable_run_refuses_within_bounded_trials() {
     }
     // Net 1: straight 40 mm track at y = 15.200 mm.
     route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
-    // Two violated gap bands so 32 capped runs * 2 anchors * 2 bands = 128 > MAX_VERIFY_TRIALS (64).
-    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 10), limit([None, None], "same", 300, 15)]);
+    // One violated 200 um / 10 mm limit plus a wider non-violated 300 um / 50 mm band so
+    // `target_gap_bands` yields two bands and 32 capped runs * 2 anchors * 2 bands > MAX_VERIFY_TRIALS (64).
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 10), limit([None, None], "same", 300, 50)]);
     assert!(!parallel_findings(&s).is_empty());
 
     let net0 = net_target(&s, 0);
