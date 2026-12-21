@@ -9,23 +9,67 @@ pub(super) struct CircularPath {
     center: Pt,
     radius: f64,
     start: f64,
+    end: f64,
     sweep: f64,
+    lo_point: Option<Pt>,
+    hi_point: Option<Pt>,
+}
+
+fn cos_sin_rad(angle: f64) -> (f64, f64) {
+    let quarter = (angle / FRAC_PI_2).round();
+    if quarter.is_finite() && quarter.abs() <= 1e9 && angle == quarter * FRAC_PI_2 {
+        return cos_sin_deg((quarter as i64).rem_euclid(4) as u16 * 90);
+    }
+    (angle.cos(), angle.sin())
 }
 
 impl CircularPath {
     pub(super) fn artwork(geometry: &Geometry) -> Option<Self> {
-        let (center, radius_nm, start, sweep) = match *geometry {
-            Geometry::Circle { center, radius_nm } => (center, radius_nm, 0., TAU),
+        let (center, radius_nm, start_deg, sweep_deg) = match *geometry {
+            Geometry::Circle { center, radius_nm } => (center, radius_nm, 0_i32, 360_i32),
             Geometry::Arc { center, radius_nm, start_degrees, sweep_degrees } => {
-                (center, radius_nm, f64::from(start_degrees).to_radians(), f64::from(sweep_degrees).to_radians())
+                (center, radius_nm, i32::from(start_degrees).rem_euclid(360), i32::from(sweep_degrees))
             }
             _ => return None,
         };
-        Some(Self { center: (center.x_nm as f64, center.y_nm as f64), radius: radius_nm as f64, start, sweep })
+        let center = (center.x_nm as f64, center.y_nm as f64);
+        let radius = radius_nm as f64;
+        let end_deg = start_deg + sweep_deg;
+        let point_at_deg = |deg: i32| {
+            let (cos, sin) = cos_sin_deg(deg.rem_euclid(360) as u16);
+            (center.0 + radius * cos, center.1 + radius * sin)
+        };
+        let (start_pt, end_pt) = (point_at_deg(start_deg), point_at_deg(end_deg));
+        let (lo_point, hi_point) = if sweep_deg >= 0 { (Some(start_pt), Some(end_pt)) } else { (Some(end_pt), Some(start_pt)) };
+        Some(Self {
+            center,
+            radius,
+            start: f64::from(start_deg).to_radians(),
+            end: f64::from(end_deg).to_radians(),
+            sweep: f64::from(sweep_deg).to_radians(),
+            lo_point,
+            hi_point,
+        })
+    }
+
+    fn bounds(self) -> (f64, f64) {
+        (self.start.min(self.end), self.start.max(self.end))
+    }
+
+    fn endpoints(self) -> [Pt; 2] {
+        [self.at(self.start), self.at(self.end)]
     }
 
     fn at(self, angle: f64) -> Pt {
-        (self.center.0 + self.radius * angle.cos(), self.center.1 + self.radius * angle.sin())
+        let (lo, hi) = self.bounds();
+        if angle == lo && let Some(p) = self.lo_point {
+            return p;
+        }
+        if angle == hi && let Some(p) = self.hi_point {
+            return p;
+        }
+        let (cos, sin) = cos_sin_rad(angle);
+        (self.center.0 + self.radius * cos, self.center.1 + self.radius * sin)
     }
 
     fn direction(self, p: Pt) -> f64 {
@@ -59,9 +103,7 @@ impl CircularPath {
 
     fn order(self, angles: &mut Vec<f64>, work: &mut Budget) -> Result<(), CheckError> {
         work.charge(sort_units(angles.len() + 2))?;
-        let end = self.start + self.sweep;
-        let lo = self.start.min(end);
-        let hi = self.start.max(end);
+        let (lo, hi) = self.bounds();
         for a in angles.iter_mut() {
             *a = lo + (*a - lo).rem_euclid(TAU);
         }
@@ -106,7 +148,7 @@ impl CircularPath {
         // Evaluate support directly at a face normal or farthest radius. Projecting
         // the resulting world point back can turn exact tangency into a negative ULP.
         work.charge(8)?;
-        let ends = [self.at(self.start), self.at(self.start + self.sweep)];
+        let ends = self.endpoints();
         if let [ClosedRegion::Rect { center, half_w, half_h, rotation }] = shapes {
             let axis = -f64::from(*rotation).to_radians();
             let (x, y) = unrotate_f64(self.center.0 - center.0, self.center.1 - center.1, *rotation);
@@ -237,7 +279,8 @@ pub(super) fn exterior_margin(
         let margin = match edge {
             LandBoundaryEdge::Line(a, b) => segment_courtyard_margin(shapes, exposed, a, b, work)?,
             LandBoundaryEdge::Arc { center, radius, start_angle, sweep } => {
-                CircularPath { center, radius, start: start_angle, sweep }.courtyard(shapes, work)?
+                CircularPath { center, radius, start: start_angle, end: start_angle + sweep, sweep, lo_point: None, hi_point: None }
+                    .courtyard(shapes, work)?
             }
         };
         best = best.min(margin);
