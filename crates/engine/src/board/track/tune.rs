@@ -56,8 +56,12 @@ pub(crate) struct TuneTrack {
 /// copper only at its ends ([`on_member_path`]). Equal lengths keep walking order from the `from`
 /// pad, so the choice is stable. `lengths` is the group's evaluation, as
 /// [`matching_groups::report::evaluate_group`] returns it, and `copper` the board's prepared copper.
+/// The measured object lists are whole paths, however long, so a track far along a long path is
+/// still a candidate and a sibling's use of it is still seen. The member's nets are built once
+/// ([`member_pieces`]) for all candidates.
 ///
-/// Returns the reason as text when the member is not measured or no track qualifies.
+/// Returns the reason as text when the member is not measured or no track qualifies, including
+/// when the member's net topology cannot be built.
 pub(crate) fn default_tune_track(
     project: &Project,
     view: BoardView<'_>,
@@ -89,9 +93,10 @@ pub(crate) fn default_tune_track(
     }
     // A stable sort keeps walking order among equal lengths.
     candidates.sort_by_key(|track| std::cmp::Reverse(track.length_nm()));
+    let pieces = if candidates.is_empty() { BTreeMap::new() } else { member_pieces(project, view, copper, measured).unwrap_or_default() };
     candidates
         .into_iter()
-        .find(|track| on_member_path(project, view, copper, measured, track.id).is_ok())
+        .find(|track| whole_piece(&pieces, track.id).is_ok())
         .map(|track| TuneTrack {
             track: track.id,
             length_nm: track.length_nm(),
@@ -219,14 +224,10 @@ fn tuning_baseline(project: &Project, params: &Value, track: Uuid) -> Result<Mea
             path["reasons"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default()
         )));
     }
+    // The internal report lists every path object; only the command reply caps the list.
     let listed = path["objects"].as_array().is_some_and(|objects| objects.iter().any(|object| object == &json!(track)));
     if !listed {
-        let truncated = path["object_total"].as_u64() > path["objects"].as_array().map(|objects| objects.len() as u64);
-        return Err(CommandError::InvalidParams(if truncated {
-            format!("the measured path lists too many objects to confirm that track {track} is on it")
-        } else {
-            format!("track {track} is not on the routed path between the two pads")
-        }));
+        return Err(CommandError::InvalidParams(format!("track {track} is not on the routed path between the two pads")));
     }
     // A segment that other copper meets partway along can be only partly on the path, and a
     // bump on the other part would not lengthen it.
@@ -309,7 +310,8 @@ pub(super) fn member_length(measured: &route_length::MemberLength) -> Result<i64
 /// path without a registered identity, or other copper meets it partway along, so that the path
 /// may use only part of it and a bump on the rest would not lengthen it. The track is on one of
 /// the measured nets, so it forms at least one piece of exactly one of them. `copper` is the
-/// board's prepared copper, shared by a caller that checks several tracks.
+/// board's prepared copper, shared by a caller that checks several tracks. A net topology that
+/// cannot be built fails as [`member_pieces`] does.
 pub(super) fn on_member_path(
     project: &Project,
     view: BoardView<'_>,
@@ -321,15 +323,36 @@ pub(super) fn on_member_path(
         return Err(CommandError::InvalidParams(if measured.objects_complete {
             format!("track {track} is not on the member's measured path")
         } else {
-            format!("the member's measured path lists too many objects to confirm that track {track} is on it")
+            format!("the member's measured path is incomplete, so the tuner cannot confirm that track {track} is on it")
         }));
     }
-    let mut pieces = 0;
+    whole_piece(&member_pieces(project, view, copper, measured)?, track)
+}
+
+/// The piece count of every object over all of a member's measured nets
+/// ([`route_length::net_piece_counts`]), summed per object, with each net's topology built once.
+/// Fails when a net does not resolve or is over the copper cap.
+fn member_pieces(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: &BoardCopper<'_>,
+    measured: &route_length::MemberLength,
+) -> Result<BTreeMap<Uuid, usize>, CommandError> {
+    let mut pieces: BTreeMap<Uuid, usize> = BTreeMap::new();
     for net in &measured.nets {
         let net = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: *net };
-        pieces += route_length::net_pieces(project, view, copper, &net, track)?;
+        for (object, count) in route_length::net_piece_counts(project, view, copper, &net)? {
+            *pieces.entry(object).or_default() += count;
+        }
     }
-    match pieces {
+    Ok(pieces)
+}
+
+/// Accept `track` when it is exactly one piece of the member's nets in `pieces`
+/// ([`member_pieces`]); refuse it when it is on none of them with a registered identity, or when
+/// other copper meets it partway along.
+fn whole_piece(pieces: &BTreeMap<Uuid, usize>, track: Uuid) -> Result<(), CommandError> {
+    match pieces.get(&track).copied().unwrap_or(0) {
         1 => Ok(()),
         0 => Err(CommandError::InvalidParams(format!(
             "track {track} is on a net of the member's path without a registered identity, so the tuner cannot confirm the whole segment is on the path"

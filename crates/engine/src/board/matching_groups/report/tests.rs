@@ -843,6 +843,82 @@ fn path_rows_report_segments_needed_length_and_default_track() {
     assert_eq!((net_row["segments"].clone(), net_row["tuning"].clone()), (json!([]), Value::Null));
 }
 
+/// A path whose longest track lies past the first 1000 objects of its walk still gets that track
+/// as its default: the selection reads the whole measured path, while the `pcb.measure_signal_path`
+/// reply lists only the first 1000 objects with the full total.
+#[test]
+fn the_default_track_past_a_thousand_path_objects_is_the_longest() {
+    use crate::board::route_length::signal_path::{
+        MEASURE_SIGNAL_PATH,
+        tests::{chain_fixture, netted_pad, pad_on, resistor, route_u},
+    };
+    let parts = vec![resistor(); 6];
+    let (mut session, footprints) = chain_fixture(&parts, &[((0, "2"), (1, "1")), ((1, "2"), (2, "1")), ((3, "2"), (4, "1")), ((4, "2"), (5, "1"))]);
+    let layer = copper_layers(&session)[0];
+    let mut members = Vec::new();
+    for start in [0, 3] {
+        let (from, first, from_at) = netted_pad(&session, &footprints[start]);
+        let (to, second, to_at) = netted_pad(&session, &footprints[start + 2]);
+        let (_, entry) = pad_on(&session, &footprints[start + 1], first);
+        let (_, exit) = pad_on(&session, &footprints[start + 1], second);
+        if start == 0 {
+            // Down from the driver, a serpentine of short legs away from the resistor, then one
+            // long leg back under it and up into its pad: the long leg is walked last.
+            let top = from_at.y_nm - 2_000_000;
+            let mut points = vec![from_at, Point { x_nm: from_at.x_nm, y_nm: top }];
+            // An odd count ends the last tooth low, so the return leg continues straight down.
+            for tooth in 1..=601 {
+                let x = from_at.x_nm - tooth * 250_000;
+                let (near, far) = if tooth % 2 == 1 { (top, top - 1_000_000) } else { (top - 1_000_000, top) };
+                points.push(Point { x_nm: x, y_nm: near });
+                points.push(Point { x_nm: x, y_nm: far });
+            }
+            let bottom = top - 3_000_000;
+            let last = *points.last().unwrap();
+            points.extend([Point { x_nm: last.x_nm, y_nm: bottom }, Point { x_nm: entry.x_nm, y_nm: bottom }, entry]);
+            let mut begin = 0;
+            while begin + 1 < points.len() {
+                let end = (begin + crate::board::track::MAX_PATH_POINTS - 1).min(points.len() - 1);
+                session
+                    .apply(
+                        ADD_TRACKS,
+                        &json!({"layer":layer,"points":&points[begin..=end],"width_nm":200_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                begin = end;
+            }
+        } else {
+            route_u(&mut session, from_at, entry, -3_000_000);
+        }
+        route_u(&mut session, exit, to_at, 3_000_000);
+        members.push(path(&(from, to)));
+    }
+    let longest = view(&session).tracks().iter().max_by_key(|track| track.length_nm()).cloned().unwrap();
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"LONG","members":[members[0],members[1]],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = created["matching_group"]["id"].clone();
+
+    let reply = session.execute(MEASURE_SIGNAL_PATH, &json!({"from":members[0]["from"],"to":members[0]["to"]})).unwrap();
+    let segment = &reply["signal_path"]["segments"][0];
+    assert_eq!(segment["status"], "measured", "{}", segment["reasons"]);
+    let listed = segment["objects"].as_array().unwrap();
+    assert_eq!(listed.len(), 1000, "the reply caps the list");
+    assert!(segment["object_total"].as_u64().unwrap() > 1000, "{}", segment["object_total"]);
+    assert!(!listed.contains(&json!(longest.id)), "the longest track is past the reply's cap");
+
+    let row = member_row(&mut session, &group, &members[0]);
+    assert_eq!(row["status"], "measured", "{}", row["reasons"]);
+    let tuning = &row["tuning"];
+    assert_eq!(tuning["track"], json!(longest.id), "{tuning:#}");
+    assert_eq!(tuning["track_length_nm"], longest.length_nm());
+    assert_eq!(tuning["segment"], 0);
+}
+
 /// The data path, tuned toward the clock without naming a track, is meandered on its default
 /// segment until the whole path reaches the clock's length. Saved and reopened, the group report
 /// is unchanged and still agrees with the path's own measurement.
