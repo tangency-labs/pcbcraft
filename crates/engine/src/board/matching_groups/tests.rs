@@ -711,7 +711,7 @@ fn schematic_groups_keep_the_project_document_within_its_limit() {
             assert!(encode_documents(session.snapshot().unwrap()).is_ok());
         } else {
             let error = created.unwrap_err();
-            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+            assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
             assert_eq!(previewed.unwrap_err(), error);
             assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         }

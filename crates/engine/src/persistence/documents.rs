@@ -3841,9 +3841,7 @@ pub(crate) fn design_rules_entry(rules: &[Arc<crate::design_rules::Rule>]) -> Re
 /// writes there. Model assets count against their own total, as in [`check_documents`].
 pub(crate) fn check_omitted_entry_bytes(documents: &Documents, omitted: usize) -> Result<(), String> {
     let entry = documents.get(ENTRY_POINT).map_or(0, Vec::len);
-    if entry.saturating_add(omitted) > MAX_DOCUMENT_BYTES {
-        return Err(format!("{ENTRY_POINT}: document exceeds its size limit"));
-    }
+    crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, entry.saturating_add(omitted)).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
     let total = documents.values().map(Vec::len).sum::<usize>() - models;
     if total.saturating_add(omitted) > MAX_DOCUMENTS_BYTES {
