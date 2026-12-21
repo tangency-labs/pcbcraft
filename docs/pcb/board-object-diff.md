@@ -65,7 +65,7 @@ moving a via reports its `at` point, with coordinates in nanometres. Turning a
 part that was not turned before reports `rotation` with only `after`.
 
 `also_changed` names other board data that differs, without details: `setup`
-(layers and stackup), `rules`, `matching_groups`, `pour_keepouts`,
+(layers and stackup), `rules`, `matching_groups`, `waivers`, `pour_keepouts`,
 `via_protection`, `silkscreen_style`, `placement_origin`, `placement_dimensions`,
 `reference_intent`, `assembly_profiles`, `board_nets`, `accepted_connections`,
 `package_choices`, `footprint_definitions`, `drawing_layers` and `board_name`. An

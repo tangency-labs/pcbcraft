@@ -107,6 +107,8 @@ pub enum BoardData {
     Setup,
     Rules,
     MatchingGroups,
+    /// Accepted design check findings.
+    Waivers,
     PourKeepouts,
     ViaProtection,
     SilkscreenStyle,
@@ -260,6 +262,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         assembly_profiles,
         via_protection,
         matching_groups,
+        waivers,
         definitions,
         // Reported as objects.
         zones: _,
@@ -289,6 +292,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         (setup != &after.setup, BoardData::Setup),
         (rules != &after.rules, BoardData::Rules),
         (matching_groups != &after.matching_groups, BoardData::MatchingGroups),
+        (waivers != &after.waivers, BoardData::Waivers),
         (pour_keepouts != &after.pour_keepouts, BoardData::PourKeepouts),
         (via_protection != &after.via_protection, BoardData::ViaProtection),
         (silkscreen != &after.silkscreen, BoardData::SilkscreenStyle),

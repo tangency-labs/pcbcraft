@@ -1,9 +1,13 @@
 //! "Choose Test Points…" marks pads and vias as test points for many nets at once. The engine
 //! chooses them; this form holds the probe limits, shows the points it would add on the canvas
-//! and lists the nets that stay short with the reasons.
+//! and lists the nets that stay short with the reasons. The submodules draw the marks a board has
+//! and change the marks of one pad or via.
+
+pub(super) mod marks;
+pub(super) mod rings;
 
 use crate::{Dialog, PcbApp, ViewId, Workspace, board_artwork_import::pick};
-use egui::{Rect, Stroke, Ui};
+use egui::{Rect, Ui};
 use pcbcraft_chrome::{
     automation, controls, properties, shell,
     units::{self, Unit},
@@ -11,7 +15,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     CHOOSE_TEST_POINTS, Project,
     board::{test_points::choose::MAX_PER_NET, view::BoardTarget},
-    schematic::{GRID_NM, Point},
+    schematic::Point,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
@@ -20,6 +24,8 @@ use std::{collections::BTreeSet, sync::Arc};
 const GONE: &str = "The view no longer shows this board. Cancel and open Choose Test Points again.";
 /// Height of the list of nets that stay short before it scrolls.
 const SHORT_LIST_HEIGHT: f32 = 150.0;
+/// Height of the list of marked points per net before it scrolls.
+const MARKED_LIST_HEIGHT: f32 = 90.0;
 
 const PURPOSES: [(&str, &str, &str); 2] = [("assembly", "assembly", "Assembled board"), ("fabrication", "fabrication", "Bare board")];
 const SIDES: [(&str, &str, &str); 2] = [("top", "top", "Top"), ("bottom", "bottom", "Bottom")];
@@ -58,6 +64,8 @@ struct Choice {
     added: Vec<(Point, i64)>,
     /// What happens, in short sentences.
     summary: Vec<String>,
+    /// Each net with points, and how many of them are kept and new.
+    marked: Vec<String>,
     /// Each net that stays below the wanted count, with the reasons.
     short: Vec<String>,
 }
@@ -134,12 +142,19 @@ impl Edit {
         self.result.as_ref().map_or(&[], |choice| &choice.added)
     }
 
-    /// Ring each point that would be added, at the size of its open copper.
+    /// The test the form marks points for, as `pcb.set_test_point` names it.
+    pub(super) fn purpose(&self) -> &'static str {
+        self.purpose
+    }
+
+    /// Ring each point that would be added, at the size of its open copper. The dashes tell it
+    /// from the points the board already has.
     pub(super) fn paint_canvas(&self, painter: &egui::Painter, rect: Rect, camera: &crate::canvas_camera::Camera) {
-        let color = pcbcraft_chrome::Tokens::get().accent;
         for &(at, land_nm) in self.points() {
-            let radius = (land_nm as f32 * camera.unit_step() / GRID_NM as f32 / 2.).max(3.) + 2.;
-            painter.circle_stroke(camera.screen(at, rect), radius, Stroke::new(2., color));
+            let (center, radius) = (camera.screen(at, rect), rings::land_radius(land_nm, camera));
+            if rings::in_view(center, radius, rect) {
+                pcbcraft_chrome::board::test_point_ring(painter, center, radius, true);
+            }
         }
     }
 }
@@ -184,9 +199,21 @@ fn choice(reply: &Value) -> Choice {
             format!("{} has {} of {}: {reasons}", row["net"].as_str().unwrap_or_default(), count(&row["has"]), count(&report["per_net"]))
         })
         .collect();
+    let marked = rows("marked")
+        .iter()
+        .map(|row| {
+            let points = match (count(&row["kept"]), count(&row["added"])) {
+                (kept, 0) => format!("{kept} kept"),
+                (0, new) => format!("{new} new"),
+                (kept, new) => format!("{kept} kept, {new} new"),
+            };
+            format!("{}: {points}", row["net"].as_str().unwrap_or_default())
+        })
+        .collect();
     let (nets, kept) = (count(&report["nets"]), count(&report["kept"]));
     let mut summary = vec![match added.len() {
         0 if short.is_empty() => "Every net has enough test points.".to_owned(),
+        0 if kept > 0 => "No more pads or vias fit these limits.".to_owned(),
         0 => "No pad or via fits these limits.".to_owned(),
         1 => format!("Marks 1 test point. Nets checked: {nets}"),
         added => format!("Marks {added} test points. Nets checked: {nets}"),
@@ -194,7 +221,7 @@ fn choice(reply: &Value) -> Choice {
     if kept > 0 {
         summary.push(format!("Already marked: {kept}"));
     }
-    Choice { added, summary, short }
+    Choice { added, summary, marked, short }
 }
 
 impl PcbApp {
@@ -339,17 +366,23 @@ fn outcome(ui: &mut Ui, result: &Result<Choice, String>) {
     for line in &choice.summary {
         ui.label(line);
     }
-    if choice.short.is_empty() {
+    net_list(ui, "test_points_marked", "Marked nets", &choice.marked, MARKED_LIST_HEIGHT);
+    net_list(ui, "test_points_short", "Nets that stay short", &choice.short, SHORT_LIST_HEIGHT);
+}
+
+/// A titled list with one line per net that scrolls beyond `height`; nothing without lines.
+fn net_list(ui: &mut Ui, id: &str, title: &str, lines: &[String], height: f32) {
+    if lines.is_empty() {
         return;
     }
     ui.add_space(4.0);
-    ui.label(format!("Nets that stay short: {}", choice.short.len()));
-    egui::ScrollArea::vertical().id_salt("test_points_short").max_height(SHORT_LIST_HEIGHT).auto_shrink([false, true]).show_rows(
+    ui.label(format!("{title}: {}", lines.len()));
+    egui::ScrollArea::vertical().id_salt(id).max_height(height).auto_shrink([false, true]).show_rows(
         ui,
         ui.text_style_height(&egui::TextStyle::Body),
-        choice.short.len(),
+        lines.len(),
         |ui, rows| {
-            for line in &choice.short[rows] {
+            for line in &lines[rows] {
                 ui.add(egui::Label::new(shell::dim(line.as_str())).truncate()).on_hover_text(line);
             }
         },
@@ -365,11 +398,13 @@ mod tests {
     fn the_report_reads_as_short_lines() {
         let reply = json!({"test_points":{"nets":3,"per_net":2,"kept":1,
             "added":[{"net":"A","target":{"kind":"via"},"at":{"x_nm":5,"y_nm":7},"land_nm":900_000}],
+            "marked":[{"net":"A","kept":0,"added":1},{"net":"B","kept":1,"added":0},{"net":"C","kept":1,"added":2}],
             "short":[{"net":"A","has":1,"refused":[{"reason":"covered","count":2},{"reason":"near_edge","count":1}]},
                 {"net":"B","has":1,"refused":[]}]}});
         let choice = choice(&reply);
         assert_eq!(choice.added, [(Point { x_nm: 5, y_nm: 7 }, 900_000)]);
         assert_eq!(choice.summary, ["Marks 1 test point. Nets checked: 3", "Already marked: 1"]);
+        assert_eq!(choice.marked, ["A: 1 new", "B: 1 kept", "C: 1 kept, 2 new"]);
         assert_eq!(
             choice.short,
             [

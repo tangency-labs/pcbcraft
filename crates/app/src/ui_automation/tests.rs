@@ -207,6 +207,256 @@ fn library_workspace_retains_shared_automation_host() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn git_picker_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    std::fs::create_dir(&remote).unwrap();
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::write(&empty_config, "").unwrap();
+    let git = |dir: &std::path::Path, args: &[&str], stdin: &str| {
+        use std::io::Write;
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", &empty_config)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .arg("-c")
+            .arg(format!("core.excludesFile={}", empty_config.display()))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&remote, &["init", "--quiet", "--template="], "");
+    let manifest = include_str!("../../../../examples/native-parts/library.json")
+        .replace("\"parts-demo\"", "\"git-live-demo\"")
+        .replace("\"Native Parts Demo\"", "\"Live Handle Git Parts\"");
+    let symbol = include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let footprint = include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let category = include_str!("../../../../examples/native-parts/categories/resistor.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let part = include_str!("../../../../examples/native-parts/parts/resistor.json")
+        .replace("\"parts-demo\"", "\"git-live-demo\"")
+        .replace("\"Generic resistor\"", "\"Live Git resistor\"");
+    for (rel, text) in [
+        ("library.json", manifest),
+        ("symbols/resistor.json", symbol),
+        ("footprints/resistor-0603.json", footprint),
+        ("categories/resistor.json", category),
+        ("parts/resistor.json", part),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git(&remote, &["add", "native"], "");
+    let tree = git(&remote, &["write-tree"], "");
+    let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInitial fixture\n"),
+    );
+    git(&remote, &["update-ref", "refs/heads/stable", &commit], "");
+    git(&remote, &["symbolic-ref", "HEAD", "refs/heads/stable"], "");
+    std::fs::copy(remote.join("native/library.json"), remote.join("library.json")).unwrap();
+    std::fs::create_dir(remote.join("symbols")).unwrap();
+    std::fs::write(remote.join("symbols/broken.json"), "{").unwrap();
+    git(&remote, &["add", "library.json", "symbols"], "");
+    let tagged_tree = git(&remote, &["write-tree"], "");
+    let tagged = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tagged_tree}\nauthor {author}\ncommitter {author}\n\nTwo libraries\n"),
+    );
+    git(&remote, &["update-ref", "refs/tags/two", &tagged], "");
+    root
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_switching_git_libraries_clears_the_failed_selection_error() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let mut h = ready();
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+    click_handle(&mut h, "library:add_connection");
+    click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", remote.to_str().unwrap());
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/tags/two");
+    // Wait for the click, not a settled UI: discovery and Connect repaint while Git runs.
+    let start_job = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        std::time::Instant::now()
+    };
+    let start = start_job(&mut h, "add_connection:test");
+    loop {
+        h.step();
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"field:"})).unwrap();
+        if handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "field:Library" && t["enabled"] == true) {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for library choices");
+    }
+    h.run();
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — /").click();
+    h.run();
+    let start = start_job(&mut h, "add_connection:save");
+    while h.query_by_label_contains("symbols/broken.json").is_none() {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the root library error");
+        h.step();
+    }
+    assert!(h.state().library_sources.registered.is_empty());
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — native").click();
+    h.run();
+    assert!(h.query_by_label_contains("symbols/broken.json").is_none());
+    let start = start_job(&mut h, "add_connection:save");
+    while !matches!(h.state().dialog, crate::Dialog::None) {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the selected library to connect");
+        h.step();
+    }
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+    assert_eq!(h.state().session.libraries().search("Live Git resistor", Some(Kind::Part)).len(), 1);
+}
+
+/// Add connection + and its Git setup dialog publish stable live MCP handles for the ribbon trigger,
+/// provider choice, form inputs, preview/save buttons and scoped dismiss target, and complete a full
+/// connect/cancel/save cycle through `ui.handles` and named input.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_git_flow_uses_live_handles_and_named_input() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+
+    let mut h = ready();
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+
+    let has_enabled = |h: &mut Harness<'_, PcbApp>, prefix: &str, name: &str| {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == name && t["enabled"] == true)
+    };
+    let origin = remote.to_str().unwrap().to_owned();
+    let test_and_wait = |h: &mut Harness<'_, PcbApp>| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":"add_connection:test"}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        let start = std::time::Instant::now();
+        while h.state().library_sources.busy() || h.query_by_label("Connect").is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+
+    // 1. Discover Add connection + and its Git provider row through ui.handles.
+    assert!(has_enabled(&mut h, "toolbar:Sources:", "toolbar:Sources:Add connection"));
+    click_handle(&mut h, "library:add_connection");
+    assert!(has_enabled(&mut h, "menu:", "menu:Git"));
+    assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
+    click_handle(&mut h, "add_connection:provider:git");
+
+    // Switching from the sole default library to a two-library tag requires a choice.
+    // Test must not silently return to the default branch, and Back must still work.
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    test_and_wait(&mut h);
+    click_handle(&mut h, "field:Revision");
+    h.get_by_label("Tag: two").click();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if has_enabled(&mut h, "field:", "field:Library") {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for the tag's library choices");
+    }
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:test"));
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:save"));
+    click_handle(&mut h, "add_connection:back");
+
+    // 2. Dialog report and all Git form controls expose stable live MCP targets.
+    assert_eq!(
+        inspected_dialog(&h),
+        json!({"kind": "add_connection", "title": "Add connection", "window": 0, "dismiss": "dialog:add_connection:cancel"})
+    );
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:git:browse"));
+    click_handle(&mut h, "add_connection:git:advanced");
+    for target in
+        ["add_connection:git:origin", "add_connection:git:reference", "add_connection:git:folder", "add_connection:back", "add_connection:test"]
+    {
+        assert!(has_enabled(&mut h, "add_connection:", target), "missing target {target}");
+    }
+    assert!(has_enabled(&mut h, "dialog:add_connection:", "dialog:add_connection:cancel"));
+
+    // 3. Back returns to ChooseProvider, which exposes the same stable Git provider target.
+    click_handle(&mut h, "add_connection:back");
+    assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
+    assert!(has_enabled(&mut h, "button:", "button:Git"));
+    click_handle(&mut h, "add_connection:provider:git");
+
+    // 4. Fill form inputs via named input, preview, then cancel via the scoped dismiss handle.
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
+    replace_named_text(&mut h, "add_connection:git:folder", "native");
+    test_and_wait(&mut h);
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:save"));
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:back"));
+    click_handle(&mut h, "dialog:add_connection:cancel");
+    assert!(inspected_dialog(&h).is_null());
+    assert!(h.state().library_sources.registered.is_empty());
+
+    // 5. Re-open, fill via named input, preview, and Save asynchronously via add_connection:save.
+    click_handle(&mut h, "toolbar:Sources:Add connection");
+    click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
+    replace_named_text(&mut h, "add_connection:git:folder", "native");
+    test_and_wait(&mut h);
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"add_connection:save"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() || !matches!(h.state().dialog, crate::Dialog::None) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git save");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+    assert_eq!(h.state().session.libraries().search("Live Git resistor", Some(Kind::Part)).len(), 1);
+}
+
 #[test]
 fn pointer_drag_commits_one_normal_edit_and_undo_restores_the_symbol() {
     let mut h = ready();
@@ -355,11 +605,28 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
         app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone(), &app.keymap));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("add_connection", |h| h.state_mut().open_connection_flow(None)),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
     ("variants", |h| h.state_mut().open_variants()),
     ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
+    ("rating_rules", |h| {
+        let app = h.state_mut();
+        if let Some(source) = app.views.active.input(&app.session) {
+            app.begin_rating_rules(source);
+        }
+    }),
+    ("waive_erc_finding", |h| {
+        let app = h.state_mut();
+        app.run(pcbcraft_engine::erc::RUN, &json!({}));
+        if let (Some(source), Some((report, _))) = (app.views.active.input(&app.session), app.session.erc_report()) {
+            let finding = pcbcraft_engine::erc::waivers::FindingId { key: "unconnected_pin/component-1/1".into(), sheet: None };
+            let draft = crate::erc_waivers::Draft::new(source, &report, finding, "R1 pin 1 · Unconnected pin".into());
+            app.dialog = crate::Dialog::WaiveErc(Box::new(draft));
+        }
+    }),
     ("sheet", |h| {
         let app = h.state_mut();
         app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
@@ -439,6 +706,12 @@ fn each_opened_dialog_reports_a_unique_dismiss_target_that_closes_it_without_edi
         assert_eq!(named, 1, "{kind}: {handles}");
         let before = document_state(&h);
         click_handle(&mut h, &dismiss);
+        // Both forms open from the ERC dialog and go back to it.
+        if matches!(*kind, "rating_rules" | "waive_erc_finding") {
+            assert_eq!(inspected_dialog(&h)["kind"], "no_connect_check");
+            h.state_mut().dialog = crate::Dialog::None;
+            h.run();
+        }
         assert!(inspected_dialog(&h).is_null(), "{kind} stayed open: {}", inspected_dialog(&h));
         assert_eq!(document_state(&h), before, "{kind}");
     }
@@ -3044,6 +3317,41 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
 }
 
+/// Pin-table symbol generation publishes a named target that starts disabled and creates units on click.
+#[test]
+fn named_pin_table_generate_creates_symbol_units_and_reports_disabled_when_blocked() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    let doc_id = h.state().library_editors.active.unwrap();
+    let revision_before = h.state().library_editors.document_revision(doc_id).unwrap();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_table");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"pin_table:"})).unwrap();
+    let text = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).find(|name| name.ends_with(":text")).unwrap();
+    let scope = text.strip_suffix(":text").unwrap();
+    let generate = format!("{scope}:generate");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":generate})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, text);
+    for (idx, line) in ["Number,Name,Type,Unit,Side", "1,VCC,power_in,power,top", "2,SDA,bidirectional,io,left"].into_iter().enumerate() {
+        if idx > 0 {
+            command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+        }
+        command(&mut h, "ui.text", json!({"window":0,"text":line})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":generate})).is_ok());
+    click_handle(&mut h, &generate);
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().library_editors.document_revision(doc_id), Some(revision_before + 1));
+    let inspected = h.state().library_editors.inspect();
+    let doc = inspected["documents"].as_array().unwrap().iter().find(|row| row["document"].as_u64() == Some(doc_id)).unwrap();
+    assert_eq!(doc["state"]["item"]["unit_order"], json!(["power", "io"]));
+}
+
 /// The pin table's row menu opens from a named secondary click on a cell, and its named items
 /// insert a pin below and above the row and delete one, through named input only.
 #[test]
@@ -3431,6 +3739,80 @@ fn named_via_protection_choice_sets_and_restores_the_board_default() {
         assert_eq!(h.state().session.revision(), revision + 3);
         h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+    }
+}
+
+/// The Test point field of a selected via and pad sets and clears one purpose per undo step
+/// through named targets. Marking a pad keeps it selected and keeps its unapplied fields, and the
+/// field never widens the Properties panel.
+#[test]
+fn named_test_point_choices_edit_the_selected_via_and_pad() {
+    use pcbcraft_engine::{
+        ADD_VIA,
+        board::{
+            Pad,
+            correspondence::{PadTarget, Source},
+            test_points::{Flags, Sides},
+        },
+    };
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        h.state_mut().browser.open = false;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        let session = &mut h.state_mut().session;
+        session.apply(ADD_VIA, &json!({"at":{"x_nm":2_540_000,"y_nm":20_000_000},"expected_revision":session.revision()})).unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let (target, via) = (board.target, board.vias()[0].id);
+        let footprint = board.footprints().next().unwrap();
+        let (part, number) = (footprint.id.clone(), footprint.pads[0].number.clone());
+        let view = h.state().views.active.id();
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.layers_collapsed = true;
+        h.state_mut().views.active.board.tracks.selected = [via].into();
+        h.run();
+        let via_marks = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().vias()[0].test_points;
+        let scope = format!("test_point:{}:{via}", view.0);
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &format!("{scope}:assembly"));
+        click_handle(&mut h, &format!("{scope}:assembly:bottom"));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: None });
+        // The via has no protection value, so the solder mask covers it.
+        h.get_by_label("A marked side has no open copper.");
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:both"));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: Some(Sides::Both) });
+        assert_eq!(h.state().session.revision(), revision + 2);
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: None });
+
+        h.state_mut().views.active.filters.pads = true;
+        let pad = Source::Pad(PadTarget { board: target, pad: Pad::parse(&part, &number).unwrap().on_board(target.board) });
+        h.state_mut().select_inspection(view, vec![pad], "replace").unwrap();
+        h.run();
+        let pad_mark = |h: &Harness<'_, PcbApp>| {
+            let board = h.state().session.project().unwrap().boards().next().unwrap();
+            board.pad_test_points(&part).and_then(|marks| marks.get(&number).copied())
+        };
+        let scope = format!("test_point:{}:{part}:{number}", view.0);
+        // The pad's own fields can leave the second choice below the card's visible body.
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Test point, bare board").scroll_to_me();
+        h.run();
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:top"));
+        assert_eq!(pad_mark(&h), Some(Flags { assembly: None, fabrication: Some(Sides::Top) }));
+        assert_eq!(h.state().views.active.inspection, [pad], "the pad stays selected");
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:none"));
+        assert_eq!((pad_mark(&h), h.state().message.clone()), (None, None));
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+        let limit = pcbcraft_chrome::workspace::panels::card_width(h.ctx.content_rect(), false);
+        for handle in handles["handles"].as_array().unwrap() {
+            assert!(handle["rect"][2].as_f64().unwrap() as f32 <= limit, "{handle}");
+        }
     }
 }
 
@@ -3886,6 +4268,81 @@ fn named_differential_pairs_create_and_remove_through_live_targets() {
     assert!(h.state().session.project().unwrap().differential_pairs().is_empty());
 }
 
+/// Differential pair suggestion review exposes stable named targets for opening, custom suffixes,
+/// paging, and returning to the pair form without changing revision or project state.
+#[test]
+fn named_differential_pair_review_through_live_targets() {
+    let mut h = ready();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    for (index, name) in
+        ["CLK_P", "CLK_N", "MISS_P", "S0.POS", "S1.POS", "S2.POS", "S3.POS", "S4.POS", "S5.POS", "S6.POS", "S7.POS", "S8.POS"].into_iter().enumerate()
+    {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet":sheet,"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":25_400_000,"expected_revision":rev}),
+        );
+        assert!(h.state().message.is_none());
+        if index < 3 {
+            let label = h.state().session.project().unwrap().net_labels().last().unwrap().object_id();
+            let rev = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::nets::PROMOTE, &json!({"sheet":sheet,"anchor":{"net_label":label},"expected_revision":rev}));
+            assert!(h.state().message.is_none());
+        }
+    }
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let view = h.state().views.active.id().0;
+    let scope = format!("differential_pairs:{view}");
+    let review_scope = format!("{scope}:review");
+    let wait_review = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..128 {
+            if h.query_by_label("Building pair review list…").is_none() {
+                break;
+            }
+            h.step();
+        }
+        h.run();
+        assert!(h.query_by_label("Building pair review list…").is_none());
+    };
+
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:Rules");
+    click_handle(&mut h, &format!("net_classes:{view}:pairs"));
+    let pair_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+    assert!(pair_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == review_scope && row["enabled"] == true));
+    click_handle(&mut h, &review_scope);
+
+    let review_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{review_scope}:")})).unwrap();
+    for suffix in ["back", "custom"] {
+        let handle = format!("{review_scope}:{suffix}");
+        assert!(review_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == handle && row["enabled"] == true), "{handle}");
+    }
+    click_handle(&mut h, "button:Build review list");
+    wait_review(&mut h);
+    h.get_by_label("Suggested pairs: 1 · Skipped nets: 1");
+
+    click_handle(&mut h, &format!("{review_scope}:custom"));
+    replace_named_text(&mut h, &format!("{review_scope}:positive_suffix"), ".POS");
+    replace_named_text(&mut h, &format!("{review_scope}:negative_suffix"), ".NEG");
+    click_handle(&mut h, "button:Build review list");
+    wait_review(&mut h);
+    h.get_by_label("Page 1 of 2");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{review_scope}:previous_page")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{review_scope}:next_page"));
+    h.get_by_label("Page 2 of 2");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{review_scope}:next_page")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{review_scope}:previous_page"));
+    h.get_by_label("Page 1 of 2");
+
+    click_handle(&mut h, &format!("{review_scope}:back"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":review_scope})).is_ok());
+    click_handle(&mut h, "button:Cancel");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
 /// The Item tab's Edit action is a named target; pressing it twice for the same published
 /// symbol shows the open document the second time instead of failing.
 #[test]
@@ -4230,6 +4687,94 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
     assert_eq!(binding(&h), None);
 }
 
+/// Terminal pin-map rows, Released pad choice options, and remap controls publish stable live
+/// targets under the part document's package scope while keeping row accessibility metadata.
+#[test]
+fn named_pin_map_terminal_rows_and_released_pad_controls_work_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let pin_map = format!("part_document:{id}:package:header:pin_map");
+    let released = format!("{pin_map}:released");
+    click_handle(&mut h, &pin_map);
+    let shown = names(&mut h, &format!("{pin_map}:"));
+    for handle in [
+        format!("{pin_map}:terminal:1"),
+        format!("{pin_map}:terminal:2"),
+        format!("{pin_map}:terminal_id"),
+        format!("{pin_map}:old_pad"),
+        format!("{pin_map}:new_pad"),
+        released.clone(),
+        format!("{pin_map}:preview"),
+    ] {
+        assert!(shown.contains(&handle), "missing {handle} in {shown:?}");
+    }
+    h.get_by_label("Select terminal 1");
+    h.get_by_label("Select terminal 2");
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:2"));
+    assert!(h.query_all_by_label("Pads for terminal 2: 2").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:1"));
+    assert!(h.query_all_by_label("Pads for terminal 1: 1").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &released);
+    let choices = names(&mut h, &format!("{released}:"));
+    for choice in [format!("{released}:swap"), format!("{released}:unconnected")] {
+        assert!(choices.contains(&choice), "missing {choice} in {choices:?}");
+    }
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:cancel")));
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:swap"));
+    replace_named_text(&mut h, &format!("{pin_map}:new_pad"), "2");
+    click_handle(&mut h, &format!("{pin_map}:preview"));
+    assert!(h.state().library_editors.parts[&id].pin_map_review().is_some());
+    assert!(h.query_all_by_label("Terminal 1: 1 → 2").next().is_some());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:apply")));
+
+    click_handle(&mut h, &format!("{pin_map}:apply"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+    let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].mapping["1"], ["2"]);
+    assert_eq!(part.packages["header"].mapping["2"], ["1"]);
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    click_handle(&mut h, &format!("{pin_map}:cancel"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+}
+
 /// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named
 /// ribbon fields that take typed values, the pair canvas menu names its Finish and Switch layer
 /// rows, and its Cancel disarms the tool without editing the project.
@@ -4357,8 +4902,8 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     click_handle(h, &format!("{PREFIX}:review"));
 }
 
-/// Pour Inspector exposes view-scoped named automation handles (`pour_inspector:<view>:collapse`,
-/// row targets and close) that support live discovery, collapse (keeping the collapse/expand
+/// Pour Inspector exposes its shared panel header (`panel:Pour Inspector:collapse`) and
+/// view-scoped named automation handles (row targets and close) that support live discovery, collapse (keeping the collapse/expand
 /// header target live while collapsed), expansion, row selection with canvas highlighting, and
 /// close purely through named UI input without mutating the board.
 #[test]
@@ -4394,20 +4939,26 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
 
     let view = h.state().views.active.id().0;
     let prefix = format!("pour_inspector:{view}:");
-    let collapse = format!("{prefix}collapse");
+    // The shared panel header owns collapse, like the other side cards.
+    let collapse = "panel:Pour Inspector:collapse".to_owned();
     let overview = format!("{prefix}overview");
     let row_a = format!("{prefix}row:{zone_a}:{top}");
     let row_b = format!("{prefix}row:{zone_b}:{top}");
     let close = format!("{prefix}close");
 
     let list_handles = |h: &mut Harness<'_, PcbApp>| -> Vec<(String, bool)> {
-        let out = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
-        out["handles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry["enabled"].as_bool().unwrap()))
-            .collect()
+        let mut handles = Vec::new();
+        for prefix in [prefix.as_str(), "panel:Pour Inspector:"] {
+            let out = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+            handles.extend(
+                out["handles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry["enabled"].as_bool().unwrap())),
+            );
+        }
+        handles
     };
 
     // The overview is visible, but cannot center until a row is selected.
@@ -4419,7 +4970,7 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     }
 
     // Collapse via named header handle: header target stays live while collapsed, body hides.
-    click_handle(&mut h, &collapse);
+    click_handle(&mut h, &format!("{prefix}collapse"));
     assert!(h.state().views.active.board.pour_inspector.collapsed);
     let collapsed = list_handles(&mut h);
     assert!(

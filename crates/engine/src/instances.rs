@@ -1,7 +1,9 @@
 //! Stable sheet and component identities, independent of storage home.
 
+mod naming;
 mod repeat;
-pub use repeat::ComponentInstance;
+pub use naming::{ChannelLabel, ChannelNaming, DesignatorScheme};
+pub use repeat::{ChannelRenames, ComponentInstance, DesignatorRename, NetRename};
 
 use crate::{CommandError, Project, SheetTarget, sheets::SchematicSheet};
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,10 @@ pub struct Instances {
     /// retain their implicit identity mapping and omit this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub component_instances: Vec<ComponentInstance>,
+    /// How the added channels of an expanded model name their parts and local nets. Absent
+    /// keeps next-free designators and the original net names; native documents omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_naming: Option<ChannelNaming>,
     /// Sparse persistent identities, absent until the first record is authored.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "registry_value")]
     pub net_registry: Option<crate::nets::Registry>,
@@ -140,13 +146,14 @@ impl Project {
             circuit_uses: vec![CircuitUse { id: circuit_use }],
             sheet_occurrences,
             component_instances: Vec::new(),
+            channel_naming: None,
             net_registry: None,
             part_group_memberships: None,
         }
     }
 
     /// Return a sheet's stored ID or its deterministic compatibility ID before first Save.
-    fn occurrence_id(&self, sheet: &SchematicSheet) -> Uuid {
+    pub(crate) fn occurrence_id(&self, sheet: &SchematicSheet) -> Uuid {
         sheet.occurrence_id.unwrap_or_else(|| legacy_id(b"pcbcraft:legacy-sheet-occurrence:1\0", self.id, Some(sheet.sheet_id)))
     }
 
@@ -167,7 +174,11 @@ impl Project {
     /// An optional net registry is validated against the installed occurrences before adoption,
     /// and optional part-group memberships against the project's part instances and groups.
     pub(crate) fn install_sheet_instances(&mut self, records: Instances) -> Result<(), String> {
-        if records.circuit_uses.len() != 1 || records.sheet_occurrences.len() != self.sheets.len() || !records.component_instances.is_empty() {
+        if records.circuit_uses.len() != 1
+            || records.sheet_occurrences.len() != self.sheets.len()
+            || !records.component_instances.is_empty()
+            || records.channel_naming.is_some()
+        {
             return Err("Instance records require one circuit use and one occurrence per sheet.".into());
         }
         let circuit_use = records.circuit_uses[0].id;

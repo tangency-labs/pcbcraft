@@ -123,6 +123,9 @@ pub enum PanelPlacement {
 pub struct Preferences {
     /// Optional desktop stock directory. Permission to copy files is never remembered.
     pub kicad_step_directory: String,
+    /// More folders to search for KiCad models, after [`Self::kicad_step_directory`]. Older
+    /// builds ignore them and keep using the first folder.
+    pub kicad_more_model_directories: Vec<String>,
     /// System, Dark or Light. With a [`Self::theme_file`] this is that theme's base, which older
     /// builds read as the plain palette.
     pub theme: ThemeChoice,
@@ -171,6 +174,9 @@ pub struct Preferences {
     /// Display style for every PCB view. Off is the default, including for older saved settings.
     /// Schematic views retain their dot grid; snap spacing stays independent in each view.
     pub board_grid_style: grid::Style,
+    /// Distinguish unconfirmed click-to-place previews with screen-space diagonal hatching across
+    /// PCB Layout, Schematic Editor, and Footprint & Symbol Editors. Off by default.
+    pub hatch_unconfirmed_previews: bool,
     /// The schematic snap spacing last chosen in any schematic view, in nanometres. Every
     /// schematic view starts from it when the app starts; after that each view keeps its own
     /// spacing through focus changes, splitting and reopening files. It is never saved in the
@@ -236,6 +242,7 @@ impl Default for Preferences {
         Self {
             theme: ThemeChoice::default(),
             kicad_step_directory: String::new(),
+            kicad_more_model_directories: Vec::new(),
             theme_file: None,
             custom_themes: Vec::new(),
             canvas_scheme: None,
@@ -253,6 +260,7 @@ impl Default for Preferences {
             schematic_canvas_color_dark: None,
             board_grid_visible: true,
             board_grid_style: grid::Style::Off,
+            hatch_unconfirmed_previews: false,
             schematic_grid_nm: grid::SCHEMATIC_SPACING_DEFAULT_NM,
             board_grid_nm: grid::BOARD_SPACING_DEFAULT_NM,
             schematic_grid_snap: true,
@@ -337,6 +345,18 @@ pub(crate) fn valid_interval(minutes: u8) -> bool {
 }
 
 impl Preferences {
+    /// Every remembered KiCad model folder, in search order.
+    pub(crate) fn kicad_model_directories(&self) -> Vec<String> {
+        std::iter::once(&self.kicad_step_directory).chain(&self.kicad_more_model_directories).filter(|path| !path.is_empty()).cloned().collect()
+    }
+
+    /// Remember the KiCad model folders in search order; none restores automatic discovery.
+    pub(crate) fn set_kicad_model_directories(&mut self, directories: Vec<String>) {
+        let mut directories = directories.into_iter();
+        self.kicad_step_directory = directories.next().unwrap_or_default();
+        self.kicad_more_model_directories = directories.collect();
+    }
+
     /// Effective drawing opacity for a workspace, preserving the chosen opacity while hidden.
     pub(crate) fn grid_opacity(&self, board: bool) -> u8 {
         let visible = if board { self.board_grid_visible } else { self.schematic_grid_visible };
@@ -358,6 +378,7 @@ impl Preferences {
             opacity: self.grid_opacity(false),
             outside_paper: self.schematic_grid_outside_paper,
             appearance: self.paper(),
+            hatch_unconfirmed_previews: self.hatch_unconfirmed_previews,
         }
     }
 
@@ -1199,6 +1220,7 @@ fn restore_page_defaults(preferences: &mut Preferences, handle: &str) {
             preferences.schematic_canvas_color_dark = defaults.schematic_canvas_color_dark;
             preferences.board_grid_visible = defaults.board_grid_visible;
             preferences.board_grid_style = defaults.board_grid_style;
+            preferences.hatch_unconfirmed_previews = defaults.hatch_unconfirmed_previews;
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
             preferences.panel_placement = defaults.panel_placement;
@@ -1418,6 +1440,12 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             grid::opacity_control(ui, &mut preferences.grid_opacity_percent);
         });
         settings::hint(ui, "Only the grid fades. Snapping still follows the grid at 0%.");
+        settings::row_with_keywords(ui, "Hatch previews", &["preview", "hatch", "placed", "routing", "drawing", "appearance"], |ui| {
+            settings::checkbox(ui, "Enabled", "Hatch previews", &mut preferences.hatch_unconfirmed_previews).on_hover_text(
+                "Placed geometry stays solid. The next click places the hatched preview. \
+                 Hold Shift while routing to place only the first section and leave the dimmed sections for later.",
+            );
+        });
         settings::row_with_keywords(ui, "Units", &["mil", "mm", "millimetres", "millimeters", "metric", "imperial", "inch"], |ui| {
             settings::segmented(ui, &mut preferences.units, &[(Unit::Mil, "mil"), (Unit::Mm, "mm")]);
         });
@@ -1724,6 +1752,33 @@ pub(crate) fn supplementary_shortcut_rows(
     }
 }
 
+pub(crate) const BROWSER_SHORTCUT_HELP: &str = "In a browser, use L then Scope → Global, Analyze → Measure, and Capture → Modify → Find and Replace… instead. \
+     The address bar, browser tools and AltGr text input can take those shortcuts.";
+
+/// Read-only default bindings per platform, so the browser column never offers a chord the
+/// page cannot receive.
+fn platform_defaults(ui: &mut Ui) {
+    ui.collapsing("Platform defaults and limits", |ui| {
+        ui.label("Windows and Linux use Ctrl. macOS uses Cmd. Browsers accept Ctrl or Cmd when the page receives the key.");
+        ui.label(BROWSER_SHORTCUT_HELP);
+        ui.label("AltGr types characters such as @, € and ł. Layouts, system shortcuts and browser extensions can change delivery.");
+        ui.label("These are simulated defaults, not hardware results. Library Editors means Symbol and Footprint; courtyard is Footprint only.");
+        let defaults = crate::keymap::Keymap::default();
+        for spec in crate::keymap::SHORTCUTS.iter().filter(|spec| !spec.defaults.is_empty()) {
+            let desktop = defaults.labels(spec.id, false, false).collect::<Vec<_>>().join(" / ");
+            let mac = defaults.labels(spec.id, true, false).collect::<Vec<_>>().join(" / ");
+            let browser = if defaults.labels(spec.id, false, true).next().is_none() {
+                "unavailable"
+            } else if spec.id == crate::keymap::FILE_SAVE {
+                "library export only"
+            } else {
+                "same keys"
+            };
+            ui.label(format!("{} · {} — Windows/Linux: {desktop}; Mac: {mac}; browser: {browser}", spec.section, spec.label));
+        }
+    });
+}
+
 /// Stop recording when the visible page leaves global search. Probes only count matches;
 /// they must not clear the local filter or interrupt a recording.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
@@ -1741,6 +1796,7 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     let query = settings::search_query(ui);
     if !searching {
         settings::heading(ui, "Shortcuts", "Click a shortcut to rebind it. Esc cancels recording.");
+        platform_defaults(ui);
     }
     let mut matched = data.keymap.page(ui, searching, &query);
     // Fixed keys follow the local filter too; global search filters them through the rows.
@@ -1775,6 +1831,13 @@ fn library_page(ui: &mut Ui, data: &mut PageData<'_>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_measure_help_names_the_analyze_tab() {
+        // Board ribbon index 2 dispatches to board_analyze_tab.
+        let path = format!("{} → Measure", crate::BOARD_RIBBON_TABS[2]);
+        assert!(super::BROWSER_SHORTCUT_HELP.contains(&path));
+    }
+
     /// Showing a grid from outside the window keeps it showing after Cancel, even when the
     /// window had already chosen the style the grid now shows in.
     #[test]
@@ -1842,6 +1905,7 @@ mod tests {
     fn saved_settings_come_back() {
         let preferences = Preferences {
             kicad_step_directory: "/models".into(),
+            kicad_more_model_directories: vec!["/parts".into()],
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),
@@ -1867,6 +1931,7 @@ mod tests {
             schematic_canvas_color_dark: Some([35, 40, 50]),
             board_grid_visible: true,
             board_grid_style: grid::Style::Dots,
+            hatch_unconfirmed_previews: true,
             schematic_grid_nm: 25 * grid::NM_PER_MIL,
             board_grid_nm: 10 * grid::NM_PER_MIL,
             schematic_grid_snap: false,
@@ -1891,6 +1956,9 @@ mod tests {
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
         assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::FocusedPane);
+        assert!(!Preferences::default().hatch_unconfirmed_previews);
+        assert!(!Preferences::parse("{}").hatch_unconfirmed_previews);
+        assert!(Preferences::parse(r#"{"hatch_unconfirmed_previews":true}"#).hatch_unconfirmed_previews);
         // Settings saved before the keep-wires choice get its default, and a saved Off stays Off.
         assert!(Preferences::default().keep_wires_on_delete && Preferences::parse("{}").keep_wires_on_delete);
         let removing = Preferences { keep_wires_on_delete: false, ..Preferences::default() };
@@ -2267,6 +2335,7 @@ mod tests {
     fn page_defaults_reset_only_that_page() {
         let mut preferences = Preferences {
             kicad_step_directory: String::new(),
+            kicad_more_model_directories: Vec::new(),
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),
@@ -2285,6 +2354,7 @@ mod tests {
             schematic_canvas_color_dark: Some([35, 40, 50]),
             board_grid_visible: false,
             board_grid_style: grid::Style::Lines,
+            hatch_unconfirmed_previews: true,
             schematic_grid_nm: 10 * grid::NM_PER_MIL,
             board_grid_nm: 25 * grid::NM_PER_MIL,
             schematic_grid_snap: true,

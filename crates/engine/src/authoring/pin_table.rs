@@ -1,9 +1,12 @@
 //! Pin-table parsing, column mapping, per-row validation and layout preview for symbol authoring.
 //!
 //! This module owns the shared domain model used by both the Symbol Editor's pin-table preview
-//! dialog and the read-only `library.preview_pin_table` command. It never creates pins, mutates a
-//! symbol document or allocates undo history; staging a valid preview produces an [`ImportPlan`]
-//! for symbol generation in units and re-import difference, the next slices of #78.
+//! dialog and the read-only `library.preview_pin_table` command. Parsing and preview never create
+//! pins, mutate a symbol document or allocate undo history. Staging a valid preview produces an
+//! [`ImportPlan`]; [`layout_units`] turns its pins into symbol units, which the authoring
+//! `generate_from_pin_table` action applies as one undo step and the read-only
+//! `library.generate_symbol_from_pin_table` command returns as a draft. [`diff_pins`] and
+//! [`Preview::diff_against`] compare a re-import against an existing symbol without editing it.
 
 use crate::{
     library::{MAX_DRAWING_NM, MAX_TERMINALS},
@@ -12,6 +15,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod diff;
+mod generate;
+pub use diff::{ExistingPinRef, PinChange, PinChangeKind, PinFieldChange, PinState, SymbolDiff, UnitChange, diff_pins};
+pub use generate::{GeneratedPin, GeneratedUnit, MAX_PINS, MAX_PINS_PER_LONE_SIDE, MAX_PINS_PER_SIDE, generate_from_params, layout_units};
 
 /// Maximum UTF-8 byte length accepted for a pasted or loaded pin table.
 pub const MAX_BYTES: usize = 256 * 1024;
@@ -152,6 +160,16 @@ impl PinSide {
             Self::Right => PinOrientation::Left,
             Self::Top => PinOrientation::Down,
             Self::Bottom => PinOrientation::Up,
+        }
+    }
+
+    /// Which body edge a pin attaches to, from the direction its lead points into the body.
+    pub const fn from_lead_orientation(orientation: PinOrientation) -> Self {
+        match orientation {
+            PinOrientation::Right => Self::Left,
+            PinOrientation::Left => Self::Right,
+            PinOrientation::Down => Self::Top,
+            PinOrientation::Up => Self::Bottom,
         }
     }
 }
@@ -584,6 +602,13 @@ impl Preview {
 
     /// Serialize the preview as the canonical JSON reply for `library.preview_pin_table`.
     pub fn to_json(&self) -> Value {
+        self.to_json_with_diff(None)
+    }
+
+    /// Serialize the preview as the canonical JSON reply for `library.preview_pin_table`,
+    /// including an optional re-import diff against an existing symbol.
+    pub fn to_json_with_diff(&self, diff: Option<&SymbolDiff>) -> Value {
+        let generation_error = self.generation_error();
         json!({
             "delimiter": self.delimiter.as_str(),
             "has_header": self.has_header,
@@ -596,20 +621,54 @@ impl Preview {
             "units": self.units,
             "valid_row_count": self.valid_row_count,
             "can_accept": self.can_accept(),
+            "can_generate": self.can_accept() && generation_error.is_none(),
+            "generation_error": generation_error,
+            "diff": diff,
             "created": false,
             "saved": false,
         })
     }
 }
 
-/// One validated pin ready for symbol generation in units or re-import difference (next slices of #78).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One validated pin, as staged from a preview and as accepted by symbol generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlannedPin {
     pub number: String,
     pub name: Option<String>,
     pub electrical_type: ElectricalType,
     pub unit: String,
     pub side: PinSide,
+}
+
+impl<'de> Deserialize<'de> for PlannedPin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PlannedPinObject {
+            number: String,
+            name: Option<String>,
+            electrical_type: ElectricalType,
+            unit: String,
+            side: PinSide,
+        }
+
+        struct PlannedPinVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PlannedPinVisitor {
+            type Value = PlannedPin;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a planned pin object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let raw = PlannedPinObject::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(PlannedPin { number: raw.number, name: raw.name, electrical_type: raw.electrical_type, unit: raw.unit, side: raw.side })
+            }
+        }
+
+        deserializer.deserialize_map(PlannedPinVisitor)
+    }
 }
 
 /// Validated, immutable hand-off produced when a user stages a clean pin-table preview.
@@ -1219,6 +1278,25 @@ pub fn validate_mapping_value(value: &Value) -> Result<ColumnMapping, &'static s
 
 /// Execute `library.preview_pin_table` from validated command parameters without mutating state.
 pub fn preview_from_params(params: &Value) -> Result<Value, String> {
+    let result = preview_params(params)?;
+    let diff = match params.get("item") {
+        Some(value) if !value.is_null() => {
+            let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+            let item = crate::authoring::Item::decode(&bytes)?;
+            if item.kind != crate::authoring::Kind::Symbol {
+                return Err("Pin-table re-import diff requires a symbol document.".into());
+            }
+            result.diff_against(&item)?
+        }
+        _ => None,
+    };
+    Ok(result.to_json_with_diff(diff.as_ref()))
+}
+
+/// Read the `text`, `delimiter`, `has_header` and `mapping` parameters that
+/// `library.preview_pin_table` and `library.generate_symbol_from_pin_table` share, and preview
+/// the table they describe.
+fn preview_params(params: &Value) -> Result<Preview, String> {
     let text = params.get("text").and_then(Value::as_str).ok_or("Pin table `text` is required.")?;
     let delimiter = match params.get("delimiter").and_then(Value::as_str) {
         Some(raw) => Delimiter::parse(raw).ok_or("Delimiter must be auto, comma, tab or semicolon.")?,
@@ -1229,7 +1307,7 @@ pub fn preview_from_params(params: &Value) -> Result<Value, String> {
         Some(value) if !value.is_null() => Some(validate_mapping_value(value).map_err(str::to_owned)?),
         _ => None,
     };
-    Ok(preview(text, delimiter, has_header, mapping).to_json())
+    Ok(preview(text, delimiter, has_header, mapping))
 }
 
 /// Normalize a unit cell to a portable lowercase identifier matching native symbol rules, or

@@ -59,7 +59,7 @@ pub fn migrate_power_markers(mut documents: Documents) -> Result<Documents, Stri
                     "sheet":sheet,"library":"power","definition":definition.id,
                     "definition_revision":definition.revision(),"definition_digest":crate::library::sources::symbol_digest(&definition)?,
                     "x_nm":marker.at.x_nm,"y_nm":marker.at.y_nm,"rotation":marker.rotation,
-                    "value":marker.name,"auto_heal":false,"expected_revision":session.revision()
+                    "value":marker.name,"auto_heal":false,"connect_pins":false,"expected_revision":session.revision()
                 }),
             )
             .map_err(|e| e.to_string())?;

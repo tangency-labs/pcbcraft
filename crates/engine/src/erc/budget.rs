@@ -1,6 +1,10 @@
 //! Fit the shared snapshot before either ERC command expands it into a JSON value.
 
-use super::{Report, RuleResult, Status, pin_conflict::Endpoint};
+use super::{
+    Report, RuleResult, Status,
+    pin_conflict::{self, Endpoint},
+    waivers,
+};
 use serde::Serialize;
 use std::io::{self, Write};
 
@@ -47,8 +51,23 @@ fn trim<T: Serialize>(rows: &mut Vec<T>, excess: &mut usize, truncated: &mut boo
     }
 }
 
-/// Preserve all counts. First collapse repeated unit locations in conflict cells;
+/// Keep one unit location per pin of a conflict. Returns whether that left any out.
+fn collapse(finding: &mut pin_conflict::Finding) -> bool {
+    let mut shortened = false;
+    for member in &mut finding.members {
+        if let Endpoint::Pin { appearances, .. } = &mut member.endpoint
+            && appearances.len() > 1
+        {
+            appearances.truncate(1);
+            shortened = true;
+        }
+    }
+    shortened
+}
+
+/// Preserve all rule counts. First collapse repeated unit locations in conflict cells;
 /// if necessary shorten detail lists in reverse registry order, retaining prefixes.
+/// Waived findings are shortened last: they have no count of their own, only a flag.
 pub(super) fn fit(report: &mut Report, limit: usize) {
     let budget = limit.saturating_sub(b"{\"result\":}".len());
     if bytes(&current(report)) <= budget {
@@ -57,16 +76,16 @@ pub(super) fn fit(report: &mut Report, limit: usize) {
     for run in &mut report.rules {
         if let RuleResult::PinConflictCheck(conflicts) = &mut run.result {
             for finding in &mut conflicts.findings {
-                for member in &mut finding.members {
-                    if let Endpoint::Pin { appearances, .. } = &mut member.endpoint
-                        && appearances.len() > 1
-                    {
-                        appearances.truncate(1);
-                        conflicts.truncated = true;
-                        run.truncated = true;
-                    }
+                if collapse(finding) {
+                    conflicts.truncated = true;
+                    run.truncated = true;
                 }
             }
+        }
+    }
+    for waived in &mut report.waived {
+        if let waivers::Finding::PinConflict(finding) = &mut waived.finding {
+            report.waived_truncated |= collapse(finding);
         }
     }
     let mut excess = bytes(&current(report)).saturating_sub(budget);
@@ -86,7 +105,18 @@ pub(super) fn fit(report: &mut Report, limit: usize) {
             RuleResult::UndrivenInputCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::MultiplyDrivenCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::PinConflictCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
+            RuleResult::VoltageRating(r) => {
+                trim(&mut r.not_checked, &mut excess, &mut r.truncated);
+                trim(&mut r.findings, &mut excess, &mut r.truncated);
+            }
         }
         run.truncated = run.result.truncated();
+    }
+    if excess > 0 && !report.waived.is_empty() {
+        // The flag is only written once it is set, so it takes room itself.
+        if !report.waived_truncated {
+            excess = excess.saturating_add(br#","waived_truncated":true"#.len());
+        }
+        trim(&mut report.waived, &mut excess, &mut report.waived_truncated);
     }
 }
