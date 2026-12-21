@@ -1219,13 +1219,7 @@ impl BoardView<'_> {
         let board = &self.project().board;
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
-        // Copper layers in physical stack order, top first.
-        let order: Vec<uuid::Uuid> = setup
-            .stackup()
-            .strata
-            .iter()
-            .filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
-            .collect();
+        let order = copper_order(setup);
         // Copper export visits only the setup's copper layers. Edits and open keep arcs on them;
         // should a snapshot still hold an arc elsewhere, refuse rather than silently drop it.
         if has_copper {
@@ -1804,6 +1798,11 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, [firs
     }
     text.push_str("M30\n");
     text
+}
+
+/// The copper layers of `setup` in physical stack order, top first.
+fn copper_order(setup: &super::setup::BoardSetup) -> Vec<Uuid> {
+    setup.stackup().strata.iter().filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None }).collect()
 }
 
 /// Pack the outputs and their `manifest.json` with fixed timestamps and Unix file metadata.
