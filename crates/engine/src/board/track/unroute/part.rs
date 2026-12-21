@@ -655,6 +655,8 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
                 trunk.and_then(|trunk| junction_site(trunk, arm)).or_else(|| center.filter(|p| *p == arm.start || *p == arm.end))
             } else if let Some(arm) = via(hit) {
                 (center == Some(arm.at) || trunk.is_some_and(|t| on_centerline(t, arm.at))).then_some(arm.at)
+            } else if let Some(arm) = lands.get(hit) {
+                (center == Some(arm.center) || trunk.is_some_and(|t| on_centerline(t, arm.center))).then_some(arm.center)
             } else {
                 None
             };
