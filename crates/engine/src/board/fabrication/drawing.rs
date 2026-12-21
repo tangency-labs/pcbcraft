@@ -168,7 +168,8 @@ struct Tool {
     /// `PTH T1`, `PTH L1-L2 T1` or `NPTH T1`, as the drill files name and number their tools.
     name: String,
     size: String,
-    /// `Plated`, `Non-plated`, or for a blind or buried via file `Blind L1–L2` or `Buried L2–L3`.
+    /// `Plated`, `Non-plated`, or `Blind` or `Buried` for a blind or buried via file, whose
+    /// layers the name gives.
     kind: String,
     diameter_nm: i64,
     /// The cap centres of each opening; equal centres are a round hole.
@@ -191,7 +192,7 @@ impl Tool {
                 let (file, kind) = match (row.plating, row.layers) {
                     (DrillPlating::Plated, None) => ("PTH".to_owned(), "Plated".to_owned()),
                     (DrillPlating::Plated, Some(layers @ [first, last])) => {
-                        (format!("PTH L{first}-L{last}"), format!("{} L{first}–L{last}", super::depth(layers, copper)))
+                        (format!("PTH L{first}-L{last}"), super::depth(layers, copper).to_owned())
                     }
                     (DrillPlating::NonPlated, _) => ("NPTH".to_owned(), "Non-plated".to_owned()),
                 };

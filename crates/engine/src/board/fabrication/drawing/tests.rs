@@ -285,7 +285,7 @@ fn blind_and_buried_vias_have_rows_of_their_own() {
     let through = line(&drawing.bytes, "PTH T1");
     assert_eq!(through[2..], ["Plated", "1", "0"], "{through:?}");
     // The tool column wraps a layer-pair tool's name before its number, `T1`.
-    for (name, kind) in [("PTH L1-L2", "Blind L1–L2"), ("PTH L2-L3", "Buried L2–L3")] {
+    for (name, kind) in [("PTH L1-L2", "Blind"), ("PTH L2-L3", "Buried")] {
         let row = line(&drawing.bytes, name);
         assert_eq!(row, [name.to_owned(), size(&through), kind.to_owned(), "1".to_owned(), "0".to_owned()]);
     }
