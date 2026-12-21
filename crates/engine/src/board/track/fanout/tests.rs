@@ -952,8 +952,8 @@ fn a_blind_hole_counts_only_on_the_layers_it_passes() {
 fn escape_pads_works_on_a_board_with_a_blind_via() {
     let (mut s, footprints) = decoupling_board();
     span_via(&mut s, Point { x_nm: -6 * MM, y_nm: 6 * MM }, [0, 1], 500_000, 200_000);
-    let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
-    let reply = run(&mut s, ESCAPE_PADS, json!({"board":board(&s),"pads":pads,"direction":"right","dry_run":true}));
+    let (b, pads) = (board(&s), json!([{"footprint":footprints[0],"pad":"2"}]));
+    let reply = run(&mut s, ESCAPE_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
     assert_eq!(reply["escape"]["refused"], json!([]), "{reply}");
     assert_eq!(reply["escape"]["escaped"].as_array().unwrap().len(), 1, "{reply}");
 }
