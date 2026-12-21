@@ -163,6 +163,71 @@ fn where_used_keeps_scrolled_rows_across_expand_and_collapse() {
     }
 }
 
+/// Starting expanded, dragging shorter than compact height, scrolling to the last page,
+/// then collapsing and expanding again keeps the top visible row at the same offset.
+#[test]
+fn where_used_keeps_last_page_after_dragging_expanded_below_compact() {
+    use pcbcraft_storage::where_used::{Input, Outcome, Report};
+    let mut h = fixture(1800.);
+    for _ in 0..24 {
+        place(h.state_mut());
+    }
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"scope":"project","type":1,"item":"resistor"})).unwrap();
+    h.run();
+    click(&mut h, "Where used");
+    let inputs = (0..24)
+        .map(|i| Input {
+            path: format!("/saved/{i}.pc"),
+            outcome: Outcome::Searched {
+                project: i.to_string(),
+                name: format!("Controller {i}"),
+                instance_count: 0,
+                boards: vec![],
+                instances: vec![],
+            },
+        })
+        .collect();
+    let item = Key { kind: Kind::Part, library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.uses_filter = "r".into();
+    state.saved_where_used =
+        saved_uses::SavedUses::from_report(Report { item, all_revisions: false, incomplete: false, cancelled: false, instance_count: 0, inputs });
+    h.run();
+    click(&mut h, "Expand");
+    let top = h.get_by_label("Clear filter").rect().bottom();
+    let divider = h.get_by_label("Resize Where Used height").rect();
+    let target = egui::pos2(divider.center().x, top + 100.);
+    h.drag_at(divider.center());
+    h.run();
+    h.hover_at(target);
+    h.run();
+    h.drop_at(target);
+    h.run();
+    let dragged_height = h.state().views.active.library.as_ref().unwrap().uses_height.unwrap();
+    assert!(dragged_height < 160., "dragged_height={dragged_height}");
+    let last = "Controller 23 · 0 instances";
+    h.get_by_label(last).scroll_to_me();
+    h.run();
+    let offset = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_label(label).rect().top() - h.get_by_label("Clear filter").rect().bottom();
+    let top_row = (0..24)
+        .map(|i| format!("Controller {i} · 0 instances"))
+        .find(|label| h.query_by_label(label).is_some() && offset(&h, label) >= 0.)
+        .unwrap();
+    assert_ne!(top_row, "Controller 0 · 0 instances");
+    let before_top = offset(&h, &top_row);
+    let before_last = offset(&h, last);
+    assert!((0.0..160.).contains(&before_last), "before_last={before_last}");
+    for action in ["Collapse", "Expand"] {
+        click(&mut h, action);
+        h.run();
+        assert!((offset(&h, &top_row) - before_top).abs() < 2., "{action}: {top_row} before={before_top} after={}", offset(&h, &top_row));
+        assert!((offset(&h, last) - before_last).abs() < 2., "{action}: {last} before={before_last} after={}", offset(&h, last));
+    }
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().uses_height, Some(dragged_height));
+}
+
 /// A source selection does not require inventing a live project to reach saved searches.
 #[test]
 fn saved_where_used_is_available_without_an_open_project() {

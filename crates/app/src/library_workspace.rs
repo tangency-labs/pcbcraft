@@ -1824,10 +1824,14 @@ impl PcbApp {
                     self.where_used_preview(ui, state, &item.key);
                     #[cfg(not(target_arch = "wasm32"))]
                     saved_uses::show(ui, state, &item.key, &mut self.files.recent);
-                    // Expanding near the end must not clamp the first visible row to an earlier one.
-                    if state.uses_expanded && viewport.min.y > 0. {
-                        let last_page = (ui.min_size().y - (height * 0.42).min(limit)).max(0.);
-                        ui.set_min_height(limit + viewport.min.y.min(last_page));
+                    // Preserve the top visible row across Expand, Collapse and divider resizes,
+                    // even when the target viewport is taller than the remaining trailing rows.
+                    if viewport.min.y > 0. {
+                        let last_page = (ui.min_size().y - 48.).max(0.);
+                        let keep = viewport.min.y.min(last_page);
+                        if keep > 0. && limit + keep > ui.min_size().y {
+                            ui.set_min_height(limit + keep);
+                        }
                     }
                 },
             );
@@ -1837,6 +1841,7 @@ impl PcbApp {
                 if drag.dragged() {
                     state.uses_height = Some((limit + drag.drag_delta().y).clamp(48., available));
                 }
+                drag.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Resize Where Used height"));
                 drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
             }
         }
