@@ -503,7 +503,7 @@ impl RoutedImpedanceReport {
 
     /// Consume the report into its protocol envelope and any newly prepared [`BoardGeometry`] so
     /// the session can populate its snapshot cache for subsequent pages or reads.
-    pub fn into_parts(self, source: &Source) -> (Value, Option<Arc<BoardGeometry>>) {
+    fn into_parts(self, source: &Source) -> (Value, Option<Arc<BoardGeometry>>) {
         (
             json!({
                 "revision": source.revision(),
