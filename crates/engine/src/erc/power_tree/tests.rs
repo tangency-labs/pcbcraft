@@ -1294,3 +1294,136 @@ fn bare_stacked_power_contact_stays_disconnected_until_wired_or_named() {
     assert_eq!(named_terms, vec!["2", "4"]);
     assert!(!named.unresolved.iter().any(|item| item.kind == UnresolvedKind::DisconnectedPowerTerminal));
 }
+
+#[test]
+fn stale_voltage_reference_does_not_suppress_rail_and_reports_review_reason() {
+    // 1. Signal B references wired return A (0 V DC vs earth + unrated PowerIn load).
+    //    Splitting B retaining its UUID flags B's voltage with net_split; A must remain
+    //    a rail with its load intact and B must report RuleVoltageNeedsReview.
+    let mut h = Harness::new();
+    h.register_part(
+        "unrated-load",
+        "Unrated Load",
+        &[
+            PinSpec { number: "1", name: "VDD", electrical_type: ElectricalType::PowerIn, supply_range: None, alternates: vec![] },
+            PinSpec { number: "2", name: "SIG", electrical_type: ElectricalType::Passive, supply_range: None, alternates: vec![] },
+        ],
+    );
+    h.register_part(
+        "passive-node",
+        "Passive Node",
+        &[PinSpec { number: "1", name: "P", electrical_type: ElectricalType::Passive, supply_range: None, alternates: vec![] }],
+    );
+
+    let u1 = h.place_part("unrated-load", "U1", "LOAD");
+    let ra = h.place_part("passive-node", "R1", "10k");
+    let rb1 = h.place_part("passive-node", "R2", "10k");
+    let rb2 = h.place_part("passive-node", "R3", "10k");
+    let rb3 = h.place_part("passive-node", "R4", "10k");
+
+    h.connect(&u1, "1", &ra, "1");
+    h.connect(&rb1, "1", &rb2, "1");
+    h.connect(&rb2, "1", &rb3, "1");
+
+    let a_id = h.promote_pin(&u1, "1");
+    let b_id = h.promote_pin(&rb1, "1");
+    h.set_net_voltage_vs_earth(a_id, "0");
+    h.set_net_voltage_vs_net(b_id, "5", a_id);
+
+    // While both declarations are current, A is suppressed as a reference-only return net.
+    let before = h.session.project().unwrap().power_tree(h.session.revision()).unwrap();
+    assert_eq!(before.summary.rails, 0);
+    assert_eq!(before.summary.loads, 0);
+    assert_eq!(before.summary.reference_nets, 1);
+    assert_eq!(before.reference_nets[0].reason, ReferenceReason::Both);
+    assert!(before.unresolved.iter().any(|item| item.kind == UnresolvedKind::MissingPowerRole));
+    assert!(!before.unresolved.iter().any(|item| item.kind == UnresolvedKind::RuleVoltageNeedsReview));
+
+    // Split B by moving rb3 away with disconnect:true; {rb1, rb2} retains b_id and flags net_split.
+    let sheet = h.session.project().unwrap().sheet_target();
+    let rev = h.session.revision();
+    h.session
+        .apply(
+            crate::MOVE_SYMBOL,
+            &json!({
+                "sheet": sheet.id(),
+                "symbol": rb3,
+                "x_nm": 152_400_000,
+                "y_nm": 50_800_000,
+                "disconnect": true,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    let after = h.session.project().unwrap().power_tree(h.session.revision()).unwrap();
+    assert_eq!(after.summary.rails, 1, "stale reference from B must not suppress rail A");
+    assert_eq!(after.summary.loads, 1, "unrated PowerIn load on A must be retained");
+    assert_eq!(after.loads[0].reference, "U1");
+    assert_eq!(after.summary.reference_nets, 1, "stale reference display is preserved");
+    assert_eq!(after.reference_nets[0].net_id, Some(a_id));
+    assert_eq!(after.reference_nets[0].referenced_by, vec![format!("net-{b_id}")]);
+
+    let review_items: Vec<_> = after.unresolved.iter().filter(|item| item.kind == UnresolvedKind::RuleVoltageNeedsReview).collect();
+    assert_eq!(review_items.len(), 1);
+    assert_eq!(review_items[0].rail.as_deref(), Some(format!("net-{b_id}").as_str()));
+    assert_eq!(review_items[0].reasons, vec!["net_split".to_owned()]);
+    assert!(after.unresolved.iter().any(|item| item.kind == UnresolvedKind::MissingPowerRole));
+
+    // 2. Stale 0 V DC vs earth on A itself must also not suppress A even when B currently references A.
+    let mut h2 = Harness::new();
+    h2.register_part(
+        "unrated-load",
+        "Unrated Load",
+        &[PinSpec { number: "1", name: "VDD", electrical_type: ElectricalType::PowerIn, supply_range: None, alternates: vec![] }],
+    );
+    h2.register_part(
+        "passive-node",
+        "Passive Node",
+        &[PinSpec { number: "1", name: "P", electrical_type: ElectricalType::Passive, supply_range: None, alternates: vec![] }],
+    );
+
+    let u2 = h2.place_part("unrated-load", "U2", "LOAD");
+    let ra1 = h2.place_part("passive-node", "R10", "10k");
+    let ra2 = h2.place_part("passive-node", "R11", "10k");
+    let rb = h2.place_part("passive-node", "R12", "10k");
+    let rb_end = h2.place_part("passive-node", "R13", "10k");
+
+    h2.connect(&u2, "1", &ra1, "1");
+    h2.connect(&ra1, "1", &ra2, "1");
+    h2.connect(&rb, "1", &rb_end, "1");
+
+    let a2_id = h2.promote_pin(&u2, "1");
+    let b2_id = h2.promote_pin(&rb, "1");
+    h2.set_net_voltage_vs_earth(a2_id, "0");
+
+    // Split A retaining a2_id on {u2, ra1}, then save a current reference from B to A.
+    let sheet2 = h2.session.project().unwrap().sheet_target();
+    let rev2 = h2.session.revision();
+    h2.session
+        .apply(
+            crate::MOVE_SYMBOL,
+            &json!({
+                "sheet": sheet2.id(),
+                "symbol": ra2,
+                "x_nm": 152_400_000,
+                "y_nm": 50_800_000,
+                "disconnect": true,
+                "expected_revision": rev2
+            }),
+        )
+        .unwrap();
+    h2.set_net_voltage_vs_net(b2_id, "5", a2_id);
+
+    let stale_zero = h2.session.project().unwrap().power_tree(h2.session.revision()).unwrap();
+    assert_eq!(stale_zero.summary.rails, 1, "stale 0 V earth rule on A must not suppress rail A");
+    assert_eq!(stale_zero.summary.loads, 1);
+    assert_eq!(stale_zero.loads[0].reference, "U2");
+    let rail_voltage = stale_zero.rails[0].voltage.as_ref().expect("stale voltage preserved for display");
+    assert_eq!(rail_voltage.review, "needs_review");
+    assert_eq!(rail_voltage.reasons, vec!["net_split".to_owned()]);
+    let a2_reviews: Vec<_> = stale_zero.unresolved.iter().filter(|item| item.kind == UnresolvedKind::RuleVoltageNeedsReview).collect();
+    assert_eq!(a2_reviews.len(), 1);
+    assert_eq!(a2_reviews[0].rail.as_deref(), Some(format!("net-{a2_id}").as_str()));
+    assert_eq!(a2_reviews[0].reasons, vec!["net_split".to_owned()]);
+}
