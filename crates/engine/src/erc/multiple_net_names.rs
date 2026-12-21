@@ -78,6 +78,11 @@ pub struct Finding {
     pub anchors: Vec<Anchor>,
     pub total_anchors: usize,
     pub anchors_truncated: bool,
+    /// Every power, global and local name on the net, sorted, including names that do not
+    /// conflict. The waiver fingerprint uses these, so a waiver goes stale when any name joins
+    /// or leaves the net. Hierarchical interface names are not included.
+    #[serde(skip)]
+    pub(crate) all_names: Vec<String>,
 }
 
 /// Snapshot-qualified multiple-net-names report with exact totals and bounded detail lists.
@@ -127,15 +132,20 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
     let net_ids = project.persistent_net_ids().unwrap_or_default();
     let mut findings: Vec<Finding> =
         by_net.into_iter().filter_map(|(net, placed)| conflict(graph, net, net_ids.get(net).copied().flatten(), placed)).collect();
-    findings.sort_by(|a, b| (&a.names, &a.key).cmp(&(&b.names, &b.key)));
+    findings.sort_by(report_order);
     findings.retain(|finding| {
-        let circuit = || waivers::counted(&finding.names, finding.power_names.clone());
+        let circuit = || waivers::counted(&finding.all_names, finding.power_names.clone());
         !screen.covers(&finding.key, None, circuit, || waivers::Finding::MultipleNetNames(finding.clone()))
     });
     let total_findings = findings.len();
     let total_errors = findings.iter().filter(|finding| finding.severity == "error").count();
     findings.truncate(MAX_FINDINGS);
     report(findings, total_findings, total_errors)
+}
+
+/// The report order: errors first, so the bounded detail list keeps them, then by names and key.
+fn report_order(a: &Finding, b: &Finding) -> std::cmp::Ordering {
+    (a.severity != "error", &a.names, &a.key).cmp(&(b.severity != "error", &b.names, &b.key))
 }
 
 /// Every power symbol, global label and local label on a candidate net, grouped by net. Hierarchical
@@ -165,6 +175,7 @@ fn anchors(project: &Project, graph: &Connectivity, candidates: &BTreeSet<usize>
 /// The finding for one net, or `None` when its names do not conflict. Different global names
 /// always conflict; names otherwise conflict only within one sheet-local group.
 fn conflict(graph: &Connectivity, net: usize, net_id: Option<uuid::Uuid>, mut placed: Vec<Placed>) -> Option<Finding> {
+    let all_names: Vec<String> = placed.iter().map(|item| item.anchor.name.clone()).collect::<BTreeSet<_>>().into_iter().collect();
     let globals: BTreeSet<&str> = placed.iter().filter(|item| item.anchor.kind.global()).map(|item| item.anchor.name.as_str()).collect();
     let mut involved = vec![false; placed.len()];
     if globals.len() > 1 {
@@ -222,6 +233,7 @@ fn conflict(graph: &Connectivity, net: usize, net_id: Option<uuid::Uuid>, mut pl
         anchors,
         total_anchors,
         anchors_truncated: total_anchors > MAX_ANCHORS_PER_FINDING,
+        all_names,
     })
 }
 

@@ -202,6 +202,58 @@ fn waiver_holds_until_another_name_joins_the_net() {
     assert_eq!(check(s.project().unwrap(), s.revision()).total_findings, 1, "the rule alone ignores waivers");
 }
 
+/// A waived conflict goes stale when a name that does not itself conflict joins the net through
+/// the hierarchy, although the listed conflicting names stay the same.
+#[test]
+fn waiver_goes_stale_when_a_non_conflicting_name_joins_the_net() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    let [_, outer] = resistor(&mut s, parent, 0, 0);
+    apply(&mut s, CREATE_CHILD, json!({"sheet": parent.id(), "name": "Child", "x_nm": 38_100_000, "y_nm": 0}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut s, ADD_LABEL, json!({"sheet": child.id(), "name": "SIG", "direction": "input", "x_nm": 0, "y_nm": 0}));
+    let port = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    wire(&mut s, parent, WireEndpoint::Terminal(outer), WireEndpoint::SheetPin(port));
+    let [inner, _] = resistor(&mut s, child, 25_400_000, 0);
+    wire(&mut s, child, WireEndpoint::Label(port), WireEndpoint::Terminal(inner));
+    label(&mut s, parent, "PARENT_A", "local", outer);
+    label(&mut s, parent, "PARENT_B", "local", outer);
+    let key = ran(&s).multiple_net_names().unwrap().findings[0].key.clone();
+    apply(&mut s, erc::waivers::WAIVE, json!({"finding": {"key": key}, "reason": "Renamed on purpose"}));
+    assert!(ran(&s).stale_waivers.is_empty());
+
+    label(&mut s, child, "CHILD_SIG", "local", inner);
+    let changed = ran(&s);
+    let report = changed.multiple_net_names().unwrap();
+    assert_eq!(report.total_findings, 1);
+    assert_eq!(report.findings[0].names, ["PARENT_A", "PARENT_B"], "the child name does not conflict");
+    assert_eq!(changed.stale_waivers.len(), 1);
+    assert_eq!(changed.stale_waivers[0].status, erc::waivers::Stale::Changed);
+}
+
+/// The report lists errors before warnings, so truncating its detail list keeps errors whose
+/// names sort late.
+#[test]
+fn errors_come_first_in_the_report_order() {
+    let finding = |severity: &'static str, name: &str| Finding {
+        key: format!("{RULE_ID}/{name}"),
+        rule: RULE_ID,
+        severity,
+        net_id: None,
+        net_name: name.to_owned(),
+        names: vec![name.to_owned()],
+        power_names: Vec::new(),
+        anchors: Vec::new(),
+        total_anchors: 0,
+        anchors_truncated: false,
+        all_names: vec![name.to_owned()],
+    };
+    let mut findings = [finding("warning", "A"), finding("error", "Z"), finding("warning", "B")];
+    findings.sort_by(report_order);
+    let order: Vec<_> = findings.iter().map(|finding| finding.names[0].as_str()).collect();
+    assert_eq!(order, ["Z", "A", "B"]);
+}
+
 /// The bundled example projects give their nets one name each.
 #[test]
 fn example_projects_have_no_findings() {

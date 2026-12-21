@@ -34,7 +34,7 @@ for example, keeps its voltage rating waiver.
 | Net with inputs but no driver, or with conflicting drivers | The names of the net, and every pin on it with its electrical type |
 | Pin types or interfaces that conflict | The names of the net, and every pin and interface on it with its electrical type. A conflict with an interface covers its sheet only |
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
-| Net with more than one name | The names, and which of them come from power symbols |
+| Net with more than one name | Every power, global and local name on the net, and which conflicting names come from power symbols |
 
 Moving or renumbering parts does not change a circuit. Waivers also work for findings that the
 report counts but does not list.
