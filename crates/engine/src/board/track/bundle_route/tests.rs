@@ -414,6 +414,32 @@ fn tracks_run_past_close_pads_before_they_turn() {
     }
 }
 
+/// Stubs from staggered pads run closer side by side than the points the plan started from: the
+/// whole tracks are checked again once the stubs are back. Pads in line keep their spacing.
+#[test]
+fn stubs_from_staggered_pads_are_checked_against_each_other() {
+    let stub = 2 * MM;
+    for (stagger, close) in [(MM, true), (0, false)] {
+        // Pads 0.3 mm apart across, or 0.6 mm in line; tracks 0.2 mm wide at 0.2 mm clearance.
+        let across = if close { 300_000 } else { 600_000 };
+        let members = [p(0, 0), p(stagger, across)].map(|start| Member { start, end: None, width_nm: 200_000 });
+        // The plan starts past the pads and turns the tracks apart at once.
+        let mut tracks: Vec<Planned> = members
+            .iter()
+            .enumerate()
+            .map(|(lane, member)| {
+                let from = p(member.start.x_nm + stub, member.start.y_nm);
+                let away = if lane == 0 { -MM } else { MM };
+                Planned { lane, fan_in: vec![from], run: vec![from, p(from.x_nm, from.y_nm + away)], fan_out: Vec::new() }
+            })
+            .collect();
+        assert_eq!(super::conflict(&members, &tracks, false, |_, _| 200_000), None, "the plan's own tracks clear each other");
+        let result = super::restore_stubs(&members, &mut tracks, [stub, 0], |_, _| 200_000);
+        assert_eq!(result.is_err(), close, "{result:?}");
+        assert_eq!(tracks[1].fan_in[0], members[1].start);
+    }
+}
+
 /// On a 45° line rounding can give two tracks more than the asked gap. A gap below the clearance
 /// is refused all the same, and a bundle without members is refused instead of planned.
 #[test]

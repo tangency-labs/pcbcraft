@@ -265,6 +265,25 @@ fn past_pads(members: &[Member], centerline: &[Point], stubs: Stubs) -> Vec<Memb
         .collect()
 }
 
+/// Start and end `tracks`, planned from [`past_pads`], at the pads of `members` again, and check
+/// the whole tracks against each other with the clearance `between` gives. The plan checked the
+/// tracks from where the stubs end; staggered pads can bring two stubs closer side by side than
+/// those ends. Without stubs the tracks are left as planned and not checked again.
+fn restore_stubs(members: &[Member], tracks: &mut [Planned], stubs: Stubs, between: impl Fn(usize, usize) -> i64) -> Result<(), Refusal> {
+    if stubs == [0, 0] {
+        return Ok(());
+    }
+    for (track, member) in tracks.iter_mut().zip(members) {
+        if stubs[0] > 0 {
+            track.fan_in.insert(0, member.start);
+        }
+        if stubs[1] > 0 {
+            track.fan_out.extend(member.end);
+        }
+    }
+    conflict(members, tracks, false, between).map_or(Ok(()), Err)
+}
+
 /// The stubs that take every track past the longest pad it starts or ends on.
 fn pad_reach(lanes: &[Lane], centerline: &[Point]) -> Stubs {
     let last = centerline.len() - 1;
@@ -770,21 +789,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let checked = |stubs: Stubs, shift, round_fans| {
         let mut tracks = plan_course(&past_pads(&members, &centerline, stubs), &centerline, &course.numbers, (&spacing, widen_nm), between, shift)
             .map_err(|refusal| explain(refusal, &spacing, &lanes))?;
-        for (track, member) in tracks.iter_mut().zip(&members) {
-            if stubs[0] > 0 {
-                track.fan_in.insert(0, member.start);
-            }
-            if stubs[1] > 0 {
-                track.fan_out.extend(member.end);
-            }
-        }
-        // The plan checked the tracks from where the stubs end. Staggered pads can bring two
-        // stubs closer side by side than their ends, so check the whole tracks again.
-        if stubs != [0, 0]
-            && let Some(refusal) = conflict(&members, &tracks, false, between)
-        {
-            return Err(explain(refusal, &spacing, &lanes));
-        }
+        restore_stubs(&members, &mut tracks, stubs, between).map_err(|refusal| explain(refusal, &spacing, &lanes))?;
         let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
         let rounded = match corner_radius_nm {
             Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, &spacing, round_fans), between)?,
