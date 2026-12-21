@@ -928,8 +928,8 @@ triangles by side, placements skipped at the viewer's triangle cap, ray-traced a
 substrate triangle counts, drills, section segments and cut bodies, and the number
 of stored tessellations.
 
-Tessellated models go to a temporary directory, never the user's cache, but opening a
-preview cache still prunes the user's `step-meshes` directory as the desktop does.
+Tessellated models go to a temporary directory, and neither `render3d` nor
+`render3d_probe` opens or prunes the user's `step-meshes` cache.
 
 The `render3d` report stops before GPU upload. It does not measure orbit frame rate,
 intermediate progressive frames, ray-trace convergence or process memory.

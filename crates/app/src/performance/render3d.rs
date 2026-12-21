@@ -86,6 +86,11 @@ pub(super) fn parts(recipe: &str) -> Option<usize> {
 /// draws without any installed library.
 pub(super) fn generate_populated(recipe: &str, generator_revision: &str) -> Result<Artifact> {
     let count = parts(recipe).ok_or_else(|| format!("{recipe} is not a populated 3D recipe"))?;
+    build_populated(recipe, count, &MODELS, generator_revision)
+}
+
+/// Assemble a populated fixture using `fixture_models`, embed them, and remove the temporary library.
+fn build_populated(recipe: &str, count: usize, fixture_models: &'static [Model], generator_revision: &str) -> Result<Artifact> {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true,"name":recipe})).map_err(|e| e.to_string())?;
     fixture::apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers": COPPER_LAYERS}))?;
@@ -95,12 +100,12 @@ pub(super) fn generate_populated(recipe: &str, generator_revision: &str) -> Resu
     fixture::apply(&mut session, SET_BOARD_SETUP, json!({"setup": setup}))?;
     let board = session.project().and_then(|project| project.board_target()).ok_or("missing board")?;
     draw_board(&mut session, board)?;
-    let definition_digest = install_library(&mut session)?;
+    let definition_digest = install_library(&mut session, fixture_models)?;
     for index in 0..count {
         let (column, row) = (index % COLUMNS, index / COLUMNS);
         // Keep the curved solids in the first 16 placements. Repeating hundreds of
         // tessellated cylinders can exhaust the viewer's million-triangle budget.
-        let package = if index < SMALL_PARTS { MODELS[index % MODELS.len()].package } else { MODELS[0].package };
+        let package = if index < SMALL_PARTS { fixture_models[index % fixture_models.len()].package } else { fixture_models[0].package };
         fixture::apply(
             &mut session,
             "schematic.place_part",
@@ -121,8 +126,8 @@ pub(super) fn generate_populated(recipe: &str, generator_revision: &str) -> Resu
     let project = session.snapshot().ok_or("missing fixture")?;
     let models = project.placed_models();
     let placements: usize = models.iter().map(|model| model.placements.len()).sum();
-    if placements != count || models.len() != MODELS.len() || !models.iter().all(|model| model.is_embedded()) {
-        return Err(format!("expected {count} placements of {} embedded models, found {placements} of {}", MODELS.len(), models.len()));
+    if placements != count || models.len() != fixture_models.len() || !models.iter().all(|model| model.is_embedded()) {
+        return Err(format!("expected {count} placements of {} embedded models, found {placements} of {}", fixture_models.len(), models.len()));
     }
     let bytes = encode_packed(project)?;
     Ok(Artifact {
@@ -172,16 +177,16 @@ fn draw_board(session: &mut Session, board: BoardTarget) -> Result<()> {
     Ok(())
 }
 
-/// Install the example library with the resistor bound to both models, and return the digest
+/// Install the example library with the resistor bound to `models`, and return the digest
 /// that pins the bound part.
-fn install_library(session: &mut Session) -> Result<String> {
+fn install_library(session: &mut Session, models: &'static [Model]) -> Result<String> {
     let mut documents: sources::Documents = LIBRARY_DOCUMENTS.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect();
     let mut part: Value = serde_json::from_str(PART).map_err(|e| e.to_string())?;
     part["format"] = json!(BOUND_PART_FORMAT);
     let mut tall = part["packages"]["0603"].clone();
     tall["name"] = json!("0603-tall");
     part["packages"]["0603-tall"] = tall;
-    for model in &MODELS {
+    for model in models {
         let [x_nm, y_nm, z_nm] = model.offset_nm;
         part["packages"][model.package]["model"] = json!({"kind":"library","definition":{"library":LIBRARY,"id":model.id,"revision":1},
             "alignment":{"offset":{"x_nm":x_nm,"y_nm":y_nm,"z_nm":z_nm}}});
@@ -194,8 +199,8 @@ fn install_library(session: &mut Session) -> Result<String> {
         );
     }
     documents.insert("parts/resistor.json".into(), part.to_string());
-    let source = NativeSource::load(&documents)?.with_model_reader(|record| {
-        MODELS.iter().find(|model| model.id == record.id).map(|model| model.step.to_vec()).ok_or_else(|| format!("no fixture STEP for {}", record.id))
+    let source = NativeSource::load(&documents)?.with_model_reader(move |record| {
+        models.iter().find(|model| model.id == record.id).map(|model| model.step.to_vec()).ok_or_else(|| format!("no fixture STEP for {}", record.id))
     });
     session.install_library_source("native-parts", Arc::new(source)).map_err(|e| e.to_string())?;
     let reference = Reference { library: LIBRARY.into(), id: "resistor".into(), revision: 1 };
@@ -272,9 +277,10 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
     let mut workload = Workload::new(Arc::clone(&project), target)?;
     // Fill the tessellation directory once, as an earlier session would have.
     let (reference, _) = workload.first_frame(Tessellation::Cached)?;
+    let expected_keys: BTreeSet<_> = embedded.iter().map(|model| (model.record.geometry.sha256.as_str(), model.record.source_frame)).collect();
     let cached = workload.cached_tessellations();
-    if cached != embedded.len() {
-        return Err(format!("cached {cached} of {} STEP tessellations", embedded.len()));
+    if cached != expected_keys.len() {
+        return Err(format!("cached {cached} of {} STEP tessellations", expected_keys.len()));
     }
     let scene_sha256 = reference.scene_sha256();
     let expected = reference.bodies().ok_or("the scene built no component bodies")?;
@@ -473,6 +479,19 @@ mod tests {
         for key in ["scene_upload_bytes", "body_triangles_above_board", "body_triangles_below_board", "trace_triangles", "section_segments"] {
             assert!(observed[key].as_u64().unwrap() > 0, "{key}");
         }
+    }
+
+    /// Distinct embedded model records that share STEP bytes and source frame produce one disk cache entry.
+    #[test]
+    fn shared_step_geometry_requires_one_cached_tessellation_per_key() {
+        const SHARED: [Model; 2] = [
+            Model { package: "0603", id: "box-a", name: "Box A", step: BOX, offset_nm: [-10_000_000, -12_500_000, 0] },
+            Model { package: "0603-tall", id: "box-b", name: "Box B", step: BOX, offset_nm: [-10_000_000, -12_500_000, 0] },
+        ];
+        let artifact = serde_json::to_string(&build_populated("shared-step-test", 4, &SHARED, "test").unwrap()).unwrap();
+        let report = run(&artifact, environment(), 1).unwrap();
+        assert_eq!(report["geometry"]["embedded_models"], 2);
+        assert_eq!(report["geometry"]["observed"]["cached_tessellations"], 1);
     }
 
     #[test]
