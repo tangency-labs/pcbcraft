@@ -231,6 +231,16 @@ impl PreparedAdoption {
     pub fn report(&self) -> &Value {
         &self.report
     }
+
+    /// Derive the `model_not_embedded` warnings this edit would emit on publication.
+    pub fn model_notices(&self) -> Vec<Value> {
+        match &self.update {
+            Update::Edit(project, refused) => {
+                crate::part_instances::model_storage::notices(self.job.project.as_deref(), Some(project.as_ref()), refused)
+            }
+            Update::Discover | Update::Review(_) => Vec::new(),
+        }
+    }
 }
 
 impl AdoptionJob {

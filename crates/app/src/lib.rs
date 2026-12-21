@@ -622,7 +622,7 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
     #[cfg(not(target_arch = "wasm32"))]
-    remote_adoption: Option<live_control::RemoteAdoption>,
+    remote_adoption: live_control::RemoteAdoption,
     #[cfg(not(target_arch = "wasm32"))]
     remote_netlist_comparison: live_control::RemoteNetlistComparison,
     #[cfg(not(target_arch = "wasm32"))]
