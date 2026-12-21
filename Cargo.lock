@@ -4005,6 +4005,7 @@ dependencies = [
  "pcbcraft-units",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]

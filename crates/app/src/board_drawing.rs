@@ -217,6 +217,8 @@ impl<'a> ZoneUse<'a> {
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) zone: bool,
+    /// Temporary Browser outline, separate from editable selection.
+    pub(super) browser_hover: Option<uuid::Uuid>,
     pub(super) zone_choices: Option<(pcbcraft_engine::board::view::BoardTarget, u64, Vec<crate::board_net_choice::NetChoice>)>,
     pub(super) zone_target: Option<pcbcraft_engine::nets::ClassTarget>,
     /// A chosen net owns its revision before the first point, and between repeated creations.
