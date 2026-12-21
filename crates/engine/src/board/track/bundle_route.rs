@@ -778,6 +778,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 track.fan_out.extend(member.end);
             }
         }
+        // The plan checked the tracks from where the stubs end. Staggered pads can bring two
+        // stubs closer side by side than their ends, so check the whole tracks again.
+        if stubs != [0, 0]
+            && let Some(refusal) = conflict(&members, &tracks, false, between)
+        {
+            return Err(explain(refusal, &spacing, &lanes));
+        }
         let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
         let rounded = match corner_radius_nm {
             Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, &spacing, round_fans), between)?,
