@@ -763,7 +763,8 @@ fn newer_document_formats_are_refused_as_newer() {
     let (mut actual, mut expected, mut kinds) = (Vec::new(), Vec::new(), BTreeSet::new());
     for path in saved.keys() {
         let current = newest(path);
-        let found = format!("{}/101", current.split_once('/').unwrap().0);
+        let (family, version) = current.split_once('/').unwrap();
+        let found = format!("{family}/{}", version.parse::<u32>().unwrap() + 1);
         let mut raised = saved.clone();
         edit(&mut raised, path, |value| value["format"] = json!(found));
         actual.push(decode_documents(&raised).unwrap_err());
@@ -785,10 +786,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/101");
+        value["format"] = json!("pcbcraft-board/102");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/101", super::documents::TIED_PLANE_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/102", super::documents::TIED_PLANE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();

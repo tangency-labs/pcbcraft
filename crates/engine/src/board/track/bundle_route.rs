@@ -532,8 +532,8 @@ fn explain(refusal: Refusal, spacing: &Spacing, lanes: &[Lane]) -> CommandError 
             if spacing.gaps.keeps_starts() { "leave out keep_start_spacing" } else { "use a smaller gap or width" }
         ),
         Refusal::Behind { member, end } => format!(
-            "{}[{member}]: {} lies behind that end of the centerline, so its track would turn back; start or end the centerline farther from it",
-            if end { "ends" } else { "starts" },
+            "the {} of {} lies behind that end of the centerline, so its track would turn back; start or end the centerline farther from it",
+            if end { "end" } else { "start" },
             name(member)
         ),
         Refusal::RunGap { members: [first, second], gap_nm, at, laid_nm } => format!(
@@ -561,7 +561,7 @@ fn explain(refusal: Refusal, spacing: &Spacing, lanes: &[Lane]) -> CommandError 
         Refusal::Close { members: [first, second], gap_nm, at, clearance_nm } => {
             let how = if gap_nm <= 0. { "touch".to_owned() } else { format!("come {gap_nm:.0} nm apart") };
             format!(
-                "the tracks of {} and {} would {how} near ({}, {}), inside the {clearance_nm} nm clearance between them; start the centerline farther from the pads, or across them",
+                "the tracks of {} and {} would {how} near ({}, {}), inside the {clearance_nm} nm clearance between them; start or end the centerline farther from the pads, or across them",
                 name(first),
                 name(second),
                 at.x_nm,
@@ -744,7 +744,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             for contour in contours(rounded)? {
                 let probe = query.probe_membership(&contour, &[layer], &[lane.start.membership], None)?;
                 let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
-                if let Some(decision) = probe.decisions.iter().find(|decision| decision.conflicting_nets || decision.clearance_violation) {
+                if let Some(decision) = super::tune::blocking(&query, &probe.decisions, &[lane.start.membership]) {
                     return Err(CommandError::InvalidParams(format!(
                         "the track of {} would {}, inside the {} nm clearance; route the centerline around it",
                         lane.start.label,
