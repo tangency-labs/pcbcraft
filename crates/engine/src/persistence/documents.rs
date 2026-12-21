@@ -7714,7 +7714,7 @@ mod tests {
         let flat = Arc::new(flat);
         assert_eq!(flat.board_document_path().as_deref(), Some("board.json"));
         let flat_docs = encode_documents(flat.clone()).unwrap();
-        let adopted_instances_path = project_instances_path(&flat_docs[ENTRY_POINT]).unwrap().unwrap();
+        let adopted_instances_path = super::project_instances_path(&flat_docs[ENTRY_POINT]).unwrap().unwrap();
         let adopted_board_path = project_board_path(&flat_docs[ENTRY_POINT]).unwrap().unwrap();
         assert_ne!(adopted_board_path, "board.json");
         assert_ne!(adopted_instances_path, "instances.json");
@@ -7798,7 +7798,7 @@ mod tests {
             stripped.net_registry = Arc::default();
             let full_docs = encode_documents(Arc::new(full.clone())).unwrap();
             let stripped_docs = encode_documents(Arc::new(stripped.clone())).unwrap();
-            let home = project_instances_path(&full_docs[ENTRY_POINT]).unwrap().unwrap_or_else(|| ENTRY_POINT.to_owned());
+            let home = super::project_instances_path(&full_docs[ENTRY_POINT]).unwrap().unwrap_or_else(|| ENTRY_POINT.to_owned());
             let expected = full_docs[&home].len() - stripped_docs[&home].len();
             let counted = omitted_instances_bytes(full, &stripped).unwrap();
             assert_eq!(counted, expected, "instances home {home}");
