@@ -76,6 +76,14 @@ Other implicit checks have no numeric pair:
 Pass an eligible finding back unchanged to [waive a finding](waivers.md). The
 waiver input schema is not the output schema: incomplete checks are not eligible,
 and the rule metadata is neither part of `measure` nor stored in a waiver.
-`total` and `counts` exclude waived findings. Follow `next` as `after` with the
-same rules and `fingerprint` for subsequent pages of up to 1,000 violations;
-restart if `stale` is true. Waived findings are repeated separately on each page.
+
+## Paging through a report
+
+`total` and `counts` exclude waived findings. Each page lists up to 1,000
+violations and repeats waived findings separately. To continue, pass `next` as
+`after` with the same rules and `fingerprint`.
+
+Restart from page one if `stale` is true or if you reconnect to a different
+build. An older build can return the same `fingerprint` and `stale: false` but
+omit `rule_id` and `rule_source`. Validate each page, including the first,
+against the output schema you expect before adding it to the report.
