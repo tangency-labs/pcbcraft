@@ -1297,7 +1297,9 @@ fn global_band_order_prefers_narrower_band_on_second_mover() {
     set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 25), limit([None, None], "same", 700, 50)]);
     assert_eq!(parallel_findings(&s).len(), 1);
 
-    let out = propose(&mut s, json!({"nets": [net_target(&s, 0), net_target(&s, 1)], "dry_run": false}))
+    let net0 = net_target(&s, 0);
+    let net1 = net_target(&s, 1);
+    let out = propose(&mut s, json!({"nets": [net0, net1], "dry_run": false}))
         .expect("expected narrower band proposal on second mover");
     let proposal = &out["propose_parallel_run_fix"]["proposal"];
     assert_eq!(proposal["target_gap_nm"], json!(200_000), "must choose narrower 200 um band on net 1 before net 0's 700 um band: {proposal:#}");

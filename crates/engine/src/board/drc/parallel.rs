@@ -732,7 +732,7 @@ struct PairMembershipsBuilder {
 enum PairMembershipsPhase {
     Init,
     Intent {
-        entries: IntoIter<(Uuid, usize)>,
+        entries: std::collections::btree_map::IntoIter<Uuid, usize>,
     },
     Expand {
         pair_idx: usize,
