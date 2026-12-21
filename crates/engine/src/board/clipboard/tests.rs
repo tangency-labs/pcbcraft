@@ -62,6 +62,7 @@ fn paste_params(s: &Session, text: &str) -> Value {
 #[test]
 fn duplicated_footprints_and_circuit_are_one_atomic_edit() {
     let mut s = fixture();
+    crate::design_rules::tests::add_scoped_rules(&mut s);
     let before = s.snapshot().unwrap();
     let result = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
@@ -69,6 +70,7 @@ fn duplicated_footprints_and_circuit_are_one_atomic_edit() {
     let fragment = BoardFragment::from_text(text).unwrap();
     assert_eq!(fragment.counts(), (2, 0, 0, 0));
     assert_eq!(fragment.circuits()[0].fragment.counts(), (2, 1, 0));
+    assert!(!text.contains("design_rules"));
     let params = paste_params(&s, text);
     s.apply(PASTE, &params).unwrap();
     let p = s.project().unwrap();
@@ -546,6 +548,21 @@ fn component_reuse_refuses_removed_source_identities() {
     let before = s.snapshot().unwrap();
     assert!(s.apply(PASTE, &json!({"text":copied["clipboard"],"reuse_components":true,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).is_err());
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// The clipboard formats have no via span, so a clip that carries one is refused instead of pasted.
+#[test]
+fn a_clip_with_a_blind_via_is_refused() {
+    let mut s = fixture();
+    s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias()[0].id;
+    let items = BoardSelection { vias: [via].into_iter().collect(), ..Default::default() };
+    let result = s.execute(COPY, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    let mut envelope: Value = serde_json::from_str(result["clipboard"].as_str().unwrap()).unwrap();
+    assert!(BoardFragment::from_text(&envelope.to_string()).is_ok());
+    envelope["vias"][0]["span"] = json!({"start":Uuid::from_u128(1),"end":Uuid::from_u128(2)});
+    let error = BoardFragment::from_text(&envelope.to_string()).unwrap_err().to_string();
+    assert!(error.contains("blind and buried vias"), "{error}");
 }
 
 /// A physical clip rejects logical annotations outside its copied component scope.

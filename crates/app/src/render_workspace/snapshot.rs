@@ -5,8 +5,8 @@ use std::{io::Cursor, sync::Arc};
 
 use base64::Engine as _;
 use egui::Color32;
-pub use pcbcraft_board_solid::Thickness;
 use pcbcraft_board_solid::display_board;
+pub use pcbcraft_board_solid::{Thickness, measure, section};
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::board::{fill::Fill, view::BoardView};
 use solidcore_record::Vec3;
@@ -18,6 +18,52 @@ use super::{
     scene::{self, Detail, Selection},
     thumbnail::{CHORD_NM, MAX_RASTER_WORK, Raster, bounds},
 };
+
+/// Exact top-face drill centres, sorted in board/1 order for indexed measurements. They include
+/// blind vias from the top, whose holes the board solid leaves out.
+pub fn drill_centres(board: BoardView<'_>) -> Vec<[i64; 3]> {
+    let blind =
+        board.vias().iter().filter(|via| via.span.is_some() && board.via_on_face(via, false)).map(|via| pcbcraft_board_solid::board1_xy(via.at));
+    let mut points: Vec<_> =
+        pcbcraft_board_solid::round_drills(board).into_iter().map(|hole| hole.center.0).chain(blind).map(|[x, y]| [x, y, 0]).collect();
+    points.sort_unstable();
+    points
+}
+
+/// A display body's intersection and whether any of its vertices survive the cut.
+pub struct BodyCut {
+    pub segments_nm: Vec<[[f64; 3]; 2]>,
+    pub has_kept_vertices: bool,
+}
+
+/// Cut the board first, then each available placed model in the shared board/1 frame.
+/// Use an empty library catalog: headless inspection does not open external libraries.
+pub fn section_board(
+    project: &pcbcraft_engine::Project,
+    target: pcbcraft_engine::board::view::BoardTarget,
+    plane: section::Plane,
+) -> Result<(Thickness, Vec<BodyCut>, usize), String> {
+    use pcbcraft_engine::library::sources::Catalog;
+    use pcbcraft_geometry::substrate::BoardMesh;
+    let board = project.board_view(target).ok_or("Unknown board")?;
+    let (stock, thickness) = display_board(board, super::copper::CHORD_NM).map_err(|error| error.to_string())?;
+    let mut cuts = Vec::new();
+    let mut remaining = 32_768;
+    let mut cut = |mesh: &BoardMesh| -> Result<(), String> {
+        let segments_nm = section::segments(mesh, &plane);
+        if segments_nm.len() > remaining || cuts.len() >= 8192 {
+            return Err("Section exceeds 32768 segments or 8192 bodies; choose a simpler scene or cut".into());
+        }
+        remaining -= segments_nm.len();
+        let has_kept_vertices = mesh.positions_nm.iter().any(|p| plane.keeps(p.map(|v| v as f64)));
+        cuts.push(BodyCut { segments_nm, has_kept_vertices });
+        Ok(())
+    };
+    cut(&stock)?;
+    let bodies = super::components::Bodies::build(project, Some(&Catalog::default()), &stock, thickness.nm(), None, None, |_| {});
+    bodies.visit_meshes(cut)?;
+    Ok((thickness, cuts, bodies.skipped))
+}
 
 /// Largest accepted snapshot dimension in pixels on either axis.
 pub const MAX_SIDE: u32 = 4096;

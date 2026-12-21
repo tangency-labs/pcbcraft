@@ -2,7 +2,10 @@
 //! route of the same nets can meet them.
 use super::course::{Sizes, Style};
 use super::*;
-use pcbcraft_engine::board::track::{BoardPair, SidewaysStep};
+use pcbcraft_engine::board::track::{
+    BoardPair, SidewaysStep,
+    bundle_route::{GapKind, Gaps},
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -35,12 +38,38 @@ pub(super) struct OpenGroup {
 /// How the tracks of a group meet open ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Meeting {
-    /// The gap to ask for.
-    pub(super) gap_nm: i64,
+    /// The gap to ask for of each [`GapKind`].
+    pub(super) gaps_nm: [i64; 3],
     /// Whether the tracks join the ends, or run straight on into them.
     pub(super) ends: bool,
     /// The length they need before the ends to close up or spread to them, and to reach uneven ones.
     pub(super) room_nm: i64,
+}
+
+/// The new tracks of a group as they are to meet open ends.
+#[derive(Clone, Debug)]
+pub(super) struct Wanted {
+    /// The width of each track, in the order of the nets.
+    pub(super) widths_nm: Vec<i64>,
+    /// The gaps asked for between them.
+    pub(super) gaps: Gaps,
+    /// The least gap of each [`GapKind`] that the nets allow.
+    pub(super) clearances_nm: [i64; 3],
+    /// How much wider the command lays every gap for rounded bends.
+    pub(super) widen_nm: i64,
+}
+
+/// Where one of the open ends of a group lies across its tracks, with the new track that meets it.
+#[derive(Clone, Copy)]
+struct Across {
+    beside: f64,
+    width_nm: i64,
+    net: usize,
+}
+
+/// Half of each of the two tracks' widths, the part of their pitch that is no gap.
+fn half_widths(pair: &[Across]) -> f64 {
+    pair.iter().map(|track| track.width_nm as f64 / 2.).sum()
 }
 
 /// How a route is to come to open ends.
@@ -342,51 +371,103 @@ fn snap_distance(a: Point, b: Point, pointer: Pos2, camera: &Camera, rect: Rect)
 }
 
 impl OpenGroup {
-    /// How new tracks of `widths_nm`, in the order of the nets, meet these ends. `gap_nm` is the gap
-    /// asked for, `widen_nm` how much wider the command lays it for rounded bends, and `clearance_nm`
-    /// the least gap the nets allow.
+    /// The ends from one side of the tracks to the other, each with its new track.
+    fn across(&self, wanted: &Wanted) -> Vec<Across> {
+        let (middle, scale) = (self.middle(), scale(self.onward));
+        let tracks = self.ends.iter().zip(&wanted.widths_nm).enumerate();
+        let mut across: Vec<Across> = tracks
+            .map(|(net, (end, width_nm))| Across { beside: along_and_beside(middle, *end, self.onward).1 as f64 / scale, width_nm: *width_nm, net })
+            .collect();
+        across.sort_unstable_by(|a, b| a.beside.total_cmp(&b.beside));
+        across
+    }
+
+    /// How the new tracks `wanted` meet these ends.
     ///
-    /// Ends about as far apart as the asked gap would lay the tracks get the gap that lays them exactly
-    /// there: a track only a few nanometres beside an old one would come within the clearance of its
-    /// neighbour. Rounded bends refuse it where that gap is below the clearance, unless there are two
-    /// tracks, which then lie a little farther apart. Ends farther from that, which tracks join with a
-    /// 45° leg, may be up to three times as far across as the new tracks. `None` where the ends are not
+    /// Ends about as far apart as the asked gaps would lay the tracks get the gaps that lay them
+    /// exactly there: a track only a few nanometres beside an old one would come within the clearance of
+    /// its neighbour. The gap of each kind is found separately, so an old half laid with several gaps is
+    /// met like one laid with a single gap. Tracks that their start pads keep as far apart as the ends
+    /// run straight on whatever gap is asked for; kept farther apart, they close up to the ends. Rounded bends refuse it where
+    /// such a gap is below the clearance, unless there are two tracks, which then lie a little
+    /// farther apart. Ends farther from that, which tracks join with a
+    /// 45° leg, may be up to three times as far across as the new tracks. Refused where another end
+    /// lies between the two of a pair, as the command lays those side by side. `None` where the ends are not
     /// offered: too far apart, or at an arc, which a track can only run straight into.
-    pub(super) fn meet(&self, widths_nm: &[i64], (gap_nm, widen_nm, clearance_nm): (i64, i64, i64)) -> Option<Result<Meeting, String>> {
+    pub(super) fn meet(&self, wanted: &Wanted) -> Option<Result<Meeting, String>> {
+        let Wanted { gaps, clearances_nm, widen_nm, .. } = wanted;
+        let (asked_nm, widen_nm) = (gaps.asked_nm, *widen_nm);
         let scale = scale(self.onward);
-        let place = |end: Point| along_and_beside(self.middle(), end, self.onward);
-        let mut across: Vec<(f64, i64)> = self.ends.iter().zip(widths_nm).map(|(end, width_nm)| (place(*end).1 as f64 / scale, *width_nm)).collect();
-        across.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let between = |pair: &[(f64, i64)]| (pair[0].1 + pair[1].1) as f64 / 2.;
-        // How far the ends lie from tracks laid `laid_nm` apart, and how far across those tracks reach.
-        let off = |laid_nm: i64| {
+        let across = self.across(wanted);
+        let kind = |pair: &[Across]| gaps.kind(pair[0].net, pair[1].net);
+        // How far the ends lie from tracks laid with this pitch between neighbours, and how far across those
+        // tracks reach.
+        let off = |pitch: &dyn Fn(&[Across]) -> f64| {
             let mut lanes = vec![0.];
             for pair in across.windows(2) {
-                lanes.push(lanes[lanes.len() - 1] + laid_nm as f64 + between(pair));
+                lanes.push(lanes[lanes.len() - 1] + pitch(pair));
             }
             let span = lanes.last().copied().unwrap_or(0.);
-            (across.iter().zip(&lanes).map(|((beside, _), lane)| (beside - (lane - span / 2.)).abs()).fold(0., f64::max), span)
+            (across.iter().zip(&lanes).map(|(end, lane)| (end.beside - (lane - span / 2.)).abs()).fold(0., f64::max), span)
         };
-        let old_nm = across.windows(2).map(|pair| pair[1].0 - pair[0].0 - between(pair)).fold(f64::INFINITY, f64::min).round() as i64;
-        let uneven = (self.ends.iter().map(|end| -place(*end).0).max()? as f64 / scale).ceil() as i64;
+        // The gap of each kind that the ends ask for, the smallest one; `None` where no two ends are that kind
+        // of neighbours. Start pads as far apart as two ends lay their tracks there with any gap up to the
+        // one between those ends, so such ends only limit the gap.
+        let old_nm = |wanted: GapKind, gaps: &Gaps| {
+            let smallest = |kept: bool| {
+                let old = across.windows(2).filter(|pair| kind(pair) == wanted).filter_map(|pair| {
+                    let pitch = pair[1].beside - pair[0].beside;
+                    let by_pads = gaps.start_pitch(pair[0].net, pair[1].net).is_some_and(|start| start >= pitch - 2.);
+                    (by_pads == kept).then_some(pitch - half_widths(pair))
+                });
+                old.reduce(f64::min).map(|gap| gap.round() as i64)
+            };
+            let limit = smallest(true).filter(|gap| *gap < asked_nm[wanted as usize] + widen_nm);
+            smallest(false).or(limit)
+        };
+        // Pads keep their distance from a pair with the gap it is laid with, so that gap comes first.
+        let [tracks_nm, pair_nm, wide_nm] = asked_nm;
+        let pair_nm = old_nm(GapKind::Pair, gaps).map_or(pair_nm, |old_nm| old_nm - widen_nm);
+        let around = gaps.asking([tracks_nm, pair_nm, wide_nm], &wanted.widths_nm);
+        let old_nm = GapKind::ALL.map(|kind| old_nm(kind, &around));
+        let middle = self.middle();
+        let uneven = (self.ends.iter().map(|end| -along_and_beside(middle, *end, self.onward).0).max()? as f64 / scale).ceil() as i64;
         let ends = uneven > self.width_nm;
         if ends && self.joints.is_none() {
             return None;
         }
-        let asked = |gap_nm: i64| Meeting { gap_nm, ends, room_nm: if ends { uneven } else { 0 } };
-        let want_nm = old_nm - widen_nm;
-        if (want_nm - gap_nm).abs() as f64 <= STRAIGHT_NM && off(old_nm).0 <= 2. {
-            return Some(match (want_nm > 0 && want_nm >= clearance_nm, widths_nm.len()) {
-                (true, _) => Ok(asked(want_nm)),
-                (false, 2) => Ok(asked(gap_nm)),
-                (false, _) => Err(format!(
-                    "These tracks are {old_nm} nm apart, and rounded bends lay tracks {widen_nm} nm wider apart than the {clearance_nm} nm clearance; route with sharp corners to meet them"
+        let paired = across.iter().filter(|end| gaps.partner(end.net).is_some()).count();
+        if paired != 2 * across.windows(2).filter(|pair| kind(pair) == GapKind::Pair).count() {
+            return Some(Err("Another track ends between the two of a differential pair here, so the group cannot meet these tracks".into()));
+        }
+        let asked = |gaps_nm: [i64; 3]| Meeting { gaps_nm, ends, room_nm: if ends { uneven } else { 0 } };
+        let want_nm = old_nm.map(|old_nm| old_nm.map(|old_nm| old_nm - widen_nm));
+        // By its pitch, not its gap: start pads can keep tracks as far apart as the ends whatever gap is asked for.
+        let pitch = |pair: &[Across]| gaps.pitch([pair[0].net, pair[1].net], [pair[0].width_nm, pair[1].width_nm], widen_nm);
+        let like_asked = across.windows(2).all(|pair| (pitch(pair) - (pair[1].beside - pair[0].beside)).abs() <= STRAIGHT_NM);
+        let laid_nm = [0, 1, 2].map(|kind| old_nm[kind].unwrap_or(asked_nm[kind] + widen_nm));
+        // Start pads that keep the tracks farther apart than the ends take them off the ends.
+        let laid = |pair: &[Across]| {
+            let pitch = laid_nm[kind(pair) as usize] as f64 + half_widths(pair);
+            around.start_pitch(pair[0].net, pair[1].net).map_or(pitch, |start| start.max(pitch))
+        };
+        if like_asked && off(&laid).0 <= 2. {
+            let close = (0..3).find(|kind| want_nm[*kind].is_some_and(|want_nm| want_nm <= 0 || want_nm < clearances_nm[*kind]));
+            return Some(match close {
+                None => Ok(asked([0, 1, 2].map(|kind| want_nm[kind].unwrap_or(asked_nm[kind])))),
+                Some(_) if across.len() == 2 => Ok(asked(asked_nm)),
+                Some(kind) => Err(format!(
+                    "{} are {} nm apart, and rounded bends lay tracks {widen_nm} nm wider apart than the {} nm clearance; route with sharp corners to meet them",
+                    ["These tracks", "The two tracks of a pair here", "The tracks with a wider gap here"][kind],
+                    laid_nm[kind],
+                    clearances_nm[kind]
                 )),
             });
         }
-        let (off, span) = off(gap_nm + widen_nm);
-        let extent = across.last()?.0 - across.first()?.0;
-        (self.joints.is_some() && extent <= span * 3.).then(|| Ok(Meeting { gap_nm, ends: true, room_nm: (off + uneven as f64).ceil() as i64 }))
+        let (off, span) = off(&pitch);
+        let extent = across.last()?.beside - across.first()?.beside;
+        (self.joints.is_some() && extent <= span * 3.)
+            .then(|| Ok(Meeting { gaps_nm: asked_nm, ends: true, room_nm: (off + uneven as f64).ceil() as i64 }))
     }
 
     /// Where the centerline of the new tracks ends, as for [`OpenPair::middle`].
@@ -399,31 +480,17 @@ impl OpenGroup {
         outermost(&self.ends, self.onward).is_some_and(|(a, b)| snap_distance(a, b, pointer, camera, rect).is_some())
     }
 
-    /// The fixed centerline vertices and steps extended to the ends; see [`course_into`].
-    pub(super) fn course(&self, points: &[Point], steps: &[SidewaysStep], approach: Approach) -> (Vec<Point>, Vec<SidewaysStep>) {
-        // The group has no via anchors. Extend the last straight run to meet a
-        // nearby off-grid row instead of inserting a bend shorter than the span.
-        let (to, d) = (self.middle(), self.onward);
-        if let [.., before, last] = points {
-            let (ahead, beside) = along_and_beside(*last, to, d);
-            let delta = (last.x_nm - before.x_nm, last.y_nm - before.y_nm);
-            if ahead > 0
-                && beside.abs() <= approach.near_nm
-                && beside != 0
-                && !steps.iter().any(|s| s.at == points.len() - 2)
-                && let Some(p) = octilinear((delta.0 as f64, delta.1 as f64), 0.)
-            {
-                let cross = p.0 * d.1 - p.1 * d.0;
-                if cross != 0 && beside % cross == 0 {
-                    let t = beside / cross;
-                    let at = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
-                    if along_and_beside(*before, at, p).0 > 0 && along_and_beside(at, to, d).0 > 0 {
-                        let mut line = points[..points.len() - 1].to_vec();
-                        line.extend([at, to]);
-                        return (line, steps.to_vec());
-                    }
-                }
-            }
+    /// The fixed centerline vertices and steps extended to the ends; see [`course_into`]. The tracks are
+    /// to be laid `left_nm` to the left of it, so it ends as far to the right of the ends' middle.
+    pub(super) fn course(&self, points: &[Point], steps: &[SidewaysStep], approach: Approach, left_nm: f64) -> (Vec<Point>, Vec<SidewaysStep>) {
+        // The group has no via anchors. Its last vertex may slide along its run to meet a nearby
+        // off-grid row instead of inserting a bend shorter than the span.
+        let (mut to, d) = (self.middle(), self.onward);
+        // Left of `d` is (d.1, -d.0). The same whole step on both axes keeps a diagonal exact.
+        let right = (left_nm / scale(d)).round() as i64;
+        (to.x_nm, to.y_nm) = (to.x_nm - d.1 * right, to.y_nm + d.0 * right);
+        if let Some(line) = extended_onto(points, steps, to, d, approach.near_nm, false) {
+            return (line, steps.to_vec());
         }
         course_into((to, d), points, steps, approach)
     }
@@ -469,10 +536,49 @@ impl OpenPair {
     }
 }
 
+/// The fixed vertices with the last straight run extended until it meets the line of the open
+/// tracks, which arrive along `d` at `to`, and then `to`: for a row that lies at most `near_nm` off
+/// that run's line, so the route turns once onto it instead of bending twice over a few
+/// micrometres, which tracks side by side can not. With `keep_last` the last vertex is a fixed one:
+/// it stays, and the run is only extended forward past it; otherwise it moves along its run either
+/// way. `None` when the last run has a sideways step, runs along `d` already, does not reach the
+/// row line as allowed, would meet it less than twice `near_nm` before `to`, or would turn there
+/// by more than 90°.
+fn extended_onto(points: &[Point], steps: &[SidewaysStep], to: Point, d: (i64, i64), near_nm: i64, keep_last: bool) -> Option<Vec<Point>> {
+    let [.., before, last] = points else { return None };
+    let (ahead, beside) = along_and_beside(*last, to, d);
+    if ahead <= 0 || beside == 0 || beside.abs() > near_nm || steps.iter().any(|step| step.at == points.len() - 2) {
+        return None;
+    }
+    let p = octilinear(((last.x_nm - before.x_nm) as f64, (last.y_nm - before.y_nm) as f64), 0.)?;
+    let cross = p.0 * d.1 - p.1 * d.0;
+    if cross == 0 || beside % cross != 0 {
+        return None;
+    }
+    let t = beside / cross;
+    if keep_last && t <= 0 {
+        return None;
+    }
+    let at = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
+    // The last leg needs room for the outer track to turn onto it: at least the pitch, which
+    // `near_nm` is half of. Shorter legs take the ordinary course, which keeps a lead.
+    if along_and_beside(*before, at, p).0 <= 0 || (along_and_beside(at, to, d).0 as f64) / scale(d) < 2. * near_nm as f64 {
+        return None;
+    }
+    // The turn at `at`, from the run onto the leg to `to`, may not be sharper than 90°.
+    if along_and_beside(at, to, p).0 < 0 {
+        return None;
+    }
+    let mut line = if keep_last { points.to_vec() } else { points[..points.len() - 1].to_vec() };
+    line.extend([at, to]);
+    Some(line)
+}
+
 /// The fixed centerline vertices and steps extended to `to`, arriving in the direction `d` in which
 /// the open tracks go on from there.
 ///
-/// A sideways step absorbs a small offset without moving a fixed vertex:
+/// A sideways step absorbs a small offset without moving a fixed vertex, and a last run across the
+/// tracks' line that ends just short of it is extended onto it (see [`extended_onto`]):
 /// the grid of the new route seldom meets the one of the old. From elsewhere the route runs
 /// straight out of the pads or on from the vertex, turns by 45° and turns again in line with the
 /// tracks. Without room for that, or flipped, it bends once, or a second time `lead_nm` before the
@@ -497,6 +603,9 @@ fn course_into(
             steps.push(SidewaysStep { at, early: true });
         }
         line.push(to);
+        return (line, steps);
+    }
+    if let Some(line) = extended_onto(&line, &steps, to, d, near_nm, true) {
         return (line, steps);
     }
     let out = match at.checked_sub(1) {
@@ -599,6 +708,30 @@ mod tests {
         Point { x_nm, y_nm }
     }
 
+    /// A run that would meet the row's line only by turning back by more than 90° onto the leg
+    /// to the ends is not extended; a 90° turn there is.
+    #[test]
+    fn an_extension_never_turns_back_sharper_than_a_right_angle() {
+        let sharp = extended_onto(&[p(-200_000, 0), p(0, 0)], &[], p(-200_000, 400_000), (-1, 1), 200_000, true);
+        assert_eq!(sharp, None, "meeting the row at (200 µm, 0) would turn by 135°");
+        let square = extended_onto(&[p(-200_000, 0), p(0, 0)], &[], p(100_000, 300_000), (0, 1), 100_000, true);
+        assert_eq!(square, Some(vec![p(-200_000, 0), p(0, 0), p(100_000, 0), p(100_000, 300_000)]));
+    }
+
+    /// A last leg shorter than the pitch, twice `near_nm`, leaves the outer track no room to turn
+    /// onto it, so the run is not extended there.
+    #[test]
+    fn an_extension_leaves_the_pitch_before_the_ends() {
+        let short = extended_onto(&[p(-200_000, 0), p(0, 0)], &[], p(100_000, 150_000), (0, 1), 100_000, true);
+        assert_eq!(short, None);
+    }
+
+    /// Tracks of these widths and no pairs, asking for one gap.
+    fn uniform(widths_nm: &[i64], gap_nm: i64, widen_nm: i64, clearance_nm: i64) -> Wanted {
+        let gaps = Gaps::new([gap_nm; 3], Vec::new(), Vec::new());
+        Wanted { widths_nm: widths_nm.to_vec(), gaps, clearances_nm: [clearance_nm; 3], widen_nm }
+    }
+
     /// Open ends 300 µm apart that go on downwards from around (10 mm, 5 mm).
     fn down() -> OpenPair {
         OpenPair {
@@ -626,7 +759,7 @@ mod tests {
         assert!(row.straight_from(p(10_000_000, 4_000_000), (0., -1.)));
         assert!(!row.straight_from(p(10_000_000, 4_000_000), (1., 0.)));
         let group = OpenGroup { ends: vec![p(0, 0), p(200_006, 0)], joints: None, onward: (0, 1), width_nm: 200_000 };
-        assert!(group.meet(&[200_000; 2], (100, 6, 0)).unwrap().unwrap().gap_nm > 0);
+        assert!(group.meet(&uniform(&[200_000; 2], 100, 6, 0)).unwrap().unwrap().gaps_nm[0] > 0);
     }
     #[test]
     fn a_route_arrives_in_line_with_the_open_tracks() {
@@ -700,22 +833,104 @@ mod tests {
     #[test]
     fn a_group_runs_straight_into_ends_like_its_own_or_spreads_to_them() {
         let group = OpenGroup { ends: vec![p(0, 0), p(800_000, 0), p(300_000, 0)], joints: Some(Vec::new()), onward: (0, 1), width_nm: 200_000 };
-        let meeting = |gap_nm, ends, room_nm| Some(Ok(Meeting { gap_nm, ends, room_nm }));
+        let meeting = |gap_nm, ends, room_nm| Some(Ok(Meeting { gaps_nm: [gap_nm; 3], ends, room_nm }));
         let widths = [200_000, 400_000, 200_000];
         assert_eq!(group.middle(), p(400_000, 0));
-        assert_eq!(group.meet(&[200_000; 3], (100_000, 0, 100_000)), meeting(100_000, true, 100_000), "the middle track lies 100 µm off");
+        assert_eq!(group.meet(&uniform(&[200_000; 3], 100_000, 0, 100_000)), meeting(100_000, true, 100_000), "the middle track lies 100 µm off");
         let even = OpenGroup { ends: vec![p(0, 0), p(700_000, 0), p(300_000, 0)], ..group.clone() };
-        assert_eq!(even.meet(&widths, (100_000, 0, 100_000)), meeting(100_000, false, 0));
-        assert_eq!(even.meet(&widths, (100_010, 6, 90_000)), meeting(99_994, false, 0), "laid exactly where the old ones lie");
-        assert!(even.meet(&widths, (100_000, 6, 100_000)).unwrap().is_err(), "rounded bends need 6 nm more");
+        assert_eq!(even.meet(&uniform(&widths, 100_000, 0, 100_000)), meeting(100_000, false, 0));
+        assert_eq!(
+            even.meet(&uniform(&widths, 100_010, 6, 90_000)),
+            Some(Ok(Meeting { gaps_nm: [99_994, 100_010, 100_010], ends: false, room_nm: 0 })),
+            "laid exactly where the old ones lie; the gaps of kinds that are not there stay as asked"
+        );
+        assert!(even.meet(&uniform(&widths, 100_000, 6, 100_000)).unwrap().is_err(), "rounded bends need 6 nm more");
         let pair = OpenGroup { ends: vec![p(0, 0), p(300_000, 0)], ..group.clone() };
-        assert_eq!(pair.meet(&[200_000; 2], (100_000, 6, 100_000)), meeting(100_000, false, 0), "two tracks can lie wider apart");
-        assert_eq!(even.meet(&widths, (200_000, 0, 100_000)), meeting(200_000, true, 100_000));
-        assert_eq!(even.meet(&[50_000; 3], (50_000, 0, 50_000)), None, "more than three times as wide");
+        assert_eq!(pair.meet(&uniform(&[200_000; 2], 100_000, 6, 100_000)), meeting(100_000, false, 0), "two tracks can lie wider apart");
+        assert_eq!(even.meet(&uniform(&widths, 200_000, 0, 100_000)), meeting(200_000, true, 100_000));
+        assert_eq!(even.meet(&uniform(&[50_000; 3], 50_000, 0, 50_000)), None, "more than three times as wide");
         let arcs = OpenGroup { joints: None, ..even.clone() };
-        assert_eq!((arcs.meet(&widths, (100_000, 0, 100_000)), arcs.meet(&widths, (200_000, 0, 100_000))), (meeting(100_000, false, 0), None));
+        assert_eq!(
+            (arcs.meet(&uniform(&widths, 100_000, 0, 100_000)), arcs.meet(&uniform(&widths, 200_000, 0, 100_000))),
+            (meeting(100_000, false, 0), None)
+        );
         let uneven = OpenGroup { ends: vec![p(0, 0), p(700_000, 500_000), p(300_000, 0)], ..even };
-        assert_eq!((uneven.middle(), uneven.meet(&widths, (100_000, 0, 100_000))), (p(350_000, 500_000), meeting(100_000, true, 500_000)));
+        assert_eq!((uneven.middle(), uneven.meet(&uniform(&widths, 100_000, 0, 100_000))), (p(350_000, 500_000), meeting(100_000, true, 500_000)));
+    }
+
+    /// A half laid with one gap within pairs and another between them is met at both gaps, and ends
+    /// laid with a single gap are joined with 45° legs. Another net's end within a pair is refused.
+    #[test]
+    fn pairs_meet_ends_at_both_gaps() {
+        // Nets 0 and 2 are a pair, net 1 is single, nets 4 and 3 are a pair; 200 µm wide.
+        let ends = [0, 800_000, 300_000, 1_600_000, 1_300_000].map(|x_nm| p(x_nm, 0)).to_vec();
+        let group = OpenGroup { ends, joints: Some(Vec::new()), onward: (0, 1), width_nm: 200_000 };
+        let partners = vec![Some(2), None, Some(0), Some(4), Some(3)];
+        let pairs = |gap_nm, pair_gap_nm| Gaps::new([gap_nm, pair_gap_nm, 900_000], partners.clone(), Vec::new());
+        let wanted = Wanted { gaps: pairs(300_000, 100_000), ..uniform(&[200_000; 5], 0, 0, 100_000) };
+        let straight = |gap_nm, pair_gap_nm| Some(Ok(Meeting { gaps_nm: [gap_nm, pair_gap_nm, 900_000], ends: false, room_nm: 0 }));
+        assert_eq!(group.meet(&wanted), straight(300_000, 100_000));
+        assert_eq!(
+            group.meet(&Wanted { gaps: pairs(300_100, 99_950), ..wanted.clone() }),
+            straight(300_000, 100_000),
+            "exactly where the old ones lie"
+        );
+        let rounded = Wanted { widen_nm: 6, clearances_nm: [90_000; 3], ..wanted.clone() };
+        assert_eq!(group.meet(&rounded), straight(299_994, 99_994));
+        let error = group.meet(&Wanted { widen_nm: 6, ..wanted.clone() }).unwrap().unwrap_err();
+        assert!(error.starts_with("The two tracks of a pair here are 100000 nm apart"), "{error}");
+        let joined = group.meet(&Wanted { gaps: pairs(300_000, 150_000), ..wanted.clone() }).unwrap().unwrap();
+        assert!(joined.ends && joined.gaps_nm == [300_000, 150_000, 900_000], "{joined:?}");
+        let apart = Gaps::new(wanted.gaps.asked_nm, vec![Some(1), Some(0), None, None, None], Vec::new());
+        assert!(group.meet(&Wanted { gaps: apart, ..wanted }).unwrap().unwrap_err().contains("between the two of a differential pair"));
+    }
+
+    /// Ends laid with a wider gap around one net are met at both gaps. Tracks that their pads keep farther
+    /// apart join the same ends by closing up to them, with the room that takes.
+    #[test]
+    fn wide_gaps_and_kept_spacing_meet_ends() {
+        let ends = [0, 400_000, 1_200_000, 2_000_000].map(|x_nm| p(x_nm, 0)).to_vec();
+        let group = OpenGroup { ends, joints: Some(Vec::new()), onward: (0, 1), width_nm: 200_000 };
+        let gaps = Gaps::new([200_000, 200_000, 600_000], vec![None; 4], vec![false, false, true, false]);
+        let wanted = Wanted { gaps, ..uniform(&[200_000; 4], 0, 0, 200_000) };
+        let meeting = |ends, room_nm| Some(Ok(Meeting { gaps_nm: [200_000, 200_000, 600_000], ends, room_nm }));
+        assert_eq!(group.meet(&wanted), meeting(false, 0));
+        let kept = |pitch: f64| {
+            let mut gaps = wanted.gaps.clone();
+            gaps.keep_starts(&[0., pitch, 2. * pitch, 3. * pitch], &[200_000; 4]);
+            Wanted { gaps, ..wanted.clone() }
+        };
+        assert_eq!(group.meet(&kept(300_000.)), meeting(false, 0), "pads closer together than the gaps change nothing");
+        // Pads exactly as far apart as the ends change nothing either, also where the ends are arcs.
+        let even = OpenGroup { ends: [0, 400_000, 800_000, 1_200_000].map(|x_nm| p(x_nm, 0)).to_vec(), joints: None, ..group.clone() };
+        let all_tracks = |pitch: f64| {
+            let mut wanted = kept(pitch);
+            wanted.gaps.wide = Vec::new();
+            wanted
+        };
+        assert_eq!(even.meet(&all_tracks(400_000.)), meeting(false, 0));
+        assert_eq!(even.meet(&all_tracks(400_100.)), None, "pads farther apart need a fan, which an arc does not take");
+        // The pads decide where the tracks lie, so ends much farther apart than the gap are met as well.
+        let spread = OpenGroup { ends: [0, 1_000_000, 2_000_000, 3_000_000].map(|x_nm| p(x_nm, 0)).to_vec(), ..even.clone() };
+        assert_eq!(spread.meet(&all_tracks(1_000_000.)), meeting(false, 0));
+        assert_eq!(spread.meet(&all_tracks(900_000.)), None);
+        // Rounded bends laid the old tracks a few nanometres farther apart than the pads. The gap makes up for it.
+        let widened = OpenGroup { ends: [0, 1_000_006, 2_000_012, 3_000_018].map(|x_nm| p(x_nm, 0)).to_vec(), ..even.clone() };
+        let gaps_nm = widened.meet(&all_tracks(1_000_000.)).unwrap().unwrap().gaps_nm;
+        assert_eq!(gaps_nm[GapKind::Tracks as usize] + widened.width_nm, 1_000_006);
+        assert_eq!(spread.meet(&Wanted { widen_nm: 6, ..all_tracks(1_000_000.) }), meeting(false, 0), "rounded bends keep the pads' distance");
+        // Pads keep the tracks beside a pair as far from it as the gap it is laid with leaves, not the one
+        // asked for: the old half has 100 µm in the pair, and 50 nm less is asked for.
+        let half = OpenGroup { ends: [0, 1_350_000, 1_650_000, 3_000_000].map(|x_nm| p(x_nm, 0)).to_vec(), ..even.clone() };
+        let mut gaps = Gaps::new([200_000, 99_950, 600_000], vec![None, Some(2), Some(1), None], Vec::new());
+        gaps.keep_starts(&[0., 1_000_000., 2_000_000., 3_000_000.], &[200_000; 4]);
+        let asked = Wanted { gaps, ..wanted.clone() };
+        let laid = half.meet(&Wanted { clearances_nm: [100_000; 3], ..asked.clone() }).unwrap().unwrap();
+        assert_eq!((laid.gaps_nm[GapKind::Pair as usize], laid.ends), (100_000, false));
+        let gaps = asked.gaps.asking(laid.gaps_nm, &[200_000; 4]);
+        assert_eq!([[0, 1], [1, 2], [2, 3]].map(|pair| gaps.pitch(pair, [200_000; 2], 0)), [1_350_000., 300_000., 1_350_000.]);
+        // Lanes 1 mm apart reach 1.5 mm to either side, and the ends 1 mm.
+        assert_eq!(group.meet(&kept(1_000_000.)), meeting(true, 500_000));
     }
 
     /// A second end of one net level with the group, but outside it, does not take the place of the

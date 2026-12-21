@@ -124,11 +124,44 @@ importer uses independently implemented geometry.
 
 A custom SMD pad can use a filled straight-edged polygon or a union of filled,
 unstroked straight polygons and rectangles. The result must have a single simple
-outline that covers the anchor. A single convex polygon may have a stroke.
+outline that covers the anchor. A single polygon may have a stroke and up to 256
+corners, which covers rounded corners plotted as short edges. A polygon with
+more than 32 corners, or a concave one with a stroke, becomes native compound
+copper with the same shape.
 The converter preserves pad numbering, orientation and layer membership. Mask and
 paste use the resolved process clearances where the native opening can represent
 them. Unsupported geometry such as curved primitives, disconnected unions, or
-a convex-hull clearance on concave copper stops import with a pad reference.
+a convex-hull clearance on concave copper stops import with a pad reference. A
+convex outline that covers its anchor is its own hull, so it keeps that clearance.
+
+KiCad's thermal-via footprints repeat the exposed pad on the face opposite the
+part. That land imports as the opposite-face copper of a plated hole with the
+same pad number and net whose own copper lies inside it, so each layer keeps its
+written shape. Solder-mask and paste openings of both pads are kept on both
+faces when one of them contains the other. The land's zone and thermal settings
+then apply to that hole on every layer, including those it inherits from the
+footprint, and the report says so. A surface pad on the opposite face without
+such a hole, as on a card-edge connector, still stops the import.
+
+A filled solder-mask, paste or adhesive polygon in a footprint imports with up to
+256 corners. Beyond 64 corners it becomes several native drawings that cover the
+same area. A footprint holds up to 512 of these, shared with its other mask,
+paste, adhesive, user-layer and copper drawings. Those are placed first, wherever
+they stand in the file, and a polygon whose pieces no longer fit is left out and
+reported. Ordinary silkscreen, fabrication and courtyard drawings are stored
+separately and take no room from them.
+
+Copper drawn across the pads of a declared net tie imports with the tie. When
+the copper also reaches pads the tie doesn't list, the copper is kept, the tie
+is widened to those pads and the report names the footprint. If two ties would
+then share a pad, both stay as declared and that copper is left out. KiCad's own DRC
+reports such a pad as a short, so correct the net-tie pad group in the source
+footprint if the connection is intended.
+
+KiCad gives each pad of an unconnected pin its own net, such as
+`unconnected-(J1-SHIELD-PadS1)_2`. These pads import as one unconnected
+terminal. Pads that share a number but belong to other different nets stop the
+import.
 
 Board-only logos can carry supported stroke artwork. Footprint artwork holds
 outlines only, so the filled silkscreen polygons and rectangles of a board-only
@@ -257,9 +290,11 @@ folder or the current machine’s KiCad settings. A one-time override lasts
 only for that import. Home thumbnails use embedded models only.
 
 The importer looks for relative paths and `${KIPRJMOD}` under the board's
-folder. Select **Browse…** or enter an absolute path to override the stock model folder.
-Leave **KiCad 3D model folder path (optional)** blank to discover the paths
-saved in KiCad’s versioned `kicad_common.json` preferences. PCBcraft reads
+folder. Under **KiCad 3D model folders (optional)**, select **Browse…** or enter
+an absolute path, and use **Add folder** for up to eight folders, such as the
+stock library and your own. They are searched from the top, and the first folder
+that holds the model is used. Leave them blank to
+discover the paths saved in KiCad’s versioned `kicad_common.json` preferences. PCBcraft reads
 absolute paths in `environment.vars` whose names end in `_3DMODEL_DIR`,
 including custom names such as `TEAM_3DMODEL_DIR` only when embedding.
 For each name, the newest
@@ -267,10 +302,26 @@ numbered configuration that defines it takes precedence. If a stock variable
 such as `KICAD9_3DMODEL_DIR` or `KICAD_3DMODEL_DIR` has no saved mapping,
 PCBcraft checks the matching process environment variable.
 
-To override all stock paths for one import, enter the absolute folder
-containing the `.3dshapes` directories. **Use this folder by default** saves
-that choice after a successful import. Custom variables still use their own
-folders, and each import asks separately before copying models.
+For stock models, enter the folder containing the `.3dshapes` directories. A
+stock model that none of the folders hold still uses KiCad's configured paths.
+Custom variables keep their own folders.
+
+Parts placed from a personal library often name their model by an absolute path.
+PCBcraft doesn't open that path. It looks for the last parts of the path, longest
+first, inside the folders you chose, so add the folder that holds those models.
+This also finds a library that has moved or comes from another computer.
+
+A reference to a `.wrl` file uses the `.step` or `.stp` file of the same name
+when there is one. Boards made in KiCad 9 and older name stock parts this way,
+while the KiCad 10.0.9 library holds only the STEP files. When embedding finds no
+STEP file it can copy, the `.wrl` file stays linked.
+
+**Use these folders by default** saves the list after a successful import. An
+older PCBcraft version reads only the first folder, and drops the others if it
+saves its preferences. Live
+imports and reopened projects then use it as well. Each import asks separately
+before copying models. On the command line, repeat `--models FOLDER` before the
+source.
 
 Configured folders can include network shares accessible to your account.
 Only `.step` and `.stp` files are embedded. Absolute model paths,
@@ -336,13 +387,22 @@ Supported copper zone outlines become editable native zones on their declared
 copper layers. KiCad zones spanning multiple layers become one outline per
 layer, sharing a net resolved through verified schematic pad membership.
 The importer preserves priority, clearance, thermal gap and spoke width, pad
-connection style and island removal. KiCad island removal mode 0 (or no mode)
+connection style and island removal. A zone clearance of zero imports as unset,
+so the design rules set the spacing in both programs. An outline that crosses or
+retraces itself imports without the stray loop when that loop fits within the
+zone's minimum fill width, and the report names the zone. A retrace drawn in
+short steps counts by its full extent. A larger crossing leaves the zone out. KiCad island removal mode 0 (or no mode)
 removes every isolated island, and mode 1 keeps them all. Mode 2 removes only
 isolated islands smaller than `island_area_min`, read in mm²; it maps to the
 native [unconnected-island area limit](../pcb/copper-zone-outlines.md#island-removal),
-so connected islands are kept whatever their size. The report names skipped zone
-records, including unsupported keepout rules, invalid outline cutouts, hatched
-fills, through-hole-only thermal connections, and mode 2 zones without an
+so connected islands are kept whatever their size. A hatched zone keeps its line
+width, gap and angle as a native [hatched fill](../pcb/copper-zone-outlines.md#hatched-fill);
+the report names its border, smoothing and minimum opening settings as left out,
+and a moved grid origin (`hatch_position`), because the native grid starts at the board's zero point.
+Solid zones take the native zone and vertex capacity before hatched ones, so
+when a board exceeds it, hatched zones are left out first. The report names skipped zone
+records, including unsupported keepout rules, invalid outline cutouts,
+through-hole-only thermal connections, and mode 2 zones without an
 `island_area_min` value or with one above 1 m².
 
 Enclosed outline holes stay attached to their zone and remain free of that
@@ -356,7 +416,9 @@ board's `pour_keepouts` field in `project.inspect`.
 
 A zone's minimum fill thickness becomes its
 [**Minimum copper width**](../pcb/copper-zone-outlines.md), so the pour drops the same thin
-necks and slivers. A value outside 0.01–10 mm, or one that is not a single
+necks and slivers. Thermal spokes, including a pad's narrower spoke-width
+override, are drawn at least that wide, so the trim keeps each pad's thermal
+connection. A value outside 0.01–10 mm, or one that is not a single
 non-negative length, is reported and left out; the zone itself is still imported.
 
 The import carries authored intent. Cached KiCad fill and outline smoothing are
@@ -444,7 +506,7 @@ What blocks and what is left out:
 | Such a footprint whose reference a schematic part claims, or that repeats a claimed reference | Blocks |
 | Footprint drawings on a user layer the board can't add | Left out, counted per footprint |
 | Sheet drawings, board text boxes, unsupported text styles and other appearance listed below | Left out, reported |
-| A drawing past its corner limit or outside native limits: a board silkscreen polygon over 2048 corners, a footprint drawing over its limit (2048 for filled silkscreen, 64 for other polygons) | Left out, reported |
+| A drawing past its corner limit or outside native limits: a board silkscreen polygon over 2048 corners, a footprint drawing over its limit (2048 for filled silkscreen, 256 for filled solder-mask, paste and adhesive, 64 for other polygons) | Left out, reported |
 
 ## What refuses a file
 
@@ -487,7 +549,9 @@ What blocks and what is left out:
   power symbol, local power symbol), such as a global label `+3V3` beside a
   `+3V3` power symbol.
   PCBcraft joins every marker of a name on a sheet; KiCad's rule across those
-  kinds isn't confirmed.
+  kinds isn't confirmed. A local label beside a power symbol of the same name
+  imports: KiCad 10.0.9 netlists join the two on that sheet, and keep the label
+  a separate net on a sheet without the power symbol.
 - In a file that doesn't say it comes from KiCad 8 or later (through its
   `generator_version`), a power symbol whose Value differs from its power pin's
   name: KiCad 6 and 7 name the net after the pin, KiCad 8 and later after the

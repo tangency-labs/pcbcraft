@@ -7,7 +7,8 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
-mod choices;
+pub(super) mod choices;
+mod review;
 
 /// Immutable chooser data and disposable form fields; member names are never command inputs.
 #[derive(Debug)]
@@ -19,7 +20,10 @@ pub(super) struct Edit {
     query_key: Option<(Option<Uuid>, String)>,
     choice_generation: u64,
     choices: jobs::Queue<choices::Job>,
-    choice_failed: bool,
+    /// A capture or filter was refused for worker capacity and runs again on a later frame.
+    retry_choices: bool,
+    /// Why the choices could not be prepared, kept apart from a Save/Remove refusal in `error`.
+    choice_error: Option<String>,
     selected: Option<Uuid>,
     positive: Option<Uuid>,
     negative: Option<Uuid>,
@@ -27,6 +31,7 @@ pub(super) struct Edit {
     search: String,
     error: Option<String>,
     preparation: jobs::Queue<nets::PairEditJob>,
+    review: Option<review::Review>,
 }
 
 impl Edit {
@@ -47,7 +52,8 @@ impl Edit {
             query_key: None,
             choice_generation: 0,
             choices,
-            choice_failed: false,
+            retry_choices: false,
+            choice_error: None,
             selected: None,
             positive: None,
             negative: None,
@@ -55,18 +61,61 @@ impl Edit {
             search: String::new(),
             error: None,
             preparation: jobs::Queue::default(),
+            review: None,
+        }
+    }
+
+    /// Schedule a fresh capture or filter after a chooser failure, clearing the stored error.
+    fn retry_failed_choices(&mut self) {
+        if self.choices.busy() {
+            return;
+        }
+        self.retry_choices = false;
+        self.choice_error = None;
+        if self.index.is_none() {
+            self.choice_generation += 1;
+            self.choices.submit(jobs::Request { id: self.choice_generation, job: choices::Job::capture(self.project.clone()) });
+        } else {
+            self.query_key = None;
+        }
+    }
+
+    /// Record one completed capture or filter result for the active choice generation.
+    fn finish_choice(&mut self, done: jobs::Completion<choices::Output, ()>) {
+        if done.id != self.choice_generation {
+            return;
+        }
+        let retryable = done.retryable();
+        match done.report {
+            Ok(Some(choices::Output::Index(index))) => {
+                self.index = Some(index);
+                self.choice_error = None;
+            }
+            Ok(Some(choices::Output::Pages(pages))) => {
+                self.pages = Some(pages);
+                self.choice_error = None;
+            }
+            Ok(None) => self.retry_choices = true,
+            Err(_) if retryable => self.retry_choices = true,
+            Err(error) => self.choice_error = Some(error),
         }
     }
 
     /// Poll one slice and start a replacement query only when text or selection changes.
-    /// Invalidate the previous page before displaying any rows for the new query.
+    /// Invalidate the previous page before displaying any rows for the new query. A capture or
+    /// filter refused for worker capacity runs again on a later frame; any other failure stores
+    /// `choice_error` until retried or the query changes.
     fn poll_choices(&mut self, current: bool) {
         if !current {
+            self.retry_choices = false;
             if self.choices.busy() {
                 self.choices.cancel();
                 let _ = self.choices.poll();
             }
             return;
+        }
+        if (self.retry_choices || (self.index.is_none() && self.choice_error.is_none())) && !self.choices.busy() {
+            self.retry_failed_choices();
         }
         if let Some(index) = &self.index
             && self.query_key.as_ref().is_none_or(|(selected, query)| *selected != self.selected || query != &self.search)
@@ -80,20 +129,10 @@ impl Edit {
                 id: self.choice_generation,
                 job: choices::Job::filter(index.clone(), &self.search, self.selected, retained),
             });
-            self.choice_failed = false;
+            self.choice_error = None;
         }
-        if let Some(done) = self.choices.poll()
-            && done.id == self.choice_generation
-        {
-            match done.report {
-                Ok(Some(choices::Output::Index(index))) => self.index = Some(index),
-                Ok(Some(choices::Output::Pages(pages))) => self.pages = Some(pages),
-                Ok(None) => {}
-                Err(error) => {
-                    self.choice_failed = true;
-                    self.error = Some(error);
-                }
-            }
+        if let Some(done) = self.choices.poll() {
+            self.finish_choice(done);
         }
     }
 
@@ -131,13 +170,15 @@ impl Edit {
     }
 }
 
-/// Include the full stable ID so distinct rows with equal display names remain addressable.
-fn choice_label(name: &str, id: Uuid) -> String {
+/// A chooser or table row label, `<name> · <uuid>`. The full stable UUID keeps records with
+/// equal display names distinct, both on screen and as accessible names; the pair chooser and
+/// the Matching groups window share this format.
+pub(super) fn choice_label(name: &str, id: Uuid) -> String {
     format!("{name} · {id}")
 }
 
 /// Render only the bounded page prepared outside the editor's popup code.
-fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>) {
+pub(super) fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>) {
     let trigger = controls::Choice::from_id_salt(title)
         .width(ui.available_width().min(500.))
         .selected_text(label)
@@ -174,14 +215,42 @@ impl PcbApp {
             view.accepts(edit.source, &self.session) && self.session.project().is_some_and(|project| std::ptr::eq(project, edit.project.as_ref()));
         edit.poll_choices(current);
         let preparing = edit.preparation.busy();
+        let scope = format!("differential_pairs:{}", edit.source.view().0);
+        if !preparing && let Some(mut review) = edit.review.take() {
+            let review_scope = format!("{scope}:review");
+            let chooser = match (&edit.index, &edit.choice_error) {
+                (Some(index), _) => review::ChooserIndex::Ready(index),
+                (None, Some(error)) => review::ChooserIndex::Failed(error),
+                (None, None) => review::ChooserIndex::Loading,
+            };
+            let frame = review.show(ctx, &self.session, edit.source.revision, current, chooser, &review_scope);
+            if !frame.close {
+                if current && frame.retry_choices {
+                    edit.retry_failed_choices();
+                    ctx.request_repaint();
+                }
+                edit.review = Some(review);
+            } else {
+                ctx.request_repaint();
+            }
+            if frame.busy || edit.choices.busy() {
+                ctx.request_repaint_after(Duration::from_millis(8));
+            } else if current && edit.retry_choices {
+                // Worker capacity frees as other jobs finish; try again shortly.
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            self.dialog = Dialog::Pairs(edit);
+            return;
+        }
         let dirty = edit.changed();
         let mut selected = edit.selected;
         let mut remove = false;
         let mut mark_reviewed = false;
         let mut discard = false;
+        let mut open_review = false;
+        let mut retry_choices = false;
         let current_pair = edit.current().cloned();
         let index = edit.index.clone();
-        let scope = format!("differential_pairs:{}", edit.source.view().0);
         let can_save = current && !preparing && dirty && edit.complete();
         let action = catalog::settings_form(ctx, crate::dialog_target!("differential_pairs"), "Differential pairs", "Save pair", can_save, |ui| {
             egui::ScrollArea::vertical().id_salt("differential_pair_form").auto_shrink([false, false]).show(ui, |ui| {
@@ -192,13 +261,26 @@ impl PcbApp {
                 if let Some(error) = &edit.error {
                     ui.label(shell::error(error));
                 }
+                if let Some(error) = &edit.choice_error {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(shell::error(format!("Choices unavailable: {error}")));
+                        if current && !preparing {
+                            let retry = controls::button(ui, "Retry choices");
+                            automation::publish(ui, &retry, format!("{scope}:retry_choices"));
+                            retry_choices = retry.clicked();
+                        }
+                    });
+                }
                 ui.label("Pairs record intent only; they do not change copper or routing rules.");
                 if preparing && current {
                     ui.label("Checking native document capacity…");
-                } else if current && edit.pages.is_none() && !edit.choice_failed {
+                } else if current && edit.pages.is_none() && edit.choice_error.is_none() {
                     ui.label("Preparing pair choices…");
                 }
                 ui.add_enabled_ui(current && !preparing, |ui| {
+                    let review_button = controls::button(ui, "Review pair suggestions…");
+                    automation::publish(ui, &review_button, format!("{scope}:review"));
+                    open_review = review_button.clicked();
                     let filter = controls::search(
                         ui,
                         ui.scope_id().with("pair_filter"),
@@ -266,6 +348,9 @@ impl PcbApp {
             if edit.choices.busy() {
                 edit.choices.cancel();
             }
+            if let Some(review) = &mut edit.review {
+                review.cancel();
+            }
             return;
         }
         if preparing {
@@ -291,6 +376,15 @@ impl PcbApp {
                 }
                 ctx.request_repaint();
             }
+        } else if current && retry_choices {
+            edit.retry_failed_choices();
+            ctx.request_repaint();
+        } else if current && open_review {
+            if edit.choice_error.is_some() && edit.index.is_none() {
+                edit.retry_failed_choices();
+            }
+            edit.review = Some(review::Review::default());
+            ctx.request_repaint();
         } else if current && (discard || selected != edit.selected) {
             edit.select(selected);
         } else if current && (remove || mark_reviewed || action.primary && dirty && edit.complete()) {
@@ -304,8 +398,11 @@ impl PcbApp {
         }
         if edit.preparation.busy() || edit.choices.busy() {
             ctx.request_repaint_after(Duration::from_millis(8));
+        } else if current && edit.retry_choices {
+            // Worker capacity frees as other jobs finish; try again shortly.
+            ctx.request_repaint_after(Duration::from_millis(100));
         } else if current
-            && !edit.choice_failed
+            && edit.choice_error.is_none()
             && (edit.query_key.as_ref().is_none_or(|(selected, query)| *selected != edit.selected || query != &edit.search))
         {
             ctx.request_repaint();

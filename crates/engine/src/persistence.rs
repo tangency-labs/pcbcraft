@@ -22,13 +22,16 @@ pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_p
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
-    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT,
-    MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
-    POUR_KEEPOUT_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT,
-    ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
+    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, HATCHED_ZONE_BOARD_FORMAT,
+    LOCAL_NETS_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT,
+    PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT,
+    STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT,
+    check_omitted_entry_bytes, decode_documents_with_relation_policy, historical_documents, take_board_record_writes,
 };
 pub(crate) use documents::{
-    BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, check_documents_size, document_row_framing_bytes,
+    BoardSizeCheck, COMMENT_FLAG_FORMATS, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size,
+    check_documents_size, design_rules_entry, document_row_framing_bytes, encode_documents_with_omitted_entry_bytes, newest_format,
+    oldest_written_format, simulation_setup_flagged,
 };
 pub mod layout;
 mod part_group_storage;
@@ -37,7 +40,8 @@ pub use documents::{
     MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT,
     SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
     document_format, document_limit, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
-    project_instances_path, project_layout_root, project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
+    project_instances_path, project_layout_root, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
+    project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -171,10 +175,19 @@ struct Document {
     #[serde(default, deserialize_with = "present")]
     numeric_id_high_water: Option<u64>,
     /// One saved copy per definition the components use: a symbol file plus its `library`.
+    #[serde(deserialize_with = "read_inline_symbol_json")]
     symbol_definitions: Vec<serde_json::Value>,
     components: Vec<ComponentRecord<'static>>,
     sheet: Sheet,
     board: Option<BoardRecords>,
+}
+
+/// Apply the pinned symbol JSON checks to original bytes in historical inline projects too.
+fn read_inline_symbol_json<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error> {
+    Vec::<&serde_json::value::RawValue>::deserialize(deserializer)?
+        .into_iter()
+        .map(|raw| crate::library::parse_symbol_json(raw.get().as_bytes()).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 /// A format 2 or 3 document, which named starter definitions without saving copies; read only
@@ -546,13 +559,29 @@ impl Encoder {
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
     /// occurrence IDs, sheet paper, sheet drawings, net classes, part groups, buses and bus
-    /// entries require split documents or an archive; refuse loss.
+    /// entries, simulation setups, ERC waivers, voltage rating rules, matching groups, page references and binary
+    /// assets require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
         if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
             return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());
         }
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
+        }
+        if !project.decoupling.is_empty() {
+            return Err("Decoupling ties require split documents or a packed archive.".into());
+        }
+        if !project.erc_waivers.is_empty() {
+            return Err("ERC waivers require split documents or a packed archive.".into());
+        }
+        if !project.schematic_matching_groups().is_empty() {
+            return Err("Matching groups require split documents or a packed archive.".into());
+        }
+        if !project.rating_rules.is_empty() {
+            return Err("Voltage rating rules require split documents or a packed archive.".into());
+        }
+        if project.owns_comments {
+            return Err("Review comments require split documents or a packed archive.".into());
         }
         if project.page_reference_settings.is_some() {
             return Err("Page references require split documents or a packed archive.".into());
@@ -630,6 +659,7 @@ impl Encoder {
             || !project.board.tracks.is_empty()
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
+            || !project.design_rules.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
@@ -642,7 +672,7 @@ impl Encoder {
                 .any(|f| f.rotation != 0 || f.bottom || f.locked || f.reference_offset.is_some() || f.reference_text.is_some())
         {
             return Err(
-                "legacy single-file encoding cannot represent board setup, board rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
+                "legacy single-file encoding cannot represent board setup, board rules, design rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
             );
         }
         let name = serde_json::to_string(&project.name).map_err(|error| error.to_string())?;
@@ -1188,6 +1218,9 @@ fn validate_with_hierarchy(
         pin_functions: Arc::default(),
         units: Arc::new(units),
         page_reference_settings: None,
+        decoupling: Arc::default(),
+        rating_rules: Arc::default(),
+        erc_waivers: Arc::default(),
         page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
@@ -1205,12 +1238,15 @@ fn validate_with_hierarchy(
         net_registry: Arc::default(),
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        design_rules: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
+        review_comments: Arc::default(),
+        owns_comments: false,
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),

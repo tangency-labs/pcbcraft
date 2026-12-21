@@ -19,6 +19,13 @@ pub fn row(ui: &mut Ui, selected: bool, name: &str, count: usize) -> egui::Respo
     ui.add(button.min_size(egui::vec2(ui.available_width(), 0.)))
 }
 
+/// A selectable row like [`row`] with any text right-aligned beside its name. A disabled row
+/// keeps its selection visible and ignores clicks.
+pub fn labeled_row(ui: &mut Ui, selected: bool, enabled: bool, name: &str, about: &str) -> egui::Response {
+    let button = egui::Button::selectable(selected, name).right_text(about).truncate();
+    ui.add_enabled(enabled, button.min_size(egui::vec2(ui.available_width(), 0.)))
+}
+
 /// Full-height scroll areas use independent IDs so one pane never displaces the other.
 pub fn list(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     let height = ui.available_height();
