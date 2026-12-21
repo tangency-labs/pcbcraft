@@ -3864,7 +3864,7 @@ pub(crate) fn design_rules_entry(rules: &[Arc<crate::design_rules::Rule>]) -> Re
 
 /// Exact byte length of the `reference_intent` field written into `board.json`; zero when empty.
 /// Encoding uses only the stored intent's UUIDs and metadata and does not consult `net_registry`.
-pub(crate) fn reference_intent_entry_bytes(intent: &crate::board::reference_intent::StoredReferenceIntent) -> Result<usize, String> {
+fn reference_intent_entry_bytes(intent: &crate::board::reference_intent::StoredReferenceIntent) -> Result<usize, String> {
     if intent.is_empty() {
         return Ok(0);
     }
@@ -3877,6 +3877,41 @@ pub(crate) fn reference_intent_entry_bytes(intent: &crate::board::reference_inte
     write_optional_rows_with_end(&mut bytes, b"    \"reviewed_lineage\": [\n", b"    ]\n", intent.reviewed_lineage())?;
     bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
     Ok(bytes.0)
+}
+
+/// Exact bytes omitted from `board.json` when `intent` is cleared from `board_without_intent`
+/// during temporary empty-registry validation: the serialized `reference_intent` field plus the
+/// dependent `"pad_override_format": true` compatibility marker whenever clearing `intent` causes
+/// [`board_metadata_tail`] to omit that marker. Encoding uses only the stored intent's UUIDs and
+/// metadata and does not consult `net_registry`.
+pub(crate) fn reference_intent_omitted_bytes(
+    board_without_intent: &Board,
+    intent: &crate::board::reference_intent::StoredReferenceIntent,
+) -> Result<usize, String> {
+    let entry_bytes = reference_intent_entry_bytes(intent)?;
+    if entry_bytes == 0 || !board_without_intent.pad_override_format {
+        return Ok(entry_bytes);
+    }
+    let mut placements = BoardPlacementFormat::default();
+    for footprint in board_without_intent.footprints() {
+        placements.observe(footprint);
+    }
+    if placements.has_pad_overrides {
+        return Ok(entry_bytes);
+    }
+    let has_stitch_groups = board_without_intent.vias.iter().any(|via| via.stitch_group.is_some());
+    let mut drawings = BoardDrawingFormat::default();
+    if let Some(data) = &board_without_intent.drawings {
+        for item in &data.items {
+            drawings.observe(item);
+        }
+    }
+    let marker_bytes = if has_other_pad_override_marker_trigger(board_without_intent, has_stitch_groups, drawings) {
+        0
+    } else {
+        PAD_OVERRIDE_FORMAT_MARKER.len()
+    };
+    Ok(entry_bytes.saturating_add(marker_bytes))
 }
 
 /// Apply the native writer's per-document and folder-total limits to `documents` plus bytes
@@ -4239,15 +4274,17 @@ impl DocumentsEncoder {
     }
 
     /// Finish the encoding and apply [`check_omitted_document_bytes`] with `omitted_entry` bytes
-    /// left out of `project.json` and `omitted_board` bytes left out of `board.json`. When those
-    /// bytes overflow a limit, an expanded membership encoding restarts with compact memberships,
-    /// as Save does when they overflow its own encoding. The restart happens at most once in total:
-    /// an encoding that is already compact, because the project prefers it or because the encoder
-    /// restarted on its own, is refused without being encoded again.
+    /// left out of `project.json` and `omitted_board` bytes left out of `board.json`. Resolve the
+    /// board path after [`Self::step`] finishes so legacy flat-board projects that adopt board
+    /// folders during encoding check the emitted board document path. When omitted bytes overflow
+    /// a limit, an expanded membership encoding restarts with compact memberships, as Save does
+    /// when they overflow its own encoding. The restart happens at most once in total: an encoding
+    /// that is already compact, because the project prefers it or because the encoder restarted on
+    /// its own, is refused without being encoded again.
     pub(crate) fn finish_with_omitted_bytes(&mut self, omitted_entry: usize, omitted_board: usize) -> Result<Documents, String> {
-        let board_path = self.project.board_document_path();
         loop {
             let Some(documents) = self.step(256)? else { continue };
+            let board_path = self.project.board_document_path();
             let board = board_path.as_deref().map(|path| (path, omitted_board));
             match check_omitted_document_bytes(&documents, omitted_entry, board) {
                 Err(_) if self.can_restart_compact() => self.restart_compact(),
@@ -6100,6 +6137,36 @@ impl BoardHeaderSteps {
     }
 }
 
+/// Compatibility marker preserving format-60 pad-override awareness under newer board headers.
+const PAD_OVERRIDE_FORMAT_MARKER: &[u8] = b"  \"pad_override_format\": true,\n";
+
+/// Whether a feature other than `reference_intent` takes precedence over format 60 and causes
+/// [`board_metadata_tail`] to preserve `pad_override_format` when no pad overrides remain.
+fn has_other_pad_override_marker_trigger(board: &Board, has_stitch_groups: bool, drawings: BoardDrawingFormat) -> bool {
+    drawings.has_curved
+        || has_stitch_groups
+        || board.relations.as_deref().is_some_and(|relations| !relations.has_driving() || relations.has_slanted())
+        || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule)
+        || crate::board::matching_groups::has_path_members(&board.matching_groups)
+        || board.dimension_follow == crate::board::relations::Follow::KeepLayout
+        || drawings.has_code
+        || board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty())
+        || crate::board::matching_groups::has_pair_matching(&board.matching_groups)
+        || board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default())
+        || board.zones.iter().any(|zone| zone.options.hatch.is_some())
+        || board.zones.iter().any(|zone| zone.outline_tie.is_some())
+        || !board.waivers.is_empty()
+        || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
+        || board.vias.iter().any(|via| via.span.is_some())
+}
+
+/// Whether [`board_metadata_tail`] emits [`PAD_OVERRIDE_FORMAT_MARKER`] for `board`.
+fn writes_pad_override_format_marker(board: &Board, has_stitch_groups: bool, drawings: BoardDrawingFormat, placements: BoardPlacementFormat) -> bool {
+    board.pad_override_format
+        && (!board.reference_intent.is_empty() || has_other_pad_override_marker_trigger(board, has_stitch_groups, drawings))
+        && !placements.has_pad_overrides
+}
+
 /// Emit optional board fields after accepted history and before matching groups.
 /// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
 /// a drawing arc, a via stitch group, a reference-only or slanted dimension, a solder mask rule,
@@ -6108,26 +6175,8 @@ impl BoardHeaderSteps {
 /// precedence and there are no remaining pad overrides to recover it from.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
-    if board.pad_override_format
-        && (!board.reference_intent.is_empty()
-            || checks.drawing_format.has_curved
-            || checks.has_stitch_groups
-            || board.relations.as_deref().is_some_and(|relations| !relations.has_driving() || relations.has_slanted())
-            || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule)
-            || crate::board::matching_groups::has_path_members(&board.matching_groups)
-            || board.dimension_follow == crate::board::relations::Follow::KeepLayout
-            || checks.drawing_format.has_code
-            || board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty())
-            || crate::board::matching_groups::has_pair_matching(&board.matching_groups)
-            || board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default())
-            || board.zones.iter().any(|zone| zone.options.hatch.is_some())
-            || board.zones.iter().any(|zone| zone.outline_tie.is_some())
-            || !board.waivers.is_empty()
-            || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
-            || board.vias.iter().any(|via| via.span.is_some()))
-        && !checks.placement_format.has_pad_overrides
-    {
-        bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
+    if writes_pad_override_format_marker(board, checks.has_stitch_groups, checks.drawing_format, checks.placement_format) {
+        bytes.write_all(PAD_OVERRIDE_FORMAT_MARKER).map_err(|e| e.to_string())?;
     }
     if let Some(rules) = &board.rules {
         rules.validate()?;
@@ -7378,12 +7427,16 @@ mod tests {
     }
 
     /// Omitted `reference_intent` byte accounting matches the exact bytes `encode_documents`
-    /// writes into `board.json` across every combination of sections, enforces board and folder
-    /// limits without charging `project.json`, and keeps `clipboard::validate_candidate` aligned
-    /// with Save at the 48 MiB folder total boundary.
+    /// writes into `board.json` across every combination of sections and `pad_override_format`
+    /// marker states, enforces board and folder limits without charging `project.json` (including
+    /// after flat-board folder adoption), and keeps `clipboard::validate_candidate` aligned with
+    /// Save at the 48 MiB folder total boundary.
     #[test]
     fn reference_intent_omitted_bytes_match_encoder_and_folder_limit() {
-        use super::{Documents, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, check_omitted_document_bytes, reference_intent_entry_bytes};
+        use super::{
+            Documents, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, PAD_OVERRIDE_FORMAT_MARKER, check_omitted_document_bytes,
+            reference_intent_entry_bytes, reference_intent_omitted_bytes,
+        };
         use crate::board::reference_intent::StoredReferenceIntent;
 
         let session = routed_fixture();
@@ -7394,6 +7447,7 @@ mod tests {
         let plain_docs = encode_documents(plain.clone()).unwrap();
         let plain_board_len = plain_docs[&board_path].len();
         assert_eq!(reference_intent_entry_bytes(&plain.board.reference_intent).unwrap(), 0);
+        assert_eq!(reference_intent_omitted_bytes(&plain.board, &plain.board.reference_intent).unwrap(), 0);
 
         let profile_id = uuid::Uuid::from_u128(0x1157);
         let samples = [
@@ -7409,13 +7463,63 @@ mod tests {
         let mut last_with_intent = None;
         for sample in samples {
             let intent: StoredReferenceIntent = serde_json::from_value(sample).unwrap();
-            let counted = reference_intent_entry_bytes(&intent).unwrap();
+            let counted = reference_intent_omitted_bytes(&plain.board, &intent).unwrap();
+            assert_eq!(counted, reference_intent_entry_bytes(&intent).unwrap());
             let mut with_intent = (*plain).clone();
             Arc::make_mut(&mut with_intent.board).reference_intent = Arc::new(intent);
             let with_docs = encode_documents(Arc::new(with_intent.clone())).unwrap();
             assert_eq!(with_docs[&board_path].len() - plain_board_len, counted);
             last_with_intent = Some((with_intent, counted));
         }
+
+        // With `pad_override_format` set and no pad overrides, clearing `reference_intent`
+        // drops the board back to format 60 and removes `"pad_override_format": true`.
+        let (with_intent, entry_bytes) = last_with_intent.unwrap();
+        let intent = (*with_intent.board.reference_intent).clone();
+        assert!(entry_bytes > 0);
+        let mut pad_fmt_without = (*plain).clone();
+        Arc::make_mut(&mut pad_fmt_without.board).pad_override_format = true;
+        let pad_fmt_without_docs = encode_documents(Arc::new(pad_fmt_without.clone())).unwrap();
+        assert_eq!(super::document_format(&pad_fmt_without_docs[&board_path]).as_deref(), Some(super::PAD_OVERRIDE_BOARD_FORMAT));
+        let mut pad_fmt_with = pad_fmt_without.clone();
+        Arc::make_mut(&mut pad_fmt_with.board).reference_intent = Arc::new(intent.clone());
+        let pad_fmt_with_docs = encode_documents(Arc::new(pad_fmt_with.clone())).unwrap();
+        assert_eq!(super::document_format(&pad_fmt_with_docs[&board_path]).as_deref(), Some(super::REFERENCE_INTENT_BOARD_FORMAT));
+        let pad_fmt_omitted = reference_intent_omitted_bytes(&pad_fmt_without.board, &intent).unwrap();
+        assert_eq!(pad_fmt_omitted, entry_bytes + PAD_OVERRIDE_FORMAT_MARKER.len());
+        assert_eq!(pad_fmt_with_docs[&board_path].len() - pad_fmt_without_docs[&board_path].len(), pad_fmt_omitted);
+        let validated_pad_fmt = crate::clipboard::validate_candidate(pad_fmt_with.clone()).unwrap();
+        assert!(validated_pad_fmt.board.pad_override_format);
+        assert_eq!(validated_pad_fmt.board.reference_intent, with_intent.board.reference_intent);
+
+        // When another feature already emits `"pad_override_format": true` on the temporary board,
+        // the marker bytes are not double-counted.
+        let mut keep_layout_without = pad_fmt_without.clone();
+        Arc::make_mut(&mut keep_layout_without.board).dimension_follow = crate::board::relations::Follow::KeepLayout;
+        let keep_layout_without_docs = encode_documents(Arc::new(keep_layout_without.clone())).unwrap();
+        let mut keep_layout_with = keep_layout_without.clone();
+        Arc::make_mut(&mut keep_layout_with.board).reference_intent = Arc::new(intent.clone());
+        let keep_layout_with_docs = encode_documents(Arc::new(keep_layout_with)).unwrap();
+        let keep_layout_omitted = reference_intent_omitted_bytes(&keep_layout_without.board, &intent).unwrap();
+        assert_eq!(keep_layout_omitted, entry_bytes);
+        assert_eq!(keep_layout_with_docs[&board_path].len() - keep_layout_without_docs[&board_path].len(), keep_layout_omitted);
+
+        // When an actual pad override remains, Save omits the marker either way.
+        let mut override_without = pad_fmt_without;
+        {
+            let board = Arc::make_mut(&mut override_without.board);
+            let fp_key = board.footprints()[0].key().unwrap();
+            let mut pad = board.definitions[&fp_key].pads[0].clone();
+            pad.width_nm += 50_000;
+            board.footprints_mut()[0].pad_overrides.insert(pad.number.clone(), pad);
+        }
+        let override_without_docs = encode_documents(Arc::new(override_without.clone())).unwrap();
+        let mut override_with = override_without.clone();
+        Arc::make_mut(&mut override_with.board).reference_intent = Arc::new(intent.clone());
+        let override_with_docs = encode_documents(Arc::new(override_with)).unwrap();
+        let override_omitted = reference_intent_omitted_bytes(&override_without.board, &intent).unwrap();
+        assert_eq!(override_omitted, entry_bytes);
+        assert_eq!(override_with_docs[&board_path].len() - override_without_docs[&board_path].len(), override_omitted);
 
         // Omitted board bytes count against board.json and folder total, not against project.json.
         let mut docs = Documents::new();
@@ -7438,14 +7542,25 @@ mod tests {
 
         // Encoder omitted-board check enforces exact headroom and validate_candidate retains intent
         // without validating it against the temporary empty net registry.
-        let (with_intent, intent_bytes) = last_with_intent.unwrap();
-        assert!(intent_bytes > 0);
         let board_headroom = MAX_DOCUMENT_BYTES - plain_board_len;
         assert!(super::encode_documents_with_omitted_bytes(plain.clone(), 0, board_headroom).is_ok());
-        assert!(super::encode_documents_with_omitted_bytes(plain, 0, board_headroom + 1).unwrap_err().contains(&board_path));
+        assert!(super::encode_documents_with_omitted_bytes(plain.clone(), 0, board_headroom + 1).unwrap_err().contains(&board_path));
         let expected_intent = with_intent.board.reference_intent.clone();
         let validated = crate::clipboard::validate_candidate(with_intent).unwrap();
         assert_eq!(validated.board.reference_intent, expected_intent);
+
+        // Legacy flat-board snapshots adopt board folders during encoding; omitted board bytes
+        // must still be checked against the adopted board document path.
+        let mut flat = (*plain).clone();
+        flat.layout = None;
+        let flat = Arc::new(flat);
+        assert_eq!(flat.board_document_path().as_deref(), Some("board.json"));
+        let flat_docs = encode_documents(flat.clone()).unwrap();
+        let adopted_board_path = project_board_path(&flat_docs[ENTRY_POINT]).unwrap().unwrap();
+        assert_ne!(adopted_board_path, "board.json");
+        let flat_headroom = MAX_DOCUMENT_BYTES - flat_docs[&adopted_board_path].len();
+        assert!(super::encode_documents_with_omitted_bytes(flat.clone(), 0, flat_headroom).is_ok());
+        assert!(super::encode_documents_with_omitted_bytes(flat, 0, flat_headroom + 1).unwrap_err().contains(&adopted_board_path));
     }
 
     /// The rows estimate counts the local-net list, so writing it does not grow the progress total:

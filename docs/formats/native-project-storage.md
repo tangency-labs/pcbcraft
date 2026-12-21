@@ -914,8 +914,19 @@ optionally, including `silkscreen.text_readability`. A tied zone stores only `pu
 object. The zone's `points` store its generated polygon. They must match the inset of the straight
 Board Outline, ignoring starting vertex and winding. For positive pullbacks, loading allows up to
 2 nm of rounding per vertex and retains the stored points. Zero pullback requires an exact match.
-Earlier headers refuse `outline_tie`. Breaking the last tie keeps
-the polygon and returns the board to the format its remaining records need.
+Earlier headers refuse `outline_tie`. Builds whose newest board format is 100 or lower report a
+format 101 board as saved by a newer release. Breaking the last tie keeps the polygon and returns
+the board to the format its remaining records need.
+
+The separate [unsaved-work recovery store](#unsaved-work-recovery-store) uses the same split codec.
+When desktop **Recovery snapshots** is enabled, creating an outline tie can record a format 101
+snapshot or edit before the first Save. Restarting in a build that reads only up to format 100
+refuses to replay that entry without deleting it, even while the saved project remains readable,
+and breaking ties in a saved copy does not convert a separate recovery entry. Choose **Keep for
+later** rather than **Discard**, and recover the entry in a format-101-capable build or copy the
+recovery files to a separate location before opening other projects with recovery enabled: **Keep
+for later** does not prevent automatic cleanup (more than 14 days old or outside the newest 16
+entries). The [advice for format 96](#reference-only-board-relations) applies here too.
 
 ### Straight-via teardrop intents
 
