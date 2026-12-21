@@ -301,9 +301,15 @@ impl Package {
             }
         }
         if let Some((drill_file, scheduled)) = via_protection {
+            // Blind and buried vias are drilled in files named after the plated one, such as
+            // `-PTH-L1-L2.drl`.
+            let span_files = drill_file.strip_suffix(".drl").map(|stem| format!("{stem}-L"));
             let hits: BTreeSet<_> = layers
                 .iter()
-                .filter(|layer| layer.name == drill_file && layer.role == LayerRole::PlatedDrill)
+                .filter(|layer| {
+                    layer.role == LayerRole::PlatedDrill
+                        && (layer.name == drill_file || span_files.as_ref().is_some_and(|stem| layer.name.starts_with(stem.as_str())))
+                })
                 .flat_map(|layer| &layer.marks)
                 .filter_map(|mark| match mark {
                     Mark::Stroke { ends: [a, b], diameter_nm } if a == b => Some((a.x_nm, a.y_nm, *diameter_nm)),

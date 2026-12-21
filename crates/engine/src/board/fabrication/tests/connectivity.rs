@@ -256,7 +256,7 @@ fn a_non_plated_hole_through_a_track_breaks_the_connection() {
     let mut files = export(&s);
     files.push(Output {
         name: "control-NPTH.drl".into(),
-        contents: drill_file(resolved.frame(), &same_coordinates_id(resolved), DrillPlating::NonPlated, 4, holes),
+        contents: drill_file(resolved.frame(), &same_coordinates_id(resolved), DrillPlating::NonPlated, [1, 4], 4, holes),
     });
 
     let report = check(&s, &files);
