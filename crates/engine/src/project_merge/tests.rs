@@ -1094,7 +1094,7 @@ fn removal_limit_in_renumbered_id_range_survives_merge() {
         let symbol = resistor(session, 4);
         rename(session, &symbol, "R60");
         update_board(session);
-        let last = session.project().unwrap().numeric_id_high_water;
+        let last = session.project().unwrap().numeric_id_high_water.unwrap();
         let limit = (after + 1..=last).find(|&n| n != u64::from(crate::board::update::DEFAULT_REMOVAL_LIMIT)).unwrap();
         chosen = u32::try_from(limit).unwrap();
         apply(session, crate::SET_REMOVAL_LIMIT, json!({"limit":chosen}));

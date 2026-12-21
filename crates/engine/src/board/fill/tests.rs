@@ -1663,7 +1663,8 @@ fn unconnected_island_area_limit_removes_only_small_unconnected_islands() {
     set_zone_options(&mut s, Options { min_unconnected_island_area_nm2: super::super::zones::MAX_ISLAND_AREA_NM2, ..options }).unwrap();
 }
 
-const REFERENCE_INTENT_ERROR: &str = "reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101";
+const REFERENCE_INTENT_ERROR: &str =
+    "reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101";
 
 /// Only a zone with the unconnected-island area limit needs board format 73. Clearing the limit
 /// or undoing it restores the earlier bytes. Earlier headers refuse the field, format 73

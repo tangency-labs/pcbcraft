@@ -340,9 +340,7 @@ fn jumper_waiver_and_blind_via_share_one_board_format() {
     assert_eq!(record["rules"]["format"], "pcbcraft-rules/2");
     assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
 
-    limited
-        .apply(crate::SET_REMOVAL_LIMIT, &json!({"board":board,"limit":4,"expected_revision":limited.revision()}))
-        .unwrap();
+    limited.apply(crate::SET_REMOVAL_LIMIT, &json!({"board":board,"limit":4,"expected_revision":limited.revision()})).unwrap();
     let with_limit = encode_documents(limited.snapshot().unwrap()).unwrap();
     let limit_record: Value = serde_json::from_slice(&with_limit[&path]).unwrap();
     assert_eq!(limit_record["format"], "pcbcraft-board/101");
