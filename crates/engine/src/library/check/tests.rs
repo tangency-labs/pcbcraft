@@ -1730,6 +1730,7 @@ fn paste_coverage_and_window_ratio_use_resolved_openings() {
     let exact_500 = run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":100_000,"area_ratio_min_per_mille":500}));
     assert_eq!(exact_500["findings"][0]["measured"], json!({"value":500,"unit":"per_mille"}));
     assert_eq!(exact_500["findings"][0]["limit"], json!({"value":500,"unit":"per_mille","comparator":"exclusive_min"}));
+    assert_eq!(exact_500["findings"][0]["basis"]["kind"], "project_rule");
     assert_eq!(
         run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":100_000,"area_ratio_min_per_mille":499}))["findings"],
         json!([])
@@ -1737,6 +1738,22 @@ fn paste_coverage_and_window_ratio_use_resolved_openings() {
     let at_667 = run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":75_000,"area_ratio_min_per_mille":667}));
     assert_eq!(at_667["findings"][0]["measured"], json!({"value":666,"unit":"per_mille"}));
     assert_eq!(at_667["findings"][0]["limit"], json!({"value":667,"unit":"per_mille","comparator":"exclusive_min"}));
+    assert_eq!(at_667["findings"][0]["basis"]["kind"], "project_rule");
+    // A 350000 nm square on default 0.125 mm foil has ratio 0.700: passes IPC-7525 (>0.660), fails configured 800 with project_rule basis.
+    let mut sq = doc.clone();
+    sq["pads"] = json!([{
+        "number":"1", "center":{"x_nm":0,"y_nm":0}, "width_nm":350_000,"height_nm":350_000,
+        "shape":"rectangle", "rotation":0, "copper":"component_side"
+    }]);
+    assert_eq!(run(&mut fixture, &sq, json!({}))["findings"], json!([]));
+    let custom_min = run(&mut fixture, &sq, json!({"area_ratio_min_per_mille":800}));
+    assert_eq!(custom_min["findings"][0]["rule"], "pad.paste.area_ratio");
+    assert_eq!(custom_min["findings"][0]["measured"], json!({"value":700,"unit":"per_mille"}));
+    assert_eq!(custom_min["findings"][0]["limit"], json!({"value":800,"unit":"per_mille","comparator":"exclusive_min"}));
+    assert_eq!(
+        custom_min["findings"][0]["basis"],
+        json!({"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Paste coverage"})
+    );
     let id = fixture.footprint.id.clone();
     let both = run(&mut fixture, &doc, json!({"exposed_pads":{(id):["EP"]}}));
     assert_eq!(both["counts"]["warning"], 2);
@@ -1750,7 +1767,13 @@ fn paste_coverage_and_window_ratio_use_resolved_openings() {
     let bad_report = run(&mut fixture, &bad, json!({}));
     assert_eq!(bad_report["totals"]["pad.number.repeated"], 1);
     assert_eq!(bad_report["totals"]["paste.pad.coverage"], 0);
-    for invalid in [json!({"exposed_pads":{"missing":["EP"]}}), json!({"stencil_thickness_nm":0}), json!({"coverage_min_ppm":800_000})] {
+    for invalid in [
+        json!({"exposed_pads":{"missing":["EP"]}}),
+        json!({"stencil_thickness_nm":0}),
+        json!({"coverage_min_ppm":800_000}),
+        json!([500_000, 800_000, 125_000, 660, {}]),
+        json!([]),
+    ] {
         assert!(matches!(
             fixture.session.execute(CHECK, &json!({"documents":fixture.documents,"paste":invalid})),
             Err(CommandError::InvalidParams(_))

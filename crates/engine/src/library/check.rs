@@ -1497,7 +1497,9 @@ fn geometry_findings(footprint: &FootprintCapture, paste_options: &PasteOptions,
         if let Some(value) = undersized_pad_area_ratio_per_mille(&occurrence.pad, footprint.process, paste_options) {
             let limit =
                 Limit { value: i64::from(paste_options.area_ratio_min_per_mille), unit: Unit::PerMille, comparator: Comparator::ExclusiveMin };
-            let basis = if paste_options.stencil_thickness_nm == DEFAULT_STENCIL_THICKNESS_NM {
+            let basis = if paste_options.area_ratio_min_per_mille != DEFAULT_AREA_RATIO_MIN_PER_MILLE {
+                Basis::ProjectRule { doc: "docs/libraries/footprint-schema.md", section: "Paste coverage" }
+            } else if paste_options.stencil_thickness_nm == DEFAULT_STENCIL_THICKNESS_NM {
                 paste.basis()
             } else {
                 Basis::Standard {
@@ -1877,7 +1879,11 @@ pub(crate) fn execute(params: &Value, catalog: &Catalog, cancel: Option<Arc<Atom
         severity: params.get("severity").map(BTreeMap::deserialize).transpose().map_err(invalid)?.unwrap_or_default(),
     };
     let mut output = Budget::report(MAX_REPORT_BYTES).with_cancel(cancel);
-    let paste = params.get("paste").map(PasteOptions::deserialize).transpose().map_err(invalid)?.unwrap_or_default();
+    let paste = match params.get("paste") {
+        Some(value) if value.is_object() => PasteOptions::deserialize(value).map_err(invalid)?,
+        Some(_) => return Err(CommandError::InvalidParams("paste must be a JSON object".into())),
+        None => PasteOptions::default(),
+    };
     let capture = command_failure(Capture::with_paste(&documents, item.as_ref(), record.as_ref(), catalog, &mut work, &mut output, paste))?;
     let report = command_failure(check_with(&capture, &options, RULES))?;
     serde_json::to_value(report).map_err(invalid)

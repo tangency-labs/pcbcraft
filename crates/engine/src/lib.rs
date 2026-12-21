@@ -1660,8 +1660,8 @@ impl ParamKind {
             }
             Self::CheckSeverities => Err("must map at most 64 rule IDs to error, warning or info"),
             Self::CheckPaste
-                if serde_json::from_value::<library::check::PasteOptions>(value.clone())
-                    .is_ok_and(|options| options.validate().is_ok()) =>
+                if value.is_object()
+                    && serde_json::from_value::<library::check::PasteOptions>(value.clone()).is_ok_and(|options| options.validate().is_ok()) =>
             {
                 Ok(())
             }

@@ -759,7 +759,8 @@ default (a thickness inside the IPC-7525 Table 1 ranges for 0.5 mm pitch QFP,
 (`pcbcraft-footprint/9` and later), process paste margins and ratios
 (`pcbcraft-footprint/14` and later, inherited from footprint process defaults),
 or the mounting land on an ordinary surface pad. Explicitly omitted or closed
-paste apertures produce no paste finding. Lands without the positive size the
+paste apertures produce no area-ratio finding, but the absence of mounting paste
+counts as zero coverage on selected exposed pads. Lands without the positive size the
 format requires are not measured; strict loading reports them.
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
