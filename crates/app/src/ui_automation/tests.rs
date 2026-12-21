@@ -5025,3 +5025,84 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
 }
+
+/// The routing modifier pickers in Preferences → PCB Editor and the post-placement shortcut key
+/// picker + Reset button in Preferences → Shortcuts publish live MCP targets for the selectors
+/// and their options, keeping colliding modifier options disabled.
+#[test]
+fn routing_modifier_and_post_placement_shortcut_pickers_are_named_live_targets() {
+    use crate::preferences::{CustomShortcut, PreferencesWindow, RouteClickModifier, ShortcutKey};
+
+    let mut h = ready_board();
+    h.set_size(egui::vec2(1400.0, 1000.0));
+
+    // 1. Preferences → PCB Editor: select both routing click modifiers by live named handles.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_pcb_editor(h.state().preferences.clone()));
+    h.run();
+    let routing_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:"})).unwrap();
+    let routing_names: Vec<_> =
+        routing_handles["handles"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str().map(str::to_string)).collect();
+    assert!(routing_names.contains(&"preferences:routing:continue_past_contact_modifier".to_string()), "{routing_names:?}");
+    assert!(routing_names.contains(&"preferences:routing:remove_loops_modifier".to_string()), "{routing_names:?}");
+
+    click_handle(&mut h, "preferences:routing:continue_past_contact_modifier");
+    let continue_opts = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:continue_past_contact_modifier:"})).unwrap();
+    let continue_list: Vec<_> = continue_opts["handles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| Some((e["name"].as_str()?.to_string(), e["enabled"].as_bool()?)))
+        .collect();
+    assert!(continue_list.contains(&("preferences:routing:continue_past_contact_modifier:ctrl_alt".into(), true)), "{continue_list:?}");
+    assert!(
+        continue_list.contains(&("preferences:routing:continue_past_contact_modifier:alt_shift".into(), false)),
+        "colliding loop-removal modifier must be published as disabled: {continue_list:?}"
+    );
+    click_handle(&mut h, "preferences:routing:continue_past_contact_modifier:ctrl_alt");
+
+    click_handle(&mut h, "preferences:routing:remove_loops_modifier");
+    let loop_opts = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:remove_loops_modifier:"})).unwrap();
+    let loop_list: Vec<_> =
+        loop_opts["handles"].as_array().unwrap().iter().filter_map(|e| Some((e["name"].as_str()?.to_string(), e["enabled"].as_bool()?))).collect();
+    assert!(loop_list.contains(&("preferences:routing:remove_loops_modifier:alt".into(), true)), "{loop_list:?}");
+    assert!(
+        loop_list.contains(&("preferences:routing:remove_loops_modifier:ctrl_alt".into(), false)),
+        "newly chosen continue-past-contact modifier must now be disabled here: {loop_list:?}"
+    );
+    click_handle(&mut h, "preferences:routing:remove_loops_modifier:alt");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.continue_past_contact_modifier, RouteClickModifier::CtrlAlt);
+    assert_eq!(h.state().preferences.routing.remove_loops_modifier, RouteClickModifier::Alt);
+
+    // 2. Preferences → Shortcuts: change the post-placement shortcut key via live targets, then Reset.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_shortcuts(h.state().preferences.clone(), &h.state().keymap));
+    h.run();
+    let reveal_shortcuts = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+            return;
+        }
+        for _ in 0..30 {
+            if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+                return;
+            }
+            command(h, "ui.scroll", json!({"window":0,"target":{"x":780.0,"y":500.0},"delta_x":0,"delta_y":-180})).unwrap();
+            assert_eq!(finish(h)["state"], "completed");
+            h.run();
+        }
+        panic!("{handle} never came into view");
+    };
+    reveal_shortcuts(&mut h, "preferences:shortcuts:remove_loops_key");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"preferences:shortcuts:remove_loops_reset"})).is_ok());
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_key");
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_key:g");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.post_placement_shortcut.key, ShortcutKey::G);
+
+    // Reopen Shortcuts and click Reset by named target.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_shortcuts(h.state().preferences.clone(), &h.state().keymap));
+    h.run();
+    reveal_shortcuts(&mut h, "preferences:shortcuts:remove_loops_reset");
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_reset");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.post_placement_shortcut, CustomShortcut::default());
+}

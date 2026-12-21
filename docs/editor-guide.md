@@ -1773,7 +1773,9 @@ three modes or a per-net **Remove loops** override is enabled):
 - **Automatic loop removal** (default **on**): closing a loop on the same net while routing
   or shaping an existing track (**D** / drag) previews the old segments (including cut spans
   of split straight tracks), arcs and redundant internal vias that will be removed. The
-  removal overlay includes affected copper on hidden layers without turning those layers on.
+  removal overlay includes affected copper on hidden layers without turning those layers on;
+  if affected old copper extends outside the viewport, cleanup waits with an edge indicator
+  until you pan or zoom it into view (or press **Esc** to cancel).
   The edit and cleanup commit together in one undo step across Walkaround, Highlight, Shove,
   Shove-through-vias, and Stop modes. Canceling (**Esc** or **Cancel**) leaves the board
   unchanged. A free Highlight drag that allows copper collisions skips cleanup and
@@ -1796,8 +1798,11 @@ three modes or a per-net **Remove loops** override is enabled):
   same undo step. This also applies to the click that places an ordinary route onto a
   selected circle guide, before you start the guided arc.
 - **Post-placement "Remove loops from last route" shortcut** (default **off**;
-  customizable in **Preferences → Shortcuts**, default **Alt+L**): whenever an interactive
-  route finishes without loop removal, the editor remembers that route's tracks, vias, and
+  customizable in **Preferences → Shortcuts**, default **Alt+L**): must be enabled **before**
+  placing a route so the editor records that route at commit time (enabling it afterward
+  cannot recover a previously placed route, and radius or circle-guide placements do not
+  record a last-route receipt). Whenever an ordinary interactive route finishes without loop
+  removal while this option is enabled, the editor remembers that route's tracks, vias, and
   board revision until the next board edit or Undo. Pressing the shortcut runs
   cleanup on just that recorded route as one separate undo step (the first Undo restores the old span while
   keeping the new route; a second Undo removes the new route). If no eligible last route
@@ -1824,8 +1829,11 @@ teardrops in `removed_teardrops`) of the cycle closed by the new route in the
 same undo step, splitting straight segments at interior contact points so
 surviving outer tails stay intact (a teardrop on a split segment moves to the
 tail that still ends at its via) while pad connectivity and copper outside the
-cycle remain unchanged; a ring that already had two old paths keeps both. Loop
-removal works alongside `replacements` and `via_moves` (excluding displaced
+cycle remain unchanged; a ring that already had two old paths keeps both. On
+`pcb.reshape_tracks`, if `mode: "highlight"` is combined with `allow_copper_collisions: true`,
+loop cleanup is skipped even when `remove_loops: true`, and the report includes
+`"cleanup_skipped": "allow_copper_collisions"` so callers do not assume the old span was
+removed. Loop removal works alongside `replacements` and `via_moves` (excluding displaced
 copper from loop removal) and keeps and reports old paths that are wider than
 the new route, contain locked copper, contain an internal via with an explicit
 net assignment (including board-local net assignments) or a test-point mark,

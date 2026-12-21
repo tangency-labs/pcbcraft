@@ -1247,6 +1247,12 @@ impl State {
         self.preparation.painted_preview()
     }
 
+    /// Whether the prepared removal overlay currently extends outside the visible canvas.
+    #[cfg(test)]
+    pub(crate) fn preview_clipped_for_test(&self) -> bool {
+        self.preparation.preview_clipped()
+    }
+
     /// Current loop-removal preview for interactive routing and shaping tests.
     #[cfg(test)]
     pub(crate) fn loop_removal_preview_for_test(&self) -> Option<pcbcraft_engine::board::track::preparation::LoopRemovalPreview> {
@@ -1350,7 +1356,9 @@ impl State {
     }
     /// Current preparation state for the focused route's status bar.
     pub(super) fn preparation_status(&self) -> Option<String> {
-        if self.segment.is_some() && self.preparation.shove_landing().is_some() {
+        if self.preparation.preview_clipped() {
+            self.preparation.status()
+        } else if self.segment.is_some() && self.preparation.shove_landing().is_some() {
             Some("Shove reached the clearance limit".into())
         } else if self.planning.status().is_some() && !self.planning.current_ready() {
             self.planning.status()
@@ -2180,7 +2188,7 @@ fn shape_menu(ui: &mut Ui, routing: RoutingPreferences, loop_toggle_key: &str, p
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
     if ui.input_mut(|input| input.consume_key(keys, egui::Key::Escape)) {
         ui.close();
-        return None;
+        return Some(ShapeAction::Cancel);
     }
     if MenuItem::new("Auto-clean up tracks").toggle(routing.auto_remove_loops).shortcut(loop_toggle_key).show(ui) {
         return Some(ShapeAction::ToggleAutoCleanup);
@@ -3718,47 +3726,96 @@ pub(super) fn paint(
 /// Highlight old track spans (including cut spans of split tracks) and vias that automatic
 /// cleanup would remove when the active route or track-shaping edit commits.
 /// Removal ink is independent of ordinary layer visibility: even a hidden detour is at risk.
+/// Publication is authorized only when every affected item lies inside the visible canvas; any
+/// off-screen affected copper holds publication and shows a directional edge indicator.
 pub(super) fn paint_loop_removal_preview(painter: &egui::Painter, rect: Rect, camera: &Camera, view: BoardView<'_>, state: &mut State) {
     let Some(preview) = state.loop_removal_preview() else { return };
+    let clip = painter.clip_rect().intersect(rect);
+    let mut all_visible = clip.is_positive();
+    let mut has_item = false;
+    let mut offscreen: Option<Rect> = None;
+    let mut note_point = |pos: Pos2| {
+        if !clip.contains(pos) {
+            all_visible = false;
+            let point_rect = Rect::from_pos(pos);
+            offscreen = Some(offscreen.map_or(point_rect, |bounds| bounds.union(point_rect)));
+        }
+    };
     for span in &preview.removed_segments {
-        pcbcraft_chrome::board::removal_track(
-            painter,
-            [camera.screen(span.start, rect), camera.screen(span.end, rect)],
-            width_px(camera, rect, span.width_nm),
-        );
+        has_item = true;
+        let a = camera.screen(span.start, rect);
+        let b = camera.screen(span.end, rect);
+        note_point(a);
+        note_point(b);
+        pcbcraft_chrome::board::removal_track(painter, [a, b], width_px(camera, rect, span.width_nm));
     }
     let arcs = view.arc_tracks();
     for id in &preview.removed_arcs {
         if let Ok(index) = arcs.binary_search_by_key(id, |arc| arc.id) {
+            has_item = true;
+            let arc = &arcs[index];
+            let Ok(geometry) = ArcGeometry::from_track(arc) else {
+                state.preparation.clipped_removals();
+                return;
+            };
+            let [left, top, right, bottom] = geometry.bounds();
+            let screen = |x: f64, y: f64| camera.screen(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }, rect);
+            for corner in [screen(left, top), screen(right, top), screen(right, bottom), screen(left, bottom)] {
+                note_point(corner);
+            }
             let color = pcbcraft_chrome::canvas_scheme::active().collision;
             paint_arc(
                 painter,
                 camera,
                 rect,
-                &arcs[index],
+                arc,
                 color,
                 &mut pcbcraft_chrome::board::TrackLabels::new(painter.clone()),
                 pcbcraft_chrome::board::PreviewState::commit(false),
             );
         } else {
+            state.preparation.clipped_removals();
             return;
         }
     }
     let vias = view.vias();
     for id in &preview.removed_vias {
         if let Ok(index) = vias.binary_search_by_key(id, |via| via.id) {
+            has_item = true;
             let via = &vias[index];
+            let center = camera.screen(via.at, rect);
+            note_point(center);
             pcbcraft_chrome::board::removal_via(
                 painter,
-                camera.screen(via.at, rect),
+                center,
                 width_px(camera, rect, via.diameter_nm) / 2.,
                 width_px(camera, rect, via.drill_nm) / 2.,
             );
         } else {
+            state.preparation.clipped_removals();
             return;
         }
     }
-    state.preparation.painted_removals(painter.ctx().cumulative_frame_nr());
+    if all_visible && has_item {
+        state.preparation.painted_removals(painter.ctx().cumulative_frame_nr());
+    } else {
+        if clip.is_positive()
+            && let Some(offscreen) = offscreen
+        {
+            let color = pcbcraft_chrome::canvas_scheme::active().collision;
+            let inset = if clip.width() > 20. && clip.height() > 20. { clip.shrink(10.) } else { clip };
+            let target = offscreen.center();
+            let anchor = inset.clamp(target);
+            let dir = (target - anchor).normalized();
+            let dir = if dir.is_finite() && dir.length_sq() > 0. { dir } else { egui::vec2(1., 0.) };
+            let perp = egui::vec2(-dir.y, dir.x);
+            let tip = anchor + dir * 6.;
+            let left = anchor - dir * 4. + perp * 5.;
+            let right = anchor - dir * 4. - perp * 5.;
+            painter.add(egui::Shape::convex_polygon(vec![tip, left, right], color, egui::Stroke::NONE));
+        }
+        state.preparation.clipped_removals();
+    }
 }
 
 /// Paint fixed blockers over the proposal so even a coincident route cannot cover the highlight.

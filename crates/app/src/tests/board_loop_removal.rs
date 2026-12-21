@@ -2475,3 +2475,159 @@ fn per_net_remove_loops_keeps_via_policy_editable_when_global_triggers_off() {
     let router_vias = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
     assert!(router_vias.accesskit_node().is_disabled(), "Router Settings must disable via toggle when no cleanup trigger is active");
 }
+
+/// Pressing Escape while the track-shaping right-click menu is open closes the menu and cancels
+/// the active shaping drag (matching the Cancel item's `Esc` hint and `route_menu`).
+#[test]
+fn escape_in_open_shape_menu_cancels_active_track_drag() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    let rev0 = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    let trunk_mid = p((a1.x_nm + a2.x_nm) / 2, -5_080_000);
+    h.hover_at(at(&h, trunk_mid));
+    h.run();
+    h.key_press(Key::D);
+    h.run_steps(6);
+    assert!(h.state().views.active.board.tracks.dragging());
+
+    right_click_route(&mut h, trunk_mid);
+    assert!(h.state().views.active.board.tracks.dragging(), "opening shape menu keeps drag active");
+    assert!(h.query_by_label("Cancel").is_some(), "shape menu should be open");
+
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.query_by_label("Cancel").is_none(), "Escape should close shape menu");
+    assert!(!h.state().views.active.board.tracks.dragging(), "Escape in shape menu must cancel active drag");
+    assert_eq!(h.state().session.revision(), rev0);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// When automatic loop removal would delete copper outside the visible viewport, publication stays
+/// held with an outside-view status until the user cancels with Escape or pans/zooms all affected
+/// copper into view (and panning back off-screen before the next frame keeps it held).
+#[test]
+fn clipped_loop_removal_preview_holds_commit_until_visible_or_cancelled() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    let trunk_y = -5_080_000;
+    add_horizontal_trunk(&mut h, a1, a2, trunk_y, 250_000);
+    let pt_a = p(2_540_000, trunk_y);
+    let pt_b = p(10_160_000, trunk_y);
+    let original = tracks(&h);
+    let rev0 = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let full_center = h.state().views.active.camera.center();
+    let full_zoom = h.state().views.active.camera.zoom();
+
+    let start_and_finish_clipped = |h: &mut Harness<'_, PcbApp>| {
+        h.state_mut().views.active.camera.set_zoom(full_zoom);
+        h.state_mut().views.active.camera.center_on(full_center);
+        h.run();
+        h.key_press(Key::X);
+        h.run();
+        click_route(h, pt_a);
+        click_route(h, p(pt_a.x_nm, -8_890_000));
+        click_route(h, p(pt_b.x_nm, -8_890_000));
+
+        // Zoom tightly onto B so A (the other end of the removed old span) lies outside the canvas.
+        h.state_mut().views.active.camera.set_zoom(12.0);
+        h.state_mut().views.active.camera.center_on(pt_b);
+        h.run_steps(5);
+        let canvas = h.get_by_label("PCB canvas").rect();
+        assert!(!canvas.contains(at(h, pt_a)), "start of old span must be outside the viewport");
+        assert!(canvas.contains(at(h, pt_b)), "finishing contact must be inside the viewport");
+
+        cold_click(h, pt_b, Modifiers::NONE);
+        for _ in 0..200 {
+            if h.state().views.active.board.tracks.preview_clipped_for_test() {
+                break;
+            }
+            h.step();
+        }
+    };
+
+    // 1. Clipped commit stays held, settles without repaint spin, and Escape cancels cleanly.
+    start_and_finish_clipped(&mut h);
+    h.run();
+    assert_eq!(h.state().session.revision(), rev0, "clipped loop removal must not publish");
+    assert!(h.state().views.active.board.tracks.preview_clipped_for_test());
+    assert!(!h.state().views.active.board.tracks.painted_loop_preview());
+    let status = h.state().views.active.board.tracks.preparation_status().unwrap_or_default();
+    assert!(status.contains("outside the view"), "expected outside-view status, got: {status:?}");
+    h.key_press(Key::Escape);
+    h.run_steps(20);
+    assert_eq!(h.state().session.revision(), rev0);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    if h.state().views.active.board.tracks.tool {
+        h.key_press(Key::Escape);
+        h.run();
+    }
+
+    // 2. Zooming into view shows one unclipped inspection frame; panning away before the next
+    //    frame keeps publication held; zooming back in commits in one undo step.
+    start_and_finish_clipped(&mut h);
+    assert_eq!(h.state().session.revision(), rev0);
+    assert!(h.state().views.active.board.tracks.preview_clipped_for_test());
+
+    h.state_mut().views.active.camera.set_zoom(full_zoom);
+    h.state_mut().views.active.camera.center_on(full_center);
+    h.step();
+    assert_eq!(h.state().session.revision(), rev0, "first unclipped frame must not publish yet");
+    assert!(h.state().views.active.board.tracks.painted_loop_preview());
+    assert!(!h.state().views.active.board.tracks.preview_clipped_for_test());
+
+    // Pan/zoom away again before the second frame -> must reset gate and keep holding.
+    h.state_mut().views.active.camera.set_zoom(12.0);
+    h.state_mut().views.active.camera.center_on(pt_b);
+    h.run();
+    assert_eq!(h.state().session.revision(), rev0, "panning away before frame 2 must keep holding");
+    assert!(h.state().views.active.board.tracks.preview_clipped_for_test());
+    assert!(!h.state().views.active.board.tracks.painted_loop_preview());
+
+    // Bring affected copper back into view -> commits cleanly in one undo step; Undo restores.
+    h.state_mut().views.active.camera.set_zoom(full_zoom);
+    h.state_mut().views.active.camera.center_on(full_center);
+    super::board_tracks::settle_copper_release(&mut h, rev0);
+    assert_eq!(h.state().session.revision(), rev0 + 1);
+    assert_trunk_replaced(&original, &tracks(&h), pt_a, pt_b);
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Running post-placement `Alt+L` cleanup while Follow circle is armed idle (no guide picked)
+/// cleans up the last route without deactivating Follow circle.
+#[test]
+fn post_placement_last_route_cleanup_keeps_idle_follow_circle_tool_armed() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    let trunk_y = -5_080_000;
+    add_horizontal_trunk(&mut h, a1, a2, trunk_y, 250_000);
+    let pt_a = p(2_540_000, trunk_y);
+    let pt_b = p(10_160_000, trunk_y);
+    let original = tracks(&h);
+
+    h.state_mut().preferences.routing.auto_remove_loops = false;
+    h.state_mut().preferences.routing.post_placement_loop_removal = true;
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, pt_a);
+    click_route(&mut h, p(pt_a.x_nm, -8_890_000));
+    click_route(&mut h, p(pt_b.x_nm, -8_890_000));
+    click_route(&mut h, pt_b);
+    h.key_press(Key::Escape);
+    h.run();
+    let rev_before = h.state().session.revision();
+
+    h.state_mut().start_circle_route();
+    h.run();
+    assert!(h.state().views.active.board.tracks.radius.active && h.state().views.active.board.tracks.radius.guided);
+
+    h.key_press_modifiers(Modifiers::ALT, Key::L);
+    h.run_steps(40);
+    assert_eq!(h.state().session.revision(), rev_before + 1, "Alt+L must clean up the last route");
+    assert_trunk_replaced(&original, &tracks(&h), pt_a, pt_b);
+    assert!(
+        h.state().views.active.board.tracks.radius.active && h.state().views.active.board.tracks.radius.guided,
+        "idle Follow circle tool must stay armed after Alt+L cleanup"
+    );
+}

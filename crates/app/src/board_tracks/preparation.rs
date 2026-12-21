@@ -50,6 +50,7 @@ struct Ready {
     edit: PreparedCopperEdit,
     awaiting_preview: bool,
     first_paint: Option<u64>,
+    preview_clipped: bool,
 }
 
 /// One running route job, one coalesced request and one ready candidate. Context projection
@@ -209,12 +210,28 @@ impl Preparation {
     /// A fixed finish can introduce a cleanup request without a preceding hover.
     pub(super) fn painted_removals(&mut self, frame: u64) {
         if let Some(ready) = &mut self.ready {
+            ready.preview_clipped = false;
             // Allow Escape on the frame following the first visible report. Repeated layout
             // passes in the same frame must not authorize publication.
             if *ready.first_paint.get_or_insert(frame) != frame {
                 ready.awaiting_preview = false;
             }
         }
+    }
+    /// Affected copper extends outside the visible canvas: hold publication and require a fresh
+    /// unclipped frame once the operator pans or zooms it into view.
+    pub(super) fn clipped_removals(&mut self) {
+        if let Some(ready) = &mut self.ready {
+            ready.first_paint = None;
+            ready.preview_clipped = true;
+            if ready.edit.loop_removal_preview().is_some() {
+                ready.awaiting_preview = true;
+            }
+        }
+    }
+    /// Whether the prepared removal overlay currently extends outside the visible canvas.
+    pub(super) fn preview_clipped(&self) -> bool {
+        self.ready.as_ref().is_some_and(|ready| ready.preview_clipped)
     }
     #[cfg(test)]
     pub(super) fn painted_preview(&self) -> bool {
@@ -313,6 +330,13 @@ impl Preparation {
         if let Some(notice) = &self.notice {
             return Some(notice.clone());
         }
+        if self.ready.as_ref().is_some_and(|ready| ready.preview_clipped) {
+            return Some(if self.committing() {
+                "Loop removal extends outside the view — pan or zoom out to inspect, or press Esc to cancel".into()
+            } else {
+                "Loop removal extends outside the view".into()
+            });
+        }
         if self.ready() && !self.collisions.is_empty() {
             return Some("Copper collisions in preview".into());
         }
@@ -372,7 +396,7 @@ impl Preparation {
                         let awaiting_preview = (wanted.key.command == pcbcraft_engine::ADD_TRACKS
                             || shaping && wanted.key.command == pcbcraft_engine::RESHAPE_TRACKS)
                             && edit.loop_removal_preview().is_some();
-                        self.ready = Some(Ready { key: wanted.key.clone(), edit, awaiting_preview, first_paint: None });
+                        self.ready = Some(Ready { key: wanted.key.clone(), edit, awaiting_preview, first_paint: None, preview_clipped: false });
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -668,7 +692,7 @@ impl PcbApp {
                                 tracks.last_route_head = Some((current, layer, point));
                             }
                         }
-                        if tracks.radius.active {
+                        if tracks.radius.active && command != "last route" {
                             if let (Some(route), Some(mut placed_source)) = (route, source) {
                                 placed_source.revision = self.session.revision();
                                 tracks.draft = None;
@@ -726,7 +750,7 @@ impl PcbApp {
                 ctx.request_repaint();
             }
             if tracks.preparation.busy()
-                || tracks.preparation.committing()
+                || (tracks.preparation.committing() && !tracks.preparation.preview_clipped())
                 || tracks.planning.busy()
                 || tracks.planning.committing()
                 || awaiting_preview && (tracks.preparation.ready() || tracks.preparation.refusal().is_some())

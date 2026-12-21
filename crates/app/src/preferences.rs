@@ -184,6 +184,17 @@ impl RouteClickModifier {
         }
     }
 
+    /// Stable automation key for this click modifier.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Alt => "alt",
+            Self::AltShift => "alt_shift",
+            Self::Command => "command",
+            Self::CtrlAlt => "ctrl_alt",
+            Self::CtrlShift => "ctrl_shift",
+        }
+    }
+
     /// Include the mouse button in the platform-specific routing hint.
     pub fn click_label(self, mac: bool) -> String {
         format!("{} + Left Click", self.label(mac))
@@ -1718,6 +1729,7 @@ fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
 fn route_modifier_picker(
     ui: &mut Ui,
     id_salt: &str,
+    handle: &str,
     name: &str,
     current: RouteClickModifier,
     forbidden: RouteClickModifier,
@@ -1730,11 +1742,14 @@ fn route_modifier_picker(
             let collides = option == forbidden;
             let text = if collides { format!("{} ({forbidden_note})", option.click_label(mac)) } else { option.click_label(mac) };
             ui.add_enabled_ui(available && !collides, |ui| {
-                ui.selectable_value(&mut chosen, option, text);
+                let response = ui.selectable_value(&mut chosen, option, text);
+                pcbcraft_chrome::automation::publish(ui, &response, format!("{handle}:{}", option.key()));
             });
         }
     });
+    pcbcraft_chrome::shell::keep_dropdown_above(ui, &combo.response);
     combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), name));
+    pcbcraft_chrome::automation::publish(ui, &combo.response, handle);
     if !current.available(mac) {
         ui.label(pcbcraft_chrome::shell::error("Only available on macOS; choose another modifier on this platform."));
     }
@@ -1770,6 +1785,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
                 let chosen = route_modifier_picker(
                     ui,
                     "preferences_routing_continue_modifier",
+                    "preferences:routing:continue_past_contact_modifier",
                     "Continue past contact modifier",
                     current,
                     routing.remove_loops_modifier,
@@ -1823,6 +1839,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
                 let chosen = route_modifier_picker(
                     ui,
                     "preferences_routing_loop_modifier",
+                    "preferences:routing:remove_loops_modifier",
                     "Loop-removal placement modifier",
                     current,
                     routing.continue_past_contact_modifier,
@@ -1860,7 +1877,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
         );
         settings::hint(
             ui,
-            "Remembers the last route placed without loop removal until the next board edit or undo, so the shortcut removes its redundant loop as one separate undo step. Customize the key in Preferences → Shortcuts.",
+            "When enabled before placing a route, remembers the last route placed without loop removal until the next board edit or undo, so the shortcut removes its redundant loop as one separate undo step. Customize the key in Preferences → Shortcuts.",
         );
         let vias_enabled = routing.via_loop_removal_applicable(data.per_net_loop_removal);
         settings::row_with_keywords(ui, "Remove loops with vias", &["routing", "loop", "loops", "vias", "remove_vias"], |ui| {
@@ -2426,11 +2443,20 @@ fn post_placement_shortcut_row(ui: &mut Ui, shortcut: &mut CustomShortcut, keyma
                     .selected_text(shortcut.key.name())
                     .show_ui(ui, |ui| {
                         for key in ShortcutKey::ALL {
-                            ui.selectable_value(&mut shortcut.key, key, key.name());
+                            let response = ui.selectable_value(&mut shortcut.key, key, key.name());
+                            pcbcraft_chrome::automation::publish(
+                                ui,
+                                &response,
+                                format!("preferences:shortcuts:remove_loops_key:{}", key.name().to_ascii_lowercase()),
+                            );
                         }
                     });
+                pcbcraft_chrome::shell::keep_dropdown_above(ui, &key_combo.response);
                 key_combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Post-placement shortcut key"));
-                if pcbcraft_chrome::controls::small_button(ui, "Reset").clicked() {
+                pcbcraft_chrome::automation::publish(ui, &key_combo.response, "preferences:shortcuts:remove_loops_key");
+                let reset = pcbcraft_chrome::controls::small_button(ui, "Reset");
+                pcbcraft_chrome::automation::publish(ui, &reset, "preferences:shortcuts:remove_loops_reset");
+                if reset.clicked() {
                     *shortcut = CustomShortcut::default();
                 }
             });
