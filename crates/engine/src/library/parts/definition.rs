@@ -210,13 +210,17 @@ impl PartDefinition {
         Ok(())
     }
 
-    /// Validate ratings against the resolved exact logical terminal table, independent of
-    /// packages and graphical units. Callers supply the symbol resolved for this definition.
+    /// Validate capacitor polarity and terminal ratings against the resolved exact logical
+    /// terminal table, independent of packages and graphical units. Callers supply the symbol
+    /// resolved for this definition.
     pub(crate) fn validate_rating_terminals(&self, symbol: Option<&SymbolDefinition>) -> Result<(), String> {
         if let Some(polarity) = &self.capacitor_polarity {
             let symbol = symbol.ok_or("Capacitor polarity requires an exact symbol.")?;
             if symbol.bundled_polarized_capacitor() {
                 return Err("The bundled polarized capacitor already defines its terminal roles.".into());
+            }
+            if symbol.pins().len() != 2 {
+                return Err("Capacitor polarity requires a two-terminal symbol.".into());
             }
             if let CapacitorPolarity::Terminals { positive, negative } = polarity
                 && (symbol.pin_index(positive).is_none() || symbol.pin_index(negative).is_none())

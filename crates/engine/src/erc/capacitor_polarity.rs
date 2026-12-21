@@ -57,14 +57,15 @@ pub struct Report {
     pub truncated: bool,
 }
 
-/// The outer option distinguishes an undeclared part from a polarized one without roles.
+/// Return two-terminal polarity roles (`Some(Some([+, -]))`), unknown/ineligible polarized roles
+/// (`Some(None)`), or `None` for non-polarized parts.
 fn roles(part: &PartInstance) -> Option<Option<[&str; 2]>> {
     if part.definition.bundled_polarized_capacitor() {
         return Some((part.definition.pins().len() == 2).then_some(["1", "2"]));
     }
     match part.part.as_ref()?.resolved.definition.capacitor_polarity.as_ref()? {
         CapacitorPolarity::Unknown {} => Some(None),
-        CapacitorPolarity::Terminals { positive, negative } => Some(Some([positive, negative])),
+        CapacitorPolarity::Terminals { positive, negative } => Some((part.definition.pins().len() == 2).then_some([positive, negative])),
     }
 }
 

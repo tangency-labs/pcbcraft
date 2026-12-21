@@ -99,10 +99,11 @@ their own schema.
 ## Capacitor polarity
 
 Format 8 adds a required `capacitor_polarity` to format 7 and requires an exact
-symbol. Use `{"kind":"terminals","positive":"2","negative":"1"}` with two
-distinct logical terminal IDs on that symbol, or `{"kind":"unknown"}` for a
-polarized part whose roles need review. Do not add this field on the bundled
-`basic-components/capacitor-polarized` revision 1: it already defines both roles.
+two-terminal symbol. Use `{"kind":"terminals","positive":"2","negative":"1"}`
+with two distinct logical terminal IDs on that symbol, or `{"kind":"unknown"}`
+for a polarized part whose roles need review. Do not add this field on the
+bundled `basic-components/capacitor-polarized` revision 1: it already defines
+both roles.
 Older records do not gain a mapping. Clearing the declaration restores the
 format appropriate for the remaining features. Re-enter roles after changing
 the symbol; don't transfer mappings between revisions. Older readers without
