@@ -36,6 +36,14 @@ footprint order. Match separate sub-blocks joined only by shared nets in
 separate calls. A block in which no net corresponds to a different net has no
 copies.
 
+An undecided part can come with a suggestion. Copies of a circuit are usually
+drawn alike, so the part drawn at the same offset from the copy as the undecided
+part is from the source block is named in `suggested` and `suggested_reference`.
+The decided pairs drawn on that part's sheet must agree on the offset to the
+copy. The suggested part must be the only free one at that place that is the
+same accepted part on corresponding nets, and belong to no other copy. A suggestion comes from the drawing, not from connectivity: check it before
+using it as a pair.
+
 Each copy uses footprints outside the source block and outside the copies
 found before it; copies are found in footprint order. For each copy the result
 lists the decided pairs under `parts`, the source footprints it leaves

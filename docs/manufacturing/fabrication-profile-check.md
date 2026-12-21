@@ -8,7 +8,17 @@ not changed, so one board can be compared with several fabricators.
 PCBcraft ships no fabricator's values. Take them from the fabricator's own page, and name the page
 and the day in the profile's `provenance` and `version_date`, because such limits change.
 
-## Run the check
+## Check in PCB Layout
+
+1. Choose **Analyze → Reports → Fab Check**, then **Open profile…** and the profile's JSON file.
+2. Read the results. **Passed** means the whole board stays within the limit. Select a limit to
+   list only its places, or to read why it is incomplete.
+3. Click a place to close the window and go to it on the board.
+
+Open several profiles to compare them: the **Profile** list shows each one's result. They stay
+open until you close them or the app. Large boards are checked in the background.
+
+## Check through MCP
 
 `pcb.check_capability` takes the complete profile document as `profile` and an optional `board`.
 It edits nothing.
@@ -54,11 +64,13 @@ places; `count` and `total` include the rest.
 | `holes.min_via_land_diameter_nm` | Outer diameter of every via |
 | `holes.min_annular_ring_nm` | Copper around via and plated pad holes |
 | `holes.min_hole_to_hole_clearance_nm` | Edge to edge between two holes |
-| `via_capabilities.through` | Every via: whether the process has through vias, hole, diameter, ring, and board thickness over finished hole |
+| `via_capabilities.through` | Every via through the whole board: whether the process has through vias, hole, diameter, ring, and board thickness over finished hole |
+| `via_capabilities.blind_buried` | Every blind or buried via: whether the process has them, between which copper layers, hole, diameter and ring. `min_drill_nm` as for plated holes. A stated `max_aspect_ratio` is not measured and is incomplete when the board has such vias. If the profile has no entry, support for them is incomplete |
 | `silkscreen.min_pad_or_mask_clearance_nm` | Distance from silkscreen to the mask openings on its side |
 | `silkscreen.min_text_height_nm`, `silkscreen.min_stroke_width_nm` | Not measured, always incomplete |
 | `offered_stackups` | At least one has the board's number of copper layers and allows its finished thickness. Materials and layer thicknesses are not compared |
 
 A slot's size is its width. Distances are measured as the
-[design check](../automation/board-commands.md) measures them. Boards have through vias only, so
-the profile's blind, buried and microvia entries are not listed.
+[design check](../automation/board-commands.md) measures them. The profile's
+microvia entries and its `stacked` and `staggered` policies are not listed. A via between layers
+that the profile offers for microvias only leaves the blind and buried entries incomplete.

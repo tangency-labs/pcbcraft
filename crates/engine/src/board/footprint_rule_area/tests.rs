@@ -110,6 +110,139 @@ fn added_tracks_pass_only_on_the_nets_of_the_named_pads() {
     assert_eq!(decode_documents(&documents).unwrap().board, project.board);
 }
 
+/// Placing a restriction over an old run must not prevent trimming it. All three
+/// detour legs miss the areas, but both exact tails still cross a restriction.
+#[test]
+fn exact_split_tails_keep_preexisting_rule_area_overlap() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let origin = view(&s).footprints().find(|fp| fp.position.x_nm == 0).unwrap().position;
+    let at = |x: i64, y: i64| Point { x_nm: x * MM, y_nm: origin.y_nm + (y + 5) * MM };
+    route(&mut s, layer, &[at(0, 0), at(20, 0)]).unwrap();
+    let original = view(&s).tracks()[0].id;
+    let mut shield = area("shield", &[Restriction::Tracks], &[]);
+    shield.boundary = [(900_000, -100_000), (1_100_000, -100_000), (1_100_000, 100_000), (900_000, 100_000)]
+        .map(|(x_nm, dy)| Point { x_nm, y_nm: 5 * MM + dy })
+        .to_vec();
+    set_areas(&mut s, &[shield]);
+    let error = super::refuse_added_copper(view(&s), &[original].into()).unwrap_err().to_string();
+    assert!(error.contains("rule area SHIELD"), "fixture must already violate the rule: {error}");
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"layer":layer, "points":[at(4,0),at(4,5),at(16,5),at(16,0)], "width_nm":250_000,
+            "remove_loops":true, "dry_run":dry_run, "expected_revision":revision});
+        let result = s.execute(crate::ADD_TRACKS, &params).unwrap();
+        let report = &result["loop_removal"];
+        assert_eq!(report["removed_tracks"], json!([original]));
+        let split = &report["split_tracks"][0];
+        assert_eq!(split["original"], json!(original));
+        let tails = split["kept_tracks"].as_array().unwrap();
+        assert_eq!(tails.len(), 2);
+        if dry_run {
+            assert_eq!(s.revision(), revision);
+            assert_eq!(s.snapshot().unwrap().board, before.board);
+        } else {
+            assert_eq!(s.revision(), revision + 1);
+            for ends in [[at(0, 0), at(4, 0)], [at(16, 0), at(20, 0)]] {
+                assert!(view(&s).tracks().iter().any(|t| tails.contains(&json!(t.id)) && ends.contains(&t.start) && ends.contains(&t.end)));
+            }
+        }
+    }
+}
+
+/// Isolate the gate shared by preview and apply: an exact tail that loses the
+/// connection to pad 2 must fail even behind an unchanged, overlapping violation.
+#[test]
+fn exact_split_tail_cannot_lose_a_pad_net_exception() {
+    use super::{AddedCopper, CopperKeepouts};
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let start = pad(&s, 0, "2");
+    let at = |dy| Point { x_nm: start.x_nm, y_nm: start.y_nm + dy * MM };
+    route(&mut s, layer, &[start, at(6)]).unwrap();
+    set_areas(&mut s, &[area("old", &[Restriction::Tracks], &[]), area("shield", &[Restriction::Tracks], &["2"])]);
+    let before = view(&s);
+    let original = &before.tracks()[0];
+    let keepouts = CopperKeepouts::forbidding(before, &[Restriction::Tracks]).unwrap();
+    let source = AddedCopper::new(before);
+    for (from, lost) in [(0, false), (1, true)] {
+        let mut candidate = s.project().unwrap().clone();
+        let tail = &mut Arc::make_mut(&mut candidate.board).tracks[0];
+        tail.id = crate::fresh_id().unwrap();
+        tail.start = at(from);
+        tail.end = at(4);
+        let after = candidate.board_view(before.target).unwrap();
+        let result = AddedCopper::new(after).refuse_split_tail(&keepouts, &after.tracks()[0], &source, original);
+        if lost {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("rule area SHIELD") && error.contains("except on the net of pad 2"), "{error}");
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+/// Rounding the split moves the tail into a track exclusion by 0.28 nm. Check
+/// preview and apply, including a one-nanometre gap control, layer and net exceptions.
+#[test]
+fn rounded_split_tails_obey_placed_track_areas() {
+    for (shift_y, side, allowed_pad, forbidden) in
+        [(0, 0, None, true), (1, 0, None, false), (0, 1, None, false), (0, 0, Some("1"), true), (0, 0, Some("2"), false)]
+    {
+        let mut s = routed_fixture();
+        let layers = copper_layers(&s);
+        let layer = layers[side];
+        let origin = view(&s).footprints().find(|fp| fp.position.x_nm == 0).unwrap().position;
+        let mut start = pad(&s, 0, "2");
+        if allowed_pad.is_none() {
+            start.y_nm += 5 * MM; // Away from pads, so the route has no net.
+        }
+        let at = |x, y| Point { x_nm: start.x_nm + x, y_nm: start.y_nm + y };
+        // An unrelated old violation at the third placement must not block this edit.
+        route(&mut s, layers[0], &[at(18_200_000, 800_000), at(18_200_000, 1_500_000)]).unwrap();
+        let mut shield = area("shield", &[Restriction::Tracks], allowed_pad.as_slice());
+        shield.boundary = [(2_100_010, 1_010_421), (2_400_010, 1_135_421), (2_400_010, 1_335_421), (2_100_010, 1_210_421)]
+            .map(|(x, y)| at(x - origin.x_nm, y - origin.y_nm + shift_y))
+            .to_vec();
+        set_areas(&mut s, &[shield]);
+        let end = at(12_000_000, 5_000_000);
+        route(&mut s, layer, &[start, end]).expect("original clears the area by 2/13 nm");
+        let old = view(&s).tracks().iter().find(|t| t.start == start || t.end == start).unwrap().id;
+        let points = [at(2_650_001, 914_586), at(3_150_001, -285_414), end];
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        for dry_run in [true, false] {
+            let params =
+                json!({"layer":layer, "points":points, "width_nm":250_000, "remove_loops":true, "dry_run":dry_run, "expected_revision":revision});
+            let result = s.execute(crate::ADD_TRACKS, &params);
+            if forbidden {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("rule area SHIELD") && error.contains("which forbids tracks"), "{error}");
+            } else {
+                let result = result.unwrap();
+                let report = &result["loop_removal"];
+                assert_eq!(report["removed_tracks"], json!([old]));
+                assert_eq!(report["split_tracks"][0]["original"], json!(old));
+                let tails = report["split_tracks"][0]["kept_tracks"].as_array().unwrap();
+                assert_eq!(tails.len(), 1);
+                let added = report["added_tracks"].as_array().unwrap();
+                assert_eq!(added.len(), 2);
+                assert!(!added.contains(&tails[0]));
+                if !dry_run {
+                    let tail = view(&s).tracks().iter().find(|t| json!(t.id) == tails[0]).unwrap();
+                    assert!([tail.start, tail.end].contains(&at(2_582_694, 1_076_123)));
+                    assert_eq!(s.revision(), revision + 1);
+                }
+            }
+            if dry_run || forbidden {
+                assert_eq!(s.revision(), revision);
+                assert_eq!(s.snapshot().unwrap().board, before.board);
+            }
+        }
+    }
+}
+
 /// Compound edits judge the copper by the nets it ends up on: a track drawn from an allowed pad
 /// passes, and one that a drag joins to a second net does not.
 #[test]
@@ -262,7 +395,7 @@ fn an_exception_needs_pads_and_a_copper_restriction() {
     assert_eq!(super::pad_nets_text(&["1", "2", "3", "4", "5", "6"].map(String::from)).unwrap(), "the nets of pads 1, 2, 3, 4 and 2 more");
 }
 
-/// Only format 24 holds an exception, and it needs one. A footprint without one keeps format 22.
+/// Without castellated pads an exception selects format 24. A footprint without one keeps format 22.
 #[test]
 fn an_exception_needs_and_keeps_format_24() {
     use crate::board::definition::{CURRENT_FORMAT, read_saved, write_format, write_saved};

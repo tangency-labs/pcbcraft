@@ -21,6 +21,74 @@ fn source(dir: &Path, hierarchy: bool) -> PathBuf {
     root
 }
 
+/// A takeover must cancel the shortcut draft before even a same-frame settings flush. Exercise
+/// both the open window and its suspended form, including a capture still in progress.
+#[test]
+fn import_and_library_dialogs_restore_applied_shortcuts() -> Result<(), String> {
+    use crate::kicad_import_ui::Status;
+    let dir = tempfile::tempdir().unwrap();
+    let path = source(dir.path(), false);
+    for suspended in [false, true] {
+        for route in ["start", "options", "failure", "completion", "new", "add"] {
+            let mut h = harness();
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            if matches!(route, "new" | "add") {
+                app.open_library_workspace(&ctx);
+            }
+            if route == "completion" {
+                app.run_window_command(&ctx, "file.import_kicad", &json!({"path": path}))?;
+            }
+            assert_eq!(app.keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "F6", false), Ok(()));
+            let applied = app.keymap.clone();
+            app.open_preferences();
+            assert_eq!(app.keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+            if suspended {
+                app.open_assistant_settings(assistant::SettingsRequest::Add(Box::default()));
+                assert!(matches!(app.dialog, Dialog::Agent { return_to: Some(_), .. }));
+            }
+            app.keymap.start_capture(keymap::SCHEMATIC_DRAW_WIRE, 0);
+            assert!(app.keymap.capturing());
+            match route {
+                "start" => {
+                    app.run_window_command(&ctx, "file.import_kicad", &json!({"path": path}))?;
+                    assert!(matches!(app.dialog, Dialog::KiCadImport(Status::Loading)));
+                }
+                "options" | "failure" => {
+                    app.pick_kicad_source();
+                    assert!(matches!(app.dialog, Dialog::KiCadImport(Status::Options { .. })));
+                    if route == "failure" {
+                        // A busy worker refuses the picker synchronously, without native UI.
+                        app.automation.observing = true;
+                        let _pending = app.files.stall("open", None, app.session.revision());
+                        h.run();
+                        click_handle(&mut h, "file:import:kicad:choose");
+                        assert!(matches!(h.state().dialog, Dialog::KiCadImport(Status::Failed(_))));
+                    }
+                }
+                "completion" => {
+                    finish_file(&mut h);
+                    assert!(matches!(h.state().dialog, Dialog::KiCadImport(Status::Imported(_))));
+                }
+                action => {
+                    app.run_window_command(&ctx, "app.library_source", &json!({"view": app.views.active.id().0, "action": action}))?;
+                    assert!(matches!((action, &app.dialog), ("new", Dialog::NewLibrary(_)) | ("add", Dialog::AddLibrary(None))));
+                }
+            }
+            let app = h.state_mut();
+            assert!(!app.keymap.capturing(), "{route}, suspended={suspended}");
+            assert_eq!(app.keymap.custom, applied.custom);
+            let mut storage = MemoryStorage::default();
+            eframe::App::save(app, &mut storage);
+            assert_eq!(storage.0.get(keymap::STORAGE_KEY), Some(&applied.to_text()));
+            if route == "start" {
+                finish_file(&mut h);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check that live automation can discover the same control driven on the canvas.
 fn assert_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     let ctx = h.ctx.clone();
@@ -280,16 +348,18 @@ fn desktop_locates_a_missing_project_schematic() {
     let mut h = harness();
     let ctx = h.ctx.clone();
     h.state_mut().files.kicad_import_source = Some(manifest.clone());
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some("chosen".into())), &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some(vec!["chosen".into(), "second".into()])), &ctx).unwrap();
     finish_file(&mut h);
     assert_eq!(h.state().files.inspect(&h.state().session)["last"]["status"], "cancelled");
 
     assert!(h.state().preferences.kicad_step_directory.is_empty());
     h.state_mut().files.kicad_import_source = Some(manifest);
     h.state_mut().files.kicad_import_schematic = Some(schematic);
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some("chosen".into())), &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some(vec!["chosen".into(), "second".into()])), &ctx).unwrap();
     finish_file(&mut h);
     assert_eq!(h.state().preferences.kicad_step_directory, "chosen");
+    assert_eq!(h.state().preferences.kicad_model_directories(), ["chosen", "second"]);
+    assert_eq!(h.state().files.model_directories, ["chosen", "second"]);
     assert_eq!(h.state().session.project().unwrap().name, "Divider");
     assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))));
 }
@@ -331,6 +401,40 @@ fn automatic_model_folder_keeps_the_import_dialog_compact() {
     assert!(h.state().preferences.kicad_step_directory.is_empty());
 }
 
+/// Stock models and a personal library can be searched together, and every row stays
+/// addressable for a live client.
+#[test]
+fn import_dialog_adds_and_removes_model_folders() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    h.state_mut().preferences.set_kicad_model_directories(vec!["/stock".into()]);
+    h.state_mut().pick_kicad_source();
+    h.run();
+    let listed = |h: &Harness<'_, PcbApp>| match &h.state().dialog {
+        Dialog::KiCadImport(crate::kicad_import_ui::Status::Options { directories, .. }) => directories.clone(),
+        _ => panic!("expected the import options"),
+    };
+    click_handle(&mut h, "file:import:kicad:folder:add");
+    h.run();
+    assert_eq!(listed(&h), ["/stock", ""]);
+    for name in ["folder", "browse", "remove"] {
+        assert_handle(&mut h, &format!("file:import:kicad:{name}"));
+        assert_handle(&mut h, &format!("file:import:kicad:{name}:2"));
+    }
+    // A blank row is waiting to be filled, so another one isn't offered.
+    let ctx = h.ctx.clone();
+    let target = json!({"window":0,"handle":"file:import:kicad:folder:add"});
+    assert!(h.state_mut().automation_command(&ctx, "ui.at", &target).unwrap_err().to_string().contains("disabled"));
+    click_handle(&mut h, "file:import:kicad:remove");
+    h.run();
+    assert_eq!(listed(&h), [""]);
+    // The remaining row keeps the target it had.
+    assert_handle(&mut h, "file:import:kicad:folder:2");
+    assert_handle(&mut h, "file:import:kicad:browse:2");
+    click_handle(&mut h, "file:import:kicad:cancel");
+    assert_eq!(h.state().preferences.kicad_model_directories(), ["/stock"]);
+}
+
 /// Remember a folder independently from permission to copy models.
 #[test]
 fn desktop_embeds_step_only_for_the_selected_import() {
@@ -365,7 +469,7 @@ fn desktop_embeds_step_only_for_the_selected_import() {
     let mut reopened = harness();
     let ctx = reopened.ctx.clone();
     let revision = reopened.state().session.revision();
-    reopened.state_mut().files.model_directory = source.path().display().to_string();
+    reopened.state_mut().files.model_directories = vec![source.path().display().to_string()];
     reopened.state_mut().files.open_startup_path(output, revision, &ctx).unwrap();
     finish_file(&mut reopened);
     assert_eq!(reopened.state().session.project().unwrap().placed_models().len(), 1);

@@ -183,7 +183,7 @@ impl Project {
     /// Alias a saved identity to accepted copper only with unique, complete continuation evidence.
     /// Before acceptance, a unique electrical row found by live endpoint identity suffices.
     /// Report live names only for synthetic memberships, never for accepted continuations.
-    fn accepted_net_memberships_with_aliases(
+    pub(crate) fn accepted_net_memberships_with_aliases(
         &self,
         mut synthetic: impl FnMut(uuid::Uuid, usize, Option<&str>, &BTreeSet<String>),
     ) -> crate::board::via_nets::Memberships {

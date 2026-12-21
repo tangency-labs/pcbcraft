@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Route track</title>
+  <path d="M12 44L25 44L49 20L52 20" fill="none" stroke="#328bd3" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="12" cy="44" r="7" fill="#b9ddf8" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="52" cy="20" r="7" fill="#b9ddf8" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

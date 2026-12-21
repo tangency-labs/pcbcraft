@@ -610,22 +610,20 @@ async fn exclusive_arms(
 }
 
 /// Certify every boundary edge at one centerline/center site. Adjacency alone is
-/// insufficient: adjacent retained items can still be contacted at different sites.
+/// insufficient: adjacent retained items can still be contacted at different sites,
+/// and coincident items on disjoint layers are separate electrical contacts unless
+/// retained copper at that site (such as a plated pad or spanning via) joins them.
 async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], vias: &[Via], boundary: &BTreeMap<usize, Vec<usize>>) -> bool {
     let track = |node: usize| node.checked_sub(lands.len()).and_then(|index| tracks.get(index));
     let via = |node: usize| node.checked_sub(lands.len() + tracks.len()).and_then(|index| vias.get(index));
     let mut site = None;
-    let mut layers: Option<Vec<Uuid>> = None;
-    let mut retained_layers = BTreeSet::new();
-    let mut retained_plated_layers = BTreeSet::new();
-    let mut retained_via = false;
+    let mut boundary_layers = BTreeSet::<Option<Vec<Uuid>>>::new();
     for (&node, hits) in boundary {
         yield_unit().await;
         let trunk = track(node);
         let pad = lands.get(node);
         let junction = via(node);
         let center = pad.map(|land| land.center).or_else(|| junction.map(|via| via.at));
-        retained_via |= junction.is_some();
         let here = if pad.is_some() {
             let mut pad_layers = Vec::new();
             for other in contacts.pad_nodes(node) {
@@ -640,22 +638,17 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
             }
             pad_layers.sort_unstable();
             Some(pad_layers)
+        } else if let Some(track) = trunk {
+            Some(vec![track.layer])
+        } else if let Some(via) = junction {
+            via.span_layers().map(|mut span| {
+                span.sort_unstable();
+                span
+            })
         } else {
-            trunk.map(|track| vec![track.layer])
+            return false;
         };
-        if let Some(here) = here {
-            if let Some(common) = &mut layers {
-                common.retain(|layer| here.contains(layer));
-            } else {
-                layers = Some(here.clone());
-            }
-            // A projected pad with multiple resolved layers (including split-layer lands and
-            // omitted-land barrels of the same physical pad) transports copper between them.
-            if pad.is_some() && here.len() > 1 {
-                retained_plated_layers.insert(here.clone());
-            }
-            retained_layers.insert(here);
-        }
+        boundary_layers.insert(here);
         for &hit in hits {
             yield_unit().await;
             let at = if let Some(arm) = track(hit) {
@@ -672,24 +665,35 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
             site = Some(at);
         }
     }
-    if site.is_none() {
+    if site.is_none() || boundary_layers.is_empty() {
         return false;
     }
-    if retained_via || layers.is_some_and(|common| !common.is_empty()) {
-        return true;
-    }
-    // Coincident items on separate layers need retained copper at the exact site.
-    // A retained plated pad bridges only items on its resolved layers.
-    'bridges: for bridge in retained_plated_layers {
-        for item in &retained_layers {
+    // Coincident items on separate layers need retained copper at the exact site to
+    // form one connected component across their resolved layers and via spans.
+    let items: Vec<_> = boundary_layers.into_iter().collect();
+    let mut visited = vec![false; items.len()];
+    visited[0] = true;
+    let mut queue = vec![0usize];
+    let mut head = 0;
+    while let Some(&current) = queue.get(head) {
+        head += 1;
+        for next in 0..items.len() {
             yield_unit().await;
-            if !item.iter().any(|layer| bridge.contains(layer)) {
-                continue 'bridges;
+            if !visited[next] && shares_junction_layer(items[current].as_deref(), items[next].as_deref()) {
+                visited[next] = true;
+                queue.push(next);
             }
         }
-        return true;
     }
-    false
+    visited.into_iter().all(|seen| seen)
+}
+
+fn shares_junction_layer(a: Option<&[Uuid]>, b: Option<&[Uuid]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (None, Some(layers)) | (Some(layers), None) => !layers.is_empty(),
+        (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
+    }
 }
 
 fn cross(a: Point, b: Point, c: Point, d: Point) -> i128 {

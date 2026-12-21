@@ -1,7 +1,8 @@
-//! Board-scoped length-matching groups: named sets of persistent nets, signal paths and
-//! differential pairs with an optional reference member and a length tolerance.
+//! Length-matching groups: named sets of persistent nets, signal paths and differential pairs
+//! with an optional reference member and a length tolerance. They belong to the project's board,
+//! or to the schematic until the project has one; creating the board keeps every group.
 //!
-//! This is authored intent only. Net members are persistent net UUIDs from the board's net
+//! This is authored intent only. Net members are persistent net UUIDs from the project's net
 //! registry, and pair members are the stable pair UUIDs stored beside those nets; names and
 //! list positions are never identities. Authoring never measures routed copper; [`report`] evaluates the groups
 //! against routed lengths, read-only.
@@ -22,16 +23,16 @@ use uuid::Uuid;
 
 pub mod report;
 
-/// Create one matching group on a board.
+/// Create one matching group.
 pub const CREATE: &str = "matching_groups.create";
 /// Replace one matching group's name, members, reference and tolerance, keeping its UUID.
 pub const UPDATE: &str = "matching_groups.update";
 /// Remove one matching group.
 pub const REMOVE: &str = "matching_groups.remove";
-/// Read one board's matching groups without changing history.
+/// Read the matching groups without changing history.
 pub const INSPECT: &str = "matching_groups.inspect";
 
-/// Groups on one board.
+/// Groups in one project.
 pub const MAX_GROUPS: usize = 256;
 /// A group compares lengths, so it needs at least two members.
 pub const MIN_MEMBERS: usize = 2;
@@ -231,11 +232,13 @@ pub enum Refusal {
     InactiveNet,
     /// A path member starts and ends at the same pad.
     SamePad,
+    /// A path member added by the edit while the project has no board, and so no placed pads.
+    PathNeedsBoard,
     /// A path member added by the edit names a pad that is not placed on the board.
     UnknownPad,
     /// A path member added by the edit names a pad on no net.
     PadWithoutNet,
-    /// A pair member added by the edit is not a differential pair of this board.
+    /// A pair member added by the edit is not a differential pair of this project.
     UnknownPair,
     /// A pair member added by the edit needs review, so its sides may not be its intent.
     PairNeedsReview,
@@ -266,6 +269,7 @@ impl Refusal {
             Self::UnknownNet => "unknown_net",
             Self::InactiveNet => "inactive_net",
             Self::SamePad => "same_pad",
+            Self::PathNeedsBoard => "path_needs_board",
             Self::UnknownPad => "unknown_pad",
             Self::PadWithoutNet => "pad_without_net",
             Self::UnknownPair => "unknown_pair",
@@ -287,12 +291,13 @@ impl Refusal {
             Self::TooFewMembers => "A matching group needs at least two members.",
             Self::TooManyMembers => "A matching group can have at most 128 members.",
             Self::DuplicateMember => "A matching group lists the same member twice.",
-            Self::UnknownNet => "A matching group member is not a persistent net of this board.",
+            Self::UnknownNet => "A matching group member is not a persistent net of this project.",
             Self::InactiveNet => "A net added to a matching group must be a current net, not a retired or ambiguous one.",
             Self::SamePad => "A path member must start and end at different pads.",
+            Self::PathNeedsBoard => "A path member names placed pads, so it needs a board.",
             Self::UnknownPad => "A path member added to a matching group names a pad that is not placed on this board.",
             Self::PadWithoutNet => "A path member added to a matching group names a pad on no net.",
-            Self::UnknownPair => "A pair member added to a matching group is not a differential pair of this board.",
+            Self::UnknownPair => "A pair member added to a matching group is not a differential pair of this project.",
             Self::PairNeedsReview => "A pair added to a matching group needs review; review it before matching it.",
             Self::PairNetInGroup => "A matching group cannot list a differential pair and one of the pair's own nets.",
             Self::ReferenceNotMember => "The matching group's reference must be one of its members.",
@@ -433,9 +438,15 @@ fn is_current(net: Uuid, registry: &Registry) -> bool {
 /// already had may have retired, lost a pad or lost their pair since, and keep their stored
 /// identity.
 ///
+/// Without a board there are no placed pads, so `target` is `None` and a path is refused.
 /// A path whose chain is missing or tied is refused as `no_series_chain`, with the selection's
 /// reasons in the message.
-fn check_added_members(group: &MatchingGroup, previous: Option<&MatchingGroup>, project: &Project, target: BoardTarget) -> Result<(), CommandError> {
+fn check_added_members(
+    group: &MatchingGroup,
+    previous: Option<&MatchingGroup>,
+    project: &Project,
+    target: Option<BoardTarget>,
+) -> Result<(), CommandError> {
     let registry = &project.net_registry;
     let added = group.members.iter().filter(|member| previous.is_none_or(|previous| !previous.members.contains(member)));
     // Read once, on the first added path, however many paths the edit adds.
@@ -457,6 +468,7 @@ fn check_added_members(group: &MatchingGroup, previous: Option<&MatchingGroup>, 
                 let footprints = match &footprints {
                     Some(footprints) => footprints,
                     None => {
+                        let target = target.ok_or(Refusal::PathNeedsBoard)?;
                         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                         footprints.insert(PlacedFootprints::new(view))
                     }
@@ -499,18 +511,18 @@ fn check_path(footprints: &PlacedFootprints<'_>, from: PadRef, to: PadRef) -> Re
     })
 }
 
-/// Validate a board's saved groups: each group's rules, canonical member order, and unique
+/// Validate the saved groups of the board, or of the schematic without one: each group's rules, canonical member order, and unique
 /// non-nil group UUIDs in ascending order. A net may belong to several groups.
 pub(crate) fn validate(project: &Project) -> Result<(), String> {
     let groups = &project.board.matching_groups;
     if groups.is_empty() {
         return Ok(());
     }
-    if project.board_target().is_none() {
-        return Err("matching groups need a board".into());
+    if project.board_target().is_none() && has_path_members(groups) {
+        return Err("a matching group's path member needs a board".into());
     }
     if groups.len() > MAX_GROUPS {
-        return Err("a board can have at most 256 matching groups".into());
+        return Err("a project can have at most 256 matching groups".into());
     }
     let mut previous: Option<Uuid> = None;
     for group in groups.iter() {
@@ -547,11 +559,28 @@ fn inspect(group: &MatchingGroup, registry: &Registry) -> Value {
     value
 }
 
+impl Project {
+    /// The groups saved in the project file: those of a project without a board. A board saves
+    /// its groups in its own document, so this is empty once there is one.
+    pub(crate) fn schematic_matching_groups(&self) -> &[MatchingGroup] {
+        if self.board_target().is_some() { &[] } else { &self.board.matching_groups }
+    }
+
+    /// The project's matching groups in UUID order, on its board or without one.
+    pub fn matching_groups(&self) -> &[MatchingGroup] {
+        &self.board.matching_groups
+    }
+
+    /// Authored matching groups in UUID order, each with its `historical_members`.
+    pub(crate) fn inspect_matching_groups(&self) -> Vec<Value> {
+        self.board.matching_groups.iter().map(|group| inspect(group, &self.net_registry)).collect()
+    }
+}
+
 impl crate::board::view::BoardView<'_> {
     /// Authored matching groups in UUID order, each with its `historical_members`.
     pub fn inspect_matching_groups(self) -> Vec<Value> {
-        let project = self.project();
-        project.board.matching_groups.iter().map(|group| inspect(group, &project.net_registry)).collect()
+        self.project().inspect_matching_groups()
     }
 }
 
@@ -683,6 +712,12 @@ pub(crate) fn validate_pair_skew_param(value: &Value) -> Result<(), &'static str
     if value.is_null() || value.as_i64().is_some() { Ok(()) } else { Err("must be null or an integer number of nanometres") }
 }
 
+/// The board that `params` address, or `None` when the project has no board and they name none.
+fn addressed_board(project: &Project, params: &Value) -> Result<Option<BoardTarget>, CommandError> {
+    let id = params.get("board").and_then(Value::as_str);
+    if project.board_target().is_none() && id.is_none() { Ok(None) } else { project.resolve_board(id).map(Some) }
+}
+
 /// Parse the addressed group UUID.
 pub(crate) fn group_id(params: &Value) -> Result<Uuid, CommandError> {
     serde_json::from_value(params["group"].clone()).map_err(|_| CommandError::InvalidParams("`group` must be a matching group UUID.".into()))
@@ -709,21 +744,21 @@ struct Planned {
     report: Value,
 }
 
-/// Validate one create, update or remove against `project` and its addressed board `target`, and build the candidate board. This
-/// is pure: it reads only the captured project and the parameters, and allocates a fresh UUID
+/// Validate one create, update or remove against `project` and its addressed board `target`,
+/// `None` while the project has no board, and build the candidate. This is pure: it reads only the captured project and the parameters, and allocates a fresh UUID
 /// for a create. Every refusal of the synchronous command happens here, in its order. A create
 /// checks the group cap, then the parameter shape, group rules, added-member state and pair-net
 /// overlap. An update first resolves `group` (an unknown one is `not_found`), then checks the
 /// parameter shape and group rules, returns an equal group unchanged, and checks added members
 /// and pair-net overlap. A remove only
 /// resolves `group`. Every changed candidate then passes the saved group-list validation.
-fn plan(project: &Project, target: BoardTarget, command: &str, params: &Value) -> Result<Planned, CommandError> {
+fn plan(project: &Project, target: Option<BoardTarget>, command: &str, params: &Value) -> Result<Planned, CommandError> {
     let registry = &project.net_registry;
     let mut groups = (*project.board.matching_groups).clone();
     let changed = match command {
         CREATE => {
             if groups.len() >= MAX_GROUPS {
-                return Err(CommandError::CapExceeded("A board can have at most 256 matching groups.".into()));
+                return Err(CommandError::CapExceeded("A project can have at most 256 matching groups.".into()));
             }
             let group = parse_group(crate::fresh_id()?, params)?;
             check_group(&group, registry)?;
@@ -863,7 +898,7 @@ impl MatchingGroupEditJob {
             let pending = self.pending.take().ok_or_else(|| CommandError::Unavailable("The matching group candidate is unavailable.".into()))?;
             return Ok(Some(self.prepared(Some(pending.candidate), pending.report)));
         }
-        let planned = plan(&self.source.snapshot, self.source.target(), self.command, &self.params)?;
+        let planned = plan(&self.source.snapshot, Some(self.source.target()), self.command, &self.params)?;
         match planned.candidate {
             None => Ok(Some(self.prepared(None, planned.report))),
             Some(candidate) => {
@@ -894,7 +929,8 @@ impl Session {
     /// against the board or serialized here, so a live host can call this on its editor thread.
     ///
     /// # Errors
-    /// A read-only scope, stale revision, malformed parameters, missing project or unknown board.
+    /// A read-only scope, stale revision, malformed parameters, missing project or unknown board,
+    /// and a project without a board, whose groups [`Session::execute`] edits directly.
     pub fn prepare_matching_group_edit(&self, command: &str, params: &Value) -> Result<MatchingGroupEditJob, CommandError> {
         self.authorize_command(command)?;
         self.refuse_stale(command, params)?;
@@ -960,23 +996,52 @@ impl Session {
     }
 
     /// Create, replace or remove one group as a single revision-checked transaction with one
-    /// Undo step, draining the same [`MatchingGroupEditJob`] a live host runs on its worker. A
-    /// dry run validates the same candidate, including the native board size check, and reports
-    /// it without publishing; a dry-run create reports a provisional UUID that a later create does
+    /// Undo step. With a board this drains the same [`MatchingGroupEditJob`] a live host runs on
+    /// its worker, including the native board size check; without one it validates and publishes
+    /// the edit here, and checks the size of the saved project instead. A dry run validates the
+    /// same candidate, including that size check, and reports it without publishing; a dry-run create reports a provisional UUID that a later create does
     /// not reuse. An update equal to the stored group publishes nothing. Refusals leave the
     /// snapshot, revision and history unchanged. Returns the revision, board, `dry_run` and the
     /// created, updated or removed group. The caller reports the committed edit.
     pub(crate) fn edit_matching_group(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
+        if self.open_project()?.board_target().is_none() {
+            return self.edit_schematic_matching_group(command, params);
+        }
         let mut job = self.matching_group_job(command, params)?;
         while !job.step(256) {}
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Matching group preparation ended without a result.".into()))?;
         self.install_matching_group_edit(prepared)
     }
 
-    /// Read every group on the addressed board, or one `group`, with the current revision.
+    /// [`Self::edit_matching_group`] for a project without a board: the groups are saved with the
+    /// project, so a create or update is measured with the folder writer's exact limits, for dry
+    /// runs too, before it is published. The reply's `board` is null.
+    ///
+    /// # Errors
+    /// Every refusal of [`plan`], a stale revision, a `board` ID, which names no board here, and
+    /// a candidate whose saved project would exceed the native limits.
+    fn edit_schematic_matching_group(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
+        self.check_revision(params)?;
+        let project = self.open_project()?;
+        addressed_board(project, params)?;
+        let Planned { candidate, report } = plan(project, None, command, params)?;
+        let dry_run = params["dry_run"].as_bool().unwrap_or(false);
+        if let Some(candidate) = candidate.map(Arc::new) {
+            if command != REMOVE {
+                crate::persistence::check_documents_size(candidate.clone()).map_err(CommandError::InvalidParams)?;
+            }
+            if !dry_run {
+                self.adopt_change(candidate, 0);
+            }
+        }
+        Ok(json!({"revision":self.revision(),"board":null,"dry_run":dry_run,"matching_group":report}))
+    }
+
+    /// Read every group of the addressed board, or of a project without one, or one `group`, with
+    /// the current revision. Without a board the reply's `board` is null.
     pub(crate) fn inspect_matching_groups(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let board = addressed_board(project, params)?.map(|target| target.board);
         let registry = &project.net_registry;
         if params.get("group").is_some_and(|group| !group.is_null()) {
             let id = group_id(params)?;
@@ -986,12 +1051,12 @@ impl Session {
                 .iter()
                 .find(|group| group.id == id)
                 .ok_or_else(|| CommandError::NotFound("Unknown matching group.".into()))?;
-            return Ok(json!({"revision":self.revision(),"board":target.board,"matching_group":inspect(group, registry)}));
+            return Ok(json!({"revision":self.revision(),"board":board,"matching_group":inspect(group, registry)}));
         }
         let groups: Vec<Value> = project.board.matching_groups.iter().map(|group| inspect(group, registry)).collect();
-        Ok(json!({"revision":self.revision(),"board":target.board,"matching_groups":groups}))
+        Ok(json!({"revision":self.revision(),"board":board,"matching_groups":groups}))
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

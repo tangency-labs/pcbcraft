@@ -219,6 +219,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         setup: source.setup.clone(),
         silkscreen: source.silkscreen,
         rules: source.rules.clone(),
+        waivers: source.waivers.clone(),
         placement_origin: source.placement_origin.clone(),
         assembly_profiles: copy_items(&source.assembly_profiles).await,
         tracks: kept_tracks,
@@ -604,7 +605,11 @@ async fn validate_unroute_tie_contacts<'a>(
             if node < pads || removed[node] {
                 continue;
             }
-            let shares_layer = if node < via_start { tracks[node - pads].layer == bridge.layer } else { copper_layers.contains(&bridge.layer) };
+            let shares_layer = if node < via_start {
+                tracks[node - pads].layer == bridge.layer
+            } else {
+                copper_layers.contains(&bridge.layer) && vias[node - via_start].reaches(bridge.layer)
+            };
             if !shares_layer {
                 continue;
             }
@@ -887,7 +892,8 @@ async fn cut_frontier(original: &[usize], remove: &[bool]) -> Vec<usize> {
 struct Contacts {
     contours: Vec<PadContour>,
     bounds: Vec<[f64; 4]>,
-    layers: Vec<Vec<Uuid>>,
+    /// The layers of each node; `None` for a via through the whole board.
+    layers: Vec<Option<Vec<Uuid>>>,
     index: Index,
     pads: usize,
     pad_group: Vec<Option<usize>>,
@@ -903,16 +909,17 @@ impl Contacts {
         for land in lands {
             yield_unit().await;
             contours.push(land.contour());
-            layers.push(land.layers.clone());
+            layers.push(Some(land.layers.clone()));
         }
         for track in tracks {
             yield_unit().await;
             contours.push(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.));
-            layers.push(vec![track.layer]);
+            layers.push(Some(vec![track.layer]));
         }
         for via in vias {
             yield_unit().await;
             contours.push(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.));
+            layers.push(via.span_layers());
         }
         for contour in &contours {
             yield_unit().await;
@@ -959,7 +966,7 @@ impl Contacts {
                 continue;
             }
             let touching = if pads_only {
-                self.layers[node].iter().any(|layer| self.layers[other].contains(layer)) && self.contours[node].overlaps(&self.contours[other])
+                shares_layer(self.layers[node].as_ref(), self.layers[other].as_ref()) && self.contours[node].overlaps(&self.contours[other])
             } else {
                 node.max(other) >= self.pads && routed_contact(&self.layers, &self.bounds, &self.contours, node.max(other), node.min(other))
             };

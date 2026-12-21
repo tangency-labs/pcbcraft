@@ -53,6 +53,15 @@ impl CopperCheck {
     pub fn report(&self) -> &Report {
         &self.report
     }
+
+    /// Preview reuse before updating, preserving discovery order before report pagination.
+    #[cfg(test)]
+    pub(super) fn preview_recheck(&self, query: &ClearanceQuery) -> Option<Findings> {
+        if !self.authority().same_open_board(query.authority()) || query.authority().revision() < self.authority().revision() {
+            return None;
+        }
+        recheck(self, query, supported_view(query).ok()?)
+    }
 }
 
 /// Only canonical linear copper includes every represented object and its connectivity.
@@ -255,7 +264,7 @@ fn collect_shorts<'a>(query: &ClearanceQuery, view: BoardView<'_>, islands: impl
     let geometry = query.geometry();
     let copper = CopperItems { lands: &geometry.lands, tracks: view.tracks(), vias: view.vias(), arcs: &[] };
     let intent = view.project().board_intent_memberships();
-    view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), found);
+    view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), false, found);
 }
 
 #[cfg(test)]

@@ -121,16 +121,21 @@ pub(super) fn stored_pairs<'de, D: de::Deserializer<'de>>(de: D) -> Result<Arc<V
 }
 
 /// Names and review explanations are bounded authored display text, never identity keys.
-fn valid_text(text: &str) -> bool {
+pub(super) fn valid_text(text: &str) -> bool {
     !text.is_empty() && text.trim() == text && text.chars().count() <= MAX_PAIR_NAME_CHARS && !text.chars().any(char::is_control)
 }
 
 /// JSON Schema counts Unicode code points like `chars()`. List Unicode White_Space
 /// explicitly because a validator's `\s` need not agree with Rust's `trim`.
-pub(crate) fn name_schema() -> serde_json::Value {
+pub(crate) fn text_schema(max_chars: usize) -> serde_json::Value {
     const EDGE: &str = "\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
-    serde_json::json!({"type":"string","minLength":1,"maxLength":MAX_PAIR_NAME_CHARS,
+    serde_json::json!({"type":"string","minLength":1,"maxLength":max_chars,
         "not":{"pattern":format!("[\\u0000-\\u001f\\u007f-\\u009f]|^[{EDGE}]|[{EDGE}]$")}})
+}
+
+/// Bounded display-name schema shared by differential pair commands.
+pub(crate) fn name_schema() -> serde_json::Value {
+    text_schema(MAX_PAIR_NAME_CHARS)
 }
 
 /// Validate one stored pair at a time, keeping the canonical order and member claims

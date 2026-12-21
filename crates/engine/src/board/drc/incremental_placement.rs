@@ -292,6 +292,9 @@ struct Silk {
 }
 
 impl Silk {
+    /// Capture every footprint's legend and the openings near it, as ordinary DRC does: at the
+    /// board's `pad_clearance_nm`, without a requested override. Returns the setup and aperture
+    /// errors with the check that gives each ink object's findings.
     fn capture(view: BoardView<'_>) -> (Vec<Violation>, silkscreen::Check) {
         let mut capture = silkscreen::Capture::new(view);
         for footprint in view.footprints() {
