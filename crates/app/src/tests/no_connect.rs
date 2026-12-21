@@ -1010,7 +1010,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Missing pull resistors"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Missing pull resistors · Single-pin nets · Passive-only nets"
     ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);
