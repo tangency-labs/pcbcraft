@@ -131,6 +131,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
             category: selection.resolved.category.clone(),
             footprints,
             models: selection.resolved.models.clone(),
+            reviewed_digest: None,
         });
         let next_selection = Selection {
             resolved: derived_resolved,

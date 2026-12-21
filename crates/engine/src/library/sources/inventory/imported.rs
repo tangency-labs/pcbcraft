@@ -159,6 +159,7 @@ impl Inventory {
                         category: None,
                         footprints: BTreeMap::from([("package".into(), fp.clone())]),
                         models: BTreeMap::new(),
+                        reviewed_digest: None,
                     }),
                 );
                 self.imported_parts.insert(part_key.clone(), ImportedPart { fields: generic_fields, models: links.clone() });

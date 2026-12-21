@@ -1345,6 +1345,8 @@ pub struct ResolvedPart {
     pub footprints: BTreeMap<String, Arc<FootprintDefinition>>,
     /// The model records the packages bind, when loaded. A binding without one stays as authored.
     pub models: BTreeMap<Reference, Arc<ModelRecord>>,
+    /// Fingerprint of the complete reviewed Git closure when resolved from an accepted part fetch.
+    pub(crate) reviewed_digest: Option<String>,
 }
 impl ResolvedPart {
     /// Schematic placement and pinned electrical instances require an explicitly declared symbol.
@@ -1376,7 +1378,13 @@ impl ResolvedPart {
 }
 /// Fingerprint exact dependency content, so refreshing a category or footprint invalidates a pending placement.
 pub fn part_digest(part: &ResolvedPart) -> String {
-    format!("{:x}", Sha256::digest(part.snapshot().to_string().as_bytes()))
+    let mut hasher = Sha256::new();
+    hasher.update(part.snapshot().to_string().as_bytes());
+    if let Some(reviewed) = &part.reviewed_digest {
+        hasher.update(b"\0reviewed:");
+        hasher.update(reviewed.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 /// Manufacturer selections pin supplied specification content in addition to the generic-part closure.
 pub fn manufacturer_digest(part: &ManufacturerPart) -> String {
@@ -1454,12 +1462,25 @@ impl Catalog {
         cache.get_or_init(|| self.resolve_part_uncached(reference)).as_ref().map_err(Clone::clone)
     }
 
+    /// Structural part validation for Git source integrity checks, independent of reviewed-fetch provenance.
+    fn resolve_part_structural(&self, reference: &Reference) -> Result<ResolvedPart, String> {
+        let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
+        self.validate_part(part)
+    }
+
+    /// Structural manufacturer-part validation for Git source integrity checks.
+    fn manufacturer_part_structural(&self, reference: &Reference) -> Result<Arc<ManufacturerPart>, String> {
+        let record = self.exact(reference, Kind::ManufacturerPart)?.manufacturer_part().ok_or("Expected a manufacturer-part record.")?;
+        record.validate_part(&self.resolve_part_structural(&record.part)?)?;
+        Ok(record)
+    }
+
     /// Resolve only direct symbol/category/footprint dependencies, so cache initialization cannot recurse.
     fn resolve_part_uncached(&self, reference: &Reference) -> Result<ResolvedPart, String> {
         let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
-        let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
-        let resolved = self.validate_part(part)?;
-        if let Some(reviewed) = self.fetched_parts.get(&key) {
+        let mut resolved = self.resolve_part_structural(reference)?;
+        let part_is_git = self.index.get(&key).and_then(|(id, _)| self.sources.get(id)).is_some_and(|s| s.git.is_some());
+        if part_is_git && let Some(reviewed) = self.fetched_parts.get(&key) {
             if let Some(binding) = resolved.symbol.as_ref().and_then(|symbol| symbol.category.as_ref()) {
                 let category = self.category(&binding.definition)?;
                 binding.validate_category(&category)?;
@@ -1490,6 +1511,7 @@ impl Catalog {
                     ));
                 }
             }
+            resolved.reviewed_digest = Some(fetch_part::closure_digest(reviewed));
         }
         Ok(resolved)
     }
@@ -1520,7 +1542,10 @@ impl Catalog {
             .filter_map(|package| package.model.as_ref()?.definition())
             .filter_map(|reference| Some((reference.clone(), self.exact(reference, Kind::Model).ok()?.model()?)))
             .collect();
-        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints, models }, self)
+        super::compatibility::migration::resolved_part(
+            ResolvedPart { definition: part, symbol, category, footprints, models, reviewed_digest: None },
+            self,
+        )
     }
     /// Review package terminal-to-pad maps for a part and return naturally sorted pad/terminal
     /// inventories alongside one bounded list of findings per package.
@@ -1825,14 +1850,14 @@ impl Catalog {
                     continue;
                 }
                 if let Some(part) = item.part()
-                    && self.resolve_part(&part.reference()).is_ok()
+                    && self.resolve_part_structural(&part.reference()).is_ok()
                 {
-                    candidate.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
+                    candidate.resolve_part_structural(&part.reference()).map_err(CommandError::InvalidParams)?;
                 }
                 if let Some(record) = item.manufacturer_part()
-                    && self.manufacturer_part(&record.reference()).is_ok()
+                    && self.manufacturer_part_structural(&record.reference()).is_ok()
                 {
-                    candidate.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
+                    candidate.manufacturer_part_structural(&record.reference()).map_err(CommandError::InvalidParams)?;
                 }
             }
         }
@@ -1870,10 +1895,10 @@ impl Catalog {
                 return Err(CommandError::InvalidParams(format!("Conflicting type definitions for category field {id}{}.", in_source(holder))));
             }
             if let Some(part) = item.part() {
-                self.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
+                self.resolve_part_structural(&part.reference()).map_err(CommandError::InvalidParams)?;
             }
             if let Some(record) = item.manufacturer_part() {
-                self.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
+                self.manufacturer_part_structural(&record.reference()).map_err(CommandError::InvalidParams)?;
             }
         }
         if let Some((_, a)) = source.assertions.iter().find(|(_, a)| self.assertion_conflicts.contains(&a.address)) {
@@ -2022,14 +2047,6 @@ impl Catalog {
         self.changed_assertions.remove(id);
         self.seen_assertions.remove(id);
         self.unavailable.remove(id);
-        self.fetched_parts.retain(|key, reviewed| {
-            reviewed.get(key).is_some_and(|expected| {
-                self.sources.get(&expected.source_id).is_some_and(|source| {
-                    source.git.as_ref() == Some(&expected.git)
-                        && source.items.iter().any(|item| &item.key == key && item.file == expected.file && item.digest == expected.digest)
-                })
-            })
-        });
         self.rebuild_conflicts();
         self.generation = self.generation.wrapping_add(1);
         Ok(())

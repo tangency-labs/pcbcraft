@@ -263,6 +263,9 @@ fn symbol_category_needs_its_own_selected_provider() {
     let resolved = session.execute("library.resolve_part", &params).unwrap();
     let before_rev = session.revision();
     let before_saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let parts_pin = git::snapshot_details(&manager.registered[0].path).unwrap();
+    session.execute("library.remove_source", &json!({"source":"parts"})).unwrap();
+    session.install_library_source("parts", Arc::new(parts_pin.reopen(&root.join("cache")).unwrap())).unwrap();
     session.execute("library.remove_source", &json!({"source":"categories"})).unwrap();
     let resolve_err = session.execute("library.resolve_part", &params).unwrap_err().to_string();
     assert!(resolve_err.contains("drawing"), "{resolve_err}");
@@ -618,5 +621,176 @@ fn alternate_package_model_provider_removal_refuses_until_restored() {
     for pin in pins {
         let expected = if pin["key"]["kind"] == "model" { &models_commit } else { &parts_commit };
         assert_eq!(pin["repository"]["commit"].as_str(), Some(expected.as_str()));
+    }
+}
+
+#[test]
+fn same_repository_fast_forward_refresh_requires_re_review() {
+    fast_forward_refresh(false);
+}
+
+#[test]
+fn split_provider_fast_forward_refresh_requires_re_review() {
+    fast_forward_refresh(true);
+}
+
+fn fast_forward_refresh(split: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({"create_board": true}));
+    let manager = &mut app.library_sources;
+    let session = &mut app.session;
+    manager.git.test_cache = Some(cache.clone());
+    manager.git.lease = Some(git::CacheLease::open(cache.clone()).unwrap());
+
+    let create_repo = |id: &str, symbol: bool, part: bool| -> (String, pcbcraft_storage::library::git::Snapshot) {
+        let repo = root.join(id);
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "--template="], "");
+        let write = |file: &str, text: &str| {
+            let path = repo.join("native").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("library.json", include_str!("../../../../../examples/native-parts/library.json"));
+        if symbol {
+            write("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json"));
+        }
+        if part {
+            write("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json"));
+            let footprint = include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json");
+            write("footprints/resistor-0603.json", footprint);
+            write("footprints/alternate.json", &footprint.replace("resistor-0603", "alternate"));
+            let mut record: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/parts/resistor.json")).unwrap();
+            let mut second = record["packages"]["0603"].clone();
+            second["name"] = json!("Alternate");
+            second["footprint"]["id"] = json!("alternate");
+            record["packages"]["alternate"] = second;
+            write("parts/resistor.json", &record.to_string());
+        }
+        let commit = revision(&repo, None);
+        let selection = Selection { origin: repo.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+        let (_, snapshot) = fetch(&cache, selection, None, &AtomicBool::new(false), |_| {}).unwrap();
+        (commit, snapshot)
+    };
+
+    let (parts_commit, parts_pin) = create_repo("parts", !split, true);
+    manager.registered.push(Registration {
+        source: "parts".into(),
+        path: format!("git-snapshot:{}", serde_json::to_string(&parts_pin).unwrap()),
+        name: "parts".into(),
+        writable: false,
+    });
+    manager.fetch.chosen.insert("parts".into());
+    let symbols_init = split.then(|| {
+        let (commit, pin) = create_repo("symbols", true, false);
+        manager.registered.push(Registration {
+            source: "symbols".into(),
+            path: format!("git-snapshot:{}", serde_json::to_string(&pin).unwrap()),
+            name: "symbols".into(),
+            writable: false,
+        });
+        manager.fetch.chosen.insert("symbols".into());
+        (commit, pin)
+    });
+
+    run_fetch(manager, session, false);
+    manager.accept_part(session).unwrap();
+
+    let params = json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1});
+    let resolved1 = session.execute("library.resolve_part", &params).unwrap();
+    session
+        .apply(
+            "schematic.place_part",
+            &json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1,
+                "package": "0603", "definition_digest": resolved1["digest"], "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let placed_rev = session.revision();
+    let placed_saved = encode_documents(session.snapshot().unwrap()).unwrap();
+
+    // Fast-forward adding an unrelated record must succeed as a Git refresh while invalidating
+    // stale placement until explicit re-review, without altering existing project pins.
+    let (target_id, target_idx, old_commit, old_pin) = if let Some((sym_commit, sym_pin)) = &symbols_init {
+        let extra = include_str!("../../../../../examples/native-parts/symbols/resistor.json").replace("\"id\": \"resistor\"", "\"id\": \"extra\"");
+        fs::write(root.join("symbols/native/symbols/extra.json"), extra).unwrap();
+        ("symbols", 1usize, sym_commit.clone(), sym_pin.clone())
+    } else {
+        let extra = include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json").replace("resistor-0603", "extra");
+        fs::write(root.join("parts/native/footprints/extra.json"), extra).unwrap();
+        ("parts", 0usize, parts_commit.clone(), parts_pin.clone())
+    };
+    let new_commit = revision(&root.join(target_id), Some(&old_commit));
+    assert_ne!(new_commit, old_commit);
+    let (refreshed_source, refreshed_pin) =
+        fetch(&cache, old_pin.selection.clone(), Some(&old_pin), &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(refreshed_pin.commit, new_commit);
+    session.install_library_source(target_id, Arc::new(refreshed_source)).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), placed_saved);
+
+    let resolve_err = session.execute("library.resolve_part", &params).unwrap_err().to_string();
+    assert!(resolve_err.contains("fetch the part again"), "{resolve_err}");
+    let place_err = session
+        .apply(
+            "schematic.place_part",
+            &json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1,
+                "package": "0603", "definition_digest": resolved1["digest"], "x_nm": 25000000, "y_nm": 0, "expected_revision": placed_rev}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(place_err.contains("fetch the part again"), "{place_err}");
+    assert_eq!(session.revision(), placed_rev);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), placed_saved);
+
+    // Re-fetch and accept the new commit; existing project pins stay at the old commit while a
+    // fresh project pins the newly reviewed commit.
+    manager.registered[target_idx].path = format!("git-snapshot:{}", serde_json::to_string(&refreshed_pin).unwrap());
+    run_fetch(manager, session, false);
+    manager.accept_part(session).unwrap();
+    let resolved2 = session.execute("library.resolve_part", &params).unwrap();
+    assert_ne!(resolved2["digest"], resolved1["digest"]);
+    session
+        .apply(
+            "schematic.place_part",
+            &json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1,
+                "package": "0603", "definition_digest": resolved2["digest"], "x_nm": 25000000, "y_nm": 0, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let existing_saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let existing_local: serde_json::Value = serde_json::from_slice(&existing_saved["library/project-items.json"]).unwrap();
+    for pin in existing_local["git_pins"].as_array().unwrap() {
+        let expected = if pin["key"]["kind"] == "symbol"
+            && let Some((sym_commit, _)) = &symbols_init
+        {
+            sym_commit.as_str()
+        } else {
+            parts_commit.as_str()
+        };
+        assert_eq!(pin["repository"]["commit"].as_str(), Some(expected));
+    }
+
+    let mut fresh = Session::default();
+    fresh.apply("project.new", &json!({"create_board": true})).unwrap();
+    run_fetch(manager, &fresh, false);
+    manager.accept_part(&mut fresh).unwrap();
+    let fresh_resolved = fresh.execute("library.resolve_part", &params).unwrap();
+    fresh
+        .apply(
+            "schematic.place_part",
+            &json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1,
+                "package": "0603", "definition_digest": fresh_resolved["digest"], "x_nm": 0, "y_nm": 0, "expected_revision": fresh.revision()}),
+        )
+        .unwrap();
+    let fresh_saved = encode_documents(fresh.snapshot().unwrap()).unwrap();
+    let fresh_local: serde_json::Value = serde_json::from_slice(&fresh_saved["library/project-items.json"]).unwrap();
+    for pin in fresh_local["git_pins"].as_array().unwrap() {
+        let expected = if split {
+            if pin["key"]["kind"] == "symbol" { new_commit.as_str() } else { parts_commit.as_str() }
+        } else {
+            new_commit.as_str()
+        };
+        assert_eq!(pin["repository"]["commit"].as_str(), Some(expected));
     }
 }

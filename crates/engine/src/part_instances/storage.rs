@@ -179,7 +179,7 @@ impl Reader {
                 .filter_map(|package| package.model.as_ref()?.definition())
                 .filter_map(|reference| Some((reference.clone(), pinned_model(documents, used, reference)?)))
                 .collect();
-            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints, models });
+            let resolved = Arc::new(ResolvedPart { definition: part, symbol: Some(symbol), category, footprints, models, reviewed_digest: None });
             self.parts.insert(record.definition, resolved.clone());
             resolved
         };

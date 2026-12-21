@@ -10,6 +10,15 @@ pub(super) struct ReviewedRecord {
     pub(super) digest: sha2::digest::Output<Sha256>,
 }
 
+/// Fingerprint the complete reviewed closure so placement tokens bind every dependency and commit.
+pub(super) fn closure_digest(reviewed: &BTreeMap<Key, ReviewedRecord>) -> String {
+    let entries: Vec<_> = reviewed
+        .iter()
+        .map(|(key, record)| json!([key, &record.source_id, &record.git, &record.file, format!("{:x}", record.digest)]))
+        .collect();
+    format!("{:x}", Sha256::digest(Value::Array(entries).to_string().as_bytes()))
+}
+
 /// Catalog ownership captured before the first host read.
 #[derive(Debug)]
 pub struct PartFetch(Arc<Catalog>);
@@ -70,17 +79,9 @@ impl PartFetch {
             }
         }
         self.0.check_git_consumers("", &candidate).map_err(|e| e.to_string())?;
-        let saved_fetched = std::mem::take(&mut Arc::make_mut(&mut candidate).fetched_parts);
         for id in providers.keys() {
             candidate.validate_git(&candidate.sources[id]).map_err(|e| format!("{id}: {e}"))?;
         }
-        let catalog = Arc::make_mut(&mut candidate);
-        for key in saved_fetched.keys() {
-            if let Some(slot) = catalog.resolved_parts.get_mut(key) {
-                *slot = OnceLock::new();
-            }
-        }
-        catalog.fetched_parts = saved_fetched;
         if parts.is_empty() {
             return Err("Choose a connection containing a native part".into());
         }

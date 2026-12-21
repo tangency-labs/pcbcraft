@@ -117,17 +117,7 @@ impl Catalog {
             let existing = inventory.item(&key).or_else(|| prior.as_ref()?.item(&key)).and_then(Item::category);
             let unchanged =
                 before.and_then(|p| p.components.get(&component.ordinal)).is_some_and(|old| old.definition.category == component.definition.category);
-            let required = acquire
-                && !unchanged
-                && component.part.as_ref().is_some_and(|part| {
-                    let def = &part.resolved.definition;
-                    self.fetched_parts.contains_key(&Key {
-                        library: def.library.clone(),
-                        kind: Kind::Part,
-                        id: def.id.clone(),
-                        revision: def.revision,
-                    })
-                });
+            let required = acquire && !unchanged && component.part.as_ref().is_some_and(|part| part.resolved.reviewed_digest.is_some());
             let supplied = if acquire && !unchanged {
                 match self.category(reference) {
                     Ok(category) => Some(category),
