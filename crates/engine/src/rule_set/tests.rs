@@ -1037,7 +1037,12 @@ fn diff_lists_each_changed_rule_once_across_all_sections() {
     let class_entry = entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == power_id).unwrap();
     assert_eq!(class_entry["change"], json!("changed"));
     let class_fields: BTreeSet<&str> = class_entry["fields"].as_array().unwrap().iter().map(|f| f["field"].as_str().unwrap()).collect();
-    assert!(class_fields.contains("name") && class_fields.contains("clearance_nm") && class_fields.contains("min_track_width_nm") && class_fields.contains("thermal"));
+    assert!(
+        class_fields.contains("name")
+            && class_fields.contains("clearance_nm")
+            && class_fields.contains("min_track_width_nm")
+            && class_fields.contains("thermal")
+    );
 
     assert_eq!(entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == signal_id).unwrap()["change"], json!("removed"));
     assert_eq!(entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == added_class_id).unwrap()["change"], json!("added"));

@@ -316,10 +316,8 @@ fn diff_board(before: &RuleSet, after: &RuleSet, class_map: &BTreeMap<Uuid, Uuid
 /// Compare parallel run limits, matching exact repeats first regardless of order and then pairing
 /// modified limits that address the same class pair and layers.
 fn diff_parallel_runs(before: &[ParallelRun], after: &[ParallelRun], class_map: &BTreeMap<Uuid, Uuid>, fields: &mut Vec<FieldDiff>) {
-    let translated_after: Vec<ParallelRun> = after
-        .iter()
-        .map(|run| ParallelRun { classes: run.classes.map(|class| class.map(|id| translate_class(class_map, id))), ..*run })
-        .collect();
+    let translated_after: Vec<ParallelRun> =
+        after.iter().map(|run| ParallelRun { classes: run.classes.map(|class| class.map(|id| translate_class(class_map, id))), ..*run }).collect();
     let mut used_before = vec![false; before.len()];
     let mut used_after = vec![false; after.len()];
 
@@ -336,12 +334,7 @@ fn diff_parallel_runs(before: &[ParallelRun], after: &[ParallelRun], class_map: 
         if let Some((ai, _)) = translated_after.iter().enumerate().find(|(ai, a_run)| !used_after[*ai] && same_pair(b_run, a_run)) {
             used_before[bi] = true;
             used_after[ai] = true;
-            fields.push(FieldDiff {
-                field: "parallel_runs".to_owned(),
-                change: DiffChange::Changed,
-                before: json!(b_run),
-                after: json!(after[ai]),
-            });
+            fields.push(FieldDiff { field: "parallel_runs".to_owned(), change: DiffChange::Changed, before: json!(b_run), after: json!(after[ai]) });
         }
     }
     for (bi, b_run) in before.iter().enumerate() {
