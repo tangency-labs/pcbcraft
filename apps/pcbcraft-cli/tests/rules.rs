@@ -204,3 +204,93 @@ fn a_refused_import_writes_nothing() {
     }
     assert!(!path("out.pc").exists());
 }
+
+/// A net-aware `/3` rule set refuses missing or inactive destination nets with exit code 3 and
+/// writes nothing, distinguishes unsupported selectors and mismatched versions with exit code 1,
+/// and imports cleanly after the net reference is explicitly corrected to an active net.
+#[test]
+fn net_scoped_rule_set_refuses_unknown_or_inactive_net_until_corrected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    let add_net = |session: &mut Session, name: &str, x_nm: i64| -> (String, String) {
+        let params = json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()});
+        session.apply("schematic.place_net_label", &params).unwrap();
+        let label_id = session.project().unwrap().net_labels().last().unwrap().object_id();
+        let registry = session.project().unwrap().inspect_net_registry().unwrap();
+        let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == name).unwrap();
+        (label_id, net["id"].as_str().unwrap().to_owned())
+    };
+
+    let mut source = project(None);
+    let (_, source_net) = add_net(&mut source, "CLK", 0);
+    let source_board = source.project().unwrap().board_target().unwrap().board;
+    let definition = json!({
+        "name":"Clock gap","kind":"clearance_nm","value_nm":300_000,
+        "scope":{"boards":[source_board],"nets":[source_net]},
+        "priority":3,"enabled":{"live":true,"full":true}
+    });
+    source.apply("rules.create", &json!({"definition":definition,"expected_revision":source.revision()})).unwrap();
+    save(&source, &path("source.pc"));
+
+    let mut target = project(None);
+    let (_, target_net) = add_net(&mut target, "CLK", 0);
+    let (retired_label, retired_net) = add_net(&mut target, "OLD_CLK", 25_400_000);
+    target.apply("schematic.delete_net_label", &json!({"id":retired_label,"expected_revision":target.revision()})).unwrap();
+    let target_bytes = save(&target, &path("target.pc"));
+
+    let export = run(dir.path(), &["rules", "export", "source.pc", "rules.json"]);
+    assert!(export.status.success(), "{}", text(&export.stderr));
+    let original: Value = serde_json::from_slice(&fs::read(path("rules.json")).unwrap()).unwrap();
+    assert_eq!(original["format"], "pcbcraft-rule-set/3");
+
+    // Unsupported selector and mismatched version label fail at decode time (exit code 1).
+    let mut unsupported = original.clone();
+    unsupported["scoped_rules"][0]["scope"]["layers"] = json!(["F.Cu"]);
+    fs::write(path("unsupported.json"), unsupported.to_string()).unwrap();
+    let bad_selector = run(dir.path(), &["rules", "import", "target.pc", "unsupported.json", "out.pc"]);
+    assert_eq!(bad_selector.status.code(), Some(1), "{}", text(&bad_selector.stderr));
+    assert!(text(&bad_selector.stderr).contains("layers"), "{}", text(&bad_selector.stderr));
+
+    let mut mislabeled = original.clone();
+    mislabeled["format"] = json!("pcbcraft-rule-set/1");
+    fs::write(path("mislabeled.json"), mislabeled.to_string()).unwrap();
+    let bad_version = run(dir.path(), &["rules", "import", "target.pc", "mislabeled.json", "out.pc"]);
+    assert_eq!(bad_version.status.code(), Some(1), "{}", text(&bad_version.stderr));
+    assert!(text(&bad_version.stderr).contains("pcbcraft-rule-set/3"), "{}", text(&bad_version.stderr));
+
+    // Missing source net (even with same label "CLK") and inactive retired net are refused with
+    // exit code 3, printing the specific net ID and writing no output file.
+    let mut inactive = original.clone();
+    inactive["scoped_rules"][0]["scope"]["nets"] = json!([retired_net]);
+    fs::write(path("inactive.json"), inactive.to_string()).unwrap();
+    for (file, missing_id) in [("rules.json", source_net.as_str()), ("inactive.json", retired_net.as_str())] {
+        let preview = run(dir.path(), &["rules", "preview", "target.pc", file]);
+        assert_eq!(preview.status.code(), Some(3), "{}", text(&preview.stderr));
+        let expected_reason = format!("refused: Design rule \"Clock gap\" needs net {missing_id}, which is missing or inactive in this project.");
+        assert!(text(&preview.stdout).contains(&expected_reason), "{}", text(&preview.stdout));
+        let import = run(dir.path(), &["rules", "import", "target.pc", file, "out.pc"]);
+        assert_eq!(import.status.code(), Some(3), "{}", text(&import.stderr));
+        assert!(text(&import.stdout).contains(&expected_reason), "{}", text(&import.stdout));
+    }
+    assert!(!path("out.pc").exists());
+    assert_eq!(fs::read(path("target.pc")).unwrap(), target_bytes);
+
+    // Explicitly correct the reference to the active destination net; preview and import succeed.
+    let mut corrected = original.clone();
+    corrected["scoped_rules"][0]["scope"]["nets"] = json!([target_net]);
+    fs::write(path("corrected.json"), corrected.to_string()).unwrap();
+    let preview = run(dir.path(), &["rules", "preview", "target.pc", "corrected.json"]);
+    assert!(preview.status.success(), "{}", text(&preview.stderr));
+    let import = run(dir.path(), &["rules", "import", "target.pc", "corrected.json", "out.pc"]);
+    assert!(import.status.success(), "{}", text(&import.stderr));
+    assert_eq!(fs::read(path("target.pc")).unwrap(), target_bytes);
+
+    let reexport = run(dir.path(), &["rules", "export", "out.pc", "after.json"]);
+    assert!(reexport.status.success(), "{}", text(&reexport.stderr));
+    let after: Value = serde_json::from_slice(&fs::read(path("after.json")).unwrap()).unwrap();
+    assert_eq!(after["format"], "pcbcraft-rule-set/3");
+    assert_eq!(after["scoped_rules"][0]["scope"]["nets"], json!([target_net]));
+    assert_eq!(after["scoped_rules"][0]["name"], "Clock gap");
+    assert_eq!(after["scoped_rules"][0]["value_nm"], 300_000);
+}
