@@ -572,8 +572,7 @@ impl PairAnalysisStepper {
                     for (index, rule) in rules.iter().enumerate() {
                         let known = rule.classes.iter().flatten().all(|class| view.net_class_name(*class).is_some());
                         if !known {
-                            self.unavailable_limits
-                                .push(format!("Parallel run limit {} was not checked: its net class no longer exists", index + 1));
+                            self.unavailable_limits.push(format!("Parallel run limit {} was not checked: its net class no longer exists", index + 1));
                             continue;
                         }
                         self.limits.push((
@@ -593,7 +592,16 @@ impl PairAnalysisStepper {
                         observer.on_piece_scan();
                         let track = &tracks[idx];
                         if track.start != track.end {
-                            self.add_piece(geometry, context, base + idx, track.layer, track.width_nm, Path::Line(track.start, track.end), Some(track.id), None);
+                            self.add_piece(
+                                geometry,
+                                context,
+                                base + idx,
+                                track.layer,
+                                track.width_nm,
+                                Path::Line(track.start, track.end),
+                                Some(track.id),
+                                None,
+                            );
                         }
                         idx += 1;
                     }

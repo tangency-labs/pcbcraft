@@ -864,11 +864,8 @@ impl SearchState {
         let side = &self.sides[active.side_idx];
         let run = &side.runs[active.run_idx];
         let net_name = |net: usize| view.net_membership_name(net).unwrap_or_default();
-        let layer_name = |id: Uuid| {
-            view.setup()
-                .and_then(|setup| setup.layers().iter().find(|l| l.id == id))
-                .map_or_else(String::new, |l| l.name.clone())
-        };
+        let layer_name =
+            |id: Uuid| view.setup().and_then(|setup| setup.layers().iter().find(|l| l.id == id)).map_or_else(String::new, |l| l.name.clone());
         let (layers_mode, violation_layers) = match self.target.layers {
             ParallelLayers::Same => ("same", vec![self.target.layer_ids[0]]),
             ParallelLayers::Neighboring => ("neighboring", vec![self.target.layer_ids[0], self.target.layer_ids[1]]),
@@ -905,10 +902,7 @@ impl SearchState {
 
 enum PlannerState {
     ResolveRequest,
-    AnalyzeSourcePair {
-        req: ResolvedRequest,
-        stepper: PairAnalysisStepper,
-    },
+    AnalyzeSourcePair { req: ResolvedRequest, stepper: PairAnalysisStepper },
     PrepareSides(Box<SideSetupState>),
     Search(Box<SearchState>),
     Done,
@@ -1049,12 +1043,8 @@ impl Planner {
                     let mover_side = setup.mover_sides[setup.side_pos];
                     let mover_net = setup.req.nets[mover_side];
                     let other_net = setup.req.nets[1 - mover_side];
-                    let other_track_ids: Vec<Uuid> = setup.violated_stretches[1 - mover_side]
-                        .iter()
-                        .filter_map(|s| s.track_id)
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
+                    let other_track_ids: Vec<Uuid> =
+                        setup.violated_stretches[1 - mover_side].iter().filter_map(|s| s.track_id).collect::<BTreeSet<_>>().into_iter().collect();
                     match candidate_runs(view, setup.target, &setup.violated_stretches[mover_side]) {
                         Ok(runs) => {
                             setup.pending = Some(PendingSideSetup {
@@ -1098,12 +1088,7 @@ impl Planner {
                 Ok(None)
             }
             PlannerState::Search(search) => {
-                let mut env = PlannerEnv {
-                    source: &self.source,
-                    query: &self.query,
-                    params: &self.params,
-                    completed: &mut self.completed,
-                };
+                let mut env = PlannerEnv { source: &self.source, query: &self.query, params: &self.params, completed: &mut self.completed };
                 if let Some(mut active) = search.verifying.take() {
                     match Self::step_verify(&mut env, view, search, &mut active, budget, canceled)? {
                         VerifyStep::Pending => {
@@ -1165,8 +1150,7 @@ impl Planner {
                 Ok(Some(cand_query)) => {
                     *env.completed = env.completed.saturating_add(1);
                     let candidate = candidate.clone();
-                    active.phase =
-                        ActiveVerifyPhase::AnalyzePair { candidate, cand_query, stepper: PairAnalysisStepper::new(search.req.nets) };
+                    active.phase = ActiveVerifyPhase::AnalyzePair { candidate, cand_query, stepper: PairAnalysisStepper::new(search.req.nets) };
                     Ok(VerifyStep::Pending)
                 }
                 Err(error) => {
@@ -1177,15 +1161,10 @@ impl Planner {
                 }
             },
             ActiveVerifyPhase::AnalyzePair { candidate, cand_query, stepper } => {
-                let cand_view =
-                    candidate.board_view(env.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-                let Some(after) = stepper.step(
-                    cand_view,
-                    cand_query.geometry(),
-                    cand_query.authority().class_rules(),
-                    &env.source.effective.parallel_runs,
-                    budget,
-                ) else {
+                let cand_view = candidate.board_view(env.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                let Some(after) =
+                    stepper.step(cand_view, cand_query.geometry(), cand_query.authority().class_rules(), &env.source.effective.parallel_runs, budget)
+                else {
                     *env.completed = env.completed.saturating_add(budget);
                     return Ok(VerifyStep::Pending);
                 };
@@ -1255,15 +1234,10 @@ impl Planner {
                 Ok(VerifyStep::Pending)
             }
             ActiveVerifyPhase::CheckThirdNets { candidate, cand_query, after_length_nm, after_gap_nm, stepper } => {
-                let cand_view =
-                    candidate.board_view(env.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-                let Some(after_others) = stepper.step(
-                    cand_view,
-                    cand_query.geometry(),
-                    cand_query.authority().class_rules(),
-                    &env.source.effective.parallel_runs,
-                    budget,
-                ) else {
+                let cand_view = candidate.board_view(env.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                let Some(after_others) =
+                    stepper.step(cand_view, cand_query.geometry(), cand_query.authority().class_rules(), &env.source.effective.parallel_runs, budget)
+                else {
                     *env.completed = env.completed.saturating_add(budget);
                     return Ok(VerifyStep::Pending);
                 };
@@ -1395,15 +1369,9 @@ impl Planner {
                 continue;
             };
             let side = &search.sides[side_idx];
-            if let Err(error) = check_candidate_space(
-                view,
-                env.query,
-                run,
-                side.mover_net,
-                side.other_net,
-                search.target.layers == ParallelLayers::Same,
-                &jog,
-            ) {
+            if let Err(error) =
+                check_candidate_space(view, env.query, run, side.mover_net, side.other_net, search.target.layers == ParallelLayers::Same, &jog)
+            {
                 search.record_error(error);
                 search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
                 continue;
