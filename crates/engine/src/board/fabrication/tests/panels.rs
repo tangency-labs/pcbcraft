@@ -255,11 +255,9 @@ fn blind_and_buried_via_span_files_replicate_across_panel_copies() {
     assert_eq!(census["board_plated_total"], json!(6));
     assert_eq!(census["file_plated_total"], json!(6));
     let outputs = s.export_fabrication(&params).unwrap();
-    for (suffix, expected) in [
-        ("-PTH.drl", [at(2, -1), at(15, -2)]),
-        ("-PTH-L1-L2.drl", [at(4, -1), at(15, -4)]),
-        ("-PTH-L2-L3.drl", [at(6, -1), at(15, -6)]),
-    ] {
+    for (suffix, expected) in
+        [("-PTH.drl", [at(2, -1), at(15, -2)]), ("-PTH-L1-L2.drl", [at(4, -1), at(15, -4)]), ("-PTH-L2-L3.drl", [at(6, -1), at(15, -6)])]
+    {
         let text = file(&outputs, suffix);
         assert!(text.contains("Panel copy 1 origin "), "{text}");
         assert!(text.contains("Panel copy 2 origin X16000000 Y0 nm clockwise 90 deg"), "{text}");
