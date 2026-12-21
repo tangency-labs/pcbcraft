@@ -570,6 +570,7 @@ fn comparator_fails_on_every_kind_of_difference() {
         items: vec!["footprint-1".into(), "footprint-2".into()],
         clearance: None,
         nets: Vec::new(),
+        measure: None,
     };
     base.violations.push(sample.clone());
     base.counts.insert(Kind::CourtyardOverlap, 1);
@@ -587,13 +588,14 @@ fn comparator_fails_on_every_kind_of_difference() {
                 items: vec!["v1".into()],
                 clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
         }),
         ("shifted point", |r| r.violations[0].at.x_nm += 1),
         ("changed message", |r| r.violations[0].message.push('!')),
         ("changed items", |r| r.violations[0].items.push("footprint-3".into())),
         ("changed nets", |r| {
-            r.violations[0].nets.push(super::ShortNet { net: 0, name: "N1".into(), terminals: Vec::new() });
+            r.violations[0].nets.push(super::ShortNet { net: 0, name: "N1".into(), terminals: Vec::new(), pads: Vec::new(), network: None });
         }),
         ("changed kind", |r| r.violations[0].kind = Kind::Clearance),
         ("changed counts", |r| {

@@ -938,9 +938,9 @@ fn zone_unconnected_island_area_limit_clears_when_every_unconnected_island_is_re
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), limited);
 }
 
-/// The minimum width checkbox enables the option at 0.1 mm and its length field edits it. A
-/// width above the spoke width shows the spoke warning beside the field, and Undo restores the
-/// exact bytes, which never carry the option while it is off.
+/// A new zone has a 0.15 mm minimum width. The checkbox turns it off and on again at that value,
+/// and the length field edits it. A width above the spoke width shows the spoke warning beside
+/// the field, and Undo restores the exact bytes.
 #[test]
 fn zone_minimum_width_enables_edits_and_undoes() {
     let mut h = fixture();
@@ -952,26 +952,28 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
     let width = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.min_width_nm;
-    assert_eq!(width(&h), 0);
+    assert_eq!(width(&h), 150_000);
     h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").scroll_to_me();
     h.run();
-    h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").click();
-    h.run();
-    assert_eq!(h.state().session.revision(), revision + 1);
-    assert_eq!(width(&h), 100_000);
+    for (step, expected) in [(1, 0), (2, 150_000)] {
+        h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").click();
+        h.run();
+        assert_eq!(h.state().session.revision(), revision + step);
+        assert_eq!(width(&h), expected);
+    }
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").scroll_to_me();
     h.run();
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").click();
     h.run();
-    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.15 mm");
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.2 mm");
     h.run();
     h.key_press(Key::Enter);
     h.run();
     assert_eq!(h.state().message, None);
-    assert_eq!(width(&h), 150_000);
-    assert_eq!(h.state().session.revision(), revision + 2);
+    assert_eq!(width(&h), 200_000);
+    assert_eq!(h.state().session.revision(), revision + 3);
     let warning = pcbcraft_engine::board::zones::SettingWarning::MinWidthExceedsSpokeWidth.message();
-    assert!(h.query_by_label(warning).is_none(), "0.15 mm keeps the 0.3 mm spoke width");
+    assert!(h.query_by_label(warning).is_none(), "0.2 mm keeps the 0.3 mm spoke width");
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").click();
     h.run();
     h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.4 mm");
@@ -980,11 +982,11 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     h.run();
     assert_eq!(width(&h), 400_000);
     assert!(h.query_by_label(warning).is_some(), "0.4 mm draws the 0.3 mm spokes at 0.4 mm");
-    for _ in 0..3 {
+    for _ in 0..4 {
         h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
         h.run();
     }
-    assert_eq!(width(&h), 0);
+    assert_eq!(width(&h), 150_000);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 

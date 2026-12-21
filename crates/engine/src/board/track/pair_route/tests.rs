@@ -708,6 +708,56 @@ fn refuses_ambiguous_pair_pad_addresses() {
     }
 }
 
+/// A point on the copper names one of several lands with the same number: the track starts or ends
+/// there. The point a refusal lists works, and a point beside every land is refused.
+#[test]
+fn a_point_names_one_of_several_lands() {
+    for (number, parameter, member) in [("2", "start_negative", 0), ("1", "end_negative", 1)] {
+        let mut f = fixture();
+        let mut project = f.s.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = basic_components("resistor-0402").unwrap().key();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        let mut duplicate = definition.pads.iter().find(|pad| pad.number == number).unwrap().clone();
+        duplicate.center.y_nm += MM;
+        definition.pads.push(duplicate);
+        f.s.open_snapshot(project);
+
+        let mut params = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+        params["end_positive"] = f.end[0].clone();
+        params["end_negative"] = f.end[1].clone();
+        let side = if member == 0 { "start" } else { "end" };
+        let lands = |f: &Fixture, role: usize| -> Vec<Point> {
+            let address = if member == 0 { &f.start[role] } else { &f.end[role] };
+            let placed = view(&f.s).footprints().find(|footprint| footprint.id == address["footprint"]).unwrap();
+            placed.pads.iter().filter(|pad| pad.number == number).map(|pad| pad.contact_on(f.layer).unwrap()).collect()
+        };
+        let positive = format!("{side}_positive");
+        params[&positive]["at"] = json!(lands(&f, 0)[0]);
+        params["dry_run"] = json!(true);
+        let error = route(&mut f.s, params.clone()).unwrap_err();
+        for land in lands(&f, 1) {
+            assert!(error.contains(&format!("{{\"x_nm\":{},\"y_nm\":{}}}", land.x_nm, land.y_nm)), "{error}");
+            // Anywhere on the copper will do; the track still meets the land at its contact point.
+            params[parameter]["at"] = json!(p(land.x_nm + 50_000, land.y_nm));
+            let reply = route(&mut f.s, params.clone()).unwrap();
+            for member in ["positive", "negative"] {
+                let routed = &reply["route_pair"][member]["routed"];
+                assert!(routed["net_length_nm"].is_i64() && routed["error"].is_null(), "{member}: {routed}");
+            }
+            let track = points(&reply, "negative");
+            assert_eq!(if member == 0 { track.first() } else { track.last() }, Some(&land));
+        }
+        params[parameter]["at"] = json!(p(50 * MM, 50 * MM));
+        let error = route(&mut f.s, params.clone()).unwrap_err();
+        assert!(error.contains(parameter) && error.contains("no copper on this layer at"), "{error}");
+        for at in [json!({"x_nm":1}), json!({"x_nm":1.5,"y_nm":0}), json!(null)] {
+            params[parameter]["at"] = at;
+            assert!(route(&mut f.s, params.clone()).is_err());
+        }
+    }
+}
+
 /// Two 45° corners turning the same way around a segment too short for the inner track are
 /// refused with the length the segment would need.
 #[test]

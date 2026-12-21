@@ -17,6 +17,7 @@ use crate::{
 use std::collections::BTreeSet;
 
 mod arcs;
+mod trace;
 
 const WIDTH: i64 = 250_000;
 

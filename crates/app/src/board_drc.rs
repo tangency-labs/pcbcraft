@@ -48,6 +48,8 @@ pub(super) struct Drc {
     pub(super) rect: Rect,
     result: Option<Ran>,
     focus: Option<usize>,
+    /// The selected row of the waived and stale waiver lists.
+    waiver: Option<Uuid>,
     queue: jobs::Queue,
     generation: u64,
     waiting: bool,
@@ -68,6 +70,7 @@ impl Default for Drc {
             rect: Rect::NOTHING,
             result: None,
             focus: None,
+            waiver: None,
             queue: Default::default(),
             generation: 0,
             waiting: false,
@@ -91,6 +94,20 @@ pub(super) enum Action {
         board: BoardTarget,
         index: usize,
     },
+    /// Select and frame the objects of a waived finding.
+    FocusItems {
+        at: Point,
+        board: BoardTarget,
+        items: Vec<String>,
+    },
+    /// Ask for a reason to accept the finding at this global position.
+    Waive {
+        index: usize,
+    },
+    RemoveWaiver {
+        board: BoardTarget,
+        waiver: Uuid,
+    },
     Rerun,
     /// An outstanding check was canceled; callers cancel any DRC-owned deferred camera frame so
     /// newly uncovered canvas space does not frame the cleared finding.
@@ -110,7 +127,7 @@ pub(super) enum Action {
 }
 
 /// A short human label for each finding kind.
-fn label(kind: Kind) -> &'static str {
+pub(super) fn label(kind: Kind) -> &'static str {
     match kind {
         Kind::ZoneNetUnavailable => "Zone net unavailable",
         Kind::ZoneDisconnected => "Disconnected zone island",
@@ -126,6 +143,10 @@ fn label(kind: Kind) -> &'static str {
         Kind::TrackWidth => "Track width",
         Kind::ViaDiameter => "Via diameter",
         Kind::ViaDrill => "Via drill",
+        Kind::PlatedDrill => "Plated drill",
+        Kind::PlatedSlotWidth => "Plated slot width",
+        Kind::NonPlatedDrill => "Non-plated drill",
+        Kind::NonPlatedSlotWidth => "Non-plated slot width",
         Kind::AnnularRing => "Annular ring",
         Kind::HoleToHole => "Hole to hole",
         Kind::HoleToCopper => "Hole to copper",
@@ -146,6 +167,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::DecouplingDistance => "Decoupling distance",
         Kind::DecouplingUnavailable => "Decoupling tie not checked",
         Kind::RuleArea => "Rule area",
+        Kind::JumperNets => "Jumper joins nets",
     }
 }
 
@@ -186,6 +208,7 @@ impl Drc {
         self.waiting = true;
         self.notice = None;
         self.focus = None;
+        self.waiver = None;
         self.clear_focus_hints();
         self.open = true;
         self.collapsed = false;
@@ -264,6 +287,12 @@ impl Drc {
         self.hidden_layers_hint = hidden_layers_hint;
         self.hidden_layers_synced = Some(hidden_layers.clone());
         self.deferred_frame_hint = deferred_frame_hint;
+    }
+
+    /// Record whether the frame of a waived finding waits for uncovered canvas, so that closing,
+    /// rerunning or invalidating the report cancels it as it does for a focused finding.
+    pub(super) fn set_deferred_frame_hint(&mut self, deferred: bool) {
+        self.deferred_frame_hint = deferred;
     }
 
     /// Whether DRC currently owns a deferred narrow-view frame request.
@@ -357,7 +386,9 @@ impl Drc {
         self.waiting
     }
 
-    /// A status-bar summary: not run, clean, the finding count, or out of date after an edit.
+    /// A status-bar summary: not run, clean or the finding count, with the number of waived
+    /// findings when there are any. A result that is out of date or for another board reads as
+    /// not run.
     pub(super) fn status(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> String {
         if self.waiting {
             return "DRC checking…".into();
@@ -366,11 +397,17 @@ impl Drc {
             return format!("DRC: {notice}");
         }
         match &self.result {
-            Some(ran) if ran.current(session, board) => match ran.report.total {
-                0 => "DRC clean".into(),
-                1 => "DRC 1 issue".into(),
-                total => format!("DRC {total} issues"),
-            },
+            Some(ran) if ran.current(session, board) => {
+                let waived = match ran.report.waived.len() {
+                    0 => String::new(),
+                    count => format!(", {count} waived"),
+                };
+                match ran.report.total {
+                    0 => format!("DRC clean{waived}"),
+                    1 => format!("DRC 1 issue{waived}"),
+                    total => format!("DRC {total} issues{waived}"),
+                }
+            }
             _ => "DRC not run".into(),
         }
     }
@@ -399,6 +436,21 @@ impl Drc {
         Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
     }
 
+    /// Start a waiver for the finding at a global position of the current result for `board`,
+    /// from the card of `view`. `None` when the result is out of date or for another board, does
+    /// not list the position or the finding cannot be waived.
+    pub(super) fn waive_draft(
+        &self,
+        session: &pcbcraft_engine::Session,
+        board: Option<BoardTarget>,
+        index: usize,
+        view: crate::ViewId,
+    ) -> Option<crate::board_waivers::Draft> {
+        let ran = self.result.as_ref().filter(|ran| ran.current(session, board))?;
+        let finding = ran.report.violations.get(index.checked_sub(ran.report.offset)?).filter(|finding| finding.can_be_waived())?;
+        Some(crate::board_waivers::Draft::new(view, ran.source.target(), ran.source.revision(), finding, &ran.report))
+    }
+
     /// Float the results card inside `area`. Only current findings appear.
     /// Run again requests a fresh check from the
     /// first page. Each listed finding publishes the live target
@@ -407,7 +459,8 @@ impl Drc {
     /// names the same finding on every page. When the findings
     /// span more than one page, a wrapping row shows the listed range and total with Previous
     /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
-    /// disabled at the ends and while a check is running.
+    /// disabled at the ends and while a check is running. A focused finding that can be waived
+    /// offers `board_drc:{view}:waive`; the waived findings and stale waivers follow the findings.
     pub(super) fn show(
         &mut self,
         ui: &Ui,
@@ -427,112 +480,139 @@ impl Drc {
         let mut close = false;
         let mut cancel_deferred_frame = false;
         let width = if area.width() < 600. { area.width() } else { 300. };
-        let (rect, collapse) = workspace::floating_card_width(ui, ui.scope_id().with("board_drc"), "DRC", area, self.collapsed, true, width, |ui| {
-            properties::inspector_body(ui);
-            ui.horizontal(|ui| {
-                if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
-                    cancel_deferred_frame |= self.cancel();
-                }
-                if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
-                    action = Action::Rerun;
-                }
-                if pcbcraft_chrome::controls::button(ui, "Close").clicked() {
-                    close = true;
-                }
-            });
-            if self.waiting {
-                if let Some(progress) = self.queue.progress() {
-                    ui.label(progress.stage);
-                    let fraction = progress.completed as f32 / progress.total.max(1) as f32;
-                    pcbcraft_chrome::controls::progress(ui, "drc", fraction);
-                }
-            } else if let Some(notice) = &self.notice {
-                ui.label(shell::dim(notice));
-            }
-            let Some(ran) = self.result.as_ref().filter(|ran| ran.current(session, board)) else {
-                if !self.waiting && self.notice.is_none() {
-                    ui.label(shell::dim("Not run"));
-                }
-                return;
-            };
-            ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
-            let report = &ran.report;
-            if report.total == 0 {
-                ui.label("No problems found with the current rules.");
-            } else {
-                let summary: Vec<_> = report.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
-                ui.label(format!("{} issue{}: {}", report.total, if report.total == 1 { "" } else { "s" }, summary.join(", ")));
-            }
-            let mut rules = format!(
-                "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
-                units::label(report.rules.clearance_nm, unit),
-                units::label(report.rules.min_track_width_nm, unit),
-                units::label(report.rules.edge_clearance_nm, unit),
-                units::label(report.rules.min_annular_ring_nm, unit),
-            );
-            for (name, value) in [
-                ("hole to hole", report.hole_spacing.hole_to_hole_nm),
-                ("hole to copper", report.hole_spacing.hole_to_copper_nm),
-                ("mask sliver", report.solder_mask.min_mask_sliver_nm),
-            ] {
-                if let Some(value) = value {
-                    rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
-                }
-            }
-            ui.label(shell::dim(rules));
-            if let Some(hint) = &self.hidden_layers_hint {
-                ui.label(shell::dim(hint));
-            }
-            if self.deferred_frame_hint {
-                ui.label(shell::dim(NARROW_PANE_HINT));
-            }
-            if report.offset > 0 || report.next_offset.is_some() {
-                let pageable = !self.waiting;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(page_range(report));
-                    let previous = pcbcraft_chrome::controls::named_button(
-                        ui,
-                        pageable && !ran.trail.is_empty(),
-                        "Previous page",
-                        format!("board_drc:{}:page:previous", view.0),
-                    );
-                    if previous.clicked() {
-                        let mut trail = ran.trail.clone();
-                        trail.pop();
-                        action = Action::Page { trail };
+        let (rect, collapse, header_close) = workspace::named_floating_card_width(
+            ui,
+            ui.scope_id().with("board_drc"),
+            "DRC",
+            area,
+            self.collapsed,
+            true,
+            width,
+            "board_drc:collapse",
+            |ui| {
+                properties::inspector_body(ui);
+                ui.horizontal(|ui| {
+                    if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
+                        cancel_deferred_frame |= self.cancel();
                     }
-                    let next = pcbcraft_chrome::controls::named_button(
-                        ui,
-                        pageable && report.next.is_some(),
-                        "Next page",
-                        format!("board_drc:{}:page:next", view.0),
-                    );
-                    if next.clicked()
-                        && let Some(cursor) = &report.next
-                    {
-                        action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
+                    if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
+                        action = Action::Rerun;
+                    }
+                    if pcbcraft_chrome::controls::button(ui, "Close").clicked() {
+                        close = true;
                     }
                 });
-            }
-            // Each page keeps its own scroll position, so a new page starts at its first row.
-            egui::ScrollArea::vertical().id_salt(("board_drc_list", report.offset)).max_height(320.).show(ui, |ui| {
-                for (position, violation) in report.violations.iter().enumerate() {
-                    let index = report.offset + position;
-                    let text = format!("{} · {}", label(violation.kind), violation.message);
-                    let row = ui.add(egui::Button::selectable(self.focus == Some(index), text));
-                    automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
-                    if row.clicked() {
-                        self.focus = Some(index);
-                        action = Action::Focus { at: violation.at, board: ran.source.target(), index };
+                if self.waiting {
+                    if let Some(progress) = self.queue.progress() {
+                        ui.label(progress.stage);
+                        let fraction = progress.completed as f32 / progress.total.max(1) as f32;
+                        pcbcraft_chrome::controls::progress(ui, "drc", fraction);
+                    }
+                } else if let Some(notice) = &self.notice {
+                    ui.label(shell::dim(notice));
+                }
+                let Some(ran) = self.result.as_ref().filter(|ran| ran.current(session, board)) else {
+                    if !self.waiting && self.notice.is_none() {
+                        ui.label(shell::dim("Not run"));
+                    }
+                    return;
+                };
+                ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
+                let report = &ran.report;
+                if report.total == 0 {
+                    ui.label("No problems found with the current rules.");
+                } else {
+                    let summary: Vec<_> = report.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
+                    ui.label(format!("{} issue{}: {}", report.total, if report.total == 1 { "" } else { "s" }, summary.join(", ")));
+                }
+                let mut rules = format!(
+                    "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
+                    units::label(report.rules.clearance_nm, unit),
+                    units::label(report.rules.min_track_width_nm, unit),
+                    units::label(report.rules.edge_clearance_nm, unit),
+                    units::label(report.rules.min_annular_ring_nm, unit),
+                );
+                for (name, value) in [
+                    ("hole to hole", report.hole_spacing.hole_to_hole_nm),
+                    ("hole to copper", report.hole_spacing.hole_to_copper_nm),
+                    ("mask sliver", report.solder_mask.min_mask_sliver_nm),
+                ] {
+                    if let Some(value) = value {
+                        rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
                     }
                 }
-            });
-        });
+                ui.label(shell::dim(rules));
+                if let Some(hint) = &self.hidden_layers_hint {
+                    ui.label(shell::dim(hint));
+                }
+                if self.deferred_frame_hint {
+                    ui.label(shell::dim(NARROW_PANE_HINT));
+                }
+                if report.offset > 0 || report.next_offset.is_some() {
+                    let pageable = !self.waiting;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(page_range(report));
+                        let previous = pcbcraft_chrome::controls::named_button(
+                            ui,
+                            pageable && !ran.trail.is_empty(),
+                            "Previous page",
+                            format!("board_drc:{}:page:previous", view.0),
+                        );
+                        if previous.clicked() {
+                            let mut trail = ran.trail.clone();
+                            trail.pop();
+                            action = Action::Page { trail };
+                        }
+                        let next = pcbcraft_chrome::controls::named_button(
+                            ui,
+                            pageable && report.next.is_some(),
+                            "Next page",
+                            format!("board_drc:{}:page:next", view.0),
+                        );
+                        if next.clicked()
+                            && let Some(cursor) = &report.next
+                        {
+                            action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
+                        }
+                    });
+                }
+                // Each page keeps its own scroll position, so a new page starts at its first row.
+                egui::ScrollArea::vertical().id_salt(("board_drc_list", report.offset)).max_height(320.).show(ui, |ui| {
+                    for (position, violation) in report.violations.iter().enumerate() {
+                        let index = report.offset + position;
+                        let text = format!("{} · {}", label(violation.kind), violation.message);
+                        let row = ui.add(egui::Button::selectable(self.focus == Some(index), text));
+                        automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
+                        if row.clicked() {
+                            self.focus = Some(index);
+                            self.waiver = None;
+                            action = Action::Focus { at: violation.at, board: ran.source.target(), index };
+                        }
+                        if self.focus == Some(index)
+                            && violation.can_be_waived()
+                            && pcbcraft_chrome::controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
+                        {
+                            action = Action::Waive { index };
+                        }
+                    }
+                    let usable = !self.waiting;
+                    let before = self.waiver;
+                    let picked = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver);
+                    // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
+                    if picked.is_some() || self.waiver != before {
+                        self.focus = None;
+                    }
+                    if let Some(picked) = picked {
+                        action = picked;
+                    }
+                });
+            },
+        );
         self.rect = rect;
         if collapse {
             self.collapsed = !self.collapsed;
         }
-        if close {
+        if close || header_close {
             cancel_deferred_frame |= self.deferred_frame_hint;
             cancel_deferred_frame |= self.cancel();
             self.clear_focus_hints();
@@ -905,6 +985,115 @@ mod tests {
         assert!(first.result.is_none());
         assert!(first.markers(Some(target), &session).is_empty());
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
+    }
+    /// Drill range findings carry distinct labels for plated pads, plated slots, non-plated holes,
+    /// non-plated slots and vias in the GUI DRC presentation.
+    #[test]
+    fn drill_range_finding_labels_are_distinct() {
+        assert_eq!(label(Kind::ViaDrill), "Via drill");
+        assert_eq!(label(Kind::PlatedDrill), "Plated drill");
+        assert_eq!(label(Kind::PlatedSlotWidth), "Plated slot width");
+        assert_eq!(label(Kind::NonPlatedDrill), "Non-plated drill");
+        assert_eq!(label(Kind::NonPlatedSlotWidth), "Non-plated slot width");
+    }
+
+    /// Check the label, focus pad addresses and marker before and after baseline initialization.
+    #[test]
+    fn jumper_nets_finding_shows_label_marker_and_focus_items() {
+        assert_eq!(label(Kind::JumperNets), "Jumper joins nets");
+        let manifest = json!({
+            "format": pcbcraft_engine::library::LIBRARY_FORMAT,
+            "id": "jumper-card",
+            "name": "Jumper card",
+            "license": "MIT OR Apache-2.0"
+        });
+        let footprint = json!({
+            "format": "pcbcraft-footprint/14",
+            "library": "jumper-card",
+            "id": "jumper-2",
+            "revision": 1,
+            "name": "jumper-2",
+            "license": "MIT OR Apache-2.0",
+            "source": {"kind": "original", "reference": "test", "locator": "test"},
+            "pads": [
+                {
+                    "number": "1",
+                    "center": {"x_nm": -2_500_000, "y_nm": 0},
+                    "width_nm": 1_000_000,
+                    "height_nm": 1_000_000,
+                    "rotation": 0,
+                    "shape": "rectangle",
+                    "copper": "component_side"
+                },
+                {
+                    "number": "2",
+                    "center": {"x_nm": 2_500_000, "y_nm": 0},
+                    "width_nm": 1_000_000,
+                    "height_nm": 1_000_000,
+                    "rotation": 0,
+                    "shape": "rectangle",
+                    "copper": "component_side"
+                }
+            ],
+            "graphics": [],
+            "jumper_groups": [{"id": "j1", "pads": ["1", "2"]}]
+        });
+        let documents = json!({
+            "library.json": manifest.to_string(),
+            "footprints/jumper-2.json": footprint.to_string()
+        });
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        session.apply("library.load_source", &json!({"source": "jumper-card", "documents": documents})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+        let symbol = &session.project().unwrap().symbols()[0];
+        let (component, pins) = (symbol.component_id(), symbol.pins());
+        for (name, pin) in ["GND_A", "GND_B"].iter().zip(&pins) {
+            session
+                .apply(
+                    pcbcraft_engine::net_labels::ADD,
+                    &json!({"name": name, "style": "global", "x_nm": pin.x_nm, "y_nm": pin.y_nm, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+        }
+        session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({"component": component, "library": "jumper-card", "definition": "jumper-2", "definition_revision": 1,
+                    "mapping": {"1": "1", "2": "2"}, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component": component, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+
+        for accept in [false, true] {
+            if accept {
+                session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+            }
+            let mut drc = Drc::default();
+            drc.run(&session, target).unwrap();
+            for _ in 0..200 {
+                drc.poll(&session, Some(target));
+                if !drc.pending() {
+                    break;
+                }
+            }
+            assert!(!drc.pending());
+            let ran = drc.result.as_ref().unwrap();
+            assert_eq!(ran.report.counts.get(&Kind::JumperNets), Some(&1));
+            let (index, finding) = ran.report.violations.iter().enumerate().find(|(_, v)| v.kind == Kind::JumperNets).unwrap();
+            assert!(finding.message.contains("GND_A") && finding.message.contains("GND_B"));
+            assert_eq!(finding.nets.len(), 2);
+            let fp_id = session.project().unwrap().board_view(target).unwrap().footprints().next().unwrap().id;
+            assert_eq!(drc.finding_items(&session, target, index), Some([format!("{fp_id}:1"), format!("{fp_id}:2")].as_slice()));
+            assert!(drc.markers(Some(target), &session).iter().any(|&(at, focused)| at == finding.at && !focused));
+        }
     }
 
     /// Mechanical opening addresses (`slot:N`, `np_slot:N`, `hole:N`, `npth:N`) and pad addresses
