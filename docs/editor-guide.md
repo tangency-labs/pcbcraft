@@ -105,7 +105,7 @@ using Fit or an explicit view command stops pending wheel movement. Fine grid
 marks fade near density changes while the coarser marks remain visible.
 
 To bring selected objects close up, choose **View → Zoom to selection**, or right-click on a schematic sheet and choose **Zoom to Selection**.
-To select and frame a symbol or footprint, double-click its Browser row, or
+To select and frame a symbol, footprint or [copper zone](pcb/copper-zone-outlines.md), double-click its Browser row, or
 right-click the row and choose **Zoom to Selection**. A net row with a wire on the
 sheet selects and frames one of the net's wires.
 The view frames the selected objects without the paper frame; one small object
