@@ -534,11 +534,8 @@ fn boundary_direction_finding_can_be_waived_and_turns_stale_on_direction_change(
     let key = finding.key.clone();
     assert_eq!((before.boundary_direction().unwrap().total_findings, before.boundary_direction().unwrap().total_errors), (1, 1));
 
-    s.apply(
-        erc::waivers::WAIVE,
-        &json!({"finding": {"key": key}, "reason": "Intentional test harness driver", "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.apply(erc::waivers::WAIVE, &json!({"finding": {"key": key}, "reason": "Intentional test harness driver", "expected_revision": s.revision()}))
+        .unwrap();
     let waived = erc::run(s.project().unwrap(), s.revision());
     let bd = waived.boundary_direction().unwrap();
     assert_eq!((bd.total_findings, bd.total_errors, bd.findings.len()), (0, 0, 0));

@@ -652,7 +652,15 @@ fn screen_with(project: &Project, revision: u64, table: &ConflictTable, screen: 
                                     ]
                                 };
                                 if screen.covers(&key, None, circuit, || {
-                                    waivers::Finding::BoundaryDirection(make_finding(pair, side, side_kind, boundary_at, pin, severity_str, key.clone()))
+                                    waivers::Finding::BoundaryDirection(make_finding(
+                                        pair,
+                                        side,
+                                        side_kind,
+                                        boundary_at,
+                                        pin,
+                                        severity_str,
+                                        key.clone(),
+                                    ))
                                 }) {
                                     continue;
                                 }
