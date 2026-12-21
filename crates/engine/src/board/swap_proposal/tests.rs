@@ -947,13 +947,9 @@ fn cross_terminal_jumper_group_prevents_internal_short_swap() {
             "expected_revision":fixture.session.revision()}),
         )
         .unwrap();
-    let preview =
-        fixture.session.execute(super::super::update::PREVIEW_UPDATE, &json!({"expected_revision":fixture.session.revision()})).unwrap();
+    let preview = fixture.session.execute(super::super::update::PREVIEW_UPDATE, &json!({"expected_revision":fixture.session.revision()})).unwrap();
     let token = preview["board_update_preview"]["plan_token"].clone();
-    fixture
-        .session
-        .apply(super::super::update::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":fixture.session.revision()}))
-        .unwrap();
+    fixture.session.apply(super::super::update::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":fixture.session.revision()})).unwrap();
 
     let mut snapshot = fixture.session.snapshot().unwrap();
     let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
@@ -1044,11 +1040,7 @@ fn zero_zone_board_fails_closed_on_pad_copper_error_and_conflicting_jumpers() {
     definition.format = USER_ARTWORK_FORMAT.into();
     definition.layer_artwork.push(Artwork::Shape {
         layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
-        shape: Graphic {
-            geometry: Geometry::Rectangle { min: at(0, 5 * MM), max: at(500_000, 5_500_000) },
-            stroke_nm: 0,
-            fill: Fill::Solid,
-        },
+        shape: Graphic { geometry: Geometry::Rectangle { min: at(0, 5 * MM), max: at(500_000, 5_500_000) }, stroke_nm: 0, fill: Fill::Solid },
     });
     fixture.session.open_snapshot(snapshot);
     assert!(fixture.view().footprints().any(|fp| fp.pad_copper_error.is_some()));
