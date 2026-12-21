@@ -225,7 +225,7 @@ is where the footprint's origin would sit if it moved, with its rotation and sid
 to make the total straight length of those airwires as short as possible. The choice is
 local to the view and saved with it, like the other Layers overlays. A footprint being
 moved shows its live airwires instead of an arrow. When you move a single footprint,
-parts linked to it by an airwire also hide their arrows until you place it or cancel
+stationary parts on its affected nets also hide their arrows until you place it or cancel
 the move. Otherwise their arrows would still use the footprint's old position.
 
 The tip is the geometric median of the offsets from each of the part's pads to the pad
