@@ -2274,6 +2274,31 @@ export interface CommandSignatures {
     "max_nm": number;
     "side"?: ("front" | "back");
   }): unknown;
+  "pcb.check_output_origins"(options: ({
+    "board"?: string;
+    "outputs"?: Array<{
+      "name": string;
+      "origin"?: ({
+        "at"?: {
+          "x_nm"?: number;
+          "y_nm"?: number;
+        };
+        "axes"?: ("x_right_y_up" | "x_right_y_down" | null);
+        "bottom_side"?: ("viewed_from_top" | "viewed_from_bottom" | null);
+        "kind"?: ("board_origin" | "placement_origin" | "drill_origin" | "absolute");
+        "units"?: ("mm" | "in" | "ten_thousandth_inch" | null);
+      } | null);
+    }>;
+    "package"?: string;
+    "package_name"?: string;
+    "recipe"?: string;
+  } & ({
+    "package": unknown;
+  } | {
+    "recipe": unknown;
+  } | {
+    "outputs": unknown;
+  }))): unknown;
   "pcb.check_reference_copper"(options: ({
     "board": string;
     "expected_revision": number;
@@ -2853,6 +2878,7 @@ export interface CommandSignatures {
   "pcb.export_assembly_drawing"(options: {
     "board"?: string;
     "notes_layer"?: string;
+    "origin"?: ("board_origin" | "placement_origin");
     "variant"?: (null | string);
   }): unknown;
   "pcb.export_dxf"(options: {
