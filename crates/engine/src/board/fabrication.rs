@@ -61,7 +61,7 @@ use super::{
     fill::CapturedZoneFill,
     finished_hole::{FinishedHole, Tolerance, exact_mm},
     geometry::ArcEdge,
-    origin::{Frame, Resolved, Source as OriginSource},
+    origin::{Frame, OriginRecord, Resolved, Source as OriginSource},
     output_recipe::{self, Content, Recipe, Units},
     setup::{Layer, LayerPurpose, Side, Stratum},
     view::{BoardView, PadLand},
@@ -153,6 +153,12 @@ pub struct Manifest {
     /// Named build selected for this export. Base retains the legacy manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Uuid>,
+    /// Canonical coordinate origin for the package except the optional test netlist.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::origin::read_record")]
+    pub origin_record: Option<OriginRecord>,
+    /// IPC-D-356A uses the same physical datum but counts in ten-thousandths of an inch.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::origin::read_record")]
+    pub test_netlist_origin: Option<OriginRecord>,
 }
 
 /// Omit the selection marker from legacy default manifests.
@@ -161,12 +167,30 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl Manifest {
+    /// Record the package's shared metric coordinate origin, and when the package includes an
+    /// IPC-D-356A test netlist record its separate ten-thousandth-inch count scale.
+    fn set_fabrication_origin(&mut self, origin: OriginRecord) {
+        self.origin_record = Some(origin);
+        if self.files.iter().any(|file| file.name.ends_with(test_netlist::SUFFIX)) {
+            self.test_netlist_origin = Some(OriginRecord { units: Some(super::origin::Units::TenThousandthInch), ..origin });
+        }
+    }
+
+    /// Return the origin recorded for one manifest member: the separate test-netlist record for
+    /// IPC-D-356A outputs (without falling back to the canonical metric record if absent), or the
+    /// canonical record for every other member.
+    pub(super) fn member_origin(&self, name: &str) -> Option<OriginRecord> {
+        if name.ends_with(test_netlist::SUFFIX) { self.test_netlist_origin } else { self.origin_record }
+    }
+
     /// Describe the exact uncompressed bytes that are passed to the ZIP writer.
     pub(super) fn from_outputs(outputs: &[Output], selected_outputs: bool) -> Self {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             selected_outputs,
             variant: None,
+            origin_record: None,
+            test_netlist_origin: None,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
         }
     }
@@ -182,6 +206,11 @@ impl Archive {
     /// Pack the captured outputs and their manifest without editing the project or writing files.
     pub fn new(outputs: &[Output]) -> Result<Self, String> {
         Ok(Self { bytes: zip(outputs)? })
+    }
+
+    /// Pack the captured outputs with an explicit manifest without editing the project or writing files.
+    pub fn with_manifest(outputs: &[Output], manifest: &Manifest) -> Result<Self, String> {
+        Ok(Self { bytes: zip_with_manifest(outputs, manifest)? })
     }
 
     /// Keep exactly these archive bytes once the Manufacturing reader, `Package::read`, accepts
@@ -1127,6 +1156,19 @@ impl BoardView<'_> {
         self.selected_profile(selection, &layers).map(|(origin, _)| origin)
     }
 
+    /// Resolve the coordinate frame a saved output recipe uses without generating its files.
+    pub(super) fn recipe_origin(self, recipe: &Recipe) -> Result<Resolved, String> {
+        let selection = Selection(Some(ConfiguredSelection {
+            content: &recipe.content,
+            origin_source: OriginSource::Recipe { recipe: recipe.id },
+            snapshot_header: "",
+            zone_fill: None,
+        }));
+        let layers = self.layers();
+        Self::validate_selection(selection, &layers)?;
+        self.selected_profile(selection, &layers).map(|(origin, _)| origin)
+    }
+
     /// Resolve a saved recipe's frame for its placement file: its origin, or the board's when it
     /// has none, measured against the profile layers the recipe selects, as its Gerbers are. A
     /// recipe that selects no outline layer uses the board-wide profile.
@@ -1853,6 +1895,29 @@ fn zip_with_manifest(outputs: &[Output], manifest: &Manifest) -> Result<Vec<u8>,
     writer.finish().map(|cursor| cursor.into_inner()).map_err(|e| e.to_string())
 }
 
+/// Read and parse `manifest.json` from a manufacturing ZIP (fabrication or assembly).
+pub(crate) fn read_manifest_from_zip(bytes: &[u8]) -> Result<Manifest, String> {
+    use std::io::{Cursor, Read as _};
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+    if bytes.len() > review::MAX_ZIP_BYTES {
+        return Err("Manufacturing ZIP exceeds 64 MiB.".into());
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| format!("Invalid manufacturing ZIP: {error}"))?;
+    if archive.has_duplicate_names() {
+        return Err("Manufacturing ZIP contains duplicate member names.".into());
+    }
+    let mut entry = archive.by_name("manifest.json").map_err(|_| "This ZIP has no PCBcraft manifest.json.".to_owned())?;
+    if entry.size() > MAX_MANIFEST_BYTES {
+        return Err("manifest.json exceeds the maximum supported size.".into());
+    }
+    let mut content = Vec::new();
+    (&mut entry).take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut content).map_err(|error| format!("manifest.json: {error}"))?;
+    if content.len() as u64 > MAX_MANIFEST_BYTES || content.len() as u64 != entry.size() {
+        return Err("manifest.json: incorrect expanded size.".into());
+    }
+    serde_json::from_slice(&content).map_err(|error| format!("Invalid manufacturing manifest: {error}"))
+}
+
 /// Pack and verify a package that includes assembly layers through Manufacturing's reader,
 /// returning the accepted archive bytes so an archive caller compresses and checks once.
 fn review_assembly_archive(files: &[Output], manifest: &Manifest) -> Result<Archive, String> {
@@ -1962,6 +2027,7 @@ impl Session {
         let fabrication = view.fabrication_selection(selection, variant).map_err(CommandError::Unavailable)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
         manifest.variant = variant.map(|build| build.id);
+        manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {
             Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
             None => None,

@@ -278,6 +278,7 @@ fn native_selection(update: &FootprintUpdate<'_>, assignment: &Assignment) -> Re
         && old.resolved.category == part.category
         && before.fixed_parameters == after.fixed_parameters
         && before.terminal_ratings == after.terminal_ratings
+        && before.capacitor_polarity == after.capacitor_polarity
         && before.packages.iter().filter(|(id, _)| id.as_str() != package_id).eq(after.packages.iter().filter(|(id, _)| id.as_str() != package_id))
         && old
             .resolved
