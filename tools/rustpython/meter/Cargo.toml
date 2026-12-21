@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "study-meter"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "=1.0.97"
+wasmtime = "=36.0.2"
+wizer = "=10.0.0"

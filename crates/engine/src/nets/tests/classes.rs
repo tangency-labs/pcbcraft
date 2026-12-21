@@ -1,11 +1,14 @@
 //! Classification acceptance exercises the existing net/command fixtures and native codecs.
 mod candidates;
+mod design_rules;
 use super::*;
 use crate::{
     net_classes,
     nets::{ClassBinding, ClassTarget, INSPECT_CLASSES, NetAddress, SET_CLASSES},
 };
 use std::collections::BTreeSet;
+
+mod bulk;
 
 /// Author a definition without assigning any current net.
 fn class(session: &mut Session, name: &str, rules: Value) -> Uuid {

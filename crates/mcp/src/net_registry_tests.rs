@@ -235,14 +235,294 @@ fn sheet_overview_mcp_reports_only_crossing_via_links() {
     assert_eq!(sheets[1]["via"], json!(["global_label", "hierarchical_label"]));
 }
 
+/// Bulk complete sets, dry-run reports and one-step undo are identical in live/headless MCP.
+/// The live fixture exercises the editor adapter, not an OS-window rendering test.
+#[test]
+fn bulk_class_commands_keep_live_headless_preview_and_undo_parity() {
+    use pcbcraft_engine::{command_api::COMMAND_API_VERSION, net_classes, part_groups};
+    let mut setup = circuit(4);
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-4","terminal":"1"},"to":{"symbol":"symbol-5","terminal":"1"}}));
+    apply(&mut setup, net_classes::CREATE, json!({"name":"PWR","rules":{}}));
+    apply(&mut setup, part_groups::CREATE, json!({"name":"Power"}));
+    let project = setup.snapshot().unwrap();
+    let class = project.net_classes().definitions[0].id;
+    let group = project.part_groups().groups[0].id;
+    let registry = project.inspect_net_registry().unwrap();
+    let targets: Vec<_> = registry["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!({"target":{"kind":"derived","anchor":row["anchor"]},"classes":[class]}))
+        .collect();
+    assert_eq!(targets.len(), 2);
+    let instances: Vec<_> = project.part_instance_addresses().map(|address| json!({"part_instance":address,"groups":[group]})).collect();
+    let bytes = pcbcraft_engine::persistence::encode_documents(project.clone()).unwrap();
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    let mut editor = OpenEditor { session, blocked: false };
+    let run = |editor: &mut OpenEditor, headless: &mut Headless, request: Value| {
+        let live = call_editor(editor, &json!({"method":"engine.execute","params":request})).unwrap();
+        assert_eq!(live, headless.call("engine.execute", request).unwrap());
+        live
+    };
+    for (command, field, entries) in
+        [(nets::SET_CLASSES_BULK, "targets", json!(targets)), (part_groups::SET_GROUPS_BULK, "part_instances", json!(instances))]
+    {
+        let mut params = json!({"expected_revision":editor.session.revision(),"dry_run":true});
+        params[field] = entries;
+        for inspect in [false, true] {
+            let request = json!({"command":command,"version":COMMAND_API_VERSION,"params":params,"inspect":inspect});
+            let preview = run(&mut editor, &mut headless, request);
+            assert!(preview["assignments"].is_array());
+            assert!(Arc::ptr_eq(&project, &editor.session.snapshot().unwrap()));
+        }
+        editor.blocked = true;
+        assert!(
+            call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":command,"params":params}}))
+                .unwrap_err()
+                .message()
+                .contains("dialog")
+        );
+        editor.blocked = false;
+        params["dry_run"] = json!(false);
+        let revision = editor.session.revision();
+        run(&mut editor, &mut headless, json!({"command":command,"params":params,"inspect":false}));
+        assert_eq!(editor.session.revision(), revision + 1);
+        let changed = editor.session.snapshot().unwrap();
+        let changed_bytes = pcbcraft_engine::persistence::encode_documents(changed.clone()).unwrap();
+        let inspect_before = editor.session.inspect();
+        let stale = json!({"command":command,"inspect":false,"params":params});
+        let mut invalid = stale.clone();
+        invalid["params"]["expected_revision"] = json!(revision + 1);
+        invalid["params"][field].as_array_mut().unwrap().push(json!({}));
+        for (request, code) in [(stale, "stale_revision"), (invalid, "invalid_params")] {
+            let reply = remote_tool(&mut editor, &request);
+            assert_eq!(reply, crate::tools::call_tool(&mut headless, "execute", &request, None));
+            assert_eq!(reply["isError"], true);
+            assert_eq!(reply["structuredContent"]["error"]["code"], code, "{reply}");
+            assert!(Arc::ptr_eq(&changed, &editor.session.snapshot().unwrap()));
+            assert_eq!(pcbcraft_engine::persistence::encode_documents(editor.session.snapshot().unwrap()).unwrap(), changed_bytes);
+            assert_eq!(editor.session.inspect(), inspect_before);
+            assert_eq!(headless.call("project.inspect", json!({})).unwrap(), inspect_before);
+        }
+        run(&mut editor, &mut headless, json!({"command":"edit.undo","params":{},"inspect":false}));
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(editor.session.snapshot().unwrap()).unwrap(), bytes);
+    }
+}
+
+/// A small synthetic budget accepts the exact encoded frame and refuses one byte less;
+/// neither outcome mutates the project, and the refusal survives typed control decoding.
+#[test]
+fn live_assignment_preview_checks_the_encoded_reply_boundary() {
+    use pcbcraft_engine::part_groups;
+    let mut setup = circuit(4);
+    apply(&mut setup, part_groups::CREATE, json!({"name":"Power"}));
+    let project = setup.snapshot().unwrap();
+    let part = project.part_instance_addresses().next().unwrap();
+    let group = project.part_groups().groups[0].id;
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    let mut editor = OpenEditor { session, blocked: false };
+    let revision = editor.session.revision();
+    let params = json!({"command":part_groups::SET_GROUPS_BULK,"inspect":false,"params":{
+        "expected_revision":revision,"dry_run":true,"part_instances":[{"part_instance":part,"groups":[group]}],
+    }});
+    let mut headless = Headless::with_project(project.clone());
+    let expected = headless.call("engine.execute", params.clone()).unwrap();
+    let reply = remote_tool(&mut editor, &params);
+    assert_ne!(reply["isError"], true);
+    assert_eq!(serde_json::from_str::<Value>(reply["content"][0]["text"].as_str().unwrap()).unwrap(), expected);
+    let request = json!({"method":"engine.execute","params":params});
+    let exact = serde_json::to_vec(&json!({"result":expected})).unwrap().len();
+    let run = |editor: &mut OpenEditor, budget| crate::live::call_editor_with_preview_budget(editor, &request, budget);
+    assert_eq!(run(&mut editor, exact).unwrap(), expected);
+    let refused = run(&mut editor, exact - 1).unwrap_err();
+    assert_eq!(refused.code(), "cap_exceeded");
+    assert_eq!(refused.details()["max_reply_bytes"], exact - 1);
+    // The timed live path checks the same boundary, for bulk and single-part previews alike.
+    let single = json!({"command":part_groups::SET_GROUPS,"inspect":false,"params":{
+        "expected_revision":revision,"dry_run":true,"part_instance":part,"groups":[group],
+    }});
+    for request in [request.clone(), json!({"method":"engine.execute","params":single})] {
+        let expected = headless.call("engine.execute", request["params"].clone()).unwrap();
+        let exact = serde_json::to_vec(&json!({"result":expected})).unwrap().len();
+        let timed = |editor: &mut OpenEditor, budget| {
+            let mut timing = crate::timing::EditorTiming::default();
+            let result =
+                crate::live::call_editor_with_commit_limit_timed(editor, &request, budget, &mut timing, || panic!("preview requested a commit"));
+            assert!(timing.reply_size_check_ns > 0);
+            result
+        };
+        assert_eq!(timed(&mut editor, exact).unwrap(), expected);
+        let refused = timed(&mut editor, exact - 1).unwrap_err();
+        assert_eq!(refused.code(), "cap_exceeded");
+        assert_eq!(refused.details()["max_reply_bytes"], exact - 1);
+    }
+    let wire_refusal = remote_reply(&params, |authenticated| {
+        let failure = crate::live::call_editor_with_preview_budget(&mut editor, authenticated, exact - 1).unwrap_err();
+        json!({"error":failure.message(),"code":failure.code(),"details":failure.details()})
+    });
+    assert_eq!(wire_refusal["isError"], true);
+    assert_eq!(wire_refusal["structuredContent"]["error"], refused.to_json());
+    assert_eq!(wire_refusal["content"][0]["text"], refused.message());
+    assert_eq!(editor.session.revision(), revision);
+    assert!(Arc::ptr_eq(&project, &editor.session.snapshot().unwrap()));
+}
+
+/// The live request limit is enforced before sending a frame or dispatching any assignment.
+#[test]
+fn oversized_assignment_request_is_refused_before_live_dispatch() {
+    use craft_control::loopback::{Listener, Token};
+    use std::{io::ErrorKind, time::Duration};
+    let token = Token::generate().unwrap();
+    let listener = Listener::bind(0).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut remote = crate::live::Remote::new(listener.port().unwrap(), token.secret()).unwrap();
+    let row = json!({
+        "target": {
+            "kind": "persistent",
+            "project": "00000000-0000-0000-0000-000000000001",
+            "scope": {"kind": "schematic", "id": "00000000-0000-0000-0000-000000000001"},
+            "net": "00000000-0000-0000-0000-000000000002",
+        },
+        "classes": [],
+    });
+    let request = json!({"command":nets::SET_CLASSES_BULK,"inspect":false,"params":{"targets":vec![row;400],"dry_run":true}});
+    let first = json!({"token":token.secret(),"method":"engine.execute","params":request});
+    let size = serde_json::to_vec(&first).unwrap().len();
+    assert!(size > 65_536);
+    let reply = crate::tools::call_tool(&mut remote, "execute", &request, None);
+    assert_eq!(reply["isError"], true);
+    let expected = format!("first control request is {size} bytes, over the 65536-byte limit");
+    assert!(reply["content"][0]["text"].as_str().unwrap().contains(&expected), "{reply}");
+    assert!(matches!(listener.accept(Duration::from_secs(1)), Err(error) if error.kind() == ErrorKind::WouldBlock));
+}
+
+/// Exercise both assignment commands through the authenticated live tool on a large reopened
+/// fixture, logging round-trip timings for diagnostics and verifying each request fits the real frame.
+#[test]
+fn live_assignment_commands_complete_bounded_batches_on_a_large_saved_project() {
+    use pcbcraft_engine::{
+        net_classes, net_labels, part_groups,
+        persistence::{decode_documents, encode_documents},
+        sheets::CREATE_SHEET,
+    };
+    use std::time::Instant;
+    const COUNT: usize = 512;
+    const BATCH: usize = 128;
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    for index in 0..COUNT {
+        apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":(index%32) as i64*30_480_000,"y_nm":(index/32) as i64*30_480_000}));
+        if index % 32 == 31 {
+            setup.open_snapshot(setup.snapshot().unwrap());
+        }
+    }
+    for bank in 1..4 {
+        apply(&mut setup, CREATE_SHEET, json!({"name":format!("Bank {bank}")}));
+    }
+    let sheets: Vec<_> = setup.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect();
+    for (bank, sheet) in sheets.into_iter().enumerate() {
+        for index in 0..BATCH {
+            apply(
+                &mut setup,
+                net_labels::ADD,
+                json!({"sheet":sheet,"name":format!("BANK_{bank}_{index}"),"style":"local","x_nm":index as i64*2_540_000,"y_nm":-30_480_000}),
+            );
+        }
+        setup.open_snapshot(setup.snapshot().unwrap());
+    }
+    apply(&mut setup, net_classes::CREATE, json!({"name":"Signal","rules":{}}));
+    apply(&mut setup, part_groups::CREATE, json!({"name":"Assembly"}));
+    let saved = encode_documents(setup.snapshot().unwrap()).unwrap();
+    let project = decode_documents(&saved).unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let rows = registry["nets"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|row| row["id"].is_string()).count(), COUNT);
+    assert_eq!(project.part_instance_addresses().count(), COUNT);
+    let class = project.net_classes().definitions[0].id;
+    let group = project.part_groups().groups[0].id;
+    let expected_nets: Vec<_> = rows.iter().filter(|row| row["id"].is_string()).take(BATCH).map(|row| row["id"].clone()).collect();
+    let nets: Vec<_> = rows
+        .iter()
+        .filter(|row| row["id"].is_string())
+        .take(BATCH)
+        .map(|row| json!({"target":{"kind":"derived","anchor":row["anchor"]},"classes":[class]}))
+        .collect();
+    let parts: Vec<_> = project.part_instance_addresses().take(BATCH).map(|id| json!({"part_instance":id,"groups":[group]})).collect();
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    let mut editor = OpenEditor { session, blocked: false };
+    let one_persistent =
+        json!({"target":{"kind":"persistent","project":project.id(),"scope":project.net_scope(),"net":expected_nets[0]},"classes":[class]});
+    for (command, mut params, count) in [
+        (nets::SET_CLASSES, nets[0].clone(), 1),
+        (nets::SET_CLASSES_BULK, json!({"targets":[one_persistent]}), 1),
+        (nets::SET_CLASSES_BULK, json!({"targets":nets}), BATCH),
+        (part_groups::SET_GROUPS_BULK, json!({"part_instances":parts}), BATCH),
+    ] {
+        let revision = editor.session.revision();
+        let before = editor.session.snapshot().unwrap();
+        params["expected_revision"] = json!(revision);
+        params["dry_run"] = json!(true);
+        let mut request = json!({"command":command,"inspect":false,"params":params});
+        let envelope = json!({"token":"0".repeat(64),"method":"engine.execute","params":request});
+        assert!(serde_json::to_vec(&envelope).unwrap().len() <= 65_536);
+        let start = Instant::now();
+        let preview = remote_tool(&mut editor, &request);
+        eprintln!("{command} preview took {:?}", start.elapsed());
+        assert!(preview.get("isError").is_none(), "{preview}");
+        let report: Value = serde_json::from_str(preview["content"][0]["text"].as_str().unwrap()).unwrap();
+        let assignments = report["assignments"].as_array().unwrap();
+        assert_eq!(assignments.len(), count);
+        for (index, assignment) in assignments.iter().enumerate() {
+            assert_eq!(assignment["before"], json!([]));
+            if matches!(command, nets::SET_CLASSES | nets::SET_CLASSES_BULK) {
+                assert_eq!(assignment["after"], json!([{"class":class,"origin":expected_nets[index]}]));
+            } else {
+                assert_eq!(assignment["after"], json!([group]));
+            }
+        }
+        assert_eq!(editor.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
+        request["params"]["dry_run"] = json!(false);
+        let start = Instant::now();
+        let edit = remote_tool(&mut editor, &request);
+        eprintln!("{command} edit took {:?}", start.elapsed());
+        assert!(edit.get("isError").is_none(), "{edit}");
+        assert_eq!(editor.session.revision(), revision + 1);
+        // The unchanged single row exercises the chooser's early-exit path on this large fixture.
+        if count == 1 {
+            let applied = editor.session.snapshot().unwrap();
+            request["params"]["expected_revision"] = json!(revision + 1);
+            let start = Instant::now();
+            let noop = remote_tool(&mut editor, &request);
+            eprintln!("{command} no-op took {:?}", start.elapsed());
+            assert!(noop.get("isError").is_none(), "{noop}");
+            assert_eq!(editor.session.revision(), revision + 1);
+            assert!(Arc::ptr_eq(&applied, &editor.session.snapshot().unwrap()));
+        }
+        assert!(remote_tool(&mut editor, &json!({"command":"edit.undo","inspect":false,"params":{}})).get("isError").is_none());
+        assert_eq!(encode_documents(editor.session.snapshot().unwrap()).unwrap(), saved);
+    }
+}
+
 /// Matching-group edits and reads have live/headless parity: discovery, their own reports with
 /// inspection disabled, dry runs, named refusals in `details.reason`, modal refusal, stale
 /// revisions and the editor's ordinary Undo history.
 #[test]
 fn matching_group_commands_share_live_and_headless_behavior() {
+    for board in [true, false] {
+        check_matching_group_commands(board);
+    }
+}
+
+/// Run the group commands live and headless, on a board or in a schematic-only project.
+fn check_matching_group_commands(board: bool) {
     use pcbcraft_engine::board::matching_groups as groups;
     let mut setup = Session::default();
-    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, "project.new", json!({"create_board":board}));
     for (index, name) in ["RXD0", "RX_CLK"].into_iter().enumerate() {
         apply(&mut setup, pcbcraft_engine::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index as i64 * 2_540_000,"y_nm":0}));
     }
@@ -305,7 +585,13 @@ fn matching_group_commands_share_live_and_headless_behavior() {
     assert_eq!(stale.code(), "stale_revision");
     let listed =
         call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":groups::INSPECT,"inspect":false,"params":{}}})).unwrap();
+    assert_eq!(listed["board"].is_null(), !board);
     assert_eq!(listed["matching_groups"][0]["id"], id);
+    let owner = |editor: &OpenEditor| {
+        let project = editor.session.inspect()["project"].clone();
+        if board { project["boards"][0].clone() } else { project }
+    };
+    assert_eq!(owner(&editor)["matching_groups"], listed["matching_groups"]);
     assert_eq!(listed["matching_groups"][0]["members"].as_array().unwrap().len(), 2);
     let mut reader = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, editor.session.snapshot());
     let read = reader.call("engine.execute", json!({"command":groups::INSPECT,"inspect":false,"params":{"group":id}})).unwrap();
@@ -314,7 +600,7 @@ fn matching_group_commands_share_live_and_headless_behavior() {
         reader.call("engine.execute", json!({"command":groups::REMOVE,"params":{"expected_revision":revision + 1,"group":id}})).unwrap_err();
     assert_eq!(refused.code(), "out_of_scope");
     call_editor(&mut editor, &json!({"method":"engine.execute","params":{"command":"edit.undo","params":{}}})).unwrap();
-    assert!(editor.session.inspect()["project"]["boards"][0].get("matching_groups").is_none());
+    assert!(owner(&editor).get("matching_groups").is_none());
 }
 
 /// Model the real live adapter's ownership/refusal boundary without opening an OS window.
@@ -1412,6 +1698,94 @@ fn track_capacity_shares_live_and_headless_reports() {
     assert_eq!(report["track_capacity"]["version"], json!(1));
     assert_eq!(report["track_capacity"]["requested_current"]["provenance"], json!("request"));
     assert!(report["track_capacity"]["findings"].as_array().unwrap().is_empty());
+}
+
+/// Synchronous live hosts, timed or not, authorize effectful bulk assignments after preparation
+/// while letting dry-run previews and all-unchanged requests finish without consuming a commit grant.
+#[test]
+fn live_bulk_assignments_require_host_authorization_and_preserve_history() {
+    use pcbcraft_engine::{error_codes::ErrorCode, net_classes as classes, part_groups as groups};
+    fn dispatch(editor: &mut OpenEditor, wire: &Value, timed: bool, authorize: impl FnOnce() -> Result<(), Failure>) -> Result<Value, Failure> {
+        if timed {
+            let mut timing = crate::timing::EditorTiming::default();
+            let result = crate::live::call_editor_with_package_commit_timed(editor, wire, &mut timing, authorize);
+            assert_eq!(timing.reply_size_check_ns > 0, wire["params"]["params"]["dry_run"] == true);
+            result
+        } else {
+            crate::live::call_editor_with_package_commit(editor, wire, authorize)
+        }
+    }
+    let mut session = circuit(2);
+    apply(&mut session, classes::CREATE, json!({"name":"Power","rules":{}}));
+    apply(&mut session, groups::CREATE, json!({"name":"HighVoltage"}));
+    let p = session.project().unwrap();
+    let class = p.net_classes().definitions[0].id;
+    let group = p.part_groups().groups[0].id;
+    let part = p.part_instance_addresses().next().unwrap();
+    let net_id = session.inspect()["project"]["net_registry"]["records"][0]["id"].clone();
+    let target = json!({"kind":"persistent","project":p.id(),"scope":p.net_scope(),"net":net_id});
+    let undo = session.snapshot().unwrap();
+    apply(&mut session, "project.rename", json!({"name":"Before"}));
+    let before = session.snapshot().unwrap();
+    apply(&mut session, "project.rename", json!({"name":"Later"}));
+    let mut redo = session.snapshot().unwrap();
+    apply(&mut session, "edit.undo", json!({}));
+    let mut editor = OpenEditor { session, blocked: false };
+
+    for (timed, command, effectful_params, noop_params) in [false, true].into_iter().flat_map(|timed| {
+        [
+            (nets::SET_CLASSES_BULK, json!({"targets":[{"target":target,"classes":[class]}]}), json!({"targets":[{"target":target,"classes":[]}]})),
+            (
+                groups::SET_GROUPS_BULK,
+                json!({"part_instances":[{"part_instance":part,"groups":[group]}]}),
+                json!({"part_instances":[{"part_instance":part,"groups":[]}]}),
+            ),
+        ]
+        .map(|(command, effectful, noop)| (timed, command, effectful, noop))
+    }) {
+        let revision = editor.session.revision();
+        let mut denied_params = effectful_params.clone();
+        denied_params["expected_revision"] = json!(revision);
+        let wire = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":denied_params}});
+        let denied = dispatch(&mut editor, &wire, timed, || Err(Failure::new(ErrorCode::Cancelled, "denied"))).unwrap_err();
+        assert_eq!(denied.message(), "denied");
+        assert_eq!(editor.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
+
+        let mut preview_params = effectful_params.clone();
+        preview_params["expected_revision"] = json!(revision);
+        preview_params["dry_run"] = json!(true);
+        let preview_wire = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":preview_params}});
+        let preview = dispatch(&mut editor, &preview_wire, timed, || panic!("preview requested a commit")).unwrap();
+        assert_eq!(preview["revision"], json!(revision));
+        assert_eq!(preview["assignments"].as_array().unwrap().len(), 1);
+        assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
+
+        let mut noop = noop_params;
+        noop["expected_revision"] = json!(revision);
+        let noop_wire = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":noop}});
+        let noop_reply = dispatch(&mut editor, &noop_wire, timed, || panic!("no-op requested a commit")).unwrap();
+        assert_eq!(noop_reply, json!({"revision":revision}));
+        assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
+
+        apply(&mut editor.session, "edit.redo", json!({}));
+        assert!(Arc::ptr_eq(&redo, &editor.session.snapshot().unwrap()));
+        apply(&mut editor.session, "edit.undo", json!({}));
+        apply(&mut editor.session, "edit.undo", json!({}));
+        assert!(Arc::ptr_eq(&undo, &editor.session.snapshot().unwrap()));
+        apply(&mut editor.session, "edit.redo", json!({}));
+
+        let mut commit_params = effectful_params;
+        commit_params["expected_revision"] = json!(editor.session.revision());
+        let commit_wire = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":commit_params}});
+        let committed = dispatch(&mut editor, &commit_wire, timed, || Ok(())).unwrap();
+        assert_eq!(committed, json!({"revision":editor.session.revision()}));
+        apply(&mut editor.session, "edit.undo", json!({}));
+        assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
+        apply(&mut editor.session, "project.rename", json!({"name":"Later"}));
+        redo = editor.session.snapshot().unwrap();
+        apply(&mut editor.session, "edit.undo", json!({}));
+    }
 }
 
 /// Board region inspection is admitted by live editors, answers the same pages through live

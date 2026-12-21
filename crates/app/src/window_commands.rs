@@ -383,6 +383,8 @@ mod live {
         PinMapEdit,
         /// Model record metadata, as `library.prepare_model_import` takes it.
         ModelMetadata,
+        /// KiCad symbols chosen for import, each a name and an optional copy ID.
+        KicadSymbols,
         PlacementFilter,
         PartReference,
         PartReferenceField,
@@ -472,6 +474,7 @@ mod live {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
                 }
                 Self::ModelMetadata => pcbcraft_engine::library::model_import::metadata_schema(),
+                Self::KicadSymbols => pcbcraft_engine::kicad_import::symbol_library::import::publication::choices_schema(),
                 Self::LibraryAction => {
                     let pad_groups = json!({
                         "type": "array",
@@ -600,7 +603,7 @@ mod live {
                                 "required": ["pins"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); generate_from_pin_table pins [{number,name,electrical_type,unit,side}] replaces a symbol's units with the units laid out from a validated pin table; undo/redo. A pad with a drill or plated slot, and a non_plated_hole's hole, accept optional finished_hole {tolerance:{plus_nm,minus_nm},press_fit:true} with at least one of the two (press_fit on plated holes only). Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images (a body's optional offset {x_nm,y_nm,z_nm} and rotation_mdeg {x,y,z}, each angle 0-359999, turn it about all three axes: the linked pcbcraft-default-step body applies Rx(x)·Ry(y)·Rz(z), intrinsic X then Y then Z; every other imported body stores the inverse, Rz(-z)·Ry(-y)·Rx(-x), so a body lying along +X stands up with y:90000; see docs/design/3d-model-records.md); set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); generate_from_pin_table pins [{number,name,electrical_type,unit,side}] replaces a symbol's units with the units laid out from a validated pin table; undo/redo. A pad with a drill or plated slot, and a non_plated_hole's hole, accept optional finished_hole {tolerance:{plus_nm,minus_nm},press_fit:true} with at least one of the two (press_fit on plated holes only). Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -650,6 +653,9 @@ mod live {
             let fits = match self {
                 Self::PlacementFilter => return crate::placement_filters::filter_from_value(value).map(|_| ()),
                 Self::ModelMetadata => return pcbcraft_engine::library::model_import::Metadata::parse(value).map(|_| ()),
+                Self::KicadSymbols => {
+                    return pcbcraft_engine::kicad_import::symbol_library::import::publication::parse_choices(value).map(|_| ());
+                }
                 Self::PinMapEdit => {
                     return serde_json::from_value::<pcbcraft_engine::library::parts::PinMapEdit>(value.clone())
                         .map_err(|error| error.to_string())?
@@ -677,9 +683,16 @@ mod live {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= pcbcraft_engine::library::sources::MAX_FILE_BYTES)
                         && serde_json::from_value::<pcbcraft_engine::part_authoring::Record>(value.clone()).is_ok()
                 }
+                // Name the bad or missing field, as the deserializer reports it, rather than only
+                // saying that the action is invalid.
                 Self::LibraryAction => {
-                    serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= pcbcraft_engine::authoring::MAX_BYTES)
-                        && serde_json::from_value::<pcbcraft_engine::authoring::Action>(value.clone()).is_ok()
+                    let max = pcbcraft_engine::authoring::MAX_BYTES;
+                    if !serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= max) {
+                        return Err(format!("must be a native authoring Action of at most {max} bytes of JSON"));
+                    }
+                    return serde_json::from_value::<pcbcraft_engine::authoring::Action>(value.clone())
+                        .map(|_| ())
+                        .map_err(|error| format!("must be a valid native authoring Action: {error}"));
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
                     value.as_u64().is_some()
@@ -724,7 +737,8 @@ mod live {
                 Self::PartRecord => "must contain a bounded native part or manufacturer record".into(),
                 Self::PlacementFilter => "must contain valid bounded placement criteria".into(),
                 Self::ModelMetadata => "must contain valid model record metadata".into(),
-                Self::LibraryAction => "must be a bounded native authoring Action".into(),
+                Self::KicadSymbols => "must list 1 to 500 distinct KiCad symbol names, each with an optional copy_as ID".into(),
+                Self::LibraryAction => "must be a valid native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
                 Self::LibraryPrimitive => "must be a primitive ID from library inspection".into(),
@@ -1274,6 +1288,27 @@ mod live {
             params: &[],
         },
         WindowCommand {
+            id: "app.library_import_kicad_symbols",
+            title: "Import KiCad Symbols",
+            summary: "Import chosen symbols of a KiCad symbol library from a local path into a registered writable native source, each as revision 1 of a new native symbol that records its KiCad file, name and content revision. A symbol the destination already holds is reported as available when its content is the same and skipped as different otherwise; copy_as imports it under a new ID instead. Existing symbols never get a new revision. The library is read off the editor loop; the summary arrives in library_editors.publication.kicad_import. While a symbol of an earlier import is unconfirmed, the call, dry run or not, only verifies it without writing: it is confirmed when its record holds the captured bytes and released otherwise.",
+            params: &[
+                Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
+                Param {
+                    name: "path",
+                    summary: "Absolute path of a .kicad_sym file or .kicad_symdir folder; a .kicad_sym file inside a .kicad_symdir folder selects the whole folder",
+                    required: true,
+                    kind: Kind::Path,
+                },
+                Param {
+                    name: "symbols",
+                    summary: "The symbols to import by KiCad name, each with an optional copy_as native ID",
+                    required: true,
+                    kind: Kind::KicadSymbols,
+                },
+                Param { name: "dry_run", summary: "Only report what the import would do; write nothing", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
             id: "app.library_copy",
             title: "Copy Library Draft",
             summary: "Create a derivative draft under a fresh item identity using the same editor Edit copy action.",
@@ -1289,9 +1324,18 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_apply_local_symbol",
+            title: "Apply Local Symbol Variant",
+            summary: "Apply a forked symbol draft to its part instances. Runs in one project undo step and returns to the schematic.",
+            params: &[
+                Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Current authoring document revision", required: true, kind: Kind::LibraryRevision },
+            ],
+        },
+        WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
-            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged. A symbol copy can apply to the selected part instances.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
@@ -1521,6 +1565,27 @@ mod live {
                 VIEW,
                 Param { name: "card", summary: "Render pane card", required: true, kind: Kind::Choice(&["browser", "layers", "visibility_filters"]) },
                 Param { name: "collapsed", summary: "Whether the card is collapsed", required: true, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_render_opacity",
+            title: "Set 3D Render Opacity",
+            summary: "Set the opacity of one layer or geometry category in a 3D Render pane. Layer and category percentages multiply.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "filter",
+                    summary: "Geometry category instead of a layer",
+                    required: false,
+                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "components"]),
+                },
+                Param { name: "layer", summary: "Renderable layer UUID instead of a category", required: false, kind: Kind::Object },
+                Param {
+                    name: "percent",
+                    summary: "Opacity from transparent to opaque",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: 100, step: 1 },
+                },
             ],
         },
         WindowCommand {
@@ -1894,7 +1959,7 @@ mod live {
         WindowCommand {
             id: "view.highlight_net",
             title: "Highlight Net",
-            summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
+            summary: "Highlight a net across schematic, PCB and 3D views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
             params: &[
                 VIEW,
                 Param { name: "target", summary: "Wire, sheet net index, pad, routed copper, or clear", required: true, kind: Kind::NetHighlight },
@@ -2663,7 +2728,7 @@ mod live {
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
                 }
-                entry["highlighted_net"] = view.target().and_then(|target| {
+                entry["highlighted_net"] = crate::net_highlight::probe_target(view).and_then(|target| {
                     app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
                 }).unwrap_or(Value::Null);
                 Some(entry)
@@ -2901,6 +2966,8 @@ mod live {
                         "view.set_render_orientation"
                             | "view.set_render_card"
                             | "view.set_render_visibility"
+                            | "view.highlight_net"
+                            | "view.set_render_opacity"
                             | "view.set_layer"
                             | "view.zoom_to_selection"
                             | "view.select_footprints"
@@ -3005,7 +3072,11 @@ mod live {
                         self.fit_view(view);
                     }
                 }
-                ("view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility", Some((view, _)), _) => {
+                (
+                    "view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility" | "view.set_render_opacity",
+                    Some((view, _)),
+                    _,
+                ) => {
                     return self.set_render_presentation(ctx, view, id, params);
                 }
                 ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
@@ -3552,6 +3623,24 @@ mod live {
                 let kind = command.params.iter().find(|p| p.name == param).unwrap().kind;
                 assert!(kind.validate(&json!("x".repeat(limit))).is_ok(), "{param}");
                 assert!(kind.validate(&json!("x".repeat(limit + 1))).is_err(), "{param}");
+            }
+        }
+
+        /// A malformed `app.library_edit` action names the missing, unknown or mistyped field
+        /// rather than only saying that the action is invalid.
+        #[test]
+        fn library_edit_action_refusals_name_the_field() {
+            let command = CATALOG.iter().find(|command| command.id == "app.library_edit").unwrap();
+            let refusal = |action: Value| command.check(&json!({"document":1,"expected_revision":1,"action":action})).unwrap_err();
+            let assets = |models: Value| json!({"operation":"set_footprint_assets","assets":[],"imported_body_models":models,"reference_images":[]});
+            for (action, field) in [
+                (json!({"operation":"set_footprint_assets","assets":[],"reference_images":[]}), "missing field `imported_body_models`"),
+                (assets(json!([{"asset":"a","rotation_x_mdeg":90000}])), "unknown field `rotation_x_mdeg`"),
+                (assets(json!([{"asset":"a","rotation_mdeg":90000}])), "expected struct Axes"),
+                (json!({"operation":"set_footprint_asset"}), "unknown variant `set_footprint_asset`"),
+            ] {
+                let error = refusal(action.clone());
+                assert!(error.starts_with("`action` must be a valid native authoring Action: ") && error.contains(field), "{action}: {error}");
             }
         }
 

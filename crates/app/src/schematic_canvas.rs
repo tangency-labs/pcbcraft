@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 pub(crate) mod fields;
+pub(crate) mod landing;
 mod overlaps;
 pub(crate) use overlaps::Cache as OverlapCache;
 mod selection;
@@ -175,6 +176,8 @@ pub(crate) enum Click {
     ToolAction(ToolAction, egui::Context),
     /// Open the library symbol pinned by this placed symbol beside the schematic.
     EditLibrarySymbol(String, egui::Context),
+    /// Copy the symbol shared by these placed symbols into a Project-only draft for their part instances.
+    EditSymbolInProject(Vec<String>),
     GrabField(fields::Drag),
     RotateField(fields::Drag),
     EditField(fields::Drag),
@@ -488,16 +491,20 @@ pub(crate) fn show(
             let (id, turns, mirrored) = (symbol.id(), (symbol.turns() + turns) % 4, symbol.is_mirrored());
             let key = wires::PreviewKey::Symbol { id: id.clone(), to: *point, turns, mirrored, disconnect: *disconnect, auto_heal };
             preview_cache.get(project, revision, key, || {
-                project.transformed_symbol(&id, *point, Some(turns), Some(mirrored), *disconnect, revision, auto_heal).ok()
+                landing::Candidate::build(project, auto_heal, |healing| {
+                    project.transformed_symbol(&id, *point, Some(turns), Some(mirrored), *disconnect, revision, healing)
+                })
             })
         }),
         (Some(Tool::MoveItems { items, disconnect, .. }), Some(delta), _) => {
             let key = wires::PreviewKey::Items { items: items.clone(), delta, disconnect: *disconnect, auto_heal };
-            preview_cache.get(project, revision, key, || items.transformed(project, delta, *disconnect, revision, auto_heal).ok())
+            preview_cache.get(project, revision, key, || {
+                landing::Candidate::build(project, auto_heal, |healing| items.transformed(project, delta, *disconnect, revision, healing))
+            })
         }
         (Some(Tool::Reshape { drag, .. }), _, Some(to)) => {
             let key = wires::PreviewKey::Reshape { edit: drag.edit.clone(), to, connection_ends: drag.connection_ends(), auto_heal };
-            preview_cache.get(project, revision, key, || drag.preview(project, to, revision, auto_heal))
+            preview_cache.get(project, revision, key, || drag.preview(project, to, revision, auto_heal).map(landing::Candidate::plain))
         }
         _ => None,
     };
@@ -562,7 +569,7 @@ pub(crate) fn show(
         .or(net_label_preview.as_ref())
         .or(sheet_preview.as_ref())
         .or(hierarchy_preview.as_ref())
-        .or(group_preview.as_ref())
+        .or(group_preview.as_ref().map(|candidate| &candidate.project))
         .unwrap_or(project);
     let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
@@ -724,6 +731,9 @@ pub(crate) fn show(
         }
     }
     overlap_index.paint(ui, response.id, project, camera, rect);
+    if let Some(candidate) = &group_preview {
+        landing::paint(&painter, rect, camera, candidate);
+    }
     sheet.annotations(&overlay, |mark| mark.announce(ui));
     // Handles go over the symbols, so a corner under a symbol's outline can still be grabbed.
     if !whole_wire_drag
@@ -845,6 +855,7 @@ pub(crate) fn show(
                 surface_at(project, point, display.appearance),
                 pcbcraft_chrome::preview_style::PreviewState::commit(display.hatch_unconfirmed_previews),
             );
+            landing::paint_placement(&painter, rect, camera, project, &preview, point);
             overlap_index.preview(ui, camera, rect, drag.placement.definition.default_unit(), 0, false, point);
         }
     }
@@ -1281,6 +1292,13 @@ pub(crate) fn show(
                 }
                 if library.is_some() && !selected.symbols.is_empty() {
                     crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Symbol, Some("Select one symbol first."));
+                    let mut definitions =
+                        project.symbols().iter().filter(|symbol| selected.symbols.contains(&symbol.id())).map(|symbol| &symbol.definition);
+                    let shared = definitions.next().is_some_and(|first| definitions.all(|definition| definition == first));
+                    let refusal = (!shared).then_some("Select symbols that share one symbol.");
+                    if crate::library_editors::placed::project_menu_row(ui, refusal) {
+                        return Some(Click::EditSymbolInProject(selected.symbols.iter().cloned().collect()));
+                    }
                 }
                 return MenuItem::new("Delete selected items")
                     .tool_icon(ToolIcon::Delete)
@@ -1329,6 +1347,9 @@ pub(crate) fn show(
                     let refusal = library.symbol(project, &id).err();
                     if crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Symbol, refusal.as_deref()) {
                         return Some(Click::EditLibrarySymbol(id.clone(), ui.ctx().clone()));
+                    }
+                    if crate::library_editors::placed::project_menu_row(ui, None) {
+                        return Some(Click::EditSymbolInProject(vec![id.clone()]));
                     }
                 }
                 let row = MenuItem::new(label)
@@ -1735,6 +1756,7 @@ fn placement_preview(
         surface_at(project, point, paper),
         pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews),
     );
+    landing::paint_placement(&ui.painter_at(rect), rect, camera, project, &preview, point);
     overlaps.preview(ui, camera, rect, preview.unit_definition(), turns, false, point);
     let pressed = response.contains_pointer() && response.ctx.input(|input| input.pointer.primary_pressed());
     if pressed && response.ctx.input(|input| input.pointer.primary_down()) {

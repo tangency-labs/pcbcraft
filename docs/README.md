@@ -93,7 +93,7 @@ before treating an older plan as implemented behavior.
 | Import SVG or DXF artwork or a board outline | [Artwork import](pcb/artwork-import.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |
 | Board rules and materials | [Board rules](pcb/board-rules.md) · [Scoped design rules](pcb/design-rules.md) · [Reuse rules on another project](formats/rule-sets.md) · [Decoupling distance](pcb/decoupling.md) · [Materials and dielectric construction](pcb/board-materials.md) |
-| Waived design check findings | [Waive a finding, stale waivers and commands](pcb/waivers.md) |
+| Board design check findings | [Read rule IDs, sources and measurements](pcb/drc-findings.md) · [Waive a finding, stale waivers and commands](pcb/waivers.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](pcb/net-class-editor.md) |
 | Parts, sources and definition editing | [Native library sources](libraries/native-library-sources.md) · [Parts Library workspace](libraries/library-workspace.md) · [Properties and library editors](libraries/properties-and-library-editors.md) |
 | Included and example definitions | [Bundled symbol libraries](libraries/builtin-symbol-libraries.md) · [Symbol libraries](libraries/symbol-library.md) · [Starter footprints](libraries/footprint-library.md) · [Native-parts example](../examples/native-parts/README.md) · [Simulation library](../libraries/simulation/README.md) |
@@ -119,7 +119,7 @@ supported versions and deferred work before extending a format or consumer.
 | Pin/pad correspondence | [Complete counterparts and unavailable states](formats/pin-pad-correspondence.md) |
 | Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) · [Authored electrical intent](formats/electrical-intent.md) |
 | Insulation spacing tables | [User-supplied spacing tables](formats/spacing-tables.md) |
-| Rule sets | [Portable board rules, net classes and design rules](formats/rule-sets.md) |
+| Rule sets | [Portable board rules, net classes and design rules](formats/rule-sets.md) · [Schema](schemas/rule-set.schema.json) |
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
 | Library records | [Symbol schema](libraries/symbol-schema.md) · [Footprint and placement schema](libraries/footprint-schema.md) · [Parts, categories and manufacturer records](libraries/part-schema.md), with [format-5 descriptive metadata](libraries/part-schema.md#descriptive-metadata-and-search) · [Machine-readable schemas](schemas/) |
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |
@@ -127,7 +127,7 @@ supported versions and deferred work before extending a format or consumer.
 | Cross-sheet clipboard | [Hierarchical clipboard contract](formats/hierarchical-clipboard-contract.md) |
 | Shared geometry | [Snapshot copper queries](pcb/copper-clearance-query.md) · [Exact circular copper records](pcb/circular-copper-records.md) · [Straight via teardrop records](pcb/teardrop-records.md) · [Walkaround route planning](pcb/route-planning.md) · [Circular guide and radius routing](pcb/radius-routing.md) |
 | Planar regions, solid bodies and STEP | [Geometry kernel and STEP library](design/geometry-kernel.md) · [3D model records, bindings and frames](design/3d-model-records.md) (proposed) · [Model record schema](schemas/model-v1.schema.json) |
-| 3D board snapshots | [Named views, orthographic camera and headless PNG snapshots](pcb/board-3d-view.md) |
+| 3D board views | [Net Inspector, layer opacity, named views and headless PNG snapshots](pcb/board-3d-view.md) |
 | Shared interface toolkit | [Craft UI migration and current pin](design/shared-ui-migration.md) |
 | Automation contracts | [MCP command API and errors](automation/command-api.md) · [Part commands](automation/part-commands.md) · [Board and connectivity commands](automation/board-commands.md) · [Craft control protocol](../crates/craft-control/README.md) |
 

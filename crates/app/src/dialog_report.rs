@@ -210,6 +210,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Hierarchy(edit) => ("hierarchy", None, owned(edit.dismiss_target())),
         Dialog::SplitSheet(edit) => ("split_sheet", Some("Move to New Sheet"), owned(edit.dismiss_target())),
         Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
+        Dialog::NetJoin(review) => ("net_join", Some("Join Nets?"), owned(review.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
         Dialog::ReplaceText(edit) => ("replace_text", Some("Find and Replace"), owned(edit.dismiss_target())),
         Dialog::LabelPins(edit) => ("label_pins", Some("Label Pins"), owned(edit.dismiss_target())),
@@ -448,6 +449,7 @@ mod tests {
             | Dialog::SplitSheet(_)
             | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
+            | Dialog::NetJoin(_)
             | Dialog::ReplaceText(_)
             | Dialog::DetachBranch(_)
             | Dialog::LabelPins(_)
