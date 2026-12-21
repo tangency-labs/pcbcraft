@@ -455,7 +455,8 @@ impl PcbApp {
             if (current_plan || (edit.phase == Phase::Applied && source_current))
                 && let (Some(board), Some(row)) = (edit.board, edit.report.get(index))
             {
-                edit.revealed = project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, preview.as_ref().map(|preview| preview.differences()))));
+                edit.revealed =
+                    project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, preview.as_ref().map(|preview| preview.differences()))));
                 self.views.probe_update_parts(edit.source.view(), board, &row.parts, &self.session);
                 self.repaint_editors(ctx);
             }
