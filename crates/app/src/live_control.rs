@@ -534,7 +534,12 @@ fn is_netlist_comparison(body: &Value) -> bool {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_netlist_comparison(body)
+    CheckKind::from_request(body).is_some()
+        || is_copper_job(body)
+        || is_package_completion(body)
+        || is_pair_job(body)
+        || is_netlist_comparison(body)
+        || is_adoption(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -1907,8 +1912,8 @@ impl PcbApp {
                 return Err(Failure::new(ErrorCode::Busy, "A library adoption request is already preparing"));
             }
             let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
-            if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(&command) {
-                return Err(Failure::new(ErrorCode::Unavailable, reason));
+            if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+                return Err(failure);
             }
             check_deferred_version(&command, &request.body()["params"])?;
             let params = request.take_command_params();
@@ -1932,31 +1937,31 @@ impl PcbApp {
 
     /// Only the editor publishes; scope, endpoint and latest review must still match.
     pub(super) fn poll_remote_adoption(&mut self, ctx: &egui::Context) {
-        let Some(pending) = self.remote_adoption.take() else { return };
-        let request = &pending.request;
+        let Some(mut pending) = self.remote_adoption.take() else { return };
         let current = if pending.chat {
-            self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+            self.assistant.turn_open() && self.assistant.generation() == Some(pending.request.generation())
         } else {
             self.live_control.as_ref().is_some_and(|live| {
                 pending.endpoint.as_ref().is_some_and(|endpoint| Arc::ptr_eq(endpoint, &live.stop))
                     && !live.stop.load(Ordering::Acquire)
-                    && live.current() == request.generation()
+                    && live.current() == pending.request.generation()
             })
         };
-        let command = request.body()["params"]["command"].as_str().unwrap_or_default();
-        let result = if !current || request.expired() {
+        let command = pending.request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
+        let result = if !current || pending.request.expired() {
             Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected"))
-        } else if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(command) {
-            Err(Failure::new(ErrorCode::Unavailable, reason))
+        } else if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+            Err(failure)
         } else {
             let Some(result) = pending.preparation.poll() else {
                 self.remote_adoption = Some(pending);
                 return;
             };
             let before = self.session.revision();
+            let deadline = pending.request.deadline;
             let result = result.and_then(|prepared| {
                 self.session.commit_library_adoption(prepared, || {
-                    if request.authority.grant_commit(request.deadline) {
+                    if pending.request.authority.grant_commit(deadline) {
                         Ok(())
                     } else {
                         Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected before publication"))
@@ -1964,6 +1969,7 @@ impl PcbApp {
                 })
             });
             if self.session.revision() != before {
+                pending.request.warn(self.session.model_notices());
                 self.views.sync(&self.session);
                 self.message = None;
                 self.file_notice =

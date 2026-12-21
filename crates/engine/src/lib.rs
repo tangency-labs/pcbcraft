@@ -9403,6 +9403,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.adoption_preview = None;
         self.erc = None;
     }
 

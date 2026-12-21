@@ -4374,6 +4374,7 @@ impl DocumentsEncoder {
                         placement_columns: has_placement_columns(p),
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                         self.documents.insert(comment_path(id), bytes);
                     }
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
