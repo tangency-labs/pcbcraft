@@ -108,8 +108,8 @@ Each pane's navigation bar publishes `canvas_navigation:VIEW_ID:ACTION`, where
 `ACTION` is `zoom_out`, `zoom_in`, `fit` or `zoom_selection`; a button folded
 into **More** keeps its name and appears once **More**
 (`canvas_navigation:VIEW_ID:more`) is open. **Zoom to selection** exists only on
-schematic and PCB canvases and is reported as disabled while the view has no
-selection. A click acts on that view's camera without focusing its pane.
+schematic, PCB and 3D Render canvases and is reported as disabled while the view
+has no selection; a 3D Render pane counts the parts it outlines. A click acts on that view's camera without focusing its pane.
 
 In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 `board_layer:VIEW_ID:LAYER_ID:visibility` toggles its visibility, and
@@ -259,8 +259,17 @@ In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
 fields for a symbol, text note, net label, or sheet. Sheet parameter fields
 include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
 under the sheet prefix.
+Dismissible workspace cards publish `panel:TITLE:close` on the header ×, including
+when collapsed. Use the displayed title, such as `panel:Browser:close` or
+`panel:Net Inspector:close`. This leaves existing body actions available when expanded.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
+Browser uses these controls and retains `browser:VIEW_ID:collapse` for compatibility.
+Net Inspector, Comments and Pour Inspector use these too. Pour Inspector
+collapses through `panel:Pour Inspector:collapse` or the legacy
+`pour_inspector:VIEW_ID:collapse` handle and keeps its rows, overview
+and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
+`:reset_size` to the Position menu where they apply.
 Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
 by the typed net selection. Discover the current prefix with `ui.handles`
 after selecting the nets. Definition editors use

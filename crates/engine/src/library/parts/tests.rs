@@ -625,7 +625,11 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
             &json!({"sheet":sheet2.id(),"items":{"symbols":[supply14_id, supply15_id],"wires":[]},"expected_revision":session.revision()}),
         )
         .unwrap();
-    apply(&mut session, crate::clipboard::PASTE, json!({"sheet":sheet2.id(),"text":copied["clipboard"],"x_nm":101_600_000,"y_nm":0}));
+    apply(
+        &mut session,
+        crate::clipboard::PASTE,
+        json!({"sheet":sheet2.id(),"text":copied["clipboard"],"x_nm":101_600_000,"y_nm":0,"connect_pins":false}),
+    );
     assert_eq!(session.project().unwrap().components().count(), 2);
     let pasted_component = session.project().unwrap().components().find(|c| c.id() != component_id).unwrap().ordinal;
     let check_paste = |project: &crate::Project| {

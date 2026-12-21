@@ -661,7 +661,7 @@ impl PcbApp {
         self.select_board_items(BoardSelection { tracks: [track].into(), ..Default::default() });
         self.views.active.camera.center_on(at);
         self.views.active.board.properties_collapsed = false;
-        self.properties_open = true;
+        self.views.active.board.properties_panel_hidden = false;
         if host != previous_host {
             self.bind_editor_host(previous_host);
         }

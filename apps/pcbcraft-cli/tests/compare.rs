@@ -77,6 +77,16 @@ fn cli_compare_mapped_twins() -> Result<(), Box<dyn std::error::Error>> {
         row["twin_net"] = json!("N2");
         assert_eq!(report["differences"], if moved { json!([row]) } else { json!([]) });
     }
+    // Each original file exists, so silently collapsing absent/.. would produce a report.
+    for index in 0..3 {
+        let mut inputs = ["map.json", "reference.json", "twin.json"];
+        let invalid = format!("absent/../{}", inputs[index]);
+        inputs[index] = &invalid;
+        let result = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(dir.path()).args(["compare", "--pin-map"]).args(inputs).output()?;
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr)?.contains(&invalid));
+    }
     for invalid in [json!([]), json!([pair("1", "2"), pair("2", "2")]), json!([pair("1", "2"), pair("1", "1")]), json!([pair("9", "1")])] {
         fs::write(&map, invalid.to_string())?;
         let result = run()?;
@@ -103,13 +113,17 @@ fn cli_compare_reads_a_project_folder_named_by_dot_or_dot_dot() -> Result<(), Bo
     fs::write(&exported, export["netlist"]["files"][0]["contents"].as_str().ok_or("missing export text")?)?;
     let inside = folder.join("scratch");
     fs::create_dir(&inside)?;
-    for (cwd, name) in [(&folder, "."), (&inside, "..")] {
+    for (cwd, name) in [(&folder, "."), (&inside, ".."), (&inside, "../scratch/..")] {
         let run = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(cwd).arg("compare").arg(name).arg(&exported).output()?;
         assert_eq!(run.status.code(), Some(0), "{name}: {}", String::from_utf8_lossy(&run.stderr));
     }
-    let missing = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(&inside).arg("compare").arg("../absent/..").arg(&exported).output()?;
-    assert_eq!(missing.status.code(), Some(2));
-    assert!(String::from_utf8(missing.stderr)?.contains("../absent/.."));
+    fs::write(inside.join("file"), b"not a directory")?;
+    for name in ["../absent/..", "file/../..", "../absent/../../export.json"] {
+        let run = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).current_dir(&inside).arg("compare").arg(name).arg(&exported).output()?;
+        assert_eq!(run.status.code(), Some(2), "{name}");
+        assert!(run.stdout.is_empty());
+        assert!(String::from_utf8(run.stderr)?.contains(name));
+    }
     Ok(())
 }
 

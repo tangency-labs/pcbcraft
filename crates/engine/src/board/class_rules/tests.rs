@@ -376,9 +376,18 @@ fn hard_conflicts_are_limited_to_consumed_dimensions_and_memberships() {
     let conflicts: Vec<_> = report.violations.iter().filter(|finding| finding.kind == Kind::NetClassConflict).collect();
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].items, vec![via.to_string()]);
+
     let q = session.clearance_query_with_rules(view(&session).target, &json!({})).unwrap();
     assert_eq!(actionable(q.pairs()), actionable(q.exhaustive_pairs()));
     reopen(&session);
+
+    // Even when the conflict involves the ring shared with plated pads, only the via consumes the infeasible diameter.
+    let tiny = class(&mut session, "Tiny via", json!({"max_via_diameter_nm":200000}));
+    assign(&mut session, 1, "2", &[tiny]);
+    let report = reports(&session);
+    let conflicts: Vec<_> = report.violations.iter().filter(|finding| finding.kind == Kind::NetClassConflict).collect();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].items, vec![via.to_string()]);
 }
 
 /// Equal local display names do not merge class authority. Contacting several intended nets
@@ -530,6 +539,22 @@ fn classified_preparation_yields_and_cancellation_preserves_the_source() {
     }
     assert!(policies.windows(2).all(|pair| pair[0] == pair[1]));
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+}
+
+/// A blind via takes its default sizes from the copper on the layers it reaches. The classified pad
+/// is on the front only, so a via that stays below it finds no class.
+#[test]
+fn rules_at_a_point_follow_the_layers_asked_for() {
+    let (session, _, _) = classified();
+    let at = pad(&session, 0, "1").1;
+    let [front, back] = crate::board::track::tests::copper_layers(&session)[..] else { panic!("two copper layers") };
+    let classified = |layers: Option<&[Uuid]>| {
+        let found = view(&session).contact_rules(&[at], layers).unwrap().pop().flatten();
+        found.is_some_and(|policy| policy.has_dimensions())
+    };
+    assert!(classified(None) && classified(Some(&[front])) && classified(Some(&[front, back])));
+    assert!(!classified(Some(&[back])));
+    assert!(view(&session).contact_rules(&[at], Some(&[Uuid::from_u128(1)])).is_err());
 }
 
 /// A single explicit via operand may repair a preferred pair, but cannot select a winner

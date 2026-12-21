@@ -7,6 +7,19 @@ thermal or solid pad connections, priority and minimum island area. Short diagon
 boundary hatching continues to identify the authored outline. [Fabrication output #233](https://github.com/tangency-labs/pcbcraft/issues/233)
 writes the poured copper into each copper layer's Gerber file.
 
+## Finding a zone
+
+In PCB Layout, expand **Browser → Boards → your board → Zones**. Each outline
+appears once with its net and copper layers, including zones that have no fill.
+Hover over a row to see its boundary on visible layers and its priority and
+fill status in the tooltip.
+
+Click a row to select the zone and see its settings in **Properties**.
+Double-click it or choose **Zoom to Selection** from its context menu to
+frame the outline. Selecting a zone on the canvas also marks its Browser row.
+To select a zone, show at least one of its layers and enable **Zones** in
+**Selection filters**.
+
 ## Drawing and editing
 
 In PCB Layout, activate a visible copper layer and choose **Layout → Place → Zone**.
@@ -154,7 +167,11 @@ that the result stays within the island. If those checks are inconclusive,
 it uses the general offset calculation and clips the result to the island.
 Necks, slivers and spikes narrower than the width disappear, which also removes
 the narrow strips and near-folded corners that fabrication export refuses
-(see below). A removed neck can split an island in two. An island with no
+(see below). A removed neck can split an island in two. Between two rounded
+clearances only slightly closer together than the width, shrinking and growing
+would leave a thinner neck, or two ends that almost touch. The engine cuts such
+a place with a slot 0.1 mm wide, or as wide as the minimum width if that is less,
+so the copper there is either wide enough or clearly separated. An island with no
 part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
 wider copper and inside corners are unchanged. Thermal spokes are never drawn
@@ -432,8 +449,8 @@ whose settings, with class thermal settings applied, are valid but probably unin
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
 
-In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** displaying a
-compact board overview above a table of each copper pour's net, layer, priority, pieces, coverage
+In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** panel displaying a
+board overview above a table of each copper pour's net, layer, priority, pieces, coverage
 percentage and stitching via count from the same fill summary. The overview shows the board
 outline and pours across all copper layers. It outlines the selected pour in its layer color and
 marks the visible canvas region with a dashed rectangle when zoomed in. Filled copper appears
@@ -443,6 +460,10 @@ highlight a pour on the canvas and in the overview without panning. Click the ov
 the canvas on that pour at the current zoom. If its layer is hidden, only the highlighted pour is
 temporarily shown. Stepping to another pour or closing the inspector clears that preview without
 changing layer visibility or the board.
+
+The Pour Inspector has its own panel, so Properties stays visible while it is open. It docks on
+the right above Selection filters by default, and can dock left or float. Drag its edge to
+make it wider, or float it and drag its edges to resize it; the overview grows with the panel.
 
 ### Fill geometry
 

@@ -869,7 +869,6 @@ impl PcbApp {
             DialogTarget::Appearance(address) => match &address.target {
                 ColorTarget::Layer(layer) => {
                     let purpose = self.set_board_layer_color(address.board, layer, rgb)?;
-                    #[cfg(not(target_arch = "wasm32"))]
                     if purpose == LayerPurpose::Copper
                         && rgb.is_some()
                         && let Some(render) = self.views.view_mut(edit.source.view()).and_then(|view| view.render.as_mut())
