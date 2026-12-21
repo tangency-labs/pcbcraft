@@ -619,20 +619,21 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
         );
     }
 
+    // Verify the baseline board first so incomplete/truncated boards fail closed even when no
+    // free candidate sites exist, and capture baseline findings to guard against non-via
+    // regressions.
+    let baseline_report = run_check_incremental(project.clone(), target, effective.clone(), Some(baseline_fill), baseline_problems, &canceled).await?;
+    if let Some(error) = incomplete_verification_error(&baseline_report) {
+        return Err(error);
+    }
+    if baseline_report.violations.len() < baseline_report.total {
+        return Err(CommandError::Unavailable("the board has too many design findings to verify stitching vias".into()));
+    }
+
     let mut skipped = Vec::new();
     let mut next = if placed.is_empty() {
         (*project).clone()
     } else {
-        // Verify the baseline board first so incomplete/truncated boards fail closed before
-        // any trial fill, and capture baseline findings to guard against non-via regressions.
-        let baseline_report =
-            run_check_incremental(project.clone(), target, effective.clone(), Some(baseline_fill), baseline_problems, &canceled).await?;
-        if let Some(error) = incomplete_verification_error(&baseline_report) {
-            return Err(error);
-        }
-        if baseline_report.violations.len() < baseline_report.total {
-            return Err(CommandError::Unavailable("the board has too many design findings to verify stitching vias".into()));
-        }
         let baseline_summary = BaselineSummary::from_report(&baseline_report);
 
         loop {

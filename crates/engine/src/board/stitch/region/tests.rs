@@ -455,6 +455,62 @@ fn disjoint_zones_place_nothing() {
     assert_eq!(s.revision(), revision);
 }
 
+/// Even when there are no free candidate sites (such as disjoint zones), an incomplete or
+/// truncated baseline design check still refuses both preview and apply without editing.
+#[test]
+fn disjoint_zones_still_refuse_truncated_and_incomplete_baselines() {
+    let (mut s, zones, _) = two_zone_fixture();
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zones[1],"points":rectangle(15, -4, 24, 34),"expected_revision":s.revision()})).unwrap();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let board = Arc::make_mut(&mut project.board);
+    for index in 0..1_100_u128 {
+        let at = Point { x_nm: 100_000_000 + (index % 40) as i64 * 2_000_000, y_nm: 100_000_000 + (index / 40) as i64 * 2_000_000 };
+        let id = Uuid::from_u128((1 << 101) + index);
+        board.vias.push(Via {
+            id,
+            net_assignment: None,
+            locked: false,
+            stitch_group: None,
+            protection: None,
+            at,
+            diameter_nm: 600_000,
+            drill_nm: 300_000,
+            span: None,
+            test_points: Default::default(),
+        });
+    }
+    board.vias.sort_by_key(|via| via.id);
+    s.open_snapshot(Arc::new(project));
+    let report = view(&s).check_design(view(&s).effective_rules().values);
+    assert!(report.violations.len() < report.total, "{} of {}", report.violations.len(), report.total);
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let error = stitch(&mut s, zones, json!({"dry_run": dry_run})).unwrap_err();
+        assert!(matches!(&error, CommandError::Unavailable(message) if message.contains("too many design findings")), "{error:?}");
+        assert_eq!(s.revision(), revision);
+    }
+
+    // Disjoint zones on a board with an incomplete check (missing outline) also refuse preview and apply.
+    let (mut s, zones, _) = two_zone_fixture();
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zones[1],"points":rectangle(15, -4, 24, 34),"expected_revision":s.revision()})).unwrap();
+    let outline_ids: Vec<_> = view(&s)
+        .drawings()
+        .iter()
+        .filter(|drawing| view(&s).layers().iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
+        .map(|drawing| drawing.id)
+        .collect();
+    assert!(!outline_ids.is_empty());
+    for id in outline_ids {
+        s.apply("pcb.delete_drawing", &json!({"drawing":id,"expected_revision":s.revision()})).unwrap();
+    }
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let error = stitch(&mut s, zones, json!({"dry_run": dry_run})).unwrap_err();
+        assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
+        assert_eq!(s.revision(), revision);
+    }
+}
+
 /// A partially planned request cannot change copper. Read-only sessions are refused on both
 /// direct execution and copper preparation, removing pours refuses stitching, and reopening
 /// the source revokes a completed candidate even if the same project is reopened unchanged.
