@@ -287,9 +287,10 @@ impl Editors {
             || self.documents.get(&id).is_some_and(Document::unsaved)
     }
     /// Whether closing this document would lose work: unsaved edits, unapplied fields, an
-    /// unconfirmed publication, or a drawing saved only as a draft and never published.
+    /// unconfirmed publication, or a drawing saved only as a draft and never published. An
+    /// untouched starter loses nothing.
     fn has_unpublished_work(&self, id: u64) -> bool {
-        self.document_unsaved(id) || self.documents.get(&id).is_some_and(|doc| doc.session.publication_dirty())
+        self.document_unsaved(id) || self.documents.get(&id).is_some_and(|doc| doc.session.publication_dirty() && !doc.session.untouched())
     }
     /// Unpublished geometry and unapplied fields both prevent deleting their origin library.
     pub(crate) fn unpublished_in(&self, library: &str) -> bool {
@@ -328,7 +329,8 @@ impl Editors {
         self.active = id;
         Ok(())
     }
-    /// Enter a definition workspace by resuming its last document or creating its first one.
+    /// Enter a definition workspace by resuming its last document or creating its first one,
+    /// which counts as unsaved only once it is edited.
     /// Failed creation, including the document limit, retains the previous workspace.
     pub(super) fn enter(&mut self, kind: Kind) -> Result<(), String> {
         if self.active_kind() == Some(kind) {
@@ -339,7 +341,7 @@ impl Editors {
             .or_else(|| self.documents.iter().rev().find(|(_, doc)| doc.session.snapshot().kind == kind).map(|(id, _)| *id));
         match id {
             Some(id) => self.focus(Some(id)),
-            None => self.open(Item::new(kind)?, false).map(|_| ()),
+            None => self.admit(Session::starter(Item::new(kind)?)?, None).map(|_| ()),
         }
     }
 
@@ -409,7 +411,7 @@ impl Editors {
                 entry
             })
             .collect();
-        json!({"part_documents":self.parts.iter().map(|(id, doc)|json!({"document":id,"state":doc.session.inspect(),"pending_fields":doc.pending,"source":doc.source})).collect::<Vec<_>>(),"active":self.active,"file_operation":self.busy(),"publication":self.publisher.inspect(),"pin_remap":pin_remap,"notice":self.notice,"documents":documents})
+        json!({"part_documents":self.parts.iter().map(|(id, doc)|json!({"document":id,"state":doc.session.inspect(),"pending_fields":doc.pending,"pin_map_review":doc.pin_map_review(),"source":doc.source})).collect::<Vec<_>>(),"active":self.active,"file_operation":self.busy(),"publication":self.publisher.inspect(),"pin_remap":pin_remap,"notice":self.notice,"documents":documents})
     }
     /// Admit a validated item with fresh runtime identity; duplicate portable IDs never replace
     /// unsaved open documents. Opening files and forks use this same ownership boundary.
@@ -419,6 +421,11 @@ impl Editors {
     /// [`Self::open`] for an item that takes the place of the document `replacing`. The caller
     /// closes that document right after this succeeds, so it does not count towards the limit.
     fn open_replacing(&mut self, item: Item, saved: bool, replacing: Option<u64>) -> Result<u64, String> {
+        self.admit(Session::new(item, saved)?, replacing)
+    }
+    /// Show a session as a document, within the limits and unless its item is already open.
+    fn admit(&mut self, session: Session, replacing: Option<u64>) -> Result<u64, String> {
+        let item = session.snapshot();
         let documents = self.documents.keys().filter(|id| Some(**id) != replacing).count();
         let parts = self.parts.keys().filter(|id| Some(**id) != replacing).count();
         if documents >= 4 || documents + parts >= 8 {
@@ -439,7 +446,7 @@ impl Editors {
                 user_artwork_paths: None,
                 reference_images: Default::default(),
                 assembly_label_preview: None,
-                session: Session::new(item, saved)?,
+                session,
                 publish_source: None,
                 local_target: None,
                 local: None,
@@ -568,9 +575,10 @@ impl Document {
     fn pending(&self) -> bool {
         self.draft.as_ref().is_some_and(form::Draft::dirty)
     }
-    /// Both committed definition changes and retained form input require a close decision.
+    /// Both committed definition changes and retained form input require a close decision. So does a pin
+    /// table staged on a starter that has no edits yet: nothing else holds it, and the starter is clean.
     fn unsaved(&self) -> bool {
-        self.session.dirty() || self.pending_any()
+        self.session.dirty() || self.pending_any() || self.session.untouched() && self.staged_pin_table.is_some()
     }
     /// Selection cannot discard unfinished fields. Multiple objects retain their stable IDs,
     /// while a single object remains the scalar inspector's target.
@@ -610,12 +618,16 @@ impl Document {
     /// Validate a shared transaction and invalidate cached forms/tools after an effective edit.
     /// Only an unchanged RemapPins transaction preserves UI state; legacy no-op actions still
     /// invalidate their cached forms/tools. Selecting a unit clears primitive selection rather
-    /// than treating its existing objects as inserts.
+    /// than treating its existing objects as inserts. Generating a symbol from a pin table
+    /// replaces every object with a fresh ID, so it clears primitive and vertex selections in
+    /// every pane of the document while preserving other panes' navigation and unapplied fields.
     fn execute(&mut self, revision: u64, action: Action) -> Result<(), String> {
         if self.pending() {
             return Err("Apply or reset the property fields before editing the document.".into());
         }
-        let selecting_unit = matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. });
+        let history = matches!(&action, Action::Undo | Action::Redo);
+        let replaces_every_object = matches!(&action, Action::GenerateFromPinTable { .. });
+        let clears_selection = replaces_every_object || matches!(&action, Action::SelectUnit { .. } | Action::AddUnit { .. });
         let remapping = matches!(&action, Action::RemapPins { .. });
         let transforming = matches!(&action, Action::Transform { .. });
         let previous_selected = self.selected;
@@ -630,7 +642,7 @@ impl Document {
         }
         let inserted: std::collections::BTreeSet<_> = next.objects.keys().filter(|id| !old.objects.contains_key(id)).copied().collect();
         self.selection.retain(|id| next.objects.contains_key(id));
-        if selecting_unit {
+        if clears_selection {
             self.selection.clear();
         } else if !inserted.is_empty() {
             self.selection = inserted;
@@ -646,6 +658,9 @@ impl Document {
             self.selected_vertex = None;
         }
         self.remap_selected_vertex_after(&old, transforming);
+        if replaces_every_object || history {
+            self.reconcile_retained_selections(&next, replaces_every_object);
+        }
         self.error = None;
         Ok(())
     }
@@ -858,6 +873,7 @@ impl Document {
         properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
         keymap: &crate::keymap::Keymap,
+        hatch_unconfirmed_previews: bool,
     ) -> bool {
         let mut expanded = false;
         self.collapsed = authoring::workspace(ui, self.collapsed, panel, |ui, region| match region {
@@ -870,7 +886,9 @@ impl Document {
                 };
                 expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
-            authoring::Region::Canvas { area, covered } => self.canvas(ui, area, covered, navigation, grid, active, keymap),
+            authoring::Region::Canvas { area, covered } => {
+                self.canvas(ui, area, covered, navigation, grid, active, keymap, hatch_unconfirmed_previews)
+            }
         });
         expanded || std::mem::take(&mut self.details_requested)
     }
@@ -1883,6 +1901,7 @@ impl PcbApp {
             }
             "app.library_import_model" => self.import_library_model(ctx, params)?,
             "app.library_verify_model_import" => self.verify_model_import(ctx)?,
+            "app.library_import_kicad_symbols" => self.import_kicad_symbols(ctx, params)?,
             _ => return Err("Unknown library command.".into()),
         }
         self.sync_library_bindings();
@@ -1990,6 +2009,9 @@ impl PcbApp {
         let (target, kind, body) = if let Some(doc) = self.library_editors.parts.get(&id) {
             if doc.has_unapplied() {
                 return Err("Apply or reset part fields before saving.".into());
+            }
+            if doc.has_pending_pin_map() {
+                return Err("Apply or cancel the pending pin-map remap before saving.".into());
             }
             let record = doc.session.record();
             (doc.local.as_ref(), record.kind(), serde_json::to_value(record).map_err(|e| e.to_string())?)

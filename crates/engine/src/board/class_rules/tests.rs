@@ -376,9 +376,18 @@ fn hard_conflicts_are_limited_to_consumed_dimensions_and_memberships() {
     let conflicts: Vec<_> = report.violations.iter().filter(|finding| finding.kind == Kind::NetClassConflict).collect();
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].items, vec![via.to_string()]);
+
     let q = session.clearance_query_with_rules(view(&session).target, &json!({})).unwrap();
     assert_eq!(actionable(q.pairs()), actionable(q.exhaustive_pairs()));
     reopen(&session);
+
+    // Even when the conflict involves the ring shared with plated pads, only the via consumes the infeasible diameter.
+    let tiny = class(&mut session, "Tiny via", json!({"max_via_diameter_nm":200000}));
+    assign(&mut session, 1, "2", &[tiny]);
+    let report = reports(&session);
+    let conflicts: Vec<_> = report.violations.iter().filter(|finding| finding.kind == Kind::NetClassConflict).collect();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].items, vec![via.to_string()]);
 }
 
 /// Equal local display names do not merge class authority. Contacting several intended nets
@@ -532,6 +541,22 @@ fn classified_preparation_yields_and_cancellation_preserves_the_source() {
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
 
+/// A blind via takes its default sizes from the copper on the layers it reaches. The classified pad
+/// is on the front only, so a via that stays below it finds no class.
+#[test]
+fn rules_at_a_point_follow_the_layers_asked_for() {
+    let (session, _, _) = classified();
+    let at = pad(&session, 0, "1").1;
+    let [front, back] = crate::board::track::tests::copper_layers(&session)[..] else { panic!("two copper layers") };
+    let classified = |layers: Option<&[Uuid]>| {
+        let found = view(&session).contact_rules(&[at], layers).unwrap().pop().flatten();
+        found.is_some_and(|policy| policy.has_dimensions())
+    };
+    assert!(classified(None) && classified(Some(&[front])) && classified(Some(&[front, back])));
+    assert!(!classified(Some(&[back])));
+    assert!(view(&session).contact_rules(&[at], Some(&[Uuid::from_u128(1)])).is_err());
+}
+
 /// A single explicit via operand may repair a preferred pair, but cannot select a winner
 /// among differing class preferences or weaken any hard bound. Commands retain the same rule.
 #[test]
@@ -605,4 +630,162 @@ fn pending_board_split_refuses_selection_assignment() {
     let before = s.snapshot().unwrap();
     assert!(view(&s).net_class_target_for_copper(&name).is_err());
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Pair-only classes must not take the empty-class shortcut in track preparation.
+#[test]
+fn class_pair_spacing_survives_track_preparation_without_unary_rules() {
+    let mut s = routed_fixture();
+    let a = class(&mut s, "A", json!({}));
+    let b = class(&mut s, "B", json!({}));
+    assign(&mut s, 0, "1", &[a]);
+    assign(&mut s, 1, "2", &[b]);
+    apply(&mut s, net_classes::UPDATE, json!({"class":a,"name":"A","rules":{},"clearance_to":{(b.to_string()):6_000_000}}));
+    let (name, at) = pad(&s, 0, "1");
+    let end = Point { y_nm: at.y_nm + 2_000_000, ..at };
+    let params = json!({"board":view(&s).target.board,"layer":copper_layers(&s)[0],"points":[at,end],"expected_revision":s.revision()});
+    let mut job = s.prepare_copper_edit(crate::ADD_TRACKS, &params).unwrap();
+    while !job.step(7) {}
+    let edit = job.take_result().unwrap().unwrap();
+    let context = edit.class_rules().unwrap();
+    assert_eq!(context.rules_for(&name).unwrap().resolution.classes, [a]);
+    assert_eq!(context.max_clearance(200_000), 6_000_000);
+}
+
+/// The broad-phase radius includes A–B, but a bent B track returns alongside B.
+#[test]
+fn class_pair_spacing_does_not_widen_drag_returns() {
+    use crate::board::route::{Mode, Search};
+    use crate::board::track::Ends;
+    let mut s = routed_fixture();
+    let a = class(&mut s, "A", json!({"clearance_nm":1_500_000}));
+    let b = class(&mut s, "B", json!({"clearance_nm":200_000}));
+    assign(&mut s, 0, "1", &[a]);
+    assign(&mut s, 1, "2", &[b]);
+    let target = view(&s).net_class_target_for_copper(&pad(&s, 1, "2").0).unwrap().unwrap();
+    let start = Point { x_nm: 3_000_000, y_nm: 30_000_000 };
+    let far = Point { x_nm: start.x_nm + 10_000_000, ..start };
+    apply(&mut s, crate::ADD_VIA, json!({"target":target,"at":start,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let layer = copper_layers(&s)[0];
+    apply(&mut s, crate::ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[start,far]}));
+    let track = view(&s).tracks()[0].id;
+    let drag = |s: &Session, distance| {
+        let query = s.clearance_query(view(s).target, 200_000).unwrap();
+        let end = Point { y_nm: start.y_nm + distance, ..start };
+        let bends = vec![far, Point { y_nm: end.y_nm, ..far }];
+        let mut search = Search::drag(Arc::new(query), vec![Ends { track, start, end, bends }], Mode::Highlight, false);
+        search.step(10_000).unwrap()
+    };
+    drag(&s, 2_000_000).unwrap();
+    apply(&mut s, net_classes::UPDATE, json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{(b.to_string()):6_000_000}}));
+    drag(&s, 2_000_000).unwrap();
+    drag(&s, 450_000).unwrap();
+    assert!(matches!(drag(&s, 449_999), Err(crate::CommandError::InvalidParams(message)) if message.contains("fold back")));
+}
+
+/// After A straightens, its free end is 3 mm from B's proposed shortcut, outside the
+/// unary search margin. B must still see A even though the stationary probe excludes it.
+#[test]
+fn class_pair_spacing_keeps_straightened_routes_apart() {
+    let mut s = routed_fixture();
+    let a = class(&mut s, "A", json!({"clearance_nm":1_500_000}));
+    let b = class(&mut s, "B", json!({"clearance_nm":200_000}));
+    let layer = copper_layers(&s)[0];
+    let p = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    let horizontal = [p(0, 50), p(10, 40), p(20, 50)];
+    let vertical = [p(23, 40), p(33, 50), p(23, 60)];
+    for (component, terminal, id, points) in [(0, "1", a, horizontal), (1, "2", b, vertical)] {
+        assign(&mut s, component, terminal, &[id]);
+        let target = view(&s).net_class_target_for_copper(&pad(&s, component, terminal).0).unwrap().unwrap();
+        apply(&mut s, crate::ADD_VIA, json!({"target":target,"at":points[0],"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+        apply(&mut s, crate::ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":points}));
+    }
+    apply(&mut s, net_classes::UPDATE, json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{(b.to_string()):6_000_000}}));
+    let straighten = |s: &mut Session| {
+        let tracks: Vec<_> = view(s).tracks().iter().map(|track| track.id).collect();
+        apply(s, crate::STRAIGHTEN_TRACKS, json!({"tracks":tracks}));
+    };
+    straighten(&mut s);
+    assert_eq!(view(&s).tracks().len(), 3);
+    assert!(view(&s).tracks().iter().any(|track| track.start.y_nm == 50_000_000 && track.end.y_nm == 50_000_000));
+    apply(&mut s, net_classes::UPDATE, json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{}}));
+    straighten(&mut s);
+    assert_eq!(view(&s).tracks().len(), 2);
+}
+
+/// Two isolated, explicitly assigned vias give exact integer gaps independently of pad shapes.
+#[test]
+fn class_pair_spacing_agrees_for_routes_queries_and_checks() {
+    use crate::board::route::{DEFAULT_BUDGET, Mode, Outcome, Posture, Request};
+    for gap in [5_999_999, 6_000_000] {
+        let mut s = routed_fixture();
+        drc::tests::outline(&mut s);
+        let a = class(&mut s, "A", json!({"clearance_nm":1_500_000}));
+        let b = class(&mut s, "B", json!({"clearance_nm":200_000}));
+        let head = Point { x_nm: 3_000_000, y_nm: 30_000_000 };
+        for (component, terminal, id, at) in [(0, "1", a, head), (1, "2", b, Point { x_nm: head.x_nm + gap + 600_000, ..head })] {
+            assign(&mut s, component, terminal, &[id]);
+            let target = view(&s).net_class_target_for_copper(&pad(&s, component, terminal).0).unwrap().unwrap();
+            apply(&mut s, crate::ADD_VIA, json!({"target":target,"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+        }
+        let board = view(&s).target;
+        let query = |s: &Session| s.clearance_query_with_rules(board, &json!({})).unwrap();
+        let mut check = drc::CopperCheck::new(query(&s)).unwrap();
+        let mut names: Vec<_> = view(&s).vias().iter().map(|via| via.id.to_string()).collect();
+        names.sort();
+        let violates = |report: &Report| report.violations.iter().any(|v| v.kind == Kind::Clearance && v.items == names);
+        assert!(!violates(check.report()));
+        let route = |s: &Session, mode| {
+            let request = Request {
+                mode,
+                merge_same_net: false,
+                fixed: Vec::new(),
+                head,
+                target: Point { x_nm: head.x_nm + 1_000_000, ..head },
+                layer: copper_layers(s)[0],
+                origin: None,
+                width_nm: 250_000,
+                posture: Posture::Diagonal,
+                flipped: false,
+                previous: Vec::new(),
+            };
+            s.plan_route(&query(s), &request, DEFAULT_BUDGET, &|| false).unwrap().outcome
+        };
+        assert_eq!(route(&s, Mode::Walkaround), Outcome::Reached);
+        apply(
+            &mut s,
+            net_classes::UPDATE,
+            json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{(b.to_string()):6_000_000}}),
+        );
+        let q = query(&s);
+        let nets = |id| {
+            q.objects()
+                .iter()
+                .find(|o| q.authority().class_rules().unwrap().rules_for(&o.name).is_some_and(|policy| policy.resolution.classes == [id]))
+                .unwrap()
+                .intended_nets
+                .as_slice()
+        };
+        let (left, right) = (nets(a), nets(b));
+        assert_eq!(q.membership_clearance(left, right), 6_000_000);
+        assert_eq!(q.membership_clearance(right, left), 6_000_000);
+        assert_eq!(q.membership_clearance(left, left), 1_500_000);
+        assert_eq!(q.membership_clearance(right, right), 200_000);
+        assert_eq!(s.clearance_query(board, 7_000_000).unwrap().membership_clearance(left, right), 7_000_000);
+        let decision = q
+            .pairs()
+            .decisions
+            .into_iter()
+            .find(|d| names.contains(&q.objects()[d.first.unwrap()].name) && names.contains(&q.objects()[d.second].name))
+            .unwrap();
+        assert_eq!(decision.gap_nm, gap as f64);
+        assert_eq!(decision.clearance_nm, 6_000_000);
+        assert_eq!(decision.clearance_violation, gap < 6_000_000);
+        assert_eq!(violates(&reports(&s)), decision.clearance_violation);
+        check.update(q).unwrap();
+        assert_eq!(violates(check.report()), decision.clearance_violation);
+        for mode in [Mode::Walkaround, Mode::Shove] {
+            assert!(matches!(route(&s, mode), Outcome::Blocked { .. }));
+        }
+    }
 }

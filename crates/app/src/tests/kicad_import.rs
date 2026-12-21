@@ -348,16 +348,18 @@ fn desktop_locates_a_missing_project_schematic() {
     let mut h = harness();
     let ctx = h.ctx.clone();
     h.state_mut().files.kicad_import_source = Some(manifest.clone());
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some("chosen".into())), &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some(vec!["chosen".into(), "second".into()])), &ctx).unwrap();
     finish_file(&mut h);
     assert_eq!(h.state().files.inspect(&h.state().session)["last"]["status"], "cancelled");
 
     assert!(h.state().preferences.kicad_step_directory.is_empty());
     h.state_mut().files.kicad_import_source = Some(manifest);
     h.state_mut().files.kicad_import_schematic = Some(schematic);
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some("chosen".into())), &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some(vec!["chosen".into(), "second".into()])), &ctx).unwrap();
     finish_file(&mut h);
     assert_eq!(h.state().preferences.kicad_step_directory, "chosen");
+    assert_eq!(h.state().preferences.kicad_model_directories(), ["chosen", "second"]);
+    assert_eq!(h.state().files.model_directories, ["chosen", "second"]);
     assert_eq!(h.state().session.project().unwrap().name, "Divider");
     assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))));
 }
@@ -399,6 +401,40 @@ fn automatic_model_folder_keeps_the_import_dialog_compact() {
     assert!(h.state().preferences.kicad_step_directory.is_empty());
 }
 
+/// Stock models and a personal library can be searched together, and every row stays
+/// addressable for a live client.
+#[test]
+fn import_dialog_adds_and_removes_model_folders() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    h.state_mut().preferences.set_kicad_model_directories(vec!["/stock".into()]);
+    h.state_mut().pick_kicad_source();
+    h.run();
+    let listed = |h: &Harness<'_, PcbApp>| match &h.state().dialog {
+        Dialog::KiCadImport(crate::kicad_import_ui::Status::Options { directories, .. }) => directories.clone(),
+        _ => panic!("expected the import options"),
+    };
+    click_handle(&mut h, "file:import:kicad:folder:add");
+    h.run();
+    assert_eq!(listed(&h), ["/stock", ""]);
+    for name in ["folder", "browse", "remove"] {
+        assert_handle(&mut h, &format!("file:import:kicad:{name}"));
+        assert_handle(&mut h, &format!("file:import:kicad:{name}:2"));
+    }
+    // A blank row is waiting to be filled, so another one isn't offered.
+    let ctx = h.ctx.clone();
+    let target = json!({"window":0,"handle":"file:import:kicad:folder:add"});
+    assert!(h.state_mut().automation_command(&ctx, "ui.at", &target).unwrap_err().to_string().contains("disabled"));
+    click_handle(&mut h, "file:import:kicad:remove");
+    h.run();
+    assert_eq!(listed(&h), [""]);
+    // The remaining row keeps the target it had.
+    assert_handle(&mut h, "file:import:kicad:folder:2");
+    assert_handle(&mut h, "file:import:kicad:browse:2");
+    click_handle(&mut h, "file:import:kicad:cancel");
+    assert_eq!(h.state().preferences.kicad_model_directories(), ["/stock"]);
+}
+
 /// Remember a folder independently from permission to copy models.
 #[test]
 fn desktop_embeds_step_only_for_the_selected_import() {
@@ -433,7 +469,7 @@ fn desktop_embeds_step_only_for_the_selected_import() {
     let mut reopened = harness();
     let ctx = reopened.ctx.clone();
     let revision = reopened.state().session.revision();
-    reopened.state_mut().files.model_directory = source.path().display().to_string();
+    reopened.state_mut().files.model_directories = vec![source.path().display().to_string()];
     reopened.state_mut().files.open_startup_path(output, revision, &ctx).unwrap();
     finish_file(&mut reopened);
     assert_eq!(reopened.state().session.project().unwrap().placed_models().len(), 1);

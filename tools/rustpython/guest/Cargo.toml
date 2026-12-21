@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "study-guest"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustpython-vm = { path = "../patched/crates/vm", version = "=0.6.0", default-features = false, features = ["compiler", "serde"] }
+rustpython-ruff_python_ast = "=0.16.5"
+rustpython-ruff_python_parser = "=0.16.5"
+rustpython-ruff_python_trivia = "=0.16.5"
+rustpython-ruff_source_file = "=0.16.5"
+rustpython-ruff_text_size = "=0.16.5"
+serde_json = "=1.0.150"
+getrandom = "=0.4.3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

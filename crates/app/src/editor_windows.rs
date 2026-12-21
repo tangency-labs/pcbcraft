@@ -149,6 +149,7 @@ struct Panels {
     browser: crate::project_browser::ProjectBrowser,
     parts: crate::parts_browser::PartsBrowser,
     nets: crate::net_inspector::NetInspector,
+    comments: crate::comments::Comments,
     ribbon: usize,
     pointer: Option<pcbcraft_engine::schematic::Point>,
     pointer_next: Option<pcbcraft_engine::schematic::Point>,
@@ -164,6 +165,7 @@ impl Default for Panels {
             browser: Default::default(),
             parts: Default::default(),
             nets: Default::default(),
+            comments: Default::default(),
             ribbon: 0,
             pointer: None,
             pointer_next: None,
@@ -182,12 +184,15 @@ pub(super) struct HostPanels {
     pub(super) catalog_mode: &'static str,
     pub(super) repeat_placement: bool,
     pub(super) nets: bool,
+    pub(super) comments: bool,
     pub(super) properties: bool,
     pub(super) ribbon: usize,
     /// Whether the schematic Browser card is folded to its header.
     pub(super) browser_collapsed: bool,
     /// Whether the Net Inspector card is folded to its header.
     pub(super) nets_collapsed: bool,
+    /// Whether the Comments card is folded to its header.
+    pub(super) comments_collapsed: bool,
 }
 
 /// A viewport's identity belongs to its host, independently of the views displayed inside it.
@@ -225,6 +230,7 @@ impl PcbApp {
                 browser: self.browser.saved_state(),
                 parts: self.parts.saved_state(),
                 nets: self.net_inspector.open,
+                comments: self.comments.open,
                 properties: self.properties_open,
                 ribbon: self.ribbon_tab,
             };
@@ -235,6 +241,7 @@ impl PcbApp {
                 browser: panels.browser.saved_state(),
                 parts: panels.parts.saved_state(),
                 nets: panels.nets.open,
+                comments: panels.comments.open,
                 properties: panels.properties,
                 ribbon: panels.ribbon,
             };
@@ -254,19 +261,23 @@ impl PcbApp {
             let parts = crate::parts_browser::PartsBrowser::from_state(&host.panels.parts);
             let mut nets = crate::net_inspector::NetInspector::default();
             nets.open = host.panels.nets;
+            let mut comments = crate::comments::Comments::default();
+            comments.open = host.panels.comments;
             if id == self.views.host {
                 self.browser = browser;
                 self.parts = parts;
                 self.net_inspector = nets;
+                self.comments = comments;
                 self.properties_open = host.panels.properties;
                 self.ribbon_tab = host.panels.ribbon;
                 self.pointer = None;
                 self.pointer_next = None;
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
-                self.windows
-                    .panels
-                    .insert(id, Panels { browser, parts, nets, properties: host.panels.properties, ribbon: host.panels.ribbon, ..Panels::default() });
+                self.windows.panels.insert(
+                    id,
+                    Panels { browser, parts, nets, comments, properties: host.panels.properties, ribbon: host.panels.ribbon, ..Panels::default() },
+                );
             }
         }
     }
@@ -469,10 +480,12 @@ impl PcbApp {
                 catalog_mode: self.parts.presentation(),
                 repeat_placement: self.parts.repeats(),
                 nets: self.net_inspector.open,
+                comments: self.comments.open,
                 properties: self.properties_open,
                 ribbon: self.ribbon_tab,
                 browser_collapsed: self.browser.collapsed,
                 nets_collapsed: self.net_inspector.collapsed,
+                comments_collapsed: self.comments.collapsed,
             };
         }
         let fresh = Panels::default();
@@ -483,10 +496,12 @@ impl PcbApp {
             catalog_mode: panels.parts.presentation(),
             repeat_placement: panels.parts.repeats(),
             nets: panels.nets.open,
+            comments: panels.comments.open,
             properties: panels.properties,
             ribbon: panels.ribbon,
             browser_collapsed: panels.browser.collapsed,
             nets_collapsed: panels.nets.collapsed,
+            comments_collapsed: panels.comments.collapsed,
         }
     }
 
@@ -604,6 +619,9 @@ impl PcbApp {
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::NetJoin(review) => {
+                self.views.bind(review.source.view());
+            }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -611,6 +629,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::OutlineCorners(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::Fanout(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::StraightenTracks(edit) => {
@@ -625,6 +646,12 @@ impl PcbApp {
             Dialog::ArtworkImport(edit) => {
                 self.views.bind(edit.view);
             }
+            Dialog::Decoupling(edit) => {
+                self.views.bind(edit.view());
+            }
+            Dialog::OutlinePreview { view, .. } => {
+                self.views.bind(*view);
+            }
             Dialog::TestPoints(edit) => {
                 self.views.bind(edit.view);
             }
@@ -636,6 +663,9 @@ impl PcbApp {
             }
             Dialog::ArrangeCircle(edit) => {
                 self.views.bind(edit.view());
+            }
+            Dialog::Waive(draft) => {
+                self.views.bind(draft.view);
             }
             Dialog::ViaZoneNet(choice) => {
                 self.views.bind(choice.source().view());
@@ -754,6 +784,7 @@ impl PcbApp {
         std::mem::swap(&mut self.browser, &mut panels.browser);
         std::mem::swap(&mut self.parts, &mut panels.parts);
         std::mem::swap(&mut self.net_inspector, &mut panels.nets);
+        std::mem::swap(&mut self.comments, &mut panels.comments);
         std::mem::swap(&mut self.properties_open, &mut panels.properties);
         std::mem::swap(&mut self.ribbon_tab, &mut panels.ribbon);
         std::mem::swap(&mut self.pointer, &mut panels.pointer);
@@ -790,13 +821,15 @@ impl PcbApp {
             self.begin_project_close(ctx);
             return;
         }
-        let report = match &self.dialog {
+        let dialog_view = match &self.dialog {
             Dialog::Statistics(report) => Some(report.view),
+            Dialog::Mass(report) => Some(report.view),
             Dialog::FabricationCheck(edit) => Some(edit.view),
+            Dialog::OutlinePreview { view, .. } => Some(*view),
             _ => None,
         };
-        let report = report.is_some_and(|view| self.views.owner(view) == Some(host));
-        let close_dialog = report || self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
+        let owned = dialog_view.is_some_and(|view| self.views.owner(view) == Some(host));
+        let close_dialog = owned || self.rule_dialog_host() == Some(host) || self.render_browse_host() == Some(host);
         let next = if host == self.views.main { self.views.hosts.keys().copied().find(|id| *id != host) } else { Some(self.views.main) };
         if let Some(next) = next {
             self.bind_editor_host(next);
