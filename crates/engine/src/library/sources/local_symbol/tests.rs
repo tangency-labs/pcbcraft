@@ -647,12 +647,14 @@ fn multi_unit_local_symbol_updates_all_placed_units_and_reports_delta() {
 /// swap groups and origin intact, and preserves them across a second local edit.
 #[test]
 fn swap_group_symbol_forks_to_format_13_and_roundtrips() {
-    let mut source_docs = new_library("swap-demo", "Swap Demo", LICENSE).unwrap();
     let mut symbol_json: Value = serde_json::from_str(include_str!("../../../../../../libraries/simulation/symbols/npn.json")).unwrap();
     symbol_json["format"] = json!(crate::library::SWAP_GROUP_FORMAT);
     symbol_json["id"] = json!("swappable-npn");
     symbol_json["swap_groups"] = json!({"pins": [["C", "E"]]});
-    source_docs.insert("symbols/swappable-npn.json".into(), serde_json::to_string_pretty(&symbol_json).unwrap());
+    let source_docs = Documents::from([
+        ("library.json".into(), new_library("swap-demo", "Swap Demo", LICENSE).unwrap()),
+        ("symbols/swappable-npn.json".into(), serde_json::to_string_pretty(&symbol_json).unwrap()),
+    ]);
 
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board": true})).unwrap();
@@ -723,26 +725,13 @@ fn older_retained_shipped_revision_keeps_shipped_license() {
     assert!(old_resistor.provenance.is_none());
     assert_eq!(Draft::symbol_license(old_resistor), LICENSE);
 
+    let legacy = crate::persistence::decode(include_bytes!("../../../../../app/tests/fixtures/two-resistors.pc")).unwrap();
     let mut session = Session::default();
-    session.apply("project.new", &json!({"create_board": true})).unwrap();
-    let digest = crate::library::sources::symbol_digest(old_resistor).unwrap();
-    session
-        .apply(
-            "schematic.place_symbol",
-            &json!({
-                "library": "basic-components",
-                "definition": "resistor",
-                "definition_revision": 1,
-                "definition_digest": digest,
-                "x_nm": 0,
-                "y_nm": 0,
-                "expected_revision": session.revision(),
-            }),
-        )
-        .unwrap();
+    session.open_snapshot(legacy);
     let id = session.project().unwrap().components().next().unwrap().id();
     let ordinal = part_instance_key(&id).unwrap();
     assert_eq!(session.snapshot().unwrap().components[&ordinal].definition.revision(), 1);
+    assert!(session.snapshot().unwrap().components[&ordinal].definition.provenance.is_none());
 
     let draft = forked_edited_symbol(&session, &id);
     let applied = session
@@ -752,5 +741,5 @@ fn older_retained_shipped_revision_keeps_shipped_license() {
     let after = session.snapshot().unwrap();
     let provenance = after.components[&ordinal].definition.provenance.as_ref().unwrap();
     assert_eq!(provenance.license, LICENSE);
-    assert_eq!(provenance.origin, Some(Reference { library: "basic-components".into(), id: "resistor".into(), revision: 1 }));
+    assert_eq!(provenance.origin, Some(Reference { library: "starter".into(), id: "resistor".into(), revision: 1 }));
 }
