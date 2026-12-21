@@ -2719,7 +2719,12 @@ end SYNTH100;
         assert_history_unchanged(&h, doc_id, &before);
 
         // Editing the source text invalidates stale BSDL maps and removes the BSDL section.
-        type_multiline(&mut h, &["edited"]);
+        let source_id = egui::Id::unique(SOURCE_TEXT_ID);
+        h.ctx.memory_mut(|mem| mem.request_focus(source_id));
+        h.run();
+        assert_eq!(h.ctx.memory(|mem| mem.focused()), Some(source_id));
+        h.event(egui::Event::Text("edited".into()));
+        h.run();
         assert!(draft_of(&h).bsdl.is_none());
         assert!(h.query_by_label("BSDL packages").is_none());
         assert!(h.query_by_label("Not mapped: FBGA100").is_none());
