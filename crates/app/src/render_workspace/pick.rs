@@ -228,7 +228,7 @@ pub(super) fn pad_faces(
         CopperPass::Raster => super::copper::RASTER_OFFSET_MM,
         CopperPass::Traced => super::copper::RAYTRACE_OFFSET_MM,
     };
-    let visible = super::copper::visible_faces(&stack, thickness_nm, offset, visible_layers);
+    let visible = super::copper::visible_faces(board, &stack, thickness_nm, offset, visible_layers);
     if !stack.is_empty() && visible.is_empty() {
         return Vec::new();
     }

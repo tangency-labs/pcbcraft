@@ -12621,6 +12621,7 @@ impl Session {
         {
             return Ok(());
         }
+        let names_changed = component.reference != reference || (component.value != value && component.definition.power_terminal().is_some());
         let mut component = component.clone();
         component.reference = reference;
         component.value = value;
@@ -12632,9 +12633,9 @@ impl Session {
         // the name it ends up with.
         let mut valued = project.clone();
         Arc::make_mut(&mut valued.components).insert(component.ordinal, component);
-        // Only the review of a new pose reads nets before the edit is applied, so other edits keep
-        // the nets they share with the project before them.
-        if position != original_position || project.symbols[index].rotation != rotation {
+        // Landing review needs fresh names before the edit commits. Otherwise let wire healing
+        // reuse the original connectivity when moving a part leaves its connections unchanged.
+        if names_changed && (position != original_position || project.symbols[index].rotation != rotation) {
             valued.named_graph = Arc::default();
             valued.sheet_mut().connectivity = Arc::default();
         }
