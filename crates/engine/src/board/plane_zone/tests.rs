@@ -1479,10 +1479,8 @@ fn tied_plane_syncs_and_refuses_on_outline_dimension_edits() {
 
     // Shrinking width to 0.8 mm collapses a 0.5 mm pullback: public preview, dry_run and apply all refuse atomically.
     let before_preview_rev = s.revision();
-    let preview_err = view(&s)
-        .preview_outline_dimension(outline_id, DimensionEdit::Width { size_nm: 800_000, anchor: Anchor::Start })
-        .unwrap_err()
-        .to_string();
+    let preview_err =
+        view(&s).preview_outline_dimension(outline_id, DimensionEdit::Width { size_nm: 800_000, anchor: Anchor::Start }).unwrap_err().to_string();
     assert!(preview_err.contains("Pullback"), "preview_outline_dimension: {preview_err}");
     assert_eq!(s.revision(), before_preview_rev);
     assert_eq!(view(&s).drawings(), before_drawings);
