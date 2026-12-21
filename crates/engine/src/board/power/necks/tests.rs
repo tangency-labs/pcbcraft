@@ -503,13 +503,14 @@ fn filled_pour_narrow_bridge_is_a_pour_neck_and_unfilled_is_unchecked() {
     assert!(need > 200_000, "1 A needs more than a 0.2 mm bridge, got {need} nm");
     assert!(pad_min(&session, layer) >= need, "pad should not be a finding in this fixture");
     let first_track = view(&session).tracks()[0].id;
-    session
-        .apply(crate::board::track::DELETE_TRACKS, &json!({"board":board,"tracks":[first_track],"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(crate::board::track::DELETE_TRACKS, &json!({"board":board,"tracks":[first_track],"expected_revision":session.revision()})).unwrap();
     let start = routed_pad(&session).center;
     let end = Point { x_nm: start.x_nm, y_nm: start.y_nm - 3_000_000 };
     session
-        .apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[start,end],"width_nm":need + 200_000,"expected_revision":session.revision()}))
+        .apply(
+            ADD_TRACKS,
+            &json!({"board":board,"layer":layer,"points":[start,end],"width_nm":need + 200_000,"expected_revision":session.revision()}),
+        )
         .unwrap();
 
     let zone_id = add_dumbbell_zone(&mut session, net, layer, 200_000);
@@ -566,13 +567,14 @@ fn adequate_filled_pour_bridge_passes() {
     let need = required(&session, layer, "1");
     assert!(pad_min(&session, layer) >= need);
     let first_track = view(&session).tracks()[0].id;
-    session
-        .apply(crate::board::track::DELETE_TRACKS, &json!({"board":board,"tracks":[first_track],"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(crate::board::track::DELETE_TRACKS, &json!({"board":board,"tracks":[first_track],"expected_revision":session.revision()})).unwrap();
     let start = routed_pad(&session).center;
     let end = Point { x_nm: start.x_nm, y_nm: start.y_nm - 3_000_000 };
     session
-        .apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[start,end],"width_nm":need + 200_000,"expected_revision":session.revision()}))
+        .apply(
+            ADD_TRACKS,
+            &json!({"board":board,"layer":layer,"points":[start,end],"width_nm":need + 200_000,"expected_revision":session.revision()}),
+        )
         .unwrap();
 
     add_dumbbell_zone(&mut session, net, layer, need + 200_000);

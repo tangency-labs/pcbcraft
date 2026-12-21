@@ -426,8 +426,7 @@ impl Session {
 
         // Filled pours: check applicable current filled copper by net and layer, and mark
         // authored zones whose current fill is unavailable so they never pass cleanly.
-        let by_net: BTreeMap<Uuid, usize> =
-            rows.iter().enumerate().filter(|(_, row)| row.scanned()).map(|(index, row)| (row.net, index)).collect();
+        let by_net: BTreeMap<Uuid, usize> = rows.iter().enumerate().filter(|(_, row)| row.scanned()).map(|(index, row)| (row.net, index)).collect();
         match view.filled_zones() {
             Some(Ok(fill)) => {
                 for zone in &fill.zones {
@@ -439,8 +438,7 @@ impl Session {
                     let Some(&(Some(required), _)) = row.layers.get(&zone.layer) else {
                         row.zones_unknown += zone.islands.len();
                         if row.unknown_status.is_none() {
-                            let status =
-                                row.layers.get(&zone.layer).and_then(|(_, report)| report["status"].as_str()).unwrap_or("unknown_thickness");
+                            let status = row.layers.get(&zone.layer).and_then(|(_, report)| report["status"].as_str()).unwrap_or("unknown_thickness");
                             row.unknown_status = Some(status.to_owned());
                         }
                         continue;
