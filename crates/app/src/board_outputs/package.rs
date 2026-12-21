@@ -52,11 +52,16 @@ impl PackageGeneration {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum PublishError {
     /// `Create` collided at `RENAME_NOREPLACE` with a directory holding a regular `manifest.json`.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "Only Linux publishes folders, but the native result handler matches both failures.")
+    )]
     DestinationExists { message: String, generation: PackageGeneration },
     /// Any other pre-commit refusal or failure.
     Failed(String),
 }
 
+#[cfg(target_os = "linux")]
 impl PublishError {
     /// Drop collision metadata when the caller only needs the diagnostic.
     pub(crate) fn into_message(self) -> String {
@@ -410,10 +415,10 @@ mod native {
                 None => PublishError::Failed(message),
             });
         }
-        let (cleanup, parent_fd) = stage.clean();
+        let (cleanup, parent_lock) = stage.clean();
         let warnings: Vec<_> = [
             cleanup.err().map(|err| format!("staging cleanup failed: {err}")),
-            sync(&parent_fd).err().map(|err| format!("syncing the destination directory failed: {err}")),
+            sync(parent_lock.file()).err().map(|err| format!("syncing the destination directory failed: {err}")),
         ]
         .into_iter()
         .flatten()

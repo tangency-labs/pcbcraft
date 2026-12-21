@@ -99,13 +99,12 @@ pub(super) fn outline_dimensions(
     view: crate::editor_view::ViewId,
     revision: u64,
 ) -> Option<(&'static str, serde_json::Value)> {
-    use pcbcraft_engine::board::drawing::dimensions::{MAX_DIMENSION_NM, extent};
+    use pcbcraft_engine::board::drawing::dimensions::MAX_DIMENSION_NM;
     let handle = format!("outline_dimension:{}:{}", view.0, drawing.id);
     let salt = (view, drawing.id);
-    let points = &drawing.points;
     let mut edit = None;
     for (axis, label, name) in [(0, "Width", "width"), (1, "Height", "height")] {
-        let Some((low, high)) = extent(points, axis) else { continue };
+        let Some((low, high)) = drawing.extent(axis).filter(|_| drawing.arcs.is_empty() || drawing.can_stretch(axis)) else { continue };
         ui.label(label);
         let accessible = if axis == 0 { "Outline width" } else { "Outline height" };
         let target = format!("{handle}:{name}");

@@ -207,6 +207,256 @@ fn library_workspace_retains_shared_automation_host() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn git_picker_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    std::fs::create_dir(&remote).unwrap();
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::write(&empty_config, "").unwrap();
+    let git = |dir: &std::path::Path, args: &[&str], stdin: &str| {
+        use std::io::Write;
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", &empty_config)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .arg("-c")
+            .arg(format!("core.excludesFile={}", empty_config.display()))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&remote, &["init", "--quiet", "--template="], "");
+    let manifest = include_str!("../../../../examples/native-parts/library.json")
+        .replace("\"parts-demo\"", "\"git-live-demo\"")
+        .replace("\"Native Parts Demo\"", "\"Live Handle Git Parts\"");
+    let symbol = include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let footprint = include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let category = include_str!("../../../../examples/native-parts/categories/resistor.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let part = include_str!("../../../../examples/native-parts/parts/resistor.json")
+        .replace("\"parts-demo\"", "\"git-live-demo\"")
+        .replace("\"Generic resistor\"", "\"Live Git resistor\"");
+    for (rel, text) in [
+        ("library.json", manifest),
+        ("symbols/resistor.json", symbol),
+        ("footprints/resistor-0603.json", footprint),
+        ("categories/resistor.json", category),
+        ("parts/resistor.json", part),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git(&remote, &["add", "native"], "");
+    let tree = git(&remote, &["write-tree"], "");
+    let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInitial fixture\n"),
+    );
+    git(&remote, &["update-ref", "refs/heads/stable", &commit], "");
+    git(&remote, &["symbolic-ref", "HEAD", "refs/heads/stable"], "");
+    std::fs::copy(remote.join("native/library.json"), remote.join("library.json")).unwrap();
+    std::fs::create_dir(remote.join("symbols")).unwrap();
+    std::fs::write(remote.join("symbols/broken.json"), "{").unwrap();
+    git(&remote, &["add", "library.json", "symbols"], "");
+    let tagged_tree = git(&remote, &["write-tree"], "");
+    let tagged = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tagged_tree}\nauthor {author}\ncommitter {author}\n\nTwo libraries\n"),
+    );
+    git(&remote, &["update-ref", "refs/tags/two", &tagged], "");
+    root
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_switching_git_libraries_clears_the_failed_selection_error() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let mut h = ready();
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+    click_handle(&mut h, "library:add_connection");
+    click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", remote.to_str().unwrap());
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/tags/two");
+    // Wait for the click, not a settled UI: discovery and Connect repaint while Git runs.
+    let start_job = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        std::time::Instant::now()
+    };
+    let start = start_job(&mut h, "add_connection:test");
+    loop {
+        h.step();
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"field:"})).unwrap();
+        if handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "field:Library" && t["enabled"] == true) {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for library choices");
+    }
+    h.run();
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — /").click();
+    h.run();
+    let start = start_job(&mut h, "add_connection:save");
+    while h.query_by_label_contains("symbols/broken.json").is_none() {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the root library error");
+        h.step();
+    }
+    assert!(h.state().library_sources.registered.is_empty());
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — native").click();
+    h.run();
+    assert!(h.query_by_label_contains("symbols/broken.json").is_none());
+    let start = start_job(&mut h, "add_connection:save");
+    while !matches!(h.state().dialog, crate::Dialog::None) {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the selected library to connect");
+        h.step();
+    }
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+    assert_eq!(h.state().session.libraries().search("Live Git resistor", Some(Kind::Part)).len(), 1);
+}
+
+/// Add connection + and its Git setup dialog publish stable live MCP handles for the ribbon trigger,
+/// provider choice, form inputs, preview/save buttons and scoped dismiss target, and complete a full
+/// connect/cancel/save cycle through `ui.handles` and named input.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_git_flow_uses_live_handles_and_named_input() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+
+    let mut h = ready();
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+
+    let has_enabled = |h: &mut Harness<'_, PcbApp>, prefix: &str, name: &str| {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == name && t["enabled"] == true)
+    };
+    let origin = remote.to_str().unwrap().to_owned();
+    let test_and_wait = |h: &mut Harness<'_, PcbApp>| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":"add_connection:test"}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        let start = std::time::Instant::now();
+        while h.state().library_sources.busy() || h.query_by_label("Connect").is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+
+    // 1. Discover Add connection + and its Git provider row through ui.handles.
+    assert!(has_enabled(&mut h, "toolbar:Sources:", "toolbar:Sources:Add connection"));
+    click_handle(&mut h, "library:add_connection");
+    assert!(has_enabled(&mut h, "menu:", "menu:Git"));
+    assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
+    click_handle(&mut h, "add_connection:provider:git");
+
+    // Switching from the sole default library to a two-library tag requires a choice.
+    // Test must not silently return to the default branch, and Back must still work.
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    test_and_wait(&mut h);
+    click_handle(&mut h, "field:Revision");
+    h.get_by_label("Tag: two").click();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if has_enabled(&mut h, "field:", "field:Library") {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for the tag's library choices");
+    }
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:test"));
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:save"));
+    click_handle(&mut h, "add_connection:back");
+
+    // 2. Dialog report and all Git form controls expose stable live MCP targets.
+    assert_eq!(
+        inspected_dialog(&h),
+        json!({"kind": "add_connection", "title": "Add connection", "window": 0, "dismiss": "dialog:add_connection:cancel"})
+    );
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:git:browse"));
+    click_handle(&mut h, "add_connection:git:advanced");
+    for target in
+        ["add_connection:git:origin", "add_connection:git:reference", "add_connection:git:folder", "add_connection:back", "add_connection:test"]
+    {
+        assert!(has_enabled(&mut h, "add_connection:", target), "missing target {target}");
+    }
+    assert!(has_enabled(&mut h, "dialog:add_connection:", "dialog:add_connection:cancel"));
+
+    // 3. Back returns to ChooseProvider, which exposes the same stable Git provider target.
+    click_handle(&mut h, "add_connection:back");
+    assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
+    assert!(has_enabled(&mut h, "button:", "button:Git"));
+    click_handle(&mut h, "add_connection:provider:git");
+
+    // 4. Fill form inputs via named input, preview, then cancel via the scoped dismiss handle.
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
+    replace_named_text(&mut h, "add_connection:git:folder", "native");
+    test_and_wait(&mut h);
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:save"));
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:back"));
+    click_handle(&mut h, "dialog:add_connection:cancel");
+    assert!(inspected_dialog(&h).is_null());
+    assert!(h.state().library_sources.registered.is_empty());
+
+    // 5. Re-open, fill via named input, preview, and Save asynchronously via add_connection:save.
+    click_handle(&mut h, "toolbar:Sources:Add connection");
+    click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
+    replace_named_text(&mut h, "add_connection:git:folder", "native");
+    test_and_wait(&mut h);
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"add_connection:save"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() || !matches!(h.state().dialog, crate::Dialog::None) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git save");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+    assert_eq!(h.state().session.libraries().search("Live Git resistor", Some(Kind::Part)).len(), 1);
+}
+
 #[test]
 fn pointer_drag_commits_one_normal_edit_and_undo_restores_the_symbol() {
     let mut h = ready();
@@ -355,6 +605,8 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
         app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone(), &app.keymap));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("add_connection", |h| h.state_mut().open_connection_flow(None)),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
     ("variants", |h| h.state_mut().open_variants()),

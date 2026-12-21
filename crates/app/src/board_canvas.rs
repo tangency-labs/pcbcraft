@@ -1021,6 +1021,8 @@ pub(super) fn show(
         drag_ends: drag_ends.as_ref(),
         collisions: state.tracks.routing_collisions(),
         end_pads: state.tracks.end_pads(),
+        camera,
+        rect,
         net_names: !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY),
     };
     if active_copper.is_some() {
@@ -1076,7 +1078,18 @@ pub(super) fn show(
         hatch_unconfirmed_previews,
         state.preview_selection,
     );
-    if let Some(hl) = pour_highlight
+    // Preview the authored boundary even when its zone has no completed pour.
+    let hovered = state.zones.browser_hover.and_then(|id| {
+        let zone = project.zones().iter().find(|zone| zone.id == id)?;
+        let layer = zone
+            .layers
+            .iter()
+            .copied()
+            .filter(|layer| !state.hidden_layers.contains(&layer.to_string()))
+            .max_by_key(|layer| Some(*layer) == active_copper)?;
+        Some(crate::board_panels::pour_inspector::PourKey { zone: id, layer })
+    });
+    if let Some(hl) = hovered.or(pour_highlight)
         && let Some(zone) = project.zones().iter().find(|zone| zone.id == hl.zone && zone.on_layer(hl.layer))
         && let Some(layer) = project.layers().into_iter().find(|layer| layer.id == hl.layer)
     {
@@ -2601,6 +2614,8 @@ struct PadInk<'a> {
     collisions: Option<&'a BTreeSet<String>>,
     /// The pads a pair or group route in progress can end on.
     end_pads: Option<&'a crate::board_tracks::EndPads>,
+    camera: &'a Camera,
+    rect: Rect,
     net_names: bool,
 }
 
@@ -2647,7 +2662,7 @@ impl PadInk<'_> {
         }
         if let Some(end_pads) = self.end_pads {
             for pad in pads.iter() {
-                if end_pads.contains(&footprint.id, &pad.number) {
+                if end_pads.contains(&footprint.id, &pad.number, |middle| self.camera.screen(middle, self.rect) == pad.center) {
                     let accent = pcbcraft_chrome::canvas_scheme::active().selection;
                     let stroke = egui::Stroke::new(2., accent);
                     if pad.copper.is_some() {
