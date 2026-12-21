@@ -23,7 +23,7 @@ pub(super) fn visit(
     visible_layers: u128,
     mut emit: impl FnMut(uuid::Uuid, uuid::Uuid, [Vec3; 3]),
 ) -> Result<(), String> {
-    let faces = copper::visible_faces(&copper::layers(board), thickness_nm, offset_mm, visible_layers);
+    let faces = copper::visible_faces(board, &copper::layers(board), thickness_nm, offset_mm, visible_layers);
     let mut zones = fill.zones.iter().filter_map(|zone| faces.get(&zone.layer).map(|face| (zone, *face))).peekable();
     if zones.peek().is_none() {
         return Ok(());
