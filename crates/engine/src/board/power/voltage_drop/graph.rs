@@ -119,6 +119,12 @@ struct Builder {
 struct LandContact {
     /// The land's node: the pad, or the via's node on the track's layer.
     land: usize,
+    /// The track's item index, so a track touching several lands of one junction counts once.
+    track: usize,
+    /// The track's start node, whether or not it lies inside the land.
+    start: usize,
+    /// The track's end node, whether or not it lies inside the land.
+    end: usize,
     /// The track's ends inside the land as (endpoint node, depth inside the land's boundary).
     /// Two entries mean the track lies wholly inside the land.
     ends: Vec<(usize, f64)>,
@@ -178,13 +184,24 @@ impl Builder {
     /// track copper lying wholly inside a land is shorted by the land, as an ideal
     /// conductor would short it.
     ///
-    /// With `drawn_inside`, the track copper drawn inside a land stays part of the route:
-    /// contacts are grouped by land junction, and the pieces lying wholly inside a land
-    /// link the junctions of their ends. A junction with no such piece joins the land
-    /// directly. In a group of linked junctions the land joins once, at the deepest free
-    /// end — a junction with one inner piece and no track arriving from outside — or,
-    /// when there is none, at the deepest junction. A route split into short pieces inside
-    /// a land therefore measures the same as one track ending at the free end.
+    /// With `drawn_inside`, the track copper drawn inside a land stays part of the route.
+    /// Contacts are grouped by land junction, so a pad and a via joined to it form one
+    /// group, and each track counts once per group with every end it has inside any of the
+    /// group's lands: a piece inside both a pad and a via in that pad is one piece, while
+    /// two distinct pieces between the same points stay two. A track with only one end
+    /// inside is an entry, where copper arrives from outside the land. A piece with both
+    /// ends inside links its ends in order through every junction where other copper
+    /// splits it, so a track ending on the piece's interior meets the piece there.
+    ///
+    /// Within each set of linked junctions the land joins at the free ends: junctions with
+    /// one inner link and no entry. A single free end joins alone, so a route split into
+    /// short pieces inside a land measures the same as one track ending at the free end.
+    /// When copper arrives from outside and more than one free end remains, the inner
+    /// copper branches inside the land and reaches it at several points: every free end
+    /// joins, so the branches close loops through the land and the route reads as
+    /// parallel copper rather than one length. Inner copper with no entry joins at its
+    /// deepest free end. With no free end, the land joins the deepest track end inside it
+    /// that is not an entry, or the deepest junction when there is none.
     fn resolve_land_contacts(&mut self, drawn_inside: bool) {
         let contacts = std::mem::take(&mut self.land_contacts);
         if !drawn_inside {
@@ -195,34 +212,52 @@ impl Builder {
             }
             return;
         }
-        let mut by_land: BTreeMap<usize, Vec<&LandContact>> = BTreeMap::new();
+        // Per land group, each track once: its endpoints and every end inside any land of
+        // the group at its deepest margin.
+        type Piece = ((usize, usize), BTreeMap<usize, f64>);
+        let mut by_land: BTreeMap<usize, BTreeMap<usize, Piece>> = BTreeMap::new();
         for contact in &contacts {
             let land = self.root(contact.land);
-            by_land.entry(land).or_default().push(contact);
+            let (_, ends) = by_land.entry(land).or_default().entry(contact.track).or_insert_with(|| ((contact.start, contact.end), BTreeMap::new()));
+            for &(node, margin) in &contact.ends {
+                let deepest = ends.entry(node).or_insert(margin);
+                *deepest = deepest.max(margin);
+            }
         }
         for (land, group) in by_land {
-            // Each junction's depth, the inner pieces between junctions, and the junctions
+            // Each junction's depth, the inner links between junctions, and the junctions
             // where a track arrives from outside the land.
             let mut depth: BTreeMap<usize, f64> = BTreeMap::new();
             let mut inner: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
             let mut entries: BTreeSet<usize> = BTreeSet::new();
-            for contact in group {
-                let mut roots: Vec<usize> = Vec::with_capacity(contact.ends.len());
-                for &(node, margin) in &contact.ends {
+            for (track, ((start, end), ends)) in group {
+                let mut roots: Vec<usize> = Vec::with_capacity(ends.len());
+                for (&node, &margin) in &ends {
                     let root = self.root(node);
                     let deepest = depth.entry(root).or_insert(margin);
                     *deepest = deepest.max(margin);
                     roots.push(root);
                 }
-                match roots.as_slice() {
-                    [single] => {
-                        entries.insert(*single);
+                if start == end || !(ends.contains_key(&start) && ends.contains_key(&end)) {
+                    entries.extend(roots);
+                    continue;
+                }
+                // The piece's junctions in order along it: its start, every split where
+                // other copper meets it, and its end.
+                let mut splits: Vec<(f64, usize)> =
+                    self.splits.get(&track).into_iter().flatten().map(|split| (split.parameter, split.node)).collect();
+                splits.sort_by(|left, right| left.0.total_cmp(&right.0));
+                let chain: Vec<usize> = std::iter::once(start).chain(splits.into_iter().map(|(_, node)| node)).chain(std::iter::once(end)).collect();
+                let mut previous: Option<usize> = None;
+                for node in chain {
+                    let root = self.root(node);
+                    if let Some(before) = previous
+                        && before != root
+                    {
+                        inner.entry(before).or_default().push(root);
+                        inner.entry(root).or_default().push(before);
                     }
-                    [first, second] if first != second => {
-                        inner.entry(*first).or_default().push(*second);
-                        inner.entry(*second).or_default().push(*first);
-                    }
-                    _ => {}
+                    previous = Some(root);
                 }
             }
             let deepest = |candidates: Vec<usize>| {
@@ -247,8 +282,13 @@ impl Builder {
                     }
                 }
                 let degree = |node: &usize| inner.get(node).map_or(0, Vec::len);
-                let free = deepest(component.iter().copied().filter(|node| degree(node) == 1 && !entries.contains(node)).collect());
-                if let Some(node) = free.or_else(|| deepest(component.clone())) {
+                let free: Vec<usize> = component.iter().copied().filter(|node| degree(node) == 1 && !entries.contains(node)).collect();
+                if free.len() > 1 && component.iter().any(|node| entries.contains(node)) {
+                    joins.extend(free);
+                } else if let Some(node) = deepest(free)
+                    .or_else(|| deepest(component.iter().copied().filter(|node| depth.contains_key(node) && !entries.contains(node)).collect()))
+                    .or_else(|| deepest(component.clone()))
+                {
                     joins.push(node);
                 }
             }
@@ -1381,7 +1421,9 @@ fn land_contact(
         _ => builder.node(NodeKey::Pad(other.name.clone())),
     };
     let ends = inside.into_iter().map(|(point, margin)| (builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm }), margin)).collect();
-    Ok(Some(LandContact { land, ends }))
+    let start = builder.node(NodeKey::Point { layer, x: start.x_nm, y: start.y_nm });
+    let end = builder.node(NodeKey::Point { layer, x: end.x_nm, y: end.y_nm });
+    Ok(Some(LandContact { land, track, start, end, ends }))
 }
 
 /// The stackup distance between two copper layers, in nanometres, when every

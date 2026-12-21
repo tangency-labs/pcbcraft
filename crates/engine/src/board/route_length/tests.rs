@@ -268,6 +268,64 @@ fn a_short_piece_ending_at_a_via_centre_counts() {
     assert_eq!(path["stub_total"], 0, "{}", path["stubs"]);
 }
 
+/// A piece drawn inside both a pad and a via placed in that pad is one piece of the route,
+/// not two parallel ones: it counts once, from its own free end, even though the track
+/// leaving the land starts deeper inside it.
+#[test]
+fn a_piece_inside_a_pad_and_its_via_counts_once() {
+    let mut session = routed_fixture();
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    session
+        .apply(ADD_VIA, &json!({"board":board,"at":a,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}))
+        .unwrap();
+    // The route starts 0.05 mm off the pad's centre, inside the pad and the via, and leaves
+    // from the centre.
+    let start = Point { x_nm: a.x_nm + 50_000, y_nm: a.y_nm };
+    let low = a.y_nm - 3_000_000;
+    route(&mut session, layer, &[start, a, Point { x_nm: a.x_nm, y_nm: low }, Point { x_nm: b.x_nm, y_nm: low }, b]);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let report = &reply["route_length"];
+    let path = &report["path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+    let length = 50_000 + 6_000_000 + (b.x_nm - a.x_nm);
+    assert_eq!(nm(&path["length_nm"]), length, "the piece inside the pad and the via counts once");
+    assert_eq!(nm(&report["totals"]["length_nm"]), length);
+    assert_eq!(path["stub_total"], 0, "{}", path["stubs"]);
+}
+
+/// A track that ends on the middle of a piece drawn wholly inside a via's land reaches the
+/// land along both halves of the piece: the routed length through the via is not unique, so
+/// the path is `ambiguous` rather than measured with one half dropped.
+#[test]
+fn a_track_ending_on_a_piece_inside_a_via_is_ambiguous() {
+    let mut session = routed_fixture();
+    let board = view(&session).target.board;
+    let layers = copper_layers(&session);
+    known_thickness(&mut session, board);
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let (mid_a, mid_b) = (Point { x_nm: a.x_nm, y_nm: a.y_nm - 3_000_000 }, Point { x_nm: b.x_nm, y_nm: a.y_nm - 3_000_000 });
+    for at in [mid_a, mid_b] {
+        session
+            .apply(ADD_VIA, &json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    // A 0.2 mm piece across the first via's 0.25 mm land, and the top track ending on its middle.
+    route(&mut session, layers[0], &[Point { x_nm: mid_a.x_nm - 100_000, y_nm: mid_a.y_nm }, Point { x_nm: mid_a.x_nm + 100_000, y_nm: mid_a.y_nm }]);
+    route(&mut session, layers[0], &[a, mid_a]);
+    route(&mut session, layers[1], &[mid_a, mid_b]);
+    route(&mut session, layers[0], &[mid_b, b]);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let path = &reply["route_length"]["path"];
+    assert_eq!(path["status"], "ambiguous", "{path}");
+    assert!(path["reasons"][0].as_str().unwrap().contains("parallel"), "{path}");
+}
+
 /// An arc route counts its swept length, in the path, the totals and the record's own length.
 #[test]
 fn arc_counts_its_swept_length() {
