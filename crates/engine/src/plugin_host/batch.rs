@@ -143,12 +143,17 @@ pub fn execute_batch_timed(session: &mut Session, params: &Value, timings: &mut 
 }
 
 /// Run with a request-scoped cancellation flag shared with the transport reader.
+///
+/// Resets `timings` (when provided) before parsing so preflight rejections report zeroed phases.
 pub fn execute_batch_cancellable(
     session: &mut Session,
     params: &Value,
-    timings: Option<&mut BatchTimings>,
+    mut timings: Option<&mut BatchTimings>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<BatchOutcome, BatchFailure> {
+    if let Some(t) = timings.as_mut() {
+        **t = BatchTimings::default();
+    }
     // Parse before touching or swapping the live session so malformed/over-cap inputs do no work.
     let request = parse(params)?;
     let placeholder = Session::empty_with_libraries(session.libraries.clone());
@@ -164,9 +169,12 @@ pub fn execute_batch_cancellable(
 fn execute_batch_inner(
     live: Arc<Mutex<Session>>,
     params: &Value,
-    timings: Option<&mut BatchTimings>,
+    mut timings: Option<&mut BatchTimings>,
     after_step: impl FnMut(usize),
 ) -> Result<BatchOutcome, BatchFailure> {
+    if let Some(t) = timings.as_mut() {
+        **t = BatchTimings::default();
+    }
     let request = parse(params)?;
     run_parsed(live, &request, timings, Arc::default(), after_step)
 }
@@ -404,11 +412,12 @@ fn prepare_step_args(cmd: &str, args: &Value, scratch_revision: Option<u64>) -> 
     prepared
 }
 
-/// Copy phase durations from the host's [`RunReport`] into `timings` when timing is enabled.
+/// Copy begin and commit phase durations from the host's [`RunReport`] and derive `steps_total`
+/// from the captured per-step durations (zero when no step ran).
 fn record_report(timings: Option<&mut BatchTimings>, report: RunReport) {
     if let Some(t) = timings {
         t.begin = report.begin;
-        t.steps_total = report.commands;
+        t.steps_total = t.steps.iter().fold(Duration::ZERO, |acc, step| acc.saturating_add(step.duration));
         t.commit = report.commit;
     }
 }

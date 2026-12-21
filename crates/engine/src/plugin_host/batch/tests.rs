@@ -357,6 +357,8 @@ fn stale_expected_revision_runs_nothing() {
     assert_eq!(err.details["steps"][0]["not_run"], true);
     assert_eq!(err.details["steps"][1]["not_run"], true);
     assert!(timings.steps.is_empty());
+    assert_eq!(timings.steps_total, Duration::ZERO);
+    assert_eq!(timings.commit, Duration::ZERO);
 }
 
 #[test]
@@ -767,4 +769,84 @@ fn annotate_apply_is_excluded_from_batches_and_preserves_live_tokens() {
 
     // The live session's own annotation token remains intact and usable through ordinary execute.
     session.execute(crate::annotation::APPLY, &json!({"token": live_token})).unwrap();
+}
+
+/// Verify that `steps_total` equals the sum of captured per-step durations across batch-specific
+/// denials (first-step and after an earlier step) and successes, while preflight rejections stay zero.
+#[test]
+fn timed_batch_denials_sum_step_durations_and_preflight_stays_zero() {
+    let sum_steps = |timings: &BatchTimings| timings.steps.iter().fold(Duration::ZERO, |acc, step| acc.saturating_add(step.duration));
+
+    let mut session = open_session();
+    let before = SnapshotState::capture(&session);
+
+    // 1. Timed first-step batch-specific denial (`project.new` and `annotate.apply`).
+    for denied in ["project.new", crate::annotation::APPLY] {
+        let mut timings = BatchTimings::default();
+        let req = json!({"steps": [{"command": denied, "args": {}}, {"command": INSPECT_SHEET}]});
+        let err = execute_batch_timed(&mut session, &req, &mut timings).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable, "{denied}");
+        assert_eq!(err.details["failed_step"], 0, "{denied}");
+        assert_eq!(timings.steps.len(), 1, "{denied}");
+        assert_eq!(timings.steps[0].index, 0, "{denied}");
+        assert_eq!(timings.steps[0].command, denied, "{denied}");
+        assert!(!timings.steps[0].ok, "{denied}");
+        assert_eq!(timings.steps_total, timings.steps[0].duration, "{denied}");
+        assert_eq!(timings.steps_total, sum_steps(&timings), "{denied}");
+        assert_eq!(timings.commit, Duration::ZERO, "{denied}");
+        before.assert_unchanged(&session);
+    }
+
+    // 2. Timed success followed by batch-specific denial.
+    for denied in ["project.new", crate::annotation::APPLY] {
+        let mut timings = BatchTimings::default();
+        let err = execute_batch_timed(
+            &mut session,
+            &json!({
+                "steps": [
+                    {"command": "project.rename", "args": {"name": "RolledBack"}},
+                    {"command": denied, "args": {}},
+                    {"command": INSPECT_SHEET}
+                ]
+            }),
+            &mut timings,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable, "{denied}");
+        assert_eq!(err.details["failed_step"], 1, "{denied}");
+        assert_eq!(timings.steps.len(), 2, "{denied}");
+        assert!(timings.steps[0].ok, "{denied}");
+        assert!(!timings.steps[1].ok, "{denied}");
+        assert_eq!(timings.steps[1].command, denied, "{denied}");
+        assert_eq!(timings.steps_total, sum_steps(&timings), "{denied}");
+        assert!(timings.steps_total > Duration::ZERO, "{denied}");
+        assert_eq!(timings.commit, Duration::ZERO, "{denied}");
+        before.assert_unchanged(&session);
+    }
+
+    // 3. Timed success aggregates the exact same step durations.
+    let mut timings = BatchTimings::default();
+    let outcome = execute_batch_timed(
+        &mut session,
+        &json!({
+            "steps": [
+                {"command": "project.rename", "args": {"name": "TimedOk"}},
+                {"command": PLACE_SYMBOL, "args": {"definition": "resistor", "x_nm": 0, "y_nm": 0}}
+            ]
+        }),
+        &mut timings,
+    )
+    .unwrap();
+    assert!(outcome.committed);
+    assert_eq!(timings.steps.len(), 2);
+    assert!(timings.steps.iter().all(|step| step.ok));
+    assert_eq!(timings.steps_total, sum_steps(&timings));
+    assert!(timings.steps_total > Duration::ZERO);
+    assert!(timings.begin > Duration::ZERO);
+    assert!(timings.commit > Duration::ZERO);
+
+    // 4. Preflight rejection resets and retains zeroed timings, even when reusing a populated struct.
+    let err = execute_batch_timed(&mut session, &json!({"steps": []}), &mut timings).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert_eq!(timings, BatchTimings::default());
 }

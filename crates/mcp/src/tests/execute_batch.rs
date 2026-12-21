@@ -515,6 +515,15 @@ fn batch_timing_is_byte_identical_records_phases_and_steps_and_parses_legacy_rec
         }}),
         json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
             "name": EXECUTE_BATCH,
+            "arguments": {
+                "steps": [
+                    {"command": annotation::APPLY, "args": {}},
+                    {"command": INSPECT_SHEET}
+                ]
+            }
+        }}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": EXECUTE_BATCH,
             "arguments": {"steps": too_many}
         }}),
     ];
@@ -548,6 +557,7 @@ fn batch_timing_is_byte_identical_records_phases_and_steps_and_parses_legacy_rec
     assert!(ok_batch.details.batch_steps_ns > 0, "{ok_batch:?}");
     assert!(ok_batch.details.batch_commit_ns > 0, "{ok_batch:?}");
     assert_eq!(ok_batch.steps.len(), 2);
+    assert_eq!(ok_batch.details.batch_steps_ns, ok_batch.steps.iter().map(|s| s.ns).sum::<u64>(), "{ok_batch:?}");
     assert_eq!((ok_batch.steps[0].index, ok_batch.steps[0].command.as_str(), ok_batch.steps[0].ok), (0, "project.rename", true));
     assert_eq!((ok_batch.steps[1].index, ok_batch.steps[1].command.as_str(), ok_batch.steps[1].ok), (1, PLACE_SYMBOL, true));
 
@@ -556,10 +566,23 @@ fn batch_timing_is_byte_identical_records_phases_and_steps_and_parses_legacy_rec
     assert_eq!(failed_batch.steps.len(), 2);
     assert!(failed_batch.steps[0].ok);
     assert!(!failed_batch.steps[1].ok);
+    assert_eq!(failed_batch.details.batch_steps_ns, failed_batch.steps.iter().map(|s| s.ns).sum::<u64>(), "{failed_batch:?}");
+    assert!(failed_batch.details.batch_steps_ns > 0, "{failed_batch:?}");
+    assert_eq!(failed_batch.details.batch_commit_ns, 0, "{failed_batch:?}");
 
-    let capped_batch = &records[3];
+    let first_step_denied = &records[3];
+    assert!(!first_step_denied.ok);
+    assert_eq!(first_step_denied.steps.len(), 1);
+    let denied_step = &first_step_denied.steps[0];
+    assert_eq!((denied_step.index, denied_step.command.as_str(), denied_step.ok), (0, annotation::APPLY, false));
+    assert_eq!(first_step_denied.details.batch_steps_ns, denied_step.ns, "{first_step_denied:?}");
+    assert_eq!(first_step_denied.details.batch_commit_ns, 0, "{first_step_denied:?}");
+
+    let capped_batch = &records[4];
     assert!(!capped_batch.ok);
     assert_eq!(capped_batch.details.batch_begin_ns, 0);
+    assert_eq!(capped_batch.details.batch_steps_ns, 0);
+    assert_eq!(capped_batch.details.batch_commit_ns, 0);
     assert!(capped_batch.steps.is_empty());
 
     // Round-trip through JSONL summary and verify legacy records without batch fields still parse.
