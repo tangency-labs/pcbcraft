@@ -70,7 +70,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     object.insert("library".into(), json!(local_library));
     object.insert("id".into(), json!(format!("symbol-{}", crate::fresh_id()?.simple())));
     object.insert("revision".into(), json!(1));
-    object.insert("format".into(), json!(crate::library::SYMBOL_FORMAT_V12));
+    object.insert("format".into(), json!(crate::library::SYMBOL_FORMAT_V13));
     object.insert("provenance".into(), serde_json::to_value(&provenance).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
     // Check wiring before adding an inferred model: its terminal requirements would mask
     // the shared diagnostic for a removed or renumbered pin. Validate the final copy too.

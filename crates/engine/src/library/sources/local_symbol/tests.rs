@@ -218,14 +218,14 @@ fn native_part_local_symbol_variant_keeps_origin_roundtrips_and_undoes() {
     let first_component = &after.components[&first_ordinal];
     let second_component = &after.components[&second_ordinal];
 
-    // Variant symbol keeps origin and revision in its record and is saved as format 12.
+    // Variant symbol keeps origin and revision in its record and is saved as format 13.
     let provenance = first_component.definition.provenance.as_ref().unwrap();
     assert_eq!(provenance.library_name, "Project-only");
     assert_eq!(provenance.license, LICENSE);
     assert_eq!(provenance.origin.as_ref(), Some(&origin_ref));
     assert_eq!(first_component.definition.library, local_lib);
     assert_eq!(first_component.definition.revision(), 1);
-    assert_eq!(first_component.definition.format(), crate::library::SYMBOL_FORMAT_V12);
+    assert_eq!(first_component.definition.format(), crate::library::SYMBOL_FORMAT_V13);
     assert_eq!(first_component.definition.pins.iter().find(|p| p.number == "1").unwrap().name.as_deref(), Some("IN"));
 
     // Placed schematic symbol on the sheet matches the component's local variant.
@@ -482,7 +482,7 @@ fn symbol_only_instance_local_symbol_applies_roundtrips_and_undoes() {
     let provenance = after.components[&ordinal].definition.provenance.as_ref().unwrap();
     assert_eq!(provenance.origin, Some(Reference { library: "basic-components".into(), id: "resistor".into(), revision: 3 }));
 
-    assert_eq!(after.components[&ordinal].definition.format(), crate::library::SYMBOL_FORMAT_V12);
+    assert_eq!(after.components[&ordinal].definition.format(), crate::library::SYMBOL_FORMAT_V13);
     let saved = encode_documents(after).unwrap();
     let local_path = format!(
         "library/symbols/{}/{}.r1.json",
@@ -490,11 +490,11 @@ fn symbol_only_instance_local_symbol_applies_roundtrips_and_undoes() {
         applied["local_symbol"]["id"].as_str().unwrap()
     );
     let local: Value = serde_json::from_slice(&saved[&local_path]).unwrap();
-    assert_eq!(local["format"], crate::library::SYMBOL_FORMAT_V12);
-    for older in [crate::library::SYMBOL_FORMAT_V9, crate::library::SYMBOL_FORMAT_V11] {
+    assert_eq!(local["format"], crate::library::SYMBOL_FORMAT_V13);
+    for older in [crate::library::SYMBOL_FORMAT_V9, crate::library::SYMBOL_FORMAT_V11, crate::library::SWAP_GROUP_FORMAT] {
         let mut wrong_version = local.clone();
         wrong_version["format"] = json!(older);
-        assert!(crate::library::read_saved_copy(wrong_version).unwrap_err().contains("requires pcbcraft-symbol/12"));
+        assert!(crate::library::read_saved_copy(wrong_version).unwrap_err().contains("requires pcbcraft-symbol/13"));
     }
     let mut missing_origin = local.clone();
     missing_origin["provenance"].as_object_mut().unwrap().remove("origin");
@@ -503,7 +503,7 @@ fn symbol_only_instance_local_symbol_applies_roundtrips_and_undoes() {
     let object = published.as_object_mut().unwrap();
     object.remove("library");
     object.remove("provenance");
-    assert!(crate::library::parse_symbol(&published.to_string()).is_err(), "format 12 is not a publication format");
+    assert!(crate::library::parse_symbol(&published.to_string()).is_err(), "format 13 is not a publication format");
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
@@ -641,4 +641,116 @@ fn multi_unit_local_symbol_updates_all_placed_units_and_reports_delta() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
     session.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// A format-12 symbol with authored swap groups forks to format 13, round-trips with its
+/// swap groups and origin intact, and preserves them across a second local edit.
+#[test]
+fn swap_group_symbol_forks_to_format_13_and_roundtrips() {
+    let mut source_docs = new_library("swap-demo", "Swap Demo", LICENSE).unwrap();
+    let mut symbol_json: Value = serde_json::from_str(include_str!("../../../../../../libraries/simulation/symbols/npn.json")).unwrap();
+    symbol_json["format"] = json!(crate::library::SWAP_GROUP_FORMAT);
+    symbol_json["id"] = json!("swappable-npn");
+    symbol_json["swap_groups"] = json!({"pins": [["C", "E"]]});
+    source_docs.insert("symbols/swappable-npn.json".into(), serde_json::to_string_pretty(&symbol_json).unwrap());
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    session.execute(LOAD, &json!({"source": "swap-demo", "documents": source_docs})).unwrap();
+    let source_symbol = session.libraries().latest_symbol("swap-demo", "swappable-npn").unwrap();
+    let digest = crate::library::sources::symbol_digest(&source_symbol).unwrap();
+    session
+        .apply(
+            "schematic.place_symbol",
+            &json!({
+                "library": "swap-demo",
+                "definition": "swappable-npn",
+                "definition_revision": 1,
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let id = session.project().unwrap().components().next().unwrap().id();
+    let ordinal = part_instance_key(&id).unwrap();
+    assert_eq!(session.snapshot().unwrap().components[&ordinal].definition.format(), crate::library::SWAP_GROUP_FORMAT);
+
+    let mut draft = Draft::from_symbol(&session.snapshot().unwrap().components[&ordinal].definition).unwrap();
+    draft.name = "Swappable NPN Local".into();
+    let applied = session
+        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id.clone()], "item": draft, "expected_revision": session.revision()}))
+        .unwrap();
+    assert_eq!(applied["applied"], true);
+
+    let after = session.snapshot().unwrap();
+    let def = &after.components[&ordinal].definition;
+    assert_eq!(def.format(), crate::library::SYMBOL_FORMAT_V13);
+    assert_eq!(def.swap_groups().pins, vec![vec!["C".to_owned(), "E".to_owned()]]);
+    assert_eq!(
+        def.provenance.as_ref().unwrap().origin,
+        Some(Reference { library: "swap-demo".into(), id: "swappable-npn".into(), revision: 1 })
+    );
+
+    let saved = encode_documents(after).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    let reopened_def = &reopened.components[&ordinal].definition;
+    assert_eq!(reopened_def.format(), crate::library::SYMBOL_FORMAT_V13);
+    assert_eq!(reopened_def.swap_groups().pins, vec![vec!["C".to_owned(), "E".to_owned()]]);
+    assert_eq!(
+        reopened_def.provenance.as_ref().unwrap().origin,
+        Some(Reference { library: "swap-demo".into(), id: "swappable-npn".into(), revision: 1 })
+    );
+
+    // Re-editing the format-13 local copy keeps its swap groups as well.
+    let mut second_draft = Draft::from_symbol(reopened_def).unwrap();
+    second_draft.name = "Swappable NPN Local 2".into();
+    let second = session
+        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id], "item": second_draft, "expected_revision": session.revision()}))
+        .unwrap();
+    assert_eq!(second["applied"], true);
+    let final_def = &session.snapshot().unwrap().components[&ordinal].definition;
+    assert_eq!(final_def.format(), crate::library::SYMBOL_FORMAT_V13);
+    assert_eq!(final_def.swap_groups().pins, vec![vec!["C".to_owned(), "E".to_owned()]]);
+}
+
+/// Forking an older retained shipped revision keeps the shipped MIT OR Apache-2.0 licence
+/// instead of falling back to "Not recorded".
+#[test]
+fn older_retained_shipped_revision_keeps_shipped_license() {
+    let old_resistor = crate::library::basic_components().symbol_revision("resistor", 1).unwrap();
+    assert!(old_resistor.provenance.is_none());
+    assert_eq!(Draft::symbol_license(old_resistor), LICENSE);
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let digest = crate::library::sources::symbol_digest(old_resistor).unwrap();
+    session
+        .apply(
+            "schematic.place_symbol",
+            &json!({
+                "library": "basic-components",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let id = session.project().unwrap().components().next().unwrap().id();
+    let ordinal = part_instance_key(&id).unwrap();
+    assert_eq!(session.snapshot().unwrap().components[&ordinal].definition.revision(), 1);
+
+    let draft = forked_edited_symbol(&session, &id);
+    let applied = session
+        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances": [id], "item": draft, "expected_revision": session.revision()}))
+        .unwrap();
+    assert_eq!(applied["applied"], true);
+    let after = session.snapshot().unwrap();
+    let provenance = after.components[&ordinal].definition.provenance.as_ref().unwrap();
+    assert_eq!(provenance.license, LICENSE);
+    assert_eq!(provenance.origin, Some(Reference { library: "basic-components".into(), id: "resistor".into(), revision: 1 }));
 }

@@ -13,6 +13,7 @@ pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub(crate) mod back_annotation;
+pub mod bus_selection;
 pub mod census;
 pub mod circular_guide;
 pub mod class_rules;
@@ -26,6 +27,7 @@ pub mod definition;
 pub mod diff;
 pub mod drawing;
 pub mod drc;
+pub mod dxf;
 pub mod fabrication;
 pub mod fabrication_profile;
 pub mod fill;
@@ -38,6 +40,7 @@ pub mod height;
 pub mod identity;
 pub mod impedance;
 pub mod land_pattern;
+mod layer_copper;
 mod library_migration;
 pub(crate) mod local_nets;
 #[cfg(test)]
@@ -51,6 +54,7 @@ std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod mass;
 pub mod matching_groups;
 pub mod matching_objects;
 pub mod materials;
@@ -69,6 +73,7 @@ pub mod placement_report;
 pub mod plane_zone;
 pub mod post_machining;
 pub mod power;
+pub mod preroute;
 pub mod projection;
 pub mod query;
 pub mod ratsnest;
@@ -82,6 +87,7 @@ pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
+pub mod routing_proposal;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
@@ -93,6 +99,7 @@ pub mod specctra;
 pub mod statistics;
 pub mod stitch;
 pub mod teardrop;
+pub mod test_point_report;
 pub mod test_points;
 pub mod track;
 pub(crate) mod transform;
@@ -320,7 +327,7 @@ impl Footprint {
         Some((self.library.clone()?, self.definition.clone(), self.definition_revision))
     }
     /// Enumerate every physical land belonging to a logical terminal; NC pads have no terminal.
-    fn pads_for(&self, pin: &str) -> Vec<PinNumber> {
+    pub(crate) fn pads_for(&self, pin: &str) -> Vec<PinNumber> {
         if let Some(mapping) = &self.mapping {
             return mapping.get(pin).into_iter().flat_map(|pads| pads.pads()).filter_map(|pad| PinNumber::new(pad)).collect();
         }
@@ -577,14 +584,16 @@ pub(crate) struct Board {
     pub(crate) teardrops: Vec<teardrop::Record>,
     /// Authored length-matching groups in UUID order, shared across history snapshots.
     pub(crate) matching_groups: Arc<Vec<matching_groups::MatchingGroup>>,
+    /// Accepted design check findings in UUID order, shared across history snapshots.
+    pub(crate) waivers: Arc<Vec<drc::waivers::Waiver>>,
     pub(crate) definitions: BTreeMap<definition::Key, Arc<definition::FootprintDefinition>>,
     footprints: Vec<Footprint>,
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
-    /// Return whether two boards have identical physical state. Two authored records are not
-    /// physical copper and are ignored: reference-only `relations`, and `reference_intent`
-    /// (plane defaults and profiles), so editing either alone never counts as a physical change.
+    /// Return whether two boards have identical physical state. Three authored records are not
+    /// physical copper and are ignored: reference-only `relations`, `reference_intent` (plane
+    /// defaults and profiles) and `waivers`, so editing one alone never counts as a physical change.
     /// Exhaustively destructures `Board` so new physical fields are never missed.
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
@@ -611,6 +620,7 @@ impl Board {
             arcs,
             teardrops,
             matching_groups,
+            waivers: _,
             definitions,
             footprints,
             by_component,
@@ -920,3 +930,4 @@ pub(crate) fn parse_mapping(value: &Value) -> Option<BTreeMap<String, crate::lib
 pub mod via_nets;
 /// Authored via protection (open, tented, plugged or filled) and its board default.
 pub mod via_protection;
+pub mod via_span;

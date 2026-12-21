@@ -1,14 +1,34 @@
 //! Immutable project revisions, independent of writable source folders.
 use super::*;
-use crate::library::parts::{ManufacturerPart, PartDefinition};
+use crate::library::parts::{Category, ManufacturerPart, PartDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Revision {
     key: Key,
     body: Value,
+}
+
+impl<'de> Deserialize<'de> for Revision {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawRevision<'a> {
+            key: Key,
+            #[serde(borrow)]
+            body: &'a serde_json::value::RawValue,
+        }
+
+        // Check symbol declarations before conversion to Value can hide duplicate keys.
+        let RawRevision { key, body } = RawRevision::deserialize(deserializer)?;
+        let body = if key.kind == Kind::Symbol {
+            crate::library::parse_symbol_json(body.get().as_bytes()).map_err(serde::de::Error::custom)?
+        } else {
+            serde_json::from_str(body.get()).map_err(serde::de::Error::custom)?
+        };
+        Ok(Self { key, body })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +36,11 @@ struct Revision {
 pub(crate) struct LocalLibrary {
     format: String,
     items: Vec<Revision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    git_pins: Vec<GitPin>,
+    // Unlike a resolved part, a standalone symbol stores only a binding, not its schema.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    symbol_categories: Vec<Category>,
     /// Byte counts keyed by digest for external footprint assets. Locators stay on the bodies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     linked_sizes: BTreeMap<String, u64>,
@@ -24,7 +49,136 @@ pub(crate) struct LocalLibrary {
     packaged_sizes: BTreeMap<String, u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitPin {
+    key: Key,
+    repository: super::super::GitOrigin,
+    path: String,
+    definition_sha256: String,
+    provenance_sha256: String,
+}
+
+impl GitPin {
+    // Native filenames are not derived from IDs. Bind the actual record path to the pin
+    // so even a different, syntactically valid filename cannot silently replace it.
+    fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let value = json!([self.key, self.repository, self.path, self.definition_sha256]);
+        format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+    }
+
+    fn valid(&self) -> bool {
+        let repo = &self.repository;
+        let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        let directory = match self.key.kind {
+            Kind::Symbol => "symbols",
+            Kind::Footprint => "footprints",
+            Kind::Category => "categories",
+            Kind::Part => "parts",
+            Kind::ManufacturerPart => "manufacturer-parts",
+            Kind::Model => "models",
+        };
+        super::super::GitOrigin::valid_location(&repo.origin, &repo.folder)
+            && matches!(repo.commit.len(), 40 | 64)
+            && hex(&repo.commit)
+            && repo.snapshot_sha256.len() == 64
+            && hex(&repo.snapshot_sha256)
+            && self.definition_sha256.len() == 64
+            && hex(&self.definition_sha256)
+            && super::super::is_document_path(&self.path)
+            && self.path.split_once('/').is_some_and(|(dir, _)| dir == directory)
+            && self.provenance_sha256 == self.fingerprint()
+    }
+}
+
+impl Catalog {
+    /// Capture the new dependency closure inside the same undoable project publication.
+    /// A refresh or an unrelated edit must not relabel an existing project definition.
+    pub(crate) fn pin_git(&self, before: Option<&Project>, next: &mut Project, acquire: bool) -> Result<(), String> {
+        if (!acquire || !self.sources.values().any(|s| s.git.is_some()))
+            && next.local_library.git_pins.is_empty()
+            && next.local_library.symbol_categories.is_empty()
+        {
+            return Ok(());
+        }
+        let mut inventory = Inventory::from_project(next)?;
+        let prior = before.and_then(|p| Inventory::from_project(p).ok());
+        let mut categories = BTreeMap::new();
+        for component in next.components().filter(|c| c.part.is_none()) {
+            let Some(binding) = &component.definition.category else { continue };
+            let reference = &binding.definition;
+            let key = category_key(reference);
+            // Reuse the project copy even offline or after its source has moved on. Never
+            // attach a newly registered source to an old placement on an unrelated edit.
+            let existing = inventory.item(&key).or_else(|| prior.as_ref()?.item(&key)).and_then(Item::category);
+            let unchanged = before
+                .and_then(|p| p.components.get(&component.ordinal))
+                .is_some_and(|old| old.part.is_none() && old.definition.category == component.definition.category);
+            let Some(category) = existing.or_else(|| (acquire && !unchanged).then(|| self.category(reference).ok()).flatten()) else { continue };
+            if binding.validate_category(&category).is_ok() && inventory.insert(Definition::Category(category.clone()), component.reference()).is_ok()
+            {
+                categories.insert(key, category);
+            }
+        }
+        let mut pins: BTreeMap<_, _> = next
+            .local_library
+            .git_pins
+            .iter()
+            .filter(|p| inventory.item_digest(&p.key).as_ref() == Some(&p.definition_sha256))
+            .map(|p| (p.key.clone(), p.clone()))
+            .collect();
+        for entry in inventory.entries() {
+            let key = &entry.item.key;
+            if !acquire || pins.contains_key(key) || prior.as_ref().is_some_and(|p| p.item(key).is_some()) {
+                continue;
+            }
+            let Some((id, index)) = self.index.get(key) else {
+                continue;
+            };
+            let source = &self.sources[id];
+            let Some(repository) = &source.git else {
+                continue;
+            };
+            if !self.source_available(id) || inventory.status(&entry.item, self) == "Conflict" {
+                continue;
+            }
+            let item = &source.items[*index];
+            let mut pin = GitPin {
+                key: key.clone(),
+                repository: repository.clone(),
+                path: item.file.clone(),
+                definition_sha256: format!("{:x}", entry.item.digest),
+                provenance_sha256: String::new(),
+            };
+            pin.provenance_sha256 = pin.fingerprint();
+            pins.insert(key.clone(), pin);
+        }
+        let categories: Vec<_> = categories.into_values().map(|category| (*category).clone()).collect();
+        let pins: Vec<_> = pins.into_values().collect();
+        if next.local_library.git_pins != pins || next.local_library.symbol_categories != categories {
+            let local = Arc::make_mut(&mut next.local_library);
+            local.format = LocalLibrary::FORMAT.into();
+            local.git_pins = pins;
+            local.symbol_categories = categories;
+            if local.git_pins.len() > 65536 || local.symbol_categories.len() > 65536 || local.encode()?.len() > crate::persistence::MAX_DOCUMENT_BYTES
+            {
+                return Err("Project library exceeds the native document limit.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn category_key(reference: &Reference) -> Key {
+    Key { library: reference.library.clone(), kind: Kind::Category, id: reference.id.clone(), revision: reference.revision }
+}
+
 impl LocalLibrary {
+    pub(super) fn categories(&self) -> BTreeMap<Reference, Arc<Category>> {
+        self.symbol_categories.iter().map(|category| (category.reference(), Arc::new(category.clone()))).collect()
+    }
+
     const FORMAT: &'static str = "pcbcraft-project-library/1";
     pub(super) fn owned_libraries(&self) -> impl Iterator<Item = &str> {
         self.items.iter().map(|revision| revision.key.library.as_str())
@@ -34,7 +188,11 @@ impl LocalLibrary {
         self.packaged_sizes.get(digest).copied()
     }
     pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.linked_sizes.is_empty() && self.packaged_sizes.is_empty()
+        self.items.is_empty()
+            && self.git_pins.is_empty()
+            && self.symbol_categories.is_empty()
+            && self.linked_sizes.is_empty()
+            && self.packaged_sizes.is_empty()
     }
     /// Retain packaged geometry even when no placed component uses the edited revision.
     pub(crate) fn footprints(&self) -> impl Iterator<Item = Result<Arc<FootprintDefinition>, String>> + '_ {
@@ -46,7 +204,12 @@ impl LocalLibrary {
     }
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         let records: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut seen = BTreeSet::new();
         if records.format != Self::FORMAT
+            || records.git_pins.len() > 65536
+            || records.git_pins.iter().any(|pin| !seen.insert(&pin.key) || !pin.valid())
+            || records.symbol_categories.len() > 65536
+            || records.categories().len() != records.symbol_categories.len()
             || records.is_empty()
             || records.items.len() > 65536
             || records.linked_sizes.len() > 65536
@@ -105,6 +268,18 @@ impl Inventory {
                 return Err("Invalid project library address.".into());
             }
             self.imported_collections.insert(key.library.clone(), "KiCad import");
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_git_pins(&self, local: &LocalLibrary) -> Result<(), String> {
+        if local.git_pins.iter().any(|pin| self.item_digest(&pin.key).as_ref() != Some(&pin.definition_sha256))
+            || local
+                .symbol_categories
+                .iter()
+                .any(|category| self.item(&category_key(&category.reference())).and_then(Item::category).as_deref() != Some(category))
+        {
+            return Err("Git provenance does not match the project definition.".into());
         }
         Ok(())
     }

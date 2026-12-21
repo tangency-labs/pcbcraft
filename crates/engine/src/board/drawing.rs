@@ -23,7 +23,12 @@ pub const ADD_DRAWING: &str = "pcb.add_drawing";
 pub const SET_DRAWING: &str = "pcb.set_drawing";
 /// Remove one graphic without changing its layer or other board objects.
 pub const DELETE_DRAWING: &str = "pcb.delete_drawing";
+/// Replace the board outline with the loop and cut-outs formed by selected graphics.
+pub const SET_OUTLINE_FROM_DRAWINGS: &str = "pcb.set_outline_from_drawings";
 pub(crate) const MAX_ITEMS: usize = 512;
+
+mod outline_selection;
+mod stretch;
 pub(crate) const MAX_POINTS: usize = 256;
 pub(crate) const MAX_TOTAL_POINTS: usize = 4096;
 pub(crate) const MAX_FILLED_POINTS: usize = 2048;

@@ -18,6 +18,7 @@ use std::{
 use uuid::Uuid;
 
 pub(super) mod index;
+pub(super) use index::Tree as BoundsIndex;
 mod overlay;
 mod routing;
 #[cfg(test)]
@@ -83,6 +84,14 @@ impl Authority {
     /// The captured board, for engine consumers that need more of the same snapshot than copper.
     pub(crate) fn view(&self) -> Option<BoardView<'_>> {
         self.snapshot.board_view(self.target)
+    }
+    /// The immutable project snapshot captured by this authority.
+    pub(crate) fn snapshot(&self) -> &Arc<Project> {
+        &self.snapshot
+    }
+    /// Check after copying pour policy: explicit changes always replace the token, even on refill.
+    pub(super) fn fill_is_current(&self) -> bool {
+        Arc::ptr_eq(&self.fill_authority, &self.snapshot.fill_authority())
     }
     /// Completed zone fill of the captured board under this capture's pour authority, read
     /// without starting, claiming or waiting for fill work. `None` means pours are pending,
@@ -384,6 +393,7 @@ impl ClearanceQuery {
                 lands: Vec::new(),
                 members: Vec::new(),
                 fill_unknown_nodes: Vec::new(),
+                shorted_pads: BTreeSet::new(),
                 tie_clearance: self.geometry.tie_clearance.clone(),
                 tie_probe_source: false,
                 index: OnceLock::new(),
@@ -419,6 +429,10 @@ impl ClearanceQuery {
     /// Captured source, opening, board, revision and effective rule.
     pub fn authority(&self) -> &Authority {
         &self.authority
+    }
+    /// Copper layer identities captured for the board in this query.
+    pub(crate) fn copper_layers(&self) -> &[Uuid] {
+        &self.copper_layers
     }
     /// Identity of this prepared query, for results that carry its snapshot-local indices.
     pub(crate) fn binding(&self) -> QueryBinding {
@@ -594,9 +608,11 @@ impl ClearanceQuery {
     }
     /// Probe and obstacle keep separate class preferences; only their spacing requirements combine.
     pub(super) fn membership_clearance(&self, left: &[usize], right: &[usize]) -> i64 {
-        self.net_rules.as_ref().map_or(self.authority.rules.values.clearance_nm, |rules| {
-            crate::net_classes::pair_clearance(rules.clearance(left), rules.clearance(right))
-        })
+        self.net_rules.as_ref().map_or(self.authority.rules.values.clearance_nm, |rules| rules.between(left, right))
+    }
+    /// Net classes projected onto these memberships, empty when the snapshot has no class rules.
+    pub(super) fn membership_classes(&self, members: &[usize]) -> Vec<Uuid> {
+        self.net_rules.as_ref().map_or_else(Vec::new, |rules| rules.classes(members))
     }
     /// Combine the probe's class rule with the addressed pad or copper obstacle's request.
     pub(super) fn obstacle_clearance(&self, probe: &[usize], obstacle: &Object) -> i64 {
@@ -753,6 +769,8 @@ pub(super) struct BoardGeometry {
     pub(super) lands: Vec<Land>,
     pub(crate) members: Vec<Vec<usize>>,
     fill_unknown_nodes: Vec<bool>,
+    /// Source pads on multi-net contact groups, before each pad retains only its own intent.
+    pub(super) shorted_pads: BTreeSet<usize>,
     tie_clearance: Arc<TieClearance>,
     tie_probe_source: bool,
     index: OnceLock<Arc<index::Index>>,
@@ -906,6 +924,7 @@ mod tie_clearance_tests {
             lands: Vec::new(),
             members: Vec::new(),
             fill_unknown_nodes: Vec::new(),
+            shorted_pads: BTreeSet::new(),
             tie_clearance: Arc::new(TieClearance {
                 pads: [("foreign".into(), (8, Some(0)))].into(),
                 bridges: [("bridge".into(), (7, vec![0, 1]))].into(),
@@ -1240,8 +1259,12 @@ impl BoardGeometry {
             }
         }
         let mut items = Vec::new();
+        let mut shorted_pads = BTreeSet::new();
         let pad_process = super::pad_process::projected(view, |process| process.clearance_nm.is_some());
         for (index, land) in lands.iter().enumerate() {
+            if node_nets[index].len() > 1 {
+                shorted_pads.insert(index);
+            }
             let island = copper.pads[&land.key];
             let at = Point { x_nm: land.corners.iter().map(|p| p.x_nm).sum::<i64>() / 4, y_nm: land.corners.iter().map(|p| p.y_nm).sum::<i64>() / 4 };
             let name = format!("{}:{}", land.key.0, land.key.1);
@@ -1289,7 +1312,7 @@ impl BoardGeometry {
                 name: via.id.to_string(),
                 kind: ObjectKind::Via,
                 contour: Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.),
-                layers: layers.clone(),
+                layers: via.span_layers().unwrap_or_else(|| layers.clone()),
                 island,
                 intended_nets: node_nets[lands.len() + view.tracks().len() + index].clone(),
                 net: names[island].clone(),
@@ -1381,7 +1404,16 @@ impl BoardGeometry {
                 local_clearance_nm: 0,
             });
         }
-        Self { items, lands, members, fill_unknown_nodes, tie_clearance: Arc::new(tie_clearance), tie_probe_source: true, index: OnceLock::new() }
+        Self {
+            items,
+            lands,
+            members,
+            fill_unknown_nodes,
+            shorted_pads,
+            tie_clearance: Arc::new(tie_clearance),
+            tie_probe_source: true,
+            index: OnceLock::new(),
+        }
     }
     /// Stream conservative shared-layer bound candidates independently of narrow-phase tests.
     /// Equality stays in the candidate set; neither names nor physical connectivity prune it.

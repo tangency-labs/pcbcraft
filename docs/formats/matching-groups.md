@@ -1,6 +1,6 @@
 # Length-matching groups
 
-A matching group records that a set of nets on one board should have matched
+A matching group records that a set of nets should have matched
 routed lengths: for example the six RGMII receive lines and their clock, with
 the clock as the reference and ±1 mm allowed. This covers the first two slices of
 [#306](https://github.com/tangency-labs/pcbcraft/issues/306): authoring,
@@ -9,12 +9,27 @@ storage and inspection, and a read-only
 [Length tuning](../pcb/length-tuning.md#tuning-to-a-matching-group) can bring a
 net or path member to its group's target, and a
 [pair member](../pcb/length-tuning.md#differential-pairs) with both tracks together. DRC and the router do not read groups.
-There is no editor panel; groups are authored through the shared commands below,
-from headless or live MCP.
+Groups are authored through the shared commands below, from headless or live MCP, or in the
+PCB editor's [Matching groups window](../pcb/net-class-editor.md#matching-groups), which issues
+the same commands.
+
+## Groups before there is a board
+
+A project without a board can have groups too, so whoever draws an interface can record which
+signals must match. The same commands create, edit, remove and inspect them, and the replies have
+a null `board`. Net and pair members work as they do on a board. A path member names placed pads,
+so it needs a board and is refused as `path_needs_board`. `pcb.matching_group_report` is
+unavailable, because nothing is routed yet.
+
+Creating the board moves the groups to it with the same IDs, members and tolerances, and Undo of
+that step moves them back. There is never a second copy.
+
+The Matching groups window opens from the PCB editor only, so these groups are authored through the
+commands.
 
 ## The record
 
-Each group belongs to one board and has:
+Each group belongs to the project's board, or to the schematic until there is one, and has:
 
 - `id`: an independent UUID, kept through renames and member edits.
 - `name`: display text, trimmed, nonempty, without control characters and at
@@ -102,7 +117,8 @@ Reopening the board repeats this check against the current pair assignments.
 ## Commands
 
 All four commands take an optional `board` UUID; omitting it uses the single
-board, and a project without a board refuses them as `unavailable`. They go
+board. In a project without a board, omit it: the commands then edit and list
+the groups saved with the project, and replies have a null `board`. They go
 through the shared engine command path, so GUI, headless MCP, live MCP and
 future plugins get the same revision checks and Undo/Redo.
 
@@ -133,7 +149,8 @@ none.
 Use `project.inspect` (`project.net_registry`) to find persistent net UUIDs,
 and the footprint IDs and pad numbers of `boards[].footprints` for path members.
 Project inspection also lists a board's groups under
-`boards[].matching_groups`, only when the board has any.
+`boards[].matching_groups`, or under the project's own `matching_groups` without a board, only
+when there are any.
 
 ### Refusals
 
@@ -146,12 +163,13 @@ A refused edit changes nothing. Validation refusals use the code
 | `too_few_members` | Fewer than two members. |
 | `too_many_members` | More than 128 members. |
 | `duplicate_member` | The same member is listed twice. |
-| `unknown_net` | A member is not a persistent net of the board's registry. |
+| `unknown_net` | A member is not a persistent net of the project's registry. |
 | `inactive_net` | A member the edit adds is a retired or ambiguous net. |
 | `same_pad` | A path member starts and ends at the same pad. |
+| `path_needs_board` | A path member the edit adds names pads, but the project has no board. |
 | `unknown_pad` | A path member the edit adds names a pad that is not placed on the board. |
 | `pad_without_net` | A path member the edit adds names a pad on no net. |
-| `unknown_pair` | A pair member the edit adds is not a differential pair in the board's registry. |
+| `unknown_pair` | A pair member the edit adds is not a differential pair in the project's registry. |
 | `pair_needs_review` | A pair member the edit adds is marked `needs_review`. |
 | `pair_net_in_group` | The group lists a pair and one of that pair's own nets. |
 | `no_series_chain` | A path member the edit adds has no single chain of two-pad series parts between its pads: none, or a tie. The message carries the reasons. |
@@ -163,10 +181,13 @@ A refused edit changes nothing. Validation refusals use the code
 | `pair_skew_too_large` | `max_pair_skew_nm` is above 1 m. |
 
 A malformed parameter shape is `invalid_params` without a reason. An unknown
-`group` or `board` is `not_found`, a 257th group on a board is `cap_exceeded`,
-and a stale `expected_revision` is `stale_revision`. An edit whose saved board
-document would exceed the 18 MiB native limit is `invalid_params`; a dry run
-runs the same exact size check and reports the same refusal.
+`group` or `board` is `not_found`, a 257th group is `cap_exceeded`,
+and a stale `expected_revision` is `stale_revision`. A `board` UUID in a
+project without a board is `unavailable`. An edit whose saved board
+document would exceed the 18 MiB native limit is `invalid_params`; without a
+board, the same applies to a create or update whose saved project would exceed
+the native limits. A dry run runs the same exact size check and reports the
+same refusal.
 
 ### Live editor
 
@@ -174,6 +195,8 @@ When the live editor receives create, update or remove (dry runs included)
 from MCP or the Assistant, it prepares the edit on the same background worker
 as copper edits. The exact board size check walks the whole board through the
 Save writer's steps, so it runs on that worker and not in the editor frame.
+Without a board the edit runs at once in the editor frame, size check included;
+a request that has expired or disconnected by then is `cancelled`.
 Command search still runs these commands inline, as it does copper edits.
 
 The job works on the snapshot captured when the request was admitted. If the
@@ -364,5 +387,6 @@ makes a saved board unreadable. See
 ## Next steps
 
 Members measured between chosen pads of a branched net, path members with
-explicitly named series parts, skew limits from pair classes, DRC findings, pair classes
-and an editor panel are separate work.
+explicitly named series parts, skew limits from pair classes, DRC findings and pair
+classes are separate work. The Matching groups window does not yet add path members or
+highlight a member's copper on the canvas.

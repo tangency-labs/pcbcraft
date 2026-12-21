@@ -17,7 +17,10 @@ mod assembly_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 #[cfg(not(target_arch = "wasm32"))]
+mod board_mass;
+#[cfg(not(target_arch = "wasm32"))]
 mod board_statistics;
+mod decoupling_ties;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
@@ -26,6 +29,7 @@ mod board_colors;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
+mod board_dxf;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_code;
@@ -33,17 +37,19 @@ mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
 mod board_outline_dimensions;
-mod board_pair_route;
+pub(crate) mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
+mod board_test_points;
 mod board_track_group;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
 mod board_tracks;
 mod board_update;
 mod board_via_nets;
-mod board_views;
+pub(super) mod board_views;
+mod board_waivers;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
@@ -84,7 +90,9 @@ mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod preview_style;
 mod project_template;
+mod rating_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;
@@ -3546,6 +3554,6 @@ fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() ->
 }
 
 // Compile the native integration predicate here so app tests exercise the shipped patch.
-#[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
+#[path = "../../../vendor/egui-winit/src/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
 mod schematic_pdf_export;

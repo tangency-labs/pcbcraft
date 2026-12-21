@@ -194,6 +194,7 @@ fn reference_terminal(netlist: &Netlist, drives: &[Drive]) -> Result<TerminalRef
     Err("Connect a Ground symbol or label a wire GND or 0 to set the reference node.".into())
 }
 
+
 /// Keep schematic connectivity, then omit flagged devices and unused solver nodes.
 /// Power symbols still supply net names because they are connectivity markers, not devices.
 fn simulation_netlist(project: &Project, excluded: &BTreeSet<String>) -> Result<Netlist, String> {
@@ -485,7 +486,7 @@ mod tests {
     use crate::circuit_flow::{Mode, VoltageSource, Wave};
     use pcbcraft_engine::{
         CONNECT_PINS, PLACE_SYMBOL, Session,
-        library::{SYMBOL_FORMAT_V11, sources::symbol_digest},
+        library::{SWAP_GROUP_FORMAT, SYMBOL_FORMAT_V11, sources::symbol_digest},
     };
     use serde_json::json;
 
@@ -998,6 +999,18 @@ mod tests {
             let (_, source) = Setup::parse_directive(&format!(".dc {reference} 0 1 1"), &sources).unwrap();
             assert_eq!(source.unwrap().id, *id);
         }
+    }
+
+    #[test]
+    fn swap_groups_preserve_authored_simulation_bindings() {
+        let mut custom: serde_json::Value = serde_json::from_str(include_str!("../../../../libraries/simulation/symbols/npn.json")).unwrap();
+        custom["format"] = json!(SWAP_GROUP_FORMAT);
+        custom["swap_groups"] = json!({"pins":[["C","E"]]});
+        custom["simulation"]["parameters"]["BF"] = json!("125");
+        let definition = pcbcraft_engine::library::parse_symbol(&custom.to_string()).unwrap();
+        let authored = simulation_binding(&definition).unwrap();
+        assert_eq!(authored.terminals, ["C", "B", "E"]);
+        assert_eq!(authored.parameters["BF"], "125");
     }
 
     #[test]
