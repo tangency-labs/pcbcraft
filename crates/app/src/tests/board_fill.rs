@@ -247,7 +247,11 @@ fn connectivity_context_menu_targets_filtered_or_locked_track_without_falling_th
     let opening = h.state().session.history_root_revision();
     let view_id = h.state().views.active.id();
     h.state_mut()
-        .run_window_command(&ctx, "view.highlight_net", &json!({"view":view_id.0,"expected_revision":revision,"history_root_revision":opening,"target":net_a_pad}))
+        .run_window_command(
+            &ctx,
+            "view.highlight_net",
+            &json!({"view":view_id.0,"expected_revision":revision,"history_root_revision":opening,"target":net_a_pad}),
+        )
         .unwrap();
     h.run();
 
