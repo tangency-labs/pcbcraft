@@ -899,3 +899,130 @@ fn escape_pads_respects_capacity_in_preview_and_apply() {
     assert!(view(&s).tracks().is_empty());
     assert_eq!(view(&s).vias().len(), MAX_VIAS);
 }
+
+const MM: i64 = 1_000_000;
+
+/// Add a via between two copper layers, by index in stack order, leaving the net to the command.
+fn span_via(s: &mut Session, at: Point, [start, end]: [usize; 2], diameter_nm: i64, drill_nm: i64) {
+    let layers = copper(s);
+    run(s, crate::ADD_VIA, json!({"at":at,"span":{"start":layers[start],"end":layers[end]},"via_diameter_nm":diameter_nm,"via_drill_nm":drill_nm}));
+}
+
+/// Like [`span_via`], on the named net, for a via inside pours of several nets.
+fn span_via_on(s: &mut Session, net: &str, at: Point, [start, end]: [usize; 2], diameter_nm: i64, drill_nm: i64) {
+    let layers = copper(s);
+    let target = net_target(s, net);
+    run(
+        s,
+        crate::ADD_VIA,
+        json!({"at":at,"span":{"start":layers[start],"end":layers[end]},"target":target,"via_diameter_nm":diameter_nm,"via_drill_nm":drill_nm}),
+    );
+}
+
+/// Fan-out works on a board with blind and buried vias. A buried 3V3 via on the inner layers
+/// where the new GND through via would go moves that via aside, and the result has no clearance findings.
+#[test]
+fn fanout_moves_its_via_clear_of_a_buried_via() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
+    let plain = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
+    let spot: Point = serde_json::from_value(plain["fanout"]["fanned"][0]["via"]["at"].clone()).unwrap();
+    span_via(&mut s, Point { x_nm: -6 * MM, y_nm: 6 * MM }, [0, 1], 500_000, 200_000);
+    span_via_on(&mut s, "3V3", spot, [1, 2], 500_000, 200_000);
+    let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right"}));
+    let report = &reply["fanout"];
+    assert_eq!((report["applied"].clone(), report["refused"].clone()), (json!(true), json!([])), "{reply}");
+    let via = view(&s).vias().iter().find(|via| json!(via.id) == report["fanned"][0]["via_id"]).unwrap().clone();
+    assert!(via.span.is_none(), "the fan-out adds a through via");
+    assert_ne!(via.at, spot, "the buried via's inner copper pushes the new via aside");
+    let check = view(&s).check_design(Rules::default());
+    for kind in [Kind::Clearance, Kind::Short] {
+        assert_eq!(check.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?}");
+    }
+}
+
+/// With a hole-to-copper rule, the hole of a blind via from Inner 2 to Bottom under a pad does not
+/// stop the pad's stub on Top, which the hole never reaches.
+#[test]
+fn a_blind_hole_counts_only_on_the_layers_it_passes() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let (target, rules) = (view(&s).target.board, view(&s).effective_rules().values);
+    run(&mut s, crate::board::rules::SET_RULES, json!({"board":target,"rules":rules,"hole_spacing":{"hole_to_copper_nm":300_000}}));
+    let pad = pad_center(&s, &footprints[0], "2");
+    span_via(&mut s, pad, [2, 3], 300_000, 150_000);
+    let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
+    let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
+    assert_eq!(reply["fanout"]["refused"], json!([]), "{reply}");
+    assert_eq!(reply["fanout"]["fanned"].as_array().unwrap().len(), 1, "{reply}");
+}
+
+/// Plane fan-out keeps hole-to-copper spacing from a blind via's hole to the new via's land, where
+/// copper clearance alone would allow the spot.
+#[test]
+fn fanout_keeps_hole_to_copper_spacing_from_a_blind_via() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
+    let fan = |s: &mut Session| {
+        run(s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}))["fanout"]["fanned"][0]["via"].clone()
+    };
+    let plain = fan(&mut s);
+    let spot: Point = serde_json::from_value(plain["at"].clone()).unwrap();
+    let radius = plain["diameter_nm"].as_i64().unwrap() / 2;
+    // A 3V3 blind via from Inner 2 to Bottom beside the spot: 0.4 mm of copper gap, 0.475 mm
+    // from its hole to the new via's land.
+    let beside = Point { x_nm: spot.x_nm, y_nm: spot.y_nm + radius + 150_000 + 400_000 };
+    span_via_on(&mut s, "3V3", beside, [2, 3], 300_000, 150_000);
+    assert_eq!(fan(&mut s)["at"], plain["at"], "copper clearance alone allows the spot");
+    let (target, rules) = (view(&s).target.board, view(&s).effective_rules().values);
+    run(&mut s, crate::board::rules::SET_RULES, json!({"board":target,"rules":rules,"hole_spacing":{"hole_to_copper_nm":600_000}}));
+    let moved: Point = serde_json::from_value(fan(&mut s)["at"].clone()).unwrap();
+    let gap = ((moved.x_nm - beside.x_nm) as f64).hypot((moved.y_nm - beside.y_nm) as f64) - radius as f64 - 75_000.;
+    assert!(gap >= 600_000., "{moved:?} leaves {gap} nm from the blind hole");
+}
+
+/// Signal escape plans on a board with a blind via, where it used to be refused as a whole.
+#[test]
+fn escape_pads_works_on_a_board_with_a_blind_via() {
+    let (mut s, footprints) = decoupling_board();
+    span_via(&mut s, Point { x_nm: -6 * MM, y_nm: 6 * MM }, [0, 1], 500_000, 200_000);
+    let (b, pads) = (board(&s), json!([{"footprint":footprints[0],"pad":"2"}]));
+    let reply = run(&mut s, ESCAPE_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
+    assert_eq!(reply["escape"]["refused"], json!([]), "{reply}");
+    assert_eq!(reply["escape"]["escaped"].as_array().unwrap().len(), 1, "{reply}");
+}
+
+/// Plane fan-out holds a later via's drill to hole-to-copper spacing from the land of a via placed
+/// earlier in the same request. The GND via has a large land and a small drill, the 3V3 via a
+/// small land and a large drill, so only the 3V3 drill comes too close.
+#[test]
+fn a_later_drill_keeps_its_spacing_from_earlier_fan_out_copper() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    for (name, net, diameter, drill) in [("Big land", "GND", 1_200_000, 300_000), ("Big drill", "3V3", 800_000, 500_000)] {
+        run(&mut s, crate::net_classes::CREATE, json!({"name":name,"rules":{"preferred_via_diameter_nm":diameter,"preferred_via_drill_nm":drill}}));
+        let class = s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id;
+        let target = net_target(&s, net);
+        run(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    }
+    let pads = json!([{"footprint":footprints[0],"pad":"2"},{"footprint":footprints[1],"pad":"1"}]);
+    let fan = |s: &mut Session| run(s, FANOUT_PADS, json!({"board":b,"pads":pads,"dry_run":true}))["fanout"].clone();
+    let plain = fan(&mut s);
+    let at = |row: &Value| serde_json::from_value::<Point>(row["via"]["at"].clone()).unwrap();
+    let [first, second] = [0, 1].map(|row| at(&plain["fanned"][row]));
+    let distance = |a: Point, b: Point| ((a.x_nm - b.x_nm) as f64).hypot((a.y_nm - b.y_nm) as f64);
+    // Between the gaps of the two drills to the other land: 0.55 mm and 0.85 mm less than the
+    // distance between the vias.
+    let limit = (distance(first, second) - 700_000.).round() as i64;
+    assert!(limit > 0, "{plain}");
+    let (target, rules) = (view(&s).target.board, view(&s).effective_rules().values);
+    run(&mut s, crate::board::rules::SET_RULES, json!({"board":target,"rules":rules,"hole_spacing":{"hole_to_copper_nm":limit}}));
+    let report = fan(&mut s);
+    assert_eq!(at(&report["fanned"][0]), first, "{report}");
+    match report["fanned"].as_array().unwrap().get(1) {
+        Some(row) => assert!(distance(at(row), first) - 250_000. - 600_000. >= limit as f64 - 1., "{report}"),
+        None => assert_eq!(report["refused"][0]["blocked"]["rule"], "hole_to_copper", "{report}"),
+    }
+}
