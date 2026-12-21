@@ -137,6 +137,47 @@ fn output_that_cannot_be_written_fails_the_run() {
     }
 }
 
+#[test]
+fn missing_pull_is_listed_in_the_erc_summary() {
+    use pcbcraft_engine::library::sources;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    let library = json!({"format":"pcbcraft-library/1","id":"erc-fixture","name":"ERC fixture","license":"MIT OR Apache-2.0"});
+    let symbol = json!({
+        "format":"pcbcraft-symbol/1","id":"collector","revision":1,"name":"Collector",
+        "reference_prefix":"U","default_value":"Collector",
+        "terminals":[{"id":"1","electrical_type":"open_collector"}],
+        "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],
+                 "pins":[{"terminal":"1","at_nm":[0,0]}]}]
+    });
+    let documents = json!({"library.json":library.to_string(),"symbols/collector.json":symbol.to_string()});
+    session.execute(sources::LOAD, &json!({"source":"custom","documents":documents})).unwrap();
+    let definition = session.libraries().latest_symbol("erc-fixture", "collector").unwrap();
+    let digest = sources::symbol_digest(&definition).unwrap();
+    for x_nm in [0, 12_700_000] {
+        let params = json!({
+            "library":"erc-fixture", "definition":"collector", "definition_revision":definition.revision(), "definition_digest":digest,
+            "x_nm":x_nm, "y_nm":0, "expected_revision":session.revision()
+        });
+        session.apply(PLACE_SYMBOL, &params).unwrap();
+    }
+    let symbols = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
+    let wire = json!({
+        "from":{"symbol":symbols[0],"terminal":"1"}, "to":{"symbol":symbols[1],"terminal":"1"}, "expected_revision":session.revision()
+    });
+    session.apply(CONNECT_PINS, &wire).unwrap();
+    save(&session, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc", "--fail-on", "warning"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.starts_with("ERC: 0 errors, 1 warning\n  warning: missing pull · net "), "{summary}");
+    assert!(summary.contains(", 2 open-collector/emitter pins without a pull resistor, sheet "), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+}
+
 /// Unconnected pins are warnings: they fail the check only with `--fail-on warning`. A project
 /// without a board passes on its ERC alone, and `--drc` on it cannot run.
 #[test]
