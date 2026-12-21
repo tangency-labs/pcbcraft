@@ -142,7 +142,7 @@ fn custom_marker_with_literal_comma_and_backslash_references() {
             crate::part_instances::SET_FIELDS,
             json!({"edits":[
                 {"component":r2,"reference":"J1,A"},
-                {"component":target,"reference":"\\J1,A","fields":{CUSTOM:{"name":"BOM Only","value":"Yes"}}}
+                {"component":target,"reference":"\\J1,A","value":"Bracket","fields":{CUSTOM:{"name":"BOM Only","value":"Yes"}}}
             ]}),
         );
         let export = saved(&mut s, "csv", true);
