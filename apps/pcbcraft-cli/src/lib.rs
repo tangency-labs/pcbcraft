@@ -2039,7 +2039,9 @@ mod tests {
     /// original paper settings and exact bytes across saves.
     #[test]
     fn headless_save_after_library_migration_preserves_untouched_sheet_paper() {
-        use pcbcraft_engine::{ASSIGN_FOOTPRINT, MOVE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, Session, library::sources, sheets::CREATE_SHEET};
+        use pcbcraft_engine::{
+            ASSIGN_FOOTPRINT, MOVE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, Session, library::sources, sheets::CREATE_SHEET,
+        };
         let mut base = Session::default();
         base.apply("project.new", &json!({"create_board": true})).unwrap();
         let symbol = base.libraries().symbol("starter", "led", 2).unwrap();
