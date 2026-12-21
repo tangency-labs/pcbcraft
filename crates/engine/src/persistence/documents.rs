@@ -4066,6 +4066,7 @@ pub struct DocumentsEncoder {
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
+    /// Completed output, including buffers transferred into the document map.
     metered_bytes: usize,
     authored_lists: AuthoredListSteps,
 }
@@ -4135,12 +4136,16 @@ impl DocumentsEncoder {
     /// Advance one encoder record and report the bytes serialized in that step so cooperative
     /// callers can meter work by actual encoded size without altering the save format.
     pub(crate) fn step_metered(&mut self) -> Result<(bool, usize), String> {
-        let before_buf = self.bytes.len();
-        let before_metered = self.metered_bytes;
+        let before = self.metered_bytes.saturating_add(self.bytes.len());
         let finished = self.step(1)?.is_some();
-        let buf_delta = self.bytes.len().saturating_sub(before_buf);
-        let doc_delta = self.metered_bytes.saturating_sub(before_metered);
-        Ok((finished, buf_delta.saturating_add(doc_delta)))
+        let after = self.metered_bytes.saturating_add(self.bytes.len());
+        Ok((finished, after.saturating_sub(before)))
+    }
+
+    /// Validate a candidate with full registry checks but no copies of retained payloads.
+    /// The resulting placeholder documents must not be written to disk.
+    pub(crate) fn validate_save(project: Arc<Project>) -> Self {
+        Self { borrow_assets: true, ..Self::new(project) }
     }
 
     pub(crate) fn size_preflight(project: Arc<Project>) -> Self {
@@ -5297,7 +5302,7 @@ impl DocumentsEncoder {
             self.size_limit_exceeded = true;
             return Err("Encoded instance document exceeds its size limit.".into());
         }
-        self.documents.insert(path.unwrap_or_else(|| ENTRY_POINT.into()), std::mem::take(&mut self.bytes));
+        self.store_buffer(path.unwrap_or_else(|| ENTRY_POINT.into()));
         self.start_sheet()?;
         Ok(())
     }
@@ -5441,8 +5446,15 @@ impl DocumentsEncoder {
             self.size_limit_exceeded = true;
             return Err(format!("{path}: encoded document exceeds its size limit"));
         }
-        self.documents.insert(path, std::mem::take(&mut self.bytes));
+        self.store_buffer(path);
         Ok(())
+    }
+
+    /// Keep the byte count continuous when the same step starts another document.
+    fn store_buffer(&mut self, path: String) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+        self.documents.insert(path, bytes);
     }
 }
 
@@ -6916,6 +6928,24 @@ mod tests {
     use crate::{Session, board::update::INITIALIZE_BASELINE};
     use serde_json::json;
 
+    /// Closing the project and starting its first sheet is one metered transition.
+    #[test]
+    fn metered_step_counts_both_sides_of_a_document_transfer() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut encoder = DocumentsEncoder::validate_save(session.snapshot().unwrap());
+        loop {
+            let before = encoder.bytes.len();
+            let (finished, delta) = encoder.step_metered().unwrap();
+            assert!(!finished);
+            if let Some(entry) = encoder.documents.get(super::ENTRY_POINT) {
+                assert!(before > 0 && !encoder.bytes.is_empty());
+                assert_eq!(delta, entry.len() - before + encoder.bytes.len());
+                break;
+            }
+        }
+    }
+
     #[test]
     fn size_preflight_borrows_retained_assets_and_counts_their_actual_sizes() {
         use std::sync::Arc;
@@ -6946,9 +6976,16 @@ mod tests {
         assert_eq!(probe.folder_bytes, saved[&ordinary].len());
         assert_eq!(probe.folder_bytes, save.folder_bytes);
 
-        let mut over = at_assets(DocumentsEncoder::size_preflight(snapshot));
-        over.folder_bytes = super::MAX_DOCUMENTS_BYTES - 2;
-        assert_eq!(over.step(32).unwrap_err(), "project exceeds the document count or total size limit");
+        let mut validation = at_assets(DocumentsEncoder::validate_save(snapshot.clone()));
+        assert!(matches!(validation.registry_check, super::RegistryCheck::Full));
+        assert_eq!(validation.step(32).unwrap().unwrap(), counted);
+        assert_eq!(validation.folder_bytes, save.folder_bytes);
+
+        for encoder in [DocumentsEncoder::size_preflight(snapshot.clone()), DocumentsEncoder::validate_save(snapshot)] {
+            let mut over = at_assets(encoder);
+            over.folder_bytes = super::MAX_DOCUMENTS_BYTES - 2;
+            assert_eq!(over.step(32).unwrap_err(), "project exceeds the document count or total size limit");
+        }
     }
 
     /// The first embedded write counts against the board limit before phase 34 finishes.

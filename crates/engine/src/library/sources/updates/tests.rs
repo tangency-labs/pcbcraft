@@ -393,13 +393,16 @@ fn prepared_adoption_handles_max_selection_in_a_large_project() {
     eprintln!("adoption preview: {component_count} components, {selected} selected, {:?}", timed.elapsed());
     assert_eq!(review["changes"].as_array().unwrap().len(), selected);
     params["preview"] = review["preview"].clone();
-    // Validate cancellation during the new pin-closure pass, not merely before work:
-    // params, sorted IDs, old inventory, plans, components and placements each cost N
-    // checkpoints; entry and the single sheet cost two more. Advance into the last pass.
+    // Require a suspension inside candidate inventory, not an earlier preparation yield.
     let state_at_apply = AdoptionState::capture(&session);
     let cancel = AtomicBool::new(false);
     let mut in_progress = session.prepare_library_adoption(APPLY_ADOPTION, params.clone()).unwrap().into_preparation();
-    assert!(in_progress.step(6 * selected + 2 + 12, &cancel).is_pending());
+    while !in_progress.checking_candidate_pins() {
+        assert!(in_progress.step(1024, &cancel).is_pending());
+    }
+    // Resume past the first checkpoint and require another within the same pass.
+    assert!(in_progress.step(8, &cancel).is_pending());
+    assert!(in_progress.checking_candidate_pins());
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(matches!(in_progress.step(1, &cancel), std::task::Poll::Ready(Err(CommandError::Unavailable(_)))));
     state_at_apply.assert_unchanged(&session);

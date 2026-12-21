@@ -169,17 +169,23 @@ fn same_saved_unit_pin(a: &crate::schematic::PinDefinition, b: &crate::schematic
 pub(crate) struct WorkMeter {
     remaining: Arc<std::sync::atomic::AtomicUsize>,
     unlimited: bool,
+    #[cfg(test)]
+    candidate_inventory: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WorkMeter {
+    /// Synchronous callers do not suspend or need budget refills.
     pub(crate) fn unlimited() -> Self {
-        Self { remaining: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)), unlimited: true }
+        Self { unlimited: true, ..Self::default() }
     }
 
+    /// Refill the shared budget before polling a cooperative operation.
     pub(crate) fn set_budget(&self, budget: usize) {
         self.remaining.store(budget.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Unless unlimited, suspend for one poll on exhaustion, then subtract the charge
+    /// from the caller's refilled budget, saturating at zero for oversized operations.
     pub(crate) async fn charge(&self, units: usize) {
         if self.unlimited {
             return;

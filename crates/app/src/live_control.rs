@@ -3122,8 +3122,10 @@ mod copper_tests {
             assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                app.poll_remote_adoption(&ctx);
+                // Hidden windows must retire both denied and successful requests without painting.
+                app.native_project_tick(&ctx, Duration::ZERO);
                 if let Ok(reply) = reply.try_recv() {
+                    assert!(!app.remote_adoption.busy());
                     break reply;
                 }
                 assert!(Instant::now() < deadline, "timed out waiting for deferred library adoption");
