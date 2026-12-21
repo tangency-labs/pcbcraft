@@ -1033,7 +1033,8 @@ fn tied_plane_persists_in_board_format_101_and_reverts_when_broken() {
     let mut combined = tied_docs.clone();
     let mut record: Value = serde_json::from_slice(&combined[&path]).unwrap();
     // A stale jumper waiver still needs format 100 after the tie is removed.
-    record["waivers"] = json!([{"id":Uuid::from_u128(8),"kind":"jumper_nets","items":["pad-1","pad-2"],"at":{"x_nm":0,"y_nm":0},"reason":"Reviewed"}]);
+    record["waivers"] =
+        json!([{"id":Uuid::from_u128(8),"kind":"jumper_nets","items":["pad-1","pad-2"],"at":{"x_nm":0,"y_nm":0},"reason":"Reviewed"}]);
     combined.insert(path.clone(), serde_json::to_vec(&record).unwrap());
     let jumper = encode_documents(decode_documents(&combined).unwrap()).unwrap();
     assert_eq!(format_of(&jumper), TIED_PLANE_BOARD_FORMAT);
