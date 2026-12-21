@@ -309,9 +309,11 @@ fn dry_run_reports_without_editing() {
     let (mut s, zones, _) = two_zone_fixture();
     let before = s.snapshot().unwrap();
     let revision = s.revision();
+    let can_undo = s.inspect()["can_undo"].clone();
     let preview = stitch(&mut s, zones, json!({"dry_run": true})).unwrap();
     assert_eq!(s.revision(), revision);
-    assert_eq!(s.snapshot().unwrap().board, before.board);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect()["can_undo"], can_undo);
     assert_eq!(preview["stitching"]["dry_run"], true);
     let applied = stitch(&mut s, zones, json!({})).unwrap();
     assert_eq!(preview["stitching"]["placed"], applied["stitching"]["placed"]);
@@ -354,9 +356,90 @@ fn prepared_stitch_dry_run_flag_matches_request() {
         if expected_dry_run {
             let (after_rev, report) = s.commit_copper_edit_with_report(prepared).unwrap();
             assert_eq!(after_rev, revision);
-            assert_eq!(s.snapshot().unwrap().board, before.board);
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
             assert_eq!(report.unwrap()["stitching"]["dry_run"], true);
         }
+    }
+}
+
+/// Pad a board with a routed fixture baseline to within 32..36 bytes of `MAX_DOCUMENT_BYTES`
+/// while keeping the embedded accepted baseline under its separate 16 MiB cap.
+fn pad_stitch_board_near_document_limit(session: &mut Session) {
+    let mut project = session.project().unwrap().clone();
+    crate::board::track::capacity_tests::add_unrouted_board_padding(&mut project, 36);
+    let path = project.board_document_path().unwrap();
+    let bytes = crate::persistence::encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
+    let nets: Vec<_> = baseline.nets.iter_mut().filter(|net| net.terminals.len() >= 2).take(2).collect();
+    let mut nets: [&mut crate::board::update::NetState; 2] = nets.try_into().unwrap();
+    let suffix = "🟦".repeat(185);
+    let mut remaining = crate::persistence::MAX_DOCUMENT_BYTES - bytes - 32;
+    for i in 0.. {
+        let net = &mut nets[i % 2];
+        let name = format!("budget-{i:05}-{suffix}");
+        let framing = if net.names.is_empty() { 2 } else { 3 };
+        if remaining < name.len() + framing {
+            if remaining >= 4 {
+                let len = remaining - framing - 1;
+                net.names.push(format!("z{}{}", "🟦".repeat(len / 4), "x".repeat(len % 4)));
+            }
+            break;
+        }
+        remaining -= name.len() + framing;
+        net.names.push(name);
+    }
+    let saved = crate::persistence::encode_documents(Arc::new(project)).unwrap();
+    let len = saved[&path].len();
+    assert!((32..36).contains(&(crate::persistence::MAX_DOCUMENT_BYTES - len)));
+    session.open_snapshot(crate::persistence::decode_documents(&saved).unwrap());
+}
+
+/// Stitch preview (`dry_run: true`) and Apply (`dry_run: false`) run the same native document
+/// size check at the same revision, refusing placements that exceed the save limit while leaving
+/// the board, revision, and undo state untouched.
+#[test]
+fn dry_run_and_apply_share_document_size_limit() {
+    let mut s = routed_fixture();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    // Enclose both the overlapping zones and the far-away unrouted padding footprints so baseline
+    // DRC stays clean and the document-size guard is what refuses the candidate.
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":outline_layer,"points":rectangle(-750, -650, 50, 50),"closed":true,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let pad = {
+        let line = view(&s).ratsnest().unwrap().lines[0].clone();
+        format!("{}:{}", line.from.footprint, line.from.pad.number.as_str())
+    };
+    let target = view(&s).net_class_target_for_copper(&pad).unwrap().unwrap();
+    let layers = copper_layers(&s);
+    let options = Options::default();
+    s.apply(
+        ADD_ZONE,
+        &json!({"layer":layers[0],"target":target,"points":rectangle(-4, -4, 14, 34),"options":options,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let front = view(&s).zones()[0].id;
+    let net = view(&s).zones()[0].net;
+    s.apply(ADD_ZONE, &json!({"layer":layers[1],"net":net,"points":rectangle(8, -4, 24, 34),"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    let back = view(&s).zones().iter().find(|zone| zone.id != front).unwrap().id;
+    let zones = [front, back];
+
+    pad_stitch_board_near_document_limit(&mut s);
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let can_undo = s.inspect()["can_undo"].clone();
+    let limit_mib = format!("{} MiB", crate::persistence::MAX_DOCUMENT_BYTES >> 20);
+
+    for dry_run in [true, false] {
+        let err = stitch(&mut s, zones, json!({"pitch_nm": 4_000_000, "dry_run": dry_run})).unwrap_err();
+        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains(&limit_mib)), "dry_run={dry_run}: {err:?}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "dry_run={dry_run} mutated board");
+        assert_eq!(s.revision(), revision, "dry_run={dry_run} changed revision");
+        assert_eq!(s.inspect()["can_undo"], can_undo, "dry_run={dry_run} changed undo state");
     }
 }
 
