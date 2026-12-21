@@ -1394,7 +1394,7 @@ pub struct Catalog {
 }
 
 /// One validated library snapshot of a part and all definitions it requires; no project mutation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ResolvedPart {
     pub definition: Arc<PartDefinition>,
     pub symbol: Option<Arc<SymbolDefinition>>,
@@ -1405,6 +1405,16 @@ pub struct ResolvedPart {
     /// Fingerprint of the complete reviewed Git closure when resolved from an accepted part fetch.
     pub(crate) reviewed_digest: Option<String>,
 }
+impl PartialEq for ResolvedPart {
+    fn eq(&self, other: &Self) -> bool {
+        self.definition == other.definition
+            && self.symbol == other.symbol
+            && self.category == other.category
+            && self.footprints == other.footprints
+            && self.models == other.models
+    }
+}
+impl Eq for ResolvedPart {}
 impl ResolvedPart {
     /// Schematic placement and pinned electrical instances require an explicitly declared symbol.
     pub fn schematic_symbol(&self) -> Result<&Arc<SymbolDefinition>, String> {

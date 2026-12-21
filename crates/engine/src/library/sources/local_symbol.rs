@@ -273,6 +273,7 @@ fn derive_part(resolved: &ResolvedPart, symbol: &Arc<SymbolDefinition>, library:
         category: resolved.category.clone(),
         footprints: resolved.footprints.clone(),
         models: resolved.models.clone(),
+        reviewed_digest: None,
     }))
 }
 

@@ -3,7 +3,7 @@ use crate::{
     native_sources::tests::git::{git, revision},
     tests::click,
 };
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::Queryable};
 use pcbcraft_engine::persistence::{decode_documents, encode_documents};
 use pcbcraft_storage::library::git::{Selection, fetch};
 use std::{
@@ -732,6 +732,16 @@ fn fast_forward_refresh(split: bool) {
 
     let resolve_err = session.execute("library.resolve_part", &params).unwrap_err().to_string();
     assert!(resolve_err.contains("fetch the part again"), "{resolve_err}");
+    let inspect_stale = session.libraries().inspect();
+    let parts_problems = inspect_stale
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source"] == "parts")
+        .unwrap()["problems"]
+        .as_array()
+        .unwrap();
+    assert!(parts_problems.iter().any(|p| p.as_str().is_some_and(|s| s.contains("fetch the part again"))), "{inspect_stale}");
     let place_err = session
         .apply(
             "schematic.place_part",
@@ -744,21 +754,49 @@ fn fast_forward_refresh(split: bool) {
     assert_eq!(session.revision(), placed_rev);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), placed_saved);
 
-    // Re-fetch and accept the new commit; existing project pins stay at the old commit while a
-    // fresh project pins the newly reviewed commit.
-    manager.registered[target_idx].path = format!("git-snapshot:{}", serde_json::to_string(&refreshed_pin).unwrap());
-    run_fetch(manager, session, false);
-    manager.accept_part(session).unwrap();
-    let resolved2 = session.execute("library.resolve_part", &params).unwrap();
+    // Render the Parts Catalog while unreviewed: the part must be absent.
+    app.parts.set_repeat(false);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 1000.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.key_press(egui::Key::A);
+    h.run();
+    assert!(h.query_by_label("Generic resistor").is_none(), "Unreviewed refreshed part must not appear in Parts Catalog");
+
+    // Re-fetch and accept the new commit; catalog identity, generation, inspect(), and the open
+    // PartsBrowser must all refresh so placement through the same Parts Catalog succeeds.
+    let before_identity = h.state().session.libraries().cache_identity();
+    let before_generation = h.state().session.libraries().generation();
+    {
+        let app = h.state_mut();
+        app.library_sources.registered[target_idx].path = format!("git-snapshot:{}", serde_json::to_string(&refreshed_pin).unwrap());
+        run_fetch(&mut app.library_sources, &app.session, false);
+        app.library_sources.accept_part(&mut app.session).unwrap();
+    }
+    assert!(!Arc::ptr_eq(&before_identity, &h.state().session.libraries().cache_identity()));
+    assert_ne!(h.state().session.libraries().generation(), before_generation);
+    let inspect_clean = h.state().session.libraries().inspect();
+    for source_id in ["parts", target_id] {
+        let problems = inspect_clean
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["source"] == source_id)
+            .unwrap()["problems"]
+            .as_array()
+            .unwrap();
+        assert!(problems.is_empty(), "{source_id} still has problems: {problems:?}");
+    }
+    let resolved2 = h.state().session.execute("library.resolve_part", &params).unwrap();
     assert_ne!(resolved2["digest"], resolved1["digest"]);
-    session
-        .apply(
-            "schematic.place_part",
-            &json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1,
-                "package": "0603", "definition_digest": resolved2["digest"], "x_nm": 25000000, "y_nm": 0, "expected_revision": session.revision()}),
-        )
-        .unwrap();
-    let existing_saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Generic resistor");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    assert!(h.state().session.revision() > placed_rev);
+    assert_eq!(h.state().session.snapshot().unwrap().components().count(), 2);
+
+    let existing_saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let existing_local: serde_json::Value = serde_json::from_slice(&existing_saved["library/project-items.json"]).unwrap();
     for pin in existing_local["git_pins"].as_array().unwrap() {
         let expected = if pin["key"]["kind"] == "symbol"
@@ -773,8 +811,8 @@ fn fast_forward_refresh(split: bool) {
 
     let mut fresh = Session::default();
     fresh.apply("project.new", &json!({"create_board": true})).unwrap();
-    run_fetch(manager, &fresh, false);
-    manager.accept_part(&mut fresh).unwrap();
+    run_fetch(&mut h.state_mut().library_sources, &fresh, false);
+    h.state_mut().library_sources.accept_part(&mut fresh).unwrap();
     let fresh_resolved = fresh.execute("library.resolve_part", &params).unwrap();
     fresh
         .apply(
@@ -790,4 +828,194 @@ fn fast_forward_refresh(split: bool) {
             if split { if pin["key"]["kind"] == "symbol" { new_commit.as_str() } else { parts_commit.as_str() } } else { new_commit.as_str() };
         assert_eq!(pin["repository"]["commit"].as_str(), Some(expected));
     }
+}
+
+#[test]
+fn accepting_already_loaded_providers_refreshes_open_parts_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let mut app = PcbApp::default();
+    app.parts.set_repeat(false);
+    app.run("project.new", &json!({"create_board": true}));
+    app.library_sources.git.test_cache = Some(cache.clone());
+    app.library_sources.git.lease = Some(git::CacheLease::open(cache.clone()).unwrap());
+
+    let create_and_load = |app: &mut PcbApp, id: &str, symbol: bool, part: bool| -> String {
+        let repo = root.join(id);
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "--template="], "");
+        let write = |file: &str, text: &str| {
+            let path = repo.join("native").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("library.json", include_str!("../../../../../examples/native-parts/library.json"));
+        if symbol {
+            write("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json"));
+        }
+        if part {
+            write("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json"));
+            let footprint = include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json");
+            write("footprints/resistor-0603.json", footprint);
+            write("footprints/alternate.json", &footprint.replace("resistor-0603", "alternate"));
+            let mut record: serde_json::Value =
+                serde_json::from_str(include_str!("../../../../../examples/native-parts/parts/resistor.json")).unwrap();
+            let mut second = record["packages"]["0603"].clone();
+            second["name"] = json!("Alternate");
+            second["footprint"]["id"] = json!("alternate");
+            record["packages"]["alternate"] = second;
+            write("parts/resistor.json", &record.to_string());
+        }
+        let commit = revision(&repo, None);
+        let selection = Selection { origin: repo.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+        let (source, snapshot) = fetch(&cache, selection, None, &AtomicBool::new(false), |_| {}).unwrap();
+        app.session.install_library_source(id, Arc::new(source)).unwrap();
+        app.library_sources.registered.push(Registration {
+            source: id.into(),
+            path: format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap()),
+            name: id.into(),
+            writable: false,
+        });
+        app.library_sources.fetch.chosen.insert(id.into());
+        commit
+    };
+
+    let symbols_commit = create_and_load(&mut app, "symbols", true, false);
+    let parts_commit = create_and_load(&mut app, "parts", false, true);
+
+    // Open the Parts Catalog while both providers are already loaded (reviewed_digest = None).
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 1000.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.key_press(egui::Key::A);
+    h.run();
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Generic resistor");
+
+    // Fetch and accept with both providers already loaded in the catalog.
+    let before_identity = h.state().session.libraries().cache_identity();
+    let before_generation = h.state().session.libraries().generation();
+    {
+        let app = h.state_mut();
+        run_fetch(&mut app.library_sources, &app.session, false);
+        app.library_sources.accept_part(&mut app.session).unwrap();
+    }
+    assert!(!Arc::ptr_eq(&before_identity, &h.state().session.libraries().cache_identity()));
+    assert_ne!(h.state().session.libraries().generation(), before_generation);
+
+    // Place through the same open PartsBrowser; it must use the updated reviewed digest.
+    h.run();
+    click(&mut h, "Generic resistor");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    assert_eq!(h.state().session.snapshot().unwrap().components().count(), 1);
+    let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let local: serde_json::Value = serde_json::from_slice(&saved["library/project-items.json"]).unwrap();
+    for pin in local["git_pins"].as_array().unwrap() {
+        let expected = if pin["key"]["kind"] == "symbol" { symbols_commit.as_str() } else { parts_commit.as_str() };
+        assert_eq!(pin["repository"]["commit"].as_str(), Some(expected));
+    }
+}
+
+#[test]
+fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let repo = root.join("parts");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--quiet", "--template="], "");
+    let write = |file: &str, text: &str| {
+        let path = repo.join("native").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("library.json", include_str!("../../../../../examples/native-parts/library.json"));
+    write("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json"));
+    write("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json"));
+    write("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json"));
+    let base_part = include_str!("../../../../../examples/native-parts/parts/resistor.json");
+    write("parts/resistor.json", base_part);
+    let mut alt_part: serde_json::Value = serde_json::from_str(base_part).unwrap();
+    alt_part["id"] = json!("resistor-alt");
+    alt_part["name"] = json!("Alternate resistor");
+    write("parts/resistor-alt.json", &alt_part.to_string());
+    let _commit = revision(&repo, None);
+    let selection = Selection { origin: repo.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let (_, snapshot) = fetch(&cache, selection, None, &AtomicBool::new(false), |_| {}).unwrap();
+
+    let mut manager = Sources::default();
+    manager.git.test_cache = Some(cache.clone());
+    manager.git.lease = Some(git::CacheLease::open(cache).unwrap());
+    manager.registered.push(Registration {
+        source: "parts".into(),
+        path: format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap()),
+        name: "parts".into(),
+        writable: false,
+    });
+    manager.fetch.chosen.insert("parts".into());
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    run_fetch(&mut manager, &session, false);
+    manager.fetch.part = 0;
+    manager.accept_part(&mut session).unwrap();
+    run_fetch(&mut manager, &session, false);
+    manager.fetch.part = 1;
+    manager.accept_part(&mut session).unwrap();
+
+    let base_resolved = session
+        .execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1}))
+        .unwrap();
+    session
+        .apply(
+            "schematic.place_part",
+            &json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1,
+                "package": "0603", "definition_digest": base_resolved["digest"], "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let component = session.snapshot().unwrap().components().next().unwrap().id();
+    session
+        .apply("pcb.place_assigned_footprint", &json!({"component": component, "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}))
+        .unwrap();
+    session
+        .apply("project.create_variant", &json!({"variant": "lite", "name": "Lite", "expected_revision": session.revision()}))
+        .unwrap();
+
+    let alt_resolved = session
+        .execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1}))
+        .unwrap();
+    let sub_params = json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1, "definition_digest": alt_resolved["digest"]});
+    let before_sub_rev = session.revision();
+    session
+        .apply(
+            "project.set_variant_substitution",
+            &json!({"variant": "lite", "component": component, "substitute": sub_params, "expected_revision": before_sub_rev}),
+        )
+        .unwrap();
+    assert_eq!(session.revision(), before_sub_rev + 1);
+
+    // Save, reopen, and load the same reviewed Git catalog; setting the identical substitute again
+    // must be a no-op (no new revision or undo step) even though reviewed_digest is not persisted.
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_project_documents(decode_documents(&saved).unwrap()).unwrap();
+    run_fetch(&mut manager, &reopened, false);
+    manager.fetch.part = 1;
+    manager.accept_part(&mut reopened).unwrap();
+    let reopened_alt = reopened
+        .execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1}))
+        .unwrap();
+    let reopened_sub =
+        json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1, "definition_digest": reopened_alt["digest"]});
+    let rev_before = reopened.revision();
+    let saved_before = encode_documents(reopened.snapshot().unwrap()).unwrap();
+    reopened
+        .apply(
+            "project.set_variant_substitution",
+            &json!({"variant": "lite", "component": component, "substitute": reopened_sub, "expected_revision": rev_before}),
+        )
+        .unwrap();
+    assert_eq!(reopened.revision(), rev_before);
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved_before);
 }

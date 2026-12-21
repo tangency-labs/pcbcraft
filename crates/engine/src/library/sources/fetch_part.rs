@@ -46,6 +46,9 @@ impl Session {
         let catalog = Arc::make_mut(&mut preview.candidate);
         catalog.fetched_parts.insert(part.clone(), closure);
         catalog.resolved_parts.insert(part.clone(), OnceLock::new());
+        catalog.inspection = OnceLock::new();
+        catalog.cache_identity = Arc::new(());
+        catalog.generation = catalog.generation.wrapping_add(1);
         self.libraries = preview.candidate;
         Ok(())
     }
