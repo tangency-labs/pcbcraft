@@ -847,6 +847,16 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
 /// One authored zone with its outline material, or the kernel's refusal of that outline.
 type ZoneOutline<'a> = (&'a Zone, Result<Regions, String>);
 
+/// The owned part of a [`BoardCopper`]: the board geometry, the zone fill, each net
+/// membership's items and the zone outlines built so far, in [`crate::board::view::BoardView::zones`]
+/// order. It borrows nothing, so a resumable check can keep it between steps.
+pub(crate) struct PreparedCopper {
+    geometry: BoardGeometry,
+    fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+    by_membership: BTreeMap<usize, Vec<usize>>,
+    outlines: Option<Vec<Result<Regions, String>>>,
+}
+
 /// Board-wide inputs of [`topology`], prepared once and shared by every net a request
 /// examines: the board geometry with its routed items, the zone fill, the authored copper by
 /// identity and each net membership's items. Building a net's topology from them costs that
@@ -887,7 +897,29 @@ impl<'a> BoardCopper<'a> {
                 by_membership.entry(net).or_default().push(index);
             }
         }
-        Ok(Self {
+        Ok(Self::attach(view, PreparedCopper { geometry, fill, by_membership, outlines: None }))
+    }
+
+    /// Keep the owned part of this preparation, without its borrows of the board, so a
+    /// resumable caller can hold it between steps and [`Self::attach`] it again. Zone outlines
+    /// already built are kept with it.
+    pub(crate) fn detach(self) -> PreparedCopper {
+        PreparedCopper {
+            geometry: self.geometry,
+            fill: self.fill,
+            by_membership: self.by_membership,
+            outlines: self.outlines.into_inner().map(|outlines| outlines.into_iter().map(|(_, outline)| outline).collect()),
+        }
+    }
+
+    /// Rebuild the preparation from its owned part on `view`, which must show the same board
+    /// snapshot it was prepared from. Only the indexes of authored copper by identity are built
+    /// again, in time linear in the board's tracks, arcs and vias times a logarithm; the board
+    /// geometry and kept zone outlines are reused.
+    pub(crate) fn attach(view: BoardView<'a>, prepared: PreparedCopper) -> Self {
+        let PreparedCopper { geometry, fill, by_membership, outlines: material } = prepared;
+        let outlines = material.map_or_else(OnceCell::new, |material| OnceCell::from(view.zones().iter().zip(material).collect::<Vec<_>>()));
+        Self {
             view,
             fill,
             tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
@@ -895,8 +927,8 @@ impl<'a> BoardCopper<'a> {
             vias: view.vias().iter().map(|via| (via.id, via)).collect(),
             geometry,
             by_membership,
-            outlines: OnceCell::new(),
-        })
+            outlines,
+        }
     }
 
     /// Every authored zone with its outline material, built on the first call. A refused

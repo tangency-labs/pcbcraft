@@ -1816,3 +1816,77 @@ fn design_check_measures_against_its_captured_fill() {
     let editor = json!(job.take_report().unwrap());
     assert_eq!(matching_findings(&editor), matching_findings(&filled), "the running check keeps its captured fill");
 }
+
+/// The editor's resumable check prepares the matching group copper in one step and then
+/// measures a bounded batch of members per step, so one poll does not measure every member.
+/// With the smallest budget each of the board's four distinct members takes its own step, and
+/// the report is the same as `pcb.check_design`'s, with each kind of matching group finding.
+#[test]
+fn design_check_job_measures_matching_groups_across_steps() {
+    let session = report_board();
+    let expected = session.check_design(&json!({})).unwrap();
+    let kinds: Vec<Value> = matching_findings(&expected).iter().map(|finding| finding["kind"].clone()).collect();
+    assert_eq!(kinds, ["matching_group_length", "matching_group_pair_skew", "matching_group_unchecked"], "{expected:#}");
+
+    let mut job = session.design_check_job(&json!({})).unwrap();
+    while job.phase() < 14 {
+        assert!(!job.step(1));
+    }
+    let mut steps = 0;
+    while !job.step(1) {
+        steps += 1;
+        assert_eq!(job.phase(), 14, "the matching group phase yields without finishing");
+        assert!(steps < 100, "the phase ends");
+    }
+    assert!(steps >= 4, "one step prepares the copper and each member but the last yields: {steps}");
+    assert_eq!(json!(job.take_report().unwrap()), expected);
+}
+
+/// An unmeasured matching group member leaves only the matching group checks incomplete. A
+/// waiver of another kind whose finding is gone stays `resolved` while the group lists an
+/// unchecked member, in `pcb.check_design` and the editor's resumable check, also on a page
+/// that ends before the unchecked finding.
+#[test]
+fn unchecked_matching_group_does_not_reopen_other_waivers() {
+    let (mut session, nets) = two_nets();
+    crate::board::drc::tests::outline_square(&mut session, -10, -10, 50);
+    route(&mut session, &nets[0], 3_000_000);
+    let at = Point { x_nm: 5_000_000, y_nm: 20_000_000 };
+    session.apply(crate::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":450_000,"expected_revision":session.revision()})).unwrap();
+    let via = view(&session).vias().iter().find(|via| via.at == at).unwrap().id.to_string();
+    let check = |session: &Session, params: Value| {
+        let report = session.check_design(&params).unwrap();
+        let mut job = session.design_check_job(&params).unwrap();
+        while !job.step(64) {}
+        assert_eq!(json!(job.take_report().unwrap()), report, "the editor's check agrees");
+        report
+    };
+    let first = check(&session, json!({}));
+    let ring = first["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["kind"] == "annular_ring" && finding["items"] == json!([via]))
+        .unwrap_or_else(|| panic!("the via's ring is below the rule: {first:#}"))
+        .clone();
+    let board = view(&session).target.board;
+    session
+        .apply(
+            crate::board::drc::waivers::WAIVE_FINDING,
+            &json!({"board":board,"finding":ring,"reason":"Reviewed","expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(crate::SET_VIA_SIZE, &json!({"vias":[via],"via_diameter_nm":1_000_000,"via_drill_nm":450_000,"expected_revision":session.revision()}))
+        .unwrap();
+    let status = |report: &Value| report["stale_waivers"][0]["status"].clone();
+    let resolved = check(&session, json!({}));
+    assert_eq!(status(&resolved), "resolved", "every check ran: {resolved:#}");
+
+    create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), json!({"kind":"relative_to_reference","length_nm":1_000_000}));
+    for params in [json!({}), json!({"limit":1})] {
+        let report = check(&session, params);
+        assert_eq!(report["counts"]["matching_group_unchecked"], 1, "{report:#}");
+        assert_eq!(status(&report), "resolved", "{report:#}");
+    }
+}

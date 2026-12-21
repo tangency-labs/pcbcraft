@@ -1,21 +1,95 @@
 //! Design check findings for matching groups.
 //!
 //! The findings are read from the same evaluation `pcb.matching_group_report` returns
-//! ([`super::report::evaluate_groups`]), so a member the report fails is a finding and a member
-//! the report cannot judge is listed as unchecked, never passed. Lengths are compared exactly as
-//! the report compares them: routed track and arc length, without via barrels.
+//! ([`super::report::evaluate`] over members measured by [`super::report::measure_member_with`]),
+//! so a member the report fails is a finding and a member the report cannot judge is listed as
+//! unchecked, never passed. Lengths are compared exactly as the report compares them: routed
+//! track and arc length, without via barrels. [`GroupCheck`] measures the members a bounded
+//! batch at a time, so the editor's resumable check yields between batches.
 
 use super::{MatchingGroup, Member, Tolerance, report};
 use crate::{
+    CommandError,
     board::{
         drc::{Kind, Measure, Origin, Violation},
+        power::voltage_drop::graph::{BoardCopper, PreparedCopper},
         route_length::MemberLength,
-        view::BoardView,
+        view::{BoardView, NetCounterparts},
     },
     schematic::Point,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Work units of a check step that measuring one member costs: a step with budget `b` measures
+/// at most `max(1, b / MEMBER_COST)` members.
+const MEMBER_COST: usize = 64;
+
+/// A resumable measurement of every matching group member on one board, against the zone fill
+/// the design check captured. It borrows nothing, so a check job keeps it between steps:
+/// the first [`GroupCheck::step`] prepares the board copper, and each later step measures a
+/// bounded batch of the distinct members. [`GroupCheck::finish`] then evaluates the groups as
+/// `pcb.matching_group_report` does. The lengths do not depend on how the work was split.
+pub(crate) struct GroupCheck {
+    /// Every distinct member of every group, in board order of first use.
+    members: Vec<Member>,
+    /// How many of `members` are measured.
+    done: usize,
+    lengths: BTreeMap<Member, MemberLength>,
+    fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+    /// The prepared copper, or why it could not be prepared, and the net correspondence;
+    /// `None` until the first step.
+    inputs: Option<(Result<PreparedCopper, CommandError>, NetCounterparts)>,
+}
+
+impl GroupCheck {
+    /// The units of work for progress: one per distinct member plus one for preparing the copper.
+    pub(crate) fn len(&self) -> usize {
+        self.members.len() + 1
+    }
+
+    /// The units of [`Self::len`] already done.
+    pub(crate) fn done(&self) -> usize {
+        self.done + usize::from(self.inputs.is_some())
+    }
+
+    /// Advance the measurement on `view`, the board snapshot this check was created from.
+    /// Without members it is done at once and prepares nothing. Otherwise the first call
+    /// prepares the board copper once, an indivisible unit, and yields; each later call
+    /// measures at most `max(1, budget / MEMBER_COST)` members. Returns whether every member
+    /// is measured. Copper that could not be prepared leaves every member unavailable with
+    /// that reason, as in the report.
+    pub(crate) fn step(&mut self, view: BoardView<'_>, budget: usize) -> bool {
+        if self.done >= self.members.len() {
+            return true;
+        }
+        let Some((prepared, counterparts)) = self.inputs.take() else {
+            let (copper, counterparts) = report::prepare_inputs(view, &report::ZoneFill::Captured(self.fill.clone()));
+            self.inputs = Some((copper.map(BoardCopper::detach), counterparts));
+            return false;
+        };
+        let project = view.project();
+        let copper = prepared.map(|prepared| BoardCopper::attach(view, prepared));
+        let end = self.done.saturating_add((budget / MEMBER_COST).max(1)).min(self.members.len());
+        for &member in &self.members[self.done..end] {
+            let length = report::measure_member_with(project, view, copper.as_ref(), &counterparts, member);
+            self.lengths.insert(member, length);
+        }
+        self.done = end;
+        self.inputs = Some((copper.map(BoardCopper::detach), counterparts));
+        self.done >= self.members.len()
+    }
+
+    /// Evaluate every group on `view` from the measured lengths, ready to give its findings.
+    /// Call it once [`Self::step`] has returned true; a member not measured yet is reported
+    /// as unmeasured, never passed.
+    pub(crate) fn finish(self, view: BoardView<'_>) -> Evaluation<'_> {
+        let project = view.project();
+        let groups: Vec<&MatchingGroup> = project.board.matching_groups.iter().collect();
+        let rows = groups.iter().map(|group| report::evaluate(group, &self.lengths, &project.net_registry)).collect();
+        Evaluation { view, groups, rows, lengths: self.lengths }
+    }
+}
 
 /// Every matching group of one board evaluated once, ready to give its design check findings
 /// one at a time with [`Evaluation::for_each_finding`]. Holding the evaluation rather than a
@@ -28,19 +102,30 @@ pub(crate) struct Evaluation<'a> {
     lengths: BTreeMap<Member, MemberLength>,
 }
 
-impl<'a> BoardView<'a> {
-    /// Evaluate every matching group on this board as `pcb.matching_group_report` does, but
-    /// against the zone `fill` the caller captured (`None`: no completed fill, so zones take
-    /// part by their authored outlines). A board without groups returns `None` and prepares no
-    /// copper; otherwise the copper is prepared once for all groups.
-    pub(crate) fn matching_group_evaluation(self, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Option<Evaluation<'a>> {
-        let project = self.project();
-        let groups: Vec<&MatchingGroup> = project.board.matching_groups.iter().collect();
+impl BoardView<'_> {
+    /// Start measuring every matching group on this board against the zone `fill` the caller
+    /// captured (`None`: no completed fill, so zones take part by their authored outlines). A
+    /// board without groups returns `None` and prepares no copper.
+    pub(crate) fn matching_group_check(self, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Option<GroupCheck> {
+        let groups = &self.project().board.matching_groups;
         if groups.is_empty() {
             return None;
         }
-        let (rows, lengths) = report::evaluate_groups(project, self, &report::ZoneFill::Captured(fill), &groups);
-        Some(Evaluation { view: self, groups, rows, lengths })
+        let mut seen = BTreeSet::new();
+        let members = groups.iter().flat_map(|group| group.members.iter().copied()).filter(|member| seen.insert(*member)).collect();
+        Some(GroupCheck { members, done: 0, lengths: BTreeMap::new(), fill, inputs: None })
+    }
+}
+
+impl<'a> BoardView<'a> {
+    /// Evaluate every matching group on this board as `pcb.matching_group_report` does, but
+    /// against the zone `fill` the caller captured, in one call: [`Self::matching_group_check`]
+    /// stepped without a limit. A board without groups returns `None` and prepares no copper;
+    /// otherwise the copper is prepared once for all groups.
+    pub(crate) fn matching_group_evaluation(self, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Option<Evaluation<'a>> {
+        let mut check = self.matching_group_check(fill)?;
+        while !check.step(self, usize::MAX) {}
+        Some(check.finish(self))
     }
 }
 
@@ -118,7 +203,7 @@ fn finding(kind: Kind, message: String, (at, items): (Point, Vec<String>), measu
     Violation { origin: Origin::Standard, kind, message, at, items, clearance: None, nets: Vec::new(), measure }
 }
 
-/// The findings of one group from its report `row`, as [`report::evaluate_groups`] returns it,
+/// The findings of one group from its report `row`, as [`report::evaluate`] returns it,
 /// and the measured `lengths`. `locate` finds a pad's centre by its `footprint-N:pad` name.
 ///
 /// - A group whose pair nets overlap its net members, or whose target is unknown (no measured

@@ -388,7 +388,8 @@ member the report cannot judge is never passed:
   and reasons (an unrouted net, a net without exactly two pads, an ambiguous
   route, a removed pair), or a group without a settled target: an unmeasured
   reference, no measured member, or a pair net also listed as a member. The
-  design check counts as incomplete while one is listed.
+  matching group checks count as incomplete while one is listed; a waiver of
+  another kind whose finding is gone is still reported as `resolved`.
 
 A measured member whose verdict waits for an unmeasured member, under an
 `absolute` tolerance, gives no finding of its own; the unmeasured member's

@@ -576,8 +576,8 @@ impl Findings {
         let next = listed.last().filter(|_| more).map(|(key, violation)| {
             if Cursor::is_compact_kind(key.0) { Cursor((key.0, key.1, key.2, Cursor::compact_tag(violation), key.4)) } else { Cursor(key.clone()) }
         });
-        let complete = !self.counts.keys().any(|kind| kind.is_incomplete());
-        let (mut waived, stale_waivers) = self.waivers.finish(view, complete);
+        let incomplete: Vec<Kind> = self.counts.keys().copied().filter(|kind| kind.is_incomplete()).collect();
+        let (mut waived, stale_waivers) = self.waivers.finish(view, &incomplete);
         let mut violations: Vec<_> = listed.into_iter().map(|(_, violation)| violation).collect();
         for finding in violations.iter_mut().chain(waived.iter_mut().map(|entry| &mut entry.finding)) {
             finding.identify(effective.values);
@@ -1060,12 +1060,19 @@ impl BoardView<'_> {
 
     /// Stream the board's matching group findings into `found`, measured against the checker's
     /// zone `fill` (`None`: no completed fill, so zones take part by their authored outlines).
+    /// See [`Self::push_matching_group_findings`].
+    fn check_matching_groups(self, fill: Option<std::sync::Arc<super::fill::Fill>>, found: &mut Findings) {
+        if let Some(evaluation) = self.matching_group_evaluation(fill) {
+            Self::push_matching_group_findings(&evaluation, found);
+        }
+    }
+
+    /// Stream the findings of an `evaluation` of this board's matching groups into `found`.
     /// A page continuing after a matching group finding names it by a compact cursor; before
     /// any finding is pushed, the full item tie-breaker is restored from the finding whose
     /// kind, position and digest match, which also clears the page's stale mark. When no
     /// finding matches, the findings changed and the page stays stale.
-    fn check_matching_groups(self, fill: Option<std::sync::Arc<super::fill::Fill>>, found: &mut Findings) {
-        let Some(evaluation) = self.matching_group_evaluation(fill) else { return };
+    fn push_matching_group_findings(evaluation: &super::matching_groups::findings::Evaluation<'_>, found: &mut Findings) {
         let matching = |kind: Kind| matches!(kind, Kind::MatchingGroupLength | Kind::MatchingGroupPairSkew | Kind::MatchingGroupUnchecked);
         if found.stale_compact && found.page.after.as_ref().is_some_and(|after| matching(after.0.0)) {
             evaluation.for_each_finding(&mut |violation: Violation| {

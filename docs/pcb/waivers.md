@@ -27,7 +27,7 @@ leaves only the stale waiver, with the status `resolved` or `object_missing`:
 | `nets_changed` | The jumper's reported nets, terminals or pad assignments changed, or the old waiver lacks this information. |
 | `object_missing` | An object it names is no longer on the board. |
 | `resolved` | The board no longer has the finding. |
-| `not_checked` | Part of the check could not be done, so the finding may be missing for that reason. |
+| `not_checked` | Part of the check could not be done, so the finding may be missing for that reason. An unmeasured matching group member leaves only matching group checks open, so it does not change other waivers from `resolved`. |
 
 Differences up to 0.0001 mm are rounding. A result closer to the limit stays waived. Waiving a
 finding that has a stale waiver for the same objects replaces that waiver and offers its reason
