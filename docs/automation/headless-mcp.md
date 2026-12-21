@@ -587,8 +587,10 @@ the spans with the ones the fabricator offers; without a profile any two layers 
 
 Until they support these vias, the following are refused on a board that has one, with the via
 named: fabrication files, the fabrication drawing, Specctra export, DXF export of holes,
-copying the via or a block's layout, and guided, pair, group, fan-out and escape routing and length
-tuning. The 2D board view draws such a via
+copying the via or a block's layout, and guided, pair and group routing and length tuning. Fan-out
+and signal escape work on such a board: they add through vias, keep clearance to a blind or
+buried via's copper on its own layers, and measure hole-to-copper spacing to its hole only on the
+layers the hole passes. The 2D board view draws such a via
 like any other. The 3D view shows its copper on the layers it reaches, and its hole with a
 copper-coloured wall from its first to its last layer. The exported board model drills the same hole
 in the substrate but has no separate plating body. A blind hole opens one face, a buried one is

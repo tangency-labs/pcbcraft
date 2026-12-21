@@ -48,7 +48,7 @@ impl Planner<'_> {
 
     /// The overlay sorts hits by ID. Use insertion order in its separate Added namespace
     /// so even competing blockers are reported consistently across preview and apply.
-    fn add_escape_obstacle(&mut self, index: usize, kind: &str, contour: Contour, layers: Vec<Uuid>) -> Result<(), CommandError> {
+    pub(super) fn add_escape_obstacle(&mut self, index: usize, kind: &str, contour: Contour, layers: Vec<Uuid>) -> Result<(), CommandError> {
         let id = Uuid::from_u128(self.escape_obstacles.len() as u128 + 1);
         self.overlay.add(id, contour, layers, Some(index))?;
         self.escape_obstacles.insert(id, format!("{kind} for {}", self.query.objects()[index].name));
