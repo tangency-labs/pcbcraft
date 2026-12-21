@@ -275,6 +275,13 @@ drill or slot overrides, decoupling, voltage rating rules, ERC waivers, custom p
 columns and the matching groups of a project without a board. Clearing the last limit
 restores the formats required by the remaining data.
 
+An older build reports a `/86` project as saved by a newer version. This also applies to the
+[unsaved-work recovery store](native-project-storage.md#unsaved-work-recovery-store). With desktop
+**Recovery snapshots** on, an edit that sets a via limit can record a `/86` snapshot or edit
+before the first Save, and an older build refuses to replay that entry. The refusal leaves the
+entry intact. Recover it with a build that reads `/86`, or copy the recovery files to a separate
+location first: **Keep for later** does not prevent automatic cleanup.
+
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores
 the earlier snapshot. Untouched projects without classes retain their existing
