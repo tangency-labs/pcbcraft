@@ -1,5 +1,6 @@
 //! The board surfaces shared by raster and ray-traced rendering.
 
+use super::inspection::{Inspection, Tag};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -54,10 +55,11 @@ impl Material {
 }
 
 /// Every renderable layer retains a palette slot across changes to swatches or visibility.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Colors(pub(super) BTreeMap<Uuid, [u8; 4]>);
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Colors(pub(super) BTreeMap<Uuid, [u8; 4]>, pub(super) Inspection);
 
 impl Colors {
+    /// Build the preview palette from the layer catalog and optional layout copper swatches.
     pub(super) fn from_layout(layers: &[Layer], swatches: &[(Uuid, &str, egui::Color32)], use_layout_copper: bool) -> Self {
         Self(
             layers
@@ -72,10 +74,10 @@ impl Colors {
                     (id, rgba)
                 })
                 .collect(),
+            Inspection::default(),
         )
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn rgba(&self, material: Material, layer: Option<Uuid>) -> [u8; 4] {
         layer
             .and_then(|layer| self.0.get(&layer).copied())
@@ -111,6 +113,7 @@ impl Detail {
 
 /// Visit the full board or selected copper layers in millimeters relative to the board center.
 /// Downstream renderers see the same clipping, outward normals and board camera frame.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn visit(
     mesh: &BoardMesh,
     board: BoardView<'_>,
@@ -124,6 +127,7 @@ pub(super) fn visit(
 
 /// Visit board surfaces at a caller's display tolerance. The substrate mesh must have been
 /// generated with the same chord tolerance so that plated walls are identified correctly.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn visit_with_detail(
     mesh: &BoardMesh,
     board: BoardView<'_>,
@@ -133,6 +137,21 @@ pub(super) fn visit_with_detail(
     selection: Selection<'_>,
     mut emit: impl FnMut(Material, Option<Uuid>, [Vec3; 3], [Vec3; 3]),
 ) -> Result<Bounds, String> {
+    visit_tagged(mesh, board, thickness_nm, copper_offset_mm, detail, selection, |material, layer, points, normals, _| {
+        emit(material, layer, points, normals)
+    })
+}
+
+/// Visit visible geometry with layer and object identity so cached faces can be recolored.
+pub(super) fn visit_tagged(
+    mesh: &BoardMesh,
+    board: BoardView<'_>,
+    thickness_nm: i64,
+    copper_offset_mm: f64,
+    detail: Detail,
+    selection: Selection<'_>,
+    mut emit: impl FnMut(Material, Option<Uuid>, [Vec3; 3], [Vec3; 3], Tag),
+) -> Result<Bounds, String> {
     let Selection { layers: visible_layers, visibility, fill, artwork_only } = selection;
     let positions: Vec<_> = mesh.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * 1e-6).collect();
     let mut bounds = Bounds::EMPTY;
@@ -140,7 +159,7 @@ pub(super) fn visit_with_detail(
         bounds.add(p);
     }
     let center = bounds.center();
-    let mut append = |material, layer, points: [Vec3; 3], drill: Option<[i64; 2]>| {
+    let mut append = |material, layer, points: [Vec3; 3], drill: Option<[i64; 2]>, tag| {
         let [a, b, c] = points.map(|p| p - center);
         if let Some(normal) = (b - a).cross(c - a).normalized() {
             let normals = if let Some([x, y]) = drill {
@@ -149,7 +168,7 @@ pub(super) fn visit_with_detail(
             } else {
                 [normal; 3]
             };
-            emit(material, layer, [a, b, c], normals);
+            emit(material, layer, [a, b, c], normals, tag);
         }
     };
     if mesh.triangles.is_empty() {
@@ -182,23 +201,23 @@ pub(super) fn visit_with_detail(
                 } else {
                     Material::Substrate
                 };
-                append(material, None, points, drill);
+                append(material, None, points, drill, drill.map_or(Tag::Substrate, Tag::Plating));
             }
         }
     }
     if !artwork_only && (visibility.tracks || visibility.smd || visibility.through_hole || visibility.vias) {
-        super::copper::visit(board, thickness_nm, copper_offset_mm, detail.chord_nm, visible_layers, visibility, |layer, points| {
-            append(Material::Copper, layer, points, None)
+        super::copper::visit(board, thickness_nm, copper_offset_mm, detail.chord_nm, visible_layers, visibility, |layer, points, tag| {
+            append(Material::Copper, layer, points, None, tag)
         })
         .map_err(|err| err.to_string())?;
     }
     if !artwork_only && let Some(fill) = fill {
-        super::pours::visit(board, fill, thickness_nm, copper_offset_mm, visible_layers, |layer, points| {
-            append(Material::Copper, Some(layer), points, None)
+        super::pours::visit(board, fill, thickness_nm, copper_offset_mm, visible_layers, |layer, net, points| {
+            append(Material::Copper, Some(layer), points, None, Tag::Pour(net))
         })?;
     }
     super::surfaces::visit(board, thickness_nm, copper_offset_mm, detail, selection, |material, layer, points| {
-        append(material, Some(layer), points, None)
+        append(material, Some(layer), points, None, Tag::Art)
     })
     .map_err(|err| err.to_string())?;
     Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
@@ -212,7 +231,7 @@ struct PlatedDrills {
 impl PlatedDrills {
     /// Collect only authored round plated openings, excluding unplated mounting holes.
     fn collect(board: BoardView<'_>, visibility: Visibility) -> Self {
-        let vias = board.vias().iter().filter(|_| visibility.vias).map(|via| (board1_xy(via.at), via.drill_nm));
+        let vias = board.vias().iter().filter(|via| visibility.vias && via.span.is_none()).map(|via| (board1_xy(via.at), via.drill_nm));
         let pads = board
             .footprints()
             .filter(|_| visibility.through_hole)
