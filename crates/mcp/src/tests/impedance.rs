@@ -233,6 +233,26 @@ fn routed_net_solve_matches_direct_headless_and_live() {
     let mut live = OpenEditor(live_session);
     let live_reply = call_editor(&mut live, &json!({"method":"engine.execute","params":call_params})).unwrap();
     assert_eq!(live_reply, expected);
+
+    // Paged request matches across direct, headless, and live MCP; an oversized reply against a
+    // tight transport cap returns typed CapExceeded rather than NoReply.
+    let paged_params = json!({"board":board,"target":target,"offset":0,"limit":1});
+    let expected_paged = direct.execute(SOLVE_ROUTED_NET, &paged_params).unwrap();
+    assert_eq!(expected_paged["routed_impedance"]["offset"], 0);
+    assert_eq!(expected_paged["routed_impedance"]["limit"], 1);
+    assert_eq!(expected_paged["routed_impedance"]["returned_groups"], 1);
+    assert!(expected_paged["routed_impedance"]["next_offset"].is_null());
+    let paged_call = json!({"command": SOLVE_ROUTED_NET, "params": paged_params, "inspect": false});
+    assert_eq!(body(&call(&mut headless, "execute", paged_call.clone())), expected_paged);
+    assert_eq!(call_editor(&mut live, &json!({"method":"engine.execute","params":paged_call})).unwrap(), expected_paged);
+    let cap_err = crate::live::call_editor_with_commit_limit(
+        &mut live,
+        &json!({"method":"engine.execute","params":paged_call}),
+        64,
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(cap_err.code, pcbcraft_engine::error_codes::ErrorCode::CapExceeded);
 }
 
 /// Confirmed buried edge-coupled stripline sections yield matching forward, inverse_gap and

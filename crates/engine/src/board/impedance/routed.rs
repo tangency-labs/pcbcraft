@@ -16,8 +16,16 @@
 //! unknown-membership and conflicting-net copper); no coupled impedance is computed.
 //! No result is ever marked `qualified` or `field-solved`.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -31,7 +39,7 @@ use super::{
     command_solver, copper_stratum_index,
 };
 use crate::{
-    CommandError, Project, Session,
+    CommandError, Session,
     board::{
         arc::ArcTrack,
         clearance::{BoardGeometry, ObjectKind},
@@ -41,6 +49,7 @@ use crate::{
         setup::{BoardSetup, CopperRole, Side, Stratum},
         track::Track,
         view::{BoardTarget, BoardView},
+        work::{Progress, Source},
     },
     nets::ClassTarget,
 };
@@ -54,11 +63,25 @@ pub const DEFAULT_COUPLING_SEARCH_NM: i64 = 1_000_000;
 /// Maximum accepted search radius for geometry-only nearest-neighbour distance (100 mm).
 pub const MAX_COUPLING_SEARCH_NM: i64 = 100_000_000;
 
-/// Each visit includes at most one exact contour gap. Shared across all groups.
+/// Default maximum number of segment groups returned per page.
+pub const DEFAULT_GROUP_LIMIT: usize = 100;
+
+/// Maximum accepted `limit` for groups per page.
+pub const MAX_GROUP_LIMIT: usize = 200;
+
+/// Maximum track or arc UUIDs emitted in one group row so a single group stays well below the
+/// live transport frame limit. Exact counts are always reported in `track_count` / `arc_count`.
+pub const MAX_GROUP_SEGMENT_IDS: usize = 1_024;
+
+/// Maximum serialized bytes for one `pcb.solve_routed_net` reply payload, leaving headroom below
+/// the 16 MiB live MCP frame limit (`pcbcraft_mcp::live::MAX_REPLY_BYTES`).
+pub const MAX_REPLY_BYTES: usize = 12 << 20;
+
+/// Each visit includes at most one exact contour gap. Shared across all groups in a page.
 const MAX_COUPLING_VISITS: usize = 65_536;
 
 /// Allowed top-level parameter names for `pcb.solve_routed_net`.
-const ALLOWED_PARAMS: [&str; 7] = ["board", "target", "mode", "selector", "cover", "profile", "search_nm"];
+const ALLOWED_PARAMS: [&str; 9] = ["board", "target", "mode", "selector", "cover", "profile", "search_nm", "offset", "limit"];
 
 /// Valid wire-level solve modes for `pcb.solve_routed_net`.
 const MODES: [&str; 1] = ["single"];
@@ -85,6 +108,20 @@ pub(crate) fn validate_coupling_search(value: &Value) -> Result<(), &'static str
 /// Published schema for `pcb.solve_routed_net`'s `search_nm` parameter.
 pub(crate) fn coupling_search_schema() -> Value {
     json!({"type":"integer","minimum":1,"maximum":MAX_COUPLING_SEARCH_NM})
+}
+
+/// Validate the optional `limit` group page size before dispatch.
+pub(crate) fn validate_group_limit(value: &Value) -> Result<(), &'static str> {
+    value
+        .as_u64()
+        .filter(|limit| (1..=MAX_GROUP_LIMIT as u64).contains(limit))
+        .map(|_| ())
+        .ok_or("must be an integer page size from 1 to 200")
+}
+
+/// Published schema for `pcb.solve_routed_net`'s `limit` parameter.
+pub(crate) fn group_limit_schema() -> Value {
+    json!({"type":"integer","minimum":1,"maximum":MAX_GROUP_LIMIT})
 }
 
 /// One routed segment group sharing a copper layer and trace width.
@@ -432,218 +469,708 @@ fn nearest_other_net_gap(
     }
 }
 
-impl Session {
-    /// Execute read-only `pcb.solve_routed_net` without mutating the project, revision or history.
-    /// The result remains available when MCP suppresses ordinary project inspection.
-    pub(crate) fn solve_routed_net_query(&self, params: &Value) -> Result<Value, CommandError> {
-        Ok(json!({
-            "revision": self.revision(),
-            "routed_impedance": solve_routed_net(self.open_project()?, params)?,
-        }))
+/// Count compact JSON bytes without allocating a second copy.
+fn json_bytes(value: &impl Serialize) -> usize {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    if serde_json::to_writer(&mut counter, value).is_err() { usize::MAX } else { counter.0 }
+}
+
+/// Completed routed-net impedance report ready for direct, headless, or live delivery.
+pub struct RoutedImpedanceReport {
+    payload: Value,
+    /// Newly prepared board geometry built by the worker (absent when reused from cache).
+    built_geometry: Option<Arc<BoardGeometry>>,
+}
+
+impl RoutedImpedanceReport {
+    /// Shared protocol envelope for direct, headless and live jobs.
+    pub fn reply(&self, source: &Source) -> Value {
+        json!({
+            "revision": source.revision(),
+            "routed_impedance": self.payload,
+        })
+    }
+
+    /// Consume the report into its protocol envelope and any newly prepared [`BoardGeometry`] so
+    /// the session can populate its snapshot cache for subsequent pages or reads.
+    pub fn into_parts(self, source: &Source) -> (Value, Option<Arc<BoardGeometry>>) {
+        (
+            json!({
+                "revision": source.revision(),
+                "routed_impedance": self.payload,
+            }),
+            self.built_geometry,
+        )
     }
 }
 
-/// The `routed_impedance` report of [`Session::solve_routed_net_query`] for one project snapshot.
-///
-/// # Errors
-/// `InvalidParams`, `NotFound` or `Unavailable` for invalid parameters, unknown net or profile,
-/// or unavailable board/copper geometry. Never edits the board.
-pub(crate) fn solve_routed_net(project: &Project, params: &Value) -> Result<Value, CommandError> {
-    let invalid = |message: &str| CommandError::InvalidParams(message.to_owned());
-    let object = params.as_object().ok_or_else(|| invalid("expected an object of routed-net solve parameters"))?;
-    if let Some(unknown) = object.keys().find(|key| !ALLOWED_PARAMS.contains(&key.as_str())) {
-        return Err(invalid(&format!("unknown parameter `{unknown}`")));
+/// Owned group metadata collected during preparation so each group can be solved incrementally on
+/// a background worker thread without holding borrowed references into the snapshot across steps.
+struct PreparedGroup {
+    layer: Uuid,
+    layer_name: String,
+    width_nm: i64,
+    length_nm: f64,
+    track_indices: Vec<usize>,
+    arc_indices: Vec<usize>,
+    item_indices: Vec<usize>,
+}
+
+/// Incremental state of a cancellable [`RoutedImpedanceJob`].
+enum JobState {
+    Prepare {
+        cached_geometry: Option<Arc<BoardGeometry>>,
+    },
+    Solving {
+        geometry: Arc<BoardGeometry>,
+        built_geometry: bool,
+        groups: Vec<PreparedGroup>,
+        next_index: usize,
+        total_groups: usize,
+        total_length_nm: f64,
+        zone_layers: BTreeSet<Uuid>,
+        remaining_coupling_budget: usize,
+        group_rows: Vec<Value>,
+        not_solved: Vec<String>,
+        solved_groups: usize,
+        missing_input_groups: usize,
+        unsupported_groups: usize,
+        any_segments_truncated: bool,
+        used_bytes: usize,
+    },
+    Done(Option<RoutedImpedanceReport>),
+    Failed(String),
+}
+
+/// Cancellable background job for `pcb.solve_routed_net`. Capturing the job validates parameters
+/// and resolves the net target on the caller's thread; geometry preparation, grouping, hatched
+/// reference checks, impedance solves, and proximity scans run incrementally in [`Self::step`].
+pub struct RoutedImpedanceJob {
+    source: Source,
+    membership: usize,
+    net_name: Option<String>,
+    target_json: Value,
+    selector: DielectricSelector,
+    cover: Option<Option<CoverRequest>>,
+    profile_id: Option<Uuid>,
+    search_nm: i64,
+    offset: usize,
+    limit: usize,
+    reply_budget: usize,
+    canceled: Arc<AtomicBool>,
+    state: JobState,
+}
+
+impl RoutedImpedanceJob {
+    /// Immutable publication authority checked by every job host.
+    pub fn source(&self) -> &Source {
+        &self.source
     }
-    if let Some(mode) = params.get("mode") {
-        validate_routed_mode(mode).map_err(|message| invalid(&format!("mode {message}")))?;
+
+    /// Progress across preparation and the requested page of groups.
+    pub fn progress(&self) -> Progress {
+        match &self.state {
+            JobState::Prepare { .. } => Progress { stage: "Preparing board geometry", completed: 0, total: 1 },
+            JobState::Solving { groups, next_index, .. } => {
+                Progress { stage: "Solving routed net impedance", completed: *next_index, total: groups.len().max(1) }
+            }
+            JobState::Done(_) | JobState::Failed(_) => Progress { stage: "Solving routed net impedance", completed: 1, total: 1 },
+        }
     }
-    let search_nm = match params.get("search_nm") {
-        Some(value) => {
-            validate_coupling_search(value).map_err(|message| invalid(&format!("search_nm {message}")))?;
-            value.as_i64().unwrap_or(DEFAULT_COUPLING_SEARCH_NM)
+
+    /// Shared cancellation flag observed between preparation and each group step.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.canceled)
+    }
+
+    /// Advance one phase (geometry preparation + grouping, or one segment group) and report
+    /// whether the job has finished.
+    pub fn step(&mut self) -> bool {
+        if self.canceled.load(Ordering::Acquire) {
+            return true;
         }
-        None => DEFAULT_COUPLING_SEARCH_NM,
-    };
-    let selector = match params.get("selector") {
-        Some(value) => {
-            check_selector_shape(value).map_err(|message| invalid(&format!("selector {message}")))?;
-            serde_json::from_value::<DielectricSelector>(value.clone()).map_err(|error| invalid(&format!("invalid selector: {error}")))?
+        let state = std::mem::replace(&mut self.state, JobState::Done(None));
+        match state {
+            JobState::Prepare { cached_geometry } => {
+                let Some(view) = self.source.snapshot.board_view(self.source.target) else {
+                    self.state = JobState::Failed("Board unavailable.".to_owned());
+                    return true;
+                };
+                let (geometry, built_geometry) = match cached_geometry {
+                    Some(geometry) => (geometry, false),
+                    None => match BoardGeometry::try_with_arcs(view) {
+                        Ok(geometry) => (Arc::new(geometry), true),
+                        Err(error) => {
+                            self.state = JobState::Failed(error);
+                            return true;
+                        }
+                    },
+                };
+                if self.canceled.load(Ordering::Acquire) {
+                    return true;
+                }
+
+                let track_index_by_id: BTreeMap<Uuid, usize> = view.tracks().iter().enumerate().map(|(idx, track)| (track.id, idx)).collect();
+                let arc_index_by_id: BTreeMap<Uuid, usize> = view.arc_tracks().iter().enumerate().map(|(idx, arc)| (arc.id, idx)).collect();
+                let view_tracks = view.tracks();
+                let view_arcs = view.arc_tracks();
+
+                let order = view.setup().map(copper_order).unwrap_or_default();
+                let layer_rank = |layer: Uuid| order.iter().position(|id| *id == layer).unwrap_or(usize::MAX);
+                let layer_name_for = |layer: Uuid| {
+                    view.setup()
+                        .and_then(|setup| setup.layers().iter().find(|record| record.id == layer).map(|record| record.name.clone()))
+                        .unwrap_or_default()
+                };
+
+                let mut grouped: BTreeMap<(usize, Uuid, i64), PreparedGroup> = BTreeMap::new();
+                let mut total_length_nm = 0.0_f64;
+
+                for (index, item) in geometry.items.iter().enumerate() {
+                    if item.mechanical || item.kind != ObjectKind::Track || !item.intended_nets.contains(&self.membership) {
+                        continue;
+                    }
+                    let Ok(id) = item.name.parse::<Uuid>() else {
+                        continue;
+                    };
+                    if let Some(&track_idx) = track_index_by_id.get(&id) {
+                        let track = &view_tracks[track_idx];
+                        if track.start == track.end {
+                            continue;
+                        }
+                        let length_nm = track_length_nm(track);
+                        if length_nm <= 0.0 {
+                            continue;
+                        }
+                        total_length_nm += length_nm;
+                        let key = (layer_rank(track.layer), track.layer, track.width_nm);
+                        let group = grouped.entry(key).or_insert_with(|| PreparedGroup {
+                            layer: track.layer,
+                            layer_name: layer_name_for(track.layer),
+                            width_nm: track.width_nm,
+                            length_nm: 0.0,
+                            track_indices: Vec::new(),
+                            arc_indices: Vec::new(),
+                            item_indices: Vec::new(),
+                        });
+                        group.length_nm += length_nm;
+                        group.track_indices.push(track_idx);
+                        group.item_indices.push(index);
+                    } else if let Some(&arc_idx) = arc_index_by_id.get(&id) {
+                        let arc = &view_arcs[arc_idx];
+                        let length_nm = item.contour.arc_geometry().map_or(0.0, |geom| geom.radius() * geom.sweep());
+                        if length_nm <= 0.0 {
+                            continue;
+                        }
+                        total_length_nm += length_nm;
+                        let key = (layer_rank(arc.layer), arc.layer, arc.width_nm);
+                        let group = grouped.entry(key).or_insert_with(|| PreparedGroup {
+                            layer: arc.layer,
+                            layer_name: layer_name_for(arc.layer),
+                            width_nm: arc.width_nm,
+                            length_nm: 0.0,
+                            track_indices: Vec::new(),
+                            arc_indices: Vec::new(),
+                            item_indices: Vec::new(),
+                        });
+                        group.length_nm += length_nm;
+                        group.arc_indices.push(arc_idx);
+                        group.item_indices.push(index);
+                    }
+                }
+
+                let total_groups = grouped.len();
+                let page_groups: Vec<PreparedGroup> = grouped.into_values().skip(self.offset).take(self.limit).collect();
+                let zone_layers: BTreeSet<Uuid> = view.zones().iter().flat_map(|zone| zone.layers.iter().copied()).collect();
+                let base_bytes = self.envelope_base_bytes(total_groups, total_length_nm);
+
+                if page_groups.is_empty() {
+                    let report = self.finalize_report(
+                        view,
+                        if built_geometry { Some(geometry) } else { None },
+                        total_groups,
+                        total_length_nm,
+                        Vec::new(),
+                        Vec::new(),
+                        0,
+                        0,
+                        0,
+                        false,
+                    );
+                    self.state = JobState::Done(Some(report));
+                    return true;
+                }
+
+                self.state = JobState::Solving {
+                    geometry,
+                    built_geometry,
+                    groups: page_groups,
+                    next_index: 0,
+                    total_groups,
+                    total_length_nm,
+                    zone_layers,
+                    remaining_coupling_budget: MAX_COUPLING_VISITS,
+                    group_rows: Vec::new(),
+                    not_solved: Vec::new(),
+                    solved_groups: 0,
+                    missing_input_groups: 0,
+                    unsupported_groups: 0,
+                    any_segments_truncated: false,
+                    used_bytes: base_bytes,
+                };
+                false
+            }
+            JobState::Solving {
+                geometry,
+                built_geometry,
+                groups,
+                mut next_index,
+                total_groups,
+                total_length_nm,
+                zone_layers,
+                mut remaining_coupling_budget,
+                mut group_rows,
+                mut not_solved,
+                mut solved_groups,
+                mut missing_input_groups,
+                mut unsupported_groups,
+                mut any_segments_truncated,
+                mut used_bytes,
+            } => {
+                let Some(view) = self.source.snapshot.board_view(self.source.target) else {
+                    self.state = JobState::Failed("Board unavailable.".to_owned());
+                    return true;
+                };
+                let profile = self.profile_id.and_then(|id| view.reference_intent().profile(id));
+                let view_tracks = view.tracks();
+                let view_arcs = view.arc_tracks();
+
+                let prepared = &groups[next_index];
+                let tracks: Vec<&Track> = prepared.track_indices.iter().map(|&idx| &view_tracks[idx]).collect();
+                let arcs: Vec<&ArcTrack> = prepared.arc_indices.iter().map(|&idx| &view_arcs[idx]).collect();
+                let group = SegmentGroup {
+                    layer: prepared.layer,
+                    layer_name: prepared.layer_name.clone(),
+                    width_nm: prepared.width_nm,
+                    length_nm: prepared.length_nm,
+                    tracks,
+                    arcs,
+                    item_indices: prepared.item_indices.clone(),
+                };
+
+                let outcome = match solve_group(view, self.source.target, &group, &self.selector, self.cover, profile) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        self.state = JobState::Failed(error.to_string());
+                        return true;
+                    }
+                };
+                let coupling = nearest_other_net_gap(
+                    &geometry,
+                    self.membership,
+                    group.layer,
+                    &group.item_indices,
+                    self.search_nm,
+                    &mut remaining_coupling_budget,
+                );
+
+                let track_count = group.tracks.len();
+                let arc_count = group.arcs.len();
+                let track_ids: Vec<Uuid> = group.tracks.iter().take(MAX_GROUP_SEGMENT_IDS).map(|track| track.id).collect();
+                let arc_ids: Vec<Uuid> = group.arcs.iter().take(MAX_GROUP_SEGMENT_IDS).map(|arc| arc.id).collect();
+                let segments_truncated = track_count > MAX_GROUP_SEGMENT_IDS || arc_count > MAX_GROUP_SEGMENT_IDS;
+
+                let not_solved_entry = match outcome.status {
+                    "estimated" => None,
+                    "missing_input" => {
+                        let reason_text = if outcome.reasons.is_empty() { "missing input".to_owned() } else { outcome.reasons.join("; ") };
+                        let label = if group.layer_name.is_empty() { group.layer.to_string() } else { group.layer_name.clone() };
+                        Some((false, format!("{label} (width {} nm): missing_input — {reason_text}", group.width_nm)))
+                    }
+                    _ => {
+                        let reason_text = if outcome.reasons.is_empty() { "unsupported".to_owned() } else { outcome.reasons.join("; ") };
+                        let label = if group.layer_name.is_empty() { group.layer.to_string() } else { group.layer_name.clone() };
+                        Some((true, format!("{label} (width {} nm): unsupported — {reason_text}", group.width_nm)))
+                    }
+                };
+
+                let row = json!({
+                    "layer": group.layer,
+                    "layer_name": group.layer_name,
+                    "width_nm": group.width_nm,
+                    "length_nm": group.length_nm.round() as i64,
+                    "tracks": track_ids,
+                    "arcs": arc_ids,
+                    "track_count": track_count,
+                    "arc_count": arc_count,
+                    "segments_truncated": segments_truncated,
+                    "topology": outcome.topology,
+                    "status": outcome.status,
+                    "result": outcome.result,
+                    "coupling": {
+                        "basis": "geometry_only",
+                        "coupled_impedance_calculated": false,
+                        "search_nm": coupling.search_nm,
+                        "nearest_gap_nm": coupling.nearest_gap_nm,
+                        "nearest_unknown_gap_nm": coupling.nearest_unknown_gap_nm,
+                        "nearest_conflicting_gap_nm": coupling.nearest_conflicting_gap_nm,
+                        "truncated": coupling.truncated,
+                        "zones_omitted": zone_layers.contains(&group.layer),
+                        "note": "Same-layer geometry only; no coupled impedance is calculated. Distances exclude filled-zone copper. When zones_omitted is true, coverage is incomplete even if truncated is false; a null gap does not rule out nearby zone copper."
+                    }
+                });
+
+                // Account for the row plus comma, and twice any `not_solved` string because
+                // top-level `reasons` clones `not_solved` when groups are unsolved.
+                let entry_bytes = json_bytes(&row)
+                    .saturating_add(1)
+                    .saturating_add(not_solved_entry.as_ref().map_or(0, |(_, text)| json_bytes(text).saturating_add(1).saturating_mul(2)));
+
+                // Always emit at least one group per page so paging guarantees forward progress;
+                // each single group is strictly bounded by MAX_GROUP_SEGMENT_IDS well below 12 MiB.
+                if !group_rows.is_empty() && used_bytes.saturating_add(entry_bytes) > self.reply_budget {
+                    let report = self.finalize_report(
+                        view,
+                        if built_geometry { Some(geometry) } else { None },
+                        total_groups,
+                        total_length_nm,
+                        group_rows,
+                        not_solved,
+                        solved_groups,
+                        missing_input_groups,
+                        unsupported_groups,
+                        any_segments_truncated,
+                    );
+                    self.state = JobState::Done(Some(report));
+                    return true;
+                }
+
+                used_bytes = used_bytes.saturating_add(entry_bytes);
+                any_segments_truncated |= segments_truncated;
+                match not_solved_entry {
+                    None => solved_groups += 1,
+                    Some((false, text)) => {
+                        missing_input_groups += 1;
+                        not_solved.push(text);
+                    }
+                    Some((true, text)) => {
+                        unsupported_groups += 1;
+                        not_solved.push(text);
+                    }
+                }
+                group_rows.push(row);
+                next_index += 1;
+
+                if next_index >= groups.len() {
+                    let report = self.finalize_report(
+                        view,
+                        if built_geometry { Some(geometry) } else { None },
+                        total_groups,
+                        total_length_nm,
+                        group_rows,
+                        not_solved,
+                        solved_groups,
+                        missing_input_groups,
+                        unsupported_groups,
+                        any_segments_truncated,
+                    );
+                    self.state = JobState::Done(Some(report));
+                    true
+                } else {
+                    self.state = JobState::Solving {
+                        geometry,
+                        built_geometry,
+                        groups,
+                        next_index,
+                        total_groups,
+                        total_length_nm,
+                        zone_layers,
+                        remaining_coupling_budget,
+                        group_rows,
+                        not_solved,
+                        solved_groups,
+                        missing_input_groups,
+                        unsupported_groups,
+                        any_segments_truncated,
+                        used_bytes,
+                    };
+                    false
+                }
+            }
+            done @ (JobState::Done(_) | JobState::Failed(_)) => {
+                self.state = done;
+                true
+            }
         }
-        None => DielectricSelector::default(),
-    };
-    let cover = params.get("cover").map(parse_cover).transpose().map_err(|message| invalid(&format!("cover {message}")))?;
+    }
 
-    let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-    let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let profile = match params.get("profile") {
-        Some(value) => {
-            let id = value
-                .as_str()
-                .and_then(|raw| Uuid::parse_str(raw).ok())
-                .filter(|id| !id.is_nil())
-                .ok_or_else(|| invalid("profile must be a non-nil UUID"))?;
-            Some(view.reference_intent().profile(id).ok_or_else(|| CommandError::NotFound("Unknown board-local reference profile.".into()))?)
+    /// Take the completed report once; returns `Ok(None)` when canceled or unfinished, or
+    /// `Err(message)` when geometry preparation or solving failed.
+    pub fn take_report(&mut self) -> Result<Option<RoutedImpedanceReport>, String> {
+        if self.canceled.load(Ordering::Acquire) {
+            return Ok(None);
         }
-        None => None,
-    };
-
-    let target = ClassTarget::parse(params.get("target").ok_or_else(|| invalid("A scoped net target is required."))?)?;
-    let (membership, _persistent) = resolve_net_membership(project, view, &target)?;
-    let net_name = view.net_membership_name(membership);
-
-    let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
-    let tracks_by_id: BTreeMap<Uuid, &Track> = view.tracks().iter().map(|track| (track.id, track)).collect();
-    let arcs_by_id: BTreeMap<Uuid, &ArcTrack> = view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect();
-
-    let order = view.setup().map(copper_order).unwrap_or_default();
-    let layer_rank = |layer: Uuid| order.iter().position(|id| *id == layer).unwrap_or(usize::MAX);
-    let layer_name_for = |layer: Uuid| {
-        view.setup().and_then(|setup| setup.layers().iter().find(|record| record.id == layer).map(|record| record.name.clone())).unwrap_or_default()
-    };
-
-    let mut grouped: BTreeMap<(usize, Uuid, i64), SegmentGroup<'_>> = BTreeMap::new();
-    let mut total_length_nm = 0.0_f64;
-
-    for (index, item) in geometry.items.iter().enumerate() {
-        if item.mechanical || item.kind != ObjectKind::Track || !item.intended_nets.contains(&membership) {
-            continue;
+        match &mut self.state {
+            JobState::Done(report) => Ok(report.take()),
+            JobState::Failed(message) => Err(message.clone()),
+            JobState::Prepare { .. } | JobState::Solving { .. } => Ok(None),
         }
-        let Ok(id) = item.name.parse::<Uuid>() else {
-            continue;
+    }
+
+    /// Conservative serialized byte size of the outer envelope before adding page rows.
+    fn envelope_base_bytes(&self, total_groups: usize, total_length_nm: f64) -> usize {
+        let skeleton = json!({
+            "revision": self.source.revision(),
+            "routed_impedance": {
+                "version": REPORT_VERSION,
+                "board": self.source.target,
+                "net": {"target": self.target_json, "name": self.net_name},
+                "mode": "single",
+                "status": "missing_input",
+                "unverified": true,
+                "label": UNVERIFIED_LABEL,
+                "reasons": [],
+                "total_length_nm": total_length_nm.round() as i64,
+                "group_count": total_groups,
+                "offset": self.offset,
+                "limit": self.limit,
+                "returned_groups": total_groups,
+                "next_offset": total_groups,
+                "truncated": true,
+                "solved_groups": total_groups,
+                "unsolved_groups": total_groups,
+                "groups": [],
+                "not_solved": [],
+                "not_checked": [
+                    "differential impedance",
+                    "via and pad discontinuities",
+                    "reference plane coverage and return-path continuity",
+                    "same-layer proximity to filled-zone copper",
+                    "frequency-dependent dispersion and conductor/dielectric loss",
+                    "coupled crosstalk impedance (coupling is geometry only)"
+                ]
+            }
+        });
+        json_bytes(&skeleton).saturating_add(b"{\"result\":}".len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_report(
+        &self,
+        view: BoardView<'_>,
+        built_geometry: Option<Arc<BoardGeometry>>,
+        total_groups: usize,
+        total_length_nm: f64,
+        group_rows: Vec<Value>,
+        not_solved: Vec<String>,
+        solved_groups: usize,
+        missing_input_groups: usize,
+        unsupported_groups: usize,
+        any_segments_truncated: bool,
+    ) -> RoutedImpedanceReport {
+        let returned_groups = group_rows.len();
+        let next_offset = (self.offset.saturating_add(returned_groups) < total_groups).then(|| self.offset.saturating_add(returned_groups));
+        let truncated = next_offset.is_some() || any_segments_truncated;
+        let (status, reasons) = if view.setup().is_none() {
+            ("missing_input", vec!["board has no initialized stackup setup".to_owned()])
+        } else if group_rows.is_empty() {
+            ("empty", Vec::new())
+        } else if solved_groups == group_rows.len() {
+            ("estimated", Vec::new())
+        } else if solved_groups > 0 {
+            ("partial", not_solved.clone())
+        } else if unsupported_groups > 0 {
+            ("unsupported", not_solved.clone())
+        } else {
+            ("missing_input", not_solved.clone())
         };
-        if let Some(&track) = tracks_by_id.get(&id) {
-            if track.start == track.end {
-                continue;
-            }
-            let length_nm = track_length_nm(track);
-            if length_nm <= 0.0 {
-                continue;
-            }
-            total_length_nm += length_nm;
-            let key = (layer_rank(track.layer), track.layer, track.width_nm);
-            let group = grouped.entry(key).or_insert_with(|| SegmentGroup {
-                layer: track.layer,
-                layer_name: layer_name_for(track.layer),
-                width_nm: track.width_nm,
-                length_nm: 0.0,
-                tracks: Vec::new(),
-                arcs: Vec::new(),
-                item_indices: Vec::new(),
-            });
-            group.length_nm += length_nm;
-            group.tracks.push(track);
-            group.item_indices.push(index);
-        } else if let Some(&arc) = arcs_by_id.get(&id) {
-            let length_nm = item.contour.arc_geometry().map_or(0.0, |geom| geom.radius() * geom.sweep());
-            if length_nm <= 0.0 {
-                continue;
-            }
-            total_length_nm += length_nm;
-            let key = (layer_rank(arc.layer), arc.layer, arc.width_nm);
-            let group = grouped.entry(key).or_insert_with(|| SegmentGroup {
-                layer: arc.layer,
-                layer_name: layer_name_for(arc.layer),
-                width_nm: arc.width_nm,
-                length_nm: 0.0,
-                tracks: Vec::new(),
-                arcs: Vec::new(),
-                item_indices: Vec::new(),
-            });
-            group.length_nm += length_nm;
-            group.arcs.push(arc);
-            group.item_indices.push(index);
+        let unsolved_groups = missing_input_groups + unsupported_groups;
+        let payload = json!({
+            "version": REPORT_VERSION,
+            "board": self.source.target,
+            "net": {"target": self.target_json, "name": self.net_name},
+            "mode": "single",
+            "status": status,
+            "unverified": true,
+            "label": UNVERIFIED_LABEL,
+            "reasons": reasons,
+            "total_length_nm": total_length_nm.round() as i64,
+            "group_count": total_groups,
+            "offset": self.offset,
+            "limit": self.limit,
+            "returned_groups": returned_groups,
+            "next_offset": next_offset,
+            "truncated": truncated,
+            "solved_groups": solved_groups,
+            "unsolved_groups": unsolved_groups,
+            "groups": group_rows,
+            "not_solved": not_solved,
+            "not_checked": [
+                "differential impedance",
+                "via and pad discontinuities",
+                "reference plane coverage and return-path continuity",
+                "same-layer proximity to filled-zone copper",
+                "frequency-dependent dispersion and conductor/dielectric loss",
+                "coupled crosstalk impedance (coupling is geometry only)"
+            ]
+        });
+        RoutedImpedanceReport { payload, built_geometry }
+    }
+}
+
+impl Session {
+    /// Store worker-prepared geometry from a completed [`RoutedImpedanceReport`] in this
+    /// session's snapshot cache when the board satisfies clearance-query preconditions, so
+    /// subsequent pages or reads on the same snapshot reuse it without rebuilding.
+    pub fn cache_routed_impedance_geometry(&self, source: &Source, report: &RoutedImpedanceReport) {
+        if let Some(geometry) = &report.built_geometry {
+            self.cache_board_geometry(&source.snapshot, source.target, geometry);
         }
     }
 
-    let zone_layers: std::collections::BTreeSet<_> = view.zones().iter().flat_map(|zone| zone.layers.iter().copied()).collect();
-    let mut remaining_coupling_budget = MAX_COUPLING_VISITS;
-    let mut group_rows = Vec::with_capacity(grouped.len());
-    let mut not_solved = Vec::new();
-    let mut solved_groups = 0_usize;
-    let mut missing_input_groups = 0_usize;
-    let mut unsupported_groups = 0_usize;
-
-    for group in grouped.values() {
-        let outcome = solve_group(view, board, group, &selector, cover, profile)?;
-        match outcome.status {
-            "estimated" => solved_groups += 1,
-            "missing_input" => {
-                missing_input_groups += 1;
-                let reason_text = if outcome.reasons.is_empty() { "missing input".to_owned() } else { outcome.reasons.join("; ") };
-                let label = if group.layer_name.is_empty() { group.layer.to_string() } else { group.layer_name.clone() };
-                not_solved.push(format!("{label} (width {} nm): missing_input — {reason_text}", group.width_nm));
-            }
-            _ => {
-                unsupported_groups += 1;
-                let reason_text = if outcome.reasons.is_empty() { "unsupported".to_owned() } else { outcome.reasons.join("; ") };
-                let label = if group.layer_name.is_empty() { group.layer.to_string() } else { group.layer_name.clone() };
-                not_solved.push(format!("{label} (width {} nm): unsupported — {reason_text}", group.width_nm));
-            }
-        }
-        let coupling = nearest_other_net_gap(&geometry, membership, group.layer, &group.item_indices, search_nm, &mut remaining_coupling_budget);
-        let track_ids: Vec<Uuid> = group.tracks.iter().map(|track| track.id).collect();
-        let arc_ids: Vec<Uuid> = group.arcs.iter().map(|arc| arc.id).collect();
-        group_rows.push(json!({
-            "layer": group.layer,
-            "layer_name": group.layer_name,
-            "width_nm": group.width_nm,
-            "length_nm": group.length_nm.round() as i64,
-            "tracks": track_ids,
-            "arcs": arc_ids,
-            "topology": outcome.topology,
-            "status": outcome.status,
-            "result": outcome.result,
-            "coupling": {
-                "basis": "geometry_only",
-                "coupled_impedance_calculated": false,
-                "search_nm": coupling.search_nm,
-                "nearest_gap_nm": coupling.nearest_gap_nm,
-                "nearest_unknown_gap_nm": coupling.nearest_unknown_gap_nm,
-                "nearest_conflicting_gap_nm": coupling.nearest_conflicting_gap_nm,
-                "truncated": coupling.truncated,
-                "zones_omitted": zone_layers.contains(&group.layer),
-                "note": "Same-layer geometry only; no coupled impedance is calculated. Distances exclude filled-zone copper. When zones_omitted is true, coverage is incomplete even if truncated is false; a null gap does not rule out nearby zone copper."
-            }
-        }));
+    /// Capture a cancellable background job for `pcb.solve_routed_net`. Validates parameters and
+    /// resolves the net target immediately without building board geometry on the caller's thread.
+    pub fn routed_impedance_job(&self, params: &Value) -> Result<RoutedImpedanceJob, CommandError> {
+        self.routed_impedance_job_within(params, MAX_REPLY_BYTES)
     }
 
-    let (status, reasons) = if view.setup().is_none() {
-        ("missing_input", vec!["board has no initialized stackup setup".to_owned()])
-    } else if group_rows.is_empty() {
-        ("empty", Vec::new())
-    } else if solved_groups == group_rows.len() {
-        ("estimated", Vec::new())
-    } else if solved_groups > 0 {
-        ("partial", not_solved.clone())
-    } else if unsupported_groups > 0 {
-        ("unsupported", not_solved.clone())
-    } else {
-        ("missing_input", not_solved.clone())
-    };
-    let unsolved_groups = missing_input_groups + unsupported_groups;
+    /// Like [`Self::routed_impedance_job`] with an explicit compact JSON byte budget for tests.
+    pub(crate) fn routed_impedance_job_within(&self, params: &Value, reply_budget: usize) -> Result<RoutedImpedanceJob, CommandError> {
+        self.authorize_command(SOLVE_ROUTED_NET)?;
+        self.refuse_stale(SOLVE_ROUTED_NET, params)?;
+        self.validate_project_command(SOLVE_ROUTED_NET, params)?;
 
-    Ok(json!({
-        "version": REPORT_VERSION,
-        "board": board,
-        "net": {"target": params["target"], "name": net_name},
-        "mode": "single",
-        "status": status,
-        "unverified": true,
-        "label": UNVERIFIED_LABEL,
-        "reasons": reasons,
-        "total_length_nm": total_length_nm.round() as i64,
-        "group_count": group_rows.len(),
-        "solved_groups": solved_groups,
-        "unsolved_groups": unsolved_groups,
-        "groups": group_rows,
-        "not_solved": not_solved,
-        "not_checked": [
-            "differential impedance",
-            "via and pad discontinuities",
-            "reference plane coverage and return-path continuity",
-            "same-layer proximity to filled-zone copper",
-            "frequency-dependent dispersion and conductor/dielectric loss",
-            "coupled crosstalk impedance (coupling is geometry only)"
-        ]
-    }))
+        let invalid = |message: &str| CommandError::InvalidParams(message.to_owned());
+        let object = params.as_object().ok_or_else(|| invalid("expected an object of routed-net solve parameters"))?;
+        if let Some(unknown) = object.keys().find(|key| !ALLOWED_PARAMS.contains(&key.as_str())) {
+            return Err(invalid(&format!("unknown parameter `{unknown}`")));
+        }
+        if let Some(mode) = params.get("mode") {
+            validate_routed_mode(mode).map_err(|message| invalid(&format!("mode {message}")))?;
+        }
+        let search_nm = match params.get("search_nm") {
+            Some(value) => {
+                validate_coupling_search(value).map_err(|message| invalid(&format!("search_nm {message}")))?;
+                value.as_i64().unwrap_or(DEFAULT_COUPLING_SEARCH_NM)
+            }
+            None => DEFAULT_COUPLING_SEARCH_NM,
+        };
+        let offset = match params.get("offset") {
+            Some(value) => {
+                let raw = value
+                    .as_u64()
+                    .filter(|n| *n <= u64::from(u32::MAX))
+                    .ok_or_else(|| invalid("offset must be a non-negative integer"))?;
+                raw as usize
+            }
+            None => 0,
+        };
+        let limit = match params.get("limit") {
+            Some(value) => {
+                validate_group_limit(value).map_err(|message| invalid(&format!("limit {message}")))?;
+                value.as_u64().unwrap_or(DEFAULT_GROUP_LIMIT as u64) as usize
+            }
+            None => DEFAULT_GROUP_LIMIT,
+        };
+        let selector = match params.get("selector") {
+            Some(value) => {
+                check_selector_shape(value).map_err(|message| invalid(&format!("selector {message}")))?;
+                serde_json::from_value::<DielectricSelector>(value.clone()).map_err(|error| invalid(&format!("invalid selector: {error}")))?
+            }
+            None => DielectricSelector::default(),
+        };
+        let cover = params.get("cover").map(parse_cover).transpose().map_err(|message| invalid(&format!("cover {message}")))?;
+
+        let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
+        let board = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = snapshot.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let profile_id = match params.get("profile") {
+            Some(value) => {
+                let id = value
+                    .as_str()
+                    .and_then(|raw| Uuid::parse_str(raw).ok())
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| invalid("profile must be a non-nil UUID"))?;
+                if view.reference_intent().profile(id).is_none() {
+                    return Err(CommandError::NotFound("Unknown board-local reference profile.".into()));
+                }
+                Some(id)
+            }
+            None => None,
+        };
+
+        let target_json = params.get("target").ok_or_else(|| invalid("A scoped net target is required."))?.clone();
+        let target = ClassTarget::parse(&target_json)?;
+        let (membership, _persistent) = resolve_net_membership(&snapshot, view, &target)?;
+        let net_name = view.net_membership_name(membership);
+        let cached_geometry = self.cached_board_geometry(&snapshot, board);
+        let effective = view.effective_rules();
+
+        Ok(RoutedImpedanceJob {
+            source: Source {
+                fill_authority: snapshot.fill_authority(),
+                fill_slot_stamp: None,
+                snapshot,
+                session: self.clearance_identity.clone(),
+                opening: self.history_root_revision(),
+                revision: self.revision(),
+                target: board,
+                effective,
+            },
+            membership,
+            net_name,
+            target_json,
+            selector,
+            cover,
+            profile_id,
+            search_nm,
+            offset,
+            limit,
+            reply_budget,
+            canceled: Arc::new(AtomicBool::new(false)),
+            state: JobState::Prepare { cached_geometry },
+        })
+    }
+
+    /// Execute read-only `pcb.solve_routed_net` without mutating the project, revision or history.
+    /// The result remains available when MCP suppresses ordinary project inspection.
+    pub(crate) fn solve_routed_net_query(&self, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.routed_impedance_job(params)?;
+        while !job.step() {}
+        let report = job
+            .take_report()
+            .map_err(CommandError::Unavailable)?
+            .ok_or_else(|| CommandError::Unavailable("Routed net impedance solve canceled.".into()))?;
+        let (reply, built_geometry) = report.into_parts(job.source());
+        if let Some(geometry) = built_geometry {
+            self.cache_board_geometry(&job.source().snapshot, job.source().target, &geometry);
+        }
+        Ok(reply)
+    }
+
+    /// Execute [`Self::solve_routed_net_query`] with a custom byte budget (for reply-bound tests).
+    #[cfg(test)]
+    pub(crate) fn solve_routed_net_query_within(&self, params: &Value, reply_budget: usize) -> Result<Value, CommandError> {
+        let mut job = self.routed_impedance_job_within(params, reply_budget)?;
+        while !job.step() {}
+        let report = job
+            .take_report()
+            .map_err(CommandError::Unavailable)?
+            .ok_or_else(|| CommandError::Unavailable("Routed net impedance solve canceled.".into()))?;
+        let (reply, built_geometry) = report.into_parts(job.source());
+        if let Some(geometry) = built_geometry {
+            self.cache_board_geometry(&job.source().snapshot, job.source().target, &geometry);
+        }
+        Ok(reply)
+    }
 }

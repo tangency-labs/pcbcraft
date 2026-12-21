@@ -280,6 +280,27 @@ impl Session {
         self.clearance_query_impl(target, &serde_json::json!({}), true)
     }
 
+    /// Reuse the session's cached [`BoardGeometry`] for `snapshot` and `target` without blocking.
+    pub(crate) fn cached_board_geometry(&self, snapshot: &Arc<Project>, target: BoardTarget) -> Option<Arc<BoardGeometry>> {
+        self.clearance_cache.try_lock().ok().and_then(|cache| {
+            cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(snapshot))).map(|c| c.geometry.clone())
+        })
+    }
+
+    /// Store a prepared [`BoardGeometry`] in the session cache when the board satisfies all
+    /// clearance-query preconditions, so subsequent reads on the same snapshot avoid rebuilding.
+    pub(crate) fn cache_board_geometry(&self, snapshot: &Arc<Project>, target: BoardTarget, geometry: &Arc<BoardGeometry>) {
+        let Some(view) = snapshot.board_view(target) else {
+            return;
+        };
+        if view.require_no_teardrops().is_err() || view.require_pad_group_drc_support().is_err() || view.require_post_machining_support().is_err() {
+            return;
+        }
+        if let Ok(mut cache) = self.clearance_cache.try_lock() {
+            *cache = Some(Cached { snapshot: Arc::downgrade(snapshot), target, geometry: Arc::clone(geometry) });
+        }
+    }
+
     /// Share immutable geometry and policy; only the teardrop command supplies its own polygons.
     fn clearance_query_impl(
         &self,

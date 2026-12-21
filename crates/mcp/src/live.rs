@@ -87,6 +87,9 @@ fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: 
         pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
             "The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog."
         }
+        pcbcraft_engine::board::impedance::SOLVE_ROUTED_NET => {
+            "The routed-net impedance report exceeds the 16 MiB live reply limit. Lower `limit` and page with `offset`."
+        }
         _ => return Ok(()),
     };
     check_execute_reply_size(request, reply, max_bytes).map_err(|_| Failure::new(ErrorCode::CapExceeded, guidance))

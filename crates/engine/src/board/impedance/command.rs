@@ -201,8 +201,25 @@ fn outer(setup: &BoardSetup, side: Side) -> Result<Outer<'_>, CommandError> {
 /// test to circular arc segments.
 pub(super) fn segments_hit_hatched_zone(view: BoardView<'_>, reference_layer: Uuid, tracks: &[&Track], arcs: &[&ArcTrack]) -> bool {
     view.zones().iter().filter(|zone| zone.on_layer(reference_layer) && zone.options.hatch.is_some()).any(|zone| {
+        let Some((zmin_x, zmin_y, zmax_x, zmax_y)) = zone.points.iter().fold(None, |acc, point| {
+            let (x, y) = (point.x_nm as f64, point.y_nm as f64);
+            Some(match acc {
+                None => (x, y, x, y),
+                Some((min_x, min_y, max_x, max_y)) => (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y)),
+            })
+        }) else {
+            return false;
+        };
         let edges = || std::iter::once(&zone.points).chain(&zone.holes).flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)));
         let track_hit = tracks.iter().any(|track| {
+            let half_w = track.width_nm as f64 * 0.5;
+            let min_x = (track.start.x_nm.min(track.end.x_nm) as f64) - half_w;
+            let max_x = (track.start.x_nm.max(track.end.x_nm) as f64) + half_w;
+            let min_y = (track.start.y_nm.min(track.end.y_nm) as f64) - half_w;
+            let max_y = (track.start.y_nm.max(track.end.y_nm) as f64) + half_w;
+            if max_x < zmin_x || min_x > zmax_x || max_y < zmin_y || min_y > zmax_y {
+                return false;
+            }
             zone.contains(track.start) || edges().any(|(a, b)| 2. * segment_distance(track.start, track.end, *a, *b) < track.width_nm as f64)
         });
         if track_hit {

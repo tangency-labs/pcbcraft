@@ -759,3 +759,145 @@ fn explicit_reference_profile_and_asymmetric_stripline() {
         .unwrap_err();
     assert!(matches!(missing_prof, CommandError::NotFound(_)), "{missing_prof:?}");
 }
+
+/// Large-board oversized group list pages deterministically with `offset`/`limit`, stays bounded
+/// under both default limits and a tight serialized reply byte budget, and reuses the session's
+/// clearance geometry cache across pages on the same snapshot.
+#[test]
+fn large_board_oversized_group_list_pages_within_budget_and_reuses_cache() {
+    use crate::board::impedance::{DEFAULT_GROUP_LIMIT, MAX_GROUP_LIMIT};
+
+    let mut f = four_layer_fixture();
+    let origin = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    add_net_via(&mut f.session, f.board, &f.net_a, origin);
+
+    // Build 230 distinct (L1, width_nm) groups on net A (> MAX_GROUP_LIMIT = 200).
+    let total_groups = 230_usize;
+    let mut prev = origin;
+    for i in 0..total_groups {
+        let next = Point { x_nm: prev.x_nm + 1_000_000, y_nm: prev.y_nm };
+        let width_nm = 200_000 + (i as i64) * 1_000;
+        add_tracks(&mut f.session, f.board, f.l1, width_nm, &[prev, next]);
+        prev = next;
+    }
+
+    let snapshot = f.session.snapshot().unwrap();
+    let board_target = snapshot.resolve_board(Some(&f.board.to_string())).unwrap();
+    assert!(f.session.cached_board_geometry(&snapshot, board_target).is_none());
+
+    // Default page returns DEFAULT_GROUP_LIMIT (100) groups and sets next_offset = 100.
+    let page0 = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let r0 = &page0["routed_impedance"];
+    assert_eq!(r0["group_count"], total_groups);
+    assert_eq!(r0["offset"], 0);
+    assert_eq!(r0["limit"], DEFAULT_GROUP_LIMIT);
+    assert_eq!(r0["returned_groups"], DEFAULT_GROUP_LIMIT);
+    assert_eq!(r0["next_offset"], DEFAULT_GROUP_LIMIT);
+    assert_eq!(r0["truncated"], true);
+    assert_eq!(r0["total_length_nm"], (total_groups as i64) * 1_000_000);
+
+    // First read populated the snapshot clearance cache; subsequent pages reuse the same Arc.
+    let cached_after_p0 = f.session.cached_board_geometry(&snapshot, board_target).expect("geometry should be cached");
+
+    // Walk all pages using next_offset and collect every width_nm without duplicates.
+    let mut seen_widths = Vec::with_capacity(total_groups);
+    let mut offset = 0_usize;
+    loop {
+        let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "offset": offset})).unwrap();
+        let report = &reply["routed_impedance"];
+        for group in report["groups"].as_array().unwrap() {
+            seen_widths.push(group["width_nm"].as_i64().unwrap());
+            assert_eq!(group["track_count"], 1);
+            assert_eq!(group["arc_count"], 0);
+            assert_eq!(group["segments_truncated"], false);
+        }
+        match report["next_offset"].as_u64() {
+            Some(next) => {
+                assert!(next as usize > offset);
+                offset = next as usize;
+            }
+            None => {
+                assert_eq!(report["truncated"], false);
+                break;
+            }
+        }
+    }
+    assert_eq!(seen_widths.len(), total_groups);
+    for (i, &w) in seen_widths.iter().enumerate() {
+        assert_eq!(w, 200_000 + (i as i64) * 1_000);
+    }
+    let cached_after_pages = f.session.cached_board_geometry(&snapshot, board_target).expect("cache should remain");
+    assert!(Arc::ptr_eq(&cached_after_p0, &cached_after_pages));
+
+    // Limit above MAX_GROUP_LIMIT is refused as InvalidParams.
+    let too_large = f
+        .session
+        .execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "limit": MAX_GROUP_LIMIT + 1}))
+        .unwrap_err();
+    assert!(matches!(too_large, CommandError::InvalidParams(_)), "{too_large:?}");
+
+    // Tight byte budget stops a page early while always returning at least 1 group.
+    let tight = f
+        .session
+        .solve_routed_net_query_within(&json!({"board": f.board, "target": f.net_a, "limit": 50}), 6_000)
+        .unwrap();
+    let rt = &tight["routed_impedance"];
+    let returned = rt["returned_groups"].as_u64().unwrap() as usize;
+    assert!((1..50).contains(&returned), "tight byte budget should stop before limit=50, got {returned}");
+    assert_eq!(rt["next_offset"], returned);
+    assert_eq!(rt["truncated"], true);
+}
+
+/// A single group with more than `MAX_GROUP_SEGMENT_IDS` tracks caps its emitted `tracks` array,
+/// reports exact `track_count` and `segments_truncated: true`, and preserves exact total length.
+#[test]
+fn oversized_single_group_caps_segment_ids_and_preserves_length() {
+    use crate::board::impedance::MAX_GROUP_SEGMENT_IDS;
+
+    let mut f = four_layer_fixture();
+    let origin = Point { x_nm: 5_000_000, y_nm: 5_000_000 };
+    add_net_via(&mut f.session, f.board, &f.net_a, origin);
+
+    // Add 1,060 segments of the same width on L1 in 64-vertex batches.
+    let total_segments = MAX_GROUP_SEGMENT_IDS + 36;
+    let mut built = 0_usize;
+    let mut cursor = origin;
+    while built < total_segments {
+        let batch = (total_segments - built).min(60);
+        let mut pts = Vec::with_capacity(batch + 1);
+        pts.push(cursor);
+        for _ in 0..batch {
+            cursor = Point { x_nm: cursor.x_nm + 100_000, y_nm: cursor.y_nm };
+            pts.push(cursor);
+        }
+        add_tracks(&mut f.session, f.board, f.l1, 200_000, &pts);
+        built += batch;
+    }
+
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let report = &reply["routed_impedance"];
+    assert_eq!(report["group_count"], 1);
+    assert_eq!(report["returned_groups"], 1);
+    assert!(report["next_offset"].is_null());
+    assert_eq!(report["truncated"], true);
+    assert_eq!(report["total_length_nm"], (total_segments as i64) * 100_000);
+    let group = &report["groups"][0];
+    assert_eq!(group["tracks"].as_array().unwrap().len(), MAX_GROUP_SEGMENT_IDS);
+    assert_eq!(group["track_count"], total_segments);
+    assert_eq!(group["arc_count"], 0);
+    assert_eq!(group["segments_truncated"], true);
+}
+
+/// Canceling a `RoutedImpedanceJob` stops work immediately and yields `Ok(None)`.
+#[test]
+fn routed_impedance_job_observes_cancellation() {
+    let mut f = four_layer_fixture();
+    let origin = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    add_net_via(&mut f.session, f.board, &f.net_a, origin);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[origin, Point { x_nm: 15_000_000, y_nm: 10_000_000 }]);
+
+    let mut job = f.session.routed_impedance_job(&json!({"board": f.board, "target": f.net_a})).unwrap();
+    job.cancellation().store(true, std::sync::atomic::Ordering::Release);
+    assert!(job.step());
+    assert!(job.take_report().unwrap().is_none());
+}

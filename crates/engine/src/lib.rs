@@ -715,6 +715,8 @@ enum ParamKind {
     RoutedImpedanceMode,
     /// Bounded search radius in nanometres for geometry-only nearest-neighbour distance.
     RoutedCouplingSearch,
+    /// Maximum segment groups returned per page by `pcb.solve_routed_net`.
+    RoutedGroupLimit,
     /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
     NetAppearance,
     /// Distinct scoped nets in one batch edit.
@@ -1187,6 +1189,7 @@ impl ParamKind {
             Self::ImpedanceErrorBound => board::impedance::error_bound_schema(),
             Self::RoutedImpedanceMode => board::impedance::routed_mode_schema(),
             Self::RoutedCouplingSearch => board::impedance::coupling_search_schema(),
+            Self::RoutedGroupLimit => board::impedance::group_limit_schema(),
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
@@ -2003,6 +2006,7 @@ impl ParamKind {
             Self::ImpedanceErrorBound => board::impedance::validate_error_bound(value),
             Self::RoutedImpedanceMode => board::impedance::validate_routed_mode(value),
             Self::RoutedCouplingSearch => board::impedance::validate_coupling_search(value),
+            Self::RoutedGroupLimit => board::impedance::validate_group_limit(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
@@ -7159,6 +7163,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Search radius in integer nanometres (1 to 100000000, default 1000000) for geometry-only nearest other-net copper distance",
                 kind: ParamKind::RoutedCouplingSearch,
+            },
+            Param {
+                name: "offset",
+                required: false,
+                summary: "First group index in canonical layer/width order to return, from a previous page's next_offset; default 0",
+                kind: ParamKind::PageOffset,
+            },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "Most segment groups to return per page (1 to 200, default 100); pages also stop before the 12 MiB reply budget",
+                kind: ParamKind::RoutedGroupLimit,
             },
         ],
     },

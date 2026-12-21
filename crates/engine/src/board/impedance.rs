@@ -49,8 +49,12 @@ pub use command::ESTIMATE_IMPEDANCE;
 pub(crate) use command::{
     cover_schema, error_bound_schema, section_schema, target_schema, validate_cover, validate_error_bound, validate_section, validate_target,
 };
-pub use routed::SOLVE_ROUTED_NET;
-pub(crate) use routed::{coupling_search_schema, routed_mode_schema, validate_coupling_search, validate_routed_mode};
+pub use routed::{
+    DEFAULT_GROUP_LIMIT, MAX_GROUP_LIMIT, MAX_GROUP_SEGMENT_IDS, MAX_REPLY_BYTES, RoutedImpedanceJob, RoutedImpedanceReport, SOLVE_ROUTED_NET,
+};
+pub(crate) use routed::{
+    coupling_search_schema, group_limit_schema, routed_mode_schema, validate_coupling_search, validate_group_limit, validate_routed_mode,
+};
 
 /// Read-only command evaluating trace impedance inputs and invoking the registered solver.
 pub const CALCULATE_IMPEDANCE: &str = "pcb.calculate_impedance";

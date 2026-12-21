@@ -170,10 +170,23 @@ addressed routed net without mutating the board, revision or undo history. It
 returns `{revision, routed_impedance}` identically across direct engine calls,
 headless MCP (`inspect: false`) and the live editor.
 
-- **Grouping:** Every non-zero-length straight track and circular arc on the
-  resolved net is grouped deterministically by `(copper layer in stack order,
-  width_nm)`. Each group lists its member track and arc UUIDs and total copper
-  length (matching `pcb.measure_routes`).
+- **Grouping, paging and reply bounds:** Every non-zero-length straight track
+  and circular arc on the resolved net is grouped deterministically by
+  `(copper layer in stack order, width_nm)`. Groups are paged by `offset`
+  (default `0`) and `limit` (`1` to `200`, default `100`), and a page also
+  stops before crossing the 12 MiB reply budget (well below the 16 MiB live
+  transport frame limit) while always returning at least one group when
+  `offset < group_count`. `group_count` reports total groups across the net,
+  `returned_groups` counts the current page, `next_offset` gives the next
+  page's `offset` (or `null`), and `truncated` flags either remaining pages or
+  capped per-group segment ID lists. Each group emits up to 1,024 track UUIDs
+  and 1,024 arc UUIDs alongside exact `track_count`, `arc_count`,
+  `segments_truncated` and total copper `length_nm` (matching
+  `pcb.measure_routes`). `solved_groups`, `unsolved_groups` and `not_solved`
+  describe the returned page. In the live editor, geometry preparation,
+  grouping, hatched-reference checks, solving and proximity scans run on the
+  deferred snapshot worker off the UI thread and reuse the session's clearance
+  geometry cache across repeated reads and pages on the same snapshot.
 - **Per-group model dispatch:**
   - Outer copper layers with an adjacent reference plane (from an explicit
     board-local `profile` or an inward non-`signal` stackup copper stratum,

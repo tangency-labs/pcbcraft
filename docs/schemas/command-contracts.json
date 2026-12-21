@@ -31515,11 +31515,21 @@
               }
             ]
           },
+          "limit": {
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
           "mode": {
             "enum": [
               "single"
             ],
             "type": "string"
+          },
+          "offset": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
           },
           "profile": {
             "format": "uuid",

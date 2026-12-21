@@ -5270,7 +5270,9 @@ export interface CommandSignatures {
       "dk_millionths": number;
       "thickness_nm": number;
     });
+    "limit"?: number;
     "mode"?: "single";
+    "offset"?: number;
     "profile"?: string;
     "search_nm"?: number;
     "selector"?: {
