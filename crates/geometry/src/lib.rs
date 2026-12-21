@@ -19,6 +19,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// Whether this build includes the solid-body and STEP kernel.
+pub const HAS_STEP_KERNEL: bool = cfg!(any(not(target_arch = "wasm32"), feature = "wasm-kernel"));
+
 mod guard;
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
 mod kernel;
