@@ -3821,8 +3821,7 @@ fn painted_visible_texts(h: &Harness<'_, PcbApp>, bounds: egui::Rect) -> Vec<Str
         .filter_map(|shape| match &shape.shape {
             egui::Shape::Text(text) => {
                 let label = egui::Rect::from_min_size(text.pos, text.galley.size());
-                (!text.galley.elided && shape.clip_rect.contains_rect(label) && bounds.contains_rect(label))
-                    .then(|| text.galley.text().to_owned())
+                (!text.galley.elided && shape.clip_rect.contains_rect(label) && bounds.contains_rect(label)).then(|| text.galley.text().to_owned())
             }
             _ => None,
         })
@@ -3943,8 +3942,7 @@ fn drc_collapsed_narrow_zero_match_stays_painted_with_paste_prompt_and_app_error
         let card = h.state().views.active.board.drc.rect;
         let painted = painted_visible_texts(h, card);
         assert!(
-            painted.iter().any(|text| text.contains("Not passed · incomplete")
-                && (text.contains(&full_marker) || text.contains(&compact_marker))),
+            painted.iter().any(|text| text.contains("Not passed · incomplete") && (text.contains(&full_marker) || text.contains(&compact_marker))),
             "{context}: expected non-elided painted collapsed DRC summary inside {card:?}, got {painted:?}"
         );
     };
@@ -3957,10 +3955,7 @@ fn drc_collapsed_narrow_zero_match_stays_painted_with_paste_prompt_and_app_error
     h.state_mut().duplicate_board_clipboard();
     h.run();
     assert!(h.state().views.active.board.clipboard.active(), "paste preview must be active");
-    assert!(
-        h.query_by_label_contains("Paste · Click to place").is_some(),
-        "board paste prompt must remain preserved in the status bar"
-    );
+    assert!(h.query_by_label_contains("Paste · Click to place").is_some(), "board paste prompt must remain preserved in the status bar");
     assert_collapsed_summary_painted(&h, "with active board paste prompt");
 
     // 2. Show a competing app error in the status bar while DRC stays collapsed.

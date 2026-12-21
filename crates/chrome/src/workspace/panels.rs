@@ -1234,7 +1234,9 @@ mod tests {
             for _ in 0..3 {
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..egui::RawInput::default() }, |ui| {
                     PanelStyle::Compact.publish(ui.ctx());
-                    rect = panel.show_responsive(ui, Id::unique("collapsed_summary"), "DRC", canvas, canvas, true, 344., "collapse", None, summary, |_| {}).0;
+                    rect = panel
+                        .show_responsive(ui, Id::unique("collapsed_summary"), "DRC", canvas, canvas, true, 344., "collapse", None, summary, |_| {})
+                        .0;
                 });
                 output.textures_delta.clear();
                 texts = output

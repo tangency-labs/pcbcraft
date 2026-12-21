@@ -723,8 +723,7 @@ impl Drc {
     /// cancellations and errors, and immediately drops stale counts when the board changes.
     fn collapsed_summary_candidates(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> Vec<String> {
         let current = self.result.as_ref().filter(|ran| ran.current(session, board));
-        let stale_for_board =
-            self.result.as_ref().is_some_and(|ran| Some(ran.source.target()) == board && !ran.source.is_current(session));
+        let stale_for_board = self.result.as_ref().is_some_and(|ran| Some(ran.source.target()) == board && !ran.source.is_current(session));
         if self.waiting {
             return match current {
                 Some(ran) => Self::report_summary_candidates(Some("Checking…"), &ran.report),
