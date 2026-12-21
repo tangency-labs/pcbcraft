@@ -373,6 +373,7 @@ struct ConverterEdges {
 /// Intermediate per-net collected state before classification.
 struct NetInfo {
     index: usize,
+    wired_or_named: bool,
     net_id: Option<Uuid>,
     rail_key: String,
     name: String,
@@ -389,6 +390,8 @@ impl Project {
     /// part `terminal_ratings`. Never guesses roles, voltages or ground nets from names.
     pub fn power_tree(&self, revision: u64) -> Result<PowerTree, String> {
         let electrical = self.borrowed_electrical_connectivity();
+        // A v7 shared symbol contact is a connectivity group even without any external connection.
+        let wired_nets = self.wired_nets(electrical);
         let net_ids = self.persistent_net_ids()?;
 
         // Map placed symbol ordinals to their owning component ordinal across every sheet.
@@ -414,9 +417,25 @@ impl Project {
         let mut nets = Vec::<NetInfo>::with_capacity(electrical.nets.len());
         let mut used_keys = BTreeSet::<String>::new();
         for (index, group) in electrical.nets.iter().enumerate() {
+            let names = electrical.net_names(index).to_vec();
+            let wired_or_named = wired_nets.contains(&index) || !names.is_empty();
+            if !wired_or_named {
+                // Retain original graph indices so downstream rail lookups remain aligned,
+                // while excluding bare shared contacts from connected supply pins and rails.
+                nets.push(NetInfo {
+                    index,
+                    wired_or_named: false,
+                    net_id: None,
+                    rail_key: String::new(),
+                    name: String::new(),
+                    names,
+                    voltage: NetVoltage::Missing,
+                    pins: Vec::new(),
+                });
+                continue;
+            }
             let net_id = net_ids.get(index).copied().flatten();
             let name = electrical.net_name(index);
-            let names = electrical.net_names(index).to_vec();
             let voltage = self.resolve_net_voltage(net_id);
 
             // Collapse multi-unit appearances of the same logical terminal on this net.
@@ -450,18 +469,22 @@ impl Project {
             }
             let pins: Vec<_> = logical.into_values().collect();
             let rail_key = unique_rail_key(net_id, &pins, &name, &mut used_keys);
-            nets.push(NetInfo { index, net_id, rail_key, name, names, voltage, pins });
+            nets.push(NetInfo { index, wired_or_named: true, net_id, rail_key, name, names, voltage, pins });
         }
 
         // Step 1: Identify declared voltage reference nets strictly from rule voltages, never from names.
         let mut referenced_by_id = BTreeMap::<Uuid, BTreeSet<String>>::new();
-        for net in &nets {
+        for net in nets.iter().filter(|net| net.wired_or_named) {
             if let Some(ref_id) = net.voltage.referenced_net() {
                 referenced_by_id.entry(ref_id).or_default().insert(net.rail_key.clone());
             }
         }
         let mut unresolved = Vec::<UnresolvedItem>::new();
-        let connected: BTreeSet<_> = nets.iter().flat_map(|net| net.pins.iter().map(|p| (p.component_ordinal, p.terminal.as_str()))).collect();
+        let connected: BTreeSet<_> = nets
+            .iter()
+            .filter(|net| net.wired_or_named)
+            .flat_map(|net| net.pins.iter().map(|p| (p.component_ordinal, p.terminal.as_str())))
+            .collect();
         let mut open_inputs = BTreeSet::new();
         let mut open_outputs = BTreeSet::new();
         for ordinal in owners.values().copied().collect::<BTreeSet<_>>() {
@@ -490,7 +513,7 @@ impl Project {
         }
 
         let mut reference_net_indices = BTreeMap::<usize, ReferenceReason>::new();
-        for net in &nets {
+        for net in nets.iter().filter(|net| net.wired_or_named) {
             let zero_rule = net.voltage.is_zero_dc_earth();
             let is_ref_target = net.net_id.is_some_and(|id| referenced_by_id.contains_key(&id));
             let reason = match (zero_rule, is_ref_target) {
@@ -507,7 +530,7 @@ impl Project {
         // Reference use and supply membership are independent. Only an explicit zero-DC
         // earth return without a driver or rated supply input is reference-only.
         let mut rail_indices = BTreeSet::<usize>::new();
-        for net in &nets {
+        for net in nets.iter().filter(|net| net.wired_or_named) {
             if let NetVoltage::ConflictingClasses { classes, direct, self_reference } = &net.voltage {
                 let mut reasons: Vec<_> = classes.iter().map(|c| c.id.to_string()).collect();
                 if *direct {
