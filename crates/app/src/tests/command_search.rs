@@ -587,3 +587,72 @@ fn command_search_refuses_unknown_archive_options_before_saving() {
     assert!(field(&h).is_some());
     assert!(h.state().fabrication_exports.captured.is_none());
 }
+
+/// Plot Test Points saves the engine's PDF for a board of any size: a plot that live MCP refuses
+/// with `cap_exceeded` is still saved here, which is what that refusal tells the user to do. An
+/// open dialog and a running export still refuse it, and nothing edits the project.
+#[test]
+fn command_search_saves_a_test_point_plot_above_the_live_reply_limit() {
+    use base64::Engine as _;
+    use pcbcraft_mcp::live::{MAX_REPLY_BYTES, call_editor};
+
+    let id = pcbcraft_engine::EXPORT_TEST_POINT_PLOT;
+    let mut h = super::board_test_points::open_board();
+    let (board, footprint) = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        (board.target.board, board.footprints().next().unwrap().id)
+    };
+    super::board_test_points::set_mark(&mut h, &json!({"kind":"pad","footprint":footprint,"pad":"2"}), json!("both"));
+    let params = json!({"board":board,"purpose":"assembly"});
+
+    // Pick the command as Enter does, without a frame that would lay out the long name below.
+    search(&mut h, &format!("{id} {params}"));
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let Dialog::CommandSearch(picked) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("the box is open") };
+
+    // Each page prints the project name as two hexadecimal digits per character, so a saved name
+    // this long makes a PDF over the limit from a small board.
+    let before = app.session.snapshot().unwrap();
+    let mut long = pcbcraft_engine::Project::clone(&before);
+    long.name = "A".repeat(3_300_000);
+    assert!(app.session.adopt_saved_name(&before, &Arc::new(long)));
+    let before = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+
+    let request = json!({"method":"engine.execute","params":{"command":id,"params":params}});
+    let refused = call_editor(&mut crate::live_editor::LiveEditor { app: &mut *app, ctx: &ctx }, &request).unwrap_err();
+    assert_eq!(refused.code(), "cap_exceeded");
+    assert!(refused.message().contains("Plot Test Points in the desktop editor"), "{refused}");
+
+    // An open dialog holds the command, as it does for live MCP.
+    app.dialog = Dialog::About;
+    app.pick_command(&ctx, picked, 0, false);
+    assert!(app.message.as_ref().is_some_and(|reason| reason.contains(id)), "{:?}", app.message);
+    assert!(app.fabrication_exports.captured_file.is_none());
+
+    app.dialog = Dialog::None;
+    app.open_command_search(&ctx);
+    let Dialog::CommandSearch(mut picked) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("the box is open") };
+    picked.set_query(format!("{id} {params}"));
+    app.pick_command(&ctx, picked, 0, false);
+    assert!(matches!(app.dialog, Dialog::None), "the save closes the box");
+    assert_eq!(app.message, None);
+    let reply = app.session.execute(id, &params).unwrap();
+    let contents = reply["file"]["contents"].as_str().unwrap();
+    assert!(contents.len() > MAX_REPLY_BYTES);
+    let (name, bytes) = app.fabrication_exports.captured_file.take().unwrap();
+    assert_eq!(name, reply["file"]["name"].as_str().unwrap());
+    assert!(bytes == base64::engine::general_purpose::STANDARD.decode(contents).unwrap(), "the saved file is the engine's PDF");
+
+    // The save above still holds the export slot, so a second one is refused with the reason.
+    app.open_command_search(&ctx);
+    let Dialog::CommandSearch(mut picked) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("the box is open") };
+    picked.set_query(format!("{id} {params}"));
+    app.pick_command(&ctx, picked, 0, false);
+    let Dialog::CommandSearch(kept) = &mut app.dialog else { panic!("a refusal keeps the box open") };
+    assert_eq!(kept.error().as_deref(), Some("Finish the current test-point plot export first."));
+    assert!(app.fabrication_exports.captured_file.is_none());
+    assert_eq!(app.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+}
