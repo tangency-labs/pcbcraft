@@ -229,6 +229,12 @@ impl CheckJob {
         };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
+    /// The checker phase the next step runs, so a test can act between two phases.
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> u8 {
+        self.phase
+    }
+
     /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
     /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
     /// finalization stages yield at phase boundaries and retain supported model/report bounds.
@@ -490,7 +496,8 @@ impl CheckJob {
             }
             14 => {
                 view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
-                view.matching_group_violations().into_iter().for_each(|finding| self.found.push(finding));
+                // The captured fill, or its absence, as every earlier phase read it.
+                view.check_matching_groups(self.zone_fill.clone(), &mut self.found);
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);

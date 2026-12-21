@@ -454,8 +454,17 @@ pub(crate) struct BoardCopper<'a> {
 }
 
 impl<'a> BoardCopper<'a> {
-    /// Build the board geometry and indexes once; refuses a board whose geometry is invalid.
+    /// Build the board geometry and indexes once, with the board's current zone fill; refuses
+    /// a board whose geometry is invalid.
     pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
+        Self::prepare_with_fill(view, view.filled_zones().and_then(Result::ok))
+    }
+
+    /// Build the board geometry and indexes once with the given zone `fill` in place of the
+    /// board's current one, so a caller holding a captured fill (the design check) measures
+    /// against the same copper as its other checks. `None` means no completed fill: zones then
+    /// take part by their authored outlines. Refuses a board whose geometry is invalid.
+    pub(crate) fn prepare_with_fill(view: BoardView<'a>, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Result<Self, CommandError> {
         #[cfg(test)]
         PREPARED.with(|count| count.set(count.get() + 1));
         let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
@@ -467,7 +476,7 @@ impl<'a> BoardCopper<'a> {
         }
         Ok(Self {
             view,
-            fill: view.filled_zones().and_then(|result| result.ok()),
+            fill,
             tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
             arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
             vias: view.vias().iter().map(|via| (via.id, via)).collect(),

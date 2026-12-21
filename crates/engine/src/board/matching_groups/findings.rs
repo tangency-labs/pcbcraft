@@ -17,22 +17,45 @@ use crate::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-impl BoardView<'_> {
-    /// The design check findings of every matching group on this board: a member outside its
-    /// group's length tolerance ([`Kind::MatchingGroupLength`]), a pair member over the group's
-    /// skew limit ([`Kind::MatchingGroupPairSkew`]), and a member that could not be measured or a
-    /// group without a settled target ([`Kind::MatchingGroupUnchecked`]). A board without groups
-    /// returns nothing and prepares no copper; otherwise the copper is prepared once for all
-    /// groups.
-    pub(crate) fn matching_group_violations(self) -> Vec<Violation> {
+/// Every matching group of one board evaluated once, ready to give its design check findings
+/// one at a time with [`Evaluation::for_each_finding`]. Holding the evaluation rather than a
+/// list of findings keeps memory to the measured lengths: a caller can stream the findings
+/// into a bounded collector, or replay them, without retaining every finding's route objects.
+pub(crate) struct Evaluation<'a> {
+    view: BoardView<'a>,
+    groups: Vec<&'a MatchingGroup>,
+    rows: Vec<Value>,
+    lengths: BTreeMap<Member, MemberLength>,
+}
+
+impl<'a> BoardView<'a> {
+    /// Evaluate every matching group on this board as `pcb.matching_group_report` does, but
+    /// against the zone `fill` the caller captured (`None`: no completed fill, so zones take
+    /// part by their authored outlines). A board without groups returns `None` and prepares no
+    /// copper; otherwise the copper is prepared once for all groups.
+    pub(crate) fn matching_group_evaluation(self, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Option<Evaluation<'a>> {
         let project = self.project();
         let groups: Vec<&MatchingGroup> = project.board.matching_groups.iter().collect();
         if groups.is_empty() {
-            return Vec::new();
+            return None;
         }
-        let (rows, lengths) = report::evaluate_groups(project, self, &groups);
-        let locate = |name: &str| pad_center(self, name);
-        groups.iter().zip(&rows).flat_map(|(group, row)| group_findings(group, row, &lengths, &locate)).collect()
+        let (rows, lengths) = report::evaluate_groups(project, self, &report::ZoneFill::Captured(fill), &groups);
+        Some(Evaluation { view: self, groups, rows, lengths })
+    }
+}
+
+impl Evaluation<'_> {
+    /// Give `sink` the design check findings of every group, group by group in board order and
+    /// in the same order on every call: a member outside its group's length tolerance
+    /// ([`Kind::MatchingGroupLength`]), a pair member over the group's skew limit
+    /// ([`Kind::MatchingGroupPairSkew`]), and a member that could not be measured or a group
+    /// without a settled target ([`Kind::MatchingGroupUnchecked`]). See [`group_findings`].
+    pub(crate) fn for_each_finding(&self, sink: &mut dyn FnMut(Violation)) {
+        let view = self.view;
+        let locate = |name: &str| pad_center(view, name);
+        for (group, row) in self.groups.iter().zip(&self.rows) {
+            group_findings(group, row, &self.lengths, &locate, sink);
+        }
     }
 }
 
@@ -108,16 +131,18 @@ fn finding(kind: Kind, message: String, (at, items): (Point, Vec<String>), measu
 ///
 /// A measured member whose verdict waits on an unmeasured member gives no finding of its own:
 /// that member's unchecked finding already keeps the group from passing.
+///
+/// Findings go to `found` one at a time, in that order, so none is kept here.
 pub(super) fn group_findings(
     group: &MatchingGroup,
     row: &Value,
     lengths: &BTreeMap<Member, MemberLength>,
     locate: &dyn Fn(&str) -> Option<Point>,
-) -> Vec<Violation> {
+    found: &mut dyn FnMut(Violation),
+) {
     let name = &group.name;
     let tolerance = group.tolerance.length_nm();
     let target = row["target"]["length_nm"].as_i64();
-    let mut found = Vec::new();
     let reference = group.reference.as_ref().map(|member| (member, lengths.get(member)));
     let group_place = || match reference {
         Some((member, length)) => member_place(member, length, locate),
@@ -137,7 +162,7 @@ pub(super) fn group_findings(
         None
     };
     if let Some(reason) = unsettled {
-        found.push(finding(Kind::MatchingGroupUnchecked, format!("Matching group \"{name}\" is not checked: {reason}"), group_place(), None));
+        found(finding(Kind::MatchingGroupUnchecked, format!("Matching group \"{name}\" is not checked: {reason}"), group_place(), None));
     }
     let basis = match group.tolerance {
         Tolerance::Absolute { .. } => "the longest member",
@@ -153,7 +178,7 @@ pub(super) fn group_findings(
                 entry["reasons"].as_array().map(|reasons| reasons.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             let why = if reasons.is_empty() { status.replace('_', " ") } else { format!("{}: {}", status.replace('_', " "), reasons.join("; ")) };
             let message = format!("Matching group \"{name}\": {label} is not checked ({why})");
-            found.push(finding(Kind::MatchingGroupUnchecked, message, member_place(member, length, locate), None));
+            found(finding(Kind::MatchingGroupUnchecked, message, member_place(member, length, locate), None));
             continue;
         }
         let failures: Vec<&str> =
@@ -169,7 +194,7 @@ pub(super) fn group_findings(
                 mm(tolerance)
             );
             let measure = Measure::new(deviation.saturating_abs() as f64, tolerance);
-            found.push(finding(Kind::MatchingGroupLength, message, member_place(member, length, locate), Some(measure)));
+            found(finding(Kind::MatchingGroupLength, message, member_place(member, length, locate), Some(measure)));
         }
         if let (true, Some(skew), Some(limit)) =
             (failures.contains(&"pair_skew"), entry["pair_skew"]["skew_nm"].as_i64(), entry["pair_skew"]["limit_nm"].as_i64())
@@ -180,8 +205,7 @@ pub(super) fn group_findings(
                 mm(limit)
             );
             let measure = Measure::new(skew.saturating_abs() as f64, limit);
-            found.push(finding(Kind::MatchingGroupPairSkew, message, member_place(member, length, locate), Some(measure)));
+            found(finding(Kind::MatchingGroupPairSkew, message, member_place(member, length, locate), Some(measure)));
         }
     }
-    found
 }

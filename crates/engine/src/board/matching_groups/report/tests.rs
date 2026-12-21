@@ -1280,7 +1280,11 @@ fn findings_follow_the_report_verdicts() {
     let findings = |lengths: [Option<i64>; 3]| {
         let lengths: BTreeMap<Member, MemberLength> = nets.iter().zip(lengths).map(|(net, nm)| (Member::Net { net: *net }, length(nm))).collect();
         let row = evaluate(&group, &lengths, &Default::default());
-        group_findings(&group, &row, &lengths, &|_: &str| -> Option<Point> { None })
+        let mut found = Vec::new();
+        group_findings(&group, &row, &lengths, &|_: &str| -> Option<Point> { None }, &mut |finding: crate::board::drc::Violation| {
+            found.push(finding)
+        });
+        found
     };
     let kinds = |found: &Vec<crate::board::drc::Violation>| found.iter().map(|finding| finding.kind).collect::<Vec<_>>();
 
@@ -1294,4 +1298,142 @@ fn findings_follow_the_report_verdicts() {
     assert_eq!(kinds(&proven), [Length, Unchecked]);
     assert_eq!(proven[0].measure.map(|measure| (measure.value, measure.limit)), Some((200, 100)));
     assert!(findings([Some(1_000), Some(1_050), Some(1_100)]).is_empty());
+}
+
+/// Route a net along the same three legs as [`route`], up by `rise`, across and down, but as
+/// at least `pieces` collinear tracks of about equal length, added in as many commands as the
+/// path point limit needs. Returns the routed length.
+fn route_in_pieces(session: &mut Session, net: &PadNet, rise: i64, pieces: i64) -> i64 {
+    let layer = copper_layers(session)[0];
+    let [a, b] = net.ends;
+    let top = a.y_nm.min(b.y_nm) - rise;
+    let corners = [a, Point { x_nm: a.x_nm, y_nm: top }, Point { x_nm: b.x_nm, y_nm: top }, b];
+    let leg = |from: Point, to: Point| (to.x_nm - from.x_nm).abs() + (to.y_nm - from.y_nm).abs();
+    let total: i64 = corners.windows(2).map(|pair| leg(pair[0], pair[1])).sum();
+    let mut points = vec![a];
+    for pair in corners.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let count = ((pieces * leg(from, to) + total - 1) / total).max(1);
+        for step in 1..=count {
+            points.push(Point { x_nm: from.x_nm + (to.x_nm - from.x_nm) * step / count, y_nm: from.y_nm + (to.y_nm - from.y_nm) * step / count });
+        }
+    }
+    let mut start = 0;
+    while start + 1 < points.len() {
+        let end = (start + crate::board::track::MAX_PATH_POINTS - 1).min(points.len() - 1);
+        session
+            .apply(ADD_TRACKS, &json!({"layer":layer,"points":&points[start..=end],"width_nm":200_000,"expected_revision":session.revision()}))
+            .unwrap();
+        start = end;
+    }
+    total
+}
+
+/// A design check page can end on a matching group finding whatever the length of its route:
+/// the `next` cursor stays within `MAX_CURSOR_LEN` for a member routed as more than 400 tracks
+/// and for one routed as about ten, and the page after it lists exactly the rest of the
+/// findings, not stale, from both `pcb.check_design` and the editor's resumable check. An
+/// unrouted member keeps an unchecked finding after both length findings, so neither is last.
+#[test]
+fn design_check_pages_after_matching_findings_of_long_and_short_routes() {
+    let (mut session, nets) = pad_nets(4);
+    route(&mut session, &nets[0], 3_000_000);
+    // About 120 mm in 400 pieces keeps each track longer than its width.
+    route_in_pieces(&mut session, &nets[1], 57_000_000, 400);
+    route_in_pieces(&mut session, &nets[2], 10_000_000, 10);
+    let members: Vec<Uuid> = nets.iter().map(|net| net.net).collect();
+    create(&mut session, &members, Some(nets[0].net), json!({"kind":"relative_to_reference","length_nm":1_000_000}));
+
+    let full = session.check_design(&json!({})).unwrap();
+    let violations = full["violations"].as_array().unwrap();
+    assert_eq!(full["total"].as_u64(), Some(violations.len() as u64), "one page holds every finding");
+    let lengths: Vec<usize> =
+        violations.iter().enumerate().filter(|(_, finding)| finding["kind"] == "matching_group_length").map(|(index, _)| index).collect();
+    assert_eq!(lengths.len(), 2, "{:#?}", matching_findings(&full));
+    assert_eq!(full["counts"]["matching_group_unchecked"], 1, "{:#?}", matching_findings(&full));
+    let sizes: Vec<usize> = lengths.iter().map(|&index| violations[index]["items"].as_array().unwrap().len()).collect();
+    assert!(sizes.iter().any(|&size| size > 400), "a long route's finding lists its tracks: {sizes:?}");
+    assert!(sizes.iter().any(|&size| size < 20), "a short route's finding is short: {sizes:?}");
+
+    for index in lengths {
+        let first = session.check_design(&json!({"limit":index + 1})).unwrap();
+        assert_eq!(first["violations"].as_array().unwrap().last(), Some(&violations[index]), "the page ends on the matching finding");
+        let cursor = first["next"].as_str().expect("findings remain after it");
+        assert!(cursor.len() <= crate::board::drc::MAX_CURSOR_LEN, "cursor of {} bytes", cursor.len());
+        let params = json!({"after":cursor,"fingerprint":first["fingerprint"]});
+        let next = session.check_design(&params).unwrap();
+        assert_eq!(next["stale"], false, "the cursor's finding is found again: {next:#}");
+        assert_eq!(next["violations"].as_array().unwrap().as_slice(), &violations[index + 1..]);
+
+        let mut job = session.design_check_job(&params).unwrap();
+        let mut steps = 0;
+        while !job.step(64) {
+            steps += 1;
+            assert!(steps < 100_000);
+        }
+        assert_eq!(json!(job.take_report().unwrap()), next, "the editor's check lists the same page");
+    }
+}
+
+/// The editor's resumable check measures matching groups against the zone fill it captured,
+/// as its zone and connectivity phases do. A same-net zone outline covers one member's track
+/// but its minimum island area removes all of its fill, so the completed fill leaves the
+/// member measured while the outline alone would not. A peer that removes the pours after the
+/// zone phase changes what a new check finds, but not the running check.
+#[test]
+fn design_check_measures_against_its_captured_fill() {
+    use crate::board::zones::Options;
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 3_000_000);
+    let [a, b] = nets[0].ends;
+    let (x, y) = ((a.x_nm + b.x_nm) / 2, a.y_nm.min(b.y_nm) - 3_000_000);
+    let layer = copper_layers(&session)[0];
+    let board = view(&session).target.board;
+    let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"board":board,"layer":edge,"points":[
+                {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":40_000_000,"y_nm":-20_000_000},
+                {"x_nm":40_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    // The 2 mm square outline encloses 4 mm², so a 5 mm² limit removes all of its fill.
+    let options = Options { min_island_area_nm2: 5_000_000_000_000, ..Options::default() };
+    session
+        .apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"net":nets[0].net,"options":options,"points":[
+                {"x_nm":x - 1_000_000,"y_nm":y - 1_000_000},{"x_nm":x + 1_000_000,"y_nm":y - 1_000_000},
+                {"x_nm":x + 1_000_000,"y_nm":y + 1_000_000},{"x_nm":x - 1_000_000,"y_nm":y + 1_000_000}],
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":1_000_000}));
+    session.apply(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert!(view(&session).completed_zone_fill().is_some(), "the refill completed");
+    let filled = session.check_design(&json!({})).unwrap();
+    assert!(matching_findings(&filled).is_empty(), "the completed fill leaves the member clear: {:#?}", matching_findings(&filled));
+
+    let mut job = session.design_check_job(&json!({})).unwrap();
+    while job.phase() <= 4 {
+        assert!(!job.step(64), "the check does not finish in its zone phase");
+    }
+    let mut peer = Session::default();
+    peer.open_snapshot(session.snapshot().unwrap());
+    peer.execute(crate::UNFILL_ZONES, &json!({})).unwrap();
+    assert!(view(&session).completed_zone_fill().is_none(), "the peer removed the pours");
+    let removed = matching_findings(&session.check_design(&json!({})).unwrap());
+    assert_eq!(removed.len(), 1, "a new check reads the outline: {removed:#?}");
+    assert_eq!(removed[0]["kind"], "matching_group_unchecked");
+
+    let mut steps = 0;
+    while !job.step(64) {
+        steps += 1;
+        assert!(steps < 100_000);
+    }
+    let editor = json!(job.take_report().unwrap());
+    assert_eq!(matching_findings(&editor), matching_findings(&filled), "the running check keeps its captured fill");
 }

@@ -242,17 +242,44 @@ fn conventions() -> Value {
     })
 }
 
+/// Which zone fill a matching group measurement reads.
+#[derive(Clone)]
+pub(crate) enum ZoneFill {
+    /// The board's current completed fill, as `pcb.matching_group_report` reads it.
+    Current,
+    /// A fill captured by the caller, such as the design check's, so the measurement agrees
+    /// with its other checks even if pours change meanwhile. `None` is no completed fill:
+    /// zones then take part by their authored outlines.
+    Captured(Option<std::sync::Arc<crate::board::fill::Fill>>),
+}
+
+/// [`measure_members_in`] against the board's current zone fill.
+fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Iterator<Item = &'a Member>) -> BTreeMap<Member, MemberLength> {
+    measure_members_in(project, view, &ZoneFill::Current, members)
+}
+
 /// Measure each distinct member once, a net between its two pads, a path through its
 /// series parts and a pair as the mean of its two sides ([`measure_pair`]), on the board
-/// `view` shows. The board copper and net correspondence are prepared once, on the first
-/// member, and shared by every member; no members prepare nothing.
-fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Iterator<Item = &'a Member>) -> BTreeMap<Member, MemberLength> {
+/// `view` shows with the zone `fill` given. The board copper and net correspondence are
+/// prepared once, on the first member, and shared by every member; no members prepare nothing.
+fn measure_members_in<'a>(
+    project: &Project,
+    view: BoardView<'_>,
+    fill: &ZoneFill,
+    members: impl Iterator<Item = &'a Member>,
+) -> BTreeMap<Member, MemberLength> {
+    use crate::board::power::voltage_drop::graph::BoardCopper;
     let inputs = OnceCell::new();
     let mut lengths: BTreeMap<Member, MemberLength> = BTreeMap::new();
     for member in members {
         lengths.entry(*member).or_insert_with(|| {
-            let (copper, counterparts) =
-                inputs.get_or_init(|| (crate::board::power::voltage_drop::graph::BoardCopper::prepare(view), view.net_counterparts()));
+            let (copper, counterparts) = inputs.get_or_init(|| {
+                let copper = match fill {
+                    ZoneFill::Current => BoardCopper::prepare(view),
+                    ZoneFill::Captured(fill) => BoardCopper::prepare_with_fill(view, fill.clone()),
+                };
+                (copper, view.net_counterparts())
+            });
             match *member {
                 Member::Net { net } => crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net),
                 Member::Path { from, to } => crate::board::route_length::measure_path_member(
@@ -290,13 +317,19 @@ pub(crate) fn evaluate_group(project: &Project, view: BoardView<'_>, group: &Mat
     (evaluate(group, &lengths, &project.net_registry), lengths)
 }
 
-/// Evaluate `groups` exactly as `pcb.matching_group_report` does, returning each group's report
-/// row in the given order and the measurement of every member. Each distinct member is measured
-/// once even when several groups share it, and the board copper is prepared once, only when
-/// there is a member to measure. The design check reads its matching group findings from here,
-/// so the report and the findings always agree.
-pub(crate) fn evaluate_groups(project: &Project, view: BoardView<'_>, groups: &[&MatchingGroup]) -> (Vec<Value>, BTreeMap<Member, MemberLength>) {
-    let lengths = measure_members(project, view, groups.iter().flat_map(|group| group.members.iter()));
+/// Evaluate `groups` exactly as `pcb.matching_group_report` does, with the zone `fill` given,
+/// returning each group's report row in the given order and the measurement of every member.
+/// Each distinct member is measured once even when several groups share it, and the board
+/// copper is prepared once, only when there is a member to measure. The design check reads its
+/// matching group findings from here with its captured fill, so the report and the findings
+/// agree on the same copper.
+pub(crate) fn evaluate_groups(
+    project: &Project,
+    view: BoardView<'_>,
+    fill: &ZoneFill,
+    groups: &[&MatchingGroup],
+) -> (Vec<Value>, BTreeMap<Member, MemberLength>) {
+    let lengths = measure_members_in(project, view, fill, groups.iter().flat_map(|group| group.members.iter()));
     let reports = groups.iter().map(|group| evaluate(group, &lengths, &project.net_registry)).collect();
     (reports, lengths)
 }
@@ -325,7 +358,7 @@ impl Session {
         } else {
             LENGTH_REPORT_VERSION
         };
-        let (reports, _) = evaluate_groups(project, view, &groups);
+        let (reports, _) = evaluate_groups(project, view, &ZoneFill::Current, &groups);
         Ok(json!({
             "revision": self.revision(),
             "matching_group_report": {

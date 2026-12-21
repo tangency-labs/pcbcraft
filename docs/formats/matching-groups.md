@@ -354,7 +354,7 @@ and path members have `pair_skew: null`.
 
 ## Design check findings
 
-Inspect › DRC and `pcb.check_design` report each group from the same evaluation
+**Analyze → Checks → DRC** and `pcb.check_design` report each group from the same evaluation
 as `pcb.matching_group_report`, so a member the report fails is a finding and a
 member the report cannot judge is never passed:
 
@@ -381,7 +381,9 @@ frames that copper. A group-level finding points at the reference, or at the
 first member. Matching group findings cannot be [waived](../pcb/waivers.md):
 tune the route or change the group's tolerance instead. A board without groups
 does no extra work; with groups, one check prepares the copper once for all of
-them.
+them, with the same copper pour state as its other findings. A page's `next`
+cursor stays short when it ends on a matching group finding, however many
+tracks its route has.
 
 ## Storage
 

@@ -10,7 +10,8 @@
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
 //! Silkscreen clearance and solder-mask bridge checks use the plotted same-side solder-mask
 //! openings, and the optional minimum solder mask sliver measures the strips of mask left between
-//! those openings. Matching groups are checked as `pcb.matching_group_report` evaluates them.
+//! those openings. Matching groups are checked as `pcb.matching_group_report` evaluates them,
+//! against the same zone fill as the other checks.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     drawing::Drawing,
@@ -96,9 +97,14 @@ impl Cursor {
     }
 
     /// Whether `kind` stores a fixed-size digest tag in the cursor's `items` slot so large
-    /// component item lists never exceed [`MAX_CURSOR_LEN`].
+    /// component item lists, or a matching group member's measured route objects, never exceed
+    /// [`MAX_CURSOR_LEN`]. Each such kind's checker restores the full items before it streams
+    /// findings of that kind; until then the page is marked stale.
     fn is_compact_kind(kind: Kind) -> bool {
-        matches!(kind, Kind::SolderMaskBridge | Kind::JumperNets)
+        matches!(
+            kind,
+            Kind::SolderMaskBridge | Kind::JumperNets | Kind::MatchingGroupLength | Kind::MatchingGroupPairSkew | Kind::MatchingGroupUnchecked
+        )
     }
 
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
@@ -1026,6 +1032,30 @@ impl BoardView<'_> {
         found.finish(self, effective.clone(), None)
     }
 
+    /// Stream the board's matching group findings into `found`, measured against the checker's
+    /// zone `fill` (`None`: no completed fill, so zones take part by their authored outlines).
+    /// A page continuing after a matching group finding names it by a compact cursor; before
+    /// any finding is pushed, the full item tie-breaker is restored from the finding whose
+    /// kind, position and digest match, which also clears the page's stale mark. When no
+    /// finding matches, the findings changed and the page stays stale.
+    fn check_matching_groups(self, fill: Option<std::sync::Arc<super::fill::Fill>>, found: &mut Findings) {
+        let Some(evaluation) = self.matching_group_evaluation(fill) else { return };
+        let matching = |kind: Kind| matches!(kind, Kind::MatchingGroupLength | Kind::MatchingGroupPairSkew | Kind::MatchingGroupUnchecked);
+        if found.stale_compact && found.page.after.as_ref().is_some_and(|after| matching(after.0.0)) {
+            evaluation.for_each_finding(&mut |violation: Violation| {
+                if found.stale_compact
+                    && let Some(after) = &mut found.page.after
+                    && (after.0.0, after.0.1, after.0.2) == (violation.kind, violation.at.x_nm, violation.at.y_nm)
+                    && after.0.3 == Cursor::compact_tag(&violation)
+                {
+                    after.0.3 = violation.items;
+                    found.stale_compact = false;
+                }
+            });
+        }
+        evaluation.for_each_finding(&mut |violation: Violation| found.push(violation));
+    }
+
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
     pub(super) fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
@@ -1089,7 +1119,7 @@ impl BoardView<'_> {
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
-        self.matching_group_violations().into_iter().for_each(|finding| found.push(finding));
+        self.check_matching_groups(fill, &mut found);
 
         (found.finish(self, effective, class_rules), connectivity)
     }
