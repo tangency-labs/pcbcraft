@@ -62,7 +62,9 @@ is the layer's finished copper, else its stated base foil, and each layer row
 names which one was used. The authored `min_track_width_nm` design rule is not
 mixed in, so each finding names one method.
 
-The board's straight and arc tracks are walked once:
+The board's straight and arc tracks are walked once through the shared power
+segment walker, and applicable current filled zone copper is checked by net and
+layer:
 
 - A segment of a scanned net narrower than its layer's requirement is a
   `current_neck` finding. It reports `actual_width_nm`, `required_width_nm`,
@@ -71,19 +73,27 @@ The board's straight and arc tracks are walked once:
   requirement passes.
 - A pad on a copper island the net is routed on is compared on the layers
   that island is routed on. A land whose narrowest dimension is below the
-  requirement is a `pad_entry` finding. This compares the land only; it does
-  not model the track-to-pad junction. Center-only legacy markers have no
-  manufactured copper and are counted in `pads_unchecked`, never passed.
+  requirement is a `pad_entry` finding carrying `actual_width_nm` (also as
+  `pad_min_dimension_nm`) and `required_width_nm`. This compares the land only;
+  it does not model the track-to-pad junction. Center-only legacy markers have
+  no manufactured copper and are counted in `pads_unchecked`, never passed.
+- A filled pour island of a scanned net whose connecting throat (or whole
+  island) is narrower than its layer's requirement is a `pour_neck` finding
+  carrying the zone identifier, `actual_width_nm`, `required_width_nm`, layer
+  and class, and throat `location`. When a scanned net owns authored zones and
+  current zone fill is unavailable, those zones are counted in
+  `zones_unchecked` rather than passing cleanly.
 
 Each listed net row has a `status`:
 
 | Status | Meaning |
 |---|---|
-| `ok` | Every routed segment and entered pad was compared, and none is narrower. |
-| `necks` | At least one `current_neck` or `pad_entry` finding. |
-| `unknown_thickness`, `out_of_range` | A routed segment sits on a layer without a usable requirement. |
+| `ok` | Every routed segment, entered pad and authored zone was compared, and none is narrower. |
+| `necks` | At least one `current_neck`, `pad_entry` or `pour_neck` finding. |
+| `unknown_thickness`, `out_of_range` | A routed segment or filled zone island sits on a layer without a usable requirement. |
+| `zones_unchecked` | The net owns authored zones whose current fill is unavailable or could not be checked. |
 | `pads_unchecked` | An entered pad has no manufactured copper to compare. |
-| `unrouted` | The net has intent but no routed segments. |
+| `unrouted` | The net has intent but no routed segments or filled zone islands. |
 | `conflicting_classes`, `incomplete_intent`, `needs_review` | The intent gives no single usable requirement: classes disagree, only the current or only the rise is authored, or the net was split since its intent was reviewed. Its copper is not compared. |
 | `no_board_counterpart`, `pending_update` | The net has no board copper to compare, or a board update must be reviewed first; `reason` explains. |
 
@@ -93,10 +103,11 @@ two owners. Nets without any current intent are counted in
 `totals.nets_without_intent` and not listed.
 
 The method block names the formula, constants and sources. It lists tracks,
-arc tracks and pad entry as checked, and vias and zones as not checked. It
-states the assumption that every segment carries the net's full authored
-current. A width or current target does not establish ampacity: the report is
-an estimate for review, not a thermal or compliance certification. Findings
+arc tracks, pad entry and filled zones as checked, and vias as not checked. It
+states the assumption that every segment, entered pad and filled zone island
+carries the net's full authored current. A width or current target does not
+establish ampacity: the report is an estimate for review, not a thermal or
+compliance certification. Findings
 are listed first from half of the shared listing budget and net rows fill the
 rest, with totals and omitted counts as in the capacity report.
 

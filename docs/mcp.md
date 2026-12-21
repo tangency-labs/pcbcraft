@@ -659,13 +659,14 @@ net resolution.
 
 `pcb.analyze_current_necks` scans every net with authored maximum continuous
 current and allowed temperature rise, net intent over class intent, and
-reports routed straight and arc tracks and entered pads narrower than the
-IPC-2221A width that intent requires on their layer. Findings carry the actual
-and required widths in nanometres with the segment and its location.
-Conflicting class targets, incomplete intent, split nets, missing board
-copper and unknown copper thickness are per-net statuses, never passes. Vias
-and zones are named as not checked. The command takes only an optional
-`board`, is read-only, and keeps its report with `inspect: false`. See
+reports routed straight and arc tracks, entered pads and filled zone pours
+narrower than the IPC-2221A width that intent requires on their layer.
+Findings carry `actual_width_nm` and `required_width_nm` with the item and its
+location. Conflicting class targets, incomplete intent, split nets, missing
+board copper, unavailable zone fill and unknown copper thickness are per-net
+statuses, never passes. Vias are named as not checked. The command takes only
+an optional `board`, is read-only, and keeps its report with `inspect: false`.
+See
 [Current necks](pcb/track-capacity.md#current-necks).
 
 `pcb.analyze_voltage_drop` accumulates the DC drop from a source pad to load
