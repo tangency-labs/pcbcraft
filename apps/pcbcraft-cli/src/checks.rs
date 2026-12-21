@@ -294,6 +294,11 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         let at = finding.drivers.iter().flat_map(|pin| &pin.appearances).next();
         add(finding.severity.as_str(), finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
     }
+    // One finding covers a net, so the line names its names and the first anchor gives the place.
+    for finding in report.multiple_net_names().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {} carries {}", finding.net_name, finding.names.join(", "));
+        add(finding.severity, finding.rule, &what, finding.anchors.first().map(|anchor| (anchor.sheet, anchor.at)));
+    }
     let ratings = report.voltage_rating();
     for finding in ratings.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));

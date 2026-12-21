@@ -76,6 +76,22 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
+impl From<&erc::multiple_net_names::Anchor> for Navigation {
+    /// Select the power symbol or the label that brings the name; an object ID that does not parse
+    /// still centres on the anchor.
+    fn from(anchor: &erc::multiple_net_names::Anchor) -> Self {
+        let selection = match anchor.kind {
+            erc::multiple_net_names::AnchorKind::Power => Selection::one_symbol(anchor.object.clone()),
+            erc::multiple_net_names::AnchorKind::GlobalLabel | erc::multiple_net_names::AnchorKind::LocalLabel => anchor
+                .object
+                .strip_prefix("net-label-")
+                .and_then(|id| id.parse::<u64>().ok())
+                .map_or_else(Selection::default, Selection::one_net_label),
+        };
+        Self { sheet: anchor.sheet, selection, at: anchor.at }
+    }
+}
+
 impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
     fn from(at: &erc::hierarchy_pairing::Appearance) -> Self {
         Self { sheet: at.sheet, selection: Selection::default(), at: at.at }
@@ -330,6 +346,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::multiply_driven::RULE_ID => "Net has conflicting drivers",
         erc::pin_conflict::RULE_ID => "Connection types conflict",
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
+        erc::multiple_net_names::RULE_ID => "Net has more than one name",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -433,6 +450,11 @@ impl<'a> Rows<'a> {
                 let positions = finding.appearances.iter().map(Navigation::from).collect();
                 row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
             }
+            Finding::MultipleNetNames(finding) => {
+                let label = finding.names.join(" / ");
+                let summary = format!("{label} · {} ({})", rule_label(finding.rule), finding.severity);
+                row(label, summary, finding.anchors.iter().map(Navigation::from).collect(), finding.rule)
+            }
         }
     }
 
@@ -495,6 +517,9 @@ impl<'a> Rows<'a> {
         }
         if let Some(check) = report.multiply_driven() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultiplyDriven(found.clone()))));
+        }
+        if let Some(check) = report.multiple_net_names() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultipleNetNames(found.clone()))));
         }
         if let Some(ratings) = report.voltage_rating() {
             rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
@@ -674,6 +699,7 @@ impl PcbApp {
                     + conflicts.map_or(0, |report| report.findings.len())
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
                     + ran.undriven_input().map_or(0, |report| report.findings.len())
+                    + ran.multiple_net_names().map_or(0, |report| report.findings.len())
                     + ratings.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.

@@ -407,6 +407,14 @@ The rules, in this order, are:
   `reason`. Unchecked parts do not count as findings or as passes. A part over its
   limit with a pair of nets that could not be compared is in both lists (or in
   `waived` and `not_checked`).
+- `multiple_net_names`: `result.multiple_net_names_check` reports once per net
+  that carries [more than one name](../schematic/net-labels.md#several-names-on-one-net).
+  Each finding has `severity` (`error` when two power symbol names meet,
+  otherwise `warning`), `net_id`, `net_name`, the sorted `names` and
+  `power_names`, and up to 64 `anchors`, each with `kind` (`power`,
+  `global_label` or `local_label`), `name`, `sheet`, `object` and `at`, plus
+  `total_anchors` and `anchors_truncated`. The report keeps up to 256 findings
+  with exact `total_findings` and `total_errors`.
 
 Two runs on one revision return identical bytes.
 

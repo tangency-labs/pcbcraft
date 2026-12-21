@@ -1,7 +1,7 @@
 //! ERC findings a designer has reviewed and accepted, saved with the project.
 //!
 //! A waiver names one finding by its key and keeps a fingerprint of the circuit behind it: the pins
-//! on its net, a pin's type, or the voltages that were compared. While the fingerprint matches, the
+//! on its net, a pin's type, the names of a net, or the voltages that were compared. While the fingerprint matches, the
 //! finding is listed as waived and does not count. When the circuit changes, the finding counts
 //! again and the waiver is reported as stale. Rules apply waivers before they cut their lists, so
 //! a waiver also works for a finding beyond the detailed list.
@@ -87,6 +87,7 @@ pub enum Finding {
     MultiplyDriven(super::multiply_driven::Finding),
     PinConflict(super::pin_conflict::Finding),
     VoltageRating(super::voltage_rating::Finding),
+    MultipleNetNames(super::multiple_net_names::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {

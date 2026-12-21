@@ -63,6 +63,27 @@ records. Nothing is reported when another label keeps one of the net's names, wh
 the net is renamed, or when no two of its pins stay connected. Whether `new_id`
 equals `id` follows the [net identity](../design/net-identity.md) continuation rule.
 
+### Several names on one net
+
+A wire, a shared pin of a multi-unit part or another connection can join anchors
+that carry different names, such as a +3V3 and a +5V power symbol. The net keeps
+one name in the netlist and loses the others. **Analyze → ERC** reports such a net
+once, with its names and the power symbols and labels that bring them; **Show**
+goes to the first of them. Two different power symbol names on one net are an
+error; any other pair of names is a warning.
+
+Power symbols and global labels name the net on every sheet, so two different
+global names conflict wherever they meet. A local label names the net on its own
+sheet only: it conflicts with another name that this sheet's own wires and labels
+join to it, but not with the name the net has on another sheet. A hierarchical
+label and its sheet pin are the interface between two sheets, not a name of the
+net, so a net that is called `SDA` inside a child sheet and `I2C_SDA` in its parent
+is not reported. A local and a global label with the same name are one name.
+
+The finding can be [waived](erc-waivers.md); the waiver stops applying when the
+net gains or loses a name. The rule id is `multiple_net_names`; see
+[the ERC command reference](../automation/board-commands.md#electrical-rules-check).
+
 ## Global label shapes
 
 A global label can show which way its signal goes. Its optional shape is
