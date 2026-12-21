@@ -2039,7 +2039,7 @@ mod tests {
     /// original paper settings and exact bytes across saves.
     #[test]
     fn headless_save_after_library_migration_preserves_untouched_sheet_paper() {
-        use pcbcraft_engine::{ASSIGN_FOOTPRINT, CREATE_SHEET, MOVE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, Session, library::sources};
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, MOVE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, Session, library::sources, sheets::CREATE_SHEET};
         let mut base = Session::default();
         base.apply("project.new", &json!({"create_board": true})).unwrap();
         let symbol = base.libraries().symbol("starter", "led", 2).unwrap();
@@ -2063,7 +2063,7 @@ mod tests {
         assert_eq!(sheets.len(), 2);
         base.apply(
             PLACE_SYMBOL,
-            &json!({"sheet":sheets[1].sheet,"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
+            &json!({"sheet":sheets[1].id(),"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
                 "x_nm":0,"y_nm":0,"expected_revision":base.revision()}),
         )
         .unwrap();
@@ -2073,8 +2073,8 @@ mod tests {
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let path = root.join("project");
         pcbcraft_storage::conversion::create(base.snapshot().unwrap(), &path, Encoding::Json).unwrap();
-        let sheet1_path = path.join("sheets").join(format!("{}.json", sheets[0].sheet));
-        let sheet2_path = path.join("sheets").join(format!("{}.json", sheets[1].sheet));
+        let sheet1_path = path.join("sheets").join(format!("{}.json", sheets[0].id()));
+        let sheet2_path = path.join("sheets").join(format!("{}.json", sheets[1].id()));
         for sheet_path in [&sheet1_path, &sheet2_path] {
             let text = std::fs::read_to_string(sheet_path).unwrap();
             let stripped: String = text.lines().filter(|line| !line.trim_start().starts_with("\"page\":")).map(|line| format!("{line}\n")).collect();
@@ -2103,6 +2103,8 @@ mod tests {
 
             assert_eq!(std::fs::read(&sheet2_path).unwrap(), sheet2_before, "untouched sheet bytes and paper must remain unchanged");
             let saved_raw = pcbcraft_storage::preview_saved(&path).unwrap();
+            let after_migration = migrate_bundled_libraries(Arc::clone(&saved_raw)).unwrap();
+            assert!(Arc::ptr_eq(&after_migration, &saved_raw), "saved project should persist bundled library migration");
             assert!(saved_raw.for_sheet(sheets[0]).unwrap().page().is_some(), "edited sheet should persist its adopted paper");
             assert!(saved_raw.for_sheet(sheets[1]).unwrap().page().is_none(), "untouched sheet must keep its original paperless setting");
         }
