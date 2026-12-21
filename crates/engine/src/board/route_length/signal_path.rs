@@ -447,7 +447,7 @@ fn automatic_chain(
 /// membership; one whose net awaits a board update maps to nothing, and
 /// board-local nets have no record. When two records reach one membership, the
 /// first active one in registry order is kept.
-fn persistent_nets(project: &Project, counterparts: &NetCounterparts) -> BTreeMap<usize, Uuid> {
+pub(crate) fn persistent_nets(project: &Project, counterparts: &NetCounterparts) -> BTreeMap<usize, Uuid> {
     let connectivity = project.borrowed_electrical_connectivity();
     let intent = project.board_intent_memberships();
     let mut nets = BTreeMap::new();

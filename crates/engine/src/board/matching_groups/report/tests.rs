@@ -1122,6 +1122,70 @@ fn the_default_track_skips_nets_where_a_member_is_not_measured() {
     assert_eq!(session.revision(), revision, "a refusal changes nothing");
 }
 
+/// A to B on one net shares its trunk with a path from A to C through a series resistor. While
+/// both are measured, B's default track is the spur only B uses. A second resistor connected in
+/// parallel with the first leaves C's path with two possible chains and no segments; any chain
+/// starts on A's net, so the trunk may still be on C's route and no track of that net is the
+/// default.
+#[test]
+fn the_default_track_skips_the_nets_of_a_member_whose_chain_is_ambiguous() {
+    use crate::board::route_length::signal_path::tests::{chain_fixture, netted_pad, pad_on, resistor, route_u};
+    let links = [((0, "2"), (1, "1")), ((0, "2"), (2, "1")), ((2, "2"), (3, "1"))];
+    let (mut session, footprints) = chain_fixture(&vec![resistor(); 5], &links);
+    let (a_pad, source, a) = netted_pad(&session, &footprints[0]);
+    let (b_pad, _, b) = netted_pad(&session, &footprints[1]);
+    let (c_pad, load, c) = netted_pad(&session, &footprints[3]);
+    let (_, entry) = pad_on(&session, &footprints[2], source);
+    let (_, exit) = pad_on(&session, &footprints[2], load);
+    let layer = copper_layers(&session)[0];
+    let low = a.y_nm + 3_000_000;
+    let (corner, junction, knee) = (Point { x_nm: a.x_nm, y_nm: low }, Point { x_nm: b.x_nm, y_nm: low }, Point { x_nm: entry.x_nm, y_nm: low });
+    for points in [vec![a, corner, junction, b], vec![junction, knee, entry]] {
+        session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    }
+    route_u(&mut session, exit, c, -3_000_000);
+    let track = |session: &Session, start: Point, end: Point| {
+        view(session)
+            .tracks()
+            .iter()
+            .find(|track| (track.start, track.end) == (start, end) || (track.start, track.end) == (end, start))
+            .map(|track| track.id)
+            .expect("the track is routed")
+    };
+    let (trunk, spur) = (track(&session, corner, junction), track(&session, junction, b));
+    let (to_b, to_c) = (path(&(a_pad.clone(), b_pad)), path(&(a_pad, c_pad)));
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"FANOUT","members":[to_b,to_c],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = created["matching_group"]["id"].clone();
+    let other = member_row(&mut session, &group, &to_c);
+    assert_eq!(other["status"], "measured", "{other:#}");
+    let row = member_row(&mut session, &group, &to_b);
+    assert_eq!(row["tuning"]["track"], json!(spur), "the trunk is on both paths: {row:#}");
+
+    // The fifth resistor in parallel with the third gives C's path two chains.
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    for (from, to) in [((0, "2"), (4, "1")), ((2, "2"), (4, "2"))] {
+        let params = json!({"from":{"symbol":symbols[from.0],"terminal":from.1},"to":{"symbol":symbols[to.0],"terminal":to.1},
+            "expected_revision":session.revision()});
+        session.apply(CONNECT_PINS, &params).unwrap();
+    }
+    crate::board::drc::short_tests::accept_update(&mut session);
+    let other = member_row(&mut session, &group, &to_c);
+    assert_eq!(other["status"], "ambiguous", "{other:#}");
+    assert_eq!(other["segments"], json!([]), "no chain is chosen: {other:#}");
+    let row = member_row(&mut session, &group, &to_b);
+    assert_eq!(row["status"], "measured", "{row:#}");
+    assert_ne!(row["tuning"]["track"], json!(trunk), "{row:#}");
+    assert_eq!(row["tuning"]["track"], Value::Null, "every track of the source net may be on C's route: {row:#}");
+    let reason = row["tuning"]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("without a measured route are skipped"), "{reason}");
+}
+
 /// A group request is checked in order: membership, the member's measurement, then the group
 /// target. A member outside the group, an unmeasured member and a group without a known target
 /// each get their own refusal, and an unmeasured member is named before the unknown target it

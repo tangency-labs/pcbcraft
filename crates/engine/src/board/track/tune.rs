@@ -13,7 +13,10 @@ use crate::{
         clearance,
         matching_groups::{self, Member, Tolerance},
         power::voltage_drop::graph::BoardCopper,
-        route_length,
+        route_length::{
+            self,
+            signal_path::{self, PlacedFootprints},
+        },
         view::BoardTarget,
     },
     nets::ClassTarget,
@@ -80,7 +83,7 @@ pub(crate) fn default_tune_track(
         .filter_map(|other| lengths.get(other))
         .flat_map(|other| other.objects.iter().copied())
         .collect();
-    let unlisted = unlisted_sibling_nets(group, lengths, member);
+    let unlisted = unlisted_sibling_nets(project, view, group, lengths, member);
     let net_of = |id: &Uuid| measured.segments.iter().find(|segment| segment.objects.contains(id)).and_then(|segment| segment.net);
     let mut skipped_unlisted = false;
     let mut seen = BTreeSet::new();
@@ -125,16 +128,24 @@ pub(crate) fn default_tune_track(
 /// Persistent nets on which a member of `group` other than `member` may run over copper that its
 /// evaluation in `lengths` does not list, so any track on them may be on its route: a net member
 /// that is not measured, each pair side that is not measured, and each path segment that is not
-/// measured. Measured routes list their objects and are not included. A path whose series chain
-/// could not be chosen has no segments and no route between its pads, so it adds no net; a net
-/// without a registered identity cannot be named and is left out, as is a pair that is no longer
-/// stored. A member missing from `lengths` counts as not measured.
+/// measured. Measured routes list their objects and are not included. A path that is not measured
+/// and has no segments, because its series chain could not be chosen (for example two parts in
+/// parallel), may take any candidate chain, so every net of `view` on any chain between its pads
+/// counts ([`PlacedFootprints::chain_nets`]); when no chain joins the pads, or an end pad is gone
+/// or off every net, the path has no route and adds nothing. A net without a registered identity
+/// cannot be named and is left out, as is a pair that is no longer stored. A member missing from
+/// `lengths` counts as not measured. The board's footprints and net identities are read only
+/// when a path needs them.
 fn unlisted_sibling_nets(
+    project: &Project,
+    view: BoardView<'_>,
     group: &matching_groups::MatchingGroup,
     lengths: &BTreeMap<Member, route_length::MemberLength>,
     member: &Member,
 ) -> BTreeSet<Uuid> {
     let mut nets = BTreeSet::new();
+    let mut footprints: Option<PlacedFootprints<'_>> = None;
+    let mut registered: Option<BTreeMap<usize, Uuid>> = None;
     for other in group.members.iter().filter(|other| *other != member) {
         let length = lengths.get(other);
         match other {
@@ -152,6 +163,12 @@ fn unlisted_sibling_nets(
                         nets.insert(net);
                     }
                 }
+            }
+            Member::Path { from, to } if length.is_none_or(|length| length.status != "measured" && length.segments.is_empty()) => {
+                let placed = footprints.get_or_insert_with(|| PlacedFootprints::new(view));
+                let Ok(chain) = placed.chain_nets(&from.geometry_name(), &to.geometry_name()) else { continue };
+                let registered = registered.get_or_insert_with(|| signal_path::persistent_nets(project, &view.net_counterparts()));
+                nets.extend(chain.iter().filter_map(|membership| registered.get(membership).copied()));
             }
             Member::Path { .. } => {
                 let segments = length.into_iter().flat_map(|length| &length.segments);
