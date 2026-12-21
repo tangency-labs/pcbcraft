@@ -2426,6 +2426,8 @@ fn geometry_limits_are_exact_at_the_boundary() {
     assert_eq!(flagged, expected);
 }
 
+/// Analytic plated and non-plated annular-ring thresholds stay invariant under footprint
+/// translation, distinguishing exact limit contact (`extra == 0`) from 1 nm under-ring.
 #[test]
 fn analytic_ring_limits_are_independent_of_translation() {
     let shape = PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 0, chamfered: [false; 4], offset_nm: 0 };
@@ -3056,6 +3058,9 @@ fn silkscreen_pad_clearance_is_exact_at_the_boundary() {
     assert!(matches!(&report.findings()[0].subject, Subject::Pad { number, .. } if number == "2"));
 }
 
+/// An odd-width rectangular pad (`1_000_001` nm wide, native X bounds `[-500_000, 500_001]`)
+/// accepts exact courtyard and silkscreen contact on both edges (under inherited and explicit
+/// full mask openings) and reports `-1 nm` on 1 nm protrusion or overlap.
 #[test]
 fn odd_rectangle_edges_distinguish_courtyard_and_silk_contact_from_one_nm_overlap() {
     use crate::board::padstack::PadStack;
@@ -3102,6 +3107,8 @@ fn odd_rectangle_edges_distinguish_courtyard_and_silk_contact_from_one_nm_overla
     }
 }
 
+/// Offset odd-height and non-cardinally rotated rectangular lands derive their polygon vertices
+/// directly from the native placed `footprint_contour` corners.
 #[test]
 fn offset_rectangles_follow_native_odd_height_and_projected_corners() {
     let pad = land("1", 123_456, (800_000, 600_000), PadShape::Rectangle, None);
@@ -3119,6 +3126,105 @@ fn offset_rectangles_follow_native_odd_height_and_projected_corners() {
     }
 }
 
+/// Odd-width and rotated rounded rectangles and ovals derive their measured core and radius
+/// from the native `footprint_contour` so contact boundaries match native integer bounds while
+/// even cardinal lands and circles keep their fast analytic path.
+#[test]
+fn odd_rounded_rectangle_and_oval_follow_native_contours_at_contact_boundary() {
+    use crate::board::padstack::PadStack;
+
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.objects.clear();
+    let mut pad = land("1", 0, (1_000_001, 800_000), PadShape::RoundedRectangle, None);
+    pad.corner_radius_nm = 100_000;
+    item.objects.insert(1, Primitive::Pad { pad: pad.clone() });
+    let courtyard = |left, right| {
+        let geometry = Geometry::Rectangle { min: Point { x_nm: left, y_nm: -600_000 }, max: Point { x_nm: right, y_nm: 600_000 } };
+        let graphic = Graphic { geometry, stroke_nm: 10_000, fill: Fill::None };
+        Primitive::Artwork { artwork: Artwork { height_min_nm: None, height_max_nm: None, purpose: GraphicPurpose::Courtyard, graphic } }
+    };
+    let report = |item: &Item| check(&Capture::from_item(item).unwrap());
+    for (fit, tight) in [((-500_000, 600_000), (-499_999, 600_000)), ((-600_000, 500_001), (-600_000, 500_000))] {
+        item.objects.insert(2, courtyard(fit.0, fit.1));
+        assert!(report(&item).is_clean());
+        item.objects.insert(2, courtyard(tight.0, tight.1));
+        let result = report(&item);
+        assert_eq!(rules(&result), [RuleId::FootprintCourtyardEnclosure]);
+        assert_eq!(result.findings()[0].measured, Quantity { value: -1, unit: Unit::Nm });
+        assert_eq!(result.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    }
+
+    item.objects.insert(2, courtyard(-600_000, 600_000));
+    let opening = OffsetLand {
+        offset: Point { x_nm: 0, y_nm: 0 },
+        geometry: LandGeometry { width_nm: 1_400_000, height_nm: 1_200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+    };
+    for mask in [None, Some(LayerFeature::Shape { land: opening })] {
+        pad.pad_stack = mask.map(|feature| Box::new(PadStack { mounting_mask: Some(feature), ..PadStack::default() }));
+        item.objects.insert(1, Primitive::Pad { pad: pad.clone() });
+        let mut at = |x_nm| {
+            let path = SilkPath { points: vec![Point { x_nm, y_nm: -100_000 }, Point { x_nm, y_nm: 100_000 }], closed: false };
+            item.objects.insert(3, Primitive::Silkscreen { path });
+            report(&item)
+        };
+        for (contact, overlap) in [(-575_000, -574_999), (575_001, 575_000)] {
+            assert!(at(contact).is_clean());
+            let result = at(overlap);
+            assert_eq!(rules(&result), [RuleId::PadSilkscreenOverlap]);
+            assert_eq!(measured(&result, RuleId::PadSilkscreenOverlap), [("1".into(), -1)]);
+        }
+    }
+
+    // Even-width cardinal control keeps the symmetric fast path.
+    let mut even_rr = land("1", 0, (1_000_000, 800_000), PadShape::RoundedRectangle, None);
+    even_rr.corner_radius_nm = 100_000;
+    let even_measured = MeasuredLand::from_offset(&even_rr, even_rr.mounting_land().unwrap(), &mut Budget::work(MAX_WORK)).unwrap().unwrap();
+    assert!(matches!(even_measured, MeasuredLand::RoundedRect { width_nm: 1_000_000, height_nm: 800_000, radius_nm, .. } if radius_nm == 100_000.));
+
+    // Odd-width oval native core rounds to [-100_001, 100_001] with radius 400_000 -> X bounds [-500_001, 500_001].
+    let mut oval_item = Item::new(Kind::Footprint).unwrap();
+    oval_item.objects.clear();
+    let oval_pad = land("1", 0, (1_000_001, 800_000), PadShape::Oval, None);
+    let oval_raw = oval_pad.mounting_land().unwrap();
+    let oval_contour = oval_raw.geometry.footprint_contour(Point { x_nm: 0, y_nm: 0 }).unwrap();
+    let oval_measured = MeasuredLand::from_offset(&oval_pad, oval_raw, &mut Budget::work(MAX_WORK)).unwrap().unwrap();
+    let MeasuredLand::Polygon { vertices, radius_nm } = oval_measured else { panic!("expected native oval contour") };
+    let expected_oval: Vec<_> = oval_contour.vertices().iter().map(|p| (p.x_nm as f64, p.y_nm as f64)).collect();
+    assert_eq!(vertices, expected_oval);
+    assert_eq!(radius_nm, oval_contour.radius);
+    oval_item.objects.insert(1, Primitive::Pad { pad: oval_pad });
+    oval_item.objects.insert(2, courtyard(-500_001, 600_000));
+    assert!(report(&oval_item).is_clean());
+    oval_item.objects.insert(2, courtyard(-500_000, 600_000));
+    let oval_result = report(&oval_item);
+    assert_eq!(rules(&oval_result), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(oval_result.findings()[0].measured, Quantity { value: -1, unit: Unit::Nm });
+
+    // Rotated rounded rectangles and ovals follow native contour projection; odd rotated circles stay exact.
+    for (shape, radius) in [(PadShape::RoundedRectangle, 100_000), (PadShape::Oval, 0)] {
+        let mut rotated = land("1", 50_000, (800_000, 600_000), shape, None);
+        rotated.corner_radius_nm = radius;
+        rotated.rotation = 37;
+        let raw = rotated.mounting_land().unwrap();
+        let contour = raw.geometry.footprint_contour(rotated.center).unwrap();
+        let expected: Vec<_> = contour.vertices().iter().map(|p| (p.x_nm as f64, p.y_nm as f64)).collect();
+        let measured = MeasuredLand::from_offset(&rotated, raw, &mut Budget::work(MAX_WORK)).unwrap().unwrap();
+        let MeasuredLand::Polygon { vertices, radius_nm } = measured else { panic!("expected native rotated contour") };
+        assert_eq!(vertices, expected);
+        assert_eq!(radius_nm, contour.radius);
+    }
+
+    let mut odd_circle = land("1", 0, (1_000_001, 1_000_001), PadShape::Circle, None);
+    odd_circle.rotation = 37;
+    let circle_measured = MeasuredLand::from_offset(&odd_circle, odd_circle.mounting_land().unwrap(), &mut Budget::work(MAX_WORK)).unwrap().unwrap();
+    assert!(matches!(
+        circle_measured,
+        MeasuredLand::RoundedRect { width_nm: 1_000_001, height_nm: 1_000_001, radius_nm, .. } if radius_nm == 500_000.5
+    ));
+}
+
+/// Silkscreen overlap checks clip mounting copper against inherited mask erosion, per-pad
+/// overrides, omitted openings, and partial explicit mask openings.
 #[test]
 fn silkscreen_checks_only_copper_exposed_by_the_mounting_mask() {
     use crate::board::padstack::PadStack;
@@ -3249,6 +3355,166 @@ fn pin_one_marker_requires_distinct_land_or_unambiguous_mark_on_multi_pad_footpr
     assert!(overridden(&distinct_land.snapshot(), mounting(&unmarked.snapshot())));
     assert!(!overridden(&unmarked.snapshot(), mounting(&distinct_land.snapshot())));
     assert!(overridden(&distinct_land.snapshot(), LayerFeature::Omitted));
+}
+
+/// Pin-1 distinct-land checks compare normalized visible shapes (so a fully rounded square or
+/// square oval does not falsely count as distinct from circles), and candidate marks must lie
+/// within the nearest pad's locality bound to cast a pin-1 vote.
+#[test]
+fn pin_one_normalizes_equivalent_land_shapes_and_bounds_distant_marks() {
+    let three_pads = |pin1_shape: PadShape, pin1_radius: i64, size: (i64, i64), other_shape: PadShape| {
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.objects.clear();
+        for (id, num, x_nm, y_nm, shape, radius) in [
+            (1, "1", -1_000_000, 0, pin1_shape, pin1_radius),
+            (2, "2", 1_000_000, 0, other_shape.clone(), 0),
+            (3, "3", 0, 1_500_000, other_shape, 0),
+        ] {
+            let mut pad = land(num, x_nm, size, shape, None);
+            pad.center.y_nm = y_nm;
+            pad.corner_radius_nm = radius;
+            item.objects.insert(id, Primitive::Pad { pad });
+        }
+        let cy = GraphicRect {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            center: Point { x_nm: 0, y_nm: 500_000 },
+            width_nm: 4_000_000,
+            height_nm: 4_000_000,
+            rotation: 0,
+        };
+        item.objects.insert(4, Primitive::Outline { graphic: cy });
+        item
+    };
+
+    // Visually circular pin 1 (fully rounded square or square oval) matches circular pads 2 and 3.
+    let fully_rounded_square = three_pads(PadShape::RoundedRectangle, 500_000, (1_000_000, 1_000_000), PadShape::Circle);
+    assert_eq!(rules(&check(&Capture::from_item(&fully_rounded_square).unwrap())), [RuleId::FootprintPin1Missing]);
+
+    let square_oval = three_pads(PadShape::Oval, 0, (1_000_000, 1_000_000), PadShape::Circle);
+    assert_eq!(rules(&check(&Capture::from_item(&square_oval).unwrap())), [RuleId::FootprintPin1Missing]);
+
+    // Fully rounded non-square rectangle matches an oval of the same dimensions.
+    let rounded_as_oval = three_pads(PadShape::RoundedRectangle, 300_000, (1_200_000, 600_000), PadShape::Oval);
+    assert_eq!(rules(&check(&Capture::from_item(&rounded_as_oval).unwrap())), [RuleId::FootprintPin1Missing]);
+
+    // True rectangle-vs-circle distinction still satisfies pin 1.
+    let rect_vs_circle = three_pads(PadShape::Rectangle, 0, (1_000_000, 1_000_000), PadShape::Circle);
+    assert!(check(&Capture::from_item(&rect_vs_circle).unwrap()).is_clean());
+
+    // Distant silkscreen or fabrication marks cannot vote for pin 1 even when pin 1 is nearest.
+    let base_distant = || {
+        let mut item = three_pads(PadShape::Circle, 0, (600_000, 600_000), PadShape::Circle);
+        let wide_cy = GraphicRect {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            center: Point { x_nm: -5_000_000, y_nm: 500_000 },
+            width_nm: 16_000_000,
+            height_nm: 6_000_000,
+            rotation: 0,
+        };
+        item.objects.insert(4, Primitive::Outline { graphic: wide_cy });
+        item
+    };
+    let mut far_silk = base_distant();
+    let far_bar = SilkPath { points: vec![Point { x_nm: -10_000_000, y_nm: -200_000 }, Point { x_nm: -10_000_000, y_nm: 200_000 }], closed: false };
+    far_silk.objects.insert(5, Primitive::Silkscreen { path: far_bar });
+    assert_eq!(rules(&check(&Capture::from_item(&far_silk).unwrap())), [RuleId::FootprintPin1Missing]);
+
+    let mut far_fab = base_distant();
+    far_fab.objects.insert(
+        5,
+        Primitive::Artwork {
+            artwork: Artwork {
+                height_min_nm: None,
+                height_max_nm: None,
+                purpose: GraphicPurpose::Fabrication,
+                graphic: Graphic {
+                    geometry: Geometry::Line { from: Point { x_nm: -10_000_000, y_nm: -200_000 }, to: Point { x_nm: -10_000_000, y_nm: 200_000 } },
+                    stroke_nm: 100_000,
+                    fill: Fill::None,
+                },
+            },
+        },
+    );
+    assert_eq!(rules(&check(&Capture::from_item(&far_fab).unwrap())), [RuleId::FootprintPin1Missing]);
+
+    // Bringing the same mark adjacent to pin 1 clears the finding.
+    let mut near_silk = base_distant();
+    let near_bar = SilkPath { points: vec![Point { x_nm: -1_700_000, y_nm: -200_000 }, Point { x_nm: -1_700_000, y_nm: 200_000 }], closed: false };
+    near_silk.objects.insert(5, Primitive::Silkscreen { path: near_bar });
+    assert!(check(&Capture::from_item(&near_silk).unwrap()).is_clean());
+}
+
+/// Fabrication segments outside a non-convex courtyard (whether a union of overlapping rectangles
+/// or a single concave polygon) report the true worst protrusion where the maximizing shape or
+/// edge changes, rather than sampling only the sub-interval midpoint.
+#[test]
+fn non_convex_courtyard_fabrication_segment_reports_true_minimum_margin() {
+    let pt = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let fab_line = || Artwork {
+        height_min_nm: None,
+        height_max_nm: None,
+        purpose: GraphicPurpose::Fabrication,
+        graphic: Graphic {
+            geometry: Geometry::Polyline { points: vec![pt(0, -1), pt(2, 0)], closed: false },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    };
+
+    // 1. Overlapping rectangles A=[-2,0]x[-2,2] mm and B=[-0.5,2]x[0,2] mm; worst margin is -2/3 mm at t=1/3.
+    let mut union_item = Item::new(Kind::Footprint).unwrap();
+    union_item.objects.clear();
+    let pad = land("1", -1_000_000, (400_000, 400_000), PadShape::Rectangle, None);
+    union_item.objects.insert(1, Primitive::Pad { pad });
+    let rect_a = Artwork {
+        height_min_nm: None,
+        height_max_nm: None,
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic { geometry: Geometry::Rectangle { min: pt(-2, -2), max: pt(0, 2) }, stroke_nm: 10_000, fill: Fill::None },
+    };
+    let rect_b = Artwork {
+        height_min_nm: None,
+        height_max_nm: None,
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: -500_000, y_nm: 0 }, max: pt(2, 2) },
+            stroke_nm: 10_000,
+            fill: Fill::None,
+        },
+    };
+    union_item.objects.insert(2, Primitive::Artwork { artwork: rect_a });
+    union_item.objects.insert(3, Primitive::Artwork { artwork: rect_b });
+    union_item.objects.insert(4, Primitive::Artwork { artwork: fab_line() });
+    let report = check(&Capture::from_item(&union_item).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured, Quantity { value: -666_667, unit: Unit::Nm });
+    assert_eq!(report.findings()[0].fabrication, [FabricationRef::Artwork { index: 2 }]);
+
+    // 2. Single non-convex L-shaped polygon courtyard with the same notch and fabrication segment.
+    let mut poly_item = Item::new(Kind::Footprint).unwrap();
+    poly_item.objects.clear();
+    let pad = land("1", -1_000_000, (400_000, 400_000), PadShape::Rectangle, None);
+    poly_item.objects.insert(1, Primitive::Pad { pad });
+    let l_poly = Artwork {
+        height_min_nm: None,
+        height_max_nm: None,
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic {
+            geometry: Geometry::Polyline { points: vec![pt(-2, -2), pt(0, -2), pt(0, 0), pt(2, 0), pt(2, 2), pt(-2, 2)], closed: true },
+            stroke_nm: 10_000,
+            fill: Fill::None,
+        },
+    };
+    poly_item.objects.insert(2, Primitive::Artwork { artwork: l_poly });
+    poly_item.objects.insert(3, Primitive::Artwork { artwork: fab_line() });
+    let poly_report = check(&Capture::from_item(&poly_item).unwrap());
+    assert_eq!(rules(&poly_report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(poly_report.findings()[0].measured, Quantity { value: -666_667, unit: Unit::Nm });
+    assert_eq!(poly_report.findings()[0].fabrication, [FabricationRef::Artwork { index: 1 }]);
 }
 
 /// Exceeding the native format limits for graphics, artwork or silkscreen is a capture error.
