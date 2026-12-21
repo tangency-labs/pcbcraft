@@ -441,10 +441,11 @@ fn every_kind_has_a_valid_serialized_fixture() {
 #[test]
 fn fractional_gap_rounds_once_and_invalid_results_are_rejected() {
     let mut s = super::contour_tests::fixture(crate::board::definition::PadShape::Circle, 600_001, 600_001, Point { x_nm: 0, y_nm: 430_000 }, 60_000);
-    let checked = report(&mut s, json!({"clearance_nm":100_000}));
+    // A gap within the 3 nm rounding slack of the rule is not reported, so the rule sits past it.
+    let checked = report(&mut s, json!({"clearance_nm":100_004}));
     let gap = checked.violations.iter().find(|v| v.kind == Kind::Clearance).unwrap();
     assert_eq!(f64::from_bits(gap.clearance.unwrap().gap_nm_bits), 99_999.5);
-    assert_eq!(json!(gap)["measure"], json!({"value":100_000,"limit":100_000}));
+    assert_eq!(json!(gap)["measure"], json!({"value":100_000,"limit":100_004}));
     let mut result = json!({"revision":s.revision(),"design_check":checked});
     result["design_check"]["violations"] = json!([gap]);
     for waived in [false, true] {
