@@ -675,16 +675,17 @@ impl Chat {
                 Err(error) => self.push(Item::Notice(error)),
             },
             Event::TurnEnded { reason } => {
-                let early = !reason.is_empty() && reason != "end_turn";
-                if early {
-                    self.push(Item::Notice(format!("Stopped: {reason}")));
-                }
-                self.end_task(match reason.as_str() {
+                let outcome = match reason.as_str() {
                     "" | "end_turn" => Outcome::Completed,
                     // The agent's own failure, not a stop: its request failed or it wants sign-in.
                     "error" | "auth" => Outcome::Failed,
                     _ => Outcome::Stopped,
-                });
+                };
+                // A failure brings its own message or the sign-in prompt; only a stop says why here.
+                if outcome == Outcome::Stopped {
+                    self.push(Item::Notice(format!("Stopped: {reason}")));
+                }
+                self.end_task(outcome);
                 self.close_turn("The chat turn ended.");
                 if self.state == State::Running {
                     self.state = State::Ready;
@@ -1118,7 +1119,8 @@ mod tests {
     }
 
     /// A request error or a sign-in demand ends the task as failed, and the sign-in event that
-    /// follows adds nothing; an answer the agent cut short is still a stop.
+    /// follows adds nothing; an answer the agent cut short is still a stop. Only a stop gets the
+    /// stop notice.
     #[test]
     fn error_and_sign_in_endings_are_recorded_as_failed() {
         let outcomes = |reason: &str| {
@@ -1132,6 +1134,16 @@ mod tests {
         assert_eq!(outcomes("auth"), [Outcome::Failed]);
         assert_eq!(outcomes("max_tokens"), [Outcome::Stopped]);
         assert_eq!(outcomes(""), [Outcome::Completed]);
+        let stop_notices = |reason: &str| {
+            let mut chat = Chat::default();
+            chat.task_started = Some(Instant::now());
+            chat.event(Event::TurnEnded { reason: reason.to_owned() }, Mode::Ask, false);
+            chat.items.iter().filter(|item| matches!(item, Item::Notice(notice) if notice.starts_with("Stopped"))).count()
+        };
+        assert_eq!(stop_notices("error"), 0);
+        assert_eq!(stop_notices("auth"), 0);
+        assert_eq!(stop_notices("max_tokens"), 1);
+        assert_eq!(stop_notices("end_turn"), 0);
     }
 
     /// Replies are capped in bytes on a character boundary, from their first chunk on, and once
