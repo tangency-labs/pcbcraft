@@ -128,18 +128,8 @@ fn disconnected_island_overlay_follows_trial_lifetime() {
 #[test]
 fn island_via_rings_follow_via_span_visibility() {
     let (mut h, target, track, load, source) = trial_fixture_with_layers(true, 4);
-    let copper: Vec<Uuid> = h
-        .state()
-        .session
-        .project()
-        .unwrap()
-        .board_view(target)
-        .unwrap()
-        .layers()
-        .iter()
-        .filter(|layer| layer.purpose == LayerPurpose::Copper)
-        .map(|layer| layer.id)
-        .collect();
+    let copper: Vec<Uuid> =
+        h.state().session.project().unwrap().board_view(target).unwrap().setup().unwrap().copper_stack().map(|facts| facts.layer).collect();
     assert_eq!(copper.len(), 4);
     let through_at = pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 4_000_000 };
     let blind_at = pcbcraft_engine::schematic::Point { x_nm: 10_000_000, y_nm: 4_000_000 };
@@ -157,6 +147,9 @@ fn island_via_rings_follow_via_span_visibility() {
         h.state_mut().run(ADD_VIA, &params);
         assert!(h.state().message.is_none(), "{ADD_VIA}: {:?}", h.state().message);
     }
+    let vias = h.state().session.project().unwrap().board_view(target).unwrap().vias().to_vec();
+    assert!(vias.iter().any(|via| via.at == through_at && via.span_layers().is_none()));
+    assert!(vias.iter().any(|via| via.at == blind_at && via.span_layers() == Some(vec![copper[2], copper[3]])));
     let app = h.state_mut();
     let root = app.session.history_root_revision();
     let revision = app.session.revision();
