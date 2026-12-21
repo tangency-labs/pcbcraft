@@ -509,9 +509,9 @@ fn the_card_names_the_copy_by_its_folder_and_file() {
 #[test]
 fn saved_design_retains_original_accepted_pins_across_desktop_save() {
     use pcbcraft_engine::{
-        ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL,
-        board::update::commands::{APPLY_UPDATE, PREVIEW_UPDATE},
+        APPLY_UPDATE, ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL, PREVIEW_UPDATE,
         library::sources,
+        persistence::{encode_documents, encode_packed, encode_packed_documents},
     };
     let mut base = Session::default();
     base.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -535,18 +535,19 @@ fn saved_design_retains_original_accepted_pins_across_desktop_save() {
     let original = base.snapshot().unwrap();
 
     // Build a saved copy with altered content at the original `starter:led-0402 v4` pin.
-    let key = ("starter".to_owned(), "led-0402".to_owned(), 4);
-    let mut drifted = (*original).clone();
-    let mut modified = (**original.board.definitions.get(&key).unwrap()).clone();
-    modified.pads[0].width_nm += 100_000;
-    Arc::make_mut(&mut drifted.board).definitions.insert(key, Arc::new(modified));
+    let mut docs = encode_documents(original.clone()).unwrap();
+    let pin_path = "library/footprints/starter/led-0402.r4.json";
+    let mut footprint: Value = serde_json::from_slice(docs.get(pin_path).unwrap()).unwrap();
+    let width = footprint["pads"][0]["width_nm"].as_i64().unwrap();
+    footprint["pads"][0]["width_nm"] = json!(width + 100_000);
+    docs.insert(pin_path.to_owned(), serde_json::to_vec(&footprint).unwrap());
 
     let folder = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(folder.path()).unwrap();
     let legacy = root.join("legacy.pc");
     let changed = root.join("changed.pc");
-    std::fs::write(&legacy, pcbcraft_engine::persistence::encode_packed(original).unwrap()).unwrap();
-    std::fs::write(&changed, pcbcraft_engine::persistence::encode_packed(Arc::new(drifted)).unwrap()).unwrap();
+    std::fs::write(&legacy, encode_packed(original).unwrap()).unwrap();
+    std::fs::write(&changed, encode_packed_documents(docs).unwrap()).unwrap();
 
     let mut h = crate::tests::fill_harness();
     h.set_size(egui::vec2(1600., 1050.));
@@ -598,7 +599,7 @@ fn saved_design_retains_original_accepted_pins_across_desktop_save() {
         let session = &mut h.state_mut().session;
         let rev = session.revision();
         session.apply(PLACE_RESISTOR, &json!({"x_nm":20_000_000,"y_nm":0,"expected_revision":rev})).unwrap();
-        let added = *session.project().unwrap().components.keys().next_back().unwrap();
+        let added = session.project().unwrap().components().last().unwrap().id();
         let rev = session.revision();
         session
             .apply(
