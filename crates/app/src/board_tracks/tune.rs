@@ -132,8 +132,6 @@ pub(crate) struct TuneTool {
     pub(crate) edited: bool,
     /// The display unit for the label, from the preferences.
     pub(crate) unit: Unit,
-    /// The ribbon's Bumps list was open last frame, so its closing can release the box's focus.
-    pub(crate) sides_open: bool,
 }
 
 impl TuneTool {
