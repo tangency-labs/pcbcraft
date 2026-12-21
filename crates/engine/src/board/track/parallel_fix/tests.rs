@@ -1323,8 +1323,8 @@ fn differential_pair_memberships_step_and_cancel_within_budget() {
     let project_id = s.project().unwrap().id;
     let scope = s.project().unwrap().net_scope();
     let pair_nets = json!([
-        {"kind": "persistent", "id": persistent[0], "project": project_id, "scope": scope},
-        {"kind": "persistent", "id": persistent[1], "project": project_id, "scope": scope},
+        ClassTarget::Persistent { project: project_id, scope, net: persistent[0] },
+        ClassTarget::Persistent { project: project_id, scope, net: persistent[1] },
     ]);
 
     let target = s.project().unwrap().board_target().unwrap();
@@ -1336,18 +1336,23 @@ fn differential_pair_memberships_step_and_cancel_within_budget() {
     let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": pair_nets}), &uncanceled).unwrap();
 
     let mut stepper = drc::parallel::PairAnalysisStepper::new(req.nets);
+    let terminals = source.snapshot.persistent_terminal_nets().unwrap().len();
+    assert!(terminals >= 2);
     let mut steps = 0usize;
+    let mut left = Vec::new();
     let analysis = loop {
         steps += 1;
-        if let Some(done) = stepper.step(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, 1) {
+        let done = stepper.step(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, 1);
+        left.extend(stepper.terminals_left());
+        if let Some(done) = done {
             break done;
         }
         assert!(steps < 10_000, "differential-pair stepper did not converge");
     };
     assert!(analysis.is_differential_pair);
-    assert!(steps > 10, "expected incremental stepping across tracks, persistent terminals, intent, and pair expansion, got {steps}");
+    assert_eq!(left, (0..=terminals).rev().collect::<Vec<_>>(), "each budget-1 step must read exactly one persistent terminal");
 
-    // Production job stepped with budget = 1 yields cleanly and honors cancellation mid-plan.
+    // Production job stepped with budget = 1 yields and honors cancellation between steps.
     let rev_before = s.revision();
     let params = json!({"nets": pair_nets, "expected_revision": rev_before});
     let mut job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
@@ -1360,10 +1365,17 @@ fn differential_pair_memberships_step_and_cancel_within_budget() {
     assert_eq!(s.revision(), rev_before);
 }
 
-/// A multi-segment collinear chain must resolve, probe monotonic jog clearance, and apply cleanly
-/// when `CopperEditJob` is stepped one work unit at a time.
+/// A multi-segment collinear chain must resolve and apply when `CopperEditJob` is stepped one work
+/// unit at a time. At 0.18 mm clearance the 0.15 mm starting gap already violates clearance, so the
+/// transitions pass only through the contour-by-contour check that they never move closer.
 #[test]
 fn collinear_chain_steps_within_budget_one_and_passes() {
+    for clearance_nm in [100_000, 180_000] {
+        collinear_chain_budget_one(clearance_nm);
+    }
+}
+
+fn collinear_chain_budget_one(clearance_nm: i64) {
     let mut s = fixture(2);
     let front = copper_layers(&s)[0];
     // Net 0: 4-segment collinear chain (4 x 10 mm) along y = 14.80 mm.
@@ -1387,7 +1399,7 @@ fn collinear_chain_steps_within_budget_one_and_passes() {
     );
     // Net 1: 40 mm straight run at y = 15.20 mm (0.15 mm edge gap).
     route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
-    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+    set_rules_with_limits(&mut s, clearance_nm, &[limit([None, None], "same", 200, 20)]);
     assert_eq!(parallel_findings(&s).len(), 1);
 
     let net0 = net_target(&s, 0);

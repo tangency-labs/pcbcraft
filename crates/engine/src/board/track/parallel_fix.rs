@@ -2103,111 +2103,111 @@ impl Planner {
                             *env.completed = env.completed.saturating_add(1);
                             Some(ready)
                         } else {
-                        let normal = normals[*normal_idx];
-                        if shift.is_none() {
-                            let prep = shift_prep.get_or_insert(ShiftPrepPhase::Base { idx: 0, needed: 0., any: false });
-                            let start_rem = remaining;
-                            match prep {
-                                ShiftPrepPhase::Base { idx, needed, any } => {
-                                    while remaining > 0 && *idx < other_indices.len() {
-                                        remaining -= 1;
-                                        let other = &tracks[other_indices[*idx]];
-                                        *idx += 1;
-                                        accumulate_shift_for_other(run, other, u, normal, active.target_gap_nm, needed, any);
-                                    }
-                                    if *idx >= other_indices.len() {
-                                        let raw = if *any { *needed } else { active.target_gap_nm as f64 - search.before_gap_nm };
-                                        let shift_nm = (raw.ceil() as i64).max(1);
-                                        *prep = ShiftPrepPhase::Nudge { shift_nm, step: 0, idx: 0, achieved: active.target_gap_nm as f64 };
-                                    }
-                                }
-                                ShiftPrepPhase::Nudge { shift_nm, step, idx, achieved } => {
-                                    while remaining > 0 && *step < MAX_OFFSET_NUDGE_NM {
-                                        if *idx < other_indices.len() {
+                            let normal = normals[*normal_idx];
+                            if shift.is_none() {
+                                let prep = shift_prep.get_or_insert(ShiftPrepPhase::Base { idx: 0, needed: 0., any: false });
+                                let start_rem = remaining;
+                                match prep {
+                                    ShiftPrepPhase::Base { idx, needed, any } => {
+                                        while remaining > 0 && *idx < other_indices.len() {
                                             remaining -= 1;
                                             let other = &tracks[other_indices[*idx]];
                                             *idx += 1;
-                                            let p_a = offset_point(run.start, u, run.facing_span[0], normal, *shift_nm as f64);
-                                            let p_b = offset_point(run.start, u, run.facing_span[1], normal, *shift_nm as f64);
-                                            let g = shifted_edge_gap_to_track(p_a, p_b, run.width_nm, other);
-                                            *achieved = achieved.min(g);
-                                        } else if *achieved + 0.01 >= active.target_gap_nm as f64 {
-                                            *step = MAX_OFFSET_NUDGE_NM;
-                                            break;
-                                        } else {
-                                            *shift_nm += 1;
-                                            *step += 1;
-                                            *idx = 0;
-                                            *achieved = active.target_gap_nm as f64;
+                                            accumulate_shift_for_other(run, other, u, normal, active.target_gap_nm, needed, any);
+                                        }
+                                        if *idx >= other_indices.len() {
+                                            let raw = if *any { *needed } else { active.target_gap_nm as f64 - search.before_gap_nm };
+                                            let shift_nm = (raw.ceil() as i64).max(1);
+                                            *prep = ShiftPrepPhase::Nudge { shift_nm, step: 0, idx: 0, achieved: active.target_gap_nm as f64 };
                                         }
                                     }
-                                    if *step >= MAX_OFFSET_NUDGE_NM {
-                                        let final_shift = *shift_nm;
-                                        let jog_along = nominal_jog_along(run, final_shift);
-                                        *shift = Some((final_shift, jog_along));
-                                        *shift_prep = None;
+                                    ShiftPrepPhase::Nudge { shift_nm, step, idx, achieved } => {
+                                        while remaining > 0 && *step < MAX_OFFSET_NUDGE_NM {
+                                            if *idx < other_indices.len() {
+                                                remaining -= 1;
+                                                let other = &tracks[other_indices[*idx]];
+                                                *idx += 1;
+                                                let p_a = offset_point(run.start, u, run.facing_span[0], normal, *shift_nm as f64);
+                                                let p_b = offset_point(run.start, u, run.facing_span[1], normal, *shift_nm as f64);
+                                                let g = shifted_edge_gap_to_track(p_a, p_b, run.width_nm, other);
+                                                *achieved = achieved.min(g);
+                                            } else if *achieved + 0.01 >= active.target_gap_nm as f64 {
+                                                *step = MAX_OFFSET_NUDGE_NM;
+                                                break;
+                                            } else {
+                                                *shift_nm += 1;
+                                                *step += 1;
+                                                *idx = 0;
+                                                *achieved = active.target_gap_nm as f64;
+                                            }
+                                        }
+                                        if *step >= MAX_OFFSET_NUDGE_NM {
+                                            let final_shift = *shift_nm;
+                                            let jog_along = nominal_jog_along(run, final_shift);
+                                            *shift = Some((final_shift, jog_along));
+                                            *shift_prep = None;
+                                        }
                                     }
                                 }
+                                *env.completed = env.completed.saturating_add(start_rem - remaining);
+                                continue;
                             }
+                            let Some((shift_nm, jog_along)) = *shift else { continue };
+                            if space_check.is_none() {
+                                remaining -= 1;
+                                *env.completed = env.completed.saturating_add(1);
+                                let anchor = if *anchor_idx == 0 { Anchor::End } else { Anchor::Start };
+                                let move_len = (*target_offset_len + 2. * jog_along as f64).min(run.length_nm);
+                                let (s0, s1) = match anchor {
+                                    Anchor::End => {
+                                        let s1 = run.facing_span[1].min(run.length_nm);
+                                        let s0 = (s1 - move_len).max(0.);
+                                        let s1 = (s0 + move_len).min(run.length_nm);
+                                        (s0, s1)
+                                    }
+                                    Anchor::Start => {
+                                        let s0 = run.facing_span[0].max(0.);
+                                        let s1 = (s0 + move_len).min(run.length_nm);
+                                        let s0 = (s1 - move_len).max(0.);
+                                        (s0, s1)
+                                    }
+                                };
+                                let Some(jog) = build_jog_path(run, s0, s1, normal, shift_nm) else {
+                                    let first_track = run.tracks[0];
+                                    search.record_error(CommandError::InvalidParams(format!(
+                                        "track {first_track} is too short to accommodate a 45-degree spacing transition of {shift_nm} nm"
+                                    )));
+                                    search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                                    continue;
+                                };
+                                *space_check = Some(Box::new(SpaceCheckWork::new(jog, move_len, run)));
+                                continue;
+                            }
+                            let side = &search.sides[side_idx];
+                            let start_rem = remaining;
+                            let Some(check) = space_check.as_mut() else { continue };
+                            let check_res = check.step(
+                                view,
+                                env.query,
+                                run,
+                                side.mover_net,
+                                side.other_net,
+                                search.target.layers == ParallelLayers::Same,
+                                &mut remaining,
+                            );
                             *env.completed = env.completed.saturating_add(start_rem - remaining);
-                            continue;
-                        }
-                        let Some((shift_nm, jog_along)) = *shift else { continue };
-                        if space_check.is_none() {
-                            remaining -= 1;
-                            *env.completed = env.completed.saturating_add(1);
-                            let anchor = if *anchor_idx == 0 { Anchor::End } else { Anchor::Start };
-                            let move_len = (*target_offset_len + 2. * jog_along as f64).min(run.length_nm);
-                            let (s0, s1) = match anchor {
-                                Anchor::End => {
-                                    let s1 = run.facing_span[1].min(run.length_nm);
-                                    let s0 = (s1 - move_len).max(0.);
-                                    let s1 = (s0 + move_len).min(run.length_nm);
-                                    (s0, s1)
+                            match check_res {
+                                Ok(false) => continue,
+                                Ok(true) => {
+                                    *ready_jog = space_check.take().map(|done| (shift_nm, done.jog, done.move_len));
+                                    continue;
                                 }
-                                Anchor::Start => {
-                                    let s0 = run.facing_span[0].max(0.);
-                                    let s1 = (s0 + move_len).min(run.length_nm);
-                                    let s0 = (s1 - move_len).max(0.);
-                                    (s0, s1)
+                                Err(error) => {
+                                    search.record_error(error);
+                                    search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
+                                    continue;
                                 }
-                            };
-                            let Some(jog) = build_jog_path(run, s0, s1, normal, shift_nm) else {
-                                let first_track = run.tracks[0];
-                                search.record_error(CommandError::InvalidParams(format!(
-                                    "track {first_track} is too short to accommodate a 45-degree spacing transition of {shift_nm} nm"
-                                )));
-                                search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
-                                continue;
-                            };
-                            *space_check = Some(Box::new(SpaceCheckWork::new(jog, move_len, run)));
-                            continue;
-                        }
-                        let side = &search.sides[side_idx];
-                        let start_rem = remaining;
-                        let Some(check) = space_check.as_mut() else { continue };
-                        let check_res = check.step(
-                            view,
-                            env.query,
-                            run,
-                            side.mover_net,
-                            side.other_net,
-                            search.target.layers == ParallelLayers::Same,
-                            &mut remaining,
-                        );
-                        *env.completed = env.completed.saturating_add(start_rem - remaining);
-                        match check_res {
-                            Ok(false) => continue,
-                            Ok(true) => {
-                                *ready_jog = space_check.take().map(|done| (shift_nm, done.jog, done.move_len));
-                                continue;
                             }
-                            Err(error) => {
-                                search.record_error(error);
-                                search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
-                                continue;
-                            }
-                        }
                         }
                     }
                 }

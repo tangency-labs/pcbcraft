@@ -718,22 +718,15 @@ enum TerminalLookup {
     Live(crate::Connectivity),
 }
 
+type TerminalEntries = std::collections::btree_map::IntoIter<(u64, String), Uuid>;
+
 enum PairMembershipsPhase {
     Init,
-    Terminals {
-        lookup: Box<TerminalLookup>,
-        entries: std::collections::btree_map::IntoIter<(u64, String), Uuid>,
-    },
-    Intent {
-        entries: std::collections::btree_map::IntoIter<Uuid, usize>,
-    },
-    Expand {
-        pair_idx: usize,
-        pos_list: Vec<usize>,
-        neg_list: Vec<usize>,
-        pos_idx: usize,
-        neg_idx: usize,
-    },
+    ResolveTerminals { lookup: Box<TerminalLookup> },
+    Terminals { lookup: Box<TerminalLookup>, entries: TerminalEntries },
+    ResolveIntent,
+    Intent { entries: std::collections::btree_map::IntoIter<Uuid, usize> },
+    Expand { pair_idx: usize, pos_list: Vec<usize>, neg_list: Vec<usize>, pos_idx: usize, neg_idx: usize },
 }
 
 impl PairMembershipsBuilder {
@@ -754,15 +747,23 @@ impl PairMembershipsBuilder {
                         Some(baseline) => TerminalLookup::Baseline(baseline.terminal_nets()),
                         None => TerminalLookup::Live(project.electrical_connectivity()),
                     });
+                    self.phase = PairMembershipsPhase::ResolveTerminals { lookup };
+                    // Each whole-project resolution is one shared call: end the step after it, so
+                    // cancellation is honored before the next one.
+                    *remaining = 0;
+                }
+                PairMembershipsPhase::ResolveTerminals { .. } => {
                     let entries = project.persistent_terminal_nets().unwrap_or_default().into_iter();
-                    self.phase = PairMembershipsPhase::Terminals { lookup, entries };
+                    let resolved = std::mem::replace(&mut self.phase, PairMembershipsPhase::ResolveIntent);
+                    if let PairMembershipsPhase::ResolveTerminals { lookup } = resolved {
+                        self.phase = PairMembershipsPhase::Terminals { lookup, entries };
+                    }
+                    *remaining = 0;
                 }
                 PairMembershipsPhase::Terminals { lookup, entries } => {
                     while *remaining > 0 {
                         let Some(((component, terminal), net)) = entries.next() else {
-                            *remaining -= 1;
-                            let entries = project.board_intent_memberships().ids.into_iter();
-                            self.phase = PairMembershipsPhase::Intent { entries };
+                            self.phase = PairMembershipsPhase::ResolveIntent;
                             break;
                         };
                         *remaining -= 1;
@@ -772,6 +773,11 @@ impl PairMembershipsBuilder {
                         };
                         self.members.entry(net).or_default().extend(member);
                     }
+                }
+                PairMembershipsPhase::ResolveIntent => {
+                    let entries = project.board_intent_memberships().ids.into_iter();
+                    self.phase = PairMembershipsPhase::Intent { entries };
+                    *remaining = 0;
                 }
                 PairMembershipsPhase::Intent { entries } => {
                     while *remaining > 0 {
@@ -956,6 +962,18 @@ pub(in crate::board) struct PairAnalysisStepper {
 }
 
 impl PairAnalysisStepper {
+    /// Persistent terminals still to charge, while the differential-pair stage is reading them.
+    #[cfg(test)]
+    pub(in crate::board) fn terminals_left(&self) -> Option<usize> {
+        match &self.phase {
+            PairAnalysisPhase::PairMemberships { builder } => match &builder.phase {
+                PairMembershipsPhase::Terminals { entries, .. } => Some(entries.len()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(in crate::board) fn new(nets: [usize; 2]) -> Self {
         Self {
             nets,
