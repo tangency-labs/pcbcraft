@@ -1068,7 +1068,18 @@ pub(super) fn show(
         hatch_unconfirmed_previews,
         state.preview_selection,
     );
-    if let Some(hl) = pour_highlight
+    // Preview the authored boundary even when its zone has no completed pour.
+    let hovered = state.zones.browser_hover.and_then(|id| {
+        let zone = project.zones().iter().find(|zone| zone.id == id)?;
+        let layer = zone
+            .layers
+            .iter()
+            .copied()
+            .filter(|layer| !state.hidden_layers.contains(&layer.to_string()))
+            .max_by_key(|layer| Some(*layer) == active_copper)?;
+        Some(crate::board_panels::pour_inspector::PourKey { zone: id, layer })
+    });
+    if let Some(hl) = hovered.or(pour_highlight)
         && let Some(zone) = project.zones().iter().find(|zone| zone.id == hl.zone && zone.on_layer(hl.layer))
         && let Some(layer) = project.layers().into_iter().find(|layer| layer.id == hl.layer)
     {
