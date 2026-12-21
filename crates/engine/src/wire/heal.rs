@@ -484,9 +484,7 @@ impl Edit {
     /// Store the zero-length wire of [`Self::link_pins`] between pins known to be on different nets.
     fn push_link(&mut self, a: WireEndpoint, b: WireEndpoint, at: Point) -> Result<(), CommandError> {
         self.attachments.check(at)?;
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let ordinal = self.id()?;
         Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints: [a.min(b), a.max(b)], bends: None, locked: false });
         Ok(())

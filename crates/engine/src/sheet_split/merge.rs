@@ -1092,11 +1092,9 @@ impl Session {
         let relocated = relocated_label_anchors(project, plan);
         let mut cursor = self.next_object_id()?;
         let next = merge(project, plan, &mut cursor)?;
-        if next.components.len() > crate::schematic::MAX_SYMBOLS
-            || next.sheets.iter().map(|sheet| sheet.wires.len()).sum::<usize>() > crate::schematic::wiring::MAX_WIRES
-        {
-            return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
-        }
+        crate::limits::check("part_instances", crate::schematic::MAX_SYMBOLS, next.components.len()).map_err(CommandError::CapExceeded)?;
+        crate::limits::check("wires", crate::schematic::wiring::MAX_WIRES, next.sheets.iter().map(|sheet| sheet.wires.len()).sum())
+            .map_err(CommandError::CapExceeded)?;
         Ok((next, relocated))
     }
 
