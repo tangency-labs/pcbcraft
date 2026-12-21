@@ -763,13 +763,17 @@ impl Card {
                 p.line_segment([camera.screen(track.start, rect), camera.screen(track.end, rect)], (4., color));
             }
         }
-        if board
+        let visible_copper: Vec<_> = board
             .layers()
             .iter()
-            .any(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()))
-        {
+            .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()))
+            .map(|layer| layer.id)
+            .collect();
+        if !visible_copper.is_empty() {
             for via in board.vias() {
-                if let Some(&color) = objects.get(&via.id) {
+                if let Some(&color) = objects.get(&via.id)
+                    && visible_copper.iter().any(|&layer| via.reaches(layer))
+                {
                     p.circle_stroke(camera.screen(via.at, rect), 6., (3., color));
                 }
             }

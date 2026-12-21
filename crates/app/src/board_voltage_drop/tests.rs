@@ -4,7 +4,7 @@ use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
 #[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::{
-    ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, SET_BOARD_SETUP,
+    ADD_TRACKS, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, SET_BOARD_SETUP,
     board::{
         setup::{LayerPurpose, Side},
         update::INITIALIZE_BASELINE,
@@ -21,6 +21,11 @@ fn fixture() -> (Harness<'static, PcbApp>, BoardTarget, Uuid, PadAddress, PadAdd
 /// A partial track leaves the far pad disconnected from the seed and its pad.
 #[cfg(not(target_arch = "wasm32"))]
 fn trial_fixture(partial: bool) -> (Harness<'static, PcbApp>, BoardTarget, Uuid, PadAddress, PadAddress) {
+    trial_fixture_with_layers(partial, 2)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn trial_fixture_with_layers(partial: bool, copper_layers: u8) -> (Harness<'static, PcbApp>, BoardTarget, Uuid, PadAddress, PadAddress) {
     let mut h = crate::tests::harness();
     h.set_size(egui::vec2(1550., 1000.));
     h.state_mut().browser.open = false;
@@ -39,7 +44,7 @@ fn trial_fixture(partial: bool) -> (Harness<'static, PcbApp>, BoardTarget, Uuid,
     }
     edit(&mut h, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
     edit(&mut h, INITIALIZE_BASELINE, json!({}));
-    edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":copper_layers,"resolve_existing_footprints":true}));
     let (target, mut setup) = {
         let project = h.state().session.project().unwrap();
         (project.board_target().unwrap(), serde_json::to_value(project.board_setup().unwrap()).unwrap())
@@ -116,6 +121,79 @@ fn disconnected_island_overlay_follows_trial_lifetime() {
     assert!(card.current_islands(target, root + 1, revision).is_empty());
     card.open = false;
     assert!(card.current_islands(target, root, revision).is_empty());
+}
+
+/// Island via rings are restricted to vias whose span reaches a visible copper layer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn island_via_rings_follow_via_span_visibility() {
+    let (mut h, target, track, load, source) = trial_fixture_with_layers(true, 4);
+    let context = h.state_mut().session.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":target.board,"track":track})).unwrap();
+    let net_target = context["voltage_drop_context"]["net"]["target"].clone();
+    let copper: Vec<Uuid> = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .layers()
+        .iter()
+        .filter(|layer| layer.purpose == LayerPurpose::Copper)
+        .map(|layer| layer.id)
+        .collect();
+    assert_eq!(copper.len(), 4);
+    let through_at = pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 4_000_000 };
+    let blind_at = pcbcraft_engine::schematic::Point { x_nm: 10_000_000, y_nm: 4_000_000 };
+    for mut params in [
+        json!({"board":target.board,"target":net_target,"at":through_at}),
+        json!({"board":target.board,"target":net_target,"at":blind_at,"span":{"start":copper[2],"end":copper[3]}}),
+    ] {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(ADD_VIA, &params);
+        assert!(h.state().message.is_none(), "{ADD_VIA}: {:?}", h.state().message);
+    }
+    let app = h.state_mut();
+    let root = app.session.history_root_revision();
+    let revision = app.session.revision();
+    let view = &mut app.views.active;
+    let card = &mut view.board.voltage_drop;
+    card.bind(Opening { board: target, root }, &mut app.session, track);
+    let draft = card.draft.as_mut().unwrap();
+    draft.source = Some(source);
+    draft.loads.push(Load { pad: load, current: "500 mA".into() });
+    card.run(&mut app.session);
+    let islands = card.current_islands(target, root, revision);
+    assert_eq!(islands.len(), 4, "{card:?}");
+    let board = app.session.project().unwrap().board_view(target).unwrap();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1550., 1000.));
+    let through_screen = view.camera.screen(through_at, rect);
+    let blind_screen = view.camera.screen(blind_at, rect);
+    let paint = |hidden: &BTreeSet<String>| {
+        let mut output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            card.paint_islands(ui.painter(), rect, &view.camera, board, hidden, root, revision);
+        });
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let has_via_ring = |shapes: &[egui::epaint::ClippedShape], center: egui::Pos2| {
+        shapes.iter().any(|item| {
+            matches!(&item.shape, egui::Shape::Circle(circle) if (circle.radius - 6.).abs() < 1e-3 && (circle.center - center).length() < 1e-2)
+        })
+    };
+    let all_visible = paint(&BTreeSet::new());
+    assert!(has_via_ring(&all_visible, through_screen));
+    assert!(has_via_ring(&all_visible, blind_screen));
+    let hide_span = paint(&[copper[2].to_string(), copper[3].to_string()].into());
+    assert!(has_via_ring(&hide_span, through_screen));
+    assert!(!has_via_ring(&hide_span, blind_screen));
+    assert!(hide_span.iter().any(|item| matches!(&item.shape, egui::Shape::LineSegment { .. })));
+    let only_inner2_visible = paint(&[copper[0].to_string(), copper[1].to_string(), copper[3].to_string()].into());
+    assert!(has_via_ring(&only_inner2_visible, through_screen));
+    assert!(has_via_ring(&only_inner2_visible, blind_screen));
+    let all_hidden = paint(&copper.iter().map(Uuid::to_string).collect());
+    assert!(!has_via_ring(&all_hidden, through_screen));
+    assert!(!has_via_ring(&all_hidden, blind_screen));
 }
 
 /// Exercise the production editor dispatcher and issue the same authority as the real endpoint.

@@ -33,9 +33,12 @@ optional; without one the check does not make a pass/fail judgment.
 If a load cannot reach the source, the trial is **Unsupported**. The card lists
 every island, starting with the one marked **(source)** and including islands
 with no requested load. Match the legend colors to visible tracks, via rings
-and pin rings on Layout. Hover over
-an island to see its pins. Closing the card or changing the board removes the
-highlight; run again after an edit.
+and pin rings on Layout. Hover over an island to see its pins. Closing the card
+or changing the board removes the highlight; run again after an edit. Other
+model refusals or missing facts (such as an unspecified track copper thickness,
+which returns **Unknown**) take precedence over reachability and do not list
+islands even when a load is disconnected; resolve those reasons first and run
+the trial again.
 
 On this refusal, `voltage_drop.islands` contains one entry per disconnected
 component: `source` (true only for the first entry, which contains the source
