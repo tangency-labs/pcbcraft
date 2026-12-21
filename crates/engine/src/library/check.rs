@@ -2637,7 +2637,7 @@ fn min_outside_margin_on_piece(
         let d0 = fu - gv_u;
         let d1 = fv - gu_v;
         let alpha = d0 / (d0 + d1);
-        let lb = fu + alpha * (gu_v - fu);
+        let lb = (fu + alpha * (gu_v - fu)).min(fv + (1. - alpha) * (gv_u - fv));
         Some(MarginInterval { u, iu, fu, v, iv, fv, lb, alpha, prefer_bisect })
     };
 
@@ -2658,10 +2658,7 @@ fn min_outside_margin_on_piece(
         };
         let item = queue.swap_remove(pos);
         // The least remaining bound must not change either the verdict or the reported nanometres.
-        // Allow only local IEEE-754 ULP rounding slack around `best.floor()` so exact-integer
-        // handoffs at non-dyadic `t` do not bisect to adjacent floats over 1-ULP noise.
-        let ulp_tol = (16. * f64::EPSILON * best.abs().max(1.)).min(1e-3);
-        if !limit.broken_by(item.lb) || (limit.broken_by(best) && item.lb >= best.floor() - ulp_tol) {
+        if !limit.broken_by(item.lb) || (limit.broken_by(best) && item.lb >= best.floor()) {
             break;
         }
         let frac = if item.prefer_bisect || !(item.alpha > 0. && item.alpha < 1.) { 0.5 } else { item.alpha };
@@ -2673,8 +2670,9 @@ fn min_outside_margin_on_piece(
                 let coord = pu.0.abs().max(pu.1.abs()).max(pv.0.abs()).max(pv.1.abs());
                 let term = terms[item.iu].coord_scale().max(terms[item.iv].coord_scale());
                 let scale = best.abs().max(coord).max(term).max(1.);
-                let adj_tol = (32. * f64::EPSILON * scale + (pv.0 - pu.0).hypot(pv.1 - pu.1)).min(1e-3);
-                if limit.broken_by(best) && (item.lb >= best.floor() - adj_tol || best - item.lb <= adj_tol) {
+                let step = (pv.0 - pu.0).hypot(pv.1 - pu.1);
+                let adj_tol = 32. * f64::EPSILON * scale + step;
+                if limit.broken_by(best) && adj_tol <= 1e-3 && best - item.lb <= adj_tol {
                     continue;
                 }
                 return Err(CheckError::TooLarge { what: "Courtyard subdivision precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize });

@@ -3598,6 +3598,47 @@ fn non_convex_courtyard_exact_integer_non_dyadic_handoffs_do_not_abort() {
     assert_eq!(margin.floor() as i64, -12);
 }
 
+/// A representable handoff just below an integer floor must still be split and evaluated rather
+/// than pruned by premature ULP slack before the first subdivision.
+#[test]
+fn non_convex_courtyard_representable_handoff_crossing_floor_is_evaluated() {
+    let mm = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let nm = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let p0 = nm(29_999_999, -59_999_999);
+    let p1 = nm(30_000_001, -3);
+    for (start, end) in [(p0, p1), (p1, p0)] {
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.objects.clear();
+        let pad = land("1", -5_000_000, (400_000, 400_000), PadShape::Rectangle, None);
+        item.objects.insert(1, Primitive::Pad { pad });
+        let rect_a = Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            graphic: Graphic { geometry: Geometry::Rectangle { min: mm(-10, -70), max: mm(0, 10) }, stroke_nm: 10_000, fill: Fill::None },
+        };
+        let rect_b = Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            graphic: Graphic { geometry: Geometry::Rectangle { min: mm(-10, 0), max: mm(40, 10) }, stroke_nm: 10_000, fill: Fill::None },
+        };
+        let fab = Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Fabrication,
+            graphic: Graphic { geometry: Geometry::Polyline { points: vec![start, end], closed: false }, stroke_nm: 100_000, fill: Fill::None },
+        };
+        item.objects.insert(2, Primitive::Artwork { artwork: rect_a });
+        item.objects.insert(3, Primitive::Artwork { artwork: rect_b });
+        item.objects.insert(4, Primitive::Artwork { artwork: fab });
+        let report = check(&Capture::from_item(&item).unwrap());
+        assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+        assert_eq!(report.findings()[0].measured, Quantity { value: -30_000_001, unit: Unit::Nm });
+        assert_eq!(report.findings()[0].fabrication, [FabricationRef::Artwork { index: 2 }]);
+    }
+}
+
 /// Exceeding the native format limits for graphics, artwork or silkscreen is a capture error.
 #[test]
 fn oversized_graphics_artwork_or_silkscreen_is_an_error() {
