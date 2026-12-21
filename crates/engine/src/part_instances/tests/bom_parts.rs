@@ -331,7 +331,7 @@ fn exclude_from_board_owner_keeps_attached_bom_parts_in_bom() {
     let dnp_col = lite_per_part.columns.iter().position(|c| c == "DNP").unwrap();
     let dnp_screw = lite_per_part.rows.iter().find(|r| r[1] == "M3 screw").unwrap();
     assert_eq!(dnp_screw[dnp_col], "DNP");
-    assert_eq!(lite_per_part.totals.fields["Cost"].value, "");
+    assert!(!lite_per_part.totals.fields.contains_key("Cost"));
 
     let lite_grouped = s.bom_view(&json!({"grouped":true,"variant":variant})).unwrap();
     assert_eq!(lite_grouped.rows.len(), 1);
