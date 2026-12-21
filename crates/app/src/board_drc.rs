@@ -866,7 +866,7 @@ impl Drc {
         let short = area.height() < 300. && self.lower_strip(self.canvas).is_none();
         let mut panel = std::mem::take(&mut self.panel);
         let summary = self.result.as_ref().filter(|ran| ran.current(session, board)).map(|ran| Self::report_summary(&ran.report));
-        let collapsed_summary = self.collapsed.then(|| self.collapsed_summary_candidates(board, session)).unwrap_or_default();
+        let collapsed_summary = if self.collapsed { self.collapsed_summary_candidates(board, session) } else { Vec::new() };
         let id = ui.scope_id().with("board_drc");
         let (rect, collapse, header_close) =
             panel.show_responsive(ui, id, "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", summary, &collapsed_summary, |ui| {
