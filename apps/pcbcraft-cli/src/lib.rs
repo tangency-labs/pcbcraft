@@ -107,8 +107,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         leaves out do-not-populate parts and placements waiting for removal.
                         With --copper, unavailable pours or via teardrops stop the export.
                         The board needs a Board Outline and a finished thickness in Board Setup. Parts
-                        with no readable model are listed. The project is read without a lock and
-                        never changed; the same project always gives the same file. Use a new
+                        with unavailable models or without redistribution permission are listed.
+                        A model size or hash mismatch stops export. The project is unchanged. Use a new
                         output path outside the input project folder, if any.
        pcbcraft-cli check PROJECT [--erc] [--drc] [--fail-on error|warning|none] [--json FILE]
                         Run the electrical and design rules checks and print a summary. --erc or
@@ -441,7 +441,7 @@ impl CliHeadless {
         json!({
             "id": EXPORT_STEP_COMMAND,
             "title": "Export STEP Assembly",
-            "summary": "Write the board solid and each placed footprint's bound 3D model as one AP242 STEP assembly at a new absolute path, as File › Export STEP… does. Component occurrences are named by reference designator; the board is `board`. The board needs a Board Outline and a declared finished thickness. Footprints whose model cannot be read get no body and are listed in `unbound` with the reason; parts left out by `exclude_dnp` are listed in `excluded`. The same project and options always give the same bytes. An existing file, or one inside the opened project folder, is refused. Edit-scope sessions only; the project is never changed.",
+            "summary": "Write the board solid and each placed footprint's bound 3D model as one AP242 STEP assembly at a new absolute path, as File › Export STEP… does. Component occurrences are named by reference designator; the board is `board`. The board needs a Board Outline and a declared finished thickness. Missing or unreadable models are listed in `unbound`; models without redistribution permission and parts left out by the options are listed in `excluded`. A selected model's size or hash mismatch stops export. Identical inputs give identical bytes. An existing file, or one inside the opened project folder, is refused. Edit-scope sessions only; the project is never changed.",
             "params": {
                 "type": "object",
                 "additionalProperties": false,

@@ -14,7 +14,7 @@ never change the project.
   and the declared finished thickness, as in the
   [geometry kernel](../design/geometry-kernel.md#board-assembly). Its occurrence
   is named `board`.
-- **One occurrence per placed footprint with a readable model**, named by its
+- **One occurrence per placed footprint with a readable, redistributable model**, named by its
   reference designator (`R1`, `U3`). A reference that another written
   placement also has is followed by the placement ID, as in
   `R? (footprint-12)`, and an empty reference is replaced by the placement ID,
@@ -69,8 +69,8 @@ reader refused one of its solids.
 
 - **MCP (`pcb.export_step`)** returns structured lists of `components` (each
   written part's reference and placement ID), `excluded` (parts left out by
-  redistribution policy or by `exclude_dnp`, each with `do_not_populate` or `pending_removal`, or all
-  placements with `components_disabled` for board-only export), and
+  redistribution policy, `do_not_populate` or `pending_removal` when `exclude_dnp`
+  is on, or `components_disabled` for board-only export), and
   `unbound` (each placed footprint that got no body, with `reason`), together
   with `origin_nm`, `copper_layers`, `thickness_nm`, `bytes` and `path`.
 - **CLI (`pcbcraft-cli export-step`)** prints the written component count, the

@@ -174,13 +174,49 @@ fn offline_step_body_omits_the_whole_imported_footprint() {
     assert!(notices[0].contains("H1") && notices[0].contains("H2") && notices[0].contains("linked STEP body unavailable"));
 }
 
-/// Model geometry is opt-in for publication, not opt-out.
+/// A linked model with no redistribution grant must not even reach the byte reader. The same
+/// reader returning incorrect bytes for an allowed model must stop the entire assembly.
 #[test]
-fn only_allowed_models_can_be_published() {
-    use super::{Redistribution, redistribution_exclusion};
-    assert_eq!(redistribution_exclusion(Redistribution::Allowed), None);
-    assert_eq!(redistribution_exclusion(Redistribution::NotAllowed), Some("redistribution_not_allowed"));
-    assert_eq!(redistribution_exclusion(Redistribution::Unknown), Some("redistribution_unknown"));
+fn linked_model_policy_precedes_verification() {
+    use pcbcraft_engine::library::sources::{Catalog, NativeSource};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut session = example();
+    let choices: Vec<_> =
+        session.project().unwrap().placed_models().iter().map(|model| json!({"model":model.record.reference(),"mode":"link"})).collect();
+    apply(&mut session, "project.set_model_storage", json!({"default":"link", "models": choices}));
+    let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let manifest = json!({"format":"pcbcraft-library/1","id":"reader-demo","name":"Reader demo","license":"MIT"});
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let source = NativeSource::load(&[("library.json".into(), manifest.to_string())].into()).unwrap().with_model_reader(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![0])
+    });
+    let mut catalog = Catalog::default();
+    catalog.install("demo", Arc::new(source)).unwrap();
+    for policy in ["not_allowed", "unknown", "allowed"] {
+        for (_, bytes) in docs.iter_mut().filter(|(path, _)| path.starts_with("library/models/")) {
+            let mut record: Value = serde_json::from_slice(bytes).unwrap();
+            record["redistribution"] = json!(policy);
+            *bytes = serde_json::to_vec(&record).unwrap();
+        }
+        session.open_snapshot(decode_documents(&docs).unwrap());
+        let result = export(session.project().unwrap(), board_view(&session), Some(&catalog), Options::default());
+        if policy == "allowed" {
+            assert!(matches!(result, Err(AssemblyError::ModelIntegrity(_))));
+            assert_eq!(reads.load(Ordering::Relaxed), 1);
+        } else {
+            let output = result.unwrap();
+            assert_eq!(occurrences(&output), ["board"]);
+            assert_eq!(output.excluded.len(), 14);
+            let reason = format!("redistribution_{policy}");
+            assert!(output.excluded.iter().all(|part| part.reason.as_deref() == Some(reason.as_str())));
+            assert_eq!(reads.load(Ordering::Relaxed), 0);
+        }
+    }
 }
 
 /// The same snapshot and options give the same bytes, from a fresh session too.
