@@ -2518,6 +2518,7 @@ export interface CommandSignatures {
           "kind": "copper";
           "layer": string;
           "material"?: never;
+          "metal"?: never;
           "role"?: ("signal" | "plane" | "mixed");
           "thickness_basis"?: ("nominal" | "minimum");
           "thickness_nm"?: number;
@@ -2551,9 +2552,40 @@ export interface CommandSignatures {
           "kind": "dielectric";
           "layer"?: never;
           "material"?: string;
+          "metal"?: never;
           "role"?: never;
           "thickness_basis"?: never;
           "thickness_nm"?: number;
+          "thickness_tolerance_nm"?: number;
+        } | {
+          "base_copper"?: never;
+          "construction"?: never;
+          "id": string;
+          "kind": "thermal_dielectric";
+          "layer"?: never;
+          "material": {
+            "id": string;
+            "revision": number;
+          };
+          "metal"?: never;
+          "role"?: never;
+          "thickness_basis"?: never;
+          "thickness_nm": number;
+          "thickness_tolerance_nm"?: number;
+        } | {
+          "base_copper"?: never;
+          "construction"?: never;
+          "id": string;
+          "kind": "metal_base";
+          "layer"?: never;
+          "material": {
+            "id": string;
+            "revision": number;
+          };
+          "metal": ("aluminium" | "copper");
+          "role"?: never;
+          "thickness_basis"?: never;
+          "thickness_nm": number;
           "thickness_tolerance_nm"?: number;
         })>;
       };
@@ -2998,7 +3030,7 @@ export interface CommandSignatures {
   }): unknown;
   "pcb.initialize_board_setup"(options: {
     "board"?: string;
-    "copper_layers": number;
+    "copper_layers": (1 | number);
     "expected_revision": number;
     "resolve_existing_footprints"?: boolean;
     "setup"?: {
@@ -3149,6 +3181,7 @@ export interface CommandSignatures {
           "kind": "copper";
           "layer": string;
           "material"?: never;
+          "metal"?: never;
           "role"?: ("signal" | "plane" | "mixed");
           "thickness_basis"?: ("nominal" | "minimum");
           "thickness_nm"?: number;
@@ -3182,9 +3215,40 @@ export interface CommandSignatures {
           "kind": "dielectric";
           "layer"?: never;
           "material"?: string;
+          "metal"?: never;
           "role"?: never;
           "thickness_basis"?: never;
           "thickness_nm"?: number;
+          "thickness_tolerance_nm"?: number;
+        } | {
+          "base_copper"?: never;
+          "construction"?: never;
+          "id": string;
+          "kind": "thermal_dielectric";
+          "layer"?: never;
+          "material": {
+            "id": string;
+            "revision": number;
+          };
+          "metal"?: never;
+          "role"?: never;
+          "thickness_basis"?: never;
+          "thickness_nm": number;
+          "thickness_tolerance_nm"?: number;
+        } | {
+          "base_copper"?: never;
+          "construction"?: never;
+          "id": string;
+          "kind": "metal_base";
+          "layer"?: never;
+          "material": {
+            "id": string;
+            "revision": number;
+          };
+          "metal": ("aluminium" | "copper");
+          "role"?: never;
+          "thickness_basis"?: never;
+          "thickness_nm": number;
           "thickness_tolerance_nm"?: number;
         })>;
       };
@@ -3666,6 +3730,7 @@ export interface CommandSignatures {
           "kind": "copper";
           "layer": string;
           "material"?: never;
+          "metal"?: never;
           "role"?: ("signal" | "plane" | "mixed");
           "thickness_basis"?: ("nominal" | "minimum");
           "thickness_nm"?: number;
@@ -3699,9 +3764,40 @@ export interface CommandSignatures {
           "kind": "dielectric";
           "layer"?: never;
           "material"?: string;
+          "metal"?: never;
           "role"?: never;
           "thickness_basis"?: never;
           "thickness_nm"?: number;
+          "thickness_tolerance_nm"?: number;
+        } | {
+          "base_copper"?: never;
+          "construction"?: never;
+          "id": string;
+          "kind": "thermal_dielectric";
+          "layer"?: never;
+          "material": {
+            "id": string;
+            "revision": number;
+          };
+          "metal"?: never;
+          "role"?: never;
+          "thickness_basis"?: never;
+          "thickness_nm": number;
+          "thickness_tolerance_nm"?: number;
+        } | {
+          "base_copper"?: never;
+          "construction"?: never;
+          "id": string;
+          "kind": "metal_base";
+          "layer"?: never;
+          "material": {
+            "id": string;
+            "revision": number;
+          };
+          "metal": ("aluminium" | "copper");
+          "role"?: never;
+          "thickness_basis"?: never;
+          "thickness_nm": number;
           "thickness_tolerance_nm"?: number;
         })>;
       };
@@ -4840,6 +4936,7 @@ export interface CommandSignatures {
           "kind": "copper";
           "layer": string;
           "material"?: never;
+          "metal"?: never;
           "role"?: ("signal" | "plane" | "mixed");
           "thickness_basis"?: ("nominal" | "minimum");
           "thickness_nm"?: number;
@@ -4873,9 +4970,40 @@ export interface CommandSignatures {
           "kind": "dielectric";
           "layer"?: never;
           "material"?: string;
+          "metal"?: never;
           "role"?: never;
           "thickness_basis"?: never;
           "thickness_nm"?: number;
+          "thickness_tolerance_nm"?: number;
+        } | {
+          "base_copper"?: never;
+          "construction"?: never;
+          "id": string;
+          "kind": "thermal_dielectric";
+          "layer"?: never;
+          "material": {
+            "id": string;
+            "revision": number;
+          };
+          "metal"?: never;
+          "role"?: never;
+          "thickness_basis"?: never;
+          "thickness_nm": number;
+          "thickness_tolerance_nm"?: number;
+        } | {
+          "base_copper"?: never;
+          "construction"?: never;
+          "id": string;
+          "kind": "metal_base";
+          "layer"?: never;
+          "material": {
+            "id": string;
+            "revision": number;
+          };
+          "metal": ("aluminium" | "copper");
+          "role"?: never;
+          "thickness_basis"?: never;
+          "thickness_nm": number;
           "thickness_tolerance_nm"?: number;
         })>;
       };
