@@ -5455,7 +5455,7 @@ export interface CommandSignatures {
       "pad": string;
     };
     "to_nm"?: number;
-    "track": string;
+    "track"?: string;
   } & ({
     "add_length_nm": unknown;
     "from"?: never;

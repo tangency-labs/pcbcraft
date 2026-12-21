@@ -2629,6 +2629,16 @@ fn block_thermal_spoke(s: &mut Session, points: [Point; 2]) {
     s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":500_000,"points":points,"expected_revision":s.revision()})).unwrap();
 }
 
+/// A real one-spoke violation for the report schema inventory.
+pub(in crate::board) fn one_spoke_board() -> Session {
+    let mut s = fixture(Connection::Thermal, 0);
+    let (_, _, blocks) = thermal_spoke_blocks(&s);
+    for block in blocks {
+        block_thermal_spoke(&mut s, block);
+    }
+    s
+}
+
 /// Other-net copper hems in one same-net pad until only one spoke reaches the fill. The
 /// pad's copper still joins the zone, and the design check names it with both counts.
 #[test]

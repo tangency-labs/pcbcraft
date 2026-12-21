@@ -13,7 +13,8 @@ PCB workspaces, and other panes/windows keep their own document and camera.
 Inside the child, use **H** or **Sheets → Hierarchical label**, click an anchor position
 and enter a name and direction. The label exposes a matching pin on the parent's
 sheet symbol automatically. Placing the child label exactly on a wire end or
-segment connects it without redrawing the wire. At a crossing the label joins
+segment connects it without redrawing the wire, and placing it on a symbol pin, or
+a pin on it, connects that pin as a local label would. At a crossing the label joins
 every wire through its anchor. Draw a wire to the pointed label anchor or parent
 pin with **W**; an ordinary click also starts a wire at an unconnected anchor.
 Parent wires and child wires then belong to one project electrical net. Repeated
