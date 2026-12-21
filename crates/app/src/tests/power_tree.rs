@@ -382,3 +382,38 @@ fn power_tree_dialog_surfaces_shared_converter_cycle_tag_and_unresolved_item() {
     click(&mut h, "Close");
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+#[test]
+fn power_tree_dialog_reuses_cache_and_refreshes_on_undo_redo() {
+    let mut h = fixture_editor();
+    open_power_tree(&mut h);
+    h.get_by_label("Rail +3V3 (3.3 V DC vs GND)");
+    let builds = |h: &Harness<'_, PcbApp>| match &h.state().dialog {
+        Dialog::PowerTree(view) => view.builds,
+        other => panic!("expected Power Tree dialog, got {other:?}"),
+    };
+    assert_eq!(builds(&h), 1);
+
+    // Repeated frames on an unchanged snapshot and revision reuse the cached tree.
+    h.run();
+    assert_eq!(builds(&h), 1);
+
+    // Undoing the +3V3 working-voltage intent while open invalidates the cache and updates the view.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(builds(&h), 2);
+    h.get_by_label("Rail +3V3 (voltage missing)");
+
+    // Another unchanged frame reuses the refreshed cache.
+    h.run();
+    assert_eq!(builds(&h), 2);
+
+    // Redoing restores the +3V3 voltage and invalidates the cache again.
+    h.state_mut().run("edit.redo", &json!({}));
+    h.run();
+    assert_eq!(builds(&h), 3);
+    h.get_by_label("Rail +3V3 (3.3 V DC vs GND)");
+
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
