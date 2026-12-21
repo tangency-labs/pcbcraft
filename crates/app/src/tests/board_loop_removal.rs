@@ -2755,3 +2755,83 @@ fn post_placement_last_route_cleanup_keeps_idle_follow_circle_tool_armed() {
         "idle Follow circle tool must stay armed after Alt+L cleanup"
     );
 }
+
+/// Starting a route from a Top-only SMD pad while Bottom is active switches the active layer to
+/// Top, previews loop cleanup of the old Top detour, commits the replacement in one Undo step,
+/// and restores the original board on Undo.
+#[test]
+fn starting_route_from_top_only_pad_while_bottom_is_active_previews_and_commits_cleanup_on_top() {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    let top = layer_named(&h, "Top");
+    let bottom = layer_named(&h, "Bottom");
+    let top_id = Uuid::parse_str(&top).unwrap();
+    let bottom_id = Uuid::parse_str(&bottom).unwrap();
+    {
+        let target = h.state().views.active.board.target.unwrap();
+        let board = h.state().session.project().unwrap().board_view(target).unwrap();
+        let pad = board.footprints().next().unwrap().pads.into_iter().find(|pad| pad.number == "2").unwrap();
+        assert!(pad.copper_land_on(top_id).is_some(), "fixture pad must have Top copper");
+        assert!(pad.copper_land_on(bottom_id).is_none(), "fixture pad must be Top-only");
+    }
+
+    // Existing Top detour between a1 and a2.
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({
+            "layer": top,
+            "width_nm": 250_000,
+            "points": [a1, p(a1.x_nm, -6_350_000), p(a2.x_nm, -6_350_000), a2],
+            "expected_revision": rev
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let detour_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
+    assert_eq!(detour_ids.len(), 3);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let rev0 = h.state().session.revision();
+
+    // Activate Bottom before starting the route on the Top-only pad.
+    click(&mut h, "Activate layer Bottom");
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, a1);
+    assert_eq!(
+        h.state().views.active.board.active_layer.as_deref(),
+        Some(top.as_str()),
+        "starting on a Top-only pad while Bottom is active must switch the active layer to Top"
+    );
+
+    click_route(&mut h, p(a1.x_nm, -2_540_000));
+    click_route(&mut h, p(a2.x_nm, -2_540_000));
+    h.hover_at(at(&h, a2));
+    wait_for_loop_preview(&mut h);
+    let preview = h
+        .state()
+        .views
+        .active
+        .board
+        .tracks
+        .loop_removal_preview_for_test()
+        .expect("hovering the destination pad must preview cleanup of the old Top detour");
+    assert_eq!(preview.removed_tracks, detour_ids, "preview must target the full old Top detour");
+    assert!(!preview.removed_segments.is_empty(), "preview must highlight old Top segments for removal");
+    assert!(
+        preview.removed_segments.iter().all(|seg| seg.layer == top_id),
+        "all previewed removals must be on Top: {:?}",
+        preview.removed_segments
+    );
+
+    // Finish on a2: replaces the old detour on Top in one Undo step.
+    click_route(&mut h, a2);
+    assert_eq!(h.state().session.revision(), rev0 + 1);
+    let after = tracks(&h);
+    assert!(after.iter().all(|t| !detour_ids.contains(&t.id)), "old Top detour must be removed: {after:?}");
+    assert!(after.iter().all(|t| t.layer == top_id), "replacement tracks must lie on Top: {after:?}");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
