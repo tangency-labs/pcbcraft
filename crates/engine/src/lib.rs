@@ -6563,7 +6563,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "hole_spacing",
                 required: false,
-                summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
+                summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unset, and drills that overlap or touch are reported either way. Omit the parameter to keep the saved ones",
                 kind: ParamKind::HoleSpacing,
             },
             Param {
@@ -7462,7 +7462,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "hole_to_hole_nm",
                 required: false,
-                summary: "Request-local minimum drill edge to drill edge distance; unchecked unless given here or saved, and cannot weaken a saved value",
+                summary: "Request-local minimum drill edge to drill edge distance; when not given here or saved, only drills that overlap or touch are reported. Cannot weaken a saved value",
                 kind: ParamKind::RuleLength,
             },
             Param {

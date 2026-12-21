@@ -1012,7 +1012,7 @@ impl BoardView<'_> {
             Err(message) => return (self.unsupported_geometry(&effective, page, message), None),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
-        let holes = holes::board_holes(self, &effective.hole_spacing);
+        let holes = holes::board_holes(self);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
         Self::add_zone_problems(problems, &mut found);
