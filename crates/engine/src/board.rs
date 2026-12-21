@@ -930,3 +930,4 @@ pub(crate) fn parse_mapping(value: &Value) -> Option<BTreeMap<String, crate::lib
 pub mod via_nets;
 /// Authored via protection (open, tented, plugged or filled) and its board default.
 pub mod via_protection;
+pub mod via_span;

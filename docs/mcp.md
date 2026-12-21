@@ -490,6 +490,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
 | `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
 | `view.set_render_card` | Collapse or expand the `browser`, `layers` or `visibility_filters` card in the addressed render pane. |
+| `view.set_render_opacity` | Set `percent` from 0 to 100 in a 3D `view` for one `layer` UUID or one geometry `filter`. Layer and filter percentages multiply. Inspect `render.inspection` for the requested net, category percentages and layer overrides. `render.net_emphasis` reports `off`, `pending`, `applied` or `unavailable` independently of preview readiness. |
 | `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
 | `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
@@ -511,6 +512,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `view.set_selection_filters` | Per-view Selection filters checkboxes, `collapsed` and `open` card state. On PCB views, optional `include_locked: false` excludes locked footprints, tracks and vias from selection (default: `true`); project inspection is unchanged. Selection commands refuse disabled targets |
 | `view.set_panel_position` | `panel`: `browser`, `layers`, `properties`, `selection_filters`, `net_inspector`, `comments` or `pour_inspector` (PCB Layout only); `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. A floating Browser or inspector also takes `width` and `height` together. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
 | `arrangement.select`, `arrangement.create`, `arrangement.rename`, `arrangement.delete` | **File → Layouts**: **Activate**, **New arrangement**, **Duplicate…**, **Rename…** and **Delete…** |
+| `ui.handles`, `ui.click` | In the PCB Layout Browser, expand `browser:<view>:zones:<board UUID>` and select `browser:<view>:zone:<board UUID>:<zone UUID>`. Each authored zone has one target across all its layers. |
 | `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets/Comments/Properties/Selection filters toggles and card collapse (`open`, `collapsed` or both. PCB Layout also accepts `layers` and `pours` for the Layers and Pour Inspector cards. `collapsed` folds the focused view's Browser, Properties, Net Inspector, Comments or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
 | `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
 | `file.save` | **File → Save** for a project that already has a location |
@@ -527,7 +529,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 Use `view.highlight_net` with a view ID, its `history_root_revision`, the
 current `expected_revision`, and a `target` from the addressed document.
 A schematic target is `{"kind":"wire","wire":"wire-5"}` or
-`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB
+`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB or 3D Render
 target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
 `{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
 to clear the probe. `inspect_editor.views[].highlighted_net` reports the

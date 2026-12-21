@@ -105,7 +105,7 @@ using Fit or an explicit view command stops pending wheel movement. Fine grid
 marks fade near density changes while the coarser marks remain visible.
 
 To bring selected objects close up, choose **View → Zoom to selection**, or right-click on a schematic sheet and choose **Zoom to Selection**.
-To select and frame a symbol or footprint, double-click its Browser row, or
+To select and frame a symbol, footprint or [copper zone](pcb/copper-zone-outlines.md), double-click its Browser row, or
 right-click the row and choose **Zoom to Selection**. A net row with a wire on the
 sheet selects and frames one of the net's wires.
 The view frames the selected objects without the paper frame; one small object
@@ -284,6 +284,8 @@ In desktop builds, the left end of the status bar names the open project and, fo
 project, its folder or archive path; hovering the name shows the full path. Two copies of the
 same project in different folders are therefore distinguishable without leaving the editor.
 An untitled project shows only its name, and the browser build always shows only its name.
+When an action is refused, the reason beside it shows lengths and positions in the display units.
+Commands report the same reason in nanometres.
 
 The right end of the bottom status bar shows the grid point under the pointer (**X**, **Y**,
 with Y increasing down), the **Grid** button and the display unit. Click the unit, or press
@@ -1641,6 +1643,11 @@ pins, while visible pads and routed copper on the PCB brighten in their layer co
 With **Follow selection** enabled, the receiving pane brings an off-screen
 net into view in the chosen direction. Zoom, keyboard focus and edit selection
 stay with their panes. **Highlight only** leaves both cameras in place.
+
+To see where the route changes layers, open the
+[3D Net Inspector](pcb/board-3d-view.md#net-inspector-and-opacity).
+It highlights the same net in gold and lets you adjust the opacity of
+individual layers. The **Components** control adjusts all models together.
 
 If a schematic wiring change leaves the board with a different accepted connection,
 the source stays highlighted and the status bar indicates that the counterpart is

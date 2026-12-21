@@ -57,6 +57,7 @@ impl PcbApp {
         let can_renumber = crate::board_renumber::source_available(&self.views.active);
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
+        let previous_hover = state.zones.browser_hover.take();
         let mut pick = None;
         let (browser, collapse, close) = if self.browser.open {
             self.views.active.panels[crate::workspace_panels::BROWSER].show_browser(
@@ -77,6 +78,7 @@ impl PcbApp {
                         self.views.active.filters,
                         &self.views.active.inspection,
                         &state.hidden_layers,
+                        Some(&mut state.zones),
                         can_close_project,
                         can_renumber,
                     );
@@ -85,6 +87,9 @@ impl PcbApp {
         } else {
             (Rect::NOTHING, false, false)
         };
+        if previous_hover != state.zones.browser_hover {
+            ui.ctx().request_repaint();
+        }
         if close {
             self.browser.open = false;
         }

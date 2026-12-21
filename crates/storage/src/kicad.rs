@@ -229,6 +229,104 @@ fn read_board(board: &Path) -> Result<String, String> {
     Ok(text)
 }
 
+/// Read the KiCad symbol library at `path` for import, as an index of its symbols that converts
+/// each only when asked for, and return it with the path that names the library: a `.kicad_sym`
+/// file, or a `.kicad_symdir` folder, which a file inside it also stands for.
+///
+/// An unpacked library reads its regular `.kicad_sym` files only, in name order; symlinks and
+/// other entries are skipped, and an entry whose type can't be read, or a symbol file whose name isn't UTF-8,
+/// refuses the library. It may hold at most
+/// [`MAX_FILES`](pcbcraft_engine::library::sources::MAX_FILES) of them, and the file, or the
+/// folder's files together, at most
+/// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::import::MAX_BYTES). A file that
+/// can't be opened or isn't UTF-8, or a library over either limit, refuses the whole library;
+/// a file that isn't a valid symbol file refuses only its own symbol. A packed library must be
+/// a regular file: a link, folder, pipe or device is refused before it is opened. Every file
+/// is opened without following a link and without waiting ([`open_symbol_file`]) and read only
+/// when the opened file is regular, so one replaced by a link or pipe after it was checked is
+/// refused too. Nothing is written or locked. Call from a worker.
+pub fn load_symbol_library(
+    path: &Path,
+) -> Result<(pcbcraft_engine::kicad_import::symbol_library::import::KicadSymbolLibrary, std::path::PathBuf), String> {
+    use pcbcraft_engine::{
+        kicad_import::symbol_library::import::{KicadSymbolLibrary, MAX_BYTES},
+        library::sources::MAX_FILES,
+    };
+    let inside = path.parent().filter(|parent| parent.extension().is_some_and(|extension| extension == "kicad_symdir") && path.is_file());
+    let root = inside.unwrap_or(path);
+    let too_large = || format!("{}: a KiCad symbol library may hold at most {} MiB", root.display(), MAX_BYTES >> 20);
+    let read = |file: &Path, remaining: usize| -> Result<String, String> {
+        let mut bytes = Vec::new();
+        let source = open_symbol_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
+        if !source.metadata().map_err(|error| format!("{}: {error}", file.display()))?.is_file() {
+            return Err(format!("{}: a KiCad symbol library file must be a regular file", file.display()));
+        }
+        source.take(remaining as u64 + 1).read_to_end(&mut bytes).map_err(|error| format!("{}: {error}", file.display()))?;
+        if bytes.len() > remaining {
+            return Err(too_large());
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8 text", file.display()))
+    };
+    let source = if root.extension().is_some_and(|extension| extension == "kicad_symdir") {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(root).map_err(|error| format!("{}: {error}", root.display()))? {
+            let entry = entry.map_err(|error| format!("{}: {error}", root.display()))?;
+            let regular = entry.file_type().map_err(|error| format!("{}: {error}", entry.path().display()))?.is_file();
+            let file = entry.path();
+            if regular && file.extension().is_some_and(|extension| extension == "kicad_sym") {
+                let name = entry.file_name().into_string().map_err(|_| format!("{}: the file name is not UTF-8", file.display()))?;
+                if names.len() == MAX_FILES {
+                    return Err(format!("{}: a KiCad symbol library folder may hold at most {MAX_FILES} symbol files", root.display()));
+                }
+                names.push(name);
+            }
+        }
+        names.sort();
+        let mut files = Vec::with_capacity(names.len());
+        let mut remaining = MAX_BYTES;
+        for file in names {
+            let text = read(&root.join(&file), remaining)?;
+            remaining -= text.len();
+            files.push((file, text));
+        }
+        KicadSymbolLibrary::unpacked(files)?
+    } else {
+        // Like a native folder, only a regular file is read: opening a pipe or device could wait
+        // forever and hold the app's only library read.
+        if !std::fs::symlink_metadata(root).map_err(|error| format!("{}: {error}", root.display()))?.is_file() {
+            return Err(format!("{}: a KiCad symbol library must be a regular file", root.display()));
+        }
+        KicadSymbolLibrary::packed(read(root, MAX_BYTES)?)?
+    };
+    Ok((source, root.to_path_buf()))
+}
+
+/// Opens a KiCad symbol library file read-only as the entry itself: a symbolic link isn't
+/// followed (Unix `O_NOFOLLOW`; on Windows the reparse point is opened), so the caller's
+/// regular-file check on the opened file refuses it, and on Unix a pipe or device doesn't make
+/// the open wait.
+fn open_symbol_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        rustix::fs::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+            .map(File::from)
+            .map_err(std::io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT
+            options.custom_flags(0x00200000);
+        }
+        options.open(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,6 +715,16 @@ mod tests {
         }
     }
 
+    /// A packed library that isn't a regular file is refused before it is opened.
+    #[test]
+    fn a_packed_symbol_library_must_be_a_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Not a file.kicad_sym");
+        std::fs::create_dir(&folder).unwrap();
+        let error = load_symbol_library(&folder).unwrap_err();
+        assert!(error.ends_with("a KiCad symbol library must be a regular file"), "{error}");
+    }
+
     /// Reopening must reject a same-size replacement without losing the link.
     #[test]
     fn stock_links_verify_before_rendering_and_never_enter_the_archive() {
@@ -714,5 +822,26 @@ mod tests {
         assert_eq!(first.alignment.unwrap().rotation_mdeg.unwrap().z, 90_000);
         assert_eq!(first.scale_ppm.unwrap().x, 2_000_000);
         assert_eq!(encode_documents(project).unwrap().keys().filter(|k| k.starts_with("assets/")).count(), 1);
+    }
+
+    /// A KiCad library file is opened as the entry itself: a symbolic link to a valid library
+    /// isn't read through, so a file replaced by a link after its type check is refused.
+    #[test]
+    fn a_symbol_file_opened_as_a_link_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.kicad_sym");
+        std::fs::write(&target, "(kicad_symbol_lib (version 20251024))").unwrap();
+        let link = dir.path().join("chosen.kicad_sym");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link);
+        if linked.is_err() {
+            // Creating links needs a privilege on Windows; nothing to check without one.
+            return;
+        }
+        let regular = open_symbol_file(&link).and_then(|file| file.metadata()).map(|metadata| metadata.is_file());
+        assert!(!matches!(regular, Ok(true)), "a link was followed");
+        assert!(open_symbol_file(&target).unwrap().metadata().unwrap().is_file());
     }
 }

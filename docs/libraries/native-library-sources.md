@@ -72,16 +72,25 @@ On placement, the project records
 each definition's origin, exact commit, folder, file and fingerprints. **Refresh**
 fetches a new offer, not a project edit. Review project updates separately. The
 last snapshot reopens from the personal OS cache without contacting the remote.
-Cached sources that do not load on their own are
-first tried together, without any that would break a part that already resolves.
-Sources that fail beside the others are taken out together with every source that
-disputes one of them, and the rest is tried once more, so neither of two disputing
-sources is chosen. Each one still left is then tried alone and loads when no other cached source that
-also loads alone disputes it. Two such sources that dispute each other both stay
-unavailable; neither is chosen. This repeats while sources load, so a provider lets
-its dependents load. Sources that need each other stay unavailable while another
-cached source fails only because a third one failed; remove or refresh the failing
-source. A source that stays unavailable keeps its cache and shows why. A conflict names the
+
+Offline startup tries saved sources in registration order. Already loaded libraries
+keep priority. Deferred snapshots are tried together, then individually to find
+usable sources without an independently usable rival. If neither step loads
+anything, restore walks the deferred source IDs in ascending text order, skipping
+any snapshot that disputes one already picked. It tries those picks together.
+If none load, it tries the same rule in descending order. For example, two usable
+rivals left in the queue favor the earlier ID. If that choice leaves a missing
+footprint and nothing loads, the reverse order can restore a mutually dependent
+pair instead. Only validated batches load; this does not find every possible set.
+
+For **D** deferred snapshots, at most **D** passes run: another pass requires a
+successful load. Each pass tries at most four batches (all, uncontested individual
+picks, ascending, descending), each with at most one retry after dropping failures
+and their rivals, plus one individual probe per snapshot. That means at most
+**9 × D²** staging attempts and as many snapshot validations per restore call.
+No choices or changes to project pins are saved.
+
+A source that stays unavailable keeps its cache and shows why. A conflict names the
 record. It also names the other source when the restore can tell which one holds it,
 but not when the source would break a record that already resolves. Refresh or disconnect it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
 revision fingerprints, including records omitted by later commits. A full history

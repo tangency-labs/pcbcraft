@@ -753,7 +753,7 @@ Optional parameters:
 - `layer`: one copper layer UUID of that board. Other layers are refused.
   Tracks, arcs and zones must be on the layer (a zone on any of its layers) and
   pads must have copper on it.
-  Through vias span every layer and are always included. A footprint is
+  Vias must reach it, as a through via always does. A footprint is
   included when the box around its pads' copper on that layer meets the
   rectangle, so a region between two of its pads still lists it.
 - `kinds`: a nonempty list from `footprints`, `pads`, `tracks`, `arcs`, `vias`

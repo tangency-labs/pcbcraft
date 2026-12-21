@@ -72,6 +72,22 @@ fn local_mesh(
 mod browser;
 
 impl Bodies {
+    /// Add a model's placements, to the ones it already has if it is both assigned and a default.
+    fn place(&mut self, model: &PlacedModel, local: Arc<Vec<Triangle>>, kept: usize) {
+        let group = self.groups.entry(model.group_key()).or_insert_with(|| Group {
+            #[cfg(not(target_arch = "wasm32"))]
+            record: Arc::clone(&model.record),
+            #[cfg(not(target_arch = "wasm32"))]
+            local_bounds: local.iter().flat_map(|(points, _)| points).fold(Bounds::EMPTY, |mut bounds, &point| {
+                bounds.add(point);
+                bounds
+            }),
+            local,
+            placements: Vec::new(),
+        });
+        group.placements.extend_from_slice(&model.placements[..kept]);
+    }
+
     /// Read each pinned record once on the scene worker. A failed model never leaves
     /// partial geometry behind or prevents the rest of the board from rendering.
     #[cfg(not(target_arch = "wasm32"))]
@@ -92,7 +108,8 @@ impl Bodies {
             Some(catalog) => catalog,
             None => {
                 models.retain(PlacedModel::is_embedded);
-                if models.len() > 32 || models.iter().fold(0_u64, |sum, m| sum.saturating_add(m.record.geometry.size_bytes)) > 8 * 1024 * 1024 {
+                let sizes: BTreeMap<_, _> = models.iter().map(|m| (m.group_key(), m.record.geometry.size_bytes)).collect();
+                if sizes.len() > 32 || sizes.values().fold(0_u64, |sum, &size| sum.saturating_add(size)) > 8 * 1024 * 1024 {
                     return result;
                 }
                 empty = Catalog::default();
@@ -111,9 +128,12 @@ impl Bodies {
         // Overlap one expensive embedded import with earlier models. Never start
         // speculative library I/O, or change placement order at the triangle limit.
         let ahead = if previous.is_none() && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            // A model used both ways is listed twice; importing it again ahead would gain nothing.
+            let mut seen = std::collections::BTreeSet::new();
             models
                 .iter()
                 .enumerate()
+                .filter(|(_, m)| seen.insert(m.group_key()))
                 .skip(1)
                 .filter(|(_, m)| (128 * 1024..=2 * 1024 * 1024).contains(&m.record.geometry.size_bytes) && m.is_embedded())
                 .max_by_key(|(_, m)| m.record.geometry.size_bytes)
@@ -140,6 +160,8 @@ impl Bodies {
                         progress(&result);
                     }
                     job.join().ok().flatten()
+                } else if let Some(group) = result.groups.get(&model.group_key()) {
+                    Some(Arc::clone(&group.local))
                 } else {
                     local_mesh(model, catalog, previous, disk, || progress(&result))
                 };
@@ -151,12 +173,7 @@ impl Bodies {
                 result.skipped += count - kept;
                 if kept > 0 {
                     remaining -= kept * local.len();
-                    let placements = model.placements[..kept].to_vec();
-                    let local_bounds = local.iter().flat_map(|(points, _)| points).fold(Bounds::EMPTY, |mut bounds, &point| {
-                        bounds.add(point);
-                        bounds
-                    });
-                    result.groups.insert(model.group_key(), Group { record: Arc::clone(&model.record), local, local_bounds, placements });
+                    result.place(model, local, kept);
                 }
             }
         });
@@ -317,6 +334,20 @@ fn native_component_axes_follow_both_board_faces() {
         check(Vec3::Y * 2., origin - Vec3::Y * 2.);
         check(Vec3::Z, origin + Vec3::X * sign);
     }
+}
+
+/// A record that is assigned to some packages and the default of others keeps both placements.
+#[test]
+fn a_model_used_twice_keeps_all_its_placements() {
+    let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+    let models = project.placed_models();
+    let (model, count) = (&models[0], models[0].placements.len());
+    let mut bodies = Bodies::default();
+    for _ in 0..2 {
+        bodies.place(model, Arc::default(), count);
+    }
+    assert_eq!(bodies.groups.len(), 1);
+    assert_eq!(bodies.groups[&model.group_key()].placements.len(), 2 * count);
 }
 
 /// Exercise the desktop STEP reader and board placement path after the source disappears.
