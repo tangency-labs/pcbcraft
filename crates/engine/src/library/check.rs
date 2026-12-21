@@ -2844,7 +2844,7 @@ fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: 
         if artwork.purpose == GraphicPurpose::Fabrication {
             work.charge(graphic_work(&artwork.graphic.geometry))?;
             if let Some(curve) = CircularPath::artwork(&artwork.graphic.geometry) {
-                record(FabricationRef::Artwork { index }, curve.courtyard(&shapes, work)?);
+                record(FabricationRef::Artwork { index }, curve.courtyard(&shapes, &exposed, work)?);
                 continue;
             }
             let closed = matches!(artwork.graphic.geometry, Geometry::Rectangle { .. } | Geometry::Polyline { closed: true, .. });

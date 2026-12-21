@@ -134,16 +134,37 @@ impl CircularPath {
     }
 
     fn shape_margin(self, shape: &ClosedRegion, cut: CutAngle) -> f64 {
-        if let ClosedRegion::Rect { center, half_w, half_h, rotation } = shape {
-            let local_center = unrotate_deg(self.center.0 - center.0, self.center.1 - center.1, *rotation);
-            if let Some(deg) = cut.deg {
-                return self.rect_endpoint_margin(local_center, *half_w, *half_h, *rotation, deg);
+        match shape {
+            ClosedRegion::Rect { center, half_w, half_h, rotation } => {
+                let local_center = unrotate_deg(self.center.0 - center.0, self.center.1 - center.1, *rotation);
+                if let Some(deg) = cut.deg {
+                    return self.rect_endpoint_margin(local_center, *half_w, *half_h, *rotation, deg);
+                }
+                let (cos, sin) = cos_sin_rad(cut.angle + f64::from(*rotation % 360).to_radians());
+                let (lx, ly) = (local_center.0 + self.radius * cos, local_center.1 + self.radius * sin);
+                (half_w - lx.abs()).min(half_h - ly.abs())
             }
-            let (cos, sin) = cos_sin_rad(cut.angle + f64::from(*rotation % 360).to_radians());
-            let (lx, ly) = (local_center.0 + self.radius * cos, local_center.1 + self.radius * sin);
-            return (half_w - lx.abs()).min(half_h - ly.abs());
+            ClosedRegion::Circle { center, radius } => {
+                if self.center == *center {
+                    return *radius - self.radius;
+                }
+                let (lo, _) = self.bounds();
+                let norm = |a: f64| lo + (a - lo).rem_euclid(TAU);
+                let near = self.direction(*center);
+                let d = (self.center.0 - center.0).hypot(self.center.1 - center.1);
+                let cut_norm = norm(cut.angle);
+                let near_norm = norm(near);
+                if cut.angle == near_norm || cut_norm == near_norm {
+                    return *radius - (d - self.radius).abs();
+                }
+                let far_norm = norm(near + PI);
+                if cut.angle == far_norm || cut_norm == far_norm {
+                    return *radius - (d + self.radius);
+                }
+                shape.signed_margin(self.at_cut(cut))
+            }
+            ClosedRegion::Polygon(_) => shape.signed_margin(self.at_cut(cut)),
         }
-        shape.signed_margin(self.at_cut(cut))
     }
 
     fn union_margin(self, shapes: &[ClosedRegion], cut: CutAngle) -> f64 {
@@ -282,7 +303,7 @@ impl CircularPath {
             && width_nm == height_nm
         {
             let p = (center.x_nm as f64, center.y_nm as f64);
-            if arc_contains_angle(self.start, self.sweep, self.direction(p)) {
+            if p == self.center || arc_contains_angle(self.start, self.sweep, self.direction(p)) {
                 work.charge(1)?;
                 return Ok(((p.0 - self.center.0).hypot(p.1 - self.center.1) - self.radius).abs() - radius_nm);
             }
@@ -337,7 +358,7 @@ impl CircularPath {
         Ok(best)
     }
 
-    pub(super) fn courtyard(self, shapes: &[ClosedRegion], work: &mut Budget) -> Result<f64, CheckError> {
+    pub(super) fn courtyard(self, shapes: &[ClosedRegion], exposed: &[ExposedBoundary], work: &mut Budget) -> Result<f64, CheckError> {
         // Evaluate support directly at a face normal or farthest radius. Projecting
         // the resulting world point back can turn exact tangency into a negative ULP.
         work.charge(8)?;
@@ -367,7 +388,7 @@ impl CircularPath {
             return Ok(best);
         }
         if let [ClosedRegion::Circle { center, radius }] = shapes {
-            if arc_contains_angle(self.start, self.sweep, self.direction(*center) + PI) {
+            if self.center == *center || arc_contains_angle(self.start, self.sweep, self.direction(*center) + PI) {
                 return Ok(radius - ((self.center.0 - center.0).hypot(self.center.1 - center.1) + self.radius));
             }
             return Ok(shapes[0].signed_margin(ends[0]).min(shapes[0].signed_margin(ends[1])));
@@ -397,16 +418,52 @@ impl CircularPath {
                 }
             }
         }
+        work.charge(exposed.len().saturating_mul(8))?;
+        for boundary in exposed {
+            match *boundary {
+                ExposedBoundary::Segment((a, b)) => {
+                    cuts.push(CutAngle { angle: self.direction(a), deg: None });
+                    cuts.push(CutAngle { angle: self.direction(b), deg: None });
+                    let mut ts = Vec::new();
+                    segment_circle_crossings(a, b, self.center, self.radius, &mut ts);
+                    for t in ts {
+                        let p = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+                        cuts.push(CutAngle { angle: self.direction(p), deg: None });
+                    }
+                }
+                ExposedBoundary::Arc { center, radius, theta0, theta1 } => {
+                    for theta in [theta0, theta1] {
+                        let (c, s) = cos_sin_rad(theta);
+                        cuts.push(CutAngle { angle: self.direction((center.0 + radius * c, center.1 + radius * s)), deg: None });
+                    }
+                    let mut angs = Vec::new();
+                    circle_circle_crossings(self.center, self.radius, center, radius, &mut angs);
+                    cuts.extend(angs.into_iter().map(|angle| CutAngle { angle, deg: None }));
+                }
+            }
+        }
         self.order_cuts(&mut cuts, work)?;
         let mut best = f64::INFINITY;
         for &cut in &cuts {
             work.charge(units)?;
             best = best.min(self.union_margin(shapes, cut));
         }
-        // On each span a rectangle's four side margins and a circle's radial margin
-        // attain their minima at endpoints. For a polygon outside span, each negative
-        // edge distance does too. Max of these minima bounds the envelope from below.
-        let mut spans: Vec<_> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+        // Only refine spans strictly outside the union; spans without exposed boundary
+        // crossings whose midpoint lies inside cannot protrude. On each outside span a
+        // rectangle's four side margins, a circle's radial margin, and each negative
+        // polygon edge distance attain their minima at endpoints.
+        let mut spans = Vec::new();
+        for pair in cuts.windows(2) {
+            if let [lo, hi] = *pair {
+                work.charge(units)?;
+                let mid = CutAngle { angle: (lo.angle + hi.angle) / 2., deg: None };
+                let mid_margin = self.union_margin(shapes, mid);
+                best = best.min(mid_margin);
+                if mid_margin < 0. {
+                    spans.push((lo, hi));
+                }
+            }
+        }
         while let Some((lo, hi)) = spans.pop() {
             work.charge(units.saturating_mul(8))?;
             let mid = CutAngle { angle: (lo.angle + hi.angle) / 2., deg: None };
@@ -493,7 +550,7 @@ pub(super) fn exterior_margin(
                 lo_point: None,
                 hi_point: None,
             }
-            .courtyard(shapes, work)?,
+            .courtyard(shapes, exposed, work)?,
         };
         best = best.min(margin);
     }

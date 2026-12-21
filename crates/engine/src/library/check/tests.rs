@@ -3871,6 +3871,124 @@ fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
     }
 }
 
+#[test]
+fn multi_shape_seam_and_circular_contact_keep_exact_zero_margin() {
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let artwork = |purpose, geometry, stroke_nm| Primitive::Artwork {
+        artwork: Artwork { height_min_nm: None, height_max_nm: None, purpose, graphic: Graphic { geometry, stroke_nm, fill: Fill::None } },
+    };
+    let rect_courtyard = |cx, width_nm, height_nm, rotation| Primitive::Outline {
+        graphic: GraphicRect {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            center: Point { x_nm: cx, y_nm: 0 },
+            width_nm,
+            height_nm,
+            rotation,
+        },
+    };
+    let circle_courtyard = |radius_nm| artwork(GraphicPurpose::Courtyard, Geometry::Circle { center: origin, radius_nm }, 10_000);
+    let right_poly_courtyard = artwork(
+        GraphicPurpose::Courtyard,
+        Geometry::Polyline {
+            points: vec![
+                Point { x_nm: 0, y_nm: -2_000_000 },
+                Point { x_nm: 2_000_000, y_nm: -2_000_000 },
+                Point { x_nm: 2_000_000, y_nm: 2_000_000 },
+                Point { x_nm: 0, y_nm: 2_000_000 },
+            ],
+            closed: true,
+        },
+        10_000,
+    );
+
+    // Abutting courtyard shapes: circular fabrication artwork crossing the interior seam x = 0
+    // must pass cleanly instead of aborting, and report -1 nm when protruding by 1 nm.
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.objects.clear();
+    let pad = land("1", 0, (400_000, 400_000), PadShape::Rectangle, None);
+    item.objects.insert(1, Primitive::Pad { pad });
+    item.objects.insert(2, rect_courtyard(-1_000_000, 2_000_000, 4_000_000, 0));
+    for right_half in [rect_courtyard(1_000_000, 2_000_000, 4_000_000, 0), right_poly_courtyard] {
+        item.objects.insert(3, right_half);
+        item.objects.insert(
+            4,
+            artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm: 100_000, y_nm: 0 }, radius_nm: 1_000_000 }, 100_000),
+        );
+        assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+        for (cx, radius_nm) in [(100_000, 1_900_001), (1_000_001, 1_000_000)] {
+            item.objects.insert(
+                4,
+                artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm: cx, y_nm: 0 }, radius_nm }, 100_000),
+            );
+            let report = check(&Capture::from_item(&item).unwrap());
+            assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+            assert_eq!(report.findings()[0].measured.value, -1);
+        }
+    }
+
+    // Concentric circular courtyard contact (single and multi-shape with rotated inner rect).
+    item.objects.remove(&3);
+    item.objects.insert(2, circle_courtyard(1_000_000));
+    for with_inner in [false, true] {
+        if with_inner {
+            item.objects.insert(3, rect_courtyard(0, 500_000, 500_000, 351));
+        } else {
+            item.objects.remove(&3);
+        }
+        for geometry in [
+            Geometry::Arc { center: origin, radius_nm: 1_000_000, start_degrees: 9, sweep_degrees: 90 },
+            Geometry::Circle { center: origin, radius_nm: 1_000_000 },
+        ] {
+            item.objects.insert(4, artwork(GraphicPurpose::Fabrication, geometry, 100_000));
+            assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+        }
+        item.objects.insert(
+            4,
+            artwork(
+                GraphicPurpose::Fabrication,
+                Geometry::Arc { center: origin, radius_nm: 1_000_001, start_degrees: 9, sweep_degrees: 90 },
+                100_000,
+            ),
+        );
+        let report = check(&Capture::from_item(&item).unwrap());
+        assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+        assert_eq!(report.findings()[0].measured.value, -1);
+    }
+
+    // Non-concentric internally tangent circle-in-circle multi-shape courtyard contact (exact
+    // center distance hypot(15_000, 8_000) = 17_000) vs 1 nm protrusion.
+    item.objects.insert(2, circle_courtyard(1_017_000));
+    item.objects.insert(3, rect_courtyard(0, 500_000, 500_000, 0));
+    item.objects.insert(
+        4,
+        artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm: 15_000, y_nm: 8_000 }, radius_nm: 1_000_000 }, 100_000),
+    );
+    assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+    item.objects.insert(
+        4,
+        artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm: 15_000, y_nm: 8_000 }, radius_nm: 1_000_001 }, 100_000),
+    );
+    let report = check(&Capture::from_item(&item).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -1);
+
+    // Concentric silkscreen arc excluding angle 0 around an exposed circular land:
+    // radius 1_000_000 - pad radius 950_000 - half-stroke 50_000 = 0 nm (clean) vs -1 nm.
+    let mut silk_item = Item::new(Kind::Footprint).unwrap();
+    silk_item.objects.clear();
+    silk_item.objects.insert(1, Primitive::Pad { pad: land("1", 0, (1_900_000, 1_900_000), PadShape::Circle, None) });
+    silk_item.objects.insert(2, rect_courtyard(0, 4_000_000, 4_000_000, 0));
+    let silk_arc = Geometry::Arc { center: origin, radius_nm: 1_000_000, start_degrees: 4, sweep_degrees: 90 };
+    silk_item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, silk_arc.clone(), 100_000));
+    assert!(check(&Capture::from_item(&silk_item).unwrap()).is_clean());
+    silk_item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, silk_arc, 100_002));
+    let report = check(&Capture::from_item(&silk_item).unwrap());
+    assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+    assert_eq!(report.findings()[0].measured.value, -1);
+}
+
 /// Exact-integer handoffs at non-dyadic segment parameters must converge cleanly instead of
 /// failing with a precision error when the secant lower bound rounds a few ULPs below `best.floor()`.
 #[test]
