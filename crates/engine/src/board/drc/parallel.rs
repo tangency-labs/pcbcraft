@@ -715,7 +715,7 @@ struct PairMembershipsBuilder {
 
 enum TerminalLookup {
     Baseline(crate::board::update::TerminalNets),
-    Live(crate::hierarchy::Connectivity),
+    Live(crate::Connectivity),
 }
 
 enum PairMembershipsPhase {

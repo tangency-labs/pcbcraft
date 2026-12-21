@@ -1182,7 +1182,7 @@ struct SpaceCheckWork {
     run_contours: Vec<PadContour>,
     contours_done: bool,
     last_item: Option<usize>,
-    decisions: Option<IntoIterclearance::Decision>,
+    decisions: Option<IntoIter<clearance::Decision>>,
     monotonic_check: Option<MonotonicCheck>,
     is_jog: bool,
 }

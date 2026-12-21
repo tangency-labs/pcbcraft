@@ -1335,7 +1335,7 @@ fn differential_pair_memberships_step_and_cancel_within_budget() {
     let uncanceled = AtomicBool::new(false);
     let req = resolve_request(&source.snapshot, view, &query, &json!({"nets": pair_nets}), &uncanceled).unwrap();
 
-    let mut stepper = drc::parallel::PairAnalysisStepper::new(req.nets[0], req.nets[1]);
+    let mut stepper = drc::parallel::PairAnalysisStepper::new(req.nets);
     let mut steps = 0usize;
     let analysis = loop {
         steps += 1;
