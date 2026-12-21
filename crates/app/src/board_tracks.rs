@@ -3739,10 +3739,8 @@ impl OffscreenRemovalEdges {
             return;
         }
         let overshoots = [(clip.min.x - pos.x).max(0.), (pos.x - clip.max.x).max(0.), (clip.min.y - pos.y).max(0.), (pos.y - clip.max.y).max(0.)];
-        let (side, over) = overshoots
-            .into_iter()
-            .enumerate()
-            .fold((0usize, 0.0f32), |(best_i, best_o), (i, o)| if o > best_o { (i, o) } else { (best_i, best_o) });
+        let (side, over) =
+            overshoots.into_iter().enumerate().fold((0usize, 0.0f32), |(best_i, best_o), (i, o)| if o > best_o { (i, o) } else { (best_i, best_o) });
         if over > 0. && self.sides[side].is_none_or(|(best, _)| over > best) {
             self.sides[side] = Some((over, pos));
         }
