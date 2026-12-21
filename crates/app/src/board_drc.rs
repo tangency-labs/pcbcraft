@@ -730,11 +730,7 @@ impl Drc {
                     1 => format!("DRC 1 issue{waived}"),
                     total => format!("DRC {total} issues{waived}"),
                 };
-                if self.collapsed || ran.report.filter.active() {
-                    format!("{status} · {}", Self::report_summary(&ran.report))
-                } else {
-                    status
-                }
+                if self.collapsed || ran.report.filter.active() { format!("{status} · {}", Self::report_summary(&ran.report)) } else { status }
             }
             None => "DRC not run".into(),
         }
