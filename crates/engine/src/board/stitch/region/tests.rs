@@ -898,6 +898,7 @@ fn waived_findings_at_listing_limit_do_not_truncate_stitching() {
                 kind: Kind::OutsideBoard,
                 items: vec![via_id.to_string()],
                 measure: None,
+                jumper_conflict: None,
                 at,
                 reason: "Accepted off-board fixture via".into(),
             });
@@ -926,24 +927,15 @@ fn waived_findings_at_listing_limit_do_not_truncate_stitching() {
 }
 
 /// Stitching succeeds on a board that combines circular copper arcs with an outer board relation
-/// naming a placed footprint, and also preserves `with_via_inspection()` when requested.
+/// naming a placed footprint, and also preserves `with_via_inspection()` both with and without
+/// relations.
 #[test]
 fn stitching_succeeds_on_board_with_arc_track_and_outer_relation() {
     let (mut s, zones, _) = two_zone_fixture();
     let layer = copper_layers(&s)[0];
     let target = view(&s).target;
-    let fp = view(&s).footprints().next().unwrap().id.clone();
-    s.apply(
-        crate::board::relations::ADD,
-        &json!({
-            "board": target.board,
-            "expected_revision": s.revision(),
-            "kind": "horizontal",
-            "a": {"kind": "board_origin"},
-            "b": {"kind": "footprint_origin", "footprint": fp},
-        }),
-    )
-    .unwrap();
+    let a = crate::board::relations::tests::pick(&mut s, 0, "fp.origin", None);
+    crate::board::relations::tests::add(&mut s, "horizontal", crate::board::relations::tests::origin(), a);
     s.apply(
         crate::board::arc::SET_ARCS,
         &json!({
@@ -962,13 +954,45 @@ fn stitching_succeeds_on_board_with_arc_track_and_outer_relation() {
     )
     .unwrap();
 
-    let params =
-        json!({"zones":zones,"board":target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(0xabc2)});
+    let group = Uuid::from_u128(0xabc2);
+    let params = json!({"zones":zones,"board":target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":group});
     let mut job = s.synchronous_stitch_job(&params).unwrap().with_via_inspection();
     while !job.step(128) {}
     let prepared = job.take_result().unwrap().unwrap();
-    let (inspection, report) = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
-    let report = report.unwrap();
-    assert!(report["stitching"]["placed"].as_u64().unwrap() > 0, "{report:#}");
-    assert!(!inspection.vias.is_empty());
+    let inspected = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+    let placed = s.project().unwrap().board.vias.iter().filter(|via| via.stitch_group == Some(group)).count();
+    assert!(placed > 0);
+    assert!(inspected["boards"][0]["vias"].as_array().unwrap().len() >= placed);
+
+    // `with_via_inspection()` must also work when no relations are present.
+    let (mut plain, plain_zones, _) = two_zone_fixture();
+    let plain_target = view(&plain).target;
+    let plain_group = Uuid::from_u128(0xabc3);
+    let plain_params =
+        json!({"zones":plain_zones,"board":plain_target.board,"expected_revision":plain.revision(),"pitch_nm":2_000_000,"group":plain_group});
+    let mut plain_job = plain.synchronous_stitch_job(&plain_params).unwrap().with_via_inspection();
+    while !plain_job.step(128) {}
+    let plain_prepared = plain_job.take_result().unwrap().unwrap();
+    let plain_inspected = plain.commit_copper_edit_with_via_inspection(plain_prepared).unwrap();
+    let plain_placed = plain.project().unwrap().board.vias.iter().filter(|via| via.stitch_group == Some(plain_group)).count();
+    assert!(plain_placed > 0);
+    assert!(plain_inspected["boards"][0]["vias"].as_array().unwrap().len() >= plain_placed);
+}
+
+/// Sender-side request encoding enforces the same worker size bound as `worker::execute`.
+#[test]
+fn browser_snapshot_request_enforces_worker_size_bound() {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            worker::TEST_REQUEST_LIMIT.set(self.0);
+        }
+    }
+    let (s, _, _) = two_zone_fixture();
+    let snapshot = s.snapshot().unwrap();
+    let target = view(&s).target;
+    let rules = view(&s).effective_rules().values;
+    let _reset = Reset(worker::TEST_REQUEST_LIMIT.replace(128));
+    let error = worker::encode_snapshot_request(&snapshot, target, Some(rules)).unwrap_err();
+    assert_eq!(error, "Fill worker request exceeds its bound.");
 }

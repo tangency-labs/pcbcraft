@@ -286,13 +286,15 @@ impl BaselineSummary {
     }
 }
 
+type BrowserFillResult = Result<(Option<Arc<Fill>>, Vec<Problem>), String>;
+
 /// One pending fill+diagnostics exchange for an isolated browser worker.
 struct PendingBrowserFill {
     snapshot: Arc<Project>,
     target: BoardTarget,
     rules: Rules,
     source: Option<String>,
-    response: Option<Result<(Option<Arc<Fill>>, Vec<Problem>), String>>,
+    response: Option<BrowserFillResult>,
 }
 
 type BrowserChannel = Arc<Mutex<Option<PendingBrowserFill>>>;
