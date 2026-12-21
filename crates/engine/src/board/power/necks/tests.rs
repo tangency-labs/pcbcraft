@@ -155,7 +155,8 @@ fn tracks_narrower_than_net_intent_are_necks() {
     let report = &reply["current_necks"];
     assert_eq!(report["version"], 1);
     assert_eq!(report["method"]["name"], "ipc2221a_fig6_4_v1");
-    assert_eq!(report["method"]["not_checked"], json!(["vias", "zones"]));
+    assert_eq!(report["method"]["checked"], json!(["tracks", "arc_tracks", "pad_entry", "filled_zones"]));
+    assert_eq!(report["method"]["not_checked"], json!(["vias"]));
     let need = required(&session, layer, "1");
     assert!(need > 200_000, "1 A needs more than the routed 0.2 mm, got {need} nm");
     let row = row(report, net);
@@ -355,6 +356,7 @@ fn narrow_entered_pads_are_pad_entry_findings() {
     let footprint = view(&session).footprints().find(|footprint| footprint.pads.iter().any(|pad| pad.net_membership.is_some())).unwrap();
     let pad = routed_pad(&session);
     assert_eq!(entry["items"], json!([format!("{}:{}", footprint.id, pad.number)]));
+    assert_eq!(entry["detail"]["actual_width_nm"], narrowest);
     assert_eq!(entry["detail"]["pad_min_dimension_nm"], narrowest);
     assert_eq!(entry["detail"]["required_width_nm"], need);
     assert_eq!(entry["detail"]["layer"], json!(layer));
@@ -440,4 +442,148 @@ fn oversized_reports_totals_and_omissions() {
     assert_eq!(report["net_total"], 1);
     assert_eq!(report["nets_omitted"], 0);
     assert_eq!(row(&report, net)["segments_checked"], 502);
+}
+
+/// Add a board outline and a solid dumbbell-shaped copper zone on `net` and `layer` with a
+/// connecting bridge of `bridge_width_nm`, returning the new zone's UUID.
+fn add_dumbbell_zone(session: &mut Session, net: Uuid, layer: Uuid, bridge_width_nm: i64) -> Uuid {
+    let edge = view(session).layers().into_iter().find(|item| item.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"layer":edge,"points":[
+                {"x_nm":-30_000_000,"y_nm":-30_000_000},{"x_nm":40_000_000,"y_nm":-30_000_000},
+                {"x_nm":40_000_000,"y_nm":40_000_000},{"x_nm":-30_000_000,"y_nm":40_000_000}],
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let half = bridge_width_nm / 2;
+    let cy = -18_500_000i64;
+    let points = [
+        [-20_000_000, -20_000_000],
+        [-17_000_000, -20_000_000],
+        [-17_000_000, cy - half],
+        [-16_000_000, cy - half],
+        [-16_000_000, -20_000_000],
+        [-13_000_000, -20_000_000],
+        [-13_000_000, -17_000_000],
+        [-16_000_000, -17_000_000],
+        [-16_000_000, cy + half],
+        [-17_000_000, cy + half],
+        [-17_000_000, -17_000_000],
+        [-20_000_000, -17_000_000],
+    ]
+    .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = crate::board::zones::Options {
+        connection: crate::board::zones::Connection::Solid,
+        min_width_nm: 0,
+        remove_unconnected_islands: false,
+        ..crate::board::zones::Options::default()
+    };
+    session
+        .apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"net":net,"points":points,"options":options,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    view(session).zones().last().unwrap().id
+}
+
+/// An authored zone whose fill is unavailable never passes cleanly; once filled, a narrow
+/// connecting bridge in the pour is reported as a `pour_neck` with zone ID, location and both
+/// widths even when routed tracks are wide enough.
+#[test]
+fn filled_pour_narrow_bridge_is_a_pour_neck_and_unfilled_is_unchecked() {
+    let (mut session, net, layer) = routed(true);
+    let board = view(&session).target.board;
+    // Widen the initial track so only the pour bridge is narrow.
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("1", "10"));
+    let need = required(&session, layer, "1");
+    assert!(need > 200_000, "1 A needs more than a 0.2 mm bridge, got {need} nm");
+    assert!(pad_min(&session, layer) >= need, "pad should not be a finding in this fixture");
+    let first_track = view(&session).tracks()[0].id;
+    session
+        .apply(crate::board::track::DELETE_TRACKS, &json!({"board":board,"tracks":[first_track],"expected_revision":session.revision()}))
+        .unwrap();
+    let start = routed_pad(&session).center;
+    let end = Point { x_nm: start.x_nm, y_nm: start.y_nm - 3_000_000 };
+    session
+        .apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[start,end],"width_nm":need + 200_000,"expected_revision":session.revision()}))
+        .unwrap();
+
+    let zone_id = add_dumbbell_zone(&mut session, net, layer, 200_000);
+
+    // Before refilling zones, unavailable fill must not pass as ok.
+    let before = necks(&mut session);
+    let before_row = row(&before, net);
+    assert_eq!(before_row["status"], "zones_unchecked");
+    assert_eq!(before_row["zones_unchecked"], 1);
+    assert_eq!(before_row["zones_checked"], 0);
+    assert_eq!(before_row["pour_necks"], 0);
+    assert_eq!(before["totals"]["zones_unchecked"], 1);
+    assert_eq!(before["findings"], json!([]));
+
+    // Refill zones and re-check: the 0.2 mm bridge must be flagged as a pour_neck.
+    let refilled = session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
+
+    let after = necks(&mut session);
+    let after_row = row(&after, net);
+    assert_eq!(after_row["status"], "necks");
+    assert_eq!(after_row["zones_checked"], 1);
+    assert_eq!(after_row["zones_unchecked"], 0);
+    assert_eq!(after_row["pour_necks"], 1);
+    assert_eq!(after["totals"]["zones_checked"], 1);
+    assert_eq!(after["totals"]["zones_unchecked"], 0);
+    assert_eq!(after["totals"]["pour_necks"], 1);
+    let findings = after["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    let pour = &findings[0];
+    assert_eq!(pour["kind"], "pour_neck");
+    assert_eq!(pour["items"], json!([zone_id.to_string()]));
+    let detail = &pour["detail"];
+    assert_eq!(detail["net"], json!(net));
+    assert_eq!(detail["zone"], json!(zone_id));
+    assert_eq!(detail["layer"], json!(layer));
+    assert_eq!(detail["layer_class"], "outer");
+    assert_eq!(detail["required_width_nm"], need);
+    let actual = detail["actual_width_nm"].as_i64().unwrap();
+    assert!((199_998..=200_002).contains(&actual), "expected ~200_000 nm bridge width, got {actual}");
+    let x = detail["location"]["x_nm"].as_i64().unwrap();
+    let y = detail["location"]["y_nm"].as_i64().unwrap();
+    assert!((-17_000_000..=-16_000_000).contains(&x), "bridge x={x} should lie in [-17mm, -16mm]");
+    assert!((-18_600_000..=-18_400_000).contains(&y), "bridge y={y} should lie near -18.5mm");
+}
+
+/// A filled pour whose connecting bridge is wider than the required width passes cleanly.
+#[test]
+fn adequate_filled_pour_bridge_passes() {
+    let (mut session, net, layer) = routed(true);
+    let board = view(&session).target.board;
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("1", "10"));
+    let need = required(&session, layer, "1");
+    assert!(pad_min(&session, layer) >= need);
+    let first_track = view(&session).tracks()[0].id;
+    session
+        .apply(crate::board::track::DELETE_TRACKS, &json!({"board":board,"tracks":[first_track],"expected_revision":session.revision()}))
+        .unwrap();
+    let start = routed_pad(&session).center;
+    let end = Point { x_nm: start.x_nm, y_nm: start.y_nm - 3_000_000 };
+    session
+        .apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[start,end],"width_nm":need + 200_000,"expected_revision":session.revision()}))
+        .unwrap();
+
+    add_dumbbell_zone(&mut session, net, layer, need + 200_000);
+    let refilled = session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
+
+    let report = necks(&mut session);
+    let row = row(&report, net);
+    assert_eq!(row["status"], "ok");
+    assert_eq!(row["zones_checked"], 1);
+    assert_eq!(row["zones_unchecked"], 0);
+    assert_eq!(row["pour_necks"], 0);
+    assert_eq!(report["findings"], json!([]));
 }
