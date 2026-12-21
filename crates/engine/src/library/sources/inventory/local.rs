@@ -121,7 +121,12 @@ impl Catalog {
                 && !unchanged
                 && component.part.as_ref().is_some_and(|part| {
                     let def = &part.resolved.definition;
-                    self.fetched_parts.contains_key(&Key { library: def.library.clone(), kind: Kind::Part, id: def.id.clone(), revision: def.revision })
+                    self.fetched_parts.contains_key(&Key {
+                        library: def.library.clone(),
+                        kind: Kind::Part,
+                        id: def.id.clone(),
+                        revision: def.revision,
+                    })
                 });
             let supplied = if acquire && !unchanged {
                 match self.category(reference) {
