@@ -283,3 +283,40 @@ fn an_invalid_profile_is_refused() {
     }
     assert!(s.execute(CHECK_CAPABILITY, &json!({})).is_err());
 }
+
+/// A blind via is compared with the blind and buried entries instead of the through ones: whether
+/// they are offered, between which layers, and how small. A span offered for microvias stays open.
+#[test]
+fn blind_vias_are_compared_with_their_own_limits() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
+    let stack: Vec<Uuid> = view(&s).setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
+    let params = json!({"at":{"x_nm":0,"y_nm":0},"span":{"start":stack[0],"end":stack[1]},
+        "via_diameter_nm":500_000,"via_drill_nm":200_000,"expected_revision":s.revision()});
+    s.apply(ADD_VIA, &params).unwrap();
+    let check = |vias: Value| view(&s).check_capability(&read(json!({"via_capabilities":vias})));
+    let blind = |start: u16, end: u16, hole: i64| {
+        json!({"supported":true,"permitted_spans":[{"start_copper_index":start,"end_copper_index":end}],
+            "min_finished_hole_nm":hole,"min_land_diameter_nm":400_000})
+    };
+
+    let through = check(json!({"through":{"supported":false}}));
+    assert_eq!(verdict(&through, Limit::ThroughVias), &Verdict::Passed, "{through:?}");
+    assert!(matches!(verdict(&through, Limit::BlindVias), Verdict::Incomplete { count: 0, .. }), "the profile does not mention them");
+    assert_eq!(through.passed, None);
+    let refused = check(json!({"blind_buried":{"supported":false}}));
+    assert_eq!(verdict(&refused, Limit::BlindVias), &Verdict::Failed { count: 1 });
+    let fits = check(json!({"blind_buried":blind(1, 2, 200_000)}));
+    assert!([Limit::BlindVias, Limit::BlindSpans, Limit::BlindHole, Limit::BlindLand].iter().all(|limit| verdict(&fits, *limit) == &Verdict::Passed));
+    let other = check(json!({"blind_buried":blind(2, 3, 250_000)}));
+    for limit in [Limit::BlindSpans, Limit::BlindHole] {
+        assert_eq!(verdict(&other, limit), &Verdict::Failed { count: 1 }, "{limit:?}");
+    }
+    let micro = json!({"supported":true,"permitted_spans":[{"start_copper_index":1,"end_copper_index":2}],
+        "min_diameter_nm":100_000,"min_land_diameter_nm":250_000,"max_aspect_ratio":"1"});
+    let open = check(json!({"blind_buried":blind(2, 3, 200_000),"microvia":micro}));
+    for limit in [Limit::BlindSpans, Limit::BlindHole, Limit::BlindLand] {
+        assert!(matches!(verdict(&open, limit), Verdict::Incomplete { count: 0, .. }), "{limit:?}");
+    }
+}

@@ -20,11 +20,29 @@ use std::{
 const PREFIX: &str = ".pcbcraft-fabrication-v1-";
 const MAX_ANCESTOR_STEPS: usize = 4096;
 
+/// A concurrently spawned child can inherit a duplicate of the open file description
+/// until exec, even with CLOEXEC. End the lock with the publication, without waiting
+/// for the last duplicate to close.
+pub(super) struct ParentLock(File);
+
+impl ParentLock {
+    pub(super) fn file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for ParentLock {
+    fn drop(&mut self) {
+        // Closing the handle remains the fallback if explicit unlock fails.
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
 /// The marker precedes any staged directory; it stays until directory cleanup succeeds.
 /// All publisher calls hold the same parent lock from marker inspection through cleanup,
 /// and bind every staging, cleanup, commit and sync operation to that opened parent fd.
 pub(super) struct Stage {
-    lock: File,
+    lock: ParentLock,
     slot: File,
     marker_name: String,
     dir_name: String,
@@ -62,45 +80,47 @@ impl Stage {
         }
         flock(&lock, FlockOperation::NonBlockingLockExclusive)
             .map_err(|error| io::Error::other(format!("Could not lock the fabrication destination parent (busy or unsupported): {error}")))?;
+        let guard = ParentLock(lock);
+        let lock = guard.file();
         if let Some(root) = excluded_root {
-            ensure_outside_project(&lock, name, root)?;
+            ensure_outside_project(lock, name, root)?;
         }
         let key = format!("{PREFIX}{:x}", Sha256::digest(bytes));
         let marker_name = format!("{key}.owner");
         let dir_name = format!("{key}.stage");
         let tag = format!("{key}.pcbcraft-owned");
         let display_parent = parent.to_owned();
-        match stat_at(&lock, &marker_name)? {
-            Some(_) => clean_at(&lock, &marker_name, &dir_name, &tag, &display_parent)?,
-            None if stat_at(&lock, &dir_name)?.is_some() => return Err(unknown_stage(&display_parent.join(&dir_name))),
+        match stat_at(lock, &marker_name)? {
+            Some(_) => clean_at(lock, &marker_name, &dir_name, &tag, &display_parent)?,
+            None if stat_at(lock, &dir_name)?.is_some() => return Err(unknown_stage(&display_parent.join(&dir_name))),
             None => {}
         }
         // Atomic creation of the marker binds the otherwise unused slot before creating it.
-        symlinkat(&tag, &lock, &marker_name)?;
-        if let Err(error) = mkdirat(&lock, &dir_name, Mode::from_raw_mode(0o700)) {
+        symlinkat(&tag, lock, &marker_name)?;
+        if let Err(error) = mkdirat(lock, &dir_name, Mode::from_raw_mode(0o700)) {
             // A failed mkdir didn't grant ownership of a directory that might have appeared.
             let error = io::Error::from(error);
-            return Err(match unlinkat(&lock, &marker_name, AtFlags::empty()) {
+            return Err(match unlinkat(lock, &marker_name, AtFlags::empty()) {
                 Ok(()) => error,
                 Err(cleanup) => io::Error::other(format!("{error}; staging marker cleanup failed: {cleanup}")),
             });
         }
-        let slot = match open_and_chmod_dir_at(&lock, &dir_name, 0o700) {
+        let slot = match open_and_chmod_dir_at(lock, &dir_name, 0o700) {
             Ok(slot) => slot,
             Err(error) => {
                 // Keep the marked slot for recovery if cleanup cannot complete.
-                return Err(match clean_at(&lock, &marker_name, &dir_name, &tag, &display_parent) {
+                return Err(match clean_at(lock, &marker_name, &dir_name, &tag, &display_parent) {
                     Ok(()) => error,
                     Err(cleanup) => io::Error::other(format!("{error}; staging cleanup failed: {cleanup}")),
                 });
             }
         };
-        Ok(Self { lock, slot, marker_name, dir_name, tag, display_parent })
+        Ok(Self { lock: guard, slot, marker_name, dir_name, tag, display_parent })
     }
 
     /// The validated, exclusively locked parent directory handle.
     pub(super) fn parent_fd(&self) -> &File {
-        &self.lock
+        self.lock.file()
     }
 
     /// The private marked `.stage` directory handle opened through `parent_fd`.
@@ -111,7 +131,7 @@ impl Stage {
     /// Re-verify that this bound parent handle and destination leaf remain outside `excluded_root`.
     pub(super) fn verify_outside_project(&self, dest_name: &OsStr, excluded_root: Option<&Path>) -> io::Result<()> {
         if let Some(root) = excluded_root {
-            ensure_outside_project(&self.lock, dest_name, root)?;
+            ensure_outside_project(self.parent_fd(), dest_name, root)?;
         }
         Ok(())
     }
@@ -124,10 +144,10 @@ impl Stage {
     /// Reclaim a marked slot only if it still holds the expected private shape. Keep both
     /// marker and unexpected data on refusal. Returns the still-locked parent directory handle
     /// so the caller can sync it before releasing the parent lock.
-    pub(super) fn clean(self) -> (io::Result<()>, File) {
+    pub(super) fn clean(self) -> (io::Result<()>, ParentLock) {
         let Self { lock, slot, marker_name, dir_name, tag, display_parent } = self;
         drop(slot);
-        let result = clean_at(&lock, &marker_name, &dir_name, &tag, &display_parent);
+        let result = clean_at(lock.file(), &marker_name, &dir_name, &tag, &display_parent);
         (result, lock)
     }
 }

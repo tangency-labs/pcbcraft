@@ -344,6 +344,10 @@ impl Request {
                 Err(Failure::new(ErrorCode::Cancelled, "Edit request expired or disconnected before publication"))
             }
         };
+        if app.edits_schematic_groups(&self.body) && self.body["params"]["params"]["dry_run"].as_bool() != Some(true) {
+            // The socket treats every group edit as a job that publishes only through its grant.
+            authorize()?;
+        }
         if self.timing.is_some() {
             let mut editor_timing = EditorTiming::default();
             let result = call_editor_with_package_commit_timed(&mut LiveEditor { app, ctx }, self.body(), &mut editor_timing, authorize);
@@ -1325,9 +1329,19 @@ impl PcbApp {
     }
 
     /// Use the bounded worker for prepared copper edits, footprint revisions and matching-group
-    /// edits (dry runs included). Parameter and policy checks remain shared.
+    /// edits (dry runs included). Without a board a matching-group edit has no board document to
+    /// measure, so it runs at once. Parameter and policy checks remain shared.
     pub(super) fn defer_copper(&self, body: &Value) -> bool {
-        is_copper_job(body)
+        is_copper_job(body) && !self.edits_schematic_groups(body)
+    }
+
+    /// Whether the request edits a matching group of a project without a board. Such an edit has
+    /// no board to capture for the worker, so it runs in the frame that receives it, after
+    /// [`Request::dispatch`] has obtained its commit grant.
+    fn edits_schematic_groups(&self, body: &Value) -> bool {
+        body["method"] == "engine.execute"
+            && body["params"]["command"].as_str().is_some_and(matching_groups::is_edit)
+            && self.session.project().is_some_and(|project| project.board_target().is_none())
     }
 
     /// Bulk arrays with the default response need via inspection from the worker's contacts.
@@ -3149,6 +3163,48 @@ mod copper_tests {
         assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
     }
 
+    /// Without a board a group edit runs in the receiving frame, so it must take the commit grant
+    /// itself: an abandoned request publishes nothing, and a granted one is waited for.
+    #[test]
+    fn schematic_group_edits_publish_only_with_the_commit_grant() {
+        use pcbcraft_engine::board::matching_groups::CREATE;
+        let (mut app, ctx, _) = fixture();
+        app.session.apply("project.new", &json!({"create_board":false})).unwrap();
+        for (index, name) in ["RXD0", "RX_CLK"].into_iter().enumerate() {
+            let revision = app.session.revision();
+            let label = json!({"name":name,"style":"local","x_nm":index as i64 * 2_540_000,"y_nm":0,"expected_revision":revision});
+            app.session.apply(pcbcraft_engine::net_labels::ADD, &label).unwrap();
+        }
+        let members: Vec<Value> = app.session.inspect()["project"]["net_registry"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| json!({"kind":"net","net":record["id"]}))
+            .collect();
+        let before = app.session.snapshot().unwrap();
+        let body = |dry_run: bool| {
+            json!({"method":"engine.execute","params":{"command":CREATE,"inspect":false,"params":{
+                "expected_revision":app.session.revision(),"name":"RGMII RX","members":members,
+                "tolerance":{"kind":"absolute","length_nm":1_000_000},"dry_run":dry_run}}})
+        };
+        let (preview, create) = (body(true), body(false));
+
+        // A request its socket has given up on publishes nothing; a dry run needs no grant.
+        let (r, _, authority) = request(&app, create.clone());
+        authority.cancel();
+        assert_eq!(r.dispatch(&mut app, &ctx).unwrap_err().code(), ErrorCode::Cancelled.as_str());
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        let (r, _, authority) = request(&app, preview);
+        assert_eq!(r.dispatch(&mut app, &ctx).unwrap()["dry_run"], json!(true));
+        assert!(authority.grant_commit(Instant::now() + Duration::from_secs(10)), "a preview leaves the grant unspent");
+
+        // Once the edit holds its grant, the socket waits for the answer past the deadline.
+        let (r, _, authority) = request(&app, create);
+        assert_eq!(r.dispatch(&mut app, &ctx).unwrap()["board"], Value::Null);
+        assert_eq!(app.session.project().unwrap().matching_groups().len(), 1);
+        assert!(authority.next_wait(Instant::now()).is_some());
+    }
+
     /// Matching-group edits, dry runs included, run their board size check on the edit worker
     /// rather than in the editor frame. A dry run publishes nothing, an edit whose project changes
     /// while it is pending is refused as stale without publishing, and a current edit publishes
@@ -3187,6 +3243,10 @@ mod copper_tests {
         let before = app.session.snapshot().unwrap();
         assert!(app.defer_copper(&body(true, revision)));
         assert!(app.defer_copper(&body(false, revision)));
+        let board = std::mem::take(&mut app.session);
+        app.session.apply("project.new", &json!({"create_board":false})).unwrap();
+        assert!(!app.defer_copper(&body(false, revision)), "a schematic-only edit has no board document to measure");
+        app.session = board;
         let (r, reply, _) = request(&app, body(true, revision));
         app.start_remote_copper(&ctx, r, false);
         assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty), "the size check does not run in the receiving frame");

@@ -373,6 +373,7 @@ mod graph {
             locked: false,
             stitch_group: None,
             protection: None,
+            span: None,
             at: Point { x_nm: at.0, y_nm: at.1 },
             diameter_nm: 500_000,
             drill_nm: 300_000,
@@ -462,6 +463,19 @@ mod graph {
         let stub = [track(2, front, (10_000_000, 0), (12_000_000, 0))];
         let single = |zoned| run(&stub, &lonely, zoned).findings.iter().filter(|finding| finding.kind == "single_layer_via").count();
         assert_eq!((single(false), single(true)), (1, 0));
+    }
+
+    /// A blind via does not split a track of its net on a layer it does not reach, so it still counts
+    /// as a via on a single layer.
+    #[test]
+    fn a_blind_via_only_meets_tracks_on_its_layers() {
+        let layers = [1_000_000, 1_000_001, 1_000_002].map(id);
+        let mut blind = via(100, (0, 0));
+        let tracks = [track(0, layers[0], (0, 0), (3_000_000, 0)), track(1, layers[2], (0, -2_000_000), (0, 2_000_000))];
+        let single = |vias: &[Via]| run(&tracks, vias, false).findings.iter().filter(|finding| finding.kind == "single_layer_via").count();
+        assert_eq!(single(std::slice::from_ref(&blind)), 0, "a through via joins both");
+        blind.span = crate::board::via_span::ViaSpan::between(layers[0], layers[1], &layers).unwrap();
+        assert_eq!(single(&[blind]), 1);
     }
 
     /// A track ending on a polygon pad's stroke, outside the polygon's points,

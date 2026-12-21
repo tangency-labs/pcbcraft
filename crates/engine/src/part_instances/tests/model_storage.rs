@@ -15,6 +15,7 @@ use std::{
     },
 };
 
+mod adoption;
 mod model_states;
 
 const SET: &str = "project.set_model_storage";
@@ -86,7 +87,7 @@ fn place(session: &mut Session, models: &[(&str, &[u8], &str)], index: usize) {
     let reference = Reference { library: "parts-demo".into(), id: id.clone(), revision: 1 };
     let resolved = session.libraries.resolve_part(&reference).unwrap();
     let params = json!({"library":"parts-demo","definition":id,"definition_revision":1,
-        "definition_digest":sources::part_digest(resolved),"x_nm":10_000_000 * index as i64,"y_nm":0});
+        "definition_digest":sources::part_digest(resolved),"x_nm":10_000_000 * index as i64,"y_nm":0,"connect_pins":false});
     apply(session, PLACE_PART, params);
 }
 

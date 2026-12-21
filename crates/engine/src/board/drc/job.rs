@@ -571,6 +571,7 @@ mod tests {
         struct NativeEnvelope<'a> {
             filter: Filter,
             overall: &'a Overall,
+            #[serde(serialize_with = "crate::board::rules::serialize_resolved")]
             rules: Rules,
             sources: &'a BTreeMap<String, crate::board::rules::Source>,
             #[serde(skip_serializing_if = "Option::is_none")]
