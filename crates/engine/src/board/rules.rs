@@ -304,7 +304,7 @@ fn length_in_range(field: &str, value: i64, min: i64, max: i64) -> Result<(), St
 
 impl Values {
     /// Reject unsupported, reversed or impossible hard bounds before publishing a rule change.
-    pub(super) fn validate_limits(&self) -> Result<(), String> {
+    fn validate_limits(&self) -> Result<(), String> {
         for (name, value) in [
             ("Copper clearance", self.clearance_nm),
             ("Board edge clearance", self.edge_clearance_nm),
@@ -322,6 +322,11 @@ impl Values {
             length_in_range(field, value, min, max)?;
         }
         self.validate_hole_limits()?;
+        self.validate_via_bounds()
+    }
+
+    /// Reject reversed or impossible via bounds after tightening hard minimums.
+    pub(super) fn validate_via_bounds(&self) -> Result<(), String> {
         if self.max_via_diameter_nm < self.min_via_diameter_nm {
             return Err("Maximum via diameter must be at least the minimum via diameter.".into());
         }
