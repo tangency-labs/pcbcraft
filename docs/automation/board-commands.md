@@ -881,7 +881,7 @@ Both preview and commit return `revision` and `outline_corners` with `drawing`,
 `arcs`, even with `inspect: false`. Arc indices address the `after` vertices.
 All corners commit in one Undo step. Overlapping trims, invalid joins and
 stale revisions leave the drawing unchanged. Rounded outlines use the existing
-arc format and export as native Gerber arcs. They still block whole-board pours.
+arc format and export as native Gerber arcs. They still block whole-board zone generation.
 
 ## Artwork import
 

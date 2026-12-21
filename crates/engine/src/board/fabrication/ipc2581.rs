@@ -480,6 +480,8 @@ impl BoardView<'_> {
     fn ipc2581(self, variant: Option<&assembly::variants::Variant>) -> Result<Export, CommandError> {
         let project = self.project();
         assembly::unsynchronized(project)?;
+        // The drill layers below cross the whole board, so they cannot hold a blind or buried hole.
+        self.require_through_vias("IPC-2581 export").map_err(CommandError::Unavailable)?;
         let mut plots = Vec::new();
         let fabrication = self.plotted_fabrication(Selection::default(), variant, Some(&mut plots)).map_err(CommandError::Unavailable)?;
         let frame = fabrication.origin.frame();

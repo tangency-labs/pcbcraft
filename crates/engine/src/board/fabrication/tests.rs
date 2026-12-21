@@ -3514,6 +3514,7 @@ fn drill_chart_counts_equal_the_drill_file_census() {
             .iter()
             .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow {
                 plating,
+                layers: None,
                 tool,
                 diameter_nm,
                 size_mm: size.into(),
@@ -3555,6 +3556,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
         [
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 3_200_000,
                 size_mm: "3.200".into(),
@@ -3563,6 +3565,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
             },
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 3_201_000,
                 size_mm: "3.201".into(),
@@ -3842,6 +3845,7 @@ fn fabrication_apply_and_execute_share_validation() {
 }
 
 mod connectivity;
+mod span_drills;
 mod test_netlist;
 pub(super) mod zone_pours;
 
@@ -4732,6 +4736,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
     let expected_entries = vec![
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 1,
             diameter_nm: 300_000,
             diameter_mm: "0.300".into(),
@@ -4740,6 +4745,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -4748,6 +4754,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 2_000_000,
             diameter_mm: "2.000".into(),
@@ -4756,6 +4763,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 2,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -4833,6 +4841,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_pth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -4860,6 +4869,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -4877,6 +4887,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         missing_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -4900,6 +4911,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         extra_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5215,6 +5227,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         vec![
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 600_000,
                 diameter_mm: "0.600".into(),
@@ -5223,6 +5236,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 1_000_000,
                 diameter_mm: "1.000".into(),
@@ -5231,6 +5245,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 1_200_000,
                 diameter_mm: "1.200".into(),
@@ -5259,6 +5274,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         dropped_slot.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 1_200_000,
             diameter_mm: "1.200".into(),

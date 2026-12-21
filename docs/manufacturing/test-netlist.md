@@ -17,8 +17,11 @@ and drill files.
 | --- | --- | --- |
 | Drilled or slotted plated pad | `317` | Both sides, or the one side that has copper |
 | Via | `317`, reference `VIA` | Both sides |
+| Blind via | `327`, reference `VIA` | The outer side it reaches |
 | Surface pad on an outer layer | `327` | The side it is on |
 | Unplated hole or slot | `367`, net `N/C` | Both sides |
+
+A buried via reaches neither side, so it has no record.
 
 Each record has the net, the reference and pin, the position, the hole and pad
 size, the pad's rotation and which sides solder mask covers. Positions are

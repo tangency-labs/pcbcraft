@@ -128,25 +128,37 @@ impl Session {
 
     /// Review without editing history. Incomplete, failed and canceled jobs retain diagnostics only;
     /// their partial copper is neither checked as a finished route nor eligible for apply.
+    ///
+    /// Runs the whole [`super::RoutingJob`] at once, so receipts and this call give equal reports.
     pub fn routing_job_report(&self, proposal: RoutingProposal, run: RoutingRun) -> Result<RoutingJobReport, CommandError> {
-        let source = self.routing_proposal_source(&proposal)?;
-        let drc = if matches!(run.outcome, RoutingJobOutcome::Finished) {
-            if !proposal.is_empty() {
-                proposal.refuse_unassigned_contacts(&source)?;
-            }
-            Some(proposal.check_drc()?)
-        } else {
-            None
-        };
-        self.assemble_routing_job_report(proposal, run, drc)
+        let mut job = self.routing_job(proposal, run)?;
+        job.step(usize::MAX);
+        let report = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Routing review did not finish.".into()))?;
+        if !report.proposal.is_current(self) {
+            return Err(CommandError::StaleRevision { current: self.revision() });
+        }
+        Ok(report)
     }
 
+    /// Assemble around a supplied comparison, for tests that construct edge-case DRC listings.
+    #[cfg(test)]
     pub(super) fn assemble_routing_job_report(
         &self,
         proposal: RoutingProposal,
         run: RoutingRun,
         drc: Option<ProposalDrcReport>,
     ) -> Result<RoutingJobReport, CommandError> {
+        if !proposal.is_current(self) {
+            return Err(CommandError::StaleRevision { current: self.revision() });
+        }
+        Ok(RoutingJobReport::assemble(proposal, run, drc))
+    }
+}
+
+impl RoutingJobReport {
+    /// Measure a reviewed proposal without a session. Callers check authority before handing
+    /// the report out; [`Self::apply`] checks it again before any edit.
+    pub(super) fn assemble(proposal: RoutingProposal, run: RoutingRun, drc: Option<ProposalDrcReport>) -> Self {
         let unrouted_before_after = drc.as_ref().filter(|report| report.checks_complete()).and_then(|report| {
             let [before, after] = report.connectivity_before_after;
             let (before, after) = (before?, after?);
@@ -175,10 +187,7 @@ impl Session {
                     && memory <= limits.max_peak_memory_bytes,
             )
         })();
-        if !proposal.is_current(self) {
-            return Err(CommandError::StaleRevision { current: self.revision() });
-        }
-        Ok(RoutingJobReport {
+        Self {
             target: proposal.authority.target(),
             revision: proposal.authority.revision(),
             proposal,
@@ -190,7 +199,7 @@ impl Session {
             drc,
             unsupported_checks: &["controlled impedance", "timing and skew", "HDI via fabrication", "fabricator process qualification"],
             within_reference,
-        })
+        }
     }
 }
 

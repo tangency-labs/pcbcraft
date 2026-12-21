@@ -161,7 +161,7 @@ Physical outer edges force routing inside; holes force routing outside. Partial 
 mixed curved guide chains and general curved-drawing editing remain separate.
 
 Curved Board Outlines export as native Gerber arcs. Restrictions on exact STEP
-substrates and whole-board pours still apply; see [the editor guide](../editor-guide.md#pcb-layout).
+substrates and whole-board zone generation still apply; see [the editor guide](../editor-guide.md#pcb-layout).
 The routing demo does not make those outputs release-ready. Older application
 versions can refuse the project's curved-drawing format.
 

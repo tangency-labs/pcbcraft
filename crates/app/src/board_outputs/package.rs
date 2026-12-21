@@ -251,6 +251,9 @@ mod native {
     struct DrillEntry {
         #[serde(rename = "plating")]
         _plating: Plating,
+        /// The copper layers of a blind or buried via file; absent for the through files.
+        #[serde(default, rename = "layers")]
+        _layers: Option<[usize; 2]>,
         #[serde(rename = "tool")]
         _tool: usize,
         #[serde(rename = "diameter_nm")]

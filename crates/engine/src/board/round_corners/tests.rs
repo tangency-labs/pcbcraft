@@ -636,3 +636,79 @@ fn an_arc_into_a_track_keepout_is_refused() {
     assert!(message.contains("Fence") && message.contains("(-50000000, -30000000)"), "{message}");
     run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 300_000})).unwrap();
 }
+
+/// The design check's clearance findings on the board, by message.
+fn clearance_findings(session: &Session) -> Vec<String> {
+    let report = view(session).check_design(crate::board::drc::Rules::default());
+    report.violations.iter().filter(|violation| violation.kind == crate::board::drc::Kind::Clearance).map(|v| v.message.clone()).collect()
+}
+
+/// Two nested L-shaped tracks of different nets, the inner one 0.45 mm inside the outer one at
+/// the 0.25 mm default width, so their gap is exactly the 0.2 mm clearance. The inner track ends
+/// at a via on one net; the outer one, added only `with_outer`, starts at a via on the other.
+/// Returns the copper layer and the outer track's segments.
+fn nested_corners(session: &mut Session, with_outer: bool) -> (Uuid, Vec<Uuid>) {
+    let layer = copper_layers(session)[0];
+    let (_, _, [positive, negative]) = two_nets(session);
+    via(session, p(-50., -30.), Some(positive));
+    via(session, p(-40.45, -20.), Some(negative));
+    add(session, layer, &[p(-48., -29.55), p(-40.45, -29.55), p(-40.45, -20.)]);
+    let outer = if with_outer { add(session, layer, &[p(-50., -30.), p(-40., -30.), p(-40., -24.)]) } else { Vec::new() };
+    (layer, outer)
+}
+
+/// A radius 1 nm larger than the one centred on the inner corner brings the outer corner's arc
+/// 0.4 nm inside the clearance, which the sharp corner kept; it is refused rather than accepted
+/// with a violation the design check then reports (#1870). The radius that keeps the gap exactly
+/// is accepted and passes the design check.
+#[test]
+fn a_rounded_corner_never_lands_inside_a_clearance_the_sharp_corner_kept() {
+    let mut s = routed_fixture();
+    let (_, outer) = nested_corners(&mut s, true);
+    let before = clearance_findings(&s);
+    let snapshot = s.snapshot().unwrap();
+    let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": outer, "radius_nm": 450_001})), "corner_clearance");
+    assert!(message.contains("(-40000000, -30000000)"), "{message}");
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "nothing is rounded");
+    run(&mut s, ROUND_CORNERS, json!({"tracks": outer, "radius_nm": 450_000})).unwrap();
+    assert_eq!(arcs(&s).len(), 1);
+    assert_eq!(clearance_findings(&s), before, "the accepted arc passes the design check");
+}
+
+/// A new route's corner radius that would land its arc 0.4 nm inside the clearance is reduced, not
+/// kept, and the route passes the design check (#1870).
+#[test]
+fn a_new_route_corner_never_lands_inside_a_clearance_the_sharp_corner_kept() {
+    let mut s = routed_fixture();
+    let (layer, _) = nested_corners(&mut s, false);
+    let before = clearance_findings(&s);
+    let points = [p(-50., -30.), p(-40., -30.), p(-40., -24.)];
+    let reply = run(&mut s, crate::ADD_TRACKS, json!({"layer": layer, "width_nm": 250_000, "points": points, "corner_radius_nm": 450_001})).unwrap();
+    let reduced = reply["reduced_corners"].as_array().unwrap();
+    assert_eq!(reduced.len(), 1, "{reply}");
+    assert!(reduced[0]["radius_nm"].as_i64().unwrap() <= 450_000, "{reply}");
+    assert_eq!(clearance_findings(&s), before, "the rounded route passes the design check");
+}
+
+/// A differential pair whose 45-degree bends keep exactly the 0.2 mm clearance between its
+/// conductors, as a pair route at that gap lays them, rounds with concentric arcs whose integer
+/// ends round away from the partner, so neither the arcs nor the diagonal legs between them come
+/// closer than the sharp pair did and the board still passes the design check (#1870).
+#[test]
+fn rounded_pair_bends_at_the_clearance_pass_the_design_check() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let (_, _, [positive, negative]) = two_nets(&s);
+    run(&mut s, CREATE_PAIR, json!({"pair": new_pair_id().unwrap(), "name": "LVDS", "positive": positive, "negative": negative})).unwrap();
+    via(&mut s, p(-50., -30.), Some(positive));
+    via(&mut s, p(-35.45, -15.), Some(negative));
+    // The inner conductor runs 0.45 mm inside on the straight legs and 636 397 nm across the
+    // diagonal (x - y) inside, the nearest whole nanometre that keeps at least 0.45 mm there.
+    let mut ids = add(&mut s, layer, &[p(-50., -30.), p(-40., -30.), p(-35., -25.), p(-35., -18.)]);
+    ids.extend(add(&mut s, layer, &[p(-48., -29.55), p(-40.186_397, -29.55), p(-35.45, -24.813_603), p(-35.45, -15.)]));
+    let before = clearance_findings(&s);
+    let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": MM})).unwrap();
+    assert_eq!(reply["round_track_corners"]["pairs"][0]["bends"].as_array().unwrap().len(), 2, "{reply}");
+    assert_eq!(arcs(&s).len(), 4);
+    assert_eq!(clearance_findings(&s), before, "the rounded pair passes the design check");
+}
