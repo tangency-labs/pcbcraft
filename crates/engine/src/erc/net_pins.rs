@@ -176,11 +176,19 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
             });
         }
 
-        if matches!(scope, NetScope::ConnectedPins) {
-            logical_pins.retain(|_, pin| !pin.is_supply_symbol() && pin.electrical_type != ElectricalType::NoConnect);
-        }
-        let Some((class, error)) = classify(&logical_pins) else { continue };
-        let Some((&first_order, first_pin)) = logical_pins.iter().find(|(_, pin)| include(&class, pin.electrical_type)) else { continue };
+        let filtered_pins;
+        let visible_pins = if matches!(scope, NetScope::ConnectedPins) {
+            filtered_pins = logical_pins
+                .iter()
+                .filter(|(_, pin)| !pin.is_supply_symbol() && pin.electrical_type != ElectricalType::NoConnect)
+                .map(|(&order, &pin)| (order, pin))
+                .collect();
+            &filtered_pins
+        } else {
+            &logical_pins
+        };
+        let Some((class, error)) = classify(visible_pins) else { continue };
+        let Some((&first_order, first_pin)) = visible_pins.iter().find(|(_, pin)| include(&class, pin.electrical_type)) else { continue };
         let net_id = net_ids.get(index).copied().flatten();
         let key = match net_id {
             Some(id) => format!("{rule}/net/{id}"),
@@ -188,7 +196,7 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
         };
         let names = electrical.net_names(index);
         let waived = || -> waivers::Finding {
-            let (total, selected) = select(&logical_pins, |kind| include(&class, kind));
+            let (total, selected) = select(visible_pins, |kind| include(&class, kind));
             let locations = locate(selected.iter().map(|(order, _)| *order).collect());
             let pins = describe(selected, &locations);
             build(class.clone(), Net { key: key.clone(), id: net_id, name: electrical.net_name(index), names: names.to_vec(), pins, total }).into()
@@ -207,7 +215,7 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
             }
             ranked.pop_last();
         }
-        let (total, selected) = select(&logical_pins, |kind| include(&class, kind));
+        let (total, selected) = select(visible_pins, |kind| include(&class, kind));
         ranked.insert(rank, (class, total, selected));
     }
 
