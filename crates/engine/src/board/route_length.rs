@@ -484,6 +484,52 @@ pub(crate) struct MemberLength {
     pub nets: Vec<Uuid>,
     /// A pair member's name, skew and per-side measurements; `None` for a net or a path.
     pub pair: Option<Value>,
+    /// A signal path's nets in walking order, each with its own routed length; empty for a net,
+    /// a pair, or a path whose series chain could not be chosen.
+    pub segments: Vec<PathSegment>,
+}
+
+/// One net a signal path crosses, as `pcb.measure_signal_path` reports it in `segments`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PathSegment {
+    /// Position along the path from the `from` pad, starting at 0.
+    pub index: usize,
+    /// The net's board name, when it has one.
+    pub net_name: Option<String>,
+    /// The net's persistent identity, when it has a registered one.
+    pub net: Option<Uuid>,
+    /// The pad the path enters the net on, as `{footprint, pad}`.
+    pub from: Value,
+    /// The pad the path leaves the net by, as `{footprint, pad}`.
+    pub to: Value,
+    /// `measured`, or why not, as the segment report gives it.
+    pub status: String,
+    /// Routed track and arc length between the segment's two pads; `None` unless measured.
+    pub length_nm: Option<i64>,
+    /// Tracks, arcs and vias on the segment's measured route; empty unless measured.
+    pub objects: Vec<Uuid>,
+}
+
+impl PathSegment {
+    /// Read one entry of a signal-path report's `segments`; missing fields read as unknown.
+    fn from_report(segment: &Value) -> Self {
+        Self {
+            index: segment["index"].as_u64().unwrap_or_default() as usize,
+            net_name: segment["net"]["name"].as_str().map(str::to_owned),
+            net: segment["net"]["target"]["net"].as_str().and_then(|net| net.parse().ok()),
+            from: segment["from"].clone(),
+            to: segment["to"].clone(),
+            status: segment["status"].as_str().unwrap_or("unsupported").to_owned(),
+            length_nm: segment["length_nm"].as_i64().filter(|_| segment["status"] == "measured"),
+            objects: path_objects(segment),
+        }
+    }
+
+    /// The report row of the segment, without its object list.
+    pub(crate) fn to_json(&self) -> Value {
+        json!({"index": self.index, "net_name": self.net_name, "net": self.net, "from": self.from, "to": self.to,
+            "status": self.status, "length_nm": self.length_nm})
+    }
 }
 
 impl MemberLength {
@@ -502,6 +548,7 @@ impl MemberLength {
             objects_complete: false,
             nets: Vec::new(),
             pair: None,
+            segments: Vec::new(),
         }
     }
 }
@@ -578,6 +625,7 @@ pub(crate) fn measure_two_pad_net_in(
         objects_complete: objects_complete(&path),
         nets: vec![net],
         pair: None,
+        segments: Vec::new(),
     }
 }
 
@@ -646,6 +694,7 @@ pub(crate) fn measure_path_member(
             Vec::new()
         },
         pair: None,
+        segments: segments.iter().copied().map(PathSegment::from_report).collect(),
     }
 }
 

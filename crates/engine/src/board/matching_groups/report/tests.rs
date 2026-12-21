@@ -306,6 +306,7 @@ fn absolute_mismatch_is_proven_without_every_member() {
         objects_complete: false,
         nets: Vec::new(),
         pair: None,
+        segments: Vec::new(),
     };
     let group = MatchingGroup {
         id: Uuid::from_u128(9),
@@ -786,6 +787,120 @@ fn tuning_a_path_member_reaches_the_group_target() {
     assert_eq!(row["series_parts"].as_array().unwrap().len(), 1);
     let reply = session.execute(REPORT, &json!({"group":group})).unwrap();
     assert_eq!(reply["matching_group_report"]["groups"][0]["status"], "pass");
+}
+
+/// A group of a clock path and a shorter data path, each through one series resistor, with the
+/// clock as reference. Returns the session, the group UUID, the data and clock members, and their
+/// expected lengths in that order.
+fn clock_and_data() -> (Session, Value, [Value; 2], [i64; 2]) {
+    let (mut session, ends, lengths) = two_paths(1_000_000);
+    let (data, clock) = (path(&ends[0]), path(&ends[1]));
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"SPI","members":[data,clock],"reference":clock,
+            "tolerance":{"kind":"relative_to_reference","length_nm":100_000}}),
+        )
+        .unwrap();
+    (session, created["matching_group"]["id"].clone(), [data, clock], lengths)
+}
+
+/// A path member's report row lists each net it crosses with its own routed length, the length
+/// it still needs to reach the group target, and the track the tuner would meander by default:
+/// the longest straight track on its path, the first in walking order among equals. Net members
+/// carry no segments and no tuning.
+#[test]
+fn path_rows_report_segments_needed_length_and_default_track() {
+    let (mut session, group, [data, clock], lengths) = clock_and_data();
+    let row = member_row(&mut session, &group, &data);
+    let segments = row["segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 2, "{row:#}");
+    for (index, segment) in segments.iter().enumerate() {
+        assert_eq!(segment["index"], index);
+        assert_eq!(segment["status"], "measured");
+        assert!(segment["net"].is_string(), "each crossed net has a persistent identity: {segment:#}");
+    }
+    let routed: i64 = segments.iter().map(|segment| segment["length_nm"].as_i64().unwrap()).sum();
+    assert!(routed < lengths[0] && lengths[0] - routed < 2_000_000, "the resistor span is the rest of the path: {row:#}");
+    assert_eq!(segments[0]["from"], data["from"]);
+    assert_eq!(segments[1]["to"], data["to"]);
+
+    let tuning = &row["tuning"];
+    assert_eq!(tuning["needed_nm"], lengths[1] - lengths[0], "{row:#}");
+    let first = tracks_above(&session, 0)[0];
+    assert_eq!(tuning["track"], json!(first), "the first segment's crossing track is the longest, first among equals");
+    assert_eq!(tuning["segment"], 0);
+    let track = view(&session).tracks().iter().find(|track| track.id == first).unwrap().clone();
+    assert_eq!(tuning["track_length_nm"], track.length_nm());
+    assert_eq!(tuning["reason"], Value::Null);
+    assert_eq!(member_row(&mut session, &group, &clock)["tuning"]["needed_nm"], 0, "the reference needs nothing");
+
+    let (mut nets_session, nets) = two_nets();
+    route(&mut nets_session, &nets[0], 3_000_000);
+    route(&mut nets_session, &nets[1], 4_500_000);
+    let nets_group = json!(create(&mut nets_session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let net_row = member_row(&mut nets_session, &nets_group, &json!({"kind":"net","net":nets[0].net}));
+    assert_eq!((net_row["segments"].clone(), net_row["tuning"].clone()), (json!([]), Value::Null));
+}
+
+/// The data path, tuned toward the clock without naming a track, is meandered on its default
+/// segment until the whole path reaches the clock's length. Saved and reopened, the group report
+/// is unchanged and still agrees with the path's own measurement.
+#[test]
+fn tuning_a_path_by_its_default_segment_survives_save_and_reopen() {
+    use crate::{
+        board::route_length::signal_path::MEASURE_SIGNAL_PATH,
+        persistence::{decode_documents, encode_documents},
+    };
+    let (mut session, group, [data, clock], lengths) = clock_and_data();
+    let default = member_row(&mut session, &group, &data)["tuning"]["track"].clone();
+    let revision = session.revision();
+    let reply = session
+        .execute(
+            crate::TUNE_TRACK_LENGTH,
+            &json!({"expected_revision":revision,"group":group,"member":data,"amplitude_max_nm":3_000_000,"side":"left"}),
+        )
+        .unwrap();
+    assert_eq!(session.revision(), revision + 1, "one tuning is one edit");
+    let tuned = &reply["tune_track_length"];
+    assert_eq!(tuned["track"], default, "{tuned:#}");
+    assert_eq!(tuned["track_source"], "longest_path_segment");
+    assert_eq!((tuned["length"]["before_nm"].clone(), tuned["length"]["target_nm"].clone()), (json!(lengths[0]), json!(lengths[1])));
+
+    let report = |session: &mut Session| session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"].clone();
+    let before = report(&mut session);
+    assert_eq!(before["groups"][0]["status"], "pass", "{before:#}");
+    let row = member_row(&mut session, &group, &data);
+    assert!((row["length_nm"].as_i64().unwrap() - lengths[1]).abs() <= 1_000, "{row:#}");
+    assert!(row["tuning"]["needed_nm"].as_i64().unwrap() <= 1_000, "{row:#}");
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(report(&mut reopened), before, "the reopened board reports the same group");
+    for member in [&data, &clock] {
+        let measured = reopened.execute(MEASURE_SIGNAL_PATH, &json!({"from":member["from"],"to":member["to"]})).unwrap();
+        assert_eq!(measured["signal_path"]["length_nm"], member_row(&mut reopened, &group, member)["length_nm"], "{member}");
+    }
+}
+
+/// Without a track, only a path member is tuned: a net member and an added length are refused,
+/// with the board unchanged.
+#[test]
+fn tuning_without_a_track_needs_a_path_member() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 4_500_000);
+    let group = json!(create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let revision = session.revision();
+    for params in [
+        json!({"expected_revision":revision,"group":group,"member":{"kind":"net","net":nets[0].net},"amplitude_max_nm":3_000_000}),
+        json!({"expected_revision":revision,"add_length_nm":1_000_000,"amplitude_max_nm":3_000_000}),
+    ] {
+        let error = session.execute(crate::TUNE_TRACK_LENGTH, &params).unwrap_err().to_string();
+        assert!(error.contains("track is required"), "{params}: {error}");
+        assert_eq!(session.revision(), revision);
+    }
 }
 
 /// Tuning toward a group is refused, with the board unchanged, for an unknown group, a member

@@ -307,7 +307,8 @@
   needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
-  clearance. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
+  clearance. A signal path member is tuned on its longest unshared segment unless a track is
+  named. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
 - `pcb.tune_pair_length` meanders both tracks of a straight differential-pair run together,
   keeping the gap and adding no skew, to add a length or reach a mean-length or matching-group
   target, in one undo step. See [Length tuning](../pcb/length-tuning.md#differential-pairs).
@@ -622,7 +623,8 @@ a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a p
 limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
-named. DRC and the router do not use them yet.
+named; a path member adds each segment's length, the length it still needs and its default
+tuning segment. DRC and the router do not use them yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance

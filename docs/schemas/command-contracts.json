@@ -32532,7 +32532,6 @@
         },
         "required": [
           "expected_revision",
-          "track",
           "amplitude_max_nm"
         ],
         "type": "object"
