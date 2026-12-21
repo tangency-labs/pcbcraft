@@ -3400,6 +3400,11 @@ export interface CommandSignatures {
     "rotation"?: number;
     "side"?: ("front" | "back");
   }): unknown;
+  "pcb.placement_forces"(options: {
+    "board"?: string;
+    "footprints"?: Array<string>;
+    "limit"?: number;
+  }): unknown;
   "pcb.placement_report"(options: {
     "board"?: string;
     "footprints"?: Array<string>;
@@ -7386,6 +7391,11 @@ export interface CommandSignatures {
   "view.set_dim_inactive_layers"(options: {
     "dim": boolean;
     "view": number;
+  }): unknown;
+  /** Window command. */
+  "view.set_force_vectors"(options: {
+    "view": number;
+    "visible": boolean;
   }): unknown;
   /** Window command. */
   "view.set_grid"(options: {
