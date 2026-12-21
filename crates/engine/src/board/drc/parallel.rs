@@ -18,9 +18,10 @@ use crate::board::{
     rules::{ParallelLayers, ParallelRun},
     view::BoardView,
 };
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicBool, Ordering},
     vec::IntoIter,
 };
 use uuid::Uuid;
@@ -29,10 +30,11 @@ use uuid::Uuid;
 const EPSILON_NM: f64 = 0.01;
 
 /// Maximum work units (piece scans, candidate queries, or piece-pair/limit measurements)
-/// performed between cancellation checks in [`analyze_pair`] and [`net_violations_excluding`].
+/// performed between cancellation checks in [`PairAnalysisStepper`] and [`NetViolationsStepper`].
 pub(in crate::board) const PAIR_ANALYSIS_CANCEL_BATCH: usize = 256;
 
 /// Returned when a cooperative cancellation flag stops parallel-run analysis mid-flight.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::board) struct AnalysisCanceled;
 
@@ -365,6 +367,7 @@ fn evaluate_runs(pieces: &[Piece], runs: &Runs) -> ([Coverage; 2], f64, f64, [f6
 }
 
 trait PairObserver {
+    #[cfg(test)]
     fn on_cancel_check(&mut self) {}
     fn on_piece_scan(&mut self) {}
     fn on_candidate_pair(&mut self) {}
@@ -752,21 +755,6 @@ impl PairAnalysisStepper {
     }
 }
 
-/// Inspect one pair of distinct nets `[net_a, net_b]` using the same limit matching, spatial
-/// candidate trees, facing and coverage rules as [`ParallelCheck`]. Only tracks and arcs belonging
-/// to those two nets are measured, checking `canceled` in bounded batches of
-/// [`PAIR_ANALYSIS_CANCEL_BATCH`] work units.
-pub(in crate::board) fn analyze_pair(
-    view: BoardView<'_>,
-    geometry: &BoardGeometry,
-    context: Option<&crate::board::class_rules::Context>,
-    rules: &[ParallelRun],
-    nets: [usize; 2],
-    canceled: &AtomicBool,
-) -> Result<PairAnalysis, AnalysisCanceled> {
-    analyze_pair_core(view, geometry, context, rules, nets, canceled, &mut NoopObserver)
-}
-
 #[cfg(test)]
 pub(in crate::board) fn analyze_pair_observed(
     view: BoardView<'_>,
@@ -801,6 +789,7 @@ pub(in crate::board) fn analyze_pair_observed(
     (result, observer.stats)
 }
 
+#[cfg(test)]
 fn analyze_pair_core(
     view: BoardView<'_>,
     geometry: &BoardGeometry,
@@ -1116,23 +1105,6 @@ impl NetViolationsStepper {
     }
 }
 
-/// Violated parallel-run lengths involving `net` against every net other than `exclude_other`,
-/// keyed by `(limit_index, other_net, upper_layer_id, lower_layer_id)`. Used so spacing one
-/// net away from `exclude_other` does not introduce or worsen a parallel-run violation with a
-/// third net. Checks `canceled` in bounded batches of [`PAIR_ANALYSIS_CANCEL_BATCH`] work units,
-/// including during the initial track/arc board scan and spatial index preparation.
-pub(in crate::board) fn net_violations_excluding(
-    view: BoardView<'_>,
-    geometry: &BoardGeometry,
-    context: Option<&crate::board::class_rules::Context>,
-    rules: &[ParallelRun],
-    net: usize,
-    exclude_other: usize,
-    canceled: &AtomicBool,
-) -> Result<NetViolations, AnalysisCanceled> {
-    net_violations_excluding_core(view, geometry, context, rules, net, exclude_other, canceled, &mut NoopObserver)
-}
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::board) fn net_violations_excluding_observed(
@@ -1205,6 +1177,7 @@ pub(in crate::board) fn net_violations_excluding_scan_observed(
     (result, observer.stats)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn net_violations_excluding_core(
     view: BoardView<'_>,

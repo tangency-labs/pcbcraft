@@ -1009,12 +1009,20 @@ fn resolve_request_tracks_uses_direct_lookup_and_honors_cancellation() {
 fn net_violations_excluding_cancels_during_initial_board_scan_batch() {
     let mut s = fixture(2);
     let front = copper_layers(&s)[0];
-    let mut pts = vec![left_pad(&s, 5), Point { x_nm: 8 * MM, y_nm: 5 * MM }];
+    let mut prev = Point { x_nm: 8 * MM, y_nm: 5 * MM };
+    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [left_pad(&s, 5), prev]}));
     let total_segments = (drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH * 2 + 100) as i64;
-    for i in 1..=total_segments {
-        pts.push(Point { x_nm: (8 + i) * MM, y_nm: 5 * MM });
+    let mut i = 1_i64;
+    while i <= total_segments {
+        let end = (i + 199).min(total_segments);
+        let mut pts = vec![prev];
+        for step in i..=end {
+            pts.push(Point { x_nm: (8 + step) * MM, y_nm: 5 * MM });
+        }
+        prev = *pts.last().unwrap();
+        apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": pts}));
+        i = end + 1;
     }
-    apply(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": pts}));
     route(&mut s, 25, &[(8 * MM, 15 * MM), (20 * MM, 15 * MM)]);
     set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 10)]);
 
@@ -1074,8 +1082,9 @@ fn omitting_move_net_interleaves_movers_when_first_net_hits_trial_cap() {
     let net0 = net_target(&s, 0);
     let net1 = net_target(&s, 1);
     let out = propose(&mut s, json!({"nets": [net0, net1], "dry_run": false})).expect("interleaved mover search should find net 1 proposal");
-    assert_eq!(out["proposal"]["after"]["passes"], json!(true));
-    assert_eq!(out["proposal"]["net"]["net"], json!(1));
+    let proposal = &out["propose_parallel_run_fix"]["proposal"];
+    assert_eq!(proposal["after"]["passes"], json!(true));
+    assert_eq!(proposal["tracks"].as_array().unwrap().len(), 1, "expected single 40 mm track on second net to move: {proposal:#}");
     assert!(parallel_findings(&s).is_empty(), "expected parallel-run DRC to pass after moving net 1");
 }
 
@@ -1114,6 +1123,6 @@ fn copper_edit_job_steps_parallel_fix_within_budget_and_cancels_between_steps() 
     let prepared = job.take_result().unwrap().expect("expected prepared parallel-run edit");
     let (_, report) = s.commit_copper_edit_with_report(prepared).unwrap();
     let report = report.expect("expected parallel-run proposal report");
-    assert_eq!(report["proposal"]["after"]["passes"], json!(true));
+    assert_eq!(report["propose_parallel_run_fix"]["proposal"]["after"]["passes"], json!(true));
     assert!(parallel_findings(&s).is_empty(), "expected DRC to pass after budgeted apply");
 }

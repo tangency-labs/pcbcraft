@@ -713,7 +713,6 @@ fn check_candidate_space(
 /// Per-mover candidate data computed once per mover side (at most 2) before searching across gap
 /// bands.
 struct SideCandidates {
-    mover_side: usize,
     mover_net: usize,
     other_net: usize,
     other_track_ids: Vec<Uuid>,
@@ -813,7 +812,6 @@ struct ActiveVerify {
 }
 
 struct PendingSideSetup {
-    mover_side: usize,
     mover_net: usize,
     other_net: usize,
     other_track_ids: Vec<Uuid>,
@@ -1033,7 +1031,6 @@ impl Planner {
                         budget,
                     ) {
                         setup.sides.push(SideCandidates {
-                            mover_side: pending.mover_side,
                             mover_net: pending.mover_net,
                             other_net: pending.other_net,
                             other_track_ids: pending.other_track_ids,
@@ -1061,7 +1058,6 @@ impl Planner {
                     match candidate_runs(view, setup.target, &setup.violated_stretches[mover_side]) {
                         Ok(runs) => {
                             setup.pending = Some(PendingSideSetup {
-                                mover_side,
                                 mover_net,
                                 other_net,
                                 other_track_ids,
