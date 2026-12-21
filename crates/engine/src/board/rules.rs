@@ -304,7 +304,7 @@ fn length_in_range(field: &str, value: i64, min: i64, max: i64) -> Result<(), St
 
 impl Values {
     /// Reject unsupported, reversed or impossible hard bounds before publishing a rule change.
-    fn validate_limits(&self) -> Result<(), String> {
+    pub(super) fn validate_limits(&self) -> Result<(), String> {
         for (name, value) in [
             ("Copper clearance", self.clearance_nm),
             ("Board edge clearance", self.edge_clearance_nm),

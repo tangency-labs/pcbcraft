@@ -287,6 +287,8 @@ fn check_design_command_reports_without_editing() {
     assert!(s.execute(CHECK_DESIGN, &json!({"board":uuid::Uuid::from_u128(9)})).is_err());
 }
 
+/// Verify a fabrication profile tightens only weaker hard minimums for one check without mutating
+/// saved board rules or undo history, and matches direct and resumable check outputs.
 #[test]
 fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
     let mut s = routed_fixture();
@@ -343,6 +345,68 @@ fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
     assert_eq!(report["rules"]["clearance_nm"], 200_000);
     assert_eq!(report["sources"]["clearance_nm"]["kind"], "board");
     assert_eq!(report["counts"]["clearance"], 2);
+}
+
+/// Verify authored boards reject fabrication-profile minimums that contradict hard via bounds
+/// while ignoring unused routing preferences and keeping the unauthored diagnostic exception.
+#[test]
+fn fabrication_profile_revalidates_combined_hard_limits_for_authored_boards() {
+    let profile_with = |copper: Value, holes: Value| {
+        json!({
+            "format": crate::board::fabrication_profile::CURRENT_FORMAT,
+            "id": Uuid::from_u128(8),
+            "revision": 1,
+            "name": "Bounds check",
+            "version_date": "2026-12-21",
+            "provenance": {"document": "Synthetic capability table"},
+            "units": {"length": "nm", "ratio": "1"},
+            "constraints": {"copper": copper, "holes": holes},
+        })
+    };
+
+    // Unauthored board keeps the diagnostic exception even when profile minimums exceed a maximum.
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let too_wide_land = profile_with(json!({}), json!({"min_via_land_diameter_nm": 700_000}));
+    let diagnostic = json!({"board": board, "max_via_diameter_nm": 600_000, "fabrication_profile": too_wide_land});
+    let report = &s.execute(CHECK_DESIGN, &diagnostic).unwrap()["design_check"];
+    assert_eq!(report["rules"]["min_via_diameter_nm"], 700_000);
+    assert_eq!(report["rules"]["max_via_diameter_nm"], 600_000);
+    assert!(s.design_check_job(&diagnostic).is_ok());
+
+    // Authored board rejects combined hard-limit contradictions on both direct and resumable paths.
+    let authored = Rules {
+        min_track_width_nm: 150_000,
+        preferred_track_width_nm: 200_000,
+        min_via_diameter_nm: 450_000,
+        max_via_diameter_nm: 600_000,
+        preferred_via_diameter_nm: 500_000,
+        min_via_drill_nm: 300_000,
+        max_via_drill_nm: 400_000,
+        preferred_via_drill_nm: 300_000,
+        min_annular_ring_nm: 100_000,
+        ..Rules::default()
+    };
+    s.apply(crate::SET_RULES, &json!({"board": board, "rules": authored, "expected_revision": s.revision()})).unwrap();
+
+    for profile in [too_wide_land, profile_with(json!({}), json!({"min_annular_ring_nm": 160_000}))] {
+        let params = json!({"board": board, "fabrication_profile": profile});
+        assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))));
+        assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))));
+    }
+
+    // Tightening past unused routing preferences stays valid when hard bounds remain feasible.
+    let past_preferences = profile_with(
+        json!({"min_trace_width_nm": 250_000}),
+        json!({"min_via_land_diameter_nm": 550_000, "min_annular_ring_nm": 120_000}),
+    );
+    let ok_params = json!({"board": board, "fabrication_profile": past_preferences});
+    let report = &s.execute(CHECK_DESIGN, &ok_params).unwrap()["design_check"];
+    assert_eq!(report["rules"]["min_track_width_nm"], 250_000);
+    assert_eq!(report["rules"]["min_via_diameter_nm"], 550_000);
+    assert_eq!(report["rules"]["min_annular_ring_nm"], 120_000);
+    assert!(s.design_check_job(&ok_params).is_ok());
 }
 
 /// Add a closed square Board Outline drawing with its lower corner at (`x`, `y`) mm and return

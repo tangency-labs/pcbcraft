@@ -2606,6 +2606,9 @@ impl Session {
         if let Some(document) = params.get("fabrication_profile") {
             let profile = capability::profile(document).map_err(|error| CommandError::InvalidParams(format!("fabrication_profile: {error}")))?;
             tighten_minimums(&mut effective, &profile);
+            if view.authored_rules().is_some() {
+                effective.values.validate_limits().map_err(CommandError::InvalidParams)?;
+            }
         }
         Ok((view, effective, page))
     }

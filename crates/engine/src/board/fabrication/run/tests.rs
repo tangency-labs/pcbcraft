@@ -68,6 +68,8 @@ fn completed_check(session: &Session, params: &Value) -> CompletedCheck {
     panic!("fixture DRC did not complete");
 }
 
+/// Verify a captured fabrication run sets `uses_rule_overrides` only when a fabrication profile
+/// strictly raises at least one effective design-rule minimum.
 #[test]
 fn captured_fabrication_run_marks_only_profile_limits_that_raised_a_minimum() {
     let (mut session, content) = clean_fixture();
