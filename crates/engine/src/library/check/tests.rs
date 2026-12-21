@@ -3918,15 +3918,31 @@ fn multi_shape_seam_and_circular_contact_keep_exact_zero_margin() {
         );
         assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
         for (cx, radius_nm) in [(100_000, 1_900_001), (1_000_001, 1_000_000)] {
-            item.objects.insert(
-                4,
-                artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm: cx, y_nm: 0 }, radius_nm }, 100_000),
-            );
+            item.objects
+                .insert(4, artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm: cx, y_nm: 0 }, radius_nm }, 100_000));
             let report = check(&Capture::from_item(&item).unwrap());
             assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
             assert_eq!(report.findings()[0].measured.value, -1);
         }
     }
+
+    // On this slanted seam both polygons' own margins round to about -7e-10 nm at a crossing.
+    let polygon_courtyard = |points: [(i64, i64); 4]| {
+        let points = points.map(|(x_nm, y_nm)| Point { x_nm, y_nm }).to_vec();
+        artwork(GraphicPurpose::Courtyard, Geometry::Polyline { points, closed: true }, 10_000)
+    };
+    let (a, b) = ((130_000, -3_000_000), (-1_270_000, 3_000_000));
+    item.objects.insert(2, polygon_courtyard([(-5_000_000, -3_000_000), a, b, (-5_000_000, 3_000_000)]));
+    item.objects.insert(3, polygon_courtyard([a, (5_000_000, -3_000_000), (5_000_000, 3_000_000), b]));
+    let fab_circle = |x_nm, y_nm, radius_nm| {
+        artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm, y_nm }, radius_nm }, 100_000)
+    };
+    item.objects.insert(4, fab_circle(-800_000, -70_000, 540_000));
+    assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+    item.objects.insert(4, fab_circle(4_000_001, 0, 1_000_000));
+    let report = check(&Capture::from_item(&item).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -1);
 
     // Concentric circular courtyard contact (single and multi-shape with rotated inner rect).
     item.objects.remove(&3);

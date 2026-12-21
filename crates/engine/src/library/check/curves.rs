@@ -443,26 +443,31 @@ impl CircularPath {
             }
         }
         self.order_cuts(&mut cuts, work)?;
+        // Only refine spans outside the union: exposed crossings are cuts, so a span whose
+        // midpoint lies inside cannot protrude. On each outside span a rectangle's four side
+        // margins, a circle's radial margin, and each negative polygon edge distance attain
+        // their minima at endpoints. A cut between inside spans is inside too. Skip it, because
+        // on an interior seam every shape's own margin can round a few ULPs below zero.
         let mut best = f64::INFINITY;
-        for &cut in &cuts {
-            work.charge(units)?;
-            best = best.min(self.union_margin(shapes, cut));
-        }
-        // Only refine spans strictly outside the union; spans without exposed boundary
-        // crossings whose midpoint lies inside cannot protrude. On each outside span a
-        // rectangle's four side margins, a circle's radial margin, and each negative
-        // polygon edge distance attain their minima at endpoints.
         let mut spans = Vec::new();
-        for pair in cuts.windows(2) {
-            if let [lo, hi] = *pair {
-                work.charge(units)?;
+        let mut previous_outside = false;
+        for (i, &lo) in cuts.iter().enumerate() {
+            work.charge(units.saturating_mul(2))?;
+            let mut outside = false;
+            if let Some(&hi) = cuts.get(i + 1) {
                 let mid = CutAngle { angle: (lo.angle + hi.angle) / 2., deg: None };
                 let mid_margin = self.union_margin(shapes, mid);
                 best = best.min(mid_margin);
-                if mid_margin < 0. {
+                outside = mid_margin < 0.;
+                if outside {
                     spans.push((lo, hi));
                 }
             }
+            // A zero-length path has one cut and no span.
+            if previous_outside || outside || cuts.len() == 1 {
+                best = best.min(self.union_margin(shapes, lo));
+            }
+            previous_outside = outside;
         }
         while let Some((lo, hi)) = spans.pop() {
             work.charge(units.saturating_mul(8))?;
