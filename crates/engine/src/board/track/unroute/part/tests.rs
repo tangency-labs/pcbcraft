@@ -2160,6 +2160,12 @@ fn unroute_part_net_tie_validation_respects_via_span() {
             (fp.id, pad1)
         };
         let under_bridge = point(3_000_000, -5_080_000);
+        let elbow = point(under_bridge.x_nm, pad1.y_nm);
+        route(&mut session, l4, &[pad1, elbow, under_bridge]).unwrap();
+        let mut arm_tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+        arm_tracks.sort_unstable();
+        assert_eq!(arm_tracks.len(), 2);
+
         let mut add_via = json!({
             "board": board,
             "at": under_bridge,
@@ -2175,12 +2181,6 @@ fn unroute_part_net_tie_validation_respects_via_span() {
         session
             .apply(SET_COPPER_LOCKED, &json!({"board": board, "vias": [locked_via], "locked": true, "expected_revision": session.revision()}))
             .unwrap();
-
-        let elbow = point(under_bridge.x_nm, pad1.y_nm);
-        route(&mut session, l4, &[pad1, elbow, under_bridge]).unwrap();
-        let mut arm_tracks: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
-        arm_tracks.sort_unstable();
-        assert_eq!(arm_tracks.len(), 2);
 
         let before = session.snapshot().unwrap();
         let before_bytes = encode_documents(before.clone()).unwrap();
