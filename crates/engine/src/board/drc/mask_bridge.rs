@@ -692,6 +692,7 @@ fn bridge_violation(view: BoardView<'_>, intent: &crate::board::via_nets::Member
         .collect();
     let items = component.items.into_iter().map(|item| item.to_string()).collect();
     Violation {
+        origin: super::Origin::Standard,
         kind: Kind::SolderMaskBridge,
         message: format!("{face} solder-mask opening exposes copper of different nets {}", labels.join(", ")),
         at,
@@ -704,6 +705,7 @@ fn bridge_violation(view: BoardView<'_>, intent: &crate::board::via_nets::Member
 
 fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
     Violation {
+        origin: super::Origin::Standard,
         kind: Kind::UnsupportedGeometry,
         message: format!("Solder-mask bridge could not be checked: {reason}"),
         at,
