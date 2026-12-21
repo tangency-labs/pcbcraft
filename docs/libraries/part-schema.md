@@ -90,14 +90,16 @@ Drafts and published revisions that declare `capacitor_polarity` use
 `pcbcraft-part/8` regardless of package
 [3D model bindings](../design/3d-model-records.md#binding-to-a-package-variant).
 Without capacitor polarity, new generic part drafts and published revisions use
-`pcbcraft-part/6`, including after a symbol, rating or descriptive field is
-removed. For drafts without capacitor polarity, while a package has a 3D model
-binding, including an explicit `no_body`, the draft uses `pcbcraft-part/7`
-instead, and removing the last binding returns it to format 6. Formats earlier
-than 7 refuse a `model` field rather than dropping it, and formats earlier than
-8 refuse `capacitor_polarity`. Historical definitions remain readable, and
-existing published and project-pinned revisions retain their original format and
-exact dependency addresses. Manufacturer parts have their own schema.
+`pcbcraft-part/7` if any package has a 3D model binding, including an explicit
+`no_body`. Otherwise they use `pcbcraft-part/6`, even after a symbol, rating
+or descriptive field is removed. Removing the last binding from a format 7
+draft returns it to format 6.
+
+Formats earlier than 7 refuse a `model` field rather than dropping it, and
+formats earlier than 8 refuse `capacitor_polarity`. Historical definitions
+remain readable, and existing published and project-pinned revisions retain
+their original format and exact dependency addresses. Manufacturer parts have
+their own schema.
 
 ## Capacitor polarity
 
