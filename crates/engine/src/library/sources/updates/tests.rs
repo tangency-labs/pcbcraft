@@ -2124,12 +2124,7 @@ fn adoption_and_stale_preview_catch_capacitor_polarity_swap() {
     session.install_library_source("native-parts", Arc::new(NativeSource::load(&docs_r1_conflict).unwrap())).unwrap();
     let conflict_report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     assert_eq!(conflict_report["outdated_instances"], json!([]));
-    let part_row = conflict_report["instances"][0]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["pinned"]["kind"] == "part")
-        .unwrap();
+    let part_row = conflict_report["instances"][0]["items"].as_array().unwrap().iter().find(|item| item["pinned"]["kind"] == "part").unwrap();
     assert_eq!(part_row["status"], "Conflict", "{part_row}");
 
     // 2. Adoption mode (adoption = true): a polarity-only revision update r1 -> r2 is refused
@@ -2151,7 +2146,8 @@ fn adoption_and_stale_preview_catch_capacitor_polarity_swap() {
     let coop_err = loop {
         match job.step(1, &cancel) {
             Poll::Pending => continue,
-            Poll::Ready(result) => break result.unwrap_err(),
+            Poll::Ready(Err(err)) => break err,
+            Poll::Ready(Ok(_)) => panic!("expected polarity-swap refusal, got Ok"),
         }
     };
     assert!(coop_err.to_string().contains("changes part semantics or exact dependencies"), "{coop_err}");
