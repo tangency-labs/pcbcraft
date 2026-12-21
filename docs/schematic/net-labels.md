@@ -28,7 +28,10 @@ moves the complete label; cancellation leaves the document unchanged.
 
 A local or global text label, or a definition-declared power terminal, connects
 exact coincident pins and every wire segment through its anchor, so either contact
-at a crossing joins all routes there. A [bus label](#buses) is not a contact.
+at a crossing joins all routes there. A
+[hierarchical label](hierarchical-sheets.md) connects the same way, except that it
+does not join another hierarchical label or sheet pin at its anchor. A
+[bus label](#buses) is not a contact.
 Wire legs referencing the same electrical endpoint, such as a junction or symbol
 terminal, also connect without a named contact; a geometric crossing alone creates
 no connection.

@@ -190,12 +190,15 @@ impl Project {
         Ok(next)
     }
 
-    /// Refuse a turn or mirror that leaves a net label on a pin of a posed symbol it did not touch
-    /// before. Labels do not follow a symbol that turns or mirrors in place, so a label left on one
-    /// pin's old position can land on another pin of the same part and join two nets without
-    /// warning. Labels in `moved` move with the edit; a label that already names the pin's net in
-    /// `before` changes nothing and is allowed. So is a label on another symbol's pin, where
-    /// `landing` connects touching pins: that pair was reviewed as a pin contact. `posed` lists symbol indices shared by both snapshots.
+    /// Refuse a turn or mirror that leaves a net label or hierarchical label on a pin of a posed
+    /// symbol it did not touch before. Labels do not follow a symbol that turns or mirrors in
+    /// place, and both kinds connect a pin at their anchor, so a label left on one pin's old
+    /// position can land on another pin of the same part and join two nets without warning.
+    /// Net labels in `moved` move with the edit; hierarchical labels are never part of a
+    /// selection, so they always stay. A label that already names the pin's net in `before`
+    /// changes nothing and is allowed. So is a label on another symbol's pin, where `landing`
+    /// connects touching pins: that pair was reviewed as a pin contact. `posed` lists symbol
+    /// indices shared by both snapshots.
     pub(crate) fn check_label_contacts(
         &self,
         before: &Project,
@@ -215,18 +218,25 @@ impl Project {
             let (Some(symbol), Some(old)) = (self.symbols().get(index), before.symbols().get(index)) else { continue };
             for ((terminal, at), from) in symbol.terminals().into_iter().zip(symbol.pins()).zip(old.pins()) {
                 let net = nets.net_index_for_endpoint(WireEndpoint::Terminal(terminal));
-                let landed = self.net_labels().iter().find(|label| {
-                    label.style.contact()
-                        && label.at == at
-                        && at != from
-                        && !stationary.contains(&(at.x_nm, at.y_nm))
-                        && !moved.contains(&label.object_id())
-                        && nets.net_index_for_endpoint(WireEndpoint::NetLabel(label.id)).is_none_or(|label| Some(label) != net)
-                });
-                if let Some(label) = landed {
+                if at == from || stationary.contains(&(at.x_nm, at.y_nm)) {
+                    continue;
+                }
+                // Contact net labels that stay put, then hierarchical labels, which always do.
+                let texts = self
+                    .net_labels()
+                    .iter()
+                    .filter(|label| label.style.contact() && !moved.contains(&label.object_id()))
+                    .map(|label| ("Label", label.name.as_str(), label.at, WireEndpoint::NetLabel(label.id)));
+                let ports = self
+                    .hierarchical_labels()
+                    .iter()
+                    .map(|label| ("Hierarchical label", label.name.as_str(), label.at, WireEndpoint::Label(label.id)));
+                let landed = texts
+                    .chain(ports)
+                    .find(|&(_, _, anchor, end)| anchor == at && nets.net_index_for_endpoint(end).is_none_or(|label| Some(label) != net));
+                if let Some((kind, name, ..)) = landed {
                     return Err(CommandError::InvalidParams(format!(
-                        "Label {} would land on pin {} of {} and join two nets. Move the label first.",
-                        label.name,
+                        "{kind} {name} would land on pin {} of {} and join two nets. Move the label first.",
                         terminal.number(),
                         self.reference(symbol)
                     )));
