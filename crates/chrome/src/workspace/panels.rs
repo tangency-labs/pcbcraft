@@ -779,7 +779,7 @@ impl Panel {
                                     ui.ctx().request_repaint();
                                 }
                             }
-                            if (resizable && floating) || (inspector && self.state.size.is_some()) {
+                            if (resizable && floating) || (inspector && (self.state.size.is_some() || self.lower_height.is_some())) {
                                 menu::separator(ui);
                                 if floating && MenuItem::new(&format!("Expand {title}")).named(&format!("{scope}:expand")).show(ui) {
                                     self.state.size = Some([bounds.width(), bounds.height()]);
@@ -788,6 +788,7 @@ impl Panel {
                                 }
                                 if MenuItem::new(&format!("Reset {title} size")).named(&format!("{scope}:reset_size")).show(ui) {
                                     self.state.size = None;
+                                    self.lower_height = None;
                                     ui.ctx().request_repaint();
                                 }
                             }
@@ -1123,5 +1124,67 @@ mod tests {
         assert!((header.top() - 700.).abs() <= 1., "{header:?}");
         let (expanded, _) = show(&mut panel, false);
         assert!(expanded.bottom() <= canvas.bottom() && (expanded.height() - 500.).abs() <= 1., "{expanded:?}");
+    }
+
+    #[test]
+    fn responsive_lower_strip_reset_size_clears_lower_height() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        ctx.enable_accesskit();
+        let canvas = Rect::from_min_size(pos2(0., 0.), vec2(520., 700.));
+        let mut panel = Panel::new(Position::Right);
+        panel.lower_height = Some(260.);
+        let step = |panel: &mut Panel, events: Vec<egui::Event>| {
+            let mut rect = Rect::NOTHING;
+            let raw = egui::RawInput { screen_rect: Some(canvas), events, ..egui::RawInput::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                PanelStyle::Compact.publish(ui.ctx());
+                rect = panel
+                    .show_responsive(ui, Id::unique("lower_reset"), "DRC", canvas, canvas, false, 344., "collapse", None, |ui| {
+                        ui.label("body");
+                    })
+                    .0;
+            });
+            let nodes: Vec<(String, Rect)> = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .map(|update| {
+                    update
+                        .nodes
+                        .into_iter()
+                        .filter_map(|(_, node)| {
+                            let label = node.label()?.to_owned();
+                            let b = node.bounds()?;
+                            Some((label, Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            output.textures_delta.clear();
+            (rect, nodes)
+        };
+        let click = |at: Pos2| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+
+        let (mut rect, mut nodes) = (Rect::NOTHING, Vec::new());
+        for _ in 0..3 {
+            (rect, nodes) = step(&mut panel, Vec::new());
+        }
+        assert!((rect.height() - 260.).abs() <= 1., "{rect:?}");
+
+        let pos_btn = nodes.iter().find(|(l, _)| l == "DRC position").expect("position button").1.center();
+        let (_, _) = step(&mut panel, click(pos_btn));
+        let (_, nodes) = step(&mut panel, Vec::new());
+        let reset_btn = nodes.iter().find(|(l, _)| l == "Reset DRC size").expect("Reset DRC size menu item").1.center();
+        step(&mut panel, click(reset_btn));
+        let (reset_rect, _) = step(&mut panel, Vec::new());
+        assert_eq!(panel.lower_height, None);
+        assert!(reset_rect.height() < 260., "expected lower strip to return to default height: {reset_rect:?}");
     }
 }

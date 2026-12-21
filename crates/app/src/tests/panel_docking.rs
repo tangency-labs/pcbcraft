@@ -1151,3 +1151,19 @@ fn docked_router_settings_keeps_drag_until_release() {
     assert_eq!(panel.saved_state().position, Position::Floating);
     assert!(panel.saved_state().at.is_some());
 }
+
+#[test]
+fn canvas_navigation_bar_sits_above_lower_drc_strip() {
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(640., 700.));
+    let app = h.state_mut();
+    app.browser.open = false;
+    app.properties_open = false;
+    app.views.active.filters_open = false;
+    app.views.active.board.drc.open = true;
+    h.run();
+    let drc = h.state().views.active.board.drc.rect;
+    assert!(drc.is_positive(), "{drc:?}");
+    let zoom = h.get_by_label("Zoom in (PCB canvas)").rect();
+    assert!(zoom.bottom() <= drc.top() + 1., "canvas navigation bar {zoom:?} must sit above lower DRC strip {drc:?}");
+}

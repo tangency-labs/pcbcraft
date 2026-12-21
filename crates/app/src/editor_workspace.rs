@@ -2332,6 +2332,12 @@ impl PcbApp {
         if let Some((_, rect)) = catalog {
             docked.push(rect);
         }
+        if board
+            && self.views.active.board.drc.panel.position() != pcbcraft_chrome::workspace::panels::Position::Floating
+            && self.views.active.board.drc.rect.is_positive()
+        {
+            docked.push(self.views.active.board.drc.rect);
+        }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
             previous_render_cards = host.render_window_cards.take();
