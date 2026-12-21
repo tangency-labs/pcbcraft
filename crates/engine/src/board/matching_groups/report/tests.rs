@@ -186,6 +186,34 @@ fn routed_group_within_tolerance_passes() {
     assert!(first["net_name"].is_string());
 }
 
+/// A member whose route starts and ends with short pieces drawn inside its pads reads the full
+/// drawn length, the same as measuring the net alone, so the group's spread compares the copper
+/// actually drawn.
+#[test]
+fn pieces_drawn_inside_member_pads_count_in_the_report() {
+    let (mut session, nets) = two_nets();
+    let whole = route(&mut session, &nets[0], 3_000_000);
+    let layer = copper_layers(&session)[0];
+    let [a, b] = nets[1].ends;
+    let top = a.y_nm.min(b.y_nm) - 3_000_000;
+    let (inner_a, inner_b) = (Point { x_nm: a.x_nm + 50_000, y_nm: a.y_nm }, Point { x_nm: b.x_nm - 50_000, y_nm: b.y_nm });
+    let points = [a, inner_a, Point { x_nm: inner_a.x_nm, y_nm: top }, Point { x_nm: inner_b.x_nm, y_nm: top }, inner_b, b];
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    let split = (a.y_nm - top) + (b.x_nm - a.x_nm) + (b.y_nm - top);
+    create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":1_000_000}));
+
+    let reply = session.execute(REPORT, &json!({})).unwrap();
+    let evaluated = &reply["matching_group_report"]["groups"][0];
+    let project = session.snapshot().unwrap();
+    let alone = crate::board::route_length::measure_two_pad_net(&project, view(&session), nets[1].net);
+    let reported = row(evaluated, nets[1].net);
+    assert_eq!(reported["status"], "measured", "{reported:#}");
+    assert_eq!(reported["length_nm"], split, "the pieces inside the pads count");
+    assert_eq!(alone.length_nm, Some(split));
+    assert_eq!(row(evaluated, nets[0].net)["length_nm"], whole);
+    assert_eq!(evaluated["spread_nm"], (whole - split).abs());
+}
+
 /// While zones are unpoured, members are judged by zone outlines from the same single board
 /// preparation: the net whose trace its own zone's outline covers is `ambiguous`, the other
 /// net is still `measured`, and the geometry is prepared once for both.

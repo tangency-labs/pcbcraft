@@ -75,7 +75,10 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
 
 - **Pad entry.** A track or arc that ends inside a pad or via is measured from
   its own end. The pad centre is never used, and the land's own copper is not
-  counted: only the drawn track copper is.
+  counted: only the drawn track copper is. Track pieces drawn wholly inside a
+  pad or via on the way to the route's end count too, so a route split into
+  short pieces there measures the same as one track: the path reaches the land
+  at the free end of those pieces.
 - **Junctions.** Tracks split where another track meets them, so a T-junction
   counts each side once, and the branch is a stub.
 - **Arcs** count their swept centerline length (radius times sweep).

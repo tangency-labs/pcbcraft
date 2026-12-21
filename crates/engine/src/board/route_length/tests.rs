@@ -209,6 +209,65 @@ fn t_junction_branch_is_a_separate_stub() {
     assert_eq!(nm(&report["totals"]["length_nm"]), 6_000_000 + (b.x_nm - a.x_nm) + 1_000_000);
 }
 
+/// A route that starts and ends with short pieces drawn wholly inside its end pads measures
+/// the same as one track from the pad centres: each piece is drawn copper on the path, so the
+/// path and the net totals agree and the inner pieces are neither dropped nor stubs.
+#[test]
+fn pieces_drawn_inside_the_end_pads_count_on_the_path() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let low = a.y_nm - 3_000_000;
+    let (inner_a, inner_b) = (Point { x_nm: a.x_nm + 50_000, y_nm: a.y_nm }, Point { x_nm: b.x_nm - 50_000, y_nm: b.y_nm });
+    route(&mut session, layer, &[a, inner_a, Point { x_nm: inner_a.x_nm, y_nm: low }, Point { x_nm: inner_b.x_nm, y_nm: low }, inner_b, b]);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let report = &reply["route_length"];
+    let path = &report["path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+    assert_eq!(nm(&path["length_nm"]), 6_000_000 + (b.x_nm - a.x_nm), "the pieces inside the pads count");
+    assert_eq!(nm(&report["totals"]["length_nm"]), nm(&path["length_nm"]));
+    assert_eq!(path["object_total"], 5, "every drawn track is on the path");
+    assert_eq!(path["stub_total"], 0, "{}", path["stubs"]);
+}
+
+/// A track that stops inside a via's land and a short piece from there to the via's centre
+/// both count: the path crosses the via where the drawn copper reaches it.
+#[test]
+fn a_short_piece_ending_at_a_via_centre_counts() {
+    let mut session = routed_fixture();
+    let board = view(&session).target.board;
+    let layers = copper_layers(&session);
+    known_thickness(&mut session, board);
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let (mid_a, mid_b) = (Point { x_nm: a.x_nm, y_nm: a.y_nm - 3_000_000 }, Point { x_nm: b.x_nm, y_nm: a.y_nm - 3_000_000 });
+    for at in [mid_a, mid_b] {
+        session
+            .apply(ADD_VIA, &json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    // The top track stops 0.1 mm short of the first via's centre, inside its 0.25 mm land.
+    let short = Point { x_nm: a.x_nm, y_nm: mid_a.y_nm + 100_000 };
+    route(&mut session, layers[0], &[a, short]);
+    route(&mut session, layers[0], &[short, mid_a]);
+    route(&mut session, layers[1], &[mid_a, mid_b]);
+    route(&mut session, layers[0], &[mid_b, b]);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let report = &reply["route_length"];
+    let path = &report["path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+    let length = 6_000_000 + (b.x_nm - a.x_nm);
+    assert_eq!(nm(&path["length_nm"]), length, "the 0.1 mm piece inside the via counts");
+    assert_eq!(nm(&report["totals"]["length_nm"]), length);
+    assert_eq!(path["vias"].as_array().unwrap().len(), 2);
+    assert_eq!(nm(&path["with_vias_nm"]), length + 2 * 1_550_000);
+    assert_eq!(path["object_total"], 6, "four tracks and two vias");
+    assert_eq!(path["stub_total"], 0, "{}", path["stubs"]);
+}
+
 /// An arc route counts its swept length, in the path, the totals and the record's own length.
 #[test]
 fn arc_counts_its_swept_length() {
