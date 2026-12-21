@@ -29,6 +29,9 @@ use uuid::Uuid;
 #[cfg(not(target_arch = "wasm32"))]
 use {egui::emath::GuiRounding, pcbcraft_engine::board::view::BoardView, std::time::Instant};
 
+#[cfg(all(feature = "performance-harness", not(target_arch = "wasm32")))]
+pub(crate) mod bench;
+
 /// A job may publish only to the original view, board and immutable project revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
