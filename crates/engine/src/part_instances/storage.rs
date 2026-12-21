@@ -57,8 +57,15 @@ pub(crate) struct DependencyEncoding {
 }
 
 impl DependencyEncoding {
-    /// Retain the exact bytes of at most one dependency; return true after the complete closure.
-    pub(crate) fn step(&mut self, selection: &Selection, documents: &mut Documents) -> Result<bool, String> {
+    /// Retain at most one dependency, checking packaged assets on each footprint against the
+    /// project just as on open. Return true after the complete closure, including unused packages.
+    pub(crate) fn step(
+        &mut self,
+        selection: &Selection,
+        payloads: &crate::persistence::assets::Payloads,
+        documents: &mut Documents,
+        footprint_steps: &mut BTreeSet<String>,
+    ) -> Result<bool, String> {
         match self.phase {
             0 => write(documents, "parts", &selection.resolved.definition.reference(), selection.resolved.definition.as_ref())?,
             1 => {
@@ -73,6 +80,8 @@ impl DependencyEncoding {
                     |key| choices.range((std::ops::Bound::Excluded(key.clone()), std::ops::Bound::Unbounded)).next(),
                 );
                 if let Some((key, footprint)) = next {
+                    crate::persistence::assets::check_references(footprint, payloads)?;
+                    footprint_steps.extend(crate::persistence::assets::footprint_steps(footprint).cloned());
                     let reference = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision };
                     insert(documents, path("footprints", &reference)?, crate::board::definition::write_saved(footprint)?)?;
                     self.footprint = Some(key.clone());

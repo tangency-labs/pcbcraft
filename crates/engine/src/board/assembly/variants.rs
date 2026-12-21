@@ -159,6 +159,23 @@ impl Variant {
         Ok(Cow::Owned(effective))
     }
 
+    /// `project` with every part as this build lists it ([`Self::effective`]), so that text which
+    /// refers to a part, such as `${VALUE}` or `${R1:VALUE}`, resolves to this build's values.
+    /// Only the part table differs; the authored project is not changed. The copy shares the
+    /// project's derived caches, which is sound because a build keeps every reference, terminal
+    /// and pad of Base; use it to resolve text, not to edit. A variant without overrides or
+    /// substitutions returns a plain copy.
+    ///
+    /// :raises: as [`Self::effective`], for the first part that cannot be listed.
+    pub(crate) fn applied(&self, project: &Project) -> Result<Project, String> {
+        if self.overrides.is_empty() && self.substitutions.is_empty() {
+            return Ok(project.clone());
+        }
+        let components =
+            project.components.iter().map(|(id, part)| Ok((*id, self.effective(part)?.into_owned()))).collect::<Result<BTreeMap<_, _>, String>>()?;
+        Ok(Project { components: Arc::new(components), ..project.clone() })
+    }
+
     /// The native document: the header, then one choice per line in component order, so a
     /// changed choice changes one line. A variant with overrides or substitutions is written in
     /// [`ENTRIES_FORMAT`], which adds one line per part's overrides and one per substitution (the
@@ -239,7 +256,9 @@ impl Variant {
             id: Uuid,
             name: String,
             population: Vec<Choice>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
             overrides: Option<Vec<Overrides>>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
             substitutions: Option<Vec<Substitution>>,
         }
         let document: Document = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
@@ -296,7 +315,8 @@ impl Variant {
 /// substitute's (absent when it names no manufacturer record), even where Base's text was
 /// edited, so the row never orders the Base part. New custom fields get fixed identities that
 /// skip every identity the part already holds, so the same variant always lists the same cells
-/// and never replaces a Base field.
+/// and never replaces a Base field. Base's alternate parts are approved for the Base part, not
+/// the substitute, so the substituted part lists none.
 ///
 /// The manufacturer and MPN fields the substitute does not list are removed before its library
 /// fields are added, so they make room under the 64-field limit for those fields.
@@ -306,6 +326,7 @@ impl Variant {
 /// value field validation refuses), so the substitution is refused rather than listed without
 /// that field.
 fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
+    part.alternates.clear();
     let record = substitute.manufacturer.as_ref();
     let ordering = [("manufacturer", record.map(|record| &record.manufacturer)), ("manufacturer_part_number", record.map(|record| &record.mpn))];
     for (id, value) in ordering {
@@ -599,12 +620,17 @@ impl Project {
         &self.assembly_variants
     }
 
-    /// The variant `params["variant"]` selects: none for an absent or null value (Base). An
-    /// unknown variant, one with stale entries, or one whose substitute no longer matches its
-    /// Base part's accepted package is refused.
+    /// The variant `params["variant"]` selects: none for an absent or null value (Base), else
+    /// the one [`Self::usable_variant`] returns.
     pub(crate) fn selected_variant(&self, params: &Value) -> Result<Option<&Variant>, CommandError> {
         let Some(value) = params.get("variant").filter(|value| !value.is_null()) else { return Ok(None) };
-        let id = variant_id(value)?;
+        self.usable_variant(variant_id(value)?).map(Some)
+    }
+
+    /// The variant `id` when its build can be listed and drawn. An unknown variant, one with
+    /// stale entries, or one whose substitute no longer matches its Base part's accepted package
+    /// is refused.
+    pub fn usable_variant(&self, id: Uuid) -> Result<&Variant, CommandError> {
         let variant = self.assembly_variants.iter().find(|variant| variant.id == id).ok_or_else(|| missing(id))?;
         let stale = variant.stale(self);
         if !stale.is_empty() {
@@ -672,7 +698,7 @@ impl Project {
                 )));
             }
         }
-        Ok(Some(variant))
+        Ok(variant)
     }
 }
 
@@ -718,7 +744,8 @@ impl Session {
 
     /// Build, prepare and natively validate the project after the edit, or return None when it
     /// changes nothing. Checking native encoding here refuses colliding pinned library records
-    /// and document limits before publishing or approving a dry run.
+    /// and document limit violations, and checks packaged artwork on every substitute package
+    /// (including unselected footprints) before publishing or approving a dry run.
     fn prepare_variant(&self, command: &str, params: &Value) -> Result<Option<crate::board::relations::Prepared>, CommandError> {
         let Some(candidate) = self.variant_candidate(command, params)? else { return Ok(None) };
         let prepared = self.prepare_change(candidate)?;

@@ -2,6 +2,7 @@
 
 use crate::{
     CommandError, Project, Session, SheetTarget,
+    erc::waivers::{self, Screen},
     library::MAX_TERMINALS,
     schematic::{ElectricalType, Point, Terminal, wiring::PinNumber},
 };
@@ -110,6 +111,9 @@ pub struct Report {
     pub total_markers: usize,
     pub findings: Vec<Finding>,
     pub total_findings: usize,
+    /// How many of `total_findings` are errors, counted past the detailed list. Not serialized.
+    #[serde(skip)]
+    pub total_errors: usize,
     pub truncated: bool,
     pub wire_markers: Vec<WireMarker>,
     pub wire_findings: Vec<WireFinding>,
@@ -119,17 +123,27 @@ impl Report {
     /// Count every finding while retaining a bounded detailed prefix for UI/MCP consumers.
     fn finding(&mut self, rule: &'static str, target: &Target, appearances: Vec<Appearance>) {
         self.total_findings += 1;
+        self.total_errors += usize::from(severity(rule) == "error");
         if self.findings.len() < MAX_FINDINGS {
-            self.findings.push(Finding {
-                key: format!("{rule}/{}/{}", target.part, target.terminal),
-                rule,
-                severity: if rule == "unconnected_pin" { "warning" } else { "error" },
-                target: target.clone(),
-                appearances,
-            });
+            self.findings.push(finding(rule, target, appearances));
         }
         self.truncated = self.total_findings > self.findings.len();
     }
+}
+
+/// An open pin is a warning; a marker that conflicts with the circuit is an error.
+fn severity(rule: &str) -> &'static str {
+    if rule == "unconnected_pin" { "warning" } else { "error" }
+}
+
+/// The stable key of one rule's finding on one terminal.
+fn finding_key(rule: &str, target: &Target) -> String {
+    format!("{rule}/{}/{}", target.part, target.terminal)
+}
+
+/// Describe one rule's finding on one terminal.
+fn finding(rule: &'static str, target: &Target, appearances: Vec<Appearance>) -> Finding {
+    Finding { key: finding_key(rule, target), rule, severity: severity(rule), target: target.clone(), appearances }
 }
 
 /// The identical terminal-intent rule used by transactions and the folder writer.
@@ -179,25 +193,29 @@ impl Project {
         Some(Target { part: symbol.component_id(), terminal: terminal.number().into() })
     }
 
+    /// The nets of `graph`, this project's whole graph, that a wire attaches to on any sheet.
+    pub(crate) fn wired_nets(&self, graph: &crate::schematic::Connectivity) -> BTreeSet<usize> {
+        let wires = self.sheets.iter().flat_map(|sheet| sheet.wires.iter());
+        wires.flat_map(|wire| wire.terminals()).filter_map(|terminal| graph.net_index_for(terminal)).collect()
+    }
+
     /// Check current connectivity without modifying graph caches' semantic contents or authored
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
     pub fn check_no_connects(&self, revision: u64) -> Report {
+        self.screen_no_connects(revision, &mut Screen::default())
+    }
+
+    /// The same check, leaving out the findings `screen` covers. Marker records keep their issues.
+    pub(crate) fn screen_no_connects(&self, revision: u64, screen: &mut Screen) -> Report {
         let mut locations = BTreeMap::new();
         let graph = self.borrowed_electrical_connectivity();
         // A shared symbol contact is a net even when it has no external connection.
-        let wired_nets: BTreeSet<_> = self
-            .sheets
-            .iter()
-            .flat_map(|sheet| sheet.wires.iter())
-            .flat_map(|wire| wire.terminals())
-            .filter_map(|terminal| graph.net_index_for(terminal))
-            .collect();
+        let wired_nets = self.wired_nets(graph);
         for sheet in self.sheets.iter() {
             let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
-            let Some(view) = self.for_sheet(target) else { continue };
-            for symbol in view.symbols() {
-                locations.insert(symbol.ordinal, (target, symbol.clone()));
+            for symbol in sheet.symbols.iter() {
+                locations.insert(symbol.ordinal, (target, symbol));
             }
         }
         let appearances = |component, token: &str| {
@@ -214,6 +232,11 @@ impl Project {
                 .filter_map(|terminal| graph.net_index_for(terminal))
                 .any(|net| wired_nets.contains(&net) || !graph.net_names(net).is_empty())
         };
+        // Every net a terminal reaches, with its pins.
+        let reached = |component, token: &str| {
+            let nets: BTreeSet<usize> = self.component_terminals(component, token).filter_map(|terminal| graph.net_index_for(terminal)).collect();
+            nets.into_iter().flat_map(|net| waivers::pins_on_net(self, graph, net)).collect::<Vec<_>>()
+        };
         let mut report = Report {
             project: self.id(),
             revision,
@@ -221,6 +244,7 @@ impl Project {
             total_markers: 0,
             findings: Vec::new(),
             total_findings: 0,
+            total_errors: 0,
             truncated: false,
             wire_markers: Vec::new(),
             wire_findings: Vec::new(),
@@ -241,7 +265,16 @@ impl Project {
                     issues.push("no_connect_connected");
                 }
                 for &rule in &issues {
-                    report.finding(rule, &target, positions.clone());
+                    let circuit = || {
+                        let mut circuit = vec![json!(expected).to_string()];
+                        circuit.extend(pin.map(|pin| json!(self.effective_pin(part, pin)).to_string()));
+                        circuit.extend(reached(part.ordinal, token));
+                        circuit
+                    };
+                    if !screen.covers(&finding_key(rule, &target), None, circuit, || waivers::Finding::Pin(finding(rule, &target, positions.clone())))
+                    {
+                        report.finding(rule, &target, positions.clone());
+                    }
                 }
                 report.total_markers += 1;
                 if report.markers.len() < MAX_FINDINGS {
@@ -249,21 +282,37 @@ impl Project {
                 }
             }
             for pin in part.definition.pins() {
-                if !part.no_connects.contains_key(&pin.number)
-                    && self.effective_pin(part, pin).1 != ElectricalType::NoConnect
-                    && self.component_terminal(part.ordinal, &pin.number).is_some()
-                    && !connected(part.ordinal, &pin.number)
-                {
+                if !part.no_connects.contains_key(&pin.number) && self.effective_pin(part, pin).1 != ElectricalType::NoConnect {
+                    let mut placed = false;
+                    let mut pin_connected = false;
+                    for terminal in self.component_terminals(part.ordinal, &pin.number) {
+                        placed = true;
+                        if graph.net_index_for(terminal).is_some_and(|net| wired_nets.contains(&net) || !graph.net_names(net).is_empty()) {
+                            pin_connected = true;
+                            break;
+                        }
+                    }
+                    if !placed || pin_connected {
+                        continue;
+                    }
+                    let listed = report.findings.len() < MAX_FINDINGS;
+                    // Past the list and without a waiver to look for, the pin is only counted.
+                    if !listed && !screen.watches() {
+                        report.total_findings += 1;
+                        continue;
+                    }
                     let target = Target { part: part.id(), terminal: pin.number.clone() };
-                    report.finding(
-                        "unconnected_pin",
-                        &target,
-                        if report.findings.len() < MAX_FINDINGS { appearances(part.ordinal, &pin.number) } else { Vec::new() },
-                    );
+                    let rule = "unconnected_pin";
+                    let circuit = || vec![json!(self.effective_pin(part, pin)).to_string()];
+                    let waived = || waivers::Finding::Pin(finding(rule, &target, appearances(part.ordinal, &pin.number)));
+                    if screen.covers(&finding_key(rule, &target), None, circuit, waived) {
+                        continue;
+                    }
+                    report.finding(rule, &target, if listed { appearances(part.ordinal, &pin.number) } else { Vec::new() });
                 }
             }
         }
-        self.check_wire_no_connects(&mut report);
+        self.check_wire_no_connects(&mut report, screen);
         report.truncated = report.total_findings > report.findings.len() + report.wire_findings.len()
             || report.total_markers > report.markers.len() + report.wire_markers.len();
         report

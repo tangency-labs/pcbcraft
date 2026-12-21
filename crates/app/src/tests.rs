@@ -10,11 +10,17 @@ use serde_json::{Value, json};
 use super::*;
 
 mod annotation_review;
+mod arrange_circle;
 mod artwork_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod assembly_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
+#[cfg(not(target_arch = "wasm32"))]
+mod board_mass;
+#[cfg(not(target_arch = "wasm32"))]
+mod board_statistics;
+mod decoupling_ties;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
@@ -23,6 +29,7 @@ mod board_colors;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
+mod board_dxf;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_code;
@@ -30,15 +37,19 @@ mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
 mod board_outline_dimensions;
+pub(crate) mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
+mod board_test_points;
+mod board_track_group;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
 mod board_tracks;
 mod board_update;
 mod board_via_nets;
-mod board_views;
+pub(super) mod board_views;
+mod board_waivers;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
@@ -46,6 +57,7 @@ mod cli_open;
 #[cfg(not(target_arch = "wasm32"))]
 mod command_search;
 mod component_table;
+mod copy_layout;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
@@ -53,6 +65,7 @@ mod display_units;
 mod editor_views;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
+mod fabrication_check;
 mod footprint_assignment;
 #[cfg(not(target_arch = "wasm32"))]
 mod frame_rate;
@@ -65,8 +78,9 @@ mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
 mod kicad_import;
+mod label_pins;
 #[cfg(not(target_arch = "wasm32"))]
-mod manufacturing;
+pub(super) mod manufacturing;
 mod mirror;
 mod multiple_sheets;
 mod multiunit;
@@ -76,9 +90,13 @@ mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod preview_style;
+mod project_template;
+mod rating_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;
+mod replace_text;
 mod ribbon;
 mod save_changes;
 mod selection_filters;
@@ -1427,11 +1445,11 @@ fn opening_the_theme_search_result_scrolls_the_picker_into_view() {
     let card = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "System").rect();
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Language").scroll_to_me();
     h.run();
-    let search = h.get_by_label("Search settings").rect();
+    let search = h.get_by_label("Search preferences").rect();
     assert!(card(&h).bottom() < search.bottom(), "the picker scrolled out of view above the page: {:?}", card(&h));
-    h.get_by_label("Search settings").click();
+    h.get_by_label("Search preferences").click();
     h.run();
-    h.get_by_label("Search settings").type_text("palette");
+    h.get_by_label("Search preferences").type_text("palette");
     h.run();
     h.key_press(Key::Enter);
     h.run();
@@ -1439,22 +1457,148 @@ fn opening_the_theme_search_result_scrolls_the_picker_into_view() {
     assert!(shown.top() >= search.bottom() && shown.bottom() <= 700.0, "the System card is in view: {shown:?}");
 }
 
-/// A click over the editor outside Preferences dismisses its draft and never reaches the editor.
+/// Preferences is the toolkit's window, not a modal: Home, outside it, takes the click, and the
+/// window stays open with its draft.
 #[test]
-fn preferences_backdrop_cancels_without_activating_home() {
+fn preferences_stay_open_while_home_takes_a_click_outside_the_window() {
     let mut h = harness();
     new_project(&mut h);
-    let pos = h.get_by_label("Home").rect().center();
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    let home = h.get_by_label("Home").rect().center();
     click(&mut h, "Preferences");
     click_theme_card(&mut h, "Light");
-    h.event(egui::Event::PointerMoved(pos));
-    for pressed in [true, false] {
-        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.run();
-    }
+    let window = h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("preferences_window"))).unwrap();
+    assert!(!window.contains(home), "{window:?}");
+    assert!(!h.state().home);
+    same_frame_click(&mut h, home);
+    assert!(h.state().home);
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Light);
+}
+
+/// Click the control labelled `label` with the pointer at its center, which no window covers.
+fn click_uncovered(h: &mut Harness<'_, PcbApp>, label: &str) {
+    let at = h.get_by_label(label).rect().center();
+    let window = h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("preferences_window"))).unwrap();
+    assert!(!window.contains(at) || h.ctx.layer_id_at(at).is_some_and(|layer| layer.order == egui::Order::Foreground), "{label} at {at:?}");
+    same_frame_click(h, at);
+}
+
+/// Preferences stays open beside the app, so a setting changed outside it while it is open is
+/// not the window's to cancel.
+#[test]
+fn preferences_cancel_keeps_a_setting_changed_outside_the_window() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    let units = h.state().preferences().units;
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    click_uncovered(&mut h, &format!("Units: {}", units.symbol()));
+    assert_eq!(h.state().preferences().units, units.toggled());
+    click(&mut h, "Cancel");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
-    assert!(!h.state().home);
+    assert_eq!(h.state().preferences().units, units.toggled());
+}
+
+/// Opening Preferences while it is open goes back to that window, keeping its draft for Cancel.
+#[test]
+fn reopening_preferences_keeps_the_open_draft() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    click_uncovered(&mut h, "File");
+    click_uncovered(&mut h, "Preferences…");
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// Another dialog opened beside Preferences takes its place; the draft is cancelled rather than
+/// left applied without OK.
+#[test]
+fn another_dialog_cancels_the_preferences_draft() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    click_uncovered(&mut h, "Help");
+    click_uncovered(&mut h, "About PCBCraft");
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// Closing Add Agent puts Preferences back with its Cancel guard, so a dialog that replaces it
+/// before it draws again still cancels its draft.
+#[test]
+fn preferences_back_from_add_agent_still_cancel_when_replaced() {
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    click(&mut h, "AI");
+    h.get_by_label("Show AI features");
+    click(&mut h, "Add agent…");
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+    queue_click(&mut h, "Cancel");
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    h.state_mut().dialog = Dialog::About;
+    h.run();
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// A colour scheme `app.set_preferences` replaces while Preferences is open keeps its new colours
+/// when another dialog replaces the window before it draws again.
+#[test]
+fn a_scheme_replaced_by_command_survives_preferences_being_replaced() {
+    let mine = |background: &str| {
+        format!(r##"{{"format":"pcbcraft-canvas-scheme/1","name":"Mine","base":"light","colors":{{"background":"{background}"}}}}"##)
+    };
+    let background = |h: &Harness<'_, PcbApp>| h.state().preferences().custom_canvas_schemes.iter().find(|s| s.id == "mine").unwrap().background;
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().preferences.import_canvas_scheme(&mine("#fafaf0")).unwrap();
+    click(&mut h, "Preferences");
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"canvas_scheme_import": mine("#102030")})).unwrap();
+    let imported = background(&h);
+    h.state_mut().dialog = Dialog::About;
+    h.run();
+    assert_eq!(background(&h), imported);
+}
+
+/// Preferences opened again after another dialog displaced it, before the displaced window was
+/// cancelled, starts from the settings without the displaced draft.
+#[test]
+fn preferences_opened_after_a_displaced_draft_start_without_it() {
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    h.state_mut().dialog = Dialog::About;
+    h.state_mut().open_preferences();
+    h.run();
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// The panes' navigation bars stay usable beside Preferences, which is not modal.
+#[test]
+fn pane_navigation_stays_enabled_beside_preferences() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    click(&mut h, "Preferences");
+    let zoom = h.get_by_role_and_label(egui::accesskit::Role::Button, "Zoom in (Schematic canvas)");
+    assert!(!zoom.accesskit_node().is_disabled());
 }
 
 /// Cleanup is discoverable in Preferences and shares the ribbon's saved setting. Cancel
@@ -1620,8 +1764,32 @@ fn preferences_restore_defaults_for_the_open_page() {
     assert_eq!(harness.state().preferences().navigation, Navigation::default());
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     click(&mut harness, "Shortcuts");
-    assert!(harness.get_by_label("Restore page defaults").accesskit_node().is_disabled());
     harness.get_by_label("Draw wire");
+    harness.state_mut().preferences.navigation.reverse_zoom = true;
+    click(&mut harness, "Restore page defaults");
+    assert!(harness.state().preferences().navigation.reverse_zoom, "Shortcuts has no defaults of its own");
+}
+
+/// Preferences is the shared toolkit window: its pages are listed group by group (Look, Work,
+/// Input, Extend), under the search in the title bar.
+#[test]
+fn preferences_list_pages_by_group_under_a_title_bar_search() {
+    let mut harness = harness();
+    click(&mut harness, "Preferences");
+    let tops: Vec<f32> = ["Appearance", "Views", "Schematic", "Libraries", "Saving", "Navigation", "Shortcuts", "AI"]
+        .into_iter()
+        .map(|page| harness.get_by_role_and_label(egui::accesskit::Role::Button, page).rect().top())
+        .collect();
+    assert!(tops.is_sorted(), "pages in group order: {tops:?}");
+    // The toolkit paints group headings without an accessible node; each takes room above the
+    // first page of its group (Work, Input, Extend), and pages within a group sit one row apart.
+    let row = tops[1] - tops[0];
+    for (index, gap) in tops.windows(2).map(|pair| pair[1] - pair[0]).enumerate().skip(1) {
+        let heading = [1, 4, 6].contains(&index);
+        assert_eq!(gap > row + 4.0, heading, "gap above {} in {tops:?}", index + 1);
+    }
+    let search = harness.get_by_label("Search preferences").rect();
+    assert!(search.bottom() <= tops[0], "search {search:?} is above the page list");
 }
 
 /// Search shows matching rows from every page, finds Theme by "dark", and Enter opens the
@@ -1631,10 +1799,10 @@ fn preferences_search_filters_rows_across_pages() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
     let search = |harness: &mut Harness<'_, PcbApp>, text: &str| {
-        harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
+        harness.get_by_label("Search preferences").click();
         harness.run();
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text(text);
+        harness.get_by_label("Search preferences").type_text(text);
         harness.run();
         harness.run();
     };
@@ -1643,11 +1811,19 @@ fn preferences_search_filters_rows_across_pages() {
     harness.event(egui::Event::Text("zoom".into()));
     harness.run();
     harness.run();
-    assert!(harness.get_by_label("Restore page defaults").accesskit_node().is_disabled(), "results span pages");
     harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Zoom speed");
     harness.get_by_label("Zoom direction");
     assert!(harness.query_by_label("Theme").is_none());
     assert!(harness.query_by_label("Add symbol").is_none());
+    // Restore page defaults stays with the page shown before the search (Appearance), not the
+    // Navigation rows the results list.
+    harness.get_by_label("Reversed").click();
+    harness.run();
+    harness.state_mut().preferences.scale_percent = 150;
+    harness.get_by_label("Restore page defaults").click();
+    harness.run();
+    assert!(harness.state().preferences().navigation.reverse_zoom);
+    assert_eq!(harness.state().preferences().scale_percent, Preferences::default().scale_percent);
 
     search(&mut harness, "dark");
     harness.get_by_label("Theme");
@@ -1663,7 +1839,7 @@ fn preferences_search_filters_rows_across_pages() {
     harness.get_by_label("Add symbol");
 
     search(&mut harness, "qqq");
-    harness.get_by_label("No settings match “qqq”");
+    harness.get_by_label("No matching preferences");
     harness.key_press(Key::Escape);
     harness.run();
     assert!(matches!(harness.state().dialog, Dialog::Preferences(_)), "Esc clears the search first");
@@ -2065,6 +2241,12 @@ fn cancelling_catalog_and_placement_leaves_the_project_unchanged() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+fn capacitor_drag_start(harness: &mut Harness<'_, PcbApp>) -> egui::Pos2 {
+    harness.get_by_label("Capacitor").scroll_to_me();
+    harness.run();
+    harness.get_by_label("Capacitor").rect().center()
+}
+
 /// Dragging a part previews it on the snapped grid before release, places it through the shared
 /// command, and leaves the browser open for the next one.
 #[test]
@@ -2073,7 +2255,7 @@ fn dragging_a_part_onto_the_sheet_places_it() {
     new_project(&mut harness);
     harness.key_press(Key::A);
     harness.run();
-    let from = harness.get_by_label("Capacitor").rect().center();
+    let from = capacitor_drag_start(&mut harness);
     let to = canvas_center(&harness) + egui::vec2(306.0, 3.0);
     harness.event(egui::Event::PointerMoved(from));
     harness.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
@@ -2115,7 +2297,7 @@ fn an_intervening_edit_cancels_a_browser_drag() {
     resistor_at_origin(&mut harness);
     harness.key_press(Key::A);
     harness.run();
-    let from = harness.get_by_label("Capacitor").rect().center();
+    let from = capacitor_drag_start(&mut harness);
     let to = canvas_center(&harness) + egui::vec2(304.8, 0.0);
     harness.drag_at(from);
     harness.run();
@@ -3135,6 +3317,243 @@ fn project_save_choices_fit_a_narrow_window() {
     assert!(!harness.state().files.busy());
 }
 
+/// Displacing an open Preferences window with SaveChanges on a dirty project restores unapplied
+/// shortcut edits instead of confirming or persisting them.
+#[test]
+fn interrupted_preferences_does_not_confirm_or_persist_unapplied_shortcuts() {
+    let mut h = harness();
+    new_project(&mut h);
+    let rev = h.state().session.revision();
+    let placed = h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":rev}));
+    assert!(placed.is_ok());
+    assert!(h.state().files.dirty(&h.state().session));
+
+    // Open Preferences, record an unapplied shortcut edit, and capture the pre-displacement keymap.
+    h.state_mut().open_preferences();
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+    let before = h.state().persisted_keymap().into_owned();
+    assert!(before.custom.is_empty());
+
+    // Closing the final native window displaces Preferences with SaveChanges.
+    let ctx = h.ctx.clone();
+    h.state_mut().begin_project_close(&ctx);
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(unsaved::Then::Close)));
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    assert_eq!(*h.state().persisted_keymap(), before);
+
+    // Cancelling the close prompt leaves the original binding intact and persists nothing.
+    h.run();
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    assert!(h.state().keymap.custom.is_empty());
+
+    // An already-applied shortcut survives displacement while a later unapplied edit is discarded.
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "F6", false), Ok(()));
+    h.state_mut().open_preferences();
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+    h.state_mut().begin_project_close(&ctx);
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(unsaved::Then::Close)));
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("F6"));
+    assert_eq!(h.state().persisted_keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("F6"));
+    h.run();
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("F6"));
+    assert_eq!(h.state().persisted_keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("F6"));
+}
+
+/// Opening AI settings from the Assistant while Preferences is open keeps the existing
+/// Preferences window and its pre-edit shortcut snapshot so Cancel still reverts unapplied edits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opening_ai_settings_while_preferences_open_preserves_shortcut_snapshot() {
+    let mut h = harness();
+    h.state_mut().open_preferences();
+    let session = match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        other => {
+            assert!(matches!(other, Dialog::Preferences(_)));
+            0
+        }
+    };
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+
+    // Clicking "AI settings…" switches the open window to the AI page without re-snapshotting.
+    h.state_mut().open_assistant_settings(assistant::SettingsRequest::Settings);
+    match &h.state().dialog {
+        Dialog::Preferences(window) => {
+            assert_eq!(window.session(), session);
+            assert!(window.kept_keymap().is_empty());
+        }
+        other => assert!(matches!(other, Dialog::Preferences(_)), "expected Preferences, got {other:?}"),
+    }
+    h.run();
+    h.get_by_label("Show AI features");
+
+    // Cancel restores the original shortcut from before Preferences opened.
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    assert!(h.state().keymap.custom.is_empty());
+
+    // OK keeps the edit after switching to the AI page.
+    h.state_mut().open_preferences();
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+    h.state_mut().open_assistant_settings(assistant::SettingsRequest::Settings);
+    h.run();
+    h.get_by_label("Show AI features");
+    click(&mut h, "OK");
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
+
+    // Opening Add agent from the Assistant while Preferences is open keeps Preferences behind it.
+    h.state_mut().open_preferences();
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "F6", false), Ok(()));
+    h.state_mut().open_assistant_settings(assistant::SettingsRequest::Add(Box::default()));
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+    assert_eq!(h.state().persisted_keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
+    h.run();
+    h.get_by_label("Add agent");
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct MemoryStorage(std::collections::HashMap<String, String>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl eframe::Storage for MemoryStorage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    fn flush(&mut self) {}
+}
+
+/// Finishing a project open (`Update::Opened` or `Update::OpenedExample`) while Preferences
+/// (or an Add Agent dialog waiting to return to it) is open restores the last-applied shortcut
+/// snapshot for `keymap.custom` and `pcbcraft.shortcuts` and stops active shortcut capture.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() -> Result<(), String> {
+    fn click_target(h: &mut Harness<'_, PcbApp>, name: &str) -> Result<(), String> {
+        let target = pcbcraft_chrome::automation::targets(&h.ctx)
+            .into_iter()
+            .find(|target| target.name == name)
+            .ok_or_else(|| format!("automation target `{name}` not found"))?;
+        assert!(target.enabled, "automation target `{name}` should be enabled");
+        let pos = target.rect.center();
+        h.hover_at(pos);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(2);
+        Ok(())
+    }
+
+    fn record_unapplied_and_rearm_capture(h: &mut Harness<'_, PcbApp>, key: Key, expected: &str) -> Result<(), String> {
+        h.state_mut().help_action(Help::Shortcuts);
+        h.run_steps(2);
+        click_target(h, "keymap:filter")?;
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.key_press(Key::Backspace);
+        h.event(egui::Event::Text("schematic.draw_wire".to_owned()));
+        h.run_steps(4);
+
+        // Record a chord through the UI without clicking Apply.
+        click_target(h, "keymap:capture:schematic.draw_wire")?;
+        assert!(h.state().keymap.capturing());
+        h.event(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+        for _ in 0..12 {
+            h.step();
+        }
+        assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some(expected));
+
+        // Re-enter capture so recording is active when the project open completes.
+        click_target(h, "keymap:capture:schematic.draw_wire")?;
+        assert!(h.state().keymap.capturing());
+        Ok(())
+    }
+
+    let mut app = PcbApp::default();
+    app.set_automation_observing(true);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_step_dt(0.1)
+        .with_max_steps(40)
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    // Start from an already-applied binding so we verify both reverting the unapplied edit and
+    // keeping the last-applied snapshot.
+    assert_eq!(h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "F6", false), Ok(()));
+    let applied_custom = h.state().keymap.custom.clone();
+    let expected_stored = keymap::Keymap::from_custom(applied_custom.clone()).to_text();
+
+    // Update::Opened while Dialog::Preferences is open and actively capturing.
+    let (_dir, project_entry) = dual_led_copy();
+    let revision = h.state().session.revision();
+    let deliver = h.state_mut().files.stall("open", Some("dual-led"), revision);
+    record_unapplied_and_rearm_capture(&mut h, Key::J, "J")?;
+    assert!(deliver(Some(&project_entry)));
+    recent_projects::finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!h.state().keymap.capturing());
+    assert_eq!(h.state().keymap.custom, applied_custom);
+    let mut opened_storage = MemoryStorage::default();
+    eframe::App::save(h.state_mut(), &mut opened_storage);
+    assert_eq!(opened_storage.0.get(keymap::STORAGE_KEY).map(String::as_str), Some(expected_stored.as_str()));
+
+    // Update::Opened while Dialog::Agent holds a suspended PreferencesWindow.
+    let (_dir2, project_entry2) = dual_led_copy();
+    let revision = h.state().session.revision();
+    let deliver_agent = h.state_mut().files.stall("open", Some("dual-led"), revision);
+    record_unapplied_and_rearm_capture(&mut h, Key::K, "K")?;
+    h.state_mut().open_assistant_settings(assistant::SettingsRequest::Add(Box::default()));
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+    assert!(!h.state().keymap.capturing());
+    assert_eq!(h.state().keymap.effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("K"));
+    assert!(deliver_agent(Some(&project_entry2)));
+    recent_projects::finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!h.state().keymap.capturing());
+    assert_eq!(h.state().keymap.custom, applied_custom);
+    let mut agent_storage = MemoryStorage::default();
+    eframe::App::save(h.state_mut(), &mut agent_storage);
+    assert_eq!(agent_storage.0.get(keymap::STORAGE_KEY).map(String::as_str), Some(expected_stored.as_str()));
+
+    // Update::OpenedExample while Dialog::Preferences is open and actively capturing.
+    record_unapplied_and_rearm_capture(&mut h, Key::O, "O")?;
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    let example = crate::example_projects::find("dual-led").ok_or_else(|| "missing dual-led example".to_owned())?;
+    h.state_mut().files.open_example(example, revision, &ctx)?;
+    recent_projects::finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().file_notice.as_deref(), Some(crate::example_projects::notice()));
+    assert!(!h.state().keymap.capturing());
+    assert_eq!(h.state().keymap.custom, applied_custom);
+    let mut example_storage = MemoryStorage::default();
+    eframe::App::save(h.state_mut(), &mut example_storage);
+    assert_eq!(example_storage.0.get(keymap::STORAGE_KEY).map(String::as_str), Some(expected_stored.as_str()));
+    Ok(())
+}
+
 // Compile the native integration predicate here so app tests exercise the shipped patch.
-#[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
+#[path = "../../../vendor/egui-winit/src/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
+mod schematic_pdf_export;

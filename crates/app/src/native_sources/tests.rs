@@ -1,5 +1,7 @@
 use super::*;
 use crate::Dialog;
+#[cfg(not(target_arch = "wasm32"))]
+mod git;
 use crate::tests::click;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -64,6 +66,10 @@ fn removed_and_disconnected_loads_cannot_restore_stale_catalog_entries() {
         previous_status: None,
         receive,
         generation: session.libraries().generation(),
+        #[cfg(not(target_arch = "wasm32"))]
+        startup: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        git_locator: None,
     });
     manager.remove("loading", &mut session);
     assert!(manager.job.is_some());
@@ -83,6 +89,10 @@ fn removed_and_disconnected_loads_cannot_restore_stale_catalog_entries() {
         previous_status: None,
         receive,
         generation: session.libraries().generation(),
+        #[cfg(not(target_arch = "wasm32"))]
+        startup: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        git_locator: None,
     });
     manager.poll(&mut session, &egui::Context::default());
     assert!(session.libraries().search("Workshop", None).is_empty());
@@ -126,7 +136,19 @@ fn revision_history_limit_preserves_source_availability_on_refresh() {
         let generation = session.libraries().generation();
         let (send, receive) = mpsc::channel();
         let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
-        manager.job = Some(Job { installing: false, picked: None, empty: None, source: "folder".into(), previous_status, generation, receive });
+        manager.job = Some(Job {
+            installing: false,
+            picked: None,
+            empty: None,
+            source: "folder".into(),
+            previous_status,
+            generation,
+            receive,
+            #[cfg(not(target_arch = "wasm32"))]
+            startup: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            git_locator: None,
+        });
         send.send(Ok(Some((refresh.clone(), None, false)))).unwrap();
         manager.poll(&mut session, &egui::Context::default());
 
@@ -157,6 +179,10 @@ fn newer_source_command_invalidates_an_inflight_folder_result() {
         previous_status: None,
         generation: session.libraries().generation(),
         receive,
+        #[cfg(not(target_arch = "wasm32"))]
+        startup: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        git_locator: None,
     });
     session.execute(sources::LOAD, &json!({"source":"mcp","documents":documents()})).unwrap();
     send.send(Ok(Some((Arc::new(NativeSource::load(&documents()).unwrap()), None, false)))).unwrap();
@@ -189,7 +215,19 @@ fn cancelled_picker_restores_the_previous_source_status() {
         let registrations = manager.storage_text();
         let (send, receive) = mpsc::channel();
         let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
-        manager.job = Some(Job { installing: false, picked: None, empty: None, source: "folder".into(), previous_status, receive, generation });
+        manager.job = Some(Job {
+            installing: false,
+            picked: None,
+            empty: None,
+            source: "folder".into(),
+            previous_status,
+            receive,
+            generation,
+            #[cfg(not(target_arch = "wasm32"))]
+            startup: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            git_locator: None,
+        });
         send.send(Ok(None)).unwrap();
         manager.poll(&mut session, &egui::Context::default());
         assert!(manager.job.is_none());
@@ -337,10 +375,10 @@ fn desktop_native_part_relocation_and_offline_handoff() {
         let moved = root.path().join("relocated-library");
         std::fs::rename(&original, &moved).unwrap();
         load_desktop_source(&mut h, &original);
-        assert!(h.state().session.libraries().search("", Some(Kind::Part)).is_empty());
+        assert!(h.state().session.libraries().search("parts-demo", Some(Kind::Part)).is_empty());
         assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
         load_desktop_source(&mut h, &moved);
-        assert_eq!(h.state().session.libraries().search("", Some(Kind::Part)).len(), 1);
+        assert_eq!(h.state().session.libraries().search("parts-demo", Some(Kind::Part)).len(), 1);
         // Compare the parsed path: the JSON text escapes the backslashes of a Windows path.
         let registered: serde_json::Value = serde_json::from_str(&h.state().library_sources.storage_text()).unwrap();
         assert!(
@@ -355,7 +393,7 @@ fn desktop_native_part_relocation_and_offline_handoff() {
             assert_eq!(reopened.board_target(), Some(board));
             assert_eq!(encode_documents(reopened.clone()).unwrap(), docs);
             let mut clean = Session::default();
-            assert!(clean.libraries().search("", Some(Kind::Part)).is_empty());
+            assert!(clean.libraries().search("parts-demo", Some(Kind::Part)).is_empty());
             clean.open_snapshot(reopened);
             let selected = clean.project().unwrap().components().next().unwrap().part.as_ref().unwrap();
             assert_eq!(selected.package.as_deref(), Some("0603"));
@@ -466,6 +504,10 @@ fn failed_pick_keeps_the_folder_name_until_removed() {
         previous_status: None,
         receive,
         generation: session.libraries().generation(),
+        #[cfg(not(target_arch = "wasm32"))]
+        startup: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        git_locator: None,
     });
     send.send(Err(pcbcraft_storage::library::NOT_A_LIBRARY.into())).unwrap();
     manager.poll(&mut session, &egui::Context::default());
@@ -503,6 +545,10 @@ fn add_library_empty_folder_offers_create_here_without_writing() {
         previous_status: None,
         receive,
         generation: app.session.libraries().generation(),
+        #[cfg(not(target_arch = "wasm32"))]
+        startup: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        git_locator: None,
     });
     send.send(result).unwrap();
     app.poll_library_sources(&egui::Context::default());
@@ -575,7 +621,19 @@ fn a_refresh_that_would_overflow_the_saved_list_is_refused_before_installing() {
     let generation = session.libraries().generation();
     let (send, receive) = mpsc::channel();
     let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
-    manager.job = Some(Job { installing: false, picked: None, empty: None, source: "folder".into(), previous_status, generation, receive });
+    manager.job = Some(Job {
+        installing: false,
+        picked: None,
+        empty: None,
+        source: "folder".into(),
+        previous_status,
+        generation,
+        receive,
+        #[cfg(not(target_arch = "wasm32"))]
+        startup: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        git_locator: None,
+    });
     let mut moved = documents();
     let mut symbol: serde_json::Value = serde_json::from_str(&moved["symbols/resistor.json"]).unwrap();
     symbol["name"] = json!("Moved resistor");

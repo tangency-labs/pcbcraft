@@ -631,17 +631,34 @@ fn landings(before: &Project, after: &Project, motion: &Motion) -> (Vec<Value>, 
 }
 
 /// A readable name for one pin: its symbol's reference and pin number.
-fn pin_name(project: &Project, terminal: Terminal) -> String {
+pub(crate) fn pin_name(project: &Project, terminal: Terminal) -> String {
     match project.terminal_symbol(terminal) {
         Some(symbol) => format!("{} pin {}", project.reference(symbol), terminal.number()),
         None => format!("{} pin {}", crate::schematic::symbol_id(terminal.symbol), terminal.number()),
     }
 }
 
+/// The group index of each member, and each group's name.
+type Membership = (BTreeMap<WireEndpoint, usize>, Vec<String>);
+
+/// The members of every named net in the project, whichever sheet they are on.
+fn named_membership(project: &Project) -> Membership {
+    let connectivity = project.borrowed_electrical_connectivity();
+    let mut of = BTreeMap::new();
+    let mut names = Vec::new();
+    for index in 0..connectivity.nets.len() {
+        if let Some(name) = connectivity.borrowed_net_name(index) {
+            of.extend(connectivity.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_))).map(|end| (end, names.len())));
+            names.push(name.to_owned());
+        }
+    }
+    (of, names)
+}
+
 /// Every pin and named anchor of the sheet with the index of its connected group, and each
 /// group's name. An unconnected pin forms its own group named after its symbol and pin; an
 /// unnamed group is named after its first pin. Junctions are geometry and are left out.
-fn membership(project: &Project) -> (BTreeMap<WireEndpoint, usize>, Vec<String>) {
+fn membership(project: &Project) -> Membership {
     let connectivity = project.connectivity();
     let mut of = BTreeMap::new();
     let mut names = Vec::new();
@@ -708,8 +725,11 @@ pub(crate) struct ConnectivityDiff {
 impl ConnectivityDiff {
     /// Compare the addressed sheets of `before` and `after` by shared pins and named anchors.
     pub(crate) fn new(before: &Project, after: &Project) -> Self {
-        let (old_of, old_names) = membership(before);
-        let (new_of, new_names) = membership(after);
+        Self::between(membership(before), membership(after))
+    }
+
+    /// Match the groups of two memberships by the members they share.
+    fn between((old_of, old_names): Membership, (new_of, new_names): Membership) -> Self {
         let mut sources: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         let mut targets: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for (member, &old) in &old_of {
@@ -719,6 +739,12 @@ impl ConnectivityDiff {
             }
         }
         Self { old_names, new_names, sources, targets }
+    }
+
+    /// Compare the named nets of two whole projects by the pins and named anchors on every
+    /// sheet. Unnamed nets and lone pins are left out, as only an edit of names is compared.
+    pub(crate) fn named(before: &Project, after: &Project) -> Self {
+        Self::between(named_membership(before), named_membership(after))
     }
 
     /// Every join in new-group order, then every split and rename in old-group order.
@@ -818,6 +844,8 @@ impl Project {
         }
         let followed: BTreeSet<String> = motion.wires.keys().filter_map(|&index| self.wires().get(index)).map(crate::schematic::Wire::id).collect();
         let allowed = params["allow_connectivity_change"].as_bool() == Some(true);
+        let landing = crate::wire::Landing { join_nets: allowed, ..Default::default() };
+        let healing = crate::wire::Healing { auto_heal: crate::wire::auto_heal(params), landing };
         let outside = motion
             .symbols
             .keys()
@@ -826,13 +854,13 @@ impl Project {
             .find(|symbol| !symbol.pins_fit_sheet());
         let next = match outside {
             Some(symbol) => Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", moved.reference(symbol)))),
-            None => moved.healed(self, revision, crate::wire::auto_heal(params)).and_then(|mut next| {
+            None => moved.healed(self, revision, healing).and_then(|mut next| {
                 // Healing may keep the source's connectivity cache when no wire endpoint
                 // changed, but moved routes and labels can still make new contacts.
                 next.sheet_mut().connectivity = Arc::default();
                 next.named_graph = Arc::default();
                 if !allowed {
-                    next.check_followed_wires(self, &followed)?;
+                    next.check_followed_wires(self, &followed, landing)?;
                 }
                 Ok(next)
             }),

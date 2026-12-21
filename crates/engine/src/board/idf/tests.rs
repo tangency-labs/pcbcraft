@@ -41,7 +41,7 @@ fn definition(id: &str, band: Option<(i64, i64)>, extras: bool) -> FootprintDefi
     }
     definition.artwork = vec![artwork];
     if extras {
-        definition.non_plated_holes = vec![CircularNpth { center: p(0, 3 * MM), diameter_nm: MM, machining: Vec::new() }];
+        definition.non_plated_holes = vec![CircularNpth { center: p(0, 3 * MM), diameter_nm: MM, machining: Vec::new(), finished_hole: None }];
         definition.rule_areas = vec![RuleArea {
             id: "keep".into(),
             name: None,
@@ -49,6 +49,7 @@ fn definition(id: &str, band: Option<(i64, i64)>, extras: bool) -> FootprintDefi
             holes: Vec::new(),
             layers: vec![CopperSelector::Mounting],
             disallow: vec![Restriction::Tracks, Restriction::Vias, Restriction::Footprints],
+            allow_pad_nets: Vec::new(),
         }];
     }
     definition.format = CURRENT_FORMAT.into();

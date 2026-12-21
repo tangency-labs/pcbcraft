@@ -2,15 +2,20 @@
 use crate::board_net_choice::{NetChoice, net_choices};
 use crate::{
     Dialog, PcbApp,
-    board_drawing::Tool,
+    board_drawing::{Command, Reshape, State, Tool},
     editor_view::{ViewId, ViewInput, Workspace},
 };
 use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::board::{
     view::BoardView,
-    zones::{Connection, Options, Zone},
+    zones::{
+        Connection, DEFAULT_MIN_WIDTH_NM, Hatch, Options, Zone,
+        reshape::{COPY_ZONE, MERGE_ZONES, SPLIT_ZONE, differing_settings},
+    },
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use uuid::Uuid;
 
 /// A creation chooser retains its exact view/revision and typed net targets until armed or cancelled.
 #[derive(Debug)]
@@ -82,6 +87,126 @@ impl PcbApp {
     }
 }
 
+/// What a row of the zone menu does: run a command, or draw on the canvas first.
+pub(super) enum MenuAction {
+    Run(Box<Command>),
+    Draw(uuid::Uuid, Reshape),
+}
+
+/// The rows of the canvas menu that change the shape of the selected zones: split, subtract and
+/// copy for one zone, merge for several. Nothing is shown without a visible selected zone.
+pub(super) fn menu(
+    ui: &mut egui::Ui,
+    view: BoardView<'_>,
+    state: &State,
+    hidden: &BTreeSet<String>,
+    source: ViewInput,
+    unit: pcbcraft_chrome::units::Unit,
+) -> Option<MenuAction> {
+    use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
+    let selection = state.selection();
+    let zones: Vec<_> = view
+        .zones()
+        .iter()
+        .filter(|zone| selection.contains(&zone.id) && zone.layers.iter().any(|layer| !hidden.contains(&layer.to_string())))
+        .collect();
+    let run = |command, mut params: Value| {
+        params["expected_revision"] = json!(source.revision);
+        Some(MenuAction::Run(Box::new(Command::new(source, command, params))))
+    };
+    let mut action = None;
+    match zones.as_slice() {
+        [] => return None,
+        [zone] => {
+            if MenuItem::new("Split zone").tool_icon(ToolIcon::Slice).show(ui) {
+                action = Some(MenuAction::Draw(zone.id, Reshape::Split));
+            }
+            if MenuItem::new("Subtract shape from zone").tool_icon(ToolIcon::Shared("cut")).show(ui) {
+                action = Some(MenuAction::Draw(zone.id, Reshape::Subtract));
+            }
+            if zone.layers.len() > 1 && MenuItem::new("Split zone by layer").tool_icon(ToolIcon::Shared("split_body")).show(ui) {
+                action = run(SPLIT_ZONE, json!({"zone":zone.id,"by_layer":true}));
+            }
+            let layers = view.layers();
+            let stack = view.setup().into_iter().flat_map(|setup| setup.copper_stack()).map(|copper| copper.layer);
+            let others: Vec<_> = stack
+                .filter(|layer| !zone.on_layer(*layer))
+                .filter_map(|layer| layers.iter().find(|record| record.id == layer).map(|record| (layer, record.name.as_str())))
+                .collect();
+            MenuItem::new("Copy zone to layer").tool_icon(ToolIcon::Shared("copy")).enabled(!others.is_empty()).submenu(ui, |ui| {
+                for (layer, name) in others {
+                    if MenuItem::new(name).named(&format!("canvas_menu:{}:board:copy_zone:{layer}", source.view().0)).show(ui) {
+                        action = run(COPY_ZONE, json!({"zone":zone.id,"layers":[layer]}));
+                    }
+                }
+            });
+        }
+        several => {
+            let ids: Vec<_> = several.iter().map(|zone| zone.id).collect();
+            let differing = differing_settings(several);
+            let item = MenuItem::new("Merge zones").tool_icon(ToolIcon::Shared("combine"));
+            if differing.is_empty() {
+                if item.show(ui) {
+                    action = run(MERGE_ZONES, json!({"zones":ids}));
+                }
+            } else {
+                item.submenu(ui, |ui| {
+                    for (zone, settings) in merge_choices(several, &differing, unit) {
+                        if MenuItem::new(&settings).named(&format!("canvas_menu:{}:board:merge_keep:{zone}", source.view().0)).show(ui) {
+                            action = run(MERGE_ZONES, json!({"zones":ids,"keep":zone}));
+                        }
+                    }
+                });
+            }
+        }
+    }
+    pcbcraft_chrome::menu::separator(ui);
+    action
+}
+
+/// The settings a merge of `zones` can keep: for each distinct set the first zone that has it,
+/// and its row. Sets that read the same in `unit` show their exact lengths.
+fn merge_choices(zones: &[&Zone], differing: &BTreeSet<String>, unit: pcbcraft_chrome::units::Unit) -> Vec<(Uuid, String)> {
+    let mut kept: Vec<&Zone> = Vec::new();
+    for zone in zones {
+        if !kept.iter().any(|other| other.options == zone.options) {
+            kept.push(zone);
+        }
+    }
+    let rows: Vec<_> = kept.iter().map(|zone| described(&zone.options, differing, Some(unit))).collect();
+    let row = |(zone, text): (&&Zone, &String)| {
+        let shared = rows.iter().filter(|other| *other == text).count() > 1;
+        (zone.id, format!("Keep {}", if shared { described(&zone.options, differing, None) } else { text.clone() }))
+    };
+    kept.iter().zip(&rows).map(row).collect()
+}
+
+/// The named settings of a zone in words, such as `priority 3, spoke width 0.4 mm`. Lengths are
+/// rounded for display in `unit`, or exact in millimetres without one.
+fn described(options: &Options, names: &BTreeSet<String>, unit: Option<pcbcraft_chrome::units::Unit>) -> String {
+    let length = |nm: i64| unit.map_or_else(|| format!("{} mm", nm as f64 / 1e6), |unit| pcbcraft_chrome::units::label(nm, unit));
+    let area = |nm2: u64| format!("{} mm²", nm2 as f64 / 1e12);
+    let words = names.iter().map(|name| match name.as_str() {
+        "priority" => format!("priority {}", options.priority),
+        "clearance_nm" => options.clearance_nm.map_or_else(|| "the board's clearance".to_owned(), |nm| format!("clearance {}", length(nm))),
+        "thermal_gap_nm" => format!("thermal gap {}", length(options.thermal_gap_nm)),
+        "spoke_width_nm" => format!("spoke width {}", length(options.spoke_width_nm)),
+        "connection" => match options.connection {
+            Connection::Thermal => "thermal connection".to_owned(),
+            Connection::Solid => "solid connection".to_owned(),
+            Connection::None => "no pad connection".to_owned(),
+        },
+        "min_island_area_nm2" => format!("minimum island area {}", area(options.min_island_area_nm2)),
+        "remove_unconnected_islands" if options.remove_unconnected_islands => "unconnected islands removed".to_owned(),
+        "remove_unconnected_islands" => "unconnected islands kept".to_owned(),
+        "min_width_nm" => format!("minimum width {}", length(options.min_width_nm)),
+        "min_unconnected_island_area_nm2" => format!("unconnected island limit {}", area(options.min_unconnected_island_area_nm2)),
+        // A setting added later shows its stored name until it has words here.
+        other => other.to_owned(),
+    });
+    words.collect::<Vec<_>>().join(", ")
+}
+
 /// Edit the selected authored zone through the same command as MCP, retaining full settings.
 /// Missing/retired net identities remain visible and are never silently substituted.
 /// Popup choices commit when their values change, independently of the trigger's response flags.
@@ -112,6 +237,15 @@ pub(super) fn properties(
         }
     };
     properties::identity(ui, "Zone", fill_status);
+    match state.reshape() {
+        Some(Reshape::Split) => {
+            ui.label(shell::dim("Draw a line across the zone. Double-click or press Enter to split it."));
+        }
+        Some(Reshape::Subtract) => {
+            ui.label(shell::dim("Draw the shape to remove. Click its first corner or press Enter to close it."));
+        }
+        None => {}
+    }
     let status = view.zone_net_state(zone.net);
     let current = choices.iter().find(|c| c.id == Some(zone.net)).map_or_else(|| zone.net.to_string(), |c| c.label.clone());
     let mut net = "current".to_owned();
@@ -130,7 +264,8 @@ pub(super) fn properties(
     let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
     changed |= layers_changed;
     let mut options = zone.options.clone();
-    edit_options(ui, &mut options, &handle, unit, (revision, false));
+    let board_min_nm = view.effective_rules().values.min_track_width_nm;
+    edit_options(ui, &mut options, &handle, unit, (revision, false), board_min_nm);
     class_thermal_note(ui, view, zone, &handle, unit);
     changed |= options != zone.options;
     changed.then(|| {
@@ -209,8 +344,16 @@ fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &st
 /// Edit ordinary zone options without issuing a command. Explicit forms keep hidden text and
 /// use the returned pending/invalid status to prevent review of settings not yet committed by the fields.
 /// Turning on Remove unconnected islands clears `min_unconnected_island_area_nm2` and hides its
-/// field, since every unconnected island is then removed.
-pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+/// field, since every unconnected island is then removed. `board_min_nm` is the board's minimum
+/// track width, which a newly chosen hatch starts at or above so that the engine accepts it.
+pub(super) fn edit_options(
+    ui: &mut egui::Ui,
+    options: &mut Options,
+    handle: &str,
+    unit: pcbcraft_chrome::units::Unit,
+    source: (u64, bool),
+    board_min_nm: i64,
+) -> bool {
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     ui.label("Priority");
     let (priority, mut pending) = scalar(
@@ -296,18 +439,21 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
         pending |= waiting;
     }
     pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
-    // Valid but probably unintended settings, such as a width that removes every spoke.
+    pending |= hatch(ui, handle, options, unit, source, board_min_nm);
+    // Valid but probably unintended settings, such as a width that widens every spoke.
     for warning in options.warnings() {
         controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
     }
     pending || waiting
 }
 
+const MINIMUM_COPPER_WIDTH: &str = "Minimum copper width";
+
 /// Clear transient input when the generator first opens or chooses a different layer.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
     use crate::board_panels::properties::discard_zone_length;
-    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {
+    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area"), ("Hatch angle", "hatch_angle")] {
         ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with((label, format!("{handle}:{suffix}").as_str()))));
     }
     for (label, suffix) in [
@@ -315,13 +461,15 @@ pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
         ("Thermal gap", "thermal_gap"),
         ("Spoke width", "spoke_width"),
         ("Unconnected island area limit", "unconnected_island_area_limit"),
-        ("Minimum width", "minimum_width"),
+        (MINIMUM_COPPER_WIDTH, "minimum_width"),
+        ("Hatch line width", "hatch_line_width"),
+        ("Hatch gap", "hatch_gap"),
     ] {
         discard_zone_length(ui, (label, &format!("{handle}:{suffix}")));
     }
 }
 
-/// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
+/// The optional fill minimum width: a checkbox enables it with the value of new zones, and
 /// the length field then edits it within the shared dimension bounds. Clearing the checkbox
 /// stores 0, which turns the option off and discards any draft text. Returns whether the
 /// length field holds text that is not yet committed.
@@ -329,20 +477,68 @@ fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbc
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     let key = format!("{handle}:minimum_width");
     let mut enabled = *width_nm != 0;
-    let toggle = controls::checkbox(ui, &mut enabled, "Minimum width");
+    let toggle = controls::checkbox(ui, &mut enabled, MINIMUM_COPPER_WIDTH)
+        .on_hover_text("Removes copper strips narrower than this width from the pour. Removing a narrow connection can leave an isolated island.");
     automation::publish(ui, &toggle, format!("{handle}:minimum_width_enabled"));
     if !enabled {
         if *width_nm != 0 {
-            discard_zone_length(ui, ("Minimum width", &key));
+            discard_zone_length(ui, (MINIMUM_COPPER_WIDTH, &key));
         }
         *width_nm = 0;
         return false;
     }
-    let current = if *width_nm == 0 { 100_000 } else { *width_nm };
-    ui.label("Minimum width");
-    let (next, waiting) = zone_length(ui, ("Minimum width", &key), current, unit, source);
+    let current = if *width_nm == 0 { DEFAULT_MIN_WIDTH_NM } else { *width_nm };
+    let (next, waiting) = zone_length(ui, (MINIMUM_COPPER_WIDTH, &key), current, unit, source);
     *width_nm = next.unwrap_or(current);
     waiting
+}
+
+/// The fill style: solid, or a grid with its line width, gap and angle. Choosing Hatched starts
+/// with 0.25 mm lines, or the zone's or the board's (`board_min_nm`) minimum width when either
+/// is wider, and 0.5 mm gaps. Choosing Solid forgets the grid and any draft text. Returns whether
+/// a field holds uncommitted text.
+fn hatch(ui: &mut egui::Ui, handle: &str, options: &mut Options, unit: pcbcraft_chrome::units::Unit, source: (u64, bool), board_min_nm: i64) -> bool {
+    use crate::board_panels::properties::{discard_zone_length, zone_length};
+    let lengths = [("Hatch line width", "hatch_line_width"), ("Hatch gap", "hatch_gap")];
+    let mut style = if options.hatch.is_some() { "hatched" } else { "solid" }.to_owned();
+    properties::named_choice(
+        ui,
+        "Fill",
+        ui.make_persistent_id((handle, "fill_style")),
+        &mut style,
+        &[("solid", "Solid".into()), ("hatched", "Hatched".into())],
+        &format!("{handle}:fill_style"),
+    );
+    if style == "solid" {
+        if options.hatch.take().is_some() {
+            for (label, field) in lengths {
+                discard_zone_length(ui, (label, &format!("{handle}:{field}")));
+            }
+            ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with(("Hatch angle", format!("{handle}:hatch_angle").as_str()))));
+        }
+        return false;
+    }
+    let start = Hatch { line_width_nm: options.min_width_nm.max(board_min_nm).max(250_000), gap_nm: 500_000, angle_mdeg: 0 };
+    let hatch = options.hatch.get_or_insert(start);
+    let mut pending = false;
+    for ((label, field), value) in lengths.into_iter().zip([&mut hatch.line_width_nm, &mut hatch.gap_nm]) {
+        ui.label(label);
+        let (next, waiting) = zone_length(ui, (label, &format!("{handle}:{field}")), *value, unit, source);
+        *value = next.unwrap_or(*value);
+        pending |= waiting;
+    }
+    ui.label("Hatch angle (°)");
+    let (angle, waiting) = scalar(
+        ui,
+        ("Hatch angle", &format!("{handle}:hatch_angle")),
+        u64::from(hatch.angle_mdeg.unsigned_abs()),
+        (3, 89_999, "Enter an angle from 0 to under 90 degrees."),
+        source,
+    );
+    if let Some(angle) = angle {
+        hatch.angle_mdeg = angle as i32;
+    }
+    pending | waiting
 }
 
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.
@@ -407,6 +603,9 @@ fn scalar(
         ui.label(shell::error(invalid_message));
     }
     let pending = draft.edited && draft.text != shown;
+    if !retain_hidden && response.has_focus() && pending {
+        crate::board_panels::mark_property_edit(ui);
+    }
     let keep = pending || response.has_focus();
     ui.data_mut(|d| {
         if keep {
@@ -416,4 +615,27 @@ fn scalar(
         }
     });
     (result, pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Equal settings share a row, and settings that only read the same stay apart.
+    #[test]
+    fn a_merge_offers_every_distinct_set_of_settings() {
+        let zone = |id: u128, thermal_gap_nm: i64| Zone {
+            id: Uuid::from_u128(id),
+            layers: vec![Uuid::from_u128(9)],
+            net: Uuid::from_u128(8),
+            points: Vec::new(),
+            holes: Vec::new(),
+            options: Options { thermal_gap_nm, ..Options::default() },
+        };
+        let zones = [zone(1, 300_000), zone(2, 300_040), zone(3, 300_000), zone(4, 400_000)];
+        let zones: Vec<_> = zones.iter().collect();
+        let rows = merge_choices(&zones, &differing_settings(&zones), pcbcraft_chrome::units::Unit::Mm);
+        let expected = [(1, "Keep thermal gap 0.3 mm"), (2, "Keep thermal gap 0.30004 mm"), (4, "Keep thermal gap 0.4 mm")];
+        assert_eq!(rows, expected.map(|(id, text)| (Uuid::from_u128(id), text.to_owned())));
+    }
 }

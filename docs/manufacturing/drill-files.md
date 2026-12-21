@@ -20,7 +20,9 @@ fabrication data. The machining schedules write their pilot coordinates the
 same way.
 
 Tool diameters are written to three decimal places (0.001 mm), rounded from
-integer nanometres with halves going up. The non-plated tool size is the
+integer nanometres with halves going up. Holes and slots whose sizes round to the
+same written diameter, such as 3.2 mm and 0.126 in (3.2004 mm), share one tool
+when their tolerance and press-fit requirements agree. The non-plated tool size is the
 finished diameter, with no plating allowance. A non-plated diameter that rounds
 to zero stops export instead of writing a zero-size tool. This is a file
 precision limit, not a fabrication rule.
@@ -31,7 +33,34 @@ XNC standard comments (`; #@! TF.…`): `FileFunction,Plated,1,N,PTH` or
 plus `GenerationSoftware` and a deterministic `SameCoordinates` GUID derived
 from the resolved export frame (origin, axis convention and unit), matching the
 Gerber layers of that export. Readers that ignore attributes see ordinary
-comments. Tool and hole attributes are not written yet.
+comments.
+
+### Hole tolerance and press-fit
+
+Holes of one size with different
+[tolerances or press-fit marks](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit)
+get a tool each, the ordinary holes first. The tool carries Gerber aperture
+attributes as XNC tool attributes: `.DrillTolerance` with the plus and minus
+tolerance in millimetres (Gerber 2026.05 §5.6.11), and `.AperFunction` for a
+press-fit hole:
+
+```
+T2C1.000
+; #@! TA.AperFunction,ComponentDrill,PressFit
+; #@! TA.DrillTolerance,0.09,0.06
+T3C1.000
+; #@! TD
+```
+
+`TD` ends the attributes, so they apply to that tool only. A one-sided tolerance
+has a 0. A toleranced size off the 0.001 mm tool grid keeps its finished range:
+the tolerance is written from the rounded tool size, and export stops with the
+reason when the tolerance is narrower than that rounding. The Manufacturing view
+shows both beside the tool. Other tools have no
+attributes, and a board without tolerances or press-fit has none at all. Many fabricators
+work from the drawing or the order notes, so state critical tolerances there too.
+
+### Slots
 
 Straight plated and non-plated slots are written in their drill file as routed
 slots (Ucamco XNC 2021.11 §§3.6–3.12): the tool for the slot's finished width,
@@ -46,3 +75,19 @@ Vias with a stated [via protection](../pcb/via-protection.md#fabrication-output)
 stay in `-PTH.drl` under their ordinary tool. The package lists them, with their
 IPC-4761 type, in `-Via-Protection.csv` at the same positions and drill sizes,
 and the Manufacturing review refuses a schedule row without a matching plated hit.
+
+### Export check
+
+The export record also carries a `drill_census` check that reads back the
+written `-PTH.drl` and, when present, `-NPTH.drl` files and compares their hit
+and routed-slot counts per plating kind, tool number and finished diameter (at the 0.001 mm
+drill unit) against the board snapshot. It reports `matched`, plated and
+non-plated totals, ordered per-tool `entries`, any `mismatches`, and
+`parse_errors` if a drill file could not be read. An unreadable file is kept
+apart from one with missing holes: its file total and per-tool file counts are
+null and its tools are not listed as mismatches, while the other drill file is
+still compared. Read-back reads every tool number the export writes, including
+`T100` and above when a file has more than 99 tools. It rejects coordinates
+in exponent notation and tool number 0, even if the hole counts
+would otherwise match. A census error is reported without changing the exported
+files.

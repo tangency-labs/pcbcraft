@@ -18,6 +18,10 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 
 /// Build a 20 × 10 mm two-layer board project with nominal thickness for snapshot CLI/MCP tests.
 fn synthetic_board_project() -> Result<std::sync::Arc<pcbcraft_engine::Project>, Box<dyn std::error::Error>> {
+    board_with_drills(&[])
+}
+
+fn board_with_drills(drills: &[i64]) -> Result<std::sync::Arc<pcbcraft_engine::Project>, Box<dyn std::error::Error>> {
     use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::drawing::ADD_DRAWING, board::setup::LayerPurpose};
     use serde_json::json;
 
@@ -37,7 +41,62 @@ fn synthetic_board_project() -> Result<std::sync::Arc<pcbcraft_engine::Project>,
             ],
         }),
     )?;
+    for x in drills {
+        editor.apply(
+            "pcb.add_via",
+            &json!({"at":{"x_nm":x,"y_nm":5_000_000},"via_diameter_nm":1_600_000,"via_drill_nm":1_000_000,"expected_revision":editor.revision()}),
+        )?;
+    }
     Ok(editor.snapshot().ok_or("missing synthetic project")?)
+}
+
+#[test]
+fn headless_mcp_measures_and_sections_without_editing() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("holes.pc");
+    let bytes = pcbcraft_engine::persistence::encode_packed(board_with_drills(&[15_000_000, 5_000_000])?)?;
+    fs::write(&archive, &bytes)?;
+    let requests = dir.path().join("inspect.jsonl");
+    let mut input = String::from(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+    );
+    for (id, (command, params)) in [
+        ("pcb.measure_drills", json!({})),
+        ("pcb.measure_drills", json!({"indices":[0,1,0]})),
+        ("pcb.section_board", json!({"axis":"z","offset_nm":-800_000,"keep":"negative"})),
+        ("pcb.section_board", json!({"axis":"z","offset_nm":0,"keep":"positive","tilt_deg":90})),
+        ("pcb.measure_drills", json!({"indices":[1,2]})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request =
+            json!({"jsonrpc":"2.0","id":id+2,"method":"tools/call","params":{"name":"execute","arguments":{"command":command,"params":params}}});
+        input.push_str(&format!("{request}\n"));
+    }
+    fs::write(&requests, input)?;
+    let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+        .args(["mcp", "--read-only", "--project"])
+        .arg(&archive)
+        .stdin(File::open(requests)?)
+        .output()?;
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let replies: Vec<Value> = std::str::from_utf8(&reply.stdout)?.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    let body = |i: usize| -> Result<Value, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_str(replies[i]["result"]["content"][0]["text"].as_str().ok_or("missing text")?)?)
+    };
+    assert_eq!(body(1)?["centres_nm"], json!([[5_000_000, -5_000_000, 0], [15_000_000, -5_000_000, 0]]));
+    assert_eq!(body(2)?["legs"][0]["nm"], 10_000_000.0);
+    assert_eq!(body(2)?["total_label"], "20.000000 mm");
+    let section = body(3)?;
+    let cuts = section["bodies"][0]["segments_nm"].as_array().ok_or("missing board cut")?;
+    assert!(!cuts.is_empty());
+    assert!(cuts.iter().all(|segment| segment[0][2] == -800_000.0 && segment[1][2] == -800_000.0));
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert_eq!(replies[5]["result"]["isError"], true);
+    assert_eq!(fs::read(archive)?, bytes);
+    Ok(())
 }
 
 /// A real stdio request can inspect a saved project but a valid rename receives `out_of_scope`.
@@ -80,6 +139,49 @@ fn read_only_cli_leaves_the_archive_unchanged() -> Result<(), Box<dyn std::error
     let readback = fs::read(project)?;
     assert_eq!(fingerprint(&readback), fingerprint(&bytes));
     assert_eq!(readback, bytes);
+    Ok(())
+}
+
+/// A duplicate warning belongs on stderr. Even if its reader has disconnected, stdout
+/// must still carry the MCP initialization reply with the duplicate and repair instructions.
+#[test]
+fn duplicate_warning_does_not_interrupt_mcp_startup() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Stdio;
+
+    use pcbcraft_engine::persistence::{ENTRY_POINT, encode_documents};
+    use serde_json::{Value, json};
+
+    // Simulate a merge that gives both resistors the same displayed reference.
+    let dir = tempfile::tempdir()?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors");
+    let mut docs = encode_documents(pcbcraft_storage::preview(&fixture)?)?;
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT])?;
+    entry["components"][1]["reference"] = json!("R1");
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry)?);
+    pcbcraft_storage::save(&dir.path().join("merged"), None, &docs, &mut |_| Ok(()))?;
+
+    let request = dir.path().join("initialize.jsonl");
+    fs::write(&request, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n")?;
+    let run = |stderr: Stdio| -> Result<String, Box<dyn std::error::Error>> {
+        let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+            .current_dir(dir.path())
+            .args(["mcp", "--read-only", "--project", "merged"])
+            .stdin(File::open(&request)?)
+            .stderr(stderr)
+            .output()?;
+        assert!(reply.status.success(), "{}: {}", reply.status, String::from_utf8_lossy(&reply.stderr));
+        let response: Value = serde_json::from_slice(&reply.stdout)?;
+        assert_eq!(response["id"], 1);
+        let instructions = response["result"]["instructions"].as_str().ok_or("missing MCP instructions")?;
+        assert!(instructions.contains("duplicate references: R1 (") && instructions.contains("reset_duplicates"), "{instructions}");
+        Ok(String::from_utf8(reply.stderr)?)
+    };
+    let warning = run(Stdio::piped())?;
+    assert!(warning.starts_with("pcbcraft-cli: warning: merged has duplicate references: R1 ("), "{warning}");
+    assert!(warning.contains("`annotate.preview` with `options.reset_duplicates: true` and `annotate.apply`"), "{warning}");
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    run(writer.into())?;
     Ok(())
 }
 
@@ -142,6 +244,136 @@ fn headless_mcp_render_snapshot_returns_matching_png_without_mutating_archive() 
     let ui_refused: serde_json::Value = serde_json::from_str(ui_refused)?;
     assert_eq!(ui_refused["result"]["isError"], true);
     assert_eq!(ui_refused["result"]["structuredContent"]["error"]["code"], "needs_live_editor");
+    assert_eq!(fs::read(&archive)?, archive_bytes);
+    Ok(())
+}
+
+/// Headless MCP returns `schematic.render_sheet` as image content in `--read-only` mode, with the
+/// pixels the shared painters give. Bad parameters are refused, and the project file does not
+/// change.
+#[test]
+fn headless_mcp_renders_a_sheet_without_changing_the_project() -> Result<(), Box<dyn std::error::Error>> {
+    use pcbcraft_app::sheet_snapshot::render_sheet;
+    use pcbcraft_engine::{persistence, schematic::Point};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let mut editor = pcbcraft_engine::Session::default();
+    editor.apply("project.new", &json!({}))?;
+    editor.apply("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": editor.revision()}))?;
+    let project = editor.snapshot().ok_or("missing project")?;
+    let archive = dir.path().join("sheet.pc");
+    let archive_bytes = persistence::encode_packed(project.clone())?;
+    fs::write(&archive, &archive_bytes)?;
+    let corners = [Point { x_nm: -10_000_000, y_nm: -10_000_000 }, Point { x_nm: 10_000_000, y_nm: 10_000_000 }];
+    let expected = render_sheet(&project, Some(corners), [160, 120], true)?;
+
+    let region = json!({"min": corners[0], "max": corners[1]});
+    let call = |id: u32, name: &str, arguments: serde_json::Value| {
+        format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
+    };
+    let render = |id: u32, params: serde_json::Value| call(id, "execute", json!({"command": "schematic.render_sheet", "params": params}));
+    let mut lines = vec![
+        format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})),
+        format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+        call(2, "list_commands", json!({"filter": "render_sheet", "allowed_only": true})),
+        render(3, json!({"region": region, "width": 160, "height": 120, "theme": "dark"})),
+        call(4, "execute", json!({"command": "schematic.render_sheet"})),
+    ];
+    let refused = [
+        json!({"region": {"min": corners[1], "max": corners[0]}}),
+        json!({"region": {"min": corners[0]}}),
+        json!({"theme": "blue"}),
+        json!({"width": 0}),
+        json!({"layers": []}),
+        json!({"sheet": "not a sheet"}),
+    ];
+    lines.extend(refused.iter().zip(5..).map(|(params, id)| render(id, params.clone())));
+    let requests = dir.path().join("sheet.jsonl");
+    fs::write(&requests, lines.concat())?;
+    let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+        .current_dir(dir.path())
+        .args(["mcp", "--read-only", "--project"])
+        .arg(&archive)
+        .stdin(File::open(requests)?)
+        .output()?;
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let replies = String::from_utf8(reply.stdout)?.lines().map(serde_json::from_str).collect::<Result<Vec<serde_json::Value>, _>>()?;
+    let [_, listed, rendered, whole, errors @ ..] = &replies[..] else { return Err("missing MCP replies".into()) };
+    let commands = listed["result"]["structuredContent"]["commands"].as_array().ok_or("missing commands list")?;
+    assert!(commands.iter().any(|entry| entry["id"] == "schematic.render_sheet" && entry.get("allowed").is_none()), "{listed}");
+
+    let content = &rendered["result"]["content"][0];
+    assert_eq!((&content["type"], &content["mimeType"]), (&json!("image"), &json!("image/png")), "{rendered}");
+    assert_eq!(content["data"], expected.image.to_png_base64()?);
+    let meta = &rendered["result"]["structuredContent"];
+    assert_eq!((&meta["width"], &meta["theme"], &meta["component_text"]), (&json!(160), &json!("dark"), &json!(true)));
+    assert_eq!(meta["region"], json!({"min": expected.region[0], "max": expected.region[1]}));
+    assert_eq!(whole["result"]["structuredContent"]["width"], 1600, "{whole}");
+
+    assert_eq!(errors.len(), refused.len());
+    for (error, params) in errors.iter().zip(&refused) {
+        assert_eq!(error["result"]["isError"], true, "{params}: {error}");
+    }
+    assert_eq!(fs::read(&archive)?, archive_bytes);
+    Ok(())
+}
+
+/// Read-only headless MCP renders the 2D board layout as image content with the shown layers, and
+/// refuses bad parameters.
+#[test]
+fn headless_mcp_renders_a_layout_without_changing_the_project() -> Result<(), Box<dyn std::error::Error>> {
+    use pcbcraft_app::layout_snapshot::{LayoutView, render_layout};
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let mut editor = pcbcraft_engine::Session::default();
+    editor.apply("project.new", &json!({"create_board": true}))?;
+    editor.execute(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": editor.revision()}))?;
+    let project = editor.snapshot().ok_or("missing project")?;
+    let archive = dir.path().join("layout.pc");
+    let archive_bytes = persistence::encode_packed(project.clone())?;
+    fs::write(&archive, &archive_bytes)?;
+    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing board")?;
+    let layer = board.layers().first().ok_or("missing layers")?.clone();
+    let expected = render_layout(board, &LayoutView { layers: Some(vec![layer.id]), bottom: true, dark: true, region: None }, [160, 120])?;
+
+    let refused =
+        [json!({"side": "left"}), json!({"layers": ["copper"]}), json!({"layers": [project.id()]}), json!({"board": 1}), json!({"sheet": "x"})];
+    let wanted = json!({"layers": [layer.id], "side": "bottom", "theme": "dark", "width": 160, "height": 120});
+    let lines: String = std::iter::once(&wanted)
+        .chain(&refused)
+        .zip(2..)
+        .map(|(params, id)| {
+            let arguments = json!({"command": "pcb.render_layout", "params": params});
+            format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "execute", "arguments": arguments}}))
+        })
+        .collect();
+    let start = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}});
+    let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let requests = dir.path().join("layout.jsonl");
+    fs::write(&requests, format!("{start}\n{ready}\n{lines}"))?;
+    let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+        .current_dir(dir.path())
+        .args(["mcp", "--read-only", "--project"])
+        .arg(&archive)
+        .stdin(File::open(requests)?)
+        .output()?;
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let replies = String::from_utf8(reply.stdout)?.lines().map(serde_json::from_str).collect::<Result<Vec<serde_json::Value>, _>>()?;
+    let [_, rendered, errors @ ..] = &replies[..] else { return Err("missing MCP replies".into()) };
+    let content = &rendered["result"]["content"][0];
+    assert_eq!((&content["type"], &content["mimeType"]), (&json!("image"), &json!("image/png")), "{rendered}");
+    assert_eq!(content["data"], expected.image.to_png_base64()?);
+    let meta = &rendered["result"]["structuredContent"];
+    assert_eq!(meta["layers"], json!([{"id": layer.id, "name": layer.name}]));
+    assert_eq!((&meta["side"], &meta["copper_pours"]), (&json!("bottom"), &json!("none")));
+    assert_eq!(meta["region"], json!({"min": expected.region[0], "max": expected.region[1]}));
+    assert_eq!(errors.len(), refused.len());
+    for (error, params) in errors.iter().zip(&refused) {
+        assert_eq!(error["result"]["isError"], true, "{params}: {error}");
+    }
     assert_eq!(fs::read(&archive)?, archive_bytes);
     Ok(())
 }

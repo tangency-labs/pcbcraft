@@ -723,7 +723,7 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
                 app.session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
             }
             1 => app.session.open_snapshot(app.session.snapshot().unwrap()),
-            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences.clone())),
+            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences.clone(), &app.keymap)),
             3 => app.preferences.selection_follow = preferences::SelectionFollow::Off,
             4 => app.select(Selection::default()),
             5 => {
@@ -789,7 +789,7 @@ fn a_reopened_preferences_dropdown_takes_the_new_pick() {
     let option = h.query_all_by_label("Other views follow primary").last().unwrap().rect().center();
     same_frame_click(&mut h, option);
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::SecondaryFollowsPrimary);
-    let search = h.get_by_label("Search settings").rect().center();
+    let search = h.get_by_label("Search preferences").rect().center();
     same_frame_click(&mut h, search);
     let at = dropdown(&h);
     same_frame_click(&mut h, at);

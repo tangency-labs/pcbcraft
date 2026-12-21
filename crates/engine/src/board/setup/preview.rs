@@ -314,10 +314,15 @@ fn changes(
             append(&mut objects, &mut budget, "track", track.id.to_string(), &[track.layer])?;
         }
     }
+    for arc in &project.board.arcs {
+        if changed.contains(&arc.layer) {
+            append(&mut objects, &mut budget, "arc", arc.id.to_string(), &[arc.layer])?;
+        }
+    }
     if before.copper_stack().map(|l| l.layer).ne(after.copper_stack().map(|l| l.layer)) {
         let layers: Vec<_> = before.copper_stack().map(|l| l.layer).collect();
         for via in &project.board.vias {
-            append(&mut objects, &mut budget, "via", via.id.to_string(), &layers)?;
+            append(&mut objects, &mut budget, "via", via.id.to_string(), via.span_layers().as_deref().unwrap_or(&layers))?;
         }
     }
     for zone in &project.board.zones {

@@ -21,7 +21,7 @@ pub(crate) struct Snap {
 
 /// Segment projection in screen coordinates. Calls with coincident pixels treat the segment
 /// as one point, which can happen when the canvas is zoomed out.
-fn projection(pointer: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
+pub(crate) fn projection(pointer: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
     let delta = b - a;
     let t = if delta.length_sq() > 0. { ((pointer - a).dot(delta) / delta.length_sq()).clamp(0., 1.) } else { 0. };
     (t, pointer.distance(a + t * delta))
@@ -69,6 +69,12 @@ impl Canvas<'_> {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(index, _)| Handle::Vertex(index))
             .or_else(|| self.edges(pointer, path).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(index, _)| Handle::Edge(index)))
+    }
+
+    /// The nearest edge under the pointer among those that `keep` accepts, by the index of their
+    /// first vertex. Vertices get no priority here.
+    pub(crate) fn nearest_edge(self, pointer: Pos2, path: Path<'_>, keep: impl Fn(usize) -> bool) -> Option<usize> {
+        self.edges(pointer, path).filter(|(index, _)| keep(*index)).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(index, _)| index)
     }
 
     /// Use the visible physical stroke, with a minimum target for hairlines.
@@ -233,6 +239,12 @@ impl Drag {
             anchor: canvas.camera.snap(pointer, canvas.rect),
             alignment: None,
         }
+    }
+
+    /// How far a drag of the whole path has moved it.
+    pub(crate) fn moved(&self) -> (i64, i64) {
+        let moved = self.points.first().zip(self.original.first());
+        moved.map_or((0, 0), |(to, from)| (to.x_nm.saturating_sub(from.x_nm), to.y_nm.saturating_sub(from.y_nm)))
     }
 
     /// Recompute from the captured path. A vertex can snap to any stationary point of its own

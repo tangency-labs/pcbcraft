@@ -183,16 +183,32 @@ Appearance and Navigation use the kit's segmented choices, Views uses its
 dropdown, and Schematic uses its checkbox for Auto-heal wires. The chrome adapter
 maps widget indices back to PCBcraft's typed settings. Segmented choices use the
 toolkit's named dropdown when the setting column is too narrow. The app installs
-the shared icon set so those dropdowns can draw their indicators. PCBcraft's
-Preferences window continues to own page search, Apply, Cancel and defaults.
+the shared icon set so those dropdowns can draw their indicators.
 
-The modal, title bar, search field and action footer now come from the kit's
-modal and window components. The page list and search results remain inside
-PCBcraft's bounded page layout, with the search field above the page content.
-This composition preserves backdrop dismissal and the per-page availability of
-Restore Defaults. The pinned standalone Preferences wrapper opens a movable
-window and always offers Restore Defaults. Narrow pages stack their labels
-above controls so a wide field cannot expand the modal past the viewport.
+The window itself is the kit's Preferences window (`prefs_window::show`) behind
+the thin `chrome::settings::window` adapter. It draws the page list grouped as
+SolidCraft's is (Look: Appearance, Views; Work: Schematic, Libraries, Saving;
+Input: Navigation, Shortcuts; Extend: AI, Updates), each page with its own kit
+icon and a heading line saying what it covers. Search sits in the title bar:
+Ctrl+F (Cmd+F on macOS) focuses it, typing anywhere outside a field goes to it,
+the arrow keys move through the results and Enter opens one. PCBcraft's rows
+take part in that search through the kit's `settings_search` gates, and keep
+their keywords. Apply, Cancel and page defaults stay with PCBcraft: the window
+keeps no snapshot, and Cancel applies the app's own theme and scheme rules.
+
+Like SolidCraft's, the window is movable and not modal: a click outside it no
+longer cancels, and the app behind it stays usable, including the panes'
+navigation bars. Cancel keeps a setting
+changed outside the window meanwhile (a status bar or ribbon control), and
+opening Preferences again shows the requested page in the open window, so its
+draft survives. Another dialog opened meanwhile (such as About) takes its place
+and cancels the draft. It stays above floating
+readouts such as the frame-time graph. Restore page defaults is always offered;
+on a page without defaults (Shortcuts, AI) it does nothing, and during a
+search it resets the page shown before the search. The automation
+handles keep their names (`preferences:ok`, `preferences:page:Views`,
+`preferences:search`). Narrow pages stack their labels above controls so a wide
+field cannot expand the window past the viewport.
 Interface scale previews its value in the slider while the pointer is held.
 The app applies the scale on release or when a typed value is confirmed, so
 the slider stays in place while it is being edited.
@@ -311,6 +327,19 @@ the card's measured size changes, the pass is discarded so the card is redrawn
 at its settled position. Widgets keep their real screen positions, so
 `ui.handles` targets stay correct after a move. A position option on `ModalHost`
 upstream would let the adapter drop the full-viewport body.
+
+Matching groups uses the shared settings form, labelled choices, length fields
+and the differential pair editor's choosers. Its group and member lists use
+`rule_form::table`, a thin adapter over the pinned selectable table: plain
+label cells that leave clicks to the row, a named live target per row and no
+scroll area of its own. Each of the window's two columns is one
+`rule_form::scroll_column`, which reserves the scrollbar's width beside the
+controls and starts at the top when the window opens. The setup's inputs sit
+in `rule_form::fields`, the toolkit's form scope (`kit::scope`), so text and
+length inputs get the form's control fill and border; the settings form body
+otherwise restores the host style, whose light-theme field fill matches the
+dialog body. The group name uses `rule_form::text_field`, the interface-font
+input the length fields use, rather than the kit's monospace plain-text field.
 
 Ordinary command buttons and checkboxes use the shared toolkit through the
 chrome control adapter, including Assistant permissions/configuration, library

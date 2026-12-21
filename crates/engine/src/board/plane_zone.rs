@@ -67,7 +67,7 @@ pub struct PlaneZoneChange {
 impl PlaneZonePlan {
     /// Resolve one layer's explicit active default and valid stock. A new whole-board zone needs
     /// an empty layer and the ordinary zone edit's geometry support. An exact existing match
-    /// changes nothing and does not require an arc-free board, but unresolved same-layer nets
+    /// changes nothing and also works beside teardrops, but unresolved same-layer nets
     /// must be reviewed before that match can be confirmed.
     fn on_board(view: BoardView<'_>, layer: Uuid, net: Option<Uuid>, options: Options) -> Result<Self, CommandError> {
         if !view.setup().is_some_and(|setup| setup.copper_stack().any(|copper| copper.layer == layer)) {
@@ -140,7 +140,6 @@ impl PlaneZonePlan {
                 "Cannot generate a full-board zone on a layer that already has copper zones. In Layout, use Place → Zone to draw the intended regions, or edit ordinary zones with explicit boundaries or holes.{properties} Existing zones: {ids}."
             )));
         }
-        view.require_no_arcs().map_err(CommandError::Unavailable)?;
         if !view.teardrops().is_empty() {
             return Err(CommandError::Unavailable(super::teardrop::UNSUPPORTED.into()));
         }
@@ -185,8 +184,13 @@ impl Session {
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
             .map_err(|error| CommandError::InvalidParams(format!("Invalid zone options: {error}")))?
-            .unwrap_or_default();
+            .unwrap_or_else(Options::new_zone);
         let plan = PlaneZonePlan::on_board(view, layer, net, options)?;
+        // An existing zone that already matches is a no-op even when its imported lines are
+        // narrower than the board allows; only a new zone must meet the minimum.
+        if plan.existing_zone.is_none() {
+            super::zones::require_hatch_width(project, Some(&board.to_string()), plan.options.hatch)?;
+        }
         let opening = self.history_root_revision();
         let expected_revision = self.revision();
         let bytes =

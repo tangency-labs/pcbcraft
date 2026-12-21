@@ -21,9 +21,10 @@ pub use outline::Edge;
 pub use process::{PadProcess, ProcessClearances};
 pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
-pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
+pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection, ZoneHatch};
 
-const MAX_BYTES: usize = 32 << 20;
+/// Maximum UTF-8 board source size, also used to bound file reads before parsing.
+pub const MAX_BYTES: usize = 96 << 20;
 const MAX_FOOTPRINTS: usize = 4096;
 const MAX_PADS_PER_FOOTPRINT: usize = 4096;
 const MAX_PADS: usize = 65_536;
@@ -380,7 +381,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
             }
             Some("gr_text") => {
                 if let Some(bottom) = silkscreen::face(&item) {
-                    match silkscreen::text(&item, bottom) {
+                    match silkscreen::board_text(&item, bottom) {
                         Ok(text) if silk_text.len() < 512 => silk_text.push(text),
                         Ok(_) => return Err(Error::TooLarge("the board has more than 512 silkscreen labels".into())),
                         Err(reason) => notes.add(&format!("board silkscreen text left out: {reason}")),
@@ -781,8 +782,12 @@ fn is_annotation_layer(layer: &str) -> bool {
 }
 
 /// The most corners a filled footprint silkscreen polygon may have, matching board silkscreen
-/// polygons. Other footprint polygons have at most 64.
+/// polygons. Other footprint polygons have at most 64, apart from filled process openings.
 const MAX_FILLED_SILK_POINTS: usize = 2048;
+
+/// The most corners of a filled solder-mask, paste or adhesive polygon. Libraries draw pad
+/// openings with their rounded corners plotted as short edges.
+const MAX_FILLED_PROCESS_POINTS: usize = 256;
 
 /// Decode supported footprint geometry and literal user-layer text.
 ///
@@ -818,7 +823,11 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
         "fp_arc" => ArtworkShape::Arc(at("start")?, at("mid")?, at("end")?),
         "fp_poly" => {
             // Filled silkscreen, as logos are drawn, may reach the board silkscreen polygon limit.
-            let limit = if filled && matches!(layer.as_str(), "F.SilkS" | "B.SilkS") { MAX_FILLED_SILK_POINTS } else { 64 };
+            let limit = match layer.as_str() {
+                "F.SilkS" | "B.SilkS" if filled => MAX_FILLED_SILK_POINTS,
+                _ if filled && is_process_artwork_layer(&layer) => MAX_FILLED_PROCESS_POINTS,
+                _ => 64,
+            };
             // A repeated closing corner doesn't count against the limit.
             let mut points = node.child("pts")?.all("xy").take(limit + 2).map(point).collect::<Option<Vec<_>>>()?;
             if points.len() > 3 && points.first() == points.last() {

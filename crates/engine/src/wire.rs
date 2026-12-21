@@ -22,9 +22,11 @@ mod heal;
 pub mod route;
 pub(crate) use heal::Lineage;
 pub mod lock;
-pub use heal::normalized_path;
+pub use heal::{Healing, Landing, normalized_path};
 mod join;
 pub use join::WireJoin;
+mod junction;
+pub use junction::{Branch, DetachPreview, Heading, JunctionInspection, MIN_DETACH_BRANCHES, Side};
 mod reshape;
 pub use reshape::Reshape;
 
@@ -310,6 +312,15 @@ impl Project {
         let [Some(a), Some(b)] = terminals.map(|terminal| self.terminal_position(terminal)) else {
             return Err(CommandError::NotFound("terminal does not exist".into()));
         };
+        let ends = terminals.map(WireEndpoint::Terminal);
+        let connectivity = crate::phase_timing::timed("connectivity", || self.connectivity());
+        let own: BTreeSet<_> = ends.iter().filter_map(|end| connectivity.net_index_for_endpoint(*end)).collect();
+        let foreign = |end: WireEndpoint| !ends.contains(&end) && connectivity.net_index_for_endpoint(end).is_none_or(|net| !own.contains(&net));
+        // Even a zero-length wire contacts a port at its end. Unlike ordinary labels,
+        // that port need not have been connected to the bare pin before this command.
+        if let Some(port) = self.hierarchical_labels().iter().find(|port| (port.at == a || port.at == b) && foreign(WireEndpoint::Label(port.id))) {
+            return Err(CommandError::Unavailable(format!("Connecting these pins would also connect hierarchical label {}.", port.name)));
+        }
         if a == b {
             return Ok(None);
         }
@@ -329,11 +340,6 @@ impl Project {
                 low.x_nm <= max.x_nm && high.x_nm >= min.x_nm && low.y_nm <= max.y_nm && high.y_nm >= min.y_nm
             })
         };
-        let ends = terminals.map(WireEndpoint::Terminal);
-        let connectivity = crate::phase_timing::timed("connectivity", || self.connectivity());
-        let own: BTreeSet<_> = ends.iter().filter_map(|end| connectivity.net_index_for_endpoint(*end)).collect();
-        let foreign = |end: WireEndpoint| !ends.contains(&end) && connectivity.net_index_for_endpoint(end).is_none_or(|net| !own.contains(&net));
-        // Contacts already at either end exist before this wire; only the route can add new ones.
         let (points, routes) = crate::phase_timing::timed("obstacles", || {
             let points: Vec<_> = self
                 .symbols
@@ -378,8 +384,9 @@ impl Project {
     /// end moved but whose authored bends did not change is redrawn from its new ends, so a
     /// label or power pin that stayed in place partway along its old route could fall off the
     /// new one and silently leave the net. Such a wire keeps its old route as bends, and each
-    /// moved end joins that route with one orthogonal leg. Anchors at the wire's own ends, and
-    /// wires whose ends stayed put or whose bends the edit set itself, are left unchanged.
+    /// moved end joins that route with one orthogonal leg. This includes a fixed port at a
+    /// moving end. Skip other endpoint anchors and wires whose ends stayed put or whose
+    /// bends the edit set itself.
     /// Only unchanged wires with an end that may have moved ([`MovedEnds`]) are routed, and
     /// nothing is routed when no fixed anchor exists, so a drag frame does not visit every wire.
     pub(crate) fn kept_anchor_routes(&self, before: &Project) -> Result<Project, CommandError> {
@@ -398,13 +405,13 @@ impl Project {
         }
         // Label positions are resolved in one pass, and only when one of them may have moved.
         let labels_now: Option<HashMap<WireEndpoint, Point>> = ends.hierarchy.then(|| self.hierarchy_endpoints().collect());
-        let label_fixed = |id: u64, at: Point| labels_now.as_ref().is_none_or(|now| now.get(&WireEndpoint::NetLabel(id)) == Some(&at));
-        let anchors: Vec<Point> = before
-            .net_labels()
-            .iter()
-            .filter(|label| label.style.contact() && label_fixed(label.id, label.at))
-            .map(|label| label.at)
-            .chain(before.power_terminals().filter(|&(end, _, _)| !ends.may_move(end)).map(|(_, _, at)| at))
+        let anchors: Vec<_> = before
+            .wire_markers()
+            .filter(|&(end, _, at, _)| match end {
+                WireEndpoint::Terminal(_) => !ends.may_move(end),
+                _ => labels_now.as_ref().is_none_or(|now| now.get(&end) == Some(&at)),
+            })
+            .map(|(marker, _, at, _)| (marker, at))
             .collect();
         if anchors.is_empty() {
             return Ok(self.clone());
@@ -417,7 +424,13 @@ impl Project {
             if start == from && end == to {
                 continue;
             }
-            if !anchors.iter().any(|&at| at != start && at != end && path_contains_point(&old_path, at)) {
+            if !anchors.iter().any(|&(marker, at)| {
+                if at == start || at == end {
+                    matches!(marker, WireEndpoint::Label(_)) && at != from && at != to
+                } else {
+                    path_contains_point(&old_path, at)
+                }
+            }) {
                 continue;
             }
             let path = orthogonal_path(std::iter::once(from).chain(old_path).chain(std::iter::once(to)), true);
@@ -435,16 +448,19 @@ impl Project {
     /// its end legs can sweep across a marker, and a marker on a wire joins the two nets. Wires
     /// listed in `moved` move on purpose with a selection and are left to the user, as are
     /// wires whose drawn route did not change. Compare original net membership because a marker
-    /// can move onto a leg shared by the old and new routes.
-    pub(crate) fn check_followed_wires(&self, before: &Project, moved: &BTreeSet<String>) -> Result<(), CommandError> {
+    /// can move onto a leg shared by the old and new routes. Where `landing` accepts joined nets, a
+    /// marker exactly where a moved pin of the wire's own net landed is one of those joins.
+    pub(crate) fn check_followed_wires(&self, before: &Project, moved: &BTreeSet<String>, landing: Landing) -> Result<(), CommandError> {
         let nets = before.connectivity();
-        let markers: Vec<_> = self
-            .net_labels()
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at))
-            .chain(self.power_terminals())
-            .collect();
+        let accepted: BTreeSet<(usize, i64, i64)> = if landing.join_nets {
+            let pins = self.symbols().iter().flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()));
+            pins.filter(|&(pin, at)| before.terminal_position(pin).is_some_and(|old| old != at))
+                .filter_map(|(pin, at)| Some((nets.net_index_for(pin)?, at.x_nm, at.y_nm)))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let markers: Vec<_> = self.wire_markers().map(|(end, name, at, _)| (end, name, at)).collect();
         // A wire that is unchanged and whose ends cannot have moved keeps its route; only the
         // rest are resolved and compared, so a drag frame does not route every wire twice.
         let ends = MovedEnds::between(before, self);
@@ -458,10 +474,18 @@ impl Project {
             if path == old {
                 continue;
             }
+            // Healing can simplify a followed route after its fixed bends were prepared.
+            if let Some(port) = self.hierarchical_labels().iter().find(|port| {
+                path_contains_point(&old, port.at)
+                    && !path_contains_point(&path, port.at)
+                    && before.hierarchical_labels().iter().any(|prior| prior.id == port.id && prior.at == port.at)
+            }) {
+                return Err(CommandError::InvalidParams(format!("Moving these pins would disconnect hierarchical label {}.", port.name)));
+            }
             let Some(net) = wire.endpoints().into_iter().find_map(|end| nets.net_index_for_endpoint(end)) else { continue };
-            if let Some((_, name, _)) =
-                markers.iter().find(|(end, _, at)| path_contains_point(&path, *at) && nets.net_index_for_endpoint(*end) != Some(net))
-            {
+            if let Some((_, name, _)) = markers.iter().find(|(end, _, at)| {
+                path_contains_point(&path, *at) && !accepted.contains(&(net, at.x_nm, at.y_nm)) && nets.net_index_for_endpoint(*end) != Some(net)
+            }) {
                 return Err(CommandError::InvalidParams(format!(
                     "A wire that follows the moved pins would run through {name} and join two nets. Reroute the wire first."
                 )));
@@ -970,6 +994,60 @@ mod tests {
         session.apply(crate::CONNECT_PINS, &ends).map(|_| ())
     }
 
+    /// Place a port over the first terminal of the resistor, returning its exact position.
+    fn port_on_resistor(session: &mut Session) -> Point {
+        let at = session.project().unwrap().symbols()[1].pins()[0];
+        session
+            .apply(
+                crate::hierarchy::ADD_LABEL,
+                &json!({"name":"PORT","direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        at
+    }
+
+    /// The automatic two-pin command must not pick up a third net at either end.
+    #[test]
+    fn foreign_port_at_requested_pin_blocks_route() {
+        let mut session = connector_and_resistor();
+        port_on_resistor(&mut session);
+        let revision = session.revision();
+        for (a, b) in [("symbol-2", "symbol-3"), ("symbol-3", "symbol-2")] {
+            assert!(matches!(connect(&mut session, (a,"1"),(b,"1")), Err(CommandError::Unavailable(message)) if message.contains("PORT")));
+        }
+        assert_eq!(session.revision(), revision);
+    }
+
+    /// A connected move must keep the port where the wire used to end.
+    #[test]
+    fn fixed_port_at_moving_wire_end_stays_connected() {
+        for heal in [false, true] {
+            let mut session = connector_and_resistor();
+            connect(&mut session, ("symbol-2", "1"), ("symbol-3", "1")).unwrap();
+            let at = port_on_resistor(&mut session);
+            let project = session.project().unwrap();
+            let moved = project
+                .transformed_symbol("symbol-3", Point { x_nm: 16 * GRID_NM, y_nm: 10 * GRID_NM }, None, None, false, session.revision(), heal)
+                .unwrap();
+            let graph = moved.electrical_connectivity();
+            let port = WireEndpoint::Label(moved.hierarchical_labels()[0].id);
+            assert!(moved.wires().iter().any(|wire| path_contains_point(&moved.wire_path(wire), at)));
+            assert_eq!(graph.net_index_for_endpoint(port), graph.net_index_for(moved.symbols()[1].terminals()[0]));
+        }
+    }
+
+    /// A port names the legacy wire but does not join the bare pin it crosses.
+    #[test]
+    fn port_on_legacy_wire_does_not_hide_pin_obstruction() {
+        let mut session = connector_and_resistor();
+        let at = port_on_resistor(&mut session);
+        legacy_wire(&mut session, json!({"x_nm":at.x_nm,"y_nm":at.y_nm-5*GRID_NM}), json!({"x_nm":at.x_nm,"y_nm":at.y_nm+5*GRID_NM}));
+        let project = session.project().unwrap();
+        let mut items = crate::selection::Selection::default();
+        items.wires.insert(project.wires()[0].id());
+        assert!(project.wire_obstructions(&items).unwrap().iter().any(|hit| hit.symbol == "symbol-3" && hit.pin.as_deref() == Some("1")));
+    }
+
     /// A pin-to-pin wire never runs over another net's pin or along its wire, so an edit that
     /// later heals the touched routes cannot merge the two nets.
     #[test]
@@ -994,28 +1072,32 @@ mod tests {
     }
 
     /// A pin stacked on a connection's endpoint was in contact before the wire, so the route
-    /// does not refuse it. Contacts join by identity only, so it stays on its own net, and
-    /// dropping it back onto the wire end is refused rather than joining two fixed pins.
+    /// does not refuse it. Placed there unconnected it stays on its own net, and moving it away
+    /// and back joins it only without `connect_pins: false`.
     #[test]
     fn a_pin_stacked_on_an_endpoint_stays_on_its_own_net() {
         let mut session = empty();
         for y in [0, 0, 16] {
             session
-                .apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":y * GRID_NM,"expected_revision":session.revision()}))
+                .apply(
+                    PLACE_SYMBOL,
+                    &json!({"definition":"resistor","x_nm":0,"y_nm":y * GRID_NM,"connect_pins":false,"expected_revision":session.revision()}),
+                )
                 .unwrap();
         }
         connect(&mut session, ("symbol-2", "1"), ("symbol-4", "1")).unwrap();
-        let mut move_stacked = |x: i64| {
-            let params = json!({"symbol":"symbol-3","x_nm":x,"y_nm":0,"expected_revision":session.revision()});
-            session.apply(crate::MOVE_SYMBOL, &params).map(|_| ())
-        };
-        move_stacked(16 * GRID_NM).unwrap();
-        assert!(move_stacked(0).is_err());
-        let connectivity = session.project().unwrap().connectivity();
         let stacked = crate::schematic::Terminal::parse(&json!({"symbol":"symbol-3","terminal":"1"})).unwrap();
-        assert_eq!(connectivity.nets.len(), 1, "{:?}", connectivity.nets);
-        assert_eq!(connectivity.nets[0].len(), 2);
-        assert!(connectivity.net_for(stacked).is_none());
+        for connect_pins in [false, true] {
+            for x in [16, 0] {
+                let params =
+                    json!({"symbol":"symbol-3","x_nm":x * GRID_NM,"y_nm":0,"connect_pins":connect_pins,"expected_revision":session.revision()});
+                session.apply(crate::MOVE_SYMBOL, &params).unwrap();
+            }
+            let connectivity = session.project().unwrap().connectivity();
+            let wired = crate::schematic::Terminal::parse(&json!({"symbol":"symbol-2","terminal":"1"})).unwrap();
+            assert!(connectivity.net_for(wired).is_some());
+            assert_eq!(connectivity.net_for(stacked) == connectivity.net_for(wired), connect_pins, "{:?}", connectivity.nets);
+        }
     }
 
     /// A pin whose every way out runs along another net's wire is refused without an edit.
@@ -1377,7 +1459,9 @@ mod tests {
         let mut pins: Vec<_> = first.pins();
         pins.sort_by_key(|at| at.x_nm);
         let span = pins[1].x_nm - pins[0].x_nm;
-        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":span,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        session
+            .apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":span,"y_nm":0,"connect_pins":false,"expected_revision":session.revision()}))
+            .unwrap();
         let at = pins[1];
         let before = session.inspect();
         let ends = [-4, 4].map(|dy| json!({"x_nm":at.x_nm,"y_nm":at.y_nm + dy * GRID_NM}));
@@ -1430,8 +1514,7 @@ mod tests {
         for auto_heal in [false, true] {
             let mut session = empty();
             for (x, y, rotation) in [(-4, 4, 90), (0, 0, 0)] {
-                let at =
-                    json!({"definition":"resistor","x_nm":x * GRID_NM,"y_nm":y * GRID_NM,"rotation":rotation,"expected_revision":session.revision()});
+                let at = json!({"definition":"resistor","x_nm":x * GRID_NM,"y_nm":y * GRID_NM,"rotation":rotation,"connect_pins":false,"expected_revision":session.revision()});
                 session.apply(PLACE_SYMBOL, &at).unwrap();
             }
             let project = session.snapshot().unwrap();

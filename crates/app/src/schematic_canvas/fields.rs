@@ -17,6 +17,8 @@ pub(crate) struct Drag {
 
 /// A drawn field owns its exact glyph bounds; hidden/empty text cannot steal body or wire input.
 struct Ink {
+    // Inline editing needs the requested height even when the font atlas uses a larger glyph.
+    height: f32,
     id: String,
     anchor: Pos2,
     shape: egui::epaint::TextShape,
@@ -99,7 +101,7 @@ fn ink(painter: &Painter, symbol: &SymbolPlacement, fields: Vec<Drawn>, center: 
             let pos = align.anchor_size(anchor, galley.size()).min;
             let shape = egui::epaint::TextShape::new(pos, galley, color).with_angle_and_anchor(-(field.layout.rotation as f32).to_radians(), align);
             let bounds = shape.visual_bounding_rect();
-            Ink { id: field.id, anchor, shape, bounds }
+            Ink { id: field.id, anchor, shape, bounds, height }
         })
         .collect()
 }
@@ -135,6 +137,7 @@ pub(super) fn paint(
     highlighted: &Selection,
     editing: Option<&crate::inline_text::Target>,
     sources: &SourceLabels,
+    preview: Option<&Drag>,
     mut painted: impl FnMut(Rect),
 ) {
     for symbol in project.symbols() {
@@ -150,6 +153,9 @@ pub(super) fn paint(
                 continue;
             }
             if rect.intersects(field.bounds) {
+                if preview.is_some_and(|drag| drag.symbol == symbol.id() && drag.field == field.id) {
+                    pcbcraft_chrome::preview_style::hatched_rect(painter, field.bounds.expand(2.), color, false);
+                }
                 painter.add(field.shape);
                 painted(field.bounds);
             }
@@ -206,6 +212,5 @@ pub(crate) fn edit_geometry(ui: &Ui, project: &Project, camera: &Camera, rect: R
     let ink = instance_ink(ui.painter(), project, symbol, camera, rect, Tokens::drawing().text, &SourceLabels::new())
         .into_iter()
         .find(|ink| ink.id == field)?;
-    let size = ink.shape.galley.job.sections.first()?.format.font_id.size;
-    Some((ink.bounds, size))
+    Some((ink.bounds, ink.height))
 }

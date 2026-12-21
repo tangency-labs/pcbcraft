@@ -303,6 +303,30 @@ fn lettered(lettering: Value) -> Session {
     s
 }
 
+/// A symbol's own wide strokes count with their ink past the body extent, which follows their
+/// centre lines, on every side of a closed shape and in a turned symbol.
+#[test]
+fn wide_body_strokes_count_past_the_body_extent() {
+    let at = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let box_around =
+        |center: Point| Extent { min: at(center.x_nm - 400_000, center.y_nm - 400_000), max: at(center.x_nm + 400_000, center.y_nm + 400_000) };
+    for (width, covered) in [(MM / 10, false), (2 * MM, true)] {
+        let frame = json!({"type":"rectangle","min":at(-6 * MM, -3 * MM),"max":at(6 * MM, 3 * MM)});
+        let mut s = lettered(json!({"type":"graphic","graphic":{"geometry":frame,"stroke_nm":width,"fill":"none"}}));
+        let id = s.project().unwrap().symbols()[0].id();
+        for (rotation, x, y) in [(0, 6 * MM, 3 * MM), (90, 3 * MM, 6 * MM)] {
+            run(&mut s, "schematic.move_symbol", json!({"symbol":id,"x_nm":0,"y_nm":0,"rotation":rotation}));
+            let scene = Scene::new(s.project().unwrap());
+            let meets = |center: Point| scene.obstacles.iter().any(|o| o.kind == Kind::Symbol && o.covered_by(&box_around(center)));
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                // 0.5 mm from the centre line, then 1 mm, where the 2 mm stroke ends.
+                assert_eq!(meets(at(dx * (x + 900_000), dy * (y + 900_000))), covered, "{width} {rotation} {dx} {dy}");
+                assert!(!meets(at(dx * (x + 1_400_000), dy * (y + 1_400_000))), "touching is clear: {width} {rotation} {dx} {dy}");
+            }
+        }
+    }
+}
+
 /// Lettering in a symbol's drawing is avoided on the side of its anchor where the canvas draws
 /// it, in every pose.
 #[test]

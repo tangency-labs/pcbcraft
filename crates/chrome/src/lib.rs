@@ -18,6 +18,7 @@ pub mod canvas_scheme_themes;
 pub mod canvas_text;
 pub mod canvas_warning;
 pub mod catalog;
+pub mod comment_marker;
 pub mod controls;
 pub mod cursor;
 pub mod editor;
@@ -36,10 +37,11 @@ pub mod net_label;
 pub mod paper;
 pub mod part_form;
 pub mod pcb_update;
+pub mod pour_inspector;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
+pub mod preview_style;
 pub mod properties;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod render_workspace;
 mod ribbon_icons;
 pub mod rule_form;
@@ -47,6 +49,7 @@ pub mod selection;
 pub mod selection_filters;
 pub mod settings;
 pub mod shell;
+pub mod shortcuts;
 pub mod theme;
 pub mod theme_picker;
 mod titlebar;
@@ -54,10 +57,34 @@ pub mod units;
 pub mod workspace;
 
 pub use menu::MenuItem;
-pub use solidcraft_ui_kit::{chord_label, chord_label_for_platform};
 pub use theme::Tokens;
 
 pub mod board_setup;
+
+/// A stored chord as menus and tooltips name it on this platform; see [`chord_label_for_platform`].
+pub fn chord_label(key: &str) -> String {
+    chord_label_for_platform(key, cfg!(target_os = "macos"))
+}
+
+/// The toolkit's label for a stored chord, with a punctuation key shown as its character: the
+/// keymap stores `Ctrl+Slash`, and people look for `Ctrl+/`. `Plus` and `Minus` keep their names,
+/// since a sign would read as part of the chord, and so does `Backtick`, which is hard to see.
+pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
+    let label = solidcraft_ui_kit::chord_label_for_platform(key, mac);
+    let (modifiers, name) = label.rsplit_once('+').map_or(("", label.as_str()), |(modifiers, name)| (modifiers, name));
+    let character = match name {
+        "Slash" => "/",
+        "Backslash" => "\\",
+        "Period" => ".",
+        "Comma" => ",",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "OpenBracket" => "[",
+        "CloseBracket" => "]",
+        _ => return label,
+    };
+    if modifiers.is_empty() { character.to_owned() } else { format!("{modifiers}+{character}") }
+}
 
 /// Install the shared icon set and PCBcraft's interface fonts before drawing the application.
 pub fn install(ctx: &egui::Context) {

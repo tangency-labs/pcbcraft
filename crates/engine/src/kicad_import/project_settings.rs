@@ -61,7 +61,7 @@ pub fn apply_board_defaults(imported: &mut Imported, settings: &Value) -> Result
     };
     let mut scratch = Session::default();
     scratch.open_snapshot(imported.project.clone());
-    let params = json!({"expected_revision":scratch.revision(),"board":target.board,"rules":values});
+    let params = rules::set_rules_params(target.board, scratch.revision(), Some(values));
     match scratch.apply(rules::SET_RULES, &params) {
         Ok(_) => {
             imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
@@ -85,7 +85,12 @@ pub(super) fn apply_variables(imported: &mut Imported, settings: &Value) -> Resu
         let mut scratch = Session::default();
         scratch.open_snapshot(imported.project.clone());
         for (name, value) in variables {
-            if crate::parameters::PROJECT_STANDARD.iter().any(|standard| standard.eq_ignore_ascii_case(name) && *standard != name) {
+            // Only accept a case variant when the native text resolver maps that exact token
+            // to the same project field. The source collision check above still applies.
+            if let Some(&standard) = crate::parameters::PROJECT_STANDARD.iter().find(|standard| standard.eq_ignore_ascii_case(name))
+                && standard != name
+                && crate::parameters::variable_sheet_key(name) != Some(standard)
+            {
                 return Err(CommandError::InvalidParams(format!(
                     "KiCad text variable {name} conflicts with a differently cased native standard parameter"
                 )));

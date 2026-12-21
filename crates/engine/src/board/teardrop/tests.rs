@@ -161,7 +161,7 @@ fn unsupported_or_unrepresentable_shapes_are_refused() {
     }
 }
 
-mod regeneration {
+pub(crate) mod regeneration {
     use super::*;
     use crate::{
         ADD_DRAWING, CommandError, DELETE_TRACKS, MOVE_TRACKS, SET_RULES,
@@ -170,7 +170,7 @@ mod regeneration {
     use serde_json::Value;
 
     /// Create a closed outline and a checked, authored teardrop through the shared commands.
-    fn checked_site() -> (Session, ViaTeardrop) {
+    pub(crate) fn checked_site() -> (Session, ViaTeardrop) {
         let center = point(0, 20_000_000);
         let (mut session, intent) = fixture(center, center, point(600_000, center.y_nm), 100_000);
         let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
@@ -205,6 +205,15 @@ mod regeneration {
         assert!(matches!(error, CommandError::Unavailable(ref text) if text == crate::board::teardrop::UNSUPPORTED));
         assert_eq!(session.revision(), revision);
         assert_eq!(before, encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+
+    /// Model state inspection reads no copper, so a board with teardrops still reports.
+    #[test]
+    fn model_states_inspect_teardrop_boards() {
+        let (mut session, _) = checked_site();
+        let report = session.execute(crate::board::model_states::INSPECT_MODEL_STATES, &json!({"board":view(&session).target.board})).unwrap();
+        let rows = report["model_states"]["footprints"].as_array().unwrap();
+        assert!(!rows.is_empty() && rows.iter().all(|row| row["state"] == "unbound"), "{report}");
     }
 
     /// Moving a via carries its authored teardrop in the same checked edit.
@@ -613,6 +622,7 @@ mod regeneration {
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
                     protection: None,
+                    span: None,
                     test_points: Default::default(),
                     stitch_group: None,
                 });
@@ -765,6 +775,7 @@ mod regeneration {
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
                     protection: None,
+                    span: None,
                     test_points: Default::default(),
                     stitch_group: None,
                 });
@@ -1063,6 +1074,7 @@ mod regeneration {
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
                     protection: None,
+                    span: None,
                     test_points: Default::default(),
                     stitch_group: None,
                 });
@@ -1283,6 +1295,7 @@ mod regeneration {
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
                     protection: None,
+                    span: None,
                     test_points: Default::default(),
                     stitch_group: None,
                 });
@@ -1561,6 +1574,7 @@ mod regeneration {
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
                 protection: None,
+                span: None,
                 test_points: Default::default(),
                 stitch_group: None,
             });

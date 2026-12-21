@@ -32,34 +32,56 @@ impl PcbApp {
         let Some(mut doc) = self.library_editors.parts.remove(&id) else { return };
         let mut record = doc.session.record().clone();
         let revision = doc.session.revision();
-        let catalog = self.session.libraries();
+        let local_target = doc.local.clone();
+        let draft = self.draft_catalog(doc.project);
+        let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
         let busy = self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy();
         let destination = self.writable_libraries().into_iter().find(|(source, _)| Some(source) == doc.source.as_ref()).map(|(_, name)| name);
         let mut publish = false;
         let mut open_orderable = None;
         let mut edit_orderable = None;
         let mut browse = None;
+        let mut import_step = false;
         let mut clear_field = None;
         let mut applied = Vec::new();
+        let mut map_action = None;
         let scope = format!("part_document:{id}");
         pcbcraft_chrome::part_form::document(ui, |ui, footer| {
             if footer {
-                let valid = record.validate(catalog);
-                let changed = doc.dirty() || &record != doc.session.record();
-                let status = if crate::IN_BROWSER {
+                let local = doc.local.is_some();
+                let valid = record.validate(if local { catalog } else { self.session.libraries() });
+                let changed = doc.session.dirty() || &record != doc.session.record();
+                let status = if local {
+                    if doc.has_unapplied() {
+                        "Unapplied values".into()
+                    } else if doc.has_pending_pin_map() {
+                        "Apply or cancel remap".into()
+                    } else {
+                        valid.as_ref().err().cloned().unwrap_or_else(|| "Project library".into())
+                    }
+                } else if crate::IN_BROWSER {
                     "Desktop required".into()
                 } else if busy {
                     "Library operation in progress".into()
                 } else if doc.has_unapplied() {
                     "Unapplied values".into()
                 } else if valid.is_err() {
-                    "Cannot publish".into()
+                    if draft.is_some() && record.validate(catalog).is_ok() {
+                        "Publishing requires the source libraries".into()
+                    } else {
+                        "Cannot publish".into()
+                    }
                 } else if changed {
                     format!("Draft · {}", destination.as_deref().unwrap_or("No library selected"))
                 } else {
                     format!("Published r{} · {}", record.reference().revision, destination.as_deref().unwrap_or("Library unavailable"))
                 };
-                publish = pcbcraft_chrome::part_form::publication(ui, &status, !crate::IN_BROWSER && !busy && valid.is_ok() && !doc.has_unapplied());
+                publish = pcbcraft_chrome::part_form::publication(
+                    ui,
+                    &status,
+                    local,
+                    (!crate::IN_BROWSER || local) && !busy && valid.is_ok() && !doc.has_unapplied() && !(local && doc.has_pending_pin_map()),
+                );
                 return;
             }
             ui.push_id(("part_form", id), |ui| {
@@ -115,7 +137,7 @@ impl PcbApp {
                         if let Some(category) = part.category.as_ref().and_then(|binding| catalog.category(&binding.definition).ok()) {
                             typed_fields(ui, &category, &mut part.fixed_parameters, &mut doc.pending, &mut doc.error, "Fixed parameters");
                         }
-                        package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied);
+                        map_action = package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied, &mut import_step);
                         properties::section(ui, "Orderable parts");
                         for orderable in catalog.manufacturers_for(&part.reference()) {
                             if controls::button(ui, format!("{} · {} · r{}", orderable.manufacturer, orderable.mpn, orderable.revision)).clicked() {
@@ -127,6 +149,10 @@ impl PcbApp {
                         }
                     }
                     Record::Orderable(part) => {
+                        // Never show a published observation beside an edited manufacturer, MPN or unapplied field.
+                        if !doc.dirty() {
+                            crate::properties::supply_snapshot::show(ui, &self.session, Some(&part.reference()));
+                        }
                         properties::text(ui, "Name", &mut part.name);
                         properties::text(ui, "Manufacturer", &mut part.manufacturer);
                         properties::text(ui, "Part number", &mut part.mpn);
@@ -201,22 +227,44 @@ impl PcbApp {
                 doc.pending.remove(&key);
             }
         }
+        if let Some(action) = map_action {
+            doc.error = doc.pin_map_action(revision, catalog, action).err();
+        }
         self.library_editors.parts.insert(id, doc);
+        #[cfg(not(target_arch = "wasm32"))]
+        if import_step && accepted {
+            self.message = self.import_package_step(ui.ctx(), id).err();
+        }
         if let Some(field) = browse {
             self.message = self.begin_part_reference(ui.ctx(), id, field).err();
         }
-        if publish {
+        if publish && accepted {
             self.message = self.begin_library_publish(id).err();
         }
         let next = if let Some(part) = open_orderable {
-            Record::new_orderable(self.session.libraries(), part).and_then(|record| self.library_editors.open_part(record, false, None)).map(Some)
+            Record::new_orderable(draft.as_deref().filter(|_| local_target.is_some()).unwrap_or_else(|| self.session.libraries()), part)
+                .and_then(|record| self.library_editors.open_part(record, false, None))
+                .map(Some)
         } else if let Some(record) = edit_orderable {
             self.edit_orderable_document(record).map(Some)
         } else {
             Ok(None)
         };
         match next {
-            Ok(Some(next)) => self.pending_part_navigation = Some(next),
+            Ok(Some(next)) => {
+                if let Some(mut local) = local_target
+                    && let Ok(inventory) = self.project_library_inventory()
+                    && let Some(doc) = self.library_editors.parts.get_mut(&next)
+                {
+                    let r = doc.session.record().reference();
+                    local.base =
+                        (r.library != "user").then_some(Key { kind: Kind::ManufacturerPart, library: r.library, id: r.id, revision: r.revision });
+                    local.base_digest = local.base.as_ref().and_then(|k| inventory.item_digest(k));
+                    doc.project = Some(local.owner);
+                    doc.local = Some(local);
+                }
+                self.pending_part_navigation = Some(next);
+            }
             Err(error) => self.message = Some(error),
             _ => {}
         }
@@ -224,8 +272,9 @@ impl PcbApp {
     /// Preview the selected package, or the first package before Items has been visited, with
     /// optional schematic geometry and explicit pad/terminal correspondence.
     pub(crate) fn part_document_preview(&mut self, ui: &mut egui::Ui, id: u64) {
+        let draft = self.draft_catalog(self.library_editors.parts.get(&id).and_then(|doc| doc.project));
         let Some(doc) = self.library_editors.parts.get_mut(&id) else { return };
-        let catalog = self.session.libraries();
+        let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
         let part = match doc.session.record() {
             Record::Part(part) => Arc::new(part.clone()),
             Record::Orderable(record) => match catalog.resolve_part(&record.part) {
@@ -760,8 +809,9 @@ fn typed_fields(
 }
 /// Choose physical packages independently of schematic symbols. When a symbol is present,
 /// each pad is explicitly assigned or marked unconnected; geometry never infers a mapping.
-/// Unapplied 3D model alignment text of any other package is discarded.
+/// Pending alignment stays with the package while its model remains bound.
 /// Retained assignments to removed pads remain visible until explicitly removed during review.
+#[allow(clippy::too_many_arguments)]
 fn package_form(
     ui: &mut egui::Ui,
     scope: &str,
@@ -770,9 +820,10 @@ fn package_form(
     catalog: &Catalog,
     browse: &mut Option<ReferenceField>,
     applied: &mut Vec<String>,
-) {
-    properties::section(ui, "Footprints");
-    ui.horizontal(|ui| {
+    import_step: &mut bool,
+) -> Option<pin_map::Action> {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Footprints");
         if controls::enabled_button(ui, part.packages.len() < 64, "Add footprint…").clicked()
             && let Some(package) = (1..=64).map(|n| format!("package-{n}")).find(|id| !part.packages.contains_key(id))
         {
@@ -805,7 +856,9 @@ fn package_form(
         let Some((package, _)) = key.strip_prefix("model/").and_then(|rest| rest.rsplit_once('/')) else { return true };
         part.packages.get(package).is_some_and(|package| matches!(package.model, Some(ModelBinding::Library { .. })))
     });
-    let Some(package) = part.packages.get_mut(&chosen) else { return };
+    let Some(package) = part.packages.get_mut(&chosen) else {
+        return pin_map::cancel_button(ui, doc, &format!("{scope}:pin_map"));
+    };
     let scope = format!("{scope}:package:{chosen}");
     let footprint = reference_name(catalog, Some(&package.footprint), Kind::Footprint);
     if pcbcraft_chrome::part_form::reference(ui, "Footprint", &footprint, false, &format!("{scope}:footprint"))
@@ -814,14 +867,21 @@ fn package_form(
         *browse = Some(ReferenceField::Footprint { package: chosen.clone() });
     }
     let mut name_edited = false;
+    let focus = std::mem::take(&mut doc.focus_package);
     controls::named_collapsing(ui, "package_details", "Package details", false, None, format!("{scope}:details"), |ui| {
         if properties::text(ui, "Name", &mut package.name).changed() {
             name_edited = true;
         }
-        model_form(ui, &scope, &chosen, package, catalog, browse, &mut doc.pending, applied, &mut doc.error);
     });
-    let Some(footprint) = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision) else { return };
-    let Some(symbol) = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision)) else { return };
+    if focus {
+        ui.scroll_to_cursor(Some(egui::Align::Min));
+    }
+    model_form(ui, &scope, &chosen, package, catalog, browse, &mut doc.pending, applied, &mut doc.error, import_step);
+    let footprint = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision);
+    let symbol = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision));
+    let (Some(footprint), Some(symbol)) = (footprint, symbol) else {
+        return pin_map::cancel_button(ui, doc, &format!("{scope}:pin_map"));
+    };
     properties::section(ui, "Pin mapping");
     if name_edited {
         doc.package_map_cache = None;
@@ -830,6 +890,13 @@ fn package_form(
     let cache = match doc.package_map_cache.take() {
         Some(cache) if cache.matches(session_revision, &chosen, &symbol, &footprint) => cache,
         _ => PackageMapCache::build(session_revision, &chosen, &symbol, &footprint, package),
+    };
+    // Keep the first assignment controls visible while the map is still being built.
+    let map_scope = format!("{scope}:pin_map");
+    let action = if cache.review.is_clean() {
+        pin_map::form(ui, &map_scope, doc, &chosen, || package.pin_map(&symbol, &footprint), catalog.generation())
+    } else {
+        pin_map::cancel_button(ui, doc, &map_scope)
     };
     if !cache.review.is_clean() {
         let summary =
@@ -900,10 +967,11 @@ fn package_form(
     if !edited {
         doc.package_map_cache = Some(cache);
     }
+    action
 }
 
 /// Text fields of a package's model alignment, in display order: label and pending-key suffix.
-const ALIGNMENT_FIELDS: [(&str, &str); 6] = [
+pub(crate) const ALIGNMENT_FIELDS: [(&str, &str); 6] = [
     ("Offset X", "offset_x"),
     ("Offset Y", "offset_y"),
     ("Offset Z", "offset_z"),
@@ -926,40 +994,53 @@ fn model_form(
     pending: &mut BTreeMap<String, String>,
     applied: &mut Vec<String>,
     error: &mut Option<String>,
+    import_step: &mut bool,
 ) {
     let prefix = format!("model/{id}/");
     let scope = format!("{scope}:model");
-    let value = match &package.model {
-        Some(ModelBinding::Library { definition, .. }) => reference_name(catalog, Some(definition), Kind::Model),
-        Some(ModelBinding::NoBody {}) => "No body".into(),
-        None => "Unbound".into(),
-    };
-    match pcbcraft_chrome::part_form::reference(ui, "3D model", &value, package.model.is_some(), &scope) {
-        pcbcraft_chrome::part_form::ReferenceAction::Browse => *browse = Some(ReferenceField::Model { package: id.into() }),
-        pcbcraft_chrome::part_form::ReferenceAction::Clear => package.model = None,
-        _ => {}
-    }
-    if package.model != Some(ModelBinding::NoBody {}) {
-        let response = controls::named_button(ui, true, "No body", format!("{scope}:no_body"));
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Mark the package as having no 3D body"));
-        if response.clicked() {
-            package.model = Some(ModelBinding::NoBody {});
+    let unbound = package.model.is_none();
+    if let Some(binding) = &package.model {
+        let value = match binding {
+            ModelBinding::Library { definition, .. } => reference_name(catalog, Some(definition), Kind::Model),
+            ModelBinding::NoBody {} => "No body".into(),
+        };
+        match pcbcraft_chrome::part_form::reference(ui, "3D model", &value, true, &scope) {
+            pcbcraft_chrome::part_form::ReferenceAction::Browse => *browse = Some(ReferenceField::Model { package: id.into() }),
+            pcbcraft_chrome::part_form::ReferenceAction::Clear => package.model = None,
+            _ => {}
         }
     }
+    ui.horizontal_wrapped(|ui| {
+        if unbound {
+            ui.label("3D model");
+            let fp = &package.footprint;
+            if let Some(fp) = catalog.footprint(&fp.library, &fp.id, fp.revision)
+                && let Some(link) = pcbcraft_engine::board::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models)
+            {
+                ui.label(format!("{} (footprint default)", link.model.id));
+            }
+            let response = controls::named_button(ui, true, "Browse…", format!("{scope}:browse"));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Choose 3d model"));
+            if response.clicked() {
+                *browse = Some(ReferenceField::Model { package: id.into() });
+            }
+        }
+        if !cfg!(target_arch = "wasm32") && controls::named_button(ui, true, "Import STEP…", format!("{scope}:import")).clicked() {
+            *import_step = true;
+        }
+        if package.model != Some(ModelBinding::NoBody {}) {
+            let response = controls::named_button(ui, true, "No body", format!("{scope}:no_body"));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Mark the package as having no 3D body"));
+            if response.clicked() {
+                package.model = Some(ModelBinding::NoBody {});
+            }
+        }
+    });
     let Some(ModelBinding::Library { alignment, .. }) = &mut package.model else {
         pending.retain(|key, _| !key.starts_with(&prefix));
         return;
     };
-    let offset = alignment.and_then(|a| a.offset).unwrap_or(PointNm { x_nm: 0, y_nm: 0, z_nm: 0 });
-    let rotation = alignment.and_then(|a| a.rotation_mdeg).unwrap_or_default();
-    let stored = [
-        units::edit_label(offset.x_nm, units::Unit::Mm),
-        units::edit_label(offset.y_nm, units::Unit::Mm),
-        units::edit_label(offset.z_nm, units::Unit::Mm),
-        format_rotation_degrees(rotation.x),
-        format_rotation_degrees(rotation.y),
-        format_rotation_degrees(rotation.z),
-    ];
+    let stored = alignment_values(*alignment);
     ui.label("Alignment: offsets in mm, rotations in degrees, turned about X, then Y, then Z.");
     let mut texts = Vec::with_capacity(ALIGNMENT_FIELDS.len());
     for ((label, field), current) in ALIGNMENT_FIELDS.iter().zip(stored) {
@@ -997,11 +1078,45 @@ fn model_form(
 
 /// Parse the six alignment texts in [`ALIGNMENT_FIELDS`] order into the canonical alignment.
 /// Bare lengths are millimetres; angles are reduced into one turn. Nothing is clamped.
-fn parse_alignment(texts: &[(String, String)]) -> Result<Option<Alignment>, String> {
+pub(crate) fn parse_alignment(texts: &[(String, String)]) -> Result<Option<Alignment>, String> {
     let length = |index: usize| -> Result<i64, String> {
         let text = texts[index].1.trim();
         if text.is_empty() { Ok(0) } else { units::parse_length(text, units::Unit::Mm).map_err(|error| error.to_string()) }
     };
     let angle = |index: usize| parse_rotation_degrees(&texts[index].1);
     Alignment::new(PointNm { x_nm: length(0)?, y_nm: length(1)?, z_nm: length(2)? }, RotationMdeg { x: angle(3)?, y: angle(4)?, z: angle(5)? })
+}
+
+pub(crate) fn alignment_values(alignment: Option<Alignment>) -> [String; 6] {
+    let offset = alignment.and_then(|a| a.offset).unwrap_or(PointNm { x_nm: 0, y_nm: 0, z_nm: 0 });
+    let rotation = alignment.and_then(|a| a.rotation_mdeg).unwrap_or_default();
+    [
+        units::edit_label(offset.x_nm, units::Unit::Mm),
+        units::edit_label(offset.y_nm, units::Unit::Mm),
+        units::edit_label(offset.z_nm, units::Unit::Mm),
+        format_rotation_degrees(rotation.x),
+        format_rotation_degrees(rotation.y),
+        format_rotation_degrees(rotation.z),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Document {
+    /// Preview valid edits before Apply without committing the draft or bypassing validation.
+    pub(crate) fn preview_binding(&self) -> Option<(Reference, Reference, Option<Alignment>)> {
+        let Record::Part(part) = self.session.record() else { return None };
+        let id = self.package.as_ref()?;
+        let package = part.packages.get(id)?;
+        let ModelBinding::Library { definition, alignment } = package.model.as_ref()? else { return None };
+        let texts = ALIGNMENT_FIELDS
+            .iter()
+            .zip(alignment_values(*alignment))
+            .map(|((_, field), fallback)| {
+                let key = format!("model/{id}/{field}");
+                let value = self.pending.get(&key).cloned().unwrap_or(fallback);
+                (key, value)
+            })
+            .collect::<Vec<_>>();
+        Some((definition.clone(), package.footprint.clone(), parse_alignment(&texts).unwrap_or(*alignment)))
+    }
 }

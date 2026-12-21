@@ -80,8 +80,11 @@ fn parent<'a>(directory: &Directory, path: &'a str, create: bool) -> Result<Opti
 
 /// Resume the same captured revision after an uncertain worker outcome. An absent final record
 /// can be published under its original name; an existing record must match exactly and is never replaced.
+/// [`Failure::BeforeWrite`] means the record is known to be absent and stays unwritten; when
+/// whether it is there can't be read, such as a library folder that can't be opened, the
+/// failure is [`Failure::Published`].
 pub fn recover(root: &Path, prepared: &impl Publication) -> Result<(), Failure> {
-    let directory = Directory::open(root).map_err(|e| Failure::BeforeWrite(e.to_string()))?;
+    let directory = Directory::open(root).map_err(|e| Failure::Published(e.to_string()))?;
     let (path, _) = prepared.documents().iter().next().ok_or_else(|| Failure::BeforeWrite("Missing prepared record.".into()))?;
     let (parent, name) = path.split_once('/').ok_or_else(|| Failure::BeforeWrite("Invalid prepared path.".into()))?;
     let present = directory
@@ -105,7 +108,7 @@ pub fn publish(root: &Path, prepared: &impl Publication) -> Result<(), Failure> 
     }
     let directory = Directory::open(root).map_err(|e| before(e.to_string()))?;
     let lock = directory.lock_file(".library-publish.pcbcraft-lock").map_err(|e| before(e.to_string()))?;
-    lock.try_lock().map_err(|e| before(format!("Another publisher is using this library: {e}")))?;
+    crate::try_lock(&lock).map_err(|e| before(format!("Another publisher is using this library: {e}")))?;
     let _lock = Lock(lock);
     let manifest = directory
         .read("library.json", MAX_FILE_BYTES)

@@ -50,6 +50,17 @@ pub struct PairEditSource {
 }
 
 impl PairEditSource {
+    /// Capture the session identity, open snapshot and exact revision once at admission.
+    pub(super) fn capture(session: &Session) -> Result<Self, CommandError> {
+        let project = session.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        Ok(Self { session: session.clearance_identity.clone(), project, revision: session.revision() })
+    }
+
+    /// Borrow the exact immutable project snapshot captured for this job.
+    pub(super) fn project(&self) -> &Arc<Project> {
+        &self.project
+    }
+
     /// Check origin, revision and exact captured snapshot just before publishing.
     pub fn is_current(&self, session: &Session) -> bool {
         Arc::ptr_eq(&self.session, &session.clearance_identity)
@@ -105,6 +116,8 @@ fn is_active_net(registry: &Registry, id: Uuid) -> bool {
 }
 
 /// Resolve the one record that changes without copying or validating the pair collection.
+/// Creation refuses a UUID that is in use, nil, a net identity, or still listed by a matching
+/// group after its pair was removed.
 fn pair_edit(project: &Project, command: &str, params: &Value) -> Result<(Edit, Option<PairDraft>), CommandError> {
     let pair_id = id(params, "pair")?;
     let registry = &project.net_registry;
@@ -113,6 +126,9 @@ fn pair_edit(project: &Project, command: &str, params: &Value) -> Result<(Edit, 
     if command == CREATE_PAIR {
         if index.is_ok() || pair_id.is_nil() || contains_net(registry, pair_id) {
             return Err(CommandError::InvalidParams("Choose an unused, non-nil pair UUID distinct from net identities.".into()));
+        }
+        if crate::board::matching_groups::references_pair(&project.board.matching_groups, pair_id) {
+            return Err(CommandError::InvalidParams("A matching group still lists a removed pair with this UUID; choose a new pair UUID.".into()));
         }
         if registry.pairs.len() >= MAX_PAIRS {
             return Err(CommandError::CapExceeded("Differential pair registry is full.".into()));
@@ -402,8 +418,7 @@ impl Session {
         }
         self.validate_project_command(command, params)?;
         self.check_revision(params)?;
-        let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-        let source = PairEditSource { session: self.clearance_identity.clone(), project, revision: self.revision() };
+        let source = PairEditSource::capture(self)?;
         let command = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?.id;
         let key = Arc::downgrade(&source.project);
         let cached = self.pair_document_budget.lock().ok().and_then(|entry| {

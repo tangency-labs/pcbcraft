@@ -103,6 +103,27 @@ fn package_completion_matches_the_declared_alternate_functions() {
     }
 }
 
+/// Ranked alternate parts belong to the package: a loose owner with a different list stays, one
+/// with the same ordered list merges.
+#[test]
+fn package_completion_matches_ranked_alternate_parts() {
+    let vishay = json!({"manufacturer":"Vishay","mpn":"QUAD-1"});
+    let yageo = json!({"manufacturer":"Yageo","mpn":"QUAD-2"});
+    for (first, second, can_merge) in [
+        (json!([]), json!([vishay]), false),
+        (json!([vishay, yageo]), json!([yageo, vishay]), false),
+        (json!([vishay, yageo]), json!([vishay, yageo]), true),
+    ] {
+        let mut session = quad();
+        place_loose(&mut session, 1, None);
+        let owners: Vec<_> = session.project().unwrap().symbols().iter().map(SymbolPlacement::component_id).collect();
+        let edits = json!([{"component":owners[0],"alternates":first},{"component":owners[1],"alternates":second}]);
+        session.execute("part.set_fields", &json!({"edits":edits,"expected_revision":session.revision()})).unwrap();
+        let report = complete(&mut session, Some("project"), true).unwrap();
+        assert_eq!(report["changes"].as_array().unwrap().len(), usize::from(can_merge), "{first} and {second}");
+    }
+}
+
 /// Pin a command-loaded synthetic ten-pad footprint to all three complete logical terminal sets.
 fn place_quad_footprints(session: &mut Session, symbols: &[SymbolPlacement]) {
     let mut footprint: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/illustrative-six-pad.json")).unwrap();
@@ -668,4 +689,35 @@ fn prepared_package_completion_rejects_stale_and_cancelled_runs_without_mutating
     assert_eq!(session.undo.len(), renamed_undo + 1);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert!(Arc::ptr_eq(&after_rename, &session.snapshot().unwrap()));
+}
+
+/// A review comment on a pin that completion renumbers follows the pin to its new terminal in the
+/// same undo step, instead of losing its object.
+#[test]
+fn package_completion_moves_comments_with_their_pins() {
+    let mut session = quad();
+    place_loose(&mut session, 1, None);
+    let symbols = session.project().unwrap().symbols().to_vec();
+    place_quad_footprints(&mut session, &symbols);
+    apply(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let pin = json!({"symbol":symbols[1].id(),"terminal":"5"});
+    let added = session
+        .execute(crate::review_comments::ADD, &json!({"object":{"pin":pin},"text":"Check","author":"Ada","expected_revision":session.revision()}))
+        .unwrap();
+    let id = added["comment"].clone();
+    let listed = |session: &mut Session| {
+        let list = session.execute(crate::review_comments::LIST, &json!({})).unwrap();
+        list["comments"].as_array().unwrap().iter().find(|comment| comment["id"] == id).unwrap().clone()
+    };
+    let written = listed(&mut session);
+
+    let result = complete(&mut session, Some("project"), false).unwrap();
+    let to = result["changes"][0]["remapped_terminals"]["5"].clone();
+    assert!(to.is_string() && to != json!("5"), "{result:#}");
+    let moved = listed(&mut session);
+    assert_eq!(moved["object"], json!({"pin":{"symbol":symbols[1].id(),"terminal":to}}), "{moved:#}");
+    assert_eq!(moved["exists"], true, "{moved:#}");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(listed(&mut session), written);
 }

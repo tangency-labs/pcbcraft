@@ -23,7 +23,12 @@ pub const ADD_DRAWING: &str = "pcb.add_drawing";
 pub const SET_DRAWING: &str = "pcb.set_drawing";
 /// Remove one graphic without changing its layer or other board objects.
 pub const DELETE_DRAWING: &str = "pcb.delete_drawing";
+/// Replace the board outline with the loop and cut-outs formed by selected graphics.
+pub const SET_OUTLINE_FROM_DRAWINGS: &str = "pcb.set_outline_from_drawings";
 pub(crate) const MAX_ITEMS: usize = 512;
+
+mod outline_selection;
+mod stretch;
 pub(crate) const MAX_POINTS: usize = 256;
 pub(crate) const MAX_TOTAL_POINTS: usize = 4096;
 pub(crate) const MAX_FILLED_POINTS: usize = 2048;
@@ -203,10 +208,15 @@ impl BoardView<'_> {
             .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
             .chain(self.footprint_outline().filter(|drawing| !drawing.closed))
             .collect();
+        Self::drawing_bounds(&outline)
+    }
+
+    /// Bounds of the supplied paths, including extrema between arc endpoints.
+    pub(super) fn drawing_bounds(outline: &[Drawing]) -> Option<(Point, Point)> {
         let first = outline.iter().find_map(|drawing| drawing.points.first().copied())?;
         let mut min = first;
         let mut max = first;
-        for drawing in &outline {
+        for drawing in outline {
             for p in &drawing.points {
                 min = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
                 max = Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) };

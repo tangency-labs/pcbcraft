@@ -1,0 +1,52 @@
+{
+  "format": "pcbcraft-part/7",
+  "library": "basic-components",
+  "id": "smd-capacitor-0603",
+  "revision": 1,
+  "name": "Capacitor 0603 (1608 metric)",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft",
+    "locator": "Basic components"
+  },
+  "symbol": {
+    "library": "basic-components",
+    "id": "capacitor",
+    "revision": 3
+  },
+  "category": {
+    "definition": {
+      "library": "basic-components",
+      "id": "chip-capacitor",
+      "revision": 1
+    },
+    "primary_value": "pcbcraft:capacitance"
+  },
+  "packages": {
+    "0603": {
+      "name": "0603",
+      "footprint": {
+        "library": "basic-components",
+        "id": "capacitor-0603",
+        "revision": 4
+      },
+      "mapping": {
+        "1": [
+          "1"
+        ],
+        "2": [
+          "2"
+        ]
+      },
+      "model": {
+        "kind": "library",
+        "definition": {
+          "library": "basic-components",
+          "id": "chip-capacitor-0603",
+          "revision": 1
+        }
+      }
+    }
+  }
+}

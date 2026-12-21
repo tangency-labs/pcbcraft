@@ -14,7 +14,7 @@ use crate::timing::elapsed_ns;
 use crate::{
     Failure,
     backend::{Backend, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
-    compact::{COMPACT_LIST_BUDGET, compact_list_admitted},
+    compact::{COMPACT_LIST_BUDGET, compact_list_admitted, continuation},
     timing::PhaseDetails,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -33,15 +33,19 @@ enum Effect {
     Edits,
 }
 
-fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+fn tool_with_schema(name: &str, title: &str, desc: &str, input_schema: Value, effect: Effect) -> Value {
     let read_only = matches!(effect, Effect::ReadOnly);
     json!({
         "name": name,
         "title": title,
         "description": desc,
-        "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false},
+        "inputSchema": input_schema,
         "annotations": {"title": title, "readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": read_only, "openWorldHint": false},
     })
+}
+
+fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+    tool_with_schema(name, title, desc, json!({"type": "object", "properties": props, "required": required, "additionalProperties": false}), effect)
 }
 
 /// Every tool, as `tools/list` gives them.
@@ -50,8 +54,8 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list. Without a filter it stays within 40,000 characters: the most used commands with IDs and opening summary sentences, then less common ones with IDs and titles, then lines such as `{\"namespace\": \"pcb\", \"more\": 12, \"summary\": \"12 more pcb commands: use search\"}` that count the rest, which `filter` finds and `describe_commands` describes. With a filter, every hit carries its ID and opening summary sentence. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
-            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}}),
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list. Without a filter it stays within 40,000 characters: the most used commands with IDs and opening summary sentences, then less common ones with IDs and titles, then lines such as `{\"namespace\": \"pcb\", \"more\": 12, \"summary\": \"12 more pcb commands: use search\"}` that count the rest, which `filter` finds and `describe_commands` describes. Pass `structuredContent.next_cursor` as `cursor` without a filter to continue through opening summaries, including title-only previews. Stop when absent; on `catalog_changed`, omit both `cursor` and `if_none_match` to restart from the first page. With a filter, every hit carries its ID and opening summary sentence. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
+            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}, "cursor": {"type": "string"}}),
             &[],
             Effect::ReadOnly,
         ),
@@ -79,10 +83,18 @@ pub fn tool_definitions() -> Vec<Value> {
             &["command"],
             Effect::Edits,
         ),
+        #[cfg(not(target_arch = "wasm32"))]
+        tool_with_schema(
+            crate::design_check::METHOD,
+            "Run a cancellable PCB design check",
+            "Start pcb.check_design with optional command params, then poll or cancel with the returned job ticket. Poll reports the current stage or the finished design_check. Nothing is saved or edited.",
+            crate::design_check::input_schema(),
+            Effect::ReadOnly,
+        ),
         tool(
             "cross_probe",
             "Find the linked schematic pin or board pad",
-            "Provide either terminal or pad using the address shown by inspect_project.",
+            "Provide either terminal or pad using the address shown by inspect_project. From a paged terminal row pass its endpoint as terminal, without the sheet.",
             json!({"terminal": {"type":"object"}, "pad": {"type":"object"}}),
             &[],
             Effect::ReadOnly,
@@ -104,6 +116,18 @@ pub fn tool_definitions() -> Vec<Value> {
                 "effective_fields": {"type": "boolean", "default": false}
             }),
             &[],
+            Effect::ReadOnly,
+        ),
+        tool(
+            "inspect_project_page",
+            "Read one project inspection page",
+            "Select a collection with kind, or use summary for fixed-size hex chunks without page_size. Pass next_cursor unchanged to continue.",
+            json!({
+                "kind": {"type": "string", "enum": ["summary", "terminal", "track", "via"]},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": pcbcraft_engine::inspection_page::MAX_PAGE_SIZE},
+                "cursor": {"type": "object"}
+            }),
+            &["kind"],
             Effect::ReadOnly,
         ),
         tool(
@@ -337,7 +361,7 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
     json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
 }
 
-/// Run `execute` on the backend. A screenshot or headless 3D snapshot becomes image content.
+/// Run `execute` on the backend. A screenshot or headless board or sheet picture becomes image content.
 /// Otherwise the first text part is the command's result. A warned success appends
 /// `{"warnings": [...]}` as a second text part and returns `{"result": ..., "warnings": [...]}`
 /// as the structured result, so a client that reads only `structuredContent` still sees the
@@ -348,7 +372,7 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
         if let Some(version) = args.get("version") {
             request["version"] = version.clone();
         }
-        (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot")))
+        (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot" | "pcb.render_layout" | "schematic.render_sheet")))
     });
     let executed = on_backend(backend, recorder, |backend| backend.execute(request));
     measure(recorder, serialize_slot, || match executed {
@@ -375,6 +399,9 @@ fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorde
     measure(recorder, serialize_slot, || {
         let scope = backend.scope();
         let filtered = args["filter"].as_str().is_some_and(|filter| !filter.trim().is_empty());
+        if args.get("cursor").is_some() {
+            return continuation(&catalog, scope, &|id| backend.admits_command(id), args);
+        }
         if !filtered && args["if_none_match"].as_str() == Some(catalog.revision()) {
             return unchanged(&catalog, scope);
         }
@@ -517,11 +544,13 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut record
         "describe_command" => describe_command(backend, args["command"].as_str().unwrap_or_default(), recorder),
         "describe_commands" => describe_commands(backend, args, recorder),
         "execute" => execute(backend, args, recorder),
-        "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_editor" => {
+        "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_project_page" | "design_check_job" | "inspect_editor" => {
             let (method, params) = match name {
                 "cross_probe" => ("project.cross_probe", args.clone()),
                 "resolve_counterparts" => ("project.resolve_counterparts", args.clone()),
                 "inspect_project" => ("project.inspect", args.clone()),
+                "inspect_project_page" => ("project.inspect_page", args.clone()),
+                "design_check_job" => ("design_check_job", args.clone()),
                 _ => ("editor.inspect", json!({})),
             };
             let result = on_backend(backend, recorder, |backend| backend.call(method, params));

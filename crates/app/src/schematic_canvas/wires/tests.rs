@@ -2,6 +2,7 @@ mod attachment;
 mod detachment;
 mod healing;
 mod joining;
+mod landing;
 mod redraws;
 mod segments;
 mod snapping;
@@ -554,14 +555,14 @@ fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
     let key = |x| symbol_key(x, true);
     let build = || {
         builds.set(builds.get() + 1);
-        Some(pcbcraft_engine::Project::clone(&project))
+        Some(crate::schematic_canvas::landing::Candidate::plain(pcbcraft_engine::Project::clone(&project)))
     };
 
     let first = cache.get(&project, revision, key(1), build).unwrap();
     let again = cache.get(&project, revision, key(1), build).unwrap();
     assert_eq!(builds.get(), 1, "the same snapped inputs must reuse the candidate");
     assert_eq!(cache.hits(), 1);
-    assert!(std::ptr::eq(first.wires(), again.wires()));
+    assert!(std::ptr::eq(first.project.wires(), again.project.wires()));
 
     cache.get(&project, revision, key(2), build);
     assert_eq!(builds.get(), 2, "a new snapped position builds a new candidate");
@@ -846,6 +847,100 @@ fn saved_wire_width_scales_with_zoom_and_selection_has_no_white_outline() {
     assert_eq!(h.state().session.inspect()["project"], before);
 }
 
+/// A connected T stays visible in proportion to its wire, including a wide styled net.
+#[test]
+fn junction_dot_tracks_zoom_and_wire_appearance() {
+    let ink = egui::Color32::from_rgb(40, 180, 110);
+    let mut h = styled_harness_with(ink);
+    let at = grid(10, 0);
+    let session = &mut h.state_mut().session;
+    let wire = session.project().unwrap().wires()[0].id();
+    let target = session
+        .project()
+        .unwrap()
+        .net_class_target_for_endpoint(session.project().unwrap().sheet_target(), session.project().unwrap().wires()[0].endpoints()[0])
+        .unwrap()
+        .unwrap();
+    session
+        .apply(
+            DRAW_WIRE,
+            &json!({
+                "from":grid(10, 6), "to":{"wire":wire,"at":at}, "bends":[], "expected_revision":session.revision()
+            }),
+        )
+        .unwrap();
+    assert!(session.project().unwrap().junctions().any(|(_, point)| point == at));
+
+    for (width_cp, color, appearance) in [
+        (pcbcraft_engine::nets::MAX_WIDTH_CP, ink, json!({"color":[ink.r(),ink.g(),ink.b()],"width_cp":pcbcraft_engine::nets::MAX_WIDTH_CP})),
+        (pcbcraft_engine::nets::DEFAULT_WIDTH_CP, pcbcraft_chrome::Tokens::drawing().schematic_wire, Value::Null),
+    ] {
+        let session = &mut h.state_mut().session;
+        session
+            .apply(
+                pcbcraft_engine::nets::SET_APPEARANCE,
+                &json!({
+                    "target":target,"appearance":appearance,"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        for zoom in [0.2, 1.0, 1.6, 24.0] {
+            let camera = &mut h.state_mut().views.active.camera;
+            camera.set_zoom(zoom);
+            camera.center_on(at);
+            h.run();
+            let center = screen(&h, at);
+            let width = (f32::from(width_cp) / 100.0 * zoom).max(0.75);
+            let dot = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(dot) if dot.center == center && dot.fill == color => Some(dot),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing junction dot at zoom {zoom}, width {width}"));
+            let expected_diameter = 2.5 * width + (1.5 * width).min(2.5);
+            assert!((2.0 * dot.radius - expected_diameter).abs() < 0.001, "junction diameter at zoom {zoom}, width {width}",);
+        }
+    }
+
+    let paper = h.state().preferences.paper();
+    let ink = paper.canvas;
+    let width_cp = pcbcraft_engine::nets::MAX_WIDTH_CP;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            pcbcraft_engine::nets::SET_APPEARANCE,
+            &json!({
+                "target":target,"appearance":{"color":[ink.r(),ink.g(),ink.b()],"width_cp":width_cp},"expected_revision":session.revision()
+            }),
+        )
+        .unwrap();
+    let width = f32::from(width_cp) / 100.0 * h.state().views.active.camera.zoom();
+    let radius = super::junction_radius(width);
+    let underlay = super::surface_underlay(egui::Stroke::new(width, ink), paper).unwrap();
+    let outer_radius = radius + (underlay.width - width) / 2.0;
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let center = screen(&h, at);
+    // Place the dot just far enough outside that only its underlay overlaps the canvas.
+    let edge_center = canvas.left() - (radius + outer_radius) / 2.0;
+    h.state_mut().views.active.camera.pan_by(vec2(edge_center - center.x, 0.0));
+    h.run();
+    let center = screen(&h, at);
+    assert!(center.x + radius < canvas.left() && center.x + outer_radius > canvas.left());
+    assert!(h.output().shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Circle(dot) if dot.center == center && dot.radius == outer_radius && dot.fill == underlay.color
+    )));
+
+    h.state_mut().views.active.camera.pan_by(vec2(-outer_radius, 0.0));
+    h.run();
+    let center = screen(&h, at);
+    assert!(center.x + outer_radius < canvas.left());
+    assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(dot) if dot.center == center)));
+}
+
 /// Assert both the saved ink and its wider contrasting underlay were painted on the unselected
 /// wire, i.e. paint recognised the saved colour as matching its surface.
 fn assert_matching_wire_has_cue(h: &Harness<'_, PcbApp>, color: egui::Color32, mode: &str) {
@@ -1112,4 +1207,37 @@ fn wire_click_takes_precedence_over_a_symbol_body_box() {
     }
     assert!(h.state().views.active.schematic.selection.single_symbol().is_some());
     assert_eq!(h.state().session.inspect()["project"], before);
+}
+
+#[test]
+fn hatched_routes_keep_contrast_on_uniform_canvas_and_custom_paper() {
+    use pcbcraft_chrome::paper::Appearance;
+    let ctx = egui::Context::default();
+    pcbcraft_chrome::install(&ctx);
+    let dark = pcbcraft_chrome::Tokens::dark().canvas;
+    let custom = egui::Color32::from_rgb(38, 42, 50);
+    for (color, paper) in [(dark, None), (custom, Some(custom))] {
+        let surface = Appearance { canvas: dark, surround: egui::Color32::WHITE, paper };
+        for width in [1.5, 4.5] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::hatched_route(ui.painter(), &[egui::pos2(40., 40.), egui::pos2(220., 40.)], egui::Stroke::new(width, color), surface);
+            });
+            output.textures_delta.clear();
+            let contrast = output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Path(path) => path.stroke.width > width && matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c != color),
+                _ => false,
+            });
+            let hatches = output
+                .shapes
+                .iter()
+                .filter(|s| match &s.shape {
+                    egui::Shape::LineSegment { stroke, .. } => {
+                        stroke.color == color && (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(contrast && hatches > 1, "{color:?} width {width}: contrast={contrast}, hatches={hatches}");
+        }
+    }
 }

@@ -5,8 +5,8 @@ use std::{io::Cursor, sync::Arc};
 
 use base64::Engine as _;
 use egui::Color32;
-pub use pcbcraft_board_solid::Thickness;
 use pcbcraft_board_solid::display_board;
+pub use pcbcraft_board_solid::{Thickness, measure, section};
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::board::{fill::Fill, view::BoardView};
 use solidcore_record::Vec3;
@@ -18,6 +18,52 @@ use super::{
     scene::{self, Detail, Selection},
     thumbnail::{CHORD_NM, MAX_RASTER_WORK, Raster, bounds},
 };
+
+/// Exact top-face drill centres, sorted in board/1 order for indexed measurements. They include
+/// blind vias from the top, whose holes the board solid leaves out.
+pub fn drill_centres(board: BoardView<'_>) -> Vec<[i64; 3]> {
+    let blind =
+        board.vias().iter().filter(|via| via.span.is_some() && board.via_on_face(via, false)).map(|via| pcbcraft_board_solid::board1_xy(via.at));
+    let mut points: Vec<_> =
+        pcbcraft_board_solid::round_drills(board).into_iter().map(|hole| hole.center.0).chain(blind).map(|[x, y]| [x, y, 0]).collect();
+    points.sort_unstable();
+    points
+}
+
+/// A display body's intersection and whether any of its vertices survive the cut.
+pub struct BodyCut {
+    pub segments_nm: Vec<[[f64; 3]; 2]>,
+    pub has_kept_vertices: bool,
+}
+
+/// Cut the board first, then each available placed model in the shared board/1 frame.
+/// Use an empty library catalog: headless inspection does not open external libraries.
+pub fn section_board(
+    project: &pcbcraft_engine::Project,
+    target: pcbcraft_engine::board::view::BoardTarget,
+    plane: section::Plane,
+) -> Result<(Thickness, Vec<BodyCut>, usize), String> {
+    use pcbcraft_engine::library::sources::Catalog;
+    use pcbcraft_geometry::substrate::BoardMesh;
+    let board = project.board_view(target).ok_or("Unknown board")?;
+    let (stock, thickness) = display_board(board, super::copper::CHORD_NM).map_err(|error| error.to_string())?;
+    let mut cuts = Vec::new();
+    let mut remaining = 32_768;
+    let mut cut = |mesh: &BoardMesh| -> Result<(), String> {
+        let segments_nm = section::segments(mesh, &plane);
+        if segments_nm.len() > remaining || cuts.len() >= 8192 {
+            return Err("Section exceeds 32768 segments or 8192 bodies; choose a simpler scene or cut".into());
+        }
+        remaining -= segments_nm.len();
+        let has_kept_vertices = mesh.positions_nm.iter().any(|p| plane.keeps(p.map(|v| v as f64)));
+        cuts.push(BodyCut { segments_nm, has_kept_vertices });
+        Ok(())
+    };
+    cut(&stock)?;
+    let bodies = super::components::Bodies::build(project, Some(&Catalog::default()), &stock, thickness.nm(), None, None, |_| {});
+    bodies.visit_meshes(cut)?;
+    Ok((thickness, cuts, bodies.skipped))
+}
 
 /// Largest accepted snapshot dimension in pixels on either axis.
 pub const MAX_SIDE: u32 = 4096;
@@ -114,6 +160,15 @@ impl Image {
         Ok(Self { width: size[0], height: size[1], rgba: rgba.repeat(pixels) })
     }
 
+    /// Take row-major RGBA pixels that fill `size` exactly.
+    pub(crate) fn from_rgba(size: [u32; 2], rgba: Vec<u8>) -> Result<Self, String> {
+        check_size(size)?;
+        if rgba.len() != size[0] as usize * size[1] as usize * 4 {
+            return Err("the pixels do not match the image size".to_owned());
+        }
+        Ok(Self { width: size[0], height: size[1], rgba })
+    }
+
     /// Image width in pixels.
     pub fn width(&self) -> u32 {
         self.width
@@ -197,6 +252,8 @@ pub enum Pours {
     None,
     /// The zones' current fill is drawn on its copper layers.
     Filled,
+    /// The zones are filled, but no layer with a filled zone is shown.
+    Hidden,
     /// Pours were removed with Remove pours; zone outlines stay unfilled until Pour copper.
     Removed,
     /// The fill could not be calculated, so the image has no pours; the message says why.
@@ -209,6 +266,7 @@ impl Pours {
         match self {
             Self::None => "none",
             Self::Filled => "filled",
+            Self::Hidden => "hidden",
             Self::Removed => "removed",
             Self::Unavailable(_) => "unavailable",
         }

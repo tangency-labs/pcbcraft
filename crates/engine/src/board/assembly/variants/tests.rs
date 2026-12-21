@@ -428,6 +428,9 @@ fn a_not_fitted_part_keeps_its_overrides() {
     let placement = file(&lite, "-Placement.csv");
     assert!(!placement.contains(&r2) && placement.contains(&r1), "{placement}");
     assert_eq!(inspect(&mut f.s)[0]["overrides"][0]["fields"], json!({"value":"4k7"}));
+    let csv = f.s.project().unwrap().variant_matrix_csv().unwrap();
+    assert_eq!(csv.matches("U1,Dual amplifier,").count(), 1);
+    assert!(csv.contains("R2,10k,Fitted,Not fitted; Value=4k7\r\n"), "{csv}");
     populate(&mut f.s, LITE, json!({r2.clone(): null}));
     let lite = export(&mut f.s, json!(LITE)).unwrap();
     assert!(lines(&file(&lite, "-BOM.csv")).contains(&format!("R2,4k7,{R0402},,,,,,{r2},1").as_str()));
@@ -614,6 +617,10 @@ mod substitution {
     const FOOTPRINT: &str = include_str!("../../../../../../examples/native-parts/footprints/resistor-0603.json");
     const MPN: &str = include_str!("../../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json");
 
+    /// The native library the substitution tests resolve: the demo resistor with its
+    /// manufacturer record, and copies of it that each differ in one respect, such as the maker,
+    /// the rating, a category with a Mass field, the description, fixed parameters, the pad map,
+    /// the terminals, the footprint or alternate pin functions.
     fn documents() -> sources::Documents {
         let mut documents: sources::Documents = [
             ("library.json", include_str!("../../../../../../examples/native-parts/library.json")),
@@ -650,6 +657,19 @@ mod substitution {
             part
         };
         put("parts/resistor-alt.json", part("resistor-alt"));
+        // A resistor in a category with a Mass field, and an orderable of it that supplies 5 mg.
+        let mut weighed = json(include_str!("../../../../../../examples/native-parts/categories/resistor.json"));
+        weighed["id"] = json!("resistor-weighed");
+        weighed["fields"]["parts-demo:mass"] = json!({"name":"Mass","value_type":{"type":"text"}});
+        put("categories/resistor-weighed.json", weighed);
+        let mut heavy = part("resistor-weighed");
+        heavy["category"]["definition"]["id"] = json!("resistor-weighed");
+        put("parts/resistor-weighed.json", heavy);
+        let mut record = json(MPN);
+        record["id"] = json!("test-resistor-weighed");
+        record["part"]["id"] = json!("resistor-weighed");
+        record["specifications"]["parts-demo:mass"] = json!({"type":"text","value":"5 mg"});
+        put("manufacturer-parts/test-resistor-weighed.json", record);
         // The same resistor with a library description.
         let mut described = part("resistor-described");
         described["format"] = json!("pcbcraft-part/6");
@@ -807,6 +827,12 @@ mod substitution {
         let alternative = request(&s, "resistor", Some("test-resistor-alt"));
         substitute(&mut s, &component, alternative).unwrap();
         assert_eq!(s.undo.len(), steps + 1);
+        let project = s.project().unwrap();
+        let matrix = project.variant_matrix();
+        let cell = &matrix.rows.iter().find(|(key, _)| key == &component).unwrap().1[3];
+        assert!(cell.contains("Other Maker OTHER-R100M-0603") && cell.contains("; mapping-compatible; electrical suitability not verified"));
+        let part = project.components().find(|part| part.id() == component).unwrap();
+        assert_eq!(project.assembly_variants()[0].preview_mark(part), Some("Substitute"));
         let row = &rows(&mut s)[0];
         assert_eq!(row["Manufacturer"], "Other Maker", "{row:?}");
         assert_eq!(row["MPN"], "OTHER-R100M-0603", "{row:?}");
@@ -1179,6 +1205,60 @@ mod substitution {
         assert_eq!((row["Supplier SKU"].as_str(), row["Technology"].as_str()), ("SKU-LITE", "thick-film"), "{row:?}");
     }
 
+    /// Base alternates are approved for the Base part only: a variant row without a choice for
+    /// the part keeps them, a substituted row lists none, and Base still lists them.
+    #[test]
+    fn a_substituted_row_lists_no_base_alternates() {
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let alternate = json!({"manufacturer":"Vishay","mpn":"CRCW060310R0FKEA"});
+        apply(&mut s, "part.set_fields", json!({"edits":[{"component":component,"alternates":[alternate]}]}));
+        assert_eq!(rows(&mut s)[0]["Alternate 1 MPN"], "CRCW060310R0FKEA");
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        let row = &rows(&mut s)[0];
+        assert_eq!(row["MPN"], "OTHER-R100M-0603", "{row:?}");
+        assert!(!row.contains_key("Alternate 1 MPN"), "{row:?}");
+        let base = s.execute(crate::BOM, &json!({})).unwrap();
+        assert!(base["rows"].to_string().contains("CRCW060310R0FKEA"), "{base}");
+    }
+
+    /// The mass typed on the Base part is not the substitute's. The variant gives its own.
+    #[test]
+    fn a_substitute_needs_its_own_mass() {
+        const MASS: &str = "00000000-0000-4000-8000-00000000a551";
+        let (mut s, component) = fixture();
+        let symbol = s.project().unwrap().symbols()[0].id();
+        metadata(&mut s, &symbol, json!({MASS:{"name":"Mass","value":"2 mg"}}), &[]);
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        let mut part = |variant: Value| s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":variant})).unwrap()["mass"]["parts"][0].clone();
+        assert_eq!(part(Value::Null)["mass_mg"]["value"], 2.);
+        assert_eq!(part(json!(LITE))["mass_mg"]["unavailable"], "The variant substitutes this part. Override its Mass field.");
+        set_overrides(&mut s, LITE, json!({component:{MASS:"3 mg"}}));
+        let reply = s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":LITE})).unwrap();
+        assert_eq!(reply["mass"]["parts"][0]["mass_mg"]["value"], 3.);
+    }
+
+    /// A Mass the substitute's library alone supplies cannot be overridden, because a variant
+    /// overrides only fields Base has: the reason says to add one to Base, and once Base has it
+    /// the override counts.
+    #[test]
+    fn a_library_mass_on_a_substitute_asks_for_a_base_field() {
+        const MASS: &str = "00000000-0000-4000-8000-00000000a552";
+        let (mut s, component) = fixture();
+        let weighed = request(&s, "resistor-weighed", Some("test-resistor-weighed"));
+        substitute(&mut s, &component, weighed).unwrap();
+        let part = |s: &mut Session| s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":LITE})).unwrap()["mass"]["parts"][0].clone();
+        assert_eq!(
+            part(&mut s)["mass_mg"]["unavailable"],
+            "The variant substitutes this part. Add a Mass field to the Base part, then override it in the variant."
+        );
+        set_base_fields(&mut s, &component, json!({MASS: {"name":"Mass","value":"2 mg"}}));
+        assert_eq!(part(&mut s)["mass_mg"]["unavailable"], "The variant substitutes this part. Override its Mass field.");
+        set_overrides(&mut s, LITE, json!({component:{MASS:"5 mg"}}));
+        assert_eq!(part(&mut s)["mass_mg"]["value"], 5.);
+    }
+
     /// A substituted row orders the substitute: its manufacturer and MPN replace Base's, even
     /// when Base's MPN text was edited, and a substitute without a manufacturer record lists
     /// none. Base keeps its edited MPN; explicit overrides still win.
@@ -1212,9 +1292,13 @@ mod substitution {
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {sku: "SKU-LITE"}}}));
         assert_eq!(inspect(&mut s)[0]["overrides"][0]["missing_fields"], json!([]));
         assert_eq!(rows(&mut s)[0]["Supplier SKU"], "SKU-LITE");
+        let csv = s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap();
+        let text = csv["file"]["contents"].as_str().unwrap();
+        assert!(text.contains("Supplier SKU=SKU-LITE") && !text.contains(sku), "{text}");
         set_base_fields(&mut s, &component, json!({sku: null}));
         let listed = inspect(&mut s)[0]["overrides"][0].clone();
         assert_eq!(listed["missing_fields"], json!([sku]), "{listed}");
+        assert!(s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).is_err());
         assert_eq!(listed["fields"][sku], "SKU-LITE", "{listed}");
         let refusals = [
             s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err(),
@@ -1579,15 +1663,130 @@ mod substitution {
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     }
 
-    /// A saved variant substitute whose unselected package footprint carries a packaged asset
-    /// reference opens when its payload is present, and is refused on open when the payload is
-    /// missing or its path does not match its SHA-256 digest.
+    /// Exercise both stored formats with each key omitted, null, empty or populated.
     #[test]
-    fn a_saved_substitute_footprint_with_a_missing_or_mismatched_packaged_asset_is_refused() {
-        use crate::board::footprint_assets::{Asset, MediaType, Storage};
+    fn stored_variant_arrays_require_exact_presence() {
+        let (mut s, component) = fixture();
+        let other = request(&s, "resistor-alt", None);
+        substitute(&mut s, &component, other).unwrap();
+        set_overrides(&mut s, LITE, json!({component: {"value":"1k"}}));
+        let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+        let (_, bytes) = docs.iter().find(|(path, _)| path.starts_with("variants/")).unwrap();
+        let original: Value = serde_json::from_slice(bytes).unwrap();
+        for version in [1, 2] {
+            for overrides in 0..4 {
+                for substitutions in 0..4 {
+                    let mut doc = original.clone();
+                    doc["format"] = json!(format!("pcbcraft-variant/{version}"));
+                    for (key, state) in [("overrides", overrides), ("substitutions", substitutions)] {
+                        match state {
+                            0 => {
+                                doc.as_object_mut().unwrap().remove(key);
+                            }
+                            1 => doc[key] = Value::Null,
+                            2 => doc[key] = json!([]),
+                            _ => assert_eq!(doc[key].as_array().unwrap().len(), 1),
+                        }
+                    }
+                    let expected = match version {
+                        1 => overrides == 0 && substitutions == 0,
+                        _ => overrides >= 2 && substitutions >= 2 && (overrides == 3 || substitutions == 3),
+                    };
+                    let result = super::super::Variant::decode(&serde_json::to_vec(&doc).unwrap());
+                    assert_eq!(result.is_ok(), expected, "{doc}: {:?}", result.err());
+                }
+            }
+        }
+    }
+
+    /// Offer two compatible packages. Only the unselected package needs packaged artwork.
+    fn artwork_candidate(path: &str, digest: &str, payloads: crate::persistence::assets::Payloads) -> (Session, String, Value) {
+        let assets = json!([
+            {"id":"drawing","sha256":digest,"media_type":"image/png","storage":"packaged","path":path},
+            {"id":"body","sha256":"0".repeat(64),"media_type":"model/step","storage":"library_relative","path":"models/not-installed.step"}
+        ]);
+        two_package_candidate(Some(assets), payloads)
+    }
+
+    /// Preview and insertion must reuse an equivalent substitute-only pin without exporting
+    /// its local model path or accepting a different portable definition at that revision.
+    #[test]
+    fn block_reuses_an_unselected_substitute_footprint() {
+        use crate::{
+            board::assignment::Assignment,
+            clipboard::blocks::{CAPTURE, INSERT},
+        };
+        use std::{collections::BTreeMap, sync::Arc};
+
+        const UNSELECTED: &str = "library/footprints/parts-demo/resistor-0603-altpkg.r1.json";
+        let (mut s, component, sub) = two_package_candidate(None, Default::default());
+        substitute(&mut s, &component, sub).unwrap();
+        let mut saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let mut local = crate::board::definition::read_saved(&saved[UNSELECTED]).unwrap();
+        let definition = Arc::make_mut(&mut local);
+        definition.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
+        definition.imported_body_models.push(serde_json::from_value(json!({"source_path":"/private/local.step"})).unwrap());
+        saved.insert(UNSELECTED.into(), crate::board::definition::write_saved(&local).unwrap());
+        let mut target = Session::default();
+        target.open_snapshot(decode_documents(&saved).unwrap());
+        let before = target.snapshot().unwrap();
+        assert!(!before.schematic_packages.definitions.contains_key(&local.key()));
+        assert!(!before.board.definitions.contains_key(&local.key()));
+
+        let capture = |footprint: Arc<crate::board::definition::FootprintDefinition>| {
+            let mut source = Session::default();
+            source.apply("project.new", &json!({"create_board":false})).unwrap();
+            apply(&mut source, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+            let symbol = &source.project().unwrap().symbols()[0];
+            let id = symbol.id();
+            let assignment = Assignment {
+                component: symbol.component,
+                library: footprint.library.clone(),
+                definition: footprint.id.clone(),
+                definition_revision: footprint.revision,
+                mapping: BTreeMap::from([("1".into(), vec!["1".into()].into()), ("2".into(), vec!["2".into()].into())]),
+                unconnected_pads: Vec::new(),
+            };
+            source.assign_native_footprint(assignment, footprint).unwrap();
+            let params = json!({"name":"Portable","items":{"symbols":[id],"wires":[]},"expected_revision":source.revision()});
+            let block = source.execute(CAPTURE, &params).unwrap();
+            let text = block["block"].as_str().unwrap();
+            assert!(!text.contains("source_path") && !text.contains("/private/"));
+            text.to_owned()
+        };
+        let mut different = local.clone();
+        Arc::make_mut(&mut different).name = "Different footprint".into();
+        let conflict = capture(different);
+        let text = capture(local.clone());
+        for dry_run in [true, false] {
+            let mut args = json!({"text":conflict,"x_nm":25400000,"y_nm":0,"expected_revision":target.revision(),"dry_run":dry_run});
+            let error = target.execute(INSERT, &args).unwrap_err();
+            assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains("footprint conflicts")), "{error:?}");
+            assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            args["text"] = json!(text);
+            let result = target.execute(INSERT, &args).unwrap();
+            if dry_run {
+                assert!(result["block_preview"].is_object());
+                assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            }
+        }
+        let after = encode_documents(target.snapshot().unwrap()).unwrap();
+        assert_eq!(after[UNSELECTED], saved[UNSELECTED]);
+        let reopened = decode_documents(&after).unwrap();
+        assert!(reopened.package_assignments().values().any(|assignment| assignment.key() == local.key()));
+        assert_eq!(reopened.assignment_definition(&local.key()), Some(&local));
+        assert_eq!(reopened.assembly_variants(), before.assembly_variants());
+    }
+
+    /// Build a substitute whose unselected package owns the supplied artwork references.
+    fn two_package_candidate(assets: Option<Value>, payloads: crate::persistence::assets::Payloads) -> (Session, String, Value) {
         let mut docs = documents();
         let mut extra_fp: Value = serde_json::from_str(FOOTPRINT).unwrap();
         extra_fp["id"] = json!("resistor-0603-altpkg");
+        if let Some(assets) = assets {
+            extra_fp["format"] = json!(crate::board::definition::USER_ARTWORK_FORMAT);
+            extra_fp["assets"] = assets;
+        }
         docs.insert("footprints/resistor-0603-altpkg.json".into(), extra_fp.to_string());
         let mut two_pkg: Value = serde_json::from_str(PARTS).unwrap();
         two_pkg["id"] = json!("resistor-alt-two-pkg");
@@ -1599,6 +1798,9 @@ mod substitution {
 
         let mut s = Session::default();
         s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let mut seed = encode_documents(s.snapshot().unwrap()).unwrap();
+        seed.extend(payloads.into_iter().map(|(path, bytes)| (path, bytes.to_vec())));
+        s.open_snapshot(decode_documents(&seed).unwrap());
         let loaded = s.execute(sources::LOAD, &json!({"source":"native-parts","documents":docs})).unwrap();
         let loaded = loaded.as_array().unwrap().iter().find(|source| source["source"] == "native-parts").unwrap();
         assert_eq!(loaded["problems"], json!([]), "{loaded}");
@@ -1611,26 +1813,43 @@ mod substitution {
         create(&mut s, LITE, "Lite");
         let mut sub = request(&s, "resistor-alt-two-pkg", None);
         sub["package"] = json!("0603");
+        (s, component, sub)
+    }
+
+    /// Preview and apply must reject the same missing or mismatched packaged artwork as open,
+    /// without publishing any edit. Both payloads exist in the mismatch case.
+    #[test]
+    fn substitute_artwork_is_checked_before_publication_and_on_open() {
+        use crate::persistence::assets::{Payloads, store};
+        let mut payloads = Payloads::new();
+        let (asset_path, digest) = store(&mut payloads, b"substitute-footprint-png".to_vec()).unwrap();
+        let (wrong_path, _) = store(&mut payloads, b"different-footprint-png".to_vec()).unwrap();
+        assert_ne!(asset_path, wrong_path);
+        for (path, available) in [(&asset_path, Payloads::new()), (&wrong_path, payloads.clone())] {
+            let (mut s, component, sub) = artwork_candidate(path, &digest, available);
+            let before = encode_documents(s.snapshot().unwrap()).unwrap();
+            let history = (s.revision(), s.undo.len(), s.redo.len());
+            let dry = json!({"variant":LITE,"component":component,"substitute":sub,"dry_run":true,"expected_revision":s.revision()});
+            let message = s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string();
+            assert!(message.contains(path) && message.contains("missing or mismatched packaged footprint asset"), "{message}");
+            assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+            assert_eq!(substitute(&mut s, &component, sub).unwrap_err().to_string(), message);
+            assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        }
+        let (mut s, component, sub) = artwork_candidate(&asset_path, &digest, payloads);
+        let dry = json!({"variant":LITE,"component":component,"substitute":sub,"dry_run":true,"expected_revision":s.revision()});
+        assert_eq!(s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap()["dry_run"], true);
         substitute(&mut s, &component, sub).unwrap();
-
-        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-        let unselected = "library/footprints/parts-demo/resistor-0603-altpkg.r1.json";
-        assert!(saved.contains_key(unselected), "{:?}", saved.keys().collect::<Vec<_>>());
-        let mut payloads = crate::persistence::assets::Payloads::new();
-        let (asset_path, digest) = crate::persistence::assets::store(&mut payloads, b"substitute-footprint-png".to_vec()).unwrap();
-
-        let with_packaged = |path: String| {
-            let mut footprint = crate::board::definition::read_saved(&saved[unselected]).unwrap();
-            let mutable = std::sync::Arc::make_mut(&mut footprint);
-            mutable.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
-            mutable.assets.push(Asset { id: "drawing".into(), sha256: digest.clone(), media_type: MediaType::Png, storage: Storage::Packaged, path });
-            crate::board::definition::write_saved(&footprint).unwrap()
-        };
-
-        let mut valid = saved.clone();
-        valid.insert(unselected.into(), with_packaged(asset_path.clone()));
-        valid.insert(asset_path.clone(), b"substitute-footprint-png".to_vec());
-        assert!(decode_documents(&valid).is_ok(), "valid packaged asset on a substitute footprint opens");
+        let valid = encode_documents(s.snapshot().unwrap()).unwrap();
+        let packed = encode_packed(s.snapshot().unwrap()).unwrap();
+        for project in [decode_documents(&valid).unwrap(), decode_packed(&packed).unwrap().project] {
+            let mut offline = Session::default();
+            offline.open_snapshot(project);
+            assert_eq!(inspect(&mut offline), inspect(&mut s));
+            assert_eq!(encode_documents(offline.snapshot().unwrap()).unwrap(), valid);
+        }
 
         let mut missing = valid.clone();
         missing.remove(&asset_path);
@@ -1638,9 +1857,54 @@ mod substitution {
         assert!(error.contains(&asset_path) && error.contains("missing or mismatched packaged footprint asset"), "{error}");
 
         let mut mismatched = valid;
-        let wrong_path = format!("assets/{}", "0".repeat(64));
-        mismatched.insert(unselected.into(), with_packaged(wrong_path.clone()));
+        let unselected = "library/footprints/parts-demo/resistor-0603-altpkg.r1.json";
+        let mut footprint: Value = serde_json::from_slice(&mismatched[unselected]).unwrap();
+        assert_eq!(footprint["assets"][0]["sha256"], digest);
+        assert!(mismatched.contains_key(&asset_path) && mismatched.contains_key(&wrong_path));
+        footprint["assets"][0]["path"] = json!(wrong_path);
+        mismatched.insert(unselected.into(), serde_json::to_vec(&footprint).unwrap());
         let error = decode_documents(&mismatched).unwrap_err();
         assert!(error.contains(&wrong_path) && error.contains("missing or mismatched packaged footprint asset"), "{error}");
     }
+}
+
+#[test]
+fn colliding_variant_exports_use_distinct_consistent_names() {
+    let mut s = valued().s;
+    create(&mut s, LITE, "Rev A");
+    create(&mut s, FULL, "Rev.A");
+    let mut seen = std::collections::BTreeSet::new();
+    for id in [LITE, FULL] {
+        let files = names(&export(&mut s, json!(id)).unwrap());
+        let stem = files[0].strip_suffix("-BOM.csv").unwrap();
+        assert!(seen.insert(stem.to_ascii_lowercase()), "duplicate export stem {stem}");
+        let project = s.project().unwrap();
+        let variant = project.assembly_variants().iter().find(|v| v.id == id).unwrap();
+        assert_eq!(super::super::archive_name(project, Some(variant)), format!("{stem}-assembly.zip"));
+        let archive = s.export_assembly_archive(&json!({"variant":id})).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes())).unwrap();
+        for name in &files {
+            assert!(zip.by_name(name).is_ok(), "{name}");
+        }
+        assert_eq!(files[1], format!("{stem}-BOM_Grouped.csv"));
+        assert_eq!(files[2], format!("{stem}-Placement.csv"));
+        let params = json!({"variant":id,"format":"csv"});
+        assert_eq!(s.execute(crate::EXPORT_BOM, &params).unwrap()["file"]["name"], files[0]);
+        assert_eq!(s.execute(crate::COMPARE_BOM, &params).unwrap()["file"]["name"], format!("{stem}-BOM_Changes.csv"));
+    }
+}
+
+#[test]
+fn fallback_names_and_shared_short_ids_remain_distinct() {
+    let mut s = valued().s;
+    let other = Uuid::from_u128(LITE.as_u128() + (1 << 96));
+    create(&mut s, LITE, "日本語");
+    create(&mut s, other, "BOARD");
+    create(&mut s, FULL, "Lite build");
+    let first = names(&export(&mut s, json!(LITE)).unwrap());
+    let second = names(&export(&mut s, json!(other)).unwrap());
+    assert_ne!(first[0].to_ascii_lowercase(), second[0].to_ascii_lowercase());
+    assert!(names(&export(&mut s, json!(FULL)).unwrap())[0].ends_with("-Lite_build-BOM.csv"));
+    apply(&mut s, DELETE_VARIANT, json!({"variant":other}));
+    assert!(names(&export(&mut s, json!(LITE)).unwrap())[0].ends_with("-board-BOM.csv"));
 }

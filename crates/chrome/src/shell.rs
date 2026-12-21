@@ -265,6 +265,12 @@ pub fn dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add:
     modal_width(ctx, id, title, width, &mut (), |ui, _| add(ui), None::<fn(&mut Ui, &mut ())>)
 }
 
+/// Where the open dialog `id` was drawn in the latest pass, so its owner can keep what the dialog
+/// is about in view beside it. A closed dialog keeps the rectangle it had.
+pub fn dialog_rect(ctx: &egui::Context, id: &str) -> Option<egui::Rect> {
+    crate::movable_modal::card_rect(ctx, egui::Id::unique(id))
+}
+
 /// Show a responsive form with a fixed action footer and a scrolling body. A backdrop click
 /// leaves the draft open, so it can only be dismissed with an explicit action or Escape.
 pub fn form_dialog_width<T>(
@@ -331,7 +337,16 @@ fn modal_width<T>(
                     });
                 });
                 if let Some(footer) = footer {
-                    let height = ui.scope(|ui| footer(ui, state)).response.rect.height();
+                    // The modal keeps its last size, so a row that fills the remaining height would
+                    // take up what a shorter body gave back, and the body would shrink again.
+                    let height = ui
+                        .scope(|ui| {
+                            ui.set_max_height(t.control_height);
+                            footer(ui, state);
+                        })
+                        .response
+                        .rect
+                        .height();
                     if (height + t.space_8 - reserved).abs() >= 1.0 {
                         ui.data_mut(|data| data.insert_temp(footer_id, height));
                         ui.ctx().request_repaint();
@@ -484,6 +499,40 @@ pub fn status_message(ui: &mut Ui, error: Option<&str>, notice: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    use egui::{Align, Layout, Rect, vec2};
+
+    /// A form whose body gets shorter keeps its body: the footer's right-aligned action row does
+    /// not grow into the freed height, and the rows stay visible above the actions.
+    #[test]
+    fn a_form_body_that_shrinks_stays_visible() {
+        crate::install_text();
+        let ctx = egui::Context::default();
+        let frame = |rows: &mut usize| {
+            let (mut last, mut done) = (Rect::NOTHING, Rect::NOTHING);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                let body = |ui: &mut egui::Ui, rows: &mut usize| {
+                    for row in 0..*rows {
+                        last = ui.label(format!("Row {row}")).rect.intersect(ui.clip_rect());
+                    }
+                };
+                super::form_dialog_width(ui.ctx(), "shrinking_form", "Form", 400.0, rows, body, |ui, _| {
+                    ui.label("A note above the actions.");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| done = ui.button("Done").rect);
+                });
+            });
+            output.textures_delta.clear();
+            (last, done)
+        };
+        for mut rows in [40, 6, 3] {
+            let (last, done) = (0..8).map(|_| frame(&mut rows)).last().expect("eight frames");
+            if rows < 40 {
+                assert!(last.height() > 8.0 && last.bottom() <= done.top(), "{rows} rows: {last:?} above {done:?}");
+                assert!(done.top() - last.bottom() < 80.0, "{rows} rows: no gap between {last:?} and {done:?}");
+            }
+        }
+    }
+
     /// The actual app-bar loader must retain both board colors at title-bar and icon sizes.
     #[test]
     fn approved_brand_svg_decodes_at_display_sizes() {

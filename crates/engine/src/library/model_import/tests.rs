@@ -106,6 +106,17 @@ fn unreadable_files_and_refused_solids_are_refused() {
     assert!(error.contains("unreadable") && error.contains("#900"), "{error}");
 }
 
+/// A pin cut at an angle, whose elliptic edge has no closed-form curve on its side, is imported: the
+/// 3D views can show it, though the exact reader refuses it.
+#[test]
+fn a_file_the_3d_views_can_show_is_imported() {
+    let pin: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step-fitted/slanted_pin.step");
+    assert_eq!(pcbcraft_geometry::read_step(pin).unwrap().refused.len(), 1);
+    let meta = Metadata::parse(&metadata(json!({}))).unwrap();
+    let prepared = prepare(pin, &meta, &destination(&Documents::new()), &manifest(), 0, None, false).unwrap();
+    assert_eq!(prepared.record().geometry.size_bytes, pin.len() as u64);
+}
+
 /// Metadata is required and checked: redistribution and source have no default, text and IDs
 /// follow the record rules, and frame values stay within their bounds.
 #[test]
@@ -164,6 +175,7 @@ fn a_derived_id_that_already_exists_is_refused() {
 fn the_prepare_command_returns_the_record_and_asset_without_the_bytes() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let mut session = crate::Session::default();
+    let before = session.libraries().inspect();
     let encoded = STANDARD.encode(BOX);
     let params = json!({"documents":{"library.json":manifest()},"metadata":metadata(json!({})),"step_base64":encoded});
     let result = session.execute(PREPARE_MODEL_IMPORT, &params).unwrap();
@@ -174,7 +186,7 @@ fn the_prepare_command_returns_the_record_and_asset_without_the_bytes() {
     let record = ModelRecord::read(result["documents"]["models/box-body-r1.json"].as_str().unwrap()).unwrap();
     assert_eq!(record.geometry.sha256, sha);
     assert!(!result.to_string().contains(&encoded[..64]));
-    assert!(session.libraries().search("", Some(Kind::Model)).is_empty());
+    assert_eq!(session.libraries().inspect(), before);
     assert!(crate::headless_only(PREPARE_MODEL_IMPORT));
 
     let mut invalid = params.clone();

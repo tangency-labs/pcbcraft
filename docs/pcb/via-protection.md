@@ -47,8 +47,8 @@ The board default has no editor control yet; set it with the command below.
 returns them to the board default; for the board, it removes the default. A
 request that changes nothing leaves the revision and history unchanged. Unknown
 values, duplicate or unknown vias, both or neither target, and a stale revision
-are refused without a change. Like other board edits, it is refused on boards
-with stored circular tracks or teardrops. The Properties control and live and
+are refused without a change. It is also refused on boards with stored
+teardrops. The Properties control and live and
 headless MCP use the same command.
 
 `project.boards[].vias[]` reports `protection`, the via's own value or `null`,

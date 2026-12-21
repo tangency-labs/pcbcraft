@@ -3,12 +3,12 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
+use egui::{Key, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, net_label as chrome, shell};
 use pcbcraft_engine::{
     Project, SheetTarget,
     net_labels::{self as engine, Label, Style},
-    schematic::Point,
+    schematic::{Point, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -215,27 +215,42 @@ pub(super) fn paint(
     selected: &pcbcraft_engine::selection::Selection,
     net: Option<&std::collections::BTreeSet<pcbcraft_engine::schematic::WireEndpoint>>,
     editing: Option<&crate::inline_text::Target>,
+    hatch_unconfirmed_previews: bool,
+    preview_selection: bool,
 ) {
     let attached = attached(project);
     let moving = match tool {
         Some(Tool::NetLabel { label, .. }) => Some(label),
         _ => None,
     };
+    let step = camera.unit_step();
+    let references = crate::page_references::Shown::of(project, step);
+    let refer = |label: &Label, at: Pos2, rotation: u16| {
+        if let Some(references) = references.as_ref().filter(|_| label.style.global()) {
+            let end = chrome::tag_end(painter, at, &project.resolved_net_name(&label.name), rotation, step);
+            // Text stays upright, so it runs back towards the tag on the far sides.
+            let align = if matches!(rotation, 180 | 270) { TextAlign::End } else { TextAlign::Start };
+            let end = end + (end - at).normalized() * (step / 2.);
+            references.paint(painter, WireEndpoint::NetLabel(label.id), end, align, rotation % 180 == 90, Tokens::drawing().text);
+        }
+    };
     for label in project.net_labels().iter().filter(|label| moving.is_none_or(|m| m.id != label.id)) {
+        refer(label, camera.screen(label.at, rect), label.rotation);
         let mut appearance = visual_text(label, camera.unit_step());
         if matches!(editing,Some(crate::inline_text::Target::NetName(id)) if *id==label.id) {
             let hidden = label.text.clone().unwrap_or_default();
             let hidden_label = Label { text: Some(pcbcraft_engine::schematic::fields::Layout { visible: false, ..hidden }), ..label.clone() };
             appearance = visual_text(&hidden_label, camera.unit_step());
         }
-        chrome::paint_with_text(
+        let is_selected = selected.net_labels.contains(&label.object_id());
+        chrome::paint_with_text_state(
             painter,
             camera.screen(label.at, rect),
             &project.resolved_net_name(&label.name),
             visual(label),
             label.rotation,
             camera.unit_step(),
-            if selected.net_labels.contains(&label.object_id()) {
+            if is_selected {
                 Tokens::drawing().accent
             } else if net.is_some_and(|net| net.contains(&pcbcraft_engine::schematic::WireEndpoint::NetLabel(label.id))) {
                 Tokens::drawing().schematic_highlight
@@ -244,12 +259,14 @@ pub(super) fn paint(
             },
             attached.contains(&label.id),
             appearance.as_ref(),
+            pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews && preview_selection && is_selected),
         );
     }
     if let Some(label) = moving
         && let Some(Placement { at, rotation }) = placement
     {
-        chrome::paint_with_text(
+        refer(label, camera.screen(at, rect), rotation);
+        chrome::paint_with_text_state(
             painter,
             camera.screen(at, rect),
             &project.resolved_net_name(&label.name),
@@ -259,6 +276,7 @@ pub(super) fn paint(
             Tokens::drawing().accent,
             attached.contains(&label.id),
             visual_text_at(label, camera.unit_step(), rotation).as_ref(),
+            pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews),
         );
     }
 }
@@ -410,7 +428,7 @@ pub(super) fn input(
             return Some(Some(Click::NetLabelAction(label, action)));
         }
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+    if keymap.consume_schematic_delete(ui.ctx()) {
         return Some(Some(Click::NetLabelAction(label, Action::Delete)));
     }
     if hovered && response.double_clicked() {
@@ -585,7 +603,7 @@ impl PcbApp {
         let enabled = matches!(self.dialog, Dialog::None);
         let collapsed = self.views.active.schematic.properties.collapsed;
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
-        let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
             ui,
             egui::Id::unique(("selection_properties", self.views.host)),
             "Properties",
@@ -625,6 +643,9 @@ impl PcbApp {
                 }
             },
         );
+        if close {
+            self.properties_open = false;
+        }
         if collapse {
             self.views.active.schematic.properties.collapsed = !collapsed;
         }
@@ -645,6 +666,8 @@ impl PcbApp {
         if net_rules {
             self.begin_net_rules();
         }
+        self.views.active.schematic.properties.changed_inspector =
+            (edit.read().as_ref() != Ok(&current.label)).then(|| (edit.source, self.views.active.schematic.selection.clone()));
         self.views.active.schematic.properties.net_draft = Some(edit);
         self.views.active.schematic.properties.rect = rect;
         Some(rect)

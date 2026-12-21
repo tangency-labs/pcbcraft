@@ -70,7 +70,7 @@ impl Edit {
                 json!({"board":board,"expected_revision":expected_revision,"footprint":footprint,
                     "x_nm":pose.position.x_nm,"y_nm":pose.position.y_nm,"rotation":pose.rotation,"side":if pose.bottom {"back"} else {"front"}}),
             )),
-            Fields::Pad { original, pad, .. } if original != pad => Some((
+            Fields::Pad { original, default, pad, .. } if !default.castellated && !pad.castellated && original != pad => Some((
                 pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES,
                 json!({"board":board,"expected_revision":expected_revision,"footprint":footprint,"pad":pad.number,"properties":pad}),
             )),
@@ -115,11 +115,25 @@ impl PcbApp {
         let Some(board) = project.board_view(edit.board) else { return };
         let Some(footprint) = board.footprint(&edit.footprint) else { return };
         let current = view.accepts(edit.source, &self.session);
-        let can_edit = current && !footprint.locked && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
+        let castellated = matches!(&edit.fields, Fields::Pad { default, pad, .. } if default.castellated || pad.castellated);
+        let can_edit =
+            current && !footprint.locked && !castellated && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
         let unit = self.preferences.units;
         let handle = edit.handle();
         let mut apply = false;
         let mut cancel = false;
+        let mut edit_library = false;
+        let mut edit_model = false;
+        let placed = crate::library_editors::placed::Placed::Footprint(edit.footprint.clone());
+        let library_refusal = if !current {
+            Some("The board changed. Reopen Properties first.".to_owned())
+        } else if edit.edit().is_some() {
+            Some("Apply or cancel the pending change first.".to_owned())
+        } else if matches!(edit.fields, Fields::Footprint { .. }) {
+            self.library_access().footprint(board, &edit.footprint).err()
+        } else {
+            None
+        };
         let closing = shell::form_dialog_width(
             ctx,
             "board_object_properties",
@@ -134,12 +148,25 @@ impl PcbApp {
                         if roomy {
                             ui.columns(2, |columns| {
                                 columns[0].add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
-                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board.setup(), *pose);
+                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board, *pose);
                             });
                         } else {
                             ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
-                            footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
+                            footprint_preview(ui, footprint.clone(), edit.source, board, *pose);
                         }
+                        if !crate::IN_BROWSER {
+                            edit_model = pcbcraft_chrome::controls::named_button(
+                                ui,
+                                current && edit.edit().is_none(),
+                                "Edit package 3D model…",
+                                format!("{handle}:package_model"),
+                            )
+                            .on_hover_text("Open the generic part in Parts Library. Read-only parts open as copies.")
+                            .on_disabled_hover_text("Apply or cancel pending changes first.")
+                            .clicked();
+                        }
+                        let kind = pcbcraft_engine::authoring::Kind::Footprint;
+                        edit_library = crate::library_editors::placed::properties_button(ui, kind, &handle, library_refusal.as_deref());
                     }
                     Fields::Pad { original, default, pad, overridden } => {
                         ui.label(format!("Pad {} · {}", pad.number, if *overridden { "Board override" } else { "Footprint default" }));
@@ -176,6 +203,8 @@ impl PcbApp {
                     ui.label(shell::error(error));
                 } else if footprint.locked {
                     ui.label(shell::dim("Footprint is locked."));
+                } else if castellated {
+                    ui.label(shell::dim(pad_properties::CASTELLATED_OVERRIDE_NOTICE));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let apply_button = ui.add_enabled(can_edit && edit.edit().is_some(), controls::action("Apply", true));
@@ -189,6 +218,17 @@ impl PcbApp {
         );
         if closing || cancel {
             return;
+        }
+        if edit_library || edit_model {
+            // A field left by this very click commits after the button was drawn as enabled.
+            edit.error = match edit.edit() {
+                Some(_) => Some("Apply or cancel the pending change first.".into()),
+                None if edit_model => self.edit_placed_package(ctx, &footprint.component).err(),
+                None => self.request_placed_library_item(ctx, edit.source.view(), placed).err(),
+            };
+            if edit.error.is_none() {
+                return;
+            }
         }
         if apply && let Some((command, params)) = edit.edit() {
             self.run(command, &params);
@@ -333,10 +373,10 @@ fn footprint_preview(
     ui: &mut Ui,
     mut footprint: FootprintView<'_>,
     source: ViewInput,
-    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    board: pcbcraft_engine::board::view::BoardView<'_>,
     pose: Pose,
 ) {
-    crate::board_canvas::preview_footprint(&mut footprint, source, setup, pose.position, pose.rotation, pose.bottom);
+    crate::board_canvas::preview_footprint(&mut footprint, source, board, pose.position, pose.rotation, pose.bottom);
     let points = footprint
         .pads
         .iter()

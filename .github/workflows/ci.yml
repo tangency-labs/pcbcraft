@@ -1,4 +1,4 @@
-# Drafts skip builds; ordinary PR pushes run repository checks and a quick compile.
+# Drafts skip builds; ordinary PR pushes run repository checks and workspace Clippy.
 # approved-for-ci runs affected native checks; broad checks qualify main and release builds.
 # Release qualification uses Blacksmith, except the Windows desktop presentation smoke test.
 name: CI
@@ -83,6 +83,7 @@ jobs:
       - run: python -B scripts/check-footprint-schemas.py
       - run: python -B -m unittest discover -s scripts -p 'test_*.py'
       - run: node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
+      - run: node --test scripts/test-part-field-name-contract.cjs
       - run: node scripts/test-native-library-picker.cjs
 
   quick-compile:
@@ -99,13 +100,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: ./.github/actions/rust-build-cache
         with:
           target: native
           publish: 'false'
       - run: cargo fmt --all --check
-      - run: cargo check --locked --profile ci --workspace
+      - run: cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
 
   linux-tests:
     needs: changes

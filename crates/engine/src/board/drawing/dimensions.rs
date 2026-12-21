@@ -1,5 +1,5 @@
 //! Numeric dimension edits for closed outline drawings: an edge length, the shape's width or
-//! height, or one corner position.
+//! height, or one corner position. A drawing with arcs takes only a width or height, see `stretch`.
 //!
 //! Each edit keeps the vertex count and order, so edge and corner indices stay stable. It
 //! validates the whole candidate before changing anything, returns the exact geometry under
@@ -7,7 +7,7 @@
 //! themselves are not stored: the accepted vertices are the saved result.
 
 use super::{
-    Drawing, Drawings,
+    Drawing, DrawingArc, Drawings,
     corners::{collect_other_outlines, offset_along_edge, point_in_polygon, resolve_candidate_profile, segments_intersect, to_outline_path},
 };
 use crate::{
@@ -136,6 +136,17 @@ pub struct OutlineDimensionPlan {
     pub before: Vec<Point>,
     /// Vertices after the edit; same count and order as `before`.
     pub after: Vec<Point>,
+    /// The arc edges after the edit, each with its radius unchanged. Empty for straight outlines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arcs: Vec<DrawingArc>,
+}
+
+impl BoardView<'_> {
+    /// Validate an outline edit against this board using the same planner as the command.
+    /// No project data, revision or undo history changes while the editor previews a value.
+    pub fn preview_outline_dimension(self, drawing: Uuid, edit: DimensionEdit) -> Result<OutlineDimensionPlan, CommandError> {
+        plan_outline_dimension(self.project(), self, drawing, edit).map(|(plan, _)| plan)
+    }
 }
 
 /// The integer length of segment `(a, b)`, rounded to the nearest nanometre.
@@ -335,9 +346,29 @@ pub(crate) fn plan_outline_dimension(
         return Err(CommandError::InvalidParams(format!("Text drawing {drawing_id} has no outline dimensions.")));
     }
     if !drawing.arcs.is_empty() {
-        return Err(CommandError::InvalidParams(format!(
-            "Outline drawing {drawing_id} has arc edges; outline dimensions support only straight edges."
-        )));
+        let (axis, size_nm, anchor) = match edit {
+            DimensionEdit::Width { size_nm, anchor } => (0, size_nm, anchor),
+            DimensionEdit::Height { size_nm, anchor } => (1, size_nm, anchor),
+            DimensionEdit::EdgeLength { .. } | DimensionEdit::Corner { .. } => {
+                return Err(CommandError::InvalidParams(format!(
+                    "Outline drawing {drawing_id} has arc edges; only its width and height can be set."
+                )));
+            }
+        };
+        let next = view.preview_outline_size(drawing_id, axis, size_nm, anchor)?;
+        let moved = (0..next.points.len()).filter(|&i| drawing.points[i] != next.points[i]).collect();
+        let plan = OutlineDimensionPlan {
+            drawing: drawing_id,
+            dimension: edit.kind(),
+            value_nm: Some(size_nm),
+            moved,
+            before: drawing.points.clone(),
+            after: next.points.clone(),
+            arcs: next.arcs.clone(),
+        };
+        data.items[index] = next;
+        data.validate(project).map_err(CommandError::InvalidParams)?;
+        return Ok((plan, data));
     }
     if !drawing.closed || drawing.points.len() < 3 {
         return Err(CommandError::InvalidParams(format!(
@@ -347,7 +378,7 @@ pub(crate) fn plan_outline_dimension(
     let before = drawing.points.clone();
     let (after, value_nm) = compute(&before, edit)?;
     let moved: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
-    let plan = OutlineDimensionPlan { drawing: drawing_id, dimension: edit.kind(), value_nm, moved, before, after };
+    let plan = OutlineDimensionPlan { drawing: drawing_id, dimension: edit.kind(), value_nm, moved, before, after, arcs: Vec::new() };
     if plan.moved.is_empty() {
         return Ok((plan, data));
     }
@@ -473,7 +504,7 @@ impl Session {
             board.drawings = Some(data);
             self.change(next)?;
         }
-        Ok(json!({
+        let mut result = json!({
             "revision": self.revision,
             "outline_dimension": {
                 "drawing": plan.drawing,
@@ -485,7 +516,90 @@ impl Session {
                 "before": plan.before,
                 "after": plan.after
             }
-        }))
+        });
+        if !plan.arcs.is_empty() {
+            result["outline_dimension"]["arcs"] = json!(plan.arcs);
+        }
+        Ok(result)
+    }
+}
+
+impl BoardView<'_> {
+    /// Project a solved radius onto the existing pair of semicircles, keeping the centre,
+    /// seam direction and winding. The caller commits these points with the original arcs
+    /// through the revision-checked drawing command.
+    pub fn preview_circle_radius(self, id: Uuid, radius_nm: i64) -> Result<Drawing, String> {
+        use crate::board::{circular_guide::drawing_geometry, geometry::arcs_meet};
+        let mut data = Drawings::capture(self);
+        let layers: BTreeSet<_> = self.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
+        let item = data.items.iter_mut().find(|d| d.id == id && layers.contains(&d.layer)).ok_or("Select a board outline circle.")?;
+        let (center, old) = drawing_geometry(item).ok_or("Expected a circle made of two semicircles.")?;
+        if !(1..=MAX_CENTER_NM).contains(&radius_nm) {
+            return Err("The radius is outside the board coordinate range.".into());
+        }
+        for p in &mut item.points {
+            *p = offset_along_edge(center, *p, radius_nm).ok_or("The circle extends beyond the board coordinate range.")?;
+        }
+        let (_, new) = drawing_geometry(item).ok_or("The circle cannot be represented at this size.")?;
+        if center.x_nm.abs().max(center.y_nm.abs()) as f64 + new > MAX_CENTER_NM as f64 {
+            return Err("The circle extends beyond the board coordinate range.".into());
+        }
+        let candidate = item.clone();
+        data.validate(self.project())?;
+        // Check both exact semicircles and reject a change of nesting even if an edit
+        // jumps entirely past a neighbouring cutout without touching its final position.
+        let others = data.items.iter().filter(|d| d.id != id && layers.contains(&d.layer) && !d.is_anchored());
+        let owned: Vec<_> = self.footprint_outline().collect();
+        for other in others.chain(&owned) {
+            let n = other.points.len();
+            for (i, &start) in other.points.iter().enumerate() {
+                if !other.closed && i + 1 == n {
+                    break;
+                }
+                let end = other.points[(i + 1) % n];
+                let distance = ((start.x_nm - center.x_nm) as f64).hypot((start.y_nm - center.y_nm) as f64);
+                let contact = candidate.arcs.iter().any(|a| {
+                    let half = ArcEdge { center, start: candidate.points[a.edge], end: candidate.points[1 - a.edge], direction: a.direction };
+                    match other.arcs.iter().find(|arc| arc.edge == i) {
+                        Some(arc) => arcs_meet(half, ArcEdge { center: arc.center, start, end, direction: arc.direction }),
+                        None => segment_meets_arc(start, end, half),
+                    }
+                });
+                if contact || (distance < old) != (distance < new) {
+                    return Err("This diameter would cross or touch another outline or cutout.".into());
+                }
+            }
+        }
+        Ok(candidate)
+    }
+}
+
+impl Drawing {
+    /// Return a validated centerline for one authored circular edge, including a
+    /// closing edge. Use the actual sweep for picking and disposable display meshes.
+    pub fn arc_geometry(&self, arc: &super::DrawingArc) -> Result<crate::board::arc::geometry::ArcGeometry, String> {
+        let start = *self.points.get(arc.edge).ok_or("Missing arc start.")?;
+        let end = *self.points.get(arc.edge + 1).or_else(|| self.points.first().filter(|_| self.closed)).ok_or("Missing arc end.")?;
+        crate::board::arc::geometry::ArcGeometry::from_edge(ArcEdge { center: arc.center, start, end, direction: arc.direction })
+    }
+
+    /// The analytic stroke of a standalone arc, excluding closed circles and compound paths.
+    pub fn single_arc(&self) -> Option<crate::board::arc::geometry::ArcGeometry> {
+        if self.closed || self.points.len() != 2 || self.arcs.len() != 1 {
+            return None;
+        }
+        self.arc_geometry(&self.arcs[0]).ok()
+    }
+
+    /// Validate the solver's rounded endpoints under the same model rules as SET_DRAWING.
+    pub fn with_segment_ends(&self, edge: usize, ends: [Point; 2]) -> Result<Self, String> {
+        if self.closed || self.is_anchored() || (!self.arcs.is_empty() && self.single_arc().is_none()) {
+            return Err("Select an individual line or arc.".into());
+        }
+        let mut next = self.clone();
+        next.points.get_mut(edge..).and_then(|rest| rest.get_mut(..2)).ok_or("Missing segment.")?.copy_from_slice(&ends);
+        next.validate()?;
+        Ok(next)
     }
 }
 

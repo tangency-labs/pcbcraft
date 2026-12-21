@@ -95,6 +95,7 @@ fn ten_edits_survive_a_kill() {
         return;
     }
     let work = tempfile::tempdir().unwrap();
+    let spawning = crate::spawning();
     let mut process = Command::new(std::env::current_exe().unwrap())
         .args([KILL_TEST, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, work.path())
@@ -111,6 +112,7 @@ fn ten_edits_survive_a_kill() {
     let ready = receiver.recv_timeout(CHILD_LIMIT).unwrap_or(false);
     process.kill().unwrap();
     assert!(!process.wait().unwrap().success());
+    drop(spawning);
     assert!(ready, "the child did not journal its edits within {CHILD_LIMIT:?}");
 
     let project = work.path().join("project");
@@ -143,6 +145,7 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
         BOM, CREATE_VARIANT, INSPECT_VARIANTS, SET_SYMBOL_FIELDS, SET_VARIANT_OVERRIDES, SET_VARIANT_SUBSTITUTION, library::sources,
         part_instances::PLACE_PART, persistence::encode_documents,
     };
+    use sha2::{Digest, Sha256};
     let dir = tempfile::tempdir().unwrap();
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
@@ -150,7 +153,21 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
     let mut alt_part: Value = serde_json::from_str(base_part).unwrap();
     alt_part["id"] = json!("resistor-alt");
     alt_part["name"] = json!("Resistor resistor-alt");
+    // The unselected package is the only reference to this packaged artwork.
+    let artwork = b"alternate package artwork".to_vec();
+    let hash = format!("{:x}", Sha256::digest(&artwork));
+    let path = format!("assets/{hash}");
+    let mut seed = encode_documents(session.snapshot().unwrap()).unwrap();
+    seed.insert(path.clone(), artwork.clone());
+    session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&seed).unwrap());
+    let mut extra: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+    extra["id"] = json!("resistor-extra");
+    extra["format"] = json!("pcbcraft-footprint/14");
+    extra["assets"] = json!([{"id":"drawing","sha256":hash,"media_type":"image/png","storage":"packaged","path":path}]);
+    alt_part["packages"]["extra"] = alt_part["packages"]["0603"].clone();
+    alt_part["packages"]["extra"]["footprint"]["id"] = json!("resistor-extra");
     let documents: BTreeMap<String, String> = [
+        ("footprints/resistor-extra.json", extra.to_string()),
         ("library.json", include_str!("../../../../examples/native-parts/library.json").to_owned()),
         ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json").to_owned()),
         ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").to_owned()),
@@ -187,7 +204,8 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
     let fields = json!({"value":"1 kOhm","description":"Lite build"});
     let overrides = json!({"variant":variant,"overrides":{component.clone():fields},"expected_revision":session.revision()});
     session.apply(SET_VARIANT_OVERRIDES, &overrides).unwrap();
-    let substitute = json!({"library":"parts-demo","definition":"resistor-alt","definition_revision":1,"definition_digest":alt_digest});
+    let substitute =
+        json!({"library":"parts-demo","definition":"resistor-alt","definition_revision":1,"definition_digest":alt_digest,"package":"0603"});
     let params = json!({"variant":variant,"component":component,"substitute":substitute,"expected_revision":session.revision()});
     session.apply(SET_VARIANT_SUBSTITUTION, &params).unwrap();
     assert!(encode_documents(session.snapshot().unwrap()).is_ok(), "Save keeps the override and substitution");
@@ -209,6 +227,11 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
     assert_eq!(recovered.stop, None);
     assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
     assert!(recovered.documents.contains_key("library/parts/parts-demo/resistor-alt.r1.json"));
+    assert!(recovered.documents.contains_key("library/footprints/parts-demo/resistor-extra.r1.json"));
+    assert_eq!(recovered.documents[&path], artwork);
+    let folder = dir.path().join("offline");
+    crate::save(&folder, None, &recovered.documents, &mut |_| Ok(())).unwrap();
+    assert_eq!(encode_documents(crate::open(&folder).unwrap()).unwrap(), recovered.documents);
     assert_eq!(recovered.project.components().next().unwrap().reference(), "R8");
     let variants = recovered.project.assembly_variants();
     assert_eq!((variants.len(), variants[0].name.as_str()), (1, "Lite"));
@@ -536,6 +559,32 @@ fn journal_with(dir: &Path, edits: usize) -> (EditJournal, Vec<Documents>) {
     (journal, states)
 }
 
+/// Packing and matching checksums alone do not prove a project will open on restart.
+#[test]
+fn only_loadable_matching_snapshots_replace_the_recorded_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, states) = journal_with(dir.path(), 1);
+    let snapshot = entry_file(dir.path(), "entry", "pc");
+    let log = entry_file(dir.path(), "entry", "journal");
+    let original = (fs::read(&snapshot).unwrap(), fs::read(&log).unwrap());
+    let mut invalid = states[1].clone();
+    invalid.insert(pcbcraft_engine::persistence::ENTRY_POINT.to_owned(), b"{}".to_vec());
+    let packed = encode_packed_documents(invalid.clone()).unwrap();
+    assert!(journal.rebase_packed(invalid, &packed).is_err());
+    let valid = encode_packed_documents(states[1].clone()).unwrap();
+    assert!(journal.rebase_packed(states[0].clone(), &valid).is_err());
+    assert!(journal.rebase_packed(states[1].clone(), &valid[..valid.len() / 2]).is_err());
+    assert_eq!((fs::read(&snapshot).unwrap(), fs::read(&log).unwrap()), original);
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert_eq!(recovered.commands.len(), 1);
+
+    journal.rebase_packed(states[1].clone(), &valid).unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert!(recovered.commands.is_empty());
+}
+
 /// A record cut short by a crash is dropped and the edits before it are kept.
 #[test]
 fn a_torn_last_record_is_dropped() {
@@ -575,8 +624,12 @@ fn a_record_from_another_state_stops_replay() {
     let (mut journal, states) = journal_with(dir.path(), 2);
     let edit =
         CommittedEdit { command: "project.rename".to_owned(), params: json!({}), revision: 99, project: decode_documents(&states[0]).unwrap() };
-    let foreign =
-        frame(&encode_record(&edit, &states[0], &documents_sha256(&states[0]), &states[1], &documents_sha256(&states[1])).unwrap()).unwrap();
+    let foreign = frame(
+        &encode_record(&edit, &states[0], &documents_sha256(&states[0]), &states[1], &documents_sha256(&states[1]), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let file = journal.file.as_mut().unwrap();
     file.seek(SeekFrom::End(0)).unwrap();
     file.write_all(&foreign).unwrap();
@@ -793,6 +846,81 @@ fn journal_len(dir: &Path) -> u64 {
     fs::metadata(entry_file(dir, "entry", "journal")).unwrap().len()
 }
 
+/// At the exact frame limit an edit stays in the journal. One byte less must snapshot
+/// the edit immediately, including when only the metadata pushes it over the limit.
+#[test]
+fn a_single_oversized_edit_is_recoverable_before_and_after_the_next_edit() {
+    for fits in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut journal, states) = journal_with(dir.path(), 2);
+        let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 4, project: decode_documents(&states[1]).unwrap() };
+        let payload = encode_record(&undo, &states[2], &journal.sha256, &states[1], &documents_sha256(&states[1]), MAX_FRAME_BYTES).unwrap().unwrap();
+        let limit = if fits { payload.len() } else { payload.len() - 1 };
+        journal.append_with_frame_limit(&undo, states[1].clone(), limit).unwrap();
+        let recovered = recover(dir.path(), "entry").unwrap();
+        assert_eq!(recovered.documents, states[1]);
+        assert_eq!(recovered.commands.len(), if fits { 3 } else { 0 });
+        assert_eq!(recovered.stop, None);
+
+        let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 5, project: decode_documents(&states[2]).unwrap() };
+        journal.append(&redo, states[2].clone()).unwrap();
+        let recovered = recover(dir.path(), "entry").unwrap();
+        assert_eq!(recovered.documents, states[2]);
+        assert_eq!(recovered.commands.len(), if fits { 4 } else { 1 });
+        assert_eq!(recovered.stop, None);
+    }
+}
+
+/// A failed staging attempt leaves the last flushed pair available for a smaller delta.
+#[test]
+fn failed_oversized_snapshot_keeps_the_append_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, states) = journal_with(dir.path(), 2);
+    let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 4, project: decode_documents(&states[0]).unwrap() };
+    faults::arm(dir.path(), Fault::Publish, 1);
+    assert_eq!(journal.append_with_frame_limit(&undo, states[0].clone(), 4).unwrap_err(), "The recovery file could not be staged.");
+    assert_eq!(recover(dir.path(), "entry").unwrap().documents, states[2]);
+
+    let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 5, project: decode_documents(&states[1]).unwrap() };
+    journal.append(&redo, states[1].clone()).unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert_eq!(recovered.commands.len(), 3);
+    assert_eq!(recovered.stop, None);
+}
+
+/// A no-op cannot repair the warning. A successful oversized retry clears the live
+/// fault while sync still reports the earlier failed publication once.
+#[test]
+fn committed_snapshot_repairs_the_live_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = JournalRecorder::start(dir.path().to_path_buf(), "entry".to_owned()).unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Before"})).unwrap();
+    let base = session.snapshot().unwrap();
+    recorder.opened(base.clone());
+    recorder.sync().unwrap();
+    session.apply("project.rename", &json!({"name":"After"})).unwrap();
+    let edit =
+        || CommittedEdit { command: "project.rename".into(), params: json!({"name":"After"}), revision: 2, project: session.snapshot().unwrap() };
+    faults::arm(dir.path(), Fault::Oversize, 1);
+    faults::arm(dir.path(), Fault::Publish, 1);
+    recorder.committed(edit());
+    assert!(recorder.sync().is_err());
+    assert!(recorder.fault().is_some());
+    recorder.committed(CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 3, project: base });
+    recorder.sync().unwrap();
+    assert!(recorder.fault().is_some());
+    faults::arm(dir.path(), Fault::Oversize, 1);
+    recorder.committed(edit());
+    recorder.sync().unwrap();
+    assert!(recorder.fault().is_none());
+    recorder.finish().unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.project.name, "After");
+    assert!(recovered.commands.is_empty());
+}
+
 /// The journal has a size limit: the edit that takes it past the limit becomes a new snapshot
 /// with an empty journal, and the recovered state is the same before and after the switch.
 #[test]
@@ -955,6 +1083,28 @@ fn a_snapshot_can_restore_the_base_when_the_journal_records_later_edits() {
 
 /// A recorder's snapshot holds the session's current state with an empty journal after it, the
 /// saved project is untouched, and discarding the recorder deletes the entry.
+/// A test that runs a child process holds the lock interlock until the child is reaped. A
+/// discard in another test meanwhile must still remove its entry within its own deadline.
+#[test]
+fn discard_removes_the_entry_while_a_test_runs_a_child() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("recovery");
+    let recorder = Arc::new(JournalRecorder::start(dir.clone(), "entry".to_owned()).unwrap());
+    let mut session = Session::default();
+    session.observe_edits(Some(recorder.clone()));
+    session.apply("project.new", &json!({"name":"Discarded"})).unwrap();
+    recorder.sync().unwrap();
+    session.observe_edits(None);
+    assert!(entry_file(&dir, "entry", "lock").exists());
+
+    let spawning = crate::spawning();
+    let discarded = Arc::into_inner(recorder).unwrap().discard();
+    drop(spawning);
+    discarded.unwrap();
+    let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, vec![std::ffi::OsString::from(".entries.lock")], "only the folder gate stays after discarding");
+}
+
 #[test]
 fn a_recorder_snapshot_holds_the_current_state() {
     let work = tempfile::tempdir().unwrap();
@@ -1281,7 +1431,7 @@ fn retention_header_probe_rejects_oversized_declared_length() {
     for declared in [u32::try_from(MAX_HEADER_BYTES + 1).unwrap(), u32::MAX] {
         let mut prefix = MAGIC.to_vec();
         prefix.extend_from_slice(&declared.to_le_bytes());
-        let err = read_recovery_header_from(HeaderOnlyReader { prefix, pos: 0 }).err().expect("oversized header must fail");
+        let err = read_recovery_header_from(HeaderOnlyReader { prefix, pos: 0 }).expect_err("oversized header must fail");
         assert_eq!(err, "record exceeds its size limit");
     }
 
@@ -1513,6 +1663,8 @@ fn a_failed_first_flush_is_reported_and_later_edits_are_recovered() {
         let second = EditJournal::create(dir.path(), "entry", Documents::new()).unwrap_err();
         assert_eq!(second, "Recovery entry `entry` is in use by another session.", "flush {nth}");
         session.apply("project.rename", &json!({"name":"Recreated"})).unwrap();
+        recorder.sync().unwrap();
+        assert!(recorder.fault().is_none(), "the closed journal was successfully replaced");
         session.apply("project.rename", &json!({"name":"After"})).unwrap();
         session.observe_edits(None);
         Arc::into_inner(recorder).unwrap().finish().unwrap();
@@ -2000,11 +2152,11 @@ fn pruning_holds_at_most_one_entry_lock_at_a_time() {
         |current| {
             scanned += 1;
             let current_lock = open_entry_lock(&entry_file(dir.path(), current, "lock"), false).unwrap();
-            assert!(current_lock.try_lock().is_err(), "{current} should be locked while scanned");
+            assert!(crate::try_lock(&current_lock).is_err(), "{current} should be locked while scanned");
             for other in ids {
                 if other != current {
                     let other_lock = open_entry_lock(&entry_file(dir.path(), other, "lock"), false).unwrap();
-                    assert!(other_lock.try_lock().is_ok(), "{other} should not remain locked while scanning {current}");
+                    assert!(crate::try_lock(&other_lock).is_ok(), "{other} should not remain locked while scanning {current}");
                 }
             }
         },

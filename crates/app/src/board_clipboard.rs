@@ -28,6 +28,7 @@ pub(super) enum Action {
     Duplicate,
     Delete,
     SelectAll,
+    SelectMatching,
 }
 
 /// One view-local physical ghost, cancelled by ordinary input-authority changes.
@@ -125,6 +126,11 @@ fn classify(state: &BoardState, via: impl Fn(&Uuid) -> bool, arc: impl Fn(&Uuid)
 pub(super) fn any_selected(state: &BoardState) -> bool {
     !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
 }
+/// The selected footprint when nothing else on the board is selected with it.
+pub(super) fn single_footprint(state: &BoardState) -> Option<&String> {
+    let alone = state.selection.len() == 1 && state.tracks.selected.is_empty() && !state.drawing.any_selected() && !state.zones.any_selected();
+    state.selection.iter().next().filter(|_| alone)
+}
 /// A single actionable straight track for width editing. Its lock is not a read-only constraint.
 pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -> Option<Uuid> {
     selected_visible_track(view, board).filter(|track| !track.locked).map(|track| track.id)
@@ -172,6 +178,23 @@ pub(super) fn editable_straight_track<'a>(
 
 /// A canvas tool or preview retains exclusive ownership of input and its source selection.
 pub(super) fn busy(state: &BoardState) -> bool {
+    shows_earlier(state) || editing(state)
+}
+/// Whether the canvas shows an earlier version instead of this board. Edits of the selection
+/// wait for that view to end, because their result would not be visible.
+pub(super) fn shows_earlier(state: &BoardState) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        state.compare.shows_earlier()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = state;
+        false
+    }
+}
+/// Whether a tool, a gesture or a clipboard preview is under way on this board.
+pub(super) fn editing(state: &BoardState) -> bool {
     state.clipboard.active() || authored_tool(state)
 }
 /// Tools, including the view-only ruler, supersede a clipboard preview before canvas input runs.
@@ -204,6 +227,7 @@ impl PcbApp {
             Action::Duplicate => self.duplicate_board_clipboard(),
             Action::Delete => self.delete_board_items(),
             Action::SelectAll => self.select_all_board(),
+            Action::SelectMatching => self.begin_select_matching(),
         }
     }
 
@@ -497,9 +521,11 @@ impl PcbApp {
             target: view.board.target,
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
-            // Previews draw the same airwires the view does, per-net filter included.
+            // Previews draw the same airwires the view does, per-net and per-class filters included.
             ratsnest_nets: view.board.ratsnest_nets.clone(),
+            ratsnest_classes: view.board.ratsnest_classes.clone(),
             selection: selected.footprints.clone(),
+            preview_selection: true,
             ..Default::default()
         };
         state.tracks.selected = selected.tracks.iter().chain(&selected.vias).chain(&selected.arcs).copied().collect();
@@ -533,6 +559,8 @@ impl PcbApp {
             self.preferences.units,
             &self.keymap,
             None,
+            None,
+            self.preferences.hatch_unconfirmed_previews,
         );
         if pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -633,7 +661,7 @@ impl PcbApp {
         self.select_board_items(BoardSelection { tracks: [track].into(), ..Default::default() });
         self.views.active.camera.center_on(at);
         self.views.active.board.properties_collapsed = false;
-        self.properties_open = true;
+        self.views.active.board.properties_panel_hidden = false;
         if host != previous_host {
             self.bind_editor_host(previous_host);
         }

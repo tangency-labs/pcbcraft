@@ -1,6 +1,18 @@
 //! Native source loading shared by desktop and command-line KiCad import.
 
+mod model_dirs;
 mod model_refs;
+pub use model_dirs::configured_model_directories;
+pub use model_refs::{MAX_DIRECTORIES, restore_links};
+
+/// Link external files by default. Only explicit embedding copies STEP bytes.
+/// The chosen directories are searched in order for stock, relative and absolute references.
+/// Stock models they don't hold use KiCad preferences, then the matching environment variable.
+#[derive(Clone, Debug, Default)]
+pub struct ModelOptions {
+    pub embed: bool,
+    pub directories: Vec<std::path::PathBuf>,
+}
 
 use pcbcraft_engine::kicad_import::Imported;
 use std::{fs::File, io::Read, path::Path};
@@ -8,16 +20,23 @@ use std::{fs::File, io::Read, path::Path};
 /// Convert a root schematic and its bounded hierarchy without writing any source or destination.
 /// Child paths must resolve to regular UTF-8 files under the root schematic directory.
 pub fn import_schematic(source: &Path) -> Result<Imported, String> {
-    convert_schematic(source, None)?.map_err(|error| error.to_string())
+    convert_schematic(source, None, &mut |_| {})?.map_err(|error| error.to_string())
 }
 
 /// [`import_schematic`], keeping the engine's error apart: the outer error is a path problem,
 /// the inner one what loading or converting the hierarchy returned, so a refusal can be told
 /// from other failures.
-fn convert_schematic(source: &Path, settings: Option<&serde_json::Value>) -> Result<Result<Imported, pcbcraft_engine::CommandError>, String> {
+fn convert_schematic(
+    source: &Path,
+    settings: Option<&serde_json::Value>,
+    progress: &mut dyn FnMut(ImportStage),
+) -> Result<Result<Imported, pcbcraft_engine::CommandError>, String> {
+    progress(ImportStage::SchematicRead);
     let source = source.canonicalize().map_err(|error| format!("{}: {error}", source.display()))?;
     let folder = source.parent().ok_or("the KiCad schematic has no parent directory")?;
     let root = source.file_name().and_then(|name| name.to_str()).ok_or("the KiCad schematic filename is not UTF-8")?;
+    let mut files = 0;
+    let mut total = 0;
     let loaded = pcbcraft_engine::kicad_import::hierarchy::load(root, |file, remaining| {
         let path = folder.join(file).canonicalize().map_err(|error| error.to_string())?;
         if !path.starts_with(folder) || !path.is_file() {
@@ -25,10 +44,17 @@ fn convert_schematic(source: &Path, settings: Option<&serde_json::Value>) -> Res
         }
         let mut bytes = Vec::new();
         std::fs::File::open(path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
+        files += 1;
+        total += bytes.len();
         String::from_utf8(bytes).map_err(|_| "sheet source is not UTF-8 text".to_owned())
     });
     let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
-    Ok(loaded.and_then(|occurrences| pcbcraft_engine::kicad_import::hierarchy::import_with_settings(&occurrences, &name, settings)))
+    let occurrences = match loaded {
+        Ok(occurrences) => occurrences,
+        Err(error) => return Ok(Err(error)),
+    };
+    progress(ImportStage::SchematicConvert { files, bytes: total, sheets: occurrences.len() });
+    Ok(pcbcraft_engine::kicad_import::hierarchy::import_with_progress(&occurrences, &name, settings, &mut |step| progress(ImportStage::Work(step))))
 }
 
 /// Import a selected KiCad entry point into a new project. A project file supplies same-stem
@@ -39,16 +65,65 @@ pub fn import_project(source: &Path, board: Option<&Path>) -> Result<Imported, S
 
 /// The desktop can supply a root schematic chosen when the same-stem companion was missing.
 pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schematic: Option<&Path>) -> Result<Imported, String> {
+    import_with_models(source, board, schematic, None)
+}
+
+/// Load a project or standalone board with optional local STEP embedding.
+pub fn import_with_models(source: &Path, board: Option<&Path>, schematic: Option<&Path>, embed: Option<&ModelOptions>) -> Result<Imported, String> {
+    import_with_progress(source, board, schematic, embed, &mut |_| {})
+}
+
+/// Only aggregate counts and catalog codes may reach shared diagnostics.
+#[derive(Clone, Copy, Debug)]
+pub enum ImportStage {
+    Work(pcbcraft_engine::kicad_import::Progress),
+    ProjectSettings,
+    SchematicRead,
+    SchematicConvert { files: usize, bytes: usize, sheets: usize },
+    BoardRead,
+    BoardConvert { bytes: usize },
+    BoardDefaults,
+    Refused { code: pcbcraft_engine::error_codes::ErrorCode, reason: &'static str },
+}
+
+fn refusal(error: &pcbcraft_engine::CommandError) -> ImportStage {
+    // Only report fixed categories. Never pass through the path or the source record.
+    let reason = match error {
+        pcbcraft_engine::CommandError::InvalidParams(message) if message.starts_with("KiCad stackup ") => "stackup",
+        pcbcraft_engine::CommandError::InvalidParams(message) if message.contains("board-only pad has an explicit net") => "board_only_net",
+        pcbcraft_engine::CommandError::InvalidParams(message) if message.contains("per-layer via copper is unsupported") => "via_copper",
+        pcbcraft_engine::CommandError::CapExceeded(message) if message.ends_with("sheet occurrences.") => "sheet_count",
+        pcbcraft_engine::CommandError::CapExceeded(message) if message.ends_with("MiB of source text.") => "source_size",
+        _ => "conversion",
+    };
+    ImportStage::Refused { code: error.code(), reason }
+}
+
+/// Report bounded stage transitions without exposing source paths or design contents.
+pub fn import_with_progress(
+    source: &Path,
+    board: Option<&Path>,
+    schematic: Option<&Path>,
+    embed: Option<&ModelOptions>,
+    progress: &mut dyn FnMut(ImportStage),
+) -> Result<Imported, String> {
     if is_project_file(source) {
+        use pcbcraft_engine::error_codes::ErrorCode;
+        progress(ImportStage::ProjectSettings);
         let read = |error: std::io::Error| format!("{}: {error}", source.display());
         const MAX_PROJECT_BYTES: u64 = 4 << 20;
         let mut bytes = Vec::new();
         File::open(source).map_err(read)?.take(MAX_PROJECT_BYTES + 1).read_to_end(&mut bytes).map_err(read)?;
         if bytes.len() as u64 > MAX_PROJECT_BYTES {
+            progress(ImportStage::Refused { code: ErrorCode::CapExceeded, reason: "source_size" });
             return Err("KiCad project settings exceed 4 MiB".into());
         }
-        let settings: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| format!("Invalid KiCad project settings: {error}"))?;
+        let settings: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            progress(ImportStage::Refused { code: ErrorCode::InvalidParams, reason: "settings_json" });
+            format!("Invalid KiCad project settings: {error}")
+        })?;
         if !settings.is_object() {
+            progress(ImportStage::Refused { code: ErrorCode::InvalidParams, reason: "settings_shape" });
             return Err("KiCad project settings must be a JSON object".into());
         }
         let adjacent_schematic = source.with_extension("kicad_sch");
@@ -58,7 +133,7 @@ pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schema
             Some(board) => Some(board),
             None => pcb.try_exists().map_err(read)?.then_some(pcb.as_path()),
         };
-        let mut imported = import_paired(schematic, board, Some(&settings))?;
+        let mut imported = import_paired(schematic, board, Some(&settings), embed, progress)?;
         if board.is_none() {
             imported.report.note("matching KiCad board file not found");
         }
@@ -69,9 +144,11 @@ pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schema
             return Err("A standalone KiCad board does not take a companion path".into());
         }
         let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
-        return load_board(source, |text, resolve| pcbcraft_engine::kicad_import::board::import_standalone(&name, text, resolve));
+        return load_board(source, embed, progress, |text, resolve, update| {
+            pcbcraft_engine::kicad_import::board::import_standalone_with_progress(&name, text, resolve, update)
+        });
     }
-    import_paired(source, board, None)
+    import_paired(source, board, None, embed, progress)
 }
 
 /// Check only the selected entry-point extension; file content is validated separately.
@@ -91,11 +168,17 @@ pub fn is_board_file(path: &Path) -> bool {
 /// checked on its own ([`check_alone`](pcbcraft_engine::kicad_import::board::check_alone)) and
 /// its problems follow the schematic's in the same error, led by the board path, so one attempt
 /// names both (#1029). Any other schematic failure, such as a size limit, is returned alone.
-fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde_json::Value>) -> Result<Imported, String> {
-    let mut imported = match (convert_schematic(schematic, settings)?, board) {
+fn import_paired(
+    schematic: &Path,
+    board: Option<&Path>,
+    settings: Option<&serde_json::Value>,
+    embed: Option<&ModelOptions>,
+    progress: &mut dyn FnMut(ImportStage),
+) -> Result<Imported, String> {
+    let mut imported = match (convert_schematic(schematic, settings, progress)?.inspect_err(|error| progress(refusal(error))), board) {
         (Ok(imported), _) => imported,
         (Err(error @ pcbcraft_engine::CommandError::InvalidParams(_)), Some(board)) => {
-            let checked = load_board(board, |text, _| Ok(pcbcraft_engine::kicad_import::board::check_alone(text)));
+            let checked = read_board(board).map(|text| pcbcraft_engine::kicad_import::board::check_alone(&text));
             let board_part = checked.map_or_else(|error| error, |section| format!("{}: {section}", board.display()));
             return Err(format!("{error}\n{board_part}"));
         }
@@ -103,27 +186,145 @@ fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde
     };
     let Some(board) = board else {
         if let Some(settings) = settings {
-            pcbcraft_engine::kicad_import::project_settings::apply_board_defaults(&mut imported, settings).map_err(|error| error.to_string())?;
+            progress(ImportStage::BoardDefaults);
+            pcbcraft_engine::kicad_import::project_settings::apply_board_defaults(&mut imported, settings)
+                .inspect_err(|error| progress(refusal(error)))
+                .map_err(|error| error.to_string())?;
         }
         return Ok(imported);
     };
-    load_board(board, |text, resolve| pcbcraft_engine::kicad_import::board::import_with_model_files(imported, text, settings, resolve))
+    load_board(board, embed, progress, |text, resolve, update| {
+        pcbcraft_engine::kicad_import::board::import_with_progress(imported, text, settings, resolve, update)
+    })
 }
 
 /// Read one bounded board source and resolve model paths relative to that source.
-fn load_board<T>(
+fn load_board(
     board: &Path,
+    embed: Option<&ModelOptions>,
+    progress: &mut dyn FnMut(ImportStage),
     convert: impl FnOnce(
         &str,
-        &mut dyn FnMut(&str) -> Option<pcbcraft_engine::board::footprint_assets::Asset>,
-    ) -> Result<T, pcbcraft_engine::CommandError>,
-) -> Result<T, String> {
+        &mut dyn FnMut(&str) -> Option<pcbcraft_engine::kicad_import::board::ModelFile>,
+        &mut dyn FnMut(pcbcraft_engine::kicad_import::Progress),
+    ) -> Result<Imported, pcbcraft_engine::CommandError>,
+) -> Result<Imported, String> {
+    progress(ImportStage::BoardRead);
+    let text = read_board(board)?;
+    progress(ImportStage::BoardConvert { bytes: text.len() });
+    let mut models = model_refs::ModelFiles::new(board);
+    let mut imported = convert(&text, &mut |path| models.lookup(path, embed), &mut |step| progress(ImportStage::Work(step)))
+        .inspect_err(|error| progress(refusal(error)))
+        .map_err(|error| format!("{}: {error}", board.display()))?;
+    models.attach(&mut imported.project);
+    Ok(imported)
+}
+
+/// A diagnostic-only board check never looks up model files.
+fn read_board(board: &Path) -> Result<String, String> {
     use pcbcraft_engine::kicad_import::board::MAX_TEXT_BYTES;
     let read = |error: std::io::Error| format!("{}: {error}", board.display());
     let mut text = String::new();
     File::open(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
-    let mut models = model_refs::ModelFiles::new(board);
-    convert(&text, &mut |path| models.resolve(path)).map_err(|error| format!("{}: {error}", board.display()))
+    Ok(text)
+}
+
+/// Read the KiCad symbol library at `path` for import, as an index of its symbols that converts
+/// each only when asked for, and return it with the path that names the library: a `.kicad_sym`
+/// file, or a `.kicad_symdir` folder, which a file inside it also stands for.
+///
+/// An unpacked library reads its regular `.kicad_sym` files only, in name order; symlinks and
+/// other entries are skipped, and an entry whose type can't be read, or a symbol file whose name isn't UTF-8,
+/// refuses the library. It may hold at most
+/// [`MAX_FILES`](pcbcraft_engine::library::sources::MAX_FILES) of them, and the file, or the
+/// folder's files together, at most
+/// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::import::MAX_BYTES). A file that
+/// can't be opened or isn't UTF-8, or a library over either limit, refuses the whole library;
+/// a file that isn't a valid symbol file refuses only its own symbol. A packed library must be
+/// a regular file: a link, folder, pipe or device is refused before it is opened. Every file
+/// is opened without following a link and without waiting ([`open_symbol_file`]) and read only
+/// when the opened file is regular, so one replaced by a link or pipe after it was checked is
+/// refused too. Nothing is written or locked. Call from a worker.
+pub fn load_symbol_library(
+    path: &Path,
+) -> Result<(pcbcraft_engine::kicad_import::symbol_library::import::KicadSymbolLibrary, std::path::PathBuf), String> {
+    use pcbcraft_engine::{
+        kicad_import::symbol_library::import::{KicadSymbolLibrary, MAX_BYTES},
+        library::sources::MAX_FILES,
+    };
+    let inside = path.parent().filter(|parent| parent.extension().is_some_and(|extension| extension == "kicad_symdir") && path.is_file());
+    let root = inside.unwrap_or(path);
+    let too_large = || format!("{}: a KiCad symbol library may hold at most {} MiB", root.display(), MAX_BYTES >> 20);
+    let read = |file: &Path, remaining: usize| -> Result<String, String> {
+        let mut bytes = Vec::new();
+        let source = open_symbol_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
+        if !source.metadata().map_err(|error| format!("{}: {error}", file.display()))?.is_file() {
+            return Err(format!("{}: a KiCad symbol library file must be a regular file", file.display()));
+        }
+        source.take(remaining as u64 + 1).read_to_end(&mut bytes).map_err(|error| format!("{}: {error}", file.display()))?;
+        if bytes.len() > remaining {
+            return Err(too_large());
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8 text", file.display()))
+    };
+    let source = if root.extension().is_some_and(|extension| extension == "kicad_symdir") {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(root).map_err(|error| format!("{}: {error}", root.display()))? {
+            let entry = entry.map_err(|error| format!("{}: {error}", root.display()))?;
+            let regular = entry.file_type().map_err(|error| format!("{}: {error}", entry.path().display()))?.is_file();
+            let file = entry.path();
+            if regular && file.extension().is_some_and(|extension| extension == "kicad_sym") {
+                let name = entry.file_name().into_string().map_err(|_| format!("{}: the file name is not UTF-8", file.display()))?;
+                if names.len() == MAX_FILES {
+                    return Err(format!("{}: a KiCad symbol library folder may hold at most {MAX_FILES} symbol files", root.display()));
+                }
+                names.push(name);
+            }
+        }
+        names.sort();
+        let mut files = Vec::with_capacity(names.len());
+        let mut remaining = MAX_BYTES;
+        for file in names {
+            let text = read(&root.join(&file), remaining)?;
+            remaining -= text.len();
+            files.push((file, text));
+        }
+        KicadSymbolLibrary::unpacked(files)?
+    } else {
+        // Like a native folder, only a regular file is read: opening a pipe or device could wait
+        // forever and hold the app's only library read.
+        if !std::fs::symlink_metadata(root).map_err(|error| format!("{}: {error}", root.display()))?.is_file() {
+            return Err(format!("{}: a KiCad symbol library must be a regular file", root.display()));
+        }
+        KicadSymbolLibrary::packed(read(root, MAX_BYTES)?)?
+    };
+    Ok((source, root.to_path_buf()))
+}
+
+/// Opens a KiCad symbol library file read-only as the entry itself: a symbolic link isn't
+/// followed (Unix `O_NOFOLLOW`; on Windows the reparse point is opened), so the caller's
+/// regular-file check on the opened file refuses it, and on Unix a pipe or device doesn't make
+/// the open wait.
+fn open_symbol_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        rustix::fs::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+            .map(File::from)
+            .map_err(std::io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT
+            options.custom_flags(0x00200000);
+        }
+        options.open(path)
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +332,42 @@ mod tests {
     use super::*;
     use pcbcraft_engine::persistence::{decode_packed, encode_documents, encode_packed};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn import_progress_reports_stackup_failure_without_paths_or_input_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private-board.kicad_pcb");
+        let board = r#"(kicad_pcb (version 20260206) (setup (stackup
+            (layer "dielectric private-name" (thickness 0.1) (thickness 0.2)))))"#;
+        std::fs::write(&path, board).unwrap();
+        let mut events = Vec::new();
+        let result = import_with_progress(&path, None, None, None, &mut |event| events.push(event));
+        assert!(result.err().unwrap().contains("private-name"));
+        assert!(
+            matches!(events[..], [ImportStage::BoardRead, ImportStage::BoardConvert {bytes}, ImportStage::Refused { reason: "stackup", .. }] if bytes == board.len())
+        );
+        assert!(!format!("{events:?}").contains("private"));
+    }
+
+    #[test]
+    fn import_progress_distinguishes_bad_settings_from_a_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.kicad_pro");
+        let mut events = Vec::new();
+        for input in [None, Some("not JSON"), Some("[]")] {
+            if let Some(text) = input {
+                std::fs::write(&path, text).unwrap();
+            }
+            events.clear();
+            assert!(import_with_progress(&path, None, None, None, &mut |event| events.push(event)).is_err());
+            assert!(matches!(events[0], ImportStage::ProjectSettings));
+            match input {
+                None => assert_eq!(events.len(), 1),
+                Some("[]") => assert!(matches!(events[1], ImportStage::Refused { reason: "settings_shape", .. })),
+                _ => assert!(matches!(events[1], ImportStage::Refused { reason: "settings_json", .. })),
+            }
+        }
+    }
 
     /// Selecting the project supplies electrical variables before validation; selecting an
     /// isolated schematic cannot guess them. Neither path modifies the source files.
@@ -177,9 +414,26 @@ mod tests {
                  (model "../other.step") (model "body.step" (offset (xyz 0 0 0.25)))))"#,
         )
         .unwrap();
-        let imported = import_project(&schematic, Some(&board)).unwrap();
+        use pcbcraft_engine::kicad_import::Progress;
+        let mut work = Vec::new();
+        let imported = import_with_progress(&schematic, Some(&board), None, None, &mut |event| {
+            if let ImportStage::Work(step) = event {
+                work.push(step);
+            }
+        })
+        .unwrap();
+        assert!(
+            work.windows(4)
+                .any(|steps| steps == [Progress::Models(0, 3), Progress::Models(1, 3), Progress::Models(2, 3), Progress::Footprints(0, 1)]),
+            "{work:?}"
+        );
         assert!(imported.report.notes().any(|(note, count)| note.contains("references retained without resolving model files") && count == 1));
 
+        let root = folder.join("saved");
+        crate::save(&root, None, &encode_documents(imported.project.clone()).unwrap(), &mut |_| Ok(())).unwrap();
+        std::fs::write(root.join("body.step"), model_bytes).unwrap();
+        assert!(!root.join("project.pc").exists());
+        assert_eq!(crate::open(&root.join("project.pc")).unwrap().placed_models().len(), 1);
         let archive = encode_packed(imported.project).unwrap();
         source.close().unwrap();
         let project = decode_packed(&archive).unwrap().project;
@@ -459,5 +713,135 @@ mod tests {
         for (path, bytes) in &trees[0] {
             assert!(trees[1][path] == *bytes, "{path} differs between identical imports");
         }
+    }
+
+    /// A packed library that isn't a regular file is refused before it is opened.
+    #[test]
+    fn a_packed_symbol_library_must_be_a_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Not a file.kicad_sym");
+        std::fs::create_dir(&folder).unwrap();
+        let error = load_symbol_library(&folder).unwrap_err();
+        assert!(error.ends_with("a KiCad symbol library must be a regular file"), "{error}");
+    }
+
+    /// Reopening must reject a same-size replacement without losing the link.
+    #[test]
+    fn stock_links_verify_before_rendering_and_never_enter_the_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let stock = temp.path().join("private-stock-root");
+        std::fs::create_dir(&stock).unwrap();
+        let bytes = include_bytes!("../../geometry/tests/fixtures/step/box.step");
+        let model = stock.join("body 1.step");
+        std::fs::write(&model, bytes).unwrap();
+        let board = temp.path().join("Board.kicad_pcb");
+        std::fs::write(
+            &board,
+            r#"(kicad_pcb (version 20260206)
+          (footprint "Test:Model" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+            (model "${KICAD10_3DMODEL_DIR}/body 1.step") (model "${KICAD10_3DMODEL_DIR}/missing.step")))"#,
+        )
+        .unwrap();
+        let options = ModelOptions { embed: false, directories: vec![stock.clone()] };
+        let imported = import_with_models(&board, None, None, Some(&options)).unwrap();
+        assert!(imported.report.notes().any(|(note, n)| note.contains("resolved through a KiCad") && n == 1));
+        assert!(imported.report.notes().any(|(note, n)| note.contains("without resolving") && n == 1));
+        let placed = imported.project.placed_models();
+        assert_eq!(placed.len(), 1);
+        let record = &placed[0].record;
+        assert!(!placed[0].is_embedded());
+        assert!(imported.project.embedded_model_bytes(record).is_none());
+        assert_eq!(record.geometry.size_bytes, bytes.len() as u64);
+        assert_eq!(record.geometry.sha256, format!("{:x}", Sha256::digest(bytes)));
+        let docs = encode_documents(imported.project.clone()).unwrap();
+        assert!(docs.iter().all(|(key, v)| !key.ends_with(".step") && !String::from_utf8_lossy(v).contains("private-stock-root")));
+        let archive = encode_packed(imported.project).unwrap();
+        let reopen = || {
+            let mut project = decode_packed(&archive).unwrap().project;
+            assert!(project.placed_models().is_empty());
+            restore_links(&mut project, &board, std::slice::from_ref(&stock));
+            assert_eq!(encode_packed(project.clone()).unwrap(), archive);
+            project
+        };
+        assert_eq!(&*reopen().placed_models()[0].read(&Default::default()).unwrap(), bytes);
+        let mut changed = bytes.to_vec();
+        *changed.last_mut().unwrap() ^= 1;
+        std::fs::write(&model, changed).unwrap();
+        assert!(reopen().placed_models().is_empty());
+        std::fs::remove_file(&model).unwrap();
+        assert_eq!(reopen().linked_model_size(&record.geometry.sha256), Some(bytes.len() as u64));
+    }
+
+    #[test]
+    fn kicad_import_reopens_packaged_step_without_source() {
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path();
+        let board = folder.join("Board.kicad_pcb");
+        let stock = folder.join("stock");
+        std::fs::create_dir(&stock).unwrap();
+        let bytes = include_bytes!("../../geometry/tests/fixtures/step/box.step");
+        std::fs::write(stock.join("box.stp"), bytes).unwrap();
+        std::fs::write(folder.join("body.step"), bytes).unwrap();
+        std::fs::write(
+            &board,
+            r#"(kicad_pcb (version 20260206)
+           (footprint "Original:Model" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+             (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+             (model "${KICAD10_3DMODEL_DIR}/box.stp" (offset (xyz 0 0 0.25)) (scale (xyz 2 1 1)) (rotate (xyz 0 0 90)))
+             (model "${KIPRJMOD}/body.step") (model "${KICAD10_3DMODEL_DIR}/../body.step")
+             (model "body.step" (hide yes)) (model "missing.step")))"#,
+        )
+        .unwrap();
+        assert_eq!(import_project(&board, None).unwrap().project.placed_models()[0].placements.len(), 1);
+        let options = ModelOptions { embed: true, directories: vec![stock] };
+        let schematic = folder.join("Board.kicad_sch");
+        let manifest = folder.join("Board.kicad_pro");
+        std::fs::write(&manifest, "{}").unwrap();
+        std::fs::write(
+            &schematic,
+            r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
+        (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") (sheet_instances (path "/" (page "1"))))"#,
+        )
+        .unwrap();
+        let paired = import_with_models(&manifest, None, None, Some(&options)).unwrap();
+        assert_eq!(paired.project.placed_models()[0].placements.len(), 2);
+        let imported = import_with_models(&board, None, None, Some(&options)).unwrap();
+        assert_eq!(imported.report.notes().filter(|(s, _)| s.contains("without resolving")).map(|(_, n)| n).sum::<usize>(), 2);
+        let archive = encode_packed(imported.project).unwrap();
+        source.close().unwrap();
+        let project = decode_packed(&archive).unwrap().project;
+        let models = project.placed_models();
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        model.record.validate().unwrap();
+        assert_eq!(&*model.read(&Default::default()).unwrap(), bytes);
+        assert_eq!(model.placements.len(), 2);
+        let first = model.placements[0];
+        assert_eq!(first.alignment.unwrap().offset.unwrap().z_nm, 250_000);
+        assert_eq!(first.alignment.unwrap().rotation_mdeg.unwrap().z, 90_000);
+        assert_eq!(first.scale_ppm.unwrap().x, 2_000_000);
+        assert_eq!(encode_documents(project).unwrap().keys().filter(|k| k.starts_with("assets/")).count(), 1);
+    }
+
+    /// A KiCad library file is opened as the entry itself: a symbolic link to a valid library
+    /// isn't read through, so a file replaced by a link after its type check is refused.
+    #[test]
+    fn a_symbol_file_opened_as_a_link_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.kicad_sym");
+        std::fs::write(&target, "(kicad_symbol_lib (version 20251024))").unwrap();
+        let link = dir.path().join("chosen.kicad_sym");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link);
+        if linked.is_err() {
+            // Creating links needs a privilege on Windows; nothing to check without one.
+            return;
+        }
+        let regular = open_symbol_file(&link).and_then(|file| file.metadata()).map(|metadata| metadata.is_file());
+        assert!(!matches!(regular, Ok(true)), "a link was followed");
+        assert!(open_symbol_file(&target).unwrap().metadata().unwrap().is_file());
     }
 }

@@ -688,6 +688,15 @@ fn read_only_sessions_cannot_import() {
     assert!(matches!(result, Err(CommandError::OutOfScope { .. })), "{result:?}");
 }
 
+/// Pins that touch in the file connect there as one stack. Placing a mirrored part does not connect its
+/// pins on the way, which a stack that is not connected yet would refuse.
+#[test]
+fn a_mirrored_part_joins_a_stack_of_touching_pins() {
+    let items = place("T:Tri", "Q1", 0.0, 0.0, 0, "") + &place("T:Tri", "Q2", -7.62, 0.0, 180, "") + &place("T:Tri", "Q3", -7.62, 0.0, 0, "y");
+    let project = import(&file(&items), "Mirrored stack").unwrap().project;
+    assert!(nets(&project).iter().any(|pins| pins.is_superset(&net(&["Q1.1", "Q2.1", "Q3.1"]))), "{:?}", nets(&project));
+}
+
 #[test]
 fn the_net_check_refuses_a_project_whose_connections_differ_from_the_file() {
     let imported = import(DIVIDER, "Divider").unwrap();
@@ -765,6 +774,21 @@ fn a_name_used_by_a_label_and_a_power_symbol_is_refused_with_its_name() {
             .concat();
     let refused = import(&file(&items), "Clash");
     assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("`GND`") && m.contains("power symbol")), "{refused:?}");
+}
+
+/// KiCad joins a local label to the power symbol of the same name on its sheet.
+#[test]
+fn a_local_label_joins_the_power_symbol_of_its_name() {
+    let items = [
+        place("T:R", "R1", 0.0, 0.0, 0, ""),
+        place("power:GND", "#PWR01", 0.0, 3.81, 0, ""),
+        place("T:R", "R2", 20.32, 0.0, 0, ""),
+        r#"(label "GND" (at 20.32 3.81 0))"#.into(),
+    ]
+    .concat();
+    let found = nets(&import(&file(&items), "Shared name").unwrap().project);
+    let shared = found.iter().filter(|net| net.iter().any(|pin| pin.starts_with("R1.")) && net.iter().any(|pin| pin.starts_with("R2."))).count();
+    assert_eq!(shared, 1, "{found:?}");
 }
 
 #[test]
@@ -1783,7 +1807,7 @@ fn buses_entries_and_bus_labels_import() {
     assert_eq!(label.style, crate::net_labels::Style::Bus);
     let analysis = project.bus_analysis();
     assert_eq!(analysis.entries.iter().map(|entry| entry.member.clone()).collect::<Vec<_>>(), [Some("D0".into()), Some("D1".into())]);
-    assert_eq!(project.check_buses().total_findings, 0);
+    assert_eq!(project.check_buses(&mut Default::default()).total_findings, 0);
     let notes: Vec<_> = imported.report.notes().collect();
     assert!(!notes.iter().any(|(what, _)| *what == "wire ends that touch nothing"), "wires ending on entries touch them: {notes:?}");
     let saved = encode_documents(imported.project.clone()).unwrap();
@@ -1888,13 +1912,15 @@ fn existing_fixtures_import_byte_identical() {
     }
     let recorded = std::fs::read_to_string(record).unwrap_or_default();
     // `notes-kicad10.kicad_sch` was re-recorded when imported notes kept their line breaks
-    // (#897), and the paired board lines when board IDs got stable seeds (#1110), so code
+    // (#897), and the paired board lines when board IDs got stable seeds (#1110), and the
+    // `zone-keepout.kicad_pcb` pair when a zone's minimum width was imported (#855), so code
     // before #1029 no longer reproduces those digests.
     assert_eq!(
         recorded, found,
         "record the reference with PCBCRAFT_BLESS_IMPORT_DIGESTS=1 on the code before #1029, \
          except notes-kicad10.kicad_sch, which is recorded on the code after #897's multi-line notes, \
-         and the paired board lines, recorded on the code after #1110's stable board IDs"
+         and the paired board lines, recorded on the code after #1110's stable board IDs \
+         (zone-keepout.kicad_pcb after #855's imported minimum width)"
     );
 }
 
@@ -1986,10 +2012,24 @@ fn imported_project_text_variables_drive_scalar_names_and_roundtrip() {
     assert_eq!(encode_documents(reopened).unwrap(), docs);
 }
 
+/// Board text uses the same project aliases before and after a native save.
+#[test]
+fn standard_project_aliases_resolve_after_import_and_reopen() {
+    let settings = json!({"text_variables":{"REVISION":"v0.2","COMPANY":"Workshop"}});
+    let imported = import_with_settings(&file("(label \"Signal\" (at 0 0 0))"), "Expressions", Some(&settings)).unwrap();
+    let docs = encode_documents(imported.project.clone()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    for project in [&imported.project, &reopened] {
+        let result = project.resolve_text(None, "${COMPANY} ${REVISION} @project.Revision");
+        assert_eq!(result.text, "Workshop v0.2 v0.2");
+        assert!(result.unknown.is_empty());
+    }
+}
+
 /// Case-sensitive source variables must not overwrite each other through native case folding.
 #[test]
 fn project_variable_case_collisions_are_refused_without_publishing_partial_settings() {
-    for variables in [json!({"SIGNAL":"A","signal":"B"}), json!({"revision":"C"})] {
+    for variables in [json!({"SIGNAL":"A","signal":"B"}), json!({"revision":"C"}), json!({"Revision":"A","REVISION":"B"}), json!({"DATE":"today"})] {
         let mut imported = import(&file("(label \"Signal\" (at 0 0 0))"), "Expressions").unwrap();
         let before = encode_documents(imported.project.clone()).unwrap();
         let error = super::project_settings::apply(&mut imported, &json!({"text_variables":variables})).unwrap_err();

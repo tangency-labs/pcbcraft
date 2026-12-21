@@ -38,6 +38,29 @@ fn reviewed(session: &mut Session, target: &Value) -> Value {
     params
 }
 
+#[test]
+fn git_adoption_replaces_footprint_and_owning_part_pins_before_offline_reopen() {
+    use super::super::tests::{assert_git_revision, install_git};
+    for owned in [false, true] {
+        let initial = |session: &mut Session, docs: &Documents| {
+            let mut first = docs.clone();
+            first.retain(|_, text| serde_json::from_str::<Value>(text).unwrap()["revision"] != 2);
+            install_git(session, "test", &first, "a");
+        };
+        let (mut session, docs, target) = build_package_fixture(|_| {}, |_| {}, owned, true, initial);
+        assert_git_revision(&session, "footprint", 1, "a");
+        install_git(&mut session, "test", &docs, "b");
+        let mut params = reviewed(&mut session, &target);
+        params["mapping"] = json!({"1":"1","2":["2","9"]});
+        session.apply(APPLY_FOOTPRINT_REVISION, &params).unwrap();
+        assert_git_revision(&session, "footprint", 2, "b");
+        assert_git_revision(&session, "symbol", 1, "a");
+        if owned {
+            assert_git_revision(&session, "part", 2, "b");
+        }
+    }
+}
+
 /// Pad 9 must be explicitly resolved. Copper, placement pose and accepted topology stay in
 /// place; one edit updates all package records and can be undone/redone or opened offline.
 #[test]

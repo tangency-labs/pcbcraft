@@ -22,7 +22,7 @@ icons, artwork, library assets or example project files informed the implementat
 | Reference | Documented feature | PCBcraft direction |
 | --- | --- | --- |
 | [KiCad 10 Schematic Editor](https://docs.kicad.org/10.0/en/eeschema/eeschema.html), Editing symbol properties / Properties Manager | A selection inspector complements a detailed properties dialog; compatible properties can be edited across a selection. | Keep the compact inspector and expanded form on the same command path. Add bulk editing only for explicitly supported common properties. |
-| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin tables can be previewed and validated, and creating pins from them remains later bounded work. |
+| Same manual, Creating and editing symbols | The symbol editor separates graphics, terminals and fields; library edits and schematic-copy edits have different update scopes. Pin tables support larger devices. | Preserve stable terminal identities. Make source versus project-copy editing explicit, and review updates to existing components. Multi-unit authoring is available; pin tables can be previewed and validated, and a table that fits the [symbol generation limits](../capabilities/libraries.md) generates one symbol unit per table unit. Re-importing a changed table previews the differences against the current symbol by terminal number. |
 | [KiCad 10 PCB Editor](https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html), Footprint editor / Footprint pads | Footprint authoring has its own canvas; pads have explicit numbers, geometry and technology. Repeated placement, pad tables, arrays and defaults assist larger packages. | Start with original SMD and plated-hole geometry supported by the native schema. Keep pad numbers distinct from positions and preserve mappings. Provide arrays with automatic unused numbers; leave bulk pad tables for a subsequent slice. |
 | Same manual, Checking footprints | Checks cover courtyard problems, holes/annuli, incompatible layers and copper or silkscreen collisions. | Report the checks actually implemented. A definition passing schema validation must not be presented as manufacturing-qualified or as passing full DRC. |
 | [Altium: Creating a Schematic Symbol](https://www.altium.com/documentation/altium-designer/components-libraries/creating-schematic-symbol) | Graphics and electrically active pin ends are separate; symbol-level and primitive-level properties are contextual. | Keep the selected primitive's inspector separate from definition metadata. Show connection points clearly while editing. |
@@ -85,7 +85,8 @@ history shared by its views. Selection, camera, panel visibility, ribbon tab and
 pending fields belong to individual panes. Closing a pane or non-last window
 retains the document and its unapplied fields; Review edits can recover fields
 from a closed pane. The last window and explicit Quit protect unsaved definitions
-before the ordinary project-close decision. Closing the original native window
+before the ordinary project-close decision. The item an editor creates when you
+first open it has nothing to save until you edit it. Closing the original native window
 preserves the remaining window's identity and services.
 
 Definition pane placements currently last for the application session. While
@@ -109,7 +110,7 @@ acceptance evidence.
 
 ## Authoring basics
 
-[![An editable copy of the Resistor 0603 footprint, showing numbered pads, the reference text, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
+[![An editable copy of the Resistor 0603 footprint in the Footprint Editor, with its pads and reference text on the canvas, its items in the Browser, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
 
 Choose **Symbol Editor** or **Footprint Editor** from the workspace picker.
 The picker remains accessible in compact headers, and each editor's **Library → New**
@@ -126,6 +127,11 @@ launchers; inside an editor it holds document operations.
 The browser tree selects definition metadata or a stable primitive ID.
 Compact and expanded properties share one revision-bound draft, including invalid
 typed lengths; Apply commits once, and Reset discards only those field edits.
+
+A symbol's **Definition** properties group its default fields under their names:
+**Reference**, **Value** and then each optional field. Every group holds that
+field's text settings, such as **Visible**, **Show name** and **Height (mm)**;
+an optional field's group also holds its name and value.
 
 Symbols have integrated pin leads with length, four directions, name/number visibility,
 label sizes and line, inverted, clock or inverted-clock styles. Electrical type is
@@ -205,7 +211,8 @@ positive annulus; circles share one diameter. Slot/pad-stack/mask/paste editing
 is still outside this slice.
 
 Modifier-click and directional selection boxes select groups; the Browser supports
-modifier selection too. Draw/Modify/Copy ribbon groups expose move, quarter-turn
+modifier selection too. It starts collapsed in the Symbol Editor, where the
+[Pin table](#edit-pins-in-a-table) finds pins by number and name. Draw/Modify/Copy ribbon groups expose move, quarter-turn
 rotation, mirrors, delete, duplicate, clipboard and rectangular arrays. An array
 includes its original cell, accepts unit-aware row/column pitches and creates unused
 electrical numbers in row order. The whole operation is one validated undo step.
@@ -259,14 +266,18 @@ The editable JSON envelope has its own versions. Plain single-unit and multi-uni
 symbol drafts start at `pcbcraft-library-item/1` and `pcbcraft-library-item/2`,
 respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
-keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
+keeps that version. Symbols with [swap groups](symbol-schema.md#pin-and-gate-swap-groups) use
+`pcbcraft-library-item/20` and export `pcbcraft-symbol/12`. Footprint drafts use `pcbcraft-library-item/1` by default,
 `pcbcraft-library-item/3` with non-plated holes, `pcbcraft-library-item/4` with
 plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 `pcbcraft-library-item/10` with format-14 extended footprint records, and
 `pcbcraft-library-item/11` with windowed paste openings. A
 footprint draft with a courtyard height or the courtyard requirement uses
 `pcbcraft-library-item/13` until both are removed, and one with filled silkscreen
-artwork uses `pcbcraft-library-item/16` while the fill remains. The envelope records definition identity,
+artwork uses `pcbcraft-library-item/16` while the fill remains. One with a rule area that
+[allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-library-item/17`,
+and one with a [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-library-item/18`.
+A castellated pad selects `pcbcraft-library-item/19` instead. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record and
 a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
 `pcbcraft-library-item/12`)
@@ -300,12 +311,44 @@ the same window is reused instead of opening another, and then shows the selecte
 in place of what it showed before. The document keeps its pane, history and unsaved
 edits. Live clients use `app.library_document_browse` with the editor pane's `view`.
 
+**Edit Library Symbol…** and **Edit Library Footprint…** start from a placed part
+(#1310). They are in the context menu of a symbol or footprint and in its Properties, and
+open the library item beside the schematic or PCB, which stays visible. The editor opens
+the revision the project pins, even when the library has a newer one; publishing then asks
+for the usual [older-base confirmation](native-library-sources.md#edit-and-publish-native-items).
+If the item is already open, its document is shown with its edits kept. One editor pane
+serves every part: the next item replaces the one shown there, and an unchanged document
+then closes. If the one shown has unpublished changes, the app asks first: **Keep open**
+leaves it under **Documents**, **Discard changes** closes it, and **Cancel** stays on it.
+Opening and publishing leave the project unchanged. A highlighted strip above the editor
+canvas names the destination library and the part, for example *Library symbol · Publish writes to
+Workshop, not to J1 in this project*. The Publish dialog adds that projects loading that
+library can use the new revision while the part keeps the revision it pins. Placed
+footprints take a new revision after you review **Libraries → Updates**; placed symbols take
+only a new drawing, name or default value that way, and their pins must keep their connection
+points and names. Any other change is refused. A generic part follows the same rule for a redrawn
+revision of its own symbol; see
+[adopt compatible revisions](native-library-sources.md#adopt-compatible-revisions).
+Both cues disappear once the document is published as a copy under a new identity, and
+live clients read them from `opened_from` (reference, library, item ID and the revision
+pinned when the document was opened)
+in the document's `inspect_editor` entry. The action needs one selected part whose exact pinned
+revision is in a loaded writable library. Otherwise it is disabled, and its hover text gives
+the reason: a read-only library, a library that is not loaded, a conflicting revision, a
+library revision whose content differs from the project's, or an item that exists only in the project. For read-only and project-only items, use **Edit copy**.
+Publishing needs the desktop app, so the action stays disabled in the browser build.
+Live clients select the part and call `app.library_edit_selected` with the `view` and `kind`.
+The command does not ask: a changed document it replaces always stays open.
+
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
 the wider format the draft has moved to or was opened in, and
 [`pcbcraft-footprint/22`](footprint-schema.md) for footprints, including after
 optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork)
-for a footprint with filled silkscreen artwork. Older published and project-pinned revisions
+for a footprint with filled silkscreen artwork, or
+[`pcbcraft-footprint/24`](footprint-schema-v14.md#allow-the-nets-of-some-pads) with a rule area that allows pad nets, or
+[`pcbcraft-footprint/25`](footprint-schema-v14.md#hole-tolerance-and-press-fit) with a hole tolerance or press-fit.
+A castellated pad selects [`pcbcraft-footprint/26`](footprint-schema.md#castellated-pads) instead. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through
@@ -317,7 +360,7 @@ separate draft-file meaning. See [native publication](native-library-sources.md#
 for identity, older-base warnings and write/recovery behavior.
 
 Live MCP switches the five available workspace types through `app.set_workspace`
-and discovers `app.library_new`, `app.library_fork_selected`,
+and discovers `app.library_new`, `app.library_fork_selected`, `app.library_edit_selected`,
 `app.library_edit`, `app.library_view`, `app.library_focus`, `app.library_open`, `app.library_save`
 and `app.library_close`. Forking addresses an explicit source view ID.
 `inspect_editor.workspace` identifies the visible workspace, while
@@ -330,6 +373,14 @@ navigation. `app.set_workspace` accepts source pane and placement; ordinary
 that library revision and use the same engine authoring transactions as the GUI.
 Headless project sessions do not yet host these editor documents. Bulk tables, arbitrary pad shapes, mask/paste, 3D, browser/remote publishing
 and reviewed updates to placed components remain follow-up scope under #78/#79.
+
+### Mark a castellated hole
+
+In the footprint editor, select a circular through-hole pad and check **Castellated**.
+Apply the edit to record the intent. Switching to a surface pad or plated slot
+clears the mark. Placed castellated pads are read-only in Pad Properties; edit
+the library definition instead. This mark does not authorize edge clearance
+exceptions or change fabrication files.
 
 ## Pin type labels
 
@@ -383,6 +434,13 @@ and takes its name and type. A sorted table stays sorted when a pin is added or 
 edit in the sorted column ends. A pin without a native lead shows an empty length
 and keeps no lead unless a length is entered; its style and orientation are
 read-only until then.
+
+The canvas highlights the pin of the row clicked or edited last, and pans when the
+dialog would cover it. The dialog can also be dragged by its title bar. A pin of
+another unit is shown with that unit's drawing while its row is picked. The
+highlight changes neither the selection nor the active unit and ends when the table
+closes. A pin added in the table is highlighted only once **OK** has added it and the
+table is opened again.
 
 While a cell is being edited, the table can be filled from the keyboard. Opening a
 text cell selects its value, so typing replaces it. **Tab** and **Shift+Tab** move

@@ -101,7 +101,7 @@ fn lock_identity_check_skips_an_unlinked_candidate() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vanished.lock");
     let lock = File::create(&path).unwrap();
-    lock.try_lock().unwrap();
+    crate::try_lock(&lock).unwrap();
     let before = lock.metadata().unwrap();
     fs::remove_file(&path).unwrap();
     assert!(!check_lock(&path, &lock, &before).unwrap());
@@ -120,4 +120,44 @@ fn cleanup_refuses_a_busy_gate_then_can_be_retried() {
     drop(gate);
     discard(dir.path(), &id).unwrap();
     assert!(list(dir.path(), None).unwrap().is_empty());
+}
+
+/// On Unix, a forked child before execve holds a duplicate descriptor to the same open file
+/// description (`File::try_clone` reproduces this deterministically). Dropping a recovery lock
+/// must explicitly unlock before closing so listing and re-locking succeed immediately even
+/// while the duplicated descriptor remains open.
+#[cfg(unix)]
+#[test]
+fn dropping_recovery_locks_releases_flock_even_with_cloned_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Cloned"})).unwrap();
+    let documents = encode_documents(session.snapshot().unwrap()).unwrap();
+
+    // EditJournal drop must unlock its entry lock despite an inherited duplicate fd.
+    let journal = EditJournal::create(dir.path(), "cloned", documents).unwrap();
+    let inherited_journal_lock = journal._lock.as_file().try_clone().unwrap();
+    drop(journal);
+    let listed = list(dir.path(), None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "cloned");
+    drop(inherited_journal_lock);
+
+    // Claim drop must unlock its entry lock despite an inherited duplicate fd.
+    let (held, _) = recover(dir.path(), "cloned").unwrap();
+    let inherited_claim_lock = held.lock.as_file().try_clone().unwrap();
+    drop(held);
+    let listed = list(dir.path(), None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "cloned");
+    drop(inherited_claim_lock);
+
+    // Folder gate drop must unlock `.entries.lock` despite an inherited duplicate fd.
+    let gate = entry_gate(dir.path()).unwrap();
+    let inherited_gate = gate.as_file().try_clone().unwrap();
+    drop(gate);
+    let listed = list(dir.path(), None).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "cloned");
+    drop(inherited_gate);
 }
