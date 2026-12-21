@@ -245,6 +245,55 @@ fn shared_store_preserves_other_sessions_pending_reviews() {
     assert_eq!(jobs.live_receipts(), 1);
 }
 
+/// Closed collected and stale receipts return NotFound to other sessions while preserving owner replies.
+#[test]
+fn closed_receipts_stay_isolated_across_sessions() {
+    let mut first = routing_fixture();
+    let mut second = routing_fixture();
+    let mut jobs = RoutingJobs::default();
+
+    // Collected receipt: owner sees already collected; another session sees NotFound.
+    let RoutingAsk::Pending { receipt: collected, .. } = jobs.submit(&first.session, five_track_job(&first), 1).unwrap() else {
+        panic!("one phase must not finish the review");
+    };
+    assert_eq!(jobs.ask(&first.session, collected, 3).unwrap().state(), "done");
+    assert!(matches!(jobs.ask(&second.session, collected, 1), Err(CommandError::NotFound(_))));
+    let already_collected = CommandError::Unavailable(format!("routing receipt {collected} was already collected"));
+    assert_eq!(jobs.ask(&first.session, collected, 1).unwrap_err(), already_collected);
+
+    // Stale receipt retired via ask: owner sees StaleRevision; another session sees NotFound.
+    let RoutingAsk::Pending { receipt: stale_on_ask, .. } = jobs.submit(&first.session, five_track_job(&first), 0).unwrap() else {
+        panic!("a zero wait must return a receipt");
+    };
+    edit_board(&mut first);
+    let first_stale = CommandError::StaleRevision { current: first.session.revision() };
+    assert_eq!(jobs.ask(&first.session, stale_on_ask, 4).unwrap_err(), first_stale);
+    assert!(matches!(jobs.ask(&second.session, stale_on_ask, 1), Err(CommandError::NotFound(_))));
+    assert_eq!(jobs.ask(&first.session, stale_on_ask, 1).unwrap_err(), first_stale);
+
+    // Stale receipt retired via submit: owner sees StaleRevision; another session sees NotFound.
+    let RoutingAsk::Pending { receipt: stale_on_submit, .. } = jobs.submit(&second.session, five_track_job(&second), 0).unwrap() else {
+        panic!("a zero wait must return a receipt");
+    };
+    edit_board(&mut second);
+    assert_eq!(jobs.submit(&second.session, five_track_job(&second), 0).unwrap().state(), "pending");
+    let second_stale = CommandError::StaleRevision { current: second.session.revision() };
+    assert!(matches!(jobs.ask(&first.session, stale_on_submit, 1), Err(CommandError::NotFound(_))));
+    assert_eq!(jobs.ask(&second.session, stale_on_submit, 1).unwrap_err(), second_stale);
+
+    // Dropping the owning session keeps its closed receipt isolated from a newly created session.
+    let dropped_receipt = {
+        let ephemeral = routing_fixture();
+        let RoutingAsk::Pending { receipt, .. } = jobs.submit(&ephemeral.session, five_track_job(&ephemeral), 1).unwrap() else {
+            panic!("one phase must not finish the review");
+        };
+        assert_eq!(jobs.ask(&ephemeral.session, receipt, 3).unwrap().state(), "done");
+        receipt
+    };
+    let fresh = routing_fixture();
+    assert!(matches!(jobs.ask(&fresh.session, dropped_receipt, 1), Err(CommandError::NotFound(_))));
+}
+
 /// After an edit and undo, a fresh submission reclaims the stale slots before checking capacity.
 #[test]
 fn stale_jobs_do_not_hold_receipt_capacity() {

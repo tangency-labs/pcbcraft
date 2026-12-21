@@ -8,6 +8,7 @@
 //! edits the board.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use serde::Serialize;
 use uuid::Uuid;
@@ -20,8 +21,9 @@ use crate::board::work::{Progress, Source};
 /// evicted to make room. Collect or cancel one first.
 pub const MAX_LIVE_ROUTING_RECEIPTS: usize = 4;
 
-/// Closed receipts remembered so that asking again answers "already collected" or "stale"
-/// instead of "unknown". The oldest closed receipt is forgotten first and then reads as unknown.
+/// Closed receipts remembered so that the owning session asking again answers "already collected"
+/// or "stale" instead of "unknown". The oldest closed receipt is forgotten first and then reads
+/// as unknown.
 pub const MAX_CLOSED_ROUTING_RECEIPTS: usize = 64;
 
 /// Phases of a finished run: build the candidate, check the baseline, check the candidate,
@@ -222,6 +224,20 @@ enum Closed {
     Stale,
 }
 
+/// Retained status for one closed receipt, scoped to the session that captured it.
+struct ClosedReceipt {
+    receipt: RoutingReceipt,
+    session: Arc<()>,
+    why: Closed,
+}
+
+impl ClosedReceipt {
+    /// Whether `session` owns this closed receipt.
+    fn belongs_to(&self, session: &Session) -> bool {
+        Arc::ptr_eq(&self.session, &session.clearance_identity)
+    }
+}
+
 /// Host-owned routing jobs behind receipts: runtime state outside [`Session`], so it is never
 /// cloned into snapshots, saved or recorded in undo history.
 ///
@@ -229,14 +245,15 @@ enum Closed {
 /// Only the capturing session can advance a job or retire it as stale after a board, revision,
 /// opening or pour policy change. Hosts can cancel abandoned jobs by receipt when a session closes.
 ///
-/// A report can be collected at most once. Repeat asks return “already collected” or
-/// [`CommandError::StaleRevision`] for the last 64 collected or stale receipts
-/// ([`MAX_CLOSED_ROUTING_RECEIPTS`]). The oldest record is evicted first; subsequent asks
-/// for that receipt return [`CommandError::NotFound`].
+/// A report can be collected at most once. Repeat asks from the owning session return “already
+/// collected” or [`CommandError::StaleRevision`] for the last 64 collected or stale receipts
+/// ([`MAX_CLOSED_ROUTING_RECEIPTS`]); another session receives [`CommandError::NotFound`]. The
+/// oldest record is evicted first; subsequent asks for that receipt return
+/// [`CommandError::NotFound`].
 #[derive(Default)]
 pub struct RoutingJobs {
     live: BTreeMap<RoutingReceipt, RoutingJob>,
-    closed: VecDeque<(RoutingReceipt, Closed)>,
+    closed: VecDeque<ClosedReceipt>,
 }
 
 impl std::fmt::Debug for RoutingJobs {
@@ -276,11 +293,15 @@ impl RoutingJobs {
 
     /// Advance the receipt's job by up to `budget` phases. Returns `pending` with progress, or
     /// `done` once. A refusal from the review is also returned once and closes the receipt.
+    ///
+    /// If `session` does not own the receipt (whether live or in the retained closed history),
+    /// returns [`CommandError::NotFound`] without advancing, removing or disclosing the job.
     pub fn ask(&mut self, session: &Session, receipt: RoutingReceipt, budget: usize) -> Result<RoutingAsk, CommandError> {
         let Some(job) = self.live.get_mut(&receipt) else {
-            return Err(match self.closed.iter().find(|(closed, _)| *closed == receipt) {
-                Some((_, Closed::Collected)) => CommandError::Unavailable(format!("routing receipt {receipt} was already collected")),
-                Some((_, Closed::Stale)) => CommandError::StaleRevision { current: session.revision() },
+            let closed = self.closed.iter().find_map(|entry| (entry.receipt == receipt && entry.belongs_to(session)).then_some(entry.why));
+            return Err(match closed {
+                Some(Closed::Collected) => CommandError::Unavailable(format!("routing receipt {receipt} was already collected")),
+                Some(Closed::Stale) => CommandError::StaleRevision { current: session.revision() },
                 None => CommandError::NotFound(format!("unknown routing receipt {receipt}")),
             });
         };
@@ -290,16 +311,18 @@ impl RoutingJobs {
         // Pour authority may also change while a phase is running.
         let done = job.source.is_current(session) && job.step(budget);
         if !job.source.is_current(session) {
-            self.live.remove(&receipt);
-            self.close(receipt, Closed::Stale);
+            if let Some(removed) = self.live.remove(&receipt) {
+                self.close(receipt, removed.source.session, Closed::Stale);
+            }
             return Err(CommandError::StaleRevision { current: session.revision() });
         }
         if !done {
             return Ok(RoutingAsk::Pending { receipt, progress: job.progress() });
         }
         let answer = finished(job);
-        self.live.remove(&receipt);
-        self.close(receipt, Closed::Collected);
+        if let Some(removed) = self.live.remove(&receipt) {
+            self.close(receipt, removed.source.session, Closed::Collected);
+        }
         answer
     }
 
@@ -318,6 +341,7 @@ impl RoutingJobs {
         self.live.len()
     }
 
+    /// Remove this session's stale live jobs and record each receipt as stale for that session.
     fn retire_stale(&mut self, session: &Session) {
         let stale: Vec<_> = self
             .live
@@ -326,22 +350,25 @@ impl RoutingJobs {
             .map(|(&receipt, _)| receipt)
             .collect();
         for receipt in stale {
-            self.live.remove(&receipt);
-            self.close(receipt, Closed::Stale);
+            if let Some(job) = self.live.remove(&receipt) {
+                self.close(receipt, job.source.session, Closed::Stale);
+            }
         }
     }
 
-    fn close(&mut self, receipt: RoutingReceipt, why: Closed) {
+    /// Record a closed receipt with its owning session, evicting the oldest entry at capacity.
+    fn close(&mut self, receipt: RoutingReceipt, session: Arc<()>, why: Closed) {
         if self.closed.len() >= MAX_CLOSED_ROUTING_RECEIPTS {
             self.closed.pop_front();
         }
-        self.closed.push_back((receipt, why));
+        self.closed.push_back(ClosedReceipt { receipt, session, why });
     }
 
+    /// Draw a random receipt distinct from every live and retained closed entry across sessions.
     fn fresh_receipt(&self) -> Result<RoutingReceipt, CommandError> {
         for _ in 0..4 {
             let receipt = RoutingReceipt::fresh()?;
-            if !self.live.contains_key(&receipt) && !self.closed.iter().any(|(closed, _)| *closed == receipt) {
+            if !self.live.contains_key(&receipt) && !self.closed.iter().any(|entry| entry.receipt == receipt) {
                 return Ok(receipt);
             }
         }

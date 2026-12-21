@@ -194,12 +194,13 @@
   and stage progress; later asks advance the job by their own budget and return `pending` or
   `done`. A report can be collected at most once. An edit, undo, redo, reopen or pour change
   since capture makes the job stale, so the store discards it without publishing a report.
-  The store remembers the last 64 collected or stale receipts. A repeat ask returns “already
-  collected” or `StaleRevision` while the record is retained. The oldest record is evicted first;
-  asking for an evicted receipt returns `NotFound`. Sessions sharing a store share four live
-  slots. A submit retires only that session’s stale jobs and is refused if the store is still
-  full. Asking from another session returns `NotFound` for a live receipt without disturbing the
-  review. Hosts should cancel outstanding receipts when a session closes. Receipts are
+  The store remembers the last 64 collected or stale receipts. While a record is retained, a
+  repeat ask from the owning session returns “already collected” or `StaleRevision`. The oldest
+  record is evicted first; asking for an evicted receipt returns `NotFound`. Sessions sharing a
+  store share four live slots. A submit retires only that session’s stale jobs and is refused if
+  the store is still full. Asking from another session returns `NotFound` for both live and
+  closed receipts without disturbing the review. Hosts should cancel outstanding receipts when a
+  session closes. Receipts are
   runtime state only: never saved, never in undo history, with no format number. Requesting and
   asking are read-only. No MCP command exposes routing receipts yet.
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
