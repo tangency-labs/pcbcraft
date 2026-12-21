@@ -571,7 +571,7 @@ fn coverage_on_circular_board_uses_exact_circle_area_even_below_one_micron() {
     // Oversized zone strictly enclosing the 10 mm circle -> denominator must be exact π r².
     let oversized = [[-15_000_000, -15_000_000], [15_000_000, -15_000_000], [15_000_000, 15_000_000], [-15_000_000, 15_000_000]]
         .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    let options = Options { remove_islands: false, ..view(&s).zones()[0].options };
+    let options = Options { remove_unconnected_islands: false, ..view(&s).zones()[0].options };
     s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"points":oversized,"options":options,"expected_revision":s.revision()})).unwrap();
 
     let exact_circle_area = std::f64::consts::PI * (r as f64) * (r as f64);

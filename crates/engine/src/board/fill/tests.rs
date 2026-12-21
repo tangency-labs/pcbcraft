@@ -404,7 +404,7 @@ fn overlapping_straight_outlines_with_curved_cutout_pour_and_export() {
         .unwrap();
     // Zone [19,9]-[21,11] mm crosses the internal rectangle edge x = 20 mm; retain floating islands.
     let zone = view(&s).zones()[0].id;
-    let options = Options { remove_islands: false, ..view(&s).zones()[0].options };
+    let options = Options { remove_unconnected_islands: false, ..view(&s).zones()[0].options };
     s.apply(
         super::super::zones::SET_ZONE,
         &json!({"zone":zone,"points":rect(19_000_000, 9_000_000, 21_000_000, 11_000_000),"options":options,"expected_revision":s.revision()}),
@@ -447,7 +447,7 @@ fn overlapping_curved_outlines_pour_across_internal_arc() {
     )
     .unwrap();
     let zone = view(&s).zones()[0].id;
-    let options = Options { remove_islands: false, ..view(&s).zones()[0].options };
+    let options = Options { remove_unconnected_islands: false, ..view(&s).zones()[0].options };
     let strip = [[-1_000_000, -1_000_000], [11_000_000, -1_000_000], [11_000_000, 1_000_000], [-1_000_000, 1_000_000]]
         .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"points":strip,"options":options,"expected_revision":s.revision()})).unwrap();
