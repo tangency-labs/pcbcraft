@@ -1033,7 +1033,7 @@ fn detached_insert_selection_targets_origin_and_close_dismisses_dialog() {
     let capture = source
         .state_mut()
         .session
-        .execute(CAPTURE, &json!({"sheet": source_sheet.id(), "name": "Single Part", "objects": [format!("symbol-{first_sym}")]}))
+        .execute(CAPTURE, &json!({"sheet": source_sheet.id(), "name": "Single Part", "items": Selection::one_symbol(first_sym)}))
         .unwrap();
     let block_text = capture["block"]["text"].as_str().unwrap().to_owned();
 
