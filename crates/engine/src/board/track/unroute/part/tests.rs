@@ -2149,7 +2149,7 @@ fn unroute_part_net_tie_validation_respects_via_span() {
         rules.clearance_nm = 0;
         session.apply(SET_RULES, &json!({"board": board, "rules": rules, "expected_revision": session.revision()})).unwrap();
 
-        let layers = copper_layers(&session);
+        let layers = crate::board::track::copper_stack(session.project().unwrap());
         assert_eq!(layers.len(), 4);
         let [_, _, l3, l4] = [layers[0], layers[1], layers[2], layers[3]];
 
@@ -2264,7 +2264,7 @@ fn unroute_part_one_junction_respects_via_span_on_four_layer_bypass() {
         rules.clearance_nm = 0;
         session.apply(SET_RULES, &json!({"board": board, "rules": rules, "expected_revision": session.revision()})).unwrap();
 
-        let layers = copper_layers(&session);
+        let layers = crate::board::track::copper_stack(session.project().unwrap());
         assert_eq!(layers.len(), 4);
         let [l1, l2, _, l4] = [layers[0], layers[1], layers[2], layers[3]];
         let point = |x_nm, y_nm| Point { x_nm, y_nm };
