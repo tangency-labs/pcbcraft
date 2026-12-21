@@ -373,6 +373,12 @@ enum OutlineGuard {
 }
 
 impl OutlineGuard {
+    /// Prepare the board-outline guard for export from the board's current outline and effective
+    /// edge-clearance rule.
+    ///
+    /// # Errors
+    /// Propagates unresolved footprint cut-outs for curved outlines, and invalid closed-outline or
+    /// void-offset geometry for straight-only outlines.
     fn new(view: BoardView<'_>) -> Result<Self, String> {
         let outline = view.outline_edges();
         let clearance_nm = view.effective_rules().values.edge_clearance_nm;
@@ -385,6 +391,12 @@ impl OutlineGuard {
         Ok(Self::Straight(grown))
     }
 
+    /// Verify that `island` stays on the board and keeps the effective edge clearance from every
+    /// boundary edge and cut-out before export writes it to Gerber.
+    ///
+    /// # Errors
+    /// Returns a [`PourRefusal`] located on the offending overlap or island when the island enters
+    /// a cut-out, violates the required edge clearance, or cannot be validated against the outline.
     fn check(&self, island: &Regions) -> Result<(), PourRefusal> {
         let at = |region: &Regions| board_point(middle(region));
         match self {

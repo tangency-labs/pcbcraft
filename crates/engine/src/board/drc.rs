@@ -1890,25 +1890,38 @@ pub(super) struct OutlineContour {
 }
 
 impl OutlineContour {
-    /// The enclosed area along true arcs, or `None` when two edges meet anywhere but at the
-    /// corner neighbours share or an arc does not resolve. Coordinates are taken from the first corner, which
-    /// keeps the products small on boards drawn far from the origin.
-    fn area_nm2(&self) -> Option<f64> {
+    /// Whether this closed contour is simple: no two edges meet anywhere other than at a corner
+    /// shared by neighbours, and every arc resolves.
+    pub(super) fn is_simple(&self) -> bool {
         let count = self.edges.len();
+        if count == 0 {
+            return false;
+        }
         for (i, &edge) in self.edges.iter().enumerate() {
             let next = self.edges[(i + 1) % count];
             // Two edges close a contour between them and share both corners.
             let corners = if count == 2 { [edge.start(), next.start()] } else { [next.start(); 2] };
             if neighbours_cross(edge, next, &corners) {
-                return None;
+                return false;
             }
             for (j, &other) in self.edges.iter().enumerate().skip(i + 2) {
                 let neighbours = i == 0 && j + 1 == count;
                 if !neighbours && bounds_meet(edge.bounds(), other.bounds()) && contour_edges_meet(edge, other) {
-                    return None;
+                    return false;
                 }
             }
         }
+        true
+    }
+
+    /// The enclosed area along true arcs, or `None` when two edges meet anywhere but at the
+    /// corner neighbours share or an arc does not resolve. Coordinates are taken from the first corner, which
+    /// keeps the products small on boards drawn far from the origin.
+    fn area_nm2(&self) -> Option<f64> {
+        if !self.is_simple() {
+            return None;
+        }
+        let count = self.edges.len();
         let origin = self.edges.first()?.start();
         let mut doubled = 0.;
         for (i, &edge) in self.edges.iter().enumerate() {
@@ -1998,6 +2011,9 @@ pub(super) struct Outline {
     ambiguous: Vec<(Point, Vec<Uuid>)>,
     pub(super) edges: Vec<OutlineEdge>,
     cutout_error: Option<(Point, Vec<Uuid>, String)>,
+    /// Cached exact union per multi-contour component (`None` for single-contour components),
+    /// lazily built when curved-outline validation needs resolved component boundaries.
+    resolved_unions: std::sync::OnceLock<Result<Vec<Option<Regions>>, String>>,
 }
 
 pub(super) struct OutlineEdge {
@@ -2565,7 +2581,17 @@ impl BoardView<'_> {
             component_count += 1;
         }
         ambiguous.sort_by(|a, b| a.1.cmp(&b.1));
-        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges, cutout_error }
+        Outline {
+            drawn: !outline.is_empty(),
+            polygons,
+            drawings,
+            component,
+            component_count,
+            ambiguous,
+            edges,
+            cutout_error,
+            resolved_unions: std::sync::OnceLock::new(),
+        }
     }
 }
 

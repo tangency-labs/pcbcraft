@@ -13,7 +13,7 @@ use crate::{
     schematic::Point,
 };
 use pcbcraft_geometry::{
-    planar::{Operation, Regions},
+    planar::{Edge, Operation, Regions, TOLERANCE_NM},
     substrate::{self, BoardPoint, MAX_OUTLINE_POINTS, OutlinePath},
 };
 
@@ -57,14 +57,18 @@ impl Outline {
         Ok(())
     }
 
-    /// Validate each connected piece against the original outline, never the pour polygon.
-    /// Since no physical edge may cross the copper, one on-board witness per piece also
-    /// excludes copper wholly outside the board or wholly inside a cut-out.
+    /// Validate each connected piece against the original outline's resolved component boundaries,
+    /// never the pour polygon. Single-contour components check their original contour edges
+    /// directly; multi-contour components whose drawings meet are unioned exactly first so internal
+    /// unioned edges do not reject clearance-compliant copper while every outer and hole boundary
+    /// of the union is still enforced. Since no physical boundary edge may cross the copper, one
+    /// on-board witness per piece also excludes copper wholly outside the board or wholly inside a
+    /// cut-out.
     pub(in crate::board) fn clears_copper(&self, copper: &Regions, clearance_nm: i64) -> Result<bool, String> {
         use crate::board::{arc::geometry::CONTACT_TOLERANCE_NM, geometry::radial_join};
-        use pcbcraft_geometry::planar::Edge;
 
         self.check_cutouts()?;
+        let unions = self.resolved_component_unions()?;
 
         let xy = |p: Point| [p.x_nm as f64, p.y_nm as f64];
         let required = clearance_nm as f64 - CONTACT_TOLERANCE_NM;
@@ -75,29 +79,63 @@ impl Outline {
                 copper.segment_gap_nm(a, b).map(|gap| gap.is_some_and(|distance| distance < required))
             }
         };
-        for edge in self.polygons.iter().flat_map(|p| &p.edges) {
-            let violation = match *edge {
-                ContourEdge::Line(a, b) => line(xy(a), xy(b)),
-                ContourEdge::Arc(arc) => {
-                    if let Some(((x, y), (u, v))) = radial_join(arc)
-                        && line([x, y], [u, v]).map_err(|e| e.to_string())?
-                    {
-                        return Ok(false);
+        let arc_violates = |center, radius, start, sweep| {
+            if clearance_nm == 0 {
+                copper.arc_penetrates(center, radius, start, sweep)
+            } else {
+                copper.arc_gap_nm(center, radius, start, sweep).map(|gap| gap.is_some_and(|distance| distance < required))
+            }
+        };
+
+        // Check every single-contour component against its original authored edges.
+        for (contour, &component) in self.polygons.iter().zip(&self.component) {
+            if unions[component].is_some() {
+                continue;
+            }
+            for edge in &contour.edges {
+                let violation = match *edge {
+                    ContourEdge::Line(a, b) => line(xy(a), xy(b)),
+                    ContourEdge::Arc(arc) => {
+                        if let Some(((x, y), (u, v))) = radial_join(arc)
+                            && line([x, y], [u, v]).map_err(|e| e.to_string())?
+                        {
+                            return Ok(false);
+                        }
+                        let (start, sweep, sign) = arc_angles(arc);
+                        arc_violates(xy(arc.center), arc_radius(arc), start, sign * sweep)
                     }
-                    let (start, sweep, sign) = arc_angles(arc);
-                    if clearance_nm == 0 {
-                        copper.arc_penetrates(xy(arc.center), arc_radius(arc), start, sign * sweep)
-                    } else {
-                        copper
-                            .arc_gap_nm(xy(arc.center), arc_radius(arc), start, sign * sweep)
-                            .map(|gap| gap.is_some_and(|distance| distance < required))
-                    }
+                };
+                if violation.map_err(|e| e.to_string())? {
+                    return Ok(false);
                 }
-            };
-            if violation.map_err(|e| e.to_string())? {
-                return Ok(false);
             }
         }
+
+        // Check every multi-contour component against the exact outer and hole boundaries of its
+        // union, excluding internal edges swallowed by the union.
+        for union in unions.iter().flatten() {
+            for boundary in union.boundaries().map_err(|e| e.to_string())? {
+                for loop_edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+                    let count = loop_edges.len();
+                    for (index, &edge) in loop_edges.iter().enumerate() {
+                        let violation = match edge {
+                            Edge::Line { start_nm } => {
+                                let (Edge::Line { start_nm: end_nm } | Edge::Arc { start_nm: end_nm, .. }) = loop_edges[(index + 1) % count];
+                                line(start_nm, end_nm)
+                            }
+                            Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
+                                let start = (start_nm[1] - center_nm[1]).atan2(start_nm[0] - center_nm[0]);
+                                arc_violates(center_nm, radius_nm, start, sweep_rad)
+                            }
+                        };
+                        if violation.map_err(|e| e.to_string())? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+
         // At zero clearance even every vertex can lie on the outline (for example,
         // a diamond inscribed in a circular hole). Classify a strict interior grid
         // point instead. Erosion only proposes a witness; check it against the
@@ -105,7 +143,7 @@ impl Outline {
         if clearance_nm == 0 {
             for island in copper.islands() {
                 let point = interior_witness(&island)?;
-                if !self.on_board(point) {
+                if !self.on_board_resolved(point, unions)? {
                     return Ok(false);
                 }
             }
@@ -114,11 +152,45 @@ impl Outline {
         // Positive integer clearance exceeds the displacement from rounding.
         for boundary in copper.boundaries().map_err(|e| e.to_string())? {
             let (Edge::Line { start_nm } | Edge::Arc { start_nm, .. }) = boundary.outer.first().ok_or("Empty copper boundary")?;
-            if !self.on_board(Point { x_nm: start_nm[0].round() as i64, y_nm: start_nm[1].round() as i64 }) {
+            if !self.on_board_resolved(Point { x_nm: start_nm[0].round() as i64, y_nm: start_nm[1].round() as i64 }, unions)? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Resolve the exact original board material without chord flattening or sub-micron fill
+    /// insets, preserving true circular arcs, component unions and even-odd cut-out nesting.
+    /// Straight-only outlines return the exact material of [`Outline::closed_material`].
+    ///
+    /// # Errors
+    /// Refuses an outline whose footprint cut-outs do not fit it, a self-crossing curved contour,
+    /// or contours the planar kernel cannot build.
+    pub(in crate::board) fn exact_material(&self) -> Result<Regions, String> {
+        if !self.has_curved_contours() {
+            let (board, _) = self.closed_material()?;
+            return Ok(board);
+        }
+        self.check_cutouts()?;
+        let unions = self.resolved_component_unions()?;
+        let mut components = vec![None; self.component_count];
+        for (index, union) in unions.iter().enumerate() {
+            if let Some(region) = union {
+                components[index] = Some(region.clone());
+            }
+        }
+        for (contour, &component) in self.polygons.iter().zip(&self.component) {
+            if components[component].is_none() {
+                components[component] = Some(exact_contour_material(contour)?);
+            }
+        }
+        let depths = self.component_depths_resolved(unions)?;
+        let nested = components
+            .into_iter()
+            .zip(depths)
+            .map(|(material, depth)| Ok((depth, material.unwrap_or_default())))
+            .collect::<Result<Vec<_>, String>>()?;
+        even_odd(nested)
     }
 
     /// Resolve the board material like [`Outline::closed_material`], also when closed contours,
@@ -148,9 +220,10 @@ impl Outline {
         for (points, &component) in flattened.into_iter().zip(&self.component) {
             components[component].push(contour_material(&points)?);
         }
+        let unions = self.resolved_component_unions()?;
         let nested = components
             .iter()
-            .zip(self.component_depths())
+            .zip(self.component_depths_resolved(unions)?)
             .map(|(parts, depth)| Ok((depth, Regions::union_all(parts).map_err(|error| error.to_string())?)))
             .collect::<Result<Vec<_>, String>>()?;
         let mut board = even_odd(nested)?;
@@ -160,11 +233,58 @@ impl Outline {
         Ok(FlatMaterial { board, chord_error_nm: OUTLINE_CHORD_ERROR_NM })
     }
 
+    /// Lazily build the exact union for each multi-contour component (`None` for single-contour
+    /// components). Cached on the outline so repeated island checks pay the union once.
+    fn resolved_component_unions(&self) -> Result<&[Option<Regions>], String> {
+        self.resolved_unions
+            .get_or_init(|| {
+                let mut counts = vec![0usize; self.component_count];
+                for &component in &self.component {
+                    counts[component] += 1;
+                }
+                let mut grouped = vec![Vec::new(); self.component_count];
+                for (contour, &component) in self.polygons.iter().zip(&self.component) {
+                    if counts[component] > 1 {
+                        grouped[component].push(exact_contour_material(contour)?);
+                    }
+                }
+                grouped
+                    .into_iter()
+                    .map(|parts| {
+                        if parts.is_empty() {
+                            Ok(None)
+                        } else {
+                            Regions::union_all(&parts).map(Some).map_err(|error| error.to_string())
+                        }
+                    })
+                    .collect()
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    /// Even-odd parity of the boundary-meeting components containing `point`, using the exact
+    /// union for multi-contour components so a point on an internal seam between meeting drawings
+    /// stays inside its component.
+    fn on_board_resolved(&self, point: Point, unions: &[Option<Regions>]) -> Result<bool, String> {
+        let mut around = 0usize;
+        for union in unions.iter().flatten() {
+            if union.contains([point.x_nm, point.y_nm]).map_err(|e| e.to_string())? == Some(true) {
+                around += 1;
+            }
+        }
+        for (contour, &component) in self.polygons.iter().zip(&self.component) {
+            if unions[component].is_none() && in_contour(point, contour) {
+                around += 1;
+            }
+        }
+        Ok(around % 2 == 1)
+    }
+
     /// The number of other boundary-meeting components around each component, decided with the
     /// true arcs at the first vertex of its first contour. Components never meet one another, so
-    /// that one vertex is inside a contour of another component exactly when the whole component
-    /// is; a vertex inside several contours of one component counts that component once.
-    fn component_depths(&self) -> Vec<usize> {
+    /// that one vertex is inside another component exactly when the whole component is.
+    fn component_depths_resolved(&self, unions: &[Option<Regions>]) -> Result<Vec<usize>, String> {
         let mut first = vec![None; self.component_count];
         for (contour, &component) in self.polygons.iter().zip(&self.component) {
             if first[component].is_none() {
@@ -175,17 +295,69 @@ impl Outline {
             .iter()
             .enumerate()
             .map(|(index, vertex)| {
-                let Some(vertex) = *vertex else { return 0 };
-                let mut around = vec![false; self.component_count];
-                for (contour, &component) in self.polygons.iter().zip(&self.component) {
-                    if component != index && !around[component] && in_contour(vertex, contour) {
-                        around[component] = true;
+                let Some(vertex) = *vertex else { return Ok(0) };
+                let mut depth = 0usize;
+                for (other, union) in unions.iter().enumerate() {
+                    if other != index
+                        && let Some(region) = union
+                        && region.contains([vertex.x_nm, vertex.y_nm]).map_err(|e| e.to_string())? == Some(true)
+                    {
+                        depth += 1;
                     }
                 }
-                around.iter().filter(|&&inside| inside).count()
+                for (contour, &component) in self.polygons.iter().zip(&self.component) {
+                    if component != index && unions[component].is_none() && in_contour(vertex, contour) {
+                        depth += 1;
+                    }
+                }
+                Ok(depth)
             })
             .collect()
     }
+}
+
+/// Build the exact planar region inside one closed contour without approximating its arcs.
+///
+/// # Errors
+/// Refuses a self-crossing curved contour, an invalid arc, or a contour the planar kernel cannot
+/// build.
+fn exact_contour_material(contour: &OutlineContour) -> Result<Regions, String> {
+    if !contour.curved {
+        let points: Vec<_> = contour.edges.iter().map(|edge| edge.start()).collect();
+        return contour_material(&points);
+    }
+    if !contour.is_simple() {
+        return Err("A curved Board Outline drawing crosses itself.".into());
+    }
+    let mut edges = Vec::with_capacity(contour.edges.len());
+    for &edge in &contour.edges {
+        match edge {
+            ContourEdge::Line(start, end) => {
+                if start != end {
+                    edges.push(Edge::Line { start_nm: [start.x_nm as f64, start.y_nm as f64] });
+                }
+            }
+            ContourEdge::Arc(arc) => {
+                let (start, sweep, sign) = arc_angles(arc);
+                let radius = arc_radius(arc);
+                if !start.is_finite() || !sweep.is_finite() || !radius.is_finite() || sweep <= 0.0 || radius <= 0.0 {
+                    return Err("The curved Board Outline has an invalid arc.".into());
+                }
+                edges.push(Edge::Arc {
+                    start_nm: [arc.start.x_nm as f64, arc.start.y_nm as f64],
+                    center_nm: [arc.center.x_nm as f64, arc.center.y_nm as f64],
+                    radius_nm: radius,
+                    sweep_rad: sign * sweep,
+                });
+                if let Some(((x, y), (u, v))) = crate::board::geometry::radial_join(arc)
+                    && (u - x).hypot(v - y) > TOLERANCE_NM
+                {
+                    edges.push(Edge::Line { start_nm: [x, y] });
+                }
+            }
+        }
+    }
+    Regions::line_arc_loop(&edges).map_err(|error| error.to_string())
 }
 
 /// Try the centre first, then move a few grid steps inside concave or hollow copper.

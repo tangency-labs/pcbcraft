@@ -176,6 +176,20 @@ fn a_notch_tangent_to_the_board_sides_flattens_to_valid_material() {
     }
 }
 
+/// An outline of closed contours with explicit boundary-meeting component assignments.
+fn outline_with_components(polygons: Vec<OutlineContour>, component: Vec<usize>) -> Outline {
+    let count = polygons.len();
+    let component_count = component.iter().copied().max().map_or(0, |m| m + 1);
+    Outline {
+        drawn: true,
+        drawings: vec![Uuid::nil(); count],
+        component,
+        component_count,
+        polygons,
+        ..Outline::default()
+    }
+}
+
 /// Inspect the resolved stock itself, before the fill's clearance is applied.
 #[test]
 fn submicron_rules_keep_the_true_circular_void_empty() {
@@ -186,4 +200,63 @@ fn submicron_rules_keep_the_true_circular_void_empty() {
         assert!(stock.board.boolean(&disc, Operation::Intersection).unwrap().is_empty());
         assert_eq!(stock.board.contains([11_002_000, 10_000_000]).unwrap(), Some(true));
     }
+}
+
+/// Exact material preserves the true circular arcs and cut-outs without chord approximation or
+/// the sub-micron fill inset, and refuses a self-crossing curved contour.
+#[test]
+fn exact_material_preserves_original_arcs_without_submicron_inset() {
+    let r = 10_000_000_i64;
+    let circular = outline(vec![circle(p(0, 0), r)]);
+    let exact = circular.exact_material().unwrap();
+    let expected = std::f64::consts::PI * (r as f64) * (r as f64);
+    let exact_area = exact.area().unwrap().value_nm2;
+    assert!((exact_area - expected).abs() < 1e3, "exact area {exact_area} nm² != {expected} nm²");
+    // Fill stock at sub-micron clearance is strictly smaller (chords + 500 nm inset).
+    let flat_zero = circular.flattened_material(0).unwrap().board.area().unwrap().value_nm2;
+    assert!(flat_zero < exact_area - 1e9, "flat stock {flat_zero} should stay strictly smaller than exact {exact_area}");
+
+    // Outer square, circular cut-out, and nested inner square island.
+    let nested = outline(vec![square(0, 0, 40_000_000), circle(p(20_000_000, 20_000_000), 10_000_000), square(18_000_000, 18_000_000, 4_000_000)]);
+    let nested_area = nested.exact_material().unwrap().area().unwrap().value_nm2;
+    let expected_nested = 40e6 * 40e6 - std::f64::consts::PI * 10e6 * 10e6 + 4e6 * 4e6;
+    assert!((nested_area - expected_nested).abs() < 1e4, "nested area {nested_area} != {expected_nested}");
+
+    // Self-crossing curved contour is refused explicitly.
+    let a = p(0, 0);
+    let b = p(10_000_000, 0);
+    let c = p(0, 10_000_000);
+    let d = p(10_000_000, 10_000_000);
+    let arc = ArcEdge { center: p(5_000_000, 0), start: a, end: b, direction: Direction::Clockwise };
+    let bowtie = contour(vec![ContourEdge::Arc(arc), ContourEdge::Line(b, c), ContourEdge::Line(c, d), ContourEdge::Line(d, a)]);
+    assert!(outline(vec![bowtie]).exact_material().is_err());
+}
+
+/// Meeting outlines in one union component validate against the union's resolved outer and hole
+/// boundaries rather than internal authored edges, while still enforcing outer and cut-out rules.
+#[test]
+fn clears_copper_unions_meeting_contours_and_still_enforces_true_boundaries() {
+    // Two overlapping straight rectangles [0..20, 0..20] and [10..30, 0..20] plus a curved cut-out.
+    let rect_a = OutlineContour::straight(&[p(0, 0), p(20_000_000, 0), p(20_000_000, 20_000_000), p(0, 20_000_000)]);
+    let rect_b = OutlineContour::straight(&[p(10_000_000, 0), p(30_000_000, 0), p(30_000_000, 20_000_000), p(10_000_000, 20_000_000)]);
+    let hole = circle(p(5_000_000, 5_000_000), 1_000_000);
+    let board = outline_with_components(vec![rect_a, rect_b, hole], vec![0, 0, 1]);
+
+    // Copper spanning the internal edge x = 20 mm is well inside the unioned board.
+    let across_internal = Regions::polygon(&[[19_000_000, 9_000_000], [21_000_000, 9_000_000], [21_000_000, 11_000_000], [19_000_000, 11_000_000]]).unwrap();
+    assert!(board.clears_copper(&across_internal, 250_000).unwrap());
+    assert!(board.clears_copper(&across_internal, 0).unwrap());
+
+    // Copper violating the outer union edge x = 30 mm or the circular cut-out is still rejected.
+    let near_outer = Regions::polygon(&[[29_000_000, 9_000_000], [29_900_000, 9_000_000], [29_900_000, 11_000_000], [29_000_000, 11_000_000]]).unwrap();
+    assert!(!board.clears_copper(&near_outer, 250_000).unwrap());
+    let near_hole = Regions::circle([6_100_000, 5_000_000], 200_000).unwrap();
+    assert!(!board.clears_copper(&near_hole, 250_000).unwrap());
+
+    // Two overlapping circles union into one curved component; copper across their internal arcs passes.
+    let curved_union = outline_with_components(vec![circle(p(0, 0), 10_000_000), circle(p(10_000_000, 0), 10_000_000)], vec![0, 0]);
+    let across_arc = Regions::polygon(&[[-1_000_000, -1_000_000], [11_000_000, -1_000_000], [11_000_000, 1_000_000], [-1_000_000, 1_000_000]]).unwrap();
+    assert!(curved_union.clears_copper(&across_arc, 250_000).unwrap());
+    let outside_curved = Regions::circle([19_900_000, 0], 400_000).unwrap();
+    assert!(!curved_union.clears_copper(&outside_curved, 250_000).unwrap());
 }

@@ -326,9 +326,14 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
         .collect())
 }
 
-/// Board stock for the pour inspector, before applying the copper edge clearance.
+/// Exact board geometry for inspection and mass calculations, keeping original circular arcs
+/// without fill's chord approximation or sub-micron stock guard.
 pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
-    board_with_error(view).map(|(stock, _)| stock)
+    let board = view.outline_edges().exact_material()?;
+    if board.is_empty() {
+        return Err("Zone fill needs a closed Board Outline.".into());
+    }
+    Ok(board)
 }
 
 /// Resolve the same closed components and nested cutouts used by DRC and fabrication, with the
