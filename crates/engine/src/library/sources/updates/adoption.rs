@@ -33,6 +33,9 @@ pub(crate) const COMMAND: Command = Command {
     ],
 };
 
+/// The command that applies several reviewed footprint revisions on one board as one edit and
+/// one Undo step: each update is checked as [`APPLY_FOOTPRINT_REVISION`] checks it, and a refusal
+/// of any names it as `Update N (part-instance):` and applies none.
 pub const APPLY_FOOTPRINT_REVISIONS: &str = "pcb.apply_footprint_revisions";
 /// The most reviewed footprint revisions one batch applies.
 pub const MAX_FOOTPRINT_REVISIONS: usize = 1024;
@@ -145,6 +148,8 @@ struct Building {
     candidate: Project,
     /// Whether an applied update changed a part instance's native selection.
     pins_changed: bool,
+    /// The placed footprint each applied update replaced, in update order.
+    footprints: Vec<u64>,
 }
 
 /// A candidate that passed the complete shared transaction and persistence checks.
@@ -323,7 +328,10 @@ impl FootprintRevisionJob {
         for _ in 0..(budget / UPDATE_UNITS).max(1) {
             let Some(update) = building.updates.get(building.next) else { break };
             match self.apply_update(&project, &building.catalog, update, &mut building.candidate) {
-                Ok(pinned) => building.pins_changed |= pinned,
+                Ok((pinned, footprint)) => {
+                    building.pins_changed |= pinned;
+                    building.footprints.push(footprint);
+                }
                 Err(error) if self.command == APPLY_FOOTPRINT_REVISION => return Err(error),
                 Err(error) => {
                     let instance = update["part_instance"].as_str().unwrap_or_default();
@@ -337,6 +345,14 @@ impl FootprintRevisionJob {
             return Ok(None);
         }
         let project = &project;
+        // Each applied update's footprint and part instance, to name the update a relation
+        // refusal below is about.
+        let replaced: Vec<(u64, String)> = building
+            .footprints
+            .iter()
+            .zip(&building.updates)
+            .map(|(footprint, update)| (*footprint, update["part_instance"].as_str().unwrap_or_default().to_owned()))
+            .collect();
         let (candidate, model_refusals) = Self::finish_candidate(project, *building)?;
         // Finalize relation references on the worker, as ordinary edits do, before the exact
         // encoder sees the candidate. No review here can accept a staged loss or remap.
@@ -348,7 +364,8 @@ impl FootprintRevisionJob {
             candidate,
             Project::reconcile_nets,
             |disclosure| disclosure.refuse_decisions(WOULD_LOSE, REMAP_REQUIRED),
-        )?;
+        )
+        .map_err(|error| if self.command == APPLY_FOOTPRINT_REVISIONS { attribute_relation_refusal(error, &replaced) } else { error })?;
         self.catalog.pin_git(Some(project), &mut candidate, true).map_err(CommandError::InvalidParams)?;
         let candidate = Project::with_allocation_watermark(Arc::new(candidate), project.numeric_id_high_water);
         self.pending = Some((candidate.clone(), highest, DocumentsEncoder::new(candidate), model_refusals));
@@ -389,7 +406,7 @@ impl FootprintRevisionJob {
             std::borrow::Cow::Owned(catalog) => Arc::new(catalog),
         };
         let updates = self.updates(&self.params)?;
-        Ok(Building { catalog, updates, next: 0, candidate: (**project).clone(), pins_changed: false })
+        Ok(Building { catalog, updates, next: 0, candidate: (**project).clone(), pins_changed: false, footprints: Vec::new() })
     }
 
     /// Embed models the applied updates newly pin, from the captured catalog as edits do, then
@@ -408,7 +425,10 @@ impl FootprintRevisionJob {
     /// Resolve one update's review against the captured `project`, select the package and
     /// validate its mapping, then replace that footprint in `candidate`. Returns whether the part
     /// instance's native selection changed, which can pin new models.
-    fn apply_update(&self, project: &Project, catalog: &Catalog, params: &Value, candidate: &mut Project) -> Result<bool, CommandError> {
+    /// Check one reviewed update against the captured `project` and apply it to `candidate`.
+    /// Returns whether it changed the part instance's native selection, and the ID of the placed
+    /// footprint it replaced.
+    fn apply_update(&self, project: &Project, catalog: &Catalog, params: &Value, candidate: &mut Project) -> Result<(bool, u64), CommandError> {
         let update = footprint_update(project, catalog, params)?;
         let delta = super::footprint_delta::compare(&project.board, update.placement, update.pinned, &update.candidate, None)?;
         if params["acceptance"].as_str() != Some(update.acceptance(project, catalog, self.source.revision(), &delta).as_str()) {
@@ -441,8 +461,9 @@ impl FootprintRevisionJob {
                 .ok_or_else(|| CommandError::NotFound("The reviewed part instance is no longer present.".into()))?
                 .part = Some(selection);
         }
+        let footprint = update.placement.id;
         Arc::make_mut(&mut candidate.board).replace_reviewed_footprint(assignment, update.candidate).map_err(CommandError::InvalidParams)?;
-        Ok(pinned)
+        Ok((pinned, footprint))
     }
 }
 
@@ -461,12 +482,47 @@ fn update_prefix(index: usize, instance: &str) -> String {
 
 /// `error` with `prefix` before its message, keeping its kind, so a batch refusal names the
 /// update that caused it. Kinds without a free message are returned unchanged.
+/// A batch's relation refusal from finalization, named as the first update whose replaced
+/// footprint (from `replaced`, in update order) one of its rows references, or as the only
+/// update. Its reason, rows and error code are kept; any other error is returned unchanged.
+fn attribute_relation_refusal(error: CommandError, replaced: &[(u64, String)]) -> CommandError {
+    let CommandError::RelationRefused { rows, .. } = &error else { return error };
+    let mut referenced = BTreeSet::new();
+    referenced_footprints(rows, &mut referenced);
+    let index = replaced.iter().position(|(footprint, _)| referenced.contains(footprint)).or((replaced.len() == 1).then_some(0));
+    match index {
+        Some(index) => in_update(error, &update_prefix(index, &replaced[index].1)),
+        None => error,
+    }
+}
+
+/// Collect every `fp` footprint ID in relation refusal rows, at any depth.
+fn referenced_footprints(value: &Value, found: &mut BTreeSet<u64>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match value.as_u64() {
+                    Some(id) if key == "fp" => {
+                        found.insert(id);
+                    }
+                    _ => referenced_footprints(value, found),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| referenced_footprints(item, found)),
+        _ => {}
+    }
+}
+
 fn in_update(error: CommandError, prefix: &str) -> CommandError {
     match error {
         CommandError::InvalidParams(message) => CommandError::InvalidParams(format!("{prefix}{message}")),
         CommandError::Unavailable(message) => CommandError::Unavailable(format!("{prefix}{message}")),
         CommandError::NotFound(message) => CommandError::NotFound(format!("{prefix}{message}")),
         CommandError::CapExceeded(message) => CommandError::CapExceeded(format!("{prefix}{message}")),
+        CommandError::RelationRefused { reason, message, rows } => {
+            CommandError::RelationRefused { reason, message: format!("{prefix}{message}"), rows }
+        }
         other => other,
     }
 }

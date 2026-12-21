@@ -1048,3 +1048,53 @@ fn footprint_revision_batch_names_an_invalid_second_update() {
     let error = session.execute(APPLY_FOOTPRINT_REVISIONS, &params).unwrap_err().to_string();
     assert!(error.starts_with("`updates` must list 1 to 1024"), "{error}");
 }
+
+/// A batch whose relation check refuses at finalization still names the update: the relation
+/// is bound to the second update's footprint, so the refusal reads `Update 2 (part): ...` with
+/// its reason, rows and code kept, from `execute` and from the deferred job alike. A one-update
+/// batch names update 1, and nothing is applied (review of #1824).
+#[test]
+fn footprint_revision_batch_names_the_update_a_relation_refusal_is_about() {
+    use super::super::adoption::{REMAP_REQUIRED, WOULD_LOSE};
+    use crate::APPLY_FOOTPRINT_REVISIONS;
+    let remap: fn(&mut RectPad) = |pad| pad.center.x_nm += 200_000;
+    let reshape: fn(&mut RectPad) = |pad| pad.width_nm += 100_000;
+    for (edit_pad, tag, pad, reason, message) in
+        [(remap, "fp.origin", None, "remap_required", REMAP_REQUIRED), (reshape, "pad.center", Some("2"), "would_lose", WOULD_LOSE)]
+    {
+        let (mut session, _, target) = package_fixture(edit_pad, false, true);
+        let id = session.project().unwrap().boards().next().unwrap().footprint_ids().next().unwrap();
+        edit(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":id,"rotation":0,"x_nm":5_000_000,"y_nm":3_000_000}));
+        connect_another_part(&mut session);
+        let other = session.project().unwrap().components().last().unwrap().id();
+        edit(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":other,"x_nm":20_000_000,"y_nm":0}));
+        let relation = relate_to_board_origin(&mut session, 0, tag, pad);
+        let part = target["part_instance"].as_str().unwrap().to_owned();
+        let update = |session: &mut Session, part: &str| {
+            let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":target["board"],"part_instance":part})).unwrap();
+            json!({"part_instance":part,"acceptance":report["acceptance"],"mapping":{"1":"1","2":["2","9"]}})
+        };
+        let both = vec![update(&mut session, &other), update(&mut session, &part)];
+        let before = session.snapshot().unwrap();
+        let before_history = history(&session);
+        for (updates, number) in [(both, 2), (vec![update(&mut session, &part)], 1)] {
+            let params = json!({"board":target["board"],"expected_revision":session.revision(),"updates":updates});
+            let expected = format!("Update {number} ({part}): {message}");
+            let executed = session.execute(APPLY_FOOTPRINT_REVISIONS, &params).unwrap_err();
+            let mut job = session.prepare_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, &params).unwrap();
+            while !job.step(1) {}
+            let deferred = job.take_result().err().expect("the deferred job must refuse the relation change");
+            for error in [executed, deferred] {
+                assert_eq!(error.to_string(), expected);
+                assert_eq!(error.code(), ErrorCode::Unavailable, "{error}");
+                let details = error.details();
+                assert_eq!(details["reason"], reason, "{error}");
+                let rows = details["rows"].as_array().unwrap();
+                assert_eq!(rows.len(), 1, "{error}");
+                let row = if reason == "would_lose" { &rows[0]["id"] } else { &rows[0]["relation"] };
+                assert_eq!(row, &relation, "{error}");
+            }
+            assert_history_unchanged(&session, &before, before_history);
+        }
+    }
+}
