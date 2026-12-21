@@ -1102,27 +1102,34 @@ impl Planner {
                 Ok(None)
             }
             PlannerState::Search(search) => {
+                let mut env = PlannerEnv {
+                    source: &self.source,
+                    query: &self.query,
+                    params: &self.params,
+                    completed: &mut self.completed,
+                };
                 if let Some(mut active) = search.verifying.take() {
-                    match self.step_verify(view, search, &mut active, budget, canceled)? {
+                    match Self::step_verify(&mut env, view, search, &mut active, budget, canceled)? {
                         VerifyStep::Pending => {
                             search.verifying = Some(active);
                             return Ok(None);
                         }
                         VerifyStep::Finished => return Ok(None),
-                        VerifyStep::Passed(plan) => {
+                        VerifyStep::Passed(after_length_nm, after_gap_nm) => {
+                            let plan = search.build_plan(view, &active, after_length_nm, after_gap_nm);
                             self.state = PlannerState::Done;
                             return Ok(Some(plan));
                         }
                     }
                 }
-                self.step_select_candidate(view, search, budget, canceled)
+                Self::step_select_candidate(&mut env, view, search, budget, canceled)
             }
             PlannerState::Done => Ok(None),
         }
     }
 
     fn step_verify(
-        &mut self,
+        env: &mut PlannerEnv<'_>,
         view: BoardView<'_>,
         search: &mut SearchState,
         active: &mut ActiveVerify,
@@ -1132,16 +1139,16 @@ impl Planner {
         let gap_bands_len = search.gap_bands.len();
         let runs_len = search.sides[active.side_idx].runs.len();
         match &mut active.phase {
-            ActiveVerifyPhase::Contacts { candidate, contacts } => match contacts.step(view, &self.query.geometry().lands, budget) {
+            ActiveVerifyPhase::Contacts { candidate, contacts } => match contacts.step(view, env.query.geometry().lands, budget) {
                 Ok(false) => {
-                    self.completed = self.completed.saturating_add(budget);
+                    *env.completed = env.completed.saturating_add(budget);
                     Ok(VerifyStep::Pending)
                 }
                 Ok(true) => {
-                    self.completed = self.completed.saturating_add(1);
+                    *env.completed = env.completed.saturating_add(1);
                     let candidate =
                         Arc::new(candidate.take().ok_or_else(|| CommandError::Unavailable("spacing candidate produced no board".into()))?);
-                    let mut cand_source = self.source.clone();
+                    let mut cand_source = env.source.clone();
                     cand_source.snapshot = candidate.clone();
                     let prep = Box::new(clearance::preparation::Preparation::new(cand_source));
                     active.phase = ActiveVerifyPhase::CandidateQuery { candidate, prep };
@@ -1156,11 +1163,11 @@ impl Planner {
             },
             ActiveVerifyPhase::CandidateQuery { candidate, prep } => match prep.step(budget) {
                 Ok(None) => {
-                    self.completed = self.completed.saturating_add(budget);
+                    *env.completed = env.completed.saturating_add(budget);
                     Ok(VerifyStep::Pending)
                 }
                 Ok(Some(cand_query)) => {
-                    self.completed = self.completed.saturating_add(1);
+                    *env.completed = env.completed.saturating_add(1);
                     let candidate = candidate.clone();
                     active.phase =
                         ActiveVerifyPhase::AnalyzePair { candidate, cand_query, stepper: PairAnalysisStepper::new(search.req.nets) };
@@ -1175,18 +1182,18 @@ impl Planner {
             },
             ActiveVerifyPhase::AnalyzePair { candidate, cand_query, stepper } => {
                 let cand_view =
-                    candidate.board_view(self.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                    candidate.board_view(env.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                 let Some(after) = stepper.step(
                     cand_view,
                     cand_query.geometry(),
                     cand_query.authority().class_rules(),
-                    &self.source.effective.parallel_runs,
+                    env.source.effective.parallel_runs,
                     budget,
                 ) else {
-                    self.completed = self.completed.saturating_add(budget);
+                    *env.completed = env.completed.saturating_add(budget);
                     return Ok(VerifyStep::Pending);
                 };
-                self.completed = self.completed.saturating_add(1);
+                *env.completed = env.completed.saturating_add(1);
                 let target_evals: Vec<&LimitEvaluation> = after
                     .evaluations
                     .iter()
@@ -1253,18 +1260,18 @@ impl Planner {
             }
             ActiveVerifyPhase::CheckThirdNets { candidate, cand_query, after_length_nm, after_gap_nm, stepper } => {
                 let cand_view =
-                    candidate.board_view(self.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                    candidate.board_view(env.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                 let Some(after_others) = stepper.step(
                     cand_view,
                     cand_query.geometry(),
                     cand_query.authority().class_rules(),
-                    &self.source.effective.parallel_runs,
+                    env.source.effective.parallel_runs,
                     budget,
                 ) else {
-                    self.completed = self.completed.saturating_add(budget);
+                    *env.completed = env.completed.saturating_add(budget);
                     return Ok(VerifyStep::Pending);
                 };
-                self.completed = self.completed.saturating_add(1);
+                *env.completed = env.completed.saturating_add(1);
                 let preexisting_others = &search.sides[active.side_idx].preexisting_others;
                 for (key, after_len) in after_others {
                     if preexisting_others.get(&key).is_none_or(|&before_len| after_len > before_len + 1.) {
@@ -1276,14 +1283,13 @@ impl Planner {
                         return Ok(VerifyStep::Finished);
                     }
                 }
-                let plan = search.build_plan(view, active, *after_length_nm, *after_gap_nm);
-                Ok(VerifyStep::Passed(plan))
+                Ok(VerifyStep::Passed(*after_length_nm, *after_gap_nm))
             }
         }
     }
 
     fn step_select_candidate(
-        &mut self,
+        env: &mut PlannerEnv<'_>,
         view: BoardView<'_>,
         search: &mut SearchState,
         budget: usize,
@@ -1301,7 +1307,7 @@ impl Planner {
                 return Err(error);
             };
             remaining -= 1;
-            self.completed = self.completed.saturating_add(1);
+            *env.completed = env.completed.saturating_add(1);
             let runs_len = search.sides[side_idx].runs.len();
             let band_idx = search.cursors[side_idx].band_idx;
             let run_idx = search.cursors[side_idx].run_idx;
@@ -1395,7 +1401,7 @@ impl Planner {
             let side = &search.sides[side_idx];
             if let Err(error) = check_candidate_space(
                 view,
-                &self.query,
+                env.query,
                 run,
                 side.mover_net,
                 side.other_net,
@@ -1424,11 +1430,11 @@ impl Planner {
                 "dry_run": search.req.dry_run,
             });
             for key in ["board", "expected_revision"] {
-                if let Some(value) = self.params.get(key) {
+                if let Some(value) = env.params.get(key) {
                     replace[key] = value.clone();
                 }
             }
-            let edit = match edit_candidate(&self.source.snapshot, REPLACE_TRACK_PATH, &replace, None) {
+            let edit = match edit_candidate(env.source.snapshot, REPLACE_TRACK_PATH, &replace, None) {
                 Ok(edit) => edit,
                 Err(error) => {
                     search.record_error(error);
@@ -1450,7 +1456,7 @@ impl Planner {
                 Some(contacts) => ActiveVerifyPhase::Contacts { candidate: Some(candidate), contacts },
                 None => {
                     let candidate = Arc::new(candidate);
-                    let mut cand_source = self.source.clone();
+                    let mut cand_source = env.source.clone();
                     cand_source.snapshot = candidate.clone();
                     ActiveVerifyPhase::CandidateQuery { candidate, prep: Box::new(clearance::preparation::Preparation::new(cand_source)) }
                 }
@@ -1472,10 +1478,17 @@ impl Planner {
     }
 }
 
+struct PlannerEnv<'a> {
+    source: &'a crate::board::work::Source,
+    query: &'a ClearanceQuery,
+    params: &'a Value,
+    completed: &'a mut usize,
+}
+
 enum VerifyStep {
     Pending,
     Finished,
-    Passed(tune::TunePlan),
+    Passed(f64, Option<f64>),
 }
 
 /// Drive [`Planner`] to completion synchronously in bounded cancellation batches.
