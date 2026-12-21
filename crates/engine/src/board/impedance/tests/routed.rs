@@ -444,7 +444,9 @@ fn coupling_charges_same_island_candidates() {
     let mut f = four_layer_fixture();
     let points: Vec<_> = (0..=257).map(|i| Point { x_nm: 50_000_000 + i * 500_000, y_nm: 50_000_000 + (i % 2) * 500_000 }).collect();
     add_net_via(&mut f.session, f.board, &f.net_a, points[0]);
-    add_tracks(&mut f.session, f.board, f.l1, 200_000, &points);
+    // Each add accepts at most 256 vertices; share the joining endpoint.
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &points[..=128]);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &points[128..]);
     let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
     let coupling = &reply["routed_impedance"]["groups"][0]["coupling"];
     assert_eq!(coupling["truncated"], true);
