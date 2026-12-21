@@ -1,10 +1,9 @@
 //! Board inspection primitives; physical geometry and selection ownership stay with callers.
+pub use crate::preview_style::{DEFERRED_PREVIEW_OPACITY, PreviewState};
 use crate::{Tokens, canvas_scheme};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2, vec2};
 
 const CONTEXT_OPACITY: f32 = 0.42;
-/// Reduced opacity for deferred route-preview tail sections that will not be committed on click.
-pub const DEFERRED_PREVIEW_OPACITY: f32 = 0.32;
 
 /// Traditional solder-mask green for the 3D view, which keeps its own fixed palette. The canvases
 /// take solder-mask colours from the canvas scheme.
@@ -43,9 +42,7 @@ pub fn context_painter(painter: &Painter, dimmed: bool) -> Painter {
 
 /// Return a painter for deferred route-preview geometry (tail sections, clearance bands and vias).
 pub fn deferred_preview_painter(painter: &Painter) -> Painter {
-    let mut painter = painter.clone();
-    painter.multiply_opacity(DEFERRED_PREVIEW_OPACITY);
-    painter
+    crate::preview_style::deferred_painter(painter)
 }
 
 /// Resolved airwire stroke colour: a custom class colour drawn semi-transparent behind copper,
@@ -75,9 +72,25 @@ pub fn selected_airwire(p: &Painter, from: Pos2, to: Pos2) {
 
 /// Outline visible reference ink for hover or selection without expanding the footprint body bounds.
 pub fn reference_outline(p: &Painter, bounds: Rect, selected: bool, color: Color32) {
+    reference_outline_with_state(p, bounds, selected, color, PreviewState::Solid);
+}
+
+/// Outline visible reference ink with an explicit [`PreviewState`]. `Solid` matches
+/// [`reference_outline`]; `CommitHatched` draws a screen-space hatched preview frame around the
+/// moving reference bounds.
+pub fn reference_outline_with_state(p: &Painter, bounds: Rect, selected: bool, color: Color32, state: PreviewState) {
     if bounds.is_finite() && bounds.is_positive() {
         let color = copper_emphasis(color, Some(true)).gamma_multiply(if selected { 1.0 } else { 0.6 });
-        p.rect_stroke(bounds.expand(2.0), 0.0, Stroke::new(1.0, color), egui::StrokeKind::Outside);
+        match state {
+            PreviewState::CommitHatched => crate::preview_style::hatched_rect(p, bounds.expand(2.0), color, false),
+            PreviewState::DeferredDimmed => {
+                let dimmed = deferred_preview_painter(p);
+                dimmed.rect_stroke(bounds.expand(2.0), 0.0, Stroke::new(1.0, color), egui::StrokeKind::Outside);
+            }
+            PreviewState::Solid => {
+                p.rect_stroke(bounds.expand(2.0), 0.0, Stroke::new(1.0, color), egui::StrokeKind::Outside);
+            }
+        }
     }
 }
 
@@ -101,7 +114,39 @@ pub fn ratsnest_visibility(ui: &mut egui::Ui, visible: &mut bool) -> egui::Respo
 /// legacy hairlines; selection and handles use the canvas scheme's selection colour, previews its
 /// route preview colour, under any interface theme.
 pub fn drawing(p: &Painter, points: Vec<Pos2>, closed: bool, width: Option<f32>, selected: bool, preview: bool, color: Color32) {
+    drawing_with_state(p, points, closed, width, selected, preview, color, PreviewState::Solid);
+}
+
+/// Paint layer linework with an explicit [`PreviewState`]. `Solid` matches [`drawing`] exactly;
+/// `CommitHatched` paints the layer's color with screen-space diagonal hatching; `DeferredDimmed`
+/// renders unhatched at reduced opacity.
+#[allow(clippy::too_many_arguments)]
+pub fn drawing_with_state(
+    p: &Painter,
+    points: Vec<Pos2>,
+    closed: bool,
+    width: Option<f32>,
+    selected: bool,
+    preview: bool,
+    color: Color32,
+    state: PreviewState,
+) {
     let s = canvas_scheme::active();
+    match state {
+        PreviewState::DeferredDimmed => {
+            drawing(&deferred_preview_painter(p), points, closed, width, selected, true, color);
+            return;
+        }
+        PreviewState::CommitHatched => {
+            let ink = if selected && !preview { s.selection } else { color };
+            crate::preview_style::hatched_polyline(p, &points, closed, width.unwrap_or(1.5), ink);
+            if selected {
+                drawing_vertices(p, &points, closed);
+            }
+            return;
+        }
+        PreviewState::Solid => {}
+    }
     let color = if selected {
         s.selection
     } else if preview {
@@ -211,6 +256,18 @@ pub fn track(p: &Painter, ends: [Pos2; 2], width: f32, color: Color32, selected:
     }
 }
 
+/// Paint one copper track segment with an explicit [`PreviewState`].
+pub fn track_with_state(p: &Painter, ends: [Pos2; 2], width: f32, color: Color32, selected: bool, preview: bool, state: PreviewState) {
+    match state {
+        PreviewState::Solid => track(p, ends, width, color, selected, preview),
+        PreviewState::CommitHatched => {
+            let ink = copper_emphasis(color, selected.then_some(true));
+            crate::preview_style::hatched_segment(p, ends, width, ink);
+        }
+        PreviewState::DeferredDimmed => track(&deferred_preview_painter(p), ends, width, color, selected, true),
+    }
+}
+
 /// Shade the clearance around a round-ended segment or via, leaving nearby copper visible.
 /// The caller supplies the drawn copper width and clearance in logical screen points.
 pub fn routing_clearance(p: &Painter, [a, b]: [Pos2; 2], width: f32, clearance: f32) {
@@ -275,20 +332,46 @@ pub fn routing_path_section(p: &Painter, mut points: Vec<Pos2>, width: f32, clea
 
 /// Paint the projected finished opening without a copper annulus or pad label.
 pub fn non_plated_hole(p: &Painter, center: Pos2, radius: f32, selected: bool) {
+    non_plated_hole_with_state(p, center, radius, selected, PreviewState::Solid);
+}
+
+/// Paint a non-plated hole with an explicit [`PreviewState`].
+pub fn non_plated_hole_with_state(p: &Painter, center: Pos2, radius: f32, selected: bool, state: PreviewState) {
     let s = canvas_scheme::active();
     let ink = if selected { s.selection } else { s.text };
-    p.circle(center, radius, s.non_plated_hole, egui::Stroke::new(1., ink));
+    match state {
+        PreviewState::Solid => {
+            p.circle(center, radius, s.non_plated_hole, egui::Stroke::new(1., ink));
+        }
+        PreviewState::CommitHatched => crate::preview_style::hatched_circle(p, center, radius.max(2.), 0.0, ink, None),
+        PreviewState::DeferredDimmed => {
+            deferred_preview_painter(p).circle(center, radius, s.non_plated_hole, egui::Stroke::new(1., ink));
+        }
+    }
 }
 
 /// Paint the capsule of a finished non-plated slot.
 pub fn non_plated_slot(p: &Painter, ends: [Pos2; 2], radius: f32, selected: bool) {
+    non_plated_slot_with_state(p, ends, radius, selected, PreviewState::Solid);
+}
+
+/// Paint a non-plated slot with an explicit [`PreviewState`].
+pub fn non_plated_slot_with_state(p: &Painter, ends: [Pos2; 2], radius: f32, selected: bool, state: PreviewState) {
     if ends[0] == ends[1] {
-        non_plated_hole(p, ends[0], radius, selected);
+        non_plated_hole_with_state(p, ends[0], radius, selected, state);
         return;
     }
     let s = canvas_scheme::active();
     let ink = if selected { s.selection } else { s.text };
-    p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), s.non_plated_hole, Stroke::new(1., ink)));
+    match state {
+        PreviewState::Solid => {
+            p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), s.non_plated_hole, Stroke::new(1., ink)));
+        }
+        PreviewState::CommitHatched => crate::preview_style::hatched_segment(p, ends, (radius * 2.0).max(2.0), ink),
+        PreviewState::DeferredDimmed => {
+            deferred_preview_painter(p).add(egui::Shape::convex_polygon(slot_polygon(ends, radius), s.non_plated_hole, Stroke::new(1., ink)));
+        }
+    }
 }
 
 /// Paint a pad's plated drill or slot on its own, as a board thumbnail does: the outline of
@@ -311,6 +394,31 @@ pub fn via(p: &Painter, center: Pos2, radius: f32, drill_radius: f32, selected: 
     let s = canvas_scheme::active();
     let fill = if preview { s.route_preview.gamma_multiply(0.6) } else { copper_emphasis(s.via, emphasized.or_else(|| selected.then_some(true))) };
     via_land(p, center, radius, drill_radius, fill);
+}
+
+/// Paint a through via with an explicit [`PreviewState`].
+#[allow(clippy::too_many_arguments)]
+pub fn via_with_state(
+    p: &Painter,
+    center: Pos2,
+    radius: f32,
+    drill_radius: f32,
+    selected: bool,
+    preview: bool,
+    emphasized: Option<bool>,
+    state: PreviewState,
+) {
+    match state {
+        PreviewState::Solid => via(p, center, radius, drill_radius, selected, preview, emphasized),
+        PreviewState::CommitHatched => {
+            let s = canvas_scheme::active();
+            let radius = radius.max(2.);
+            let drill = drill_radius.clamp(0.5, radius - 0.5);
+            let ink = copper_emphasis(s.via, emphasized.or_else(|| selected.then_some(true)));
+            crate::preview_style::hatched_circle(p, center, radius, drill, ink, Some(s.plated_hole));
+        }
+        PreviewState::DeferredDimmed => via(&deferred_preview_painter(p), center, radius, drill_radius, selected, true, emphasized),
+    }
 }
 
 /// Mark a blocking via's copper while preserving its physical drill opening.
@@ -397,6 +505,32 @@ const RELATION_DASH: [f32; 2] = [4., 3.];
 /// painter's clip is dashed, so a long relation at deep zoom costs only its visible dashes.
 pub fn placement_relation(p: &Painter, a: Pos2, b: Pos2) {
     p.extend(relation_dashes(a, b, p.clip_rect()));
+}
+
+/// Join each decoupling capacitor's pad to the pin it serves: the ends, the distance and whether the
+/// capacitor is too far away. The line is dashed and takes the error colour when it is. A strip in the
+/// canvas background lies behind the dashes and each label has an opaque chip, so both can be read over
+/// copper of the same colour. Labels go on top of every line, as ties to one pin run close together.
+pub fn decoupling_ties(p: &Painter, ties: &[([Pos2; 2], String, bool)]) {
+    let t = Tokens::plain();
+    let scheme = canvas_scheme::active();
+    let color = |too_far: bool| if too_far { scheme.drc_error } else { scheme.text };
+    for ([a, b], _, too_far) in ties {
+        if let Some((start, end)) = clip_span(*a, *b, p.clip_rect()) {
+            let [dash, gap] = RELATION_DASH;
+            let ends = [*a + (*b - *a) * start, *a + (*b - *a) * end];
+            p.line_segment(ends, Stroke::new(5., scheme.background));
+            p.extend(Shape::dashed_line(&ends, Stroke::new(2., color(*too_far)), dash, gap));
+        }
+    }
+    for ([a, b], label, too_far) in ties {
+        let color = color(*too_far);
+        let galley = p.layout_no_wrap(label.clone(), FontId::proportional(t.font_small), color);
+        let middle = *a + (*b - *a) / 2.;
+        let rect = Rect::from_center_size(middle - vec2(0., galley.size().y / 2. + t.space_4), galley.size() + vec2(t.space_8, t.space_4));
+        p.rect(rect, t.radius_sm, scheme.background, Stroke::new(1., color), egui::StrokeKind::Inside);
+        p.galley(rect.center() - galley.size() / 2., galley, color);
+    }
 }
 
 /// The dashes of the relation line `a`-`b` that can show in `clip`. The kept part starts on a
@@ -501,7 +635,8 @@ pub fn drawing_target(p: &Painter, point: Pos2) {
     p.circle_stroke(point, 5., Stroke::new(1., canvas_scheme::active().selection));
 }
 
-/// Indicate the reference for a snapped outline axis using the canvas selection accent.
+/// Draw the dashed line that a snapped point shares with its reference `points[0]`, which gets a ring,
+/// in the canvas selection accent. Outline points and free points of a route use it.
 pub fn drawing_alignment(p: &Painter, points: [Pos2; 2]) {
     let extension = (points[1] - points[0]).normalized() * 16.;
     let stroke = Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.7));
@@ -921,7 +1056,55 @@ pub fn footprint(
 ) {
     let bounds = footprint_bounds(pads, graphics, center);
     let reference = EditorReference { shift: reference_shift, ..EditorReference::fixed(reference) };
-    footprint_in_bounds(p, pads, graphics, reference, center, copper, selected, highlighted, copper_focused, bounds, None, None);
+    footprint_in_bounds_with_state(
+        p,
+        pads,
+        graphics,
+        reference,
+        center,
+        copper,
+        selected,
+        highlighted,
+        copper_focused,
+        bounds,
+        None,
+        None,
+        PreviewState::Solid,
+    );
+}
+
+/// Paint a footprint with an explicit [`PreviewState`].
+#[allow(clippy::too_many_arguments)]
+pub fn footprint_with_state(
+    p: &Painter,
+    pads: &[PadDrawing],
+    graphics: &[GraphicDrawing],
+    reference: &str,
+    center: Pos2,
+    copper: Color32,
+    selected: bool,
+    highlighted: bool,
+    copper_focused: bool,
+    reference_shift: egui::Vec2,
+    preview_state: PreviewState,
+) {
+    let bounds = footprint_bounds(pads, graphics, center);
+    let reference = EditorReference { shift: reference_shift, ..EditorReference::fixed(reference) };
+    footprint_in_bounds_with_state(
+        p,
+        pads,
+        graphics,
+        reference,
+        center,
+        copper,
+        selected,
+        highlighted,
+        copper_focused,
+        bounds,
+        None,
+        None,
+        preview_state,
+    );
 }
 
 /// A plated slot opening with its pad label and styling as resolved by its own footprint pass,
@@ -932,6 +1115,7 @@ pub struct SlotOpening {
     corners: [Pos2; 4],
     color: Color32,
     dimmed: bool,
+    state: PreviewState,
 }
 
 /// Paint a polyline as a round aperture of diameter `width` sweeps it, as Gerber plots it.
@@ -958,7 +1142,14 @@ pub fn physical_stroke(p: &Painter, points: &[Pos2], closed: bool, width: f32, c
 
 /// Paint a deferred slot opening and its pad label exactly as its own footprint pass would have.
 pub fn slot_opening(p: &Painter, opening: &SlotOpening) {
-    land_opening(p, &context_painter(p, opening.dimmed), &opening.pad, opening.corners, opening.color);
+    let dimmed;
+    let p = if opening.state == PreviewState::DeferredDimmed {
+        dimmed = deferred_preview_painter(p);
+        &dimmed
+    } else {
+        p
+    };
+    land_opening(p, &context_painter(p, opening.dimmed), &opening.pad, opening.corners, opening.color, opening.state);
 }
 
 /// Paint the selection frame and editor reference from the caller's shared visible hit bounds.
@@ -978,17 +1169,114 @@ pub fn footprint_in_bounds(
     copper_focused: bool,
     bounds: Rect,
     reference_overview: Option<egui::Shape>,
-    mut slots: Option<&mut Vec<SlotOpening>>,
+    slots: Option<&mut Vec<SlotOpening>>,
 ) {
+    footprint_in_bounds_with_state(
+        p,
+        pads,
+        graphics,
+        reference,
+        center,
+        copper,
+        selected,
+        highlighted,
+        copper_focused,
+        bounds,
+        reference_overview,
+        slots,
+        PreviewState::Solid,
+    );
+}
+
+/// Paint a footprint with an explicit [`PreviewState`]. `Solid` matches [`footprint_in_bounds`]
+/// identically; `CommitHatched` renders pads and technical graphics hatched in their layer colors;
+/// `DeferredDimmed` renders unhatched at reduced opacity.
+#[allow(clippy::too_many_arguments)]
+pub fn footprint_in_bounds_with_state(
+    p: &Painter,
+    pads: &[PadDrawing],
+    graphics: &[GraphicDrawing],
+    reference: EditorReference<'_>,
+    center: Pos2,
+    copper: Color32,
+    selected: bool,
+    highlighted: bool,
+    copper_focused: bool,
+    bounds: Rect,
+    reference_overview: Option<egui::Shape>,
+    slots: Option<&mut Vec<SlotOpening>>,
+    preview_state: PreviewState,
+) {
+    footprint_in_bounds_with_reference_state(
+        p,
+        pads,
+        graphics,
+        reference,
+        center,
+        copper,
+        selected,
+        highlighted,
+        copper_focused,
+        bounds,
+        reference_overview,
+        slots,
+        preview_state,
+        preview_state,
+    );
+}
+
+/// Paint a footprint with independent [`PreviewState`] values for the footprint body/pads and for
+/// its physical reference graphics (so dragging a reference designator hatches the moving reference
+/// strokes while keeping the stationary footprint pads and body solid).
+#[allow(clippy::too_many_arguments)]
+pub fn footprint_in_bounds_with_reference_state(
+    p: &Painter,
+    pads: &[PadDrawing],
+    graphics: &[GraphicDrawing],
+    reference: EditorReference<'_>,
+    center: Pos2,
+    copper: Color32,
+    selected: bool,
+    highlighted: bool,
+    copper_focused: bool,
+    bounds: Rect,
+    reference_overview: Option<egui::Shape>,
+    mut slots: Option<&mut Vec<SlotOpening>>,
+    preview_state: PreviewState,
+    reference_state: PreviewState,
+) {
+    let dimmed = deferred_preview_painter(p);
+    let reference_context = context_painter(if reference_state == PreviewState::DeferredDimmed { &dimmed } else { p }, copper_focused);
+    let p = if preview_state == PreviewState::DeferredDimmed { &dimmed } else { p };
+    let reference_overview = reference_overview.filter(|_| reference_state == PreviewState::Solid);
+    let hatched = preview_state == PreviewState::CommitHatched;
+    let reference_hatched = reference_state == PreviewState::CommitHatched;
     let t = Tokens::plain();
     let s = canvas_scheme::active();
     let ink = copper_emphasis(pads.first().and_then(|pad| pad.color).unwrap_or(copper), (selected || highlighted).then_some(true));
     let context = context_painter(p, copper_focused);
     for graphic in graphics.iter().filter(|graphic| !graphic.reference || reference_overview.is_none()) {
-        graphic.paint(&context, selected || highlighted);
+        let width = match graphic.style {
+            GraphicStyle::Fabrication => 0.8,
+            GraphicStyle::Silkscreen => 1.2,
+            GraphicStyle::Courtyard => 0.7,
+        };
+        let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
+        let context = if graphic.reference { &reference_context } else { &context };
+        let graphic_hatched = if graphic.reference { reference_hatched } else { hatched };
+        let color = copper_emphasis(base, (!graphic_hatched && (selected || highlighted)).then_some(true));
+        if graphic_hatched {
+            if !graphic.triangles.is_empty() {
+                crate::preview_style::hatched_artwork(context, &graphic.points, &graphic.triangles, graphic.stroke_width.unwrap_or_default(), color);
+            } else {
+                crate::preview_style::hatched_polyline(context, &graphic.points, graphic.closed, graphic.stroke_width.unwrap_or(width), color);
+            }
+        } else {
+            graphic.paint(context, selected || highlighted);
+        }
     }
     if let Some(label) = reference_overview {
-        context.add(label);
+        reference_context.add(label);
     }
     if selected || highlighted {
         context.rect_stroke(bounds, t.radius_sm, Stroke::new(1.5, ink), egui::StrokeKind::Inside);
@@ -996,18 +1284,23 @@ pub fn footprint_in_bounds(
     let extent = pads.iter().fold(Rect::from_pos(center), |r, p| r.union(Rect::from_pos(p.center)));
     let (offset, align) = if extent.height() > extent.width() { (vec2(9., 0.), Align2::LEFT_CENTER) } else { (vec2(0., 9.), Align2::CENTER_TOP) };
     for pad in pads {
-        let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && (selected || highlighted)).then_some(true));
+        let color = copper_emphasis(pad.color.unwrap_or(copper), (!hatched && !copper_focused && (selected || highlighted)).then_some(true));
         if pad.copper.is_some() {
-            footprint_land(p, &context, pad, color, slots.as_deref_mut(), copper_focused);
+            footprint_land(p, &context, pad, color, slots.as_deref_mut(), copper_focused, preview_state);
         } else {
-            if !plated_opening(p, &context, pad) {
-                p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
-                p.line_segment([pad.center - vec2(2., 0.), pad.center + vec2(2., 0.)], Stroke::new(1., color));
-                p.line_segment([pad.center - vec2(0., 2.), pad.center + vec2(0., 2.)], Stroke::new(1., color));
+            if !plated_opening(p, &context, pad, preview_state) {
+                if hatched {
+                    crate::preview_style::hatched_circle(p, pad.center, 5., 0.0, color, None);
+                } else {
+                    p.circle_stroke(pad.center, 5., Stroke::new(1.5, color));
+                    p.line_segment([pad.center - vec2(2., 0.), pad.center + vec2(2., 0.)], Stroke::new(1., color));
+                    p.line_segment([pad.center - vec2(0., 2.), pad.center + vec2(0., 2.)], Stroke::new(1., color));
+                }
             }
             context.text(pad.center + offset, align, &pad.number, FontId::proportional(t.font_small), s.text);
         }
     }
+    let context = reference_context;
     let anchor = reference_anchor(bounds, reference.shift);
     let font = FontId::proportional(reference.size);
     let color = copper_emphasis(s.text, (selected || highlighted).then_some(true));
@@ -1029,54 +1322,90 @@ pub fn footprint_lands(p: &Painter, pads: &[PadDrawing], copper: Color32, emphas
     let context = context_painter(p, copper_focused);
     for pad in pads.iter().filter(|pad| pad.copper.is_some()) {
         let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && emphasized).then_some(true));
-        footprint_land(p, &context, pad, color, None, copper_focused);
+        footprint_land(p, &context, pad, color, None, copper_focused, PreviewState::Solid);
     }
 }
 
 /// Paint one copper land and its opening and label. With `slots`, a plated slot's opening and
 /// label are deferred to [`slot_opening`]; pads without copper paint nothing.
-fn footprint_land(p: &Painter, context: &Painter, pad: &PadDrawing, color: Color32, slots: Option<&mut Vec<SlotOpening>>, dimmed: bool) {
+fn footprint_land(
+    p: &Painter,
+    context: &Painter,
+    pad: &PadDrawing,
+    color: Color32,
+    slots: Option<&mut Vec<SlotOpening>>,
+    dimmed: bool,
+    state: PreviewState,
+) {
     let Some(points) = pad.copper else { return };
-    paint_pad_copper(p, pad, color);
+    // Deferred bodies already use the dimmed painter; only delayed openings need to recover it.
+    paint_pad_copper_with_state(p, pad, color, PreviewState::commit(state == PreviewState::CommitHatched));
     match slots {
-        Some(slots) if pad.plated_slot.is_some() => slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed }),
-        _ => land_opening(p, context, pad, points, color),
+        Some(slots) if pad.plated_slot.is_some() => slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed, state }),
+        _ => land_opening(p, context, pad, points, color, state),
     }
 }
 
 /// Use the supplied triangulation for a simple concave pad and the rounded convex path otherwise.
 pub fn paint_pad_copper(p: &egui::Painter, pad: &PadDrawing, color: Color32) {
-    if let PadContour::Polygon { points, triangles: Some(triangles), .. } | PadContour::Mesh { points, triangles } = &pad.contour {
-        let mut mesh = egui::Mesh::default();
-        for &point in points {
-            mesh.colored_vertex(point, color);
+    paint_pad_copper_with_state(p, pad, color, PreviewState::Solid);
+}
+
+/// Paint copper pad material with an explicit [`PreviewState`].
+pub fn paint_pad_copper_with_state(p: &egui::Painter, pad: &PadDrawing, color: Color32, state: PreviewState) {
+    match state {
+        PreviewState::DeferredDimmed => {
+            paint_pad_copper(&deferred_preview_painter(p), pad, color);
         }
-        mesh.indices.extend(triangles.iter().flatten().copied());
-        p.add(egui::Shape::mesh(mesh));
-    } else {
-        p.add(egui::Shape::convex_polygon(pad_contour(pad), color, Stroke::NONE));
+        PreviewState::CommitHatched => match &pad.contour {
+            PadContour::Mesh { points, triangles } => crate::preview_style::hatched_mesh(p, points, triangles, color),
+            PadContour::Polygon { points, triangles: Some(triangles), .. } => {
+                crate::preview_style::hatched_polygon(p, points, &[], Some(triangles), color);
+            }
+            _ => crate::preview_style::hatched_convex_polygon(p, &pad_contour(pad), color),
+        },
+        PreviewState::Solid => {
+            if let PadContour::Polygon { points, triangles: Some(triangles), .. } | PadContour::Mesh { points, triangles } = &pad.contour {
+                let mut mesh = egui::Mesh::default();
+                for &point in points {
+                    mesh.colored_vertex(point, color);
+                }
+                mesh.indices.extend(triangles.iter().flatten().copied());
+                p.add(egui::Shape::mesh(mesh));
+            } else {
+                p.add(egui::Shape::convex_polygon(pad_contour(pad), color, Stroke::NONE));
+            }
+        }
     }
 }
 
 /// Open a land's plated hole or slot to the canvas, then label the land above the opening.
-fn land_opening(p: &Painter, context: &Painter, pad: &PadDrawing, points: [Pos2; 4], color: Color32) {
-    plated_opening(p, context, pad);
+fn land_opening(p: &Painter, context: &Painter, pad: &PadDrawing, points: [Pos2; 4], color: Color32, state: PreviewState) {
+    plated_opening(p, context, pad, state);
     let mut label_painter = p.clone();
     label_painter.multiply_opacity(f32::from(color.a()) / 255.0);
     pad_label(&label_painter, pad, points, color);
 }
 
 /// Paint a physical plated opening even when its displayed layer omits copper.
-fn plated_opening(p: &Painter, context: &Painter, pad: &PadDrawing) -> bool {
+fn plated_opening(p: &Painter, context: &Painter, pad: &PadDrawing, state: PreviewState) -> bool {
     let s = canvas_scheme::active();
     let hole_edge = Stroke::new(0.7, s.text.gamma_multiply(0.5));
     if let Some((ends, radius)) = pad.plated_slot.filter(|(ends, _)| ends[0] != ends[1]) {
         let opening = slot_polygon(ends, radius);
         p.add(egui::Shape::convex_polygon(opening.clone(), s.plated_hole, Stroke::NONE));
-        context.add(egui::Shape::closed_line(opening, hole_edge));
+        if state == PreviewState::CommitHatched {
+            crate::preview_style::hatched_segment(context, ends, 2.0 * radius, s.text);
+        } else {
+            context.add(egui::Shape::closed_line(opening, hole_edge));
+        }
     } else if let Some(radius) = pad.plated_slot.map(|(_, radius)| radius).or(pad.drill_radius) {
         p.circle_filled(pad.center, radius, s.plated_hole);
-        context.circle_stroke(pad.center, radius, hole_edge);
+        if state == PreviewState::CommitHatched {
+            crate::preview_style::hatched_circle(context, pad.center, radius, 0., s.text, None);
+        } else {
+            context.circle_stroke(pad.center, radius, hole_edge);
+        }
     } else {
         return false;
     }
@@ -1356,6 +1685,34 @@ mod placement_tests;
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    #[test]
+    fn plated_openings_without_copper_hatch_only_for_commit() {
+        let ctx = egui::Context::default();
+        let center = Pos2::new(50., 50.);
+        for plated_slot in [None, Some(([center - vec2(16., 0.), center + vec2(16., 0.)], 8.))] {
+            let pad = PadDrawing {
+                number: "1".into(),
+                center,
+                copper: None,
+                color: None,
+                contour: PadContour::Circle,
+                drill_radius: Some(8.),
+                plated_slot,
+                through_hole: true,
+                net: None,
+            };
+            for state in [PreviewState::Solid, PreviewState::DeferredDimmed, PreviewState::CommitHatched] {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    assert!(plated_opening(ui.painter(), ui.painter(), &pad, state));
+                });
+                output.textures_delta.clear();
+                let stripes = output.shapes.iter().filter(|s| matches!(s.shape, Shape::LineSegment { .. })).count();
+                assert_eq!(stripes > 0, state == PreviewState::CommitHatched);
+                assert!(stripes <= crate::preview_style::MAX_HATCH_STROKES_PER_PRIMITIVE);
+            }
+        }
+    }
 
     /// The painter draws physical slot ends and sides, not a round marker at the pad centre.
     #[test]

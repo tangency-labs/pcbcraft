@@ -86,12 +86,17 @@ every segment's stroke without moving the board edge. A hairline has no
 physical stroke width. Use the button beside **Hairline** to apply the
 current width before editing it.
 
-Select a closed, straight-sided outline to see its overall width and height.
+Select a closed outline to see its overall width and height.
 Click an edge to show its length, or a corner to show X and Y. Click a value
 on the canvas and type a length or expression in the board's units. The preview
 shows what will move. Press **Enter** to apply it in one undo step or **Escape**
 to cancel. Double-click a corner to chamfer it. Width and height also remain
 available in **Properties**.
+
+Width and height also work for a board with rounded corners. The straight edges
+between the corners change length and every radius stays. Dragging an outer straight
+edge does the same and keeps the opposite side in place. A size the corners don't
+fit in is refused, with the smallest one that works.
 
 Drag a dimension line or its value to reposition it in the current view.
 The arrows flip when space gets tight. Click the rim of a circular cutout
@@ -194,11 +199,16 @@ silkscreen, the board outline, drill hits and the assembly layers.
 
 ## Preview the board in 3D
 
-On desktop, choose **3D render** from the workspace picker. Open it beside
+Choose **3D render** from the workspace picker. Open it beside
 PCB Layout to watch outline and hole changes as you edit or undo. The left
 **Browser** lists the project's boards and highlights the one shown in this pane.
 
-You can orbit the board while its components load. PCBcraft caches component
+You can orbit the board while its components load. In the browser, the
+preview uses STEP models embedded in the project. A Web Worker builds the
+board first, then adds the components. Turn off **Visibility filters →
+Components** to inspect the bare board.
+
+On desktop, PCBcraft also reads linked models and supports ray tracing. It caches component
 geometry locally between launches and checks the STEP source before reusing it.
 If a linked model is missing or has changed, the preview omits it. Ray tracing
 waits for the preview to finish loading.
@@ -214,6 +224,23 @@ Isometric) to look along a board axis or return to the isometric view. **Fit**
 the bottom of the view, whose **Zoom out**, **Zoom in** and **Fit** buttons act
 on this view only. See [3D board views and headless snapshots](pcb/board-3d-view.md)
 for CLI and headless MCP snapshot usage.
+
+On desktop, selection is shared with PCB Layout. Click a part in 3D to select its
+footprint in PCB Layout, so Properties and the schematic follow it as they do
+for a click on the board. Shift adds the part to the selection, Ctrl (Command
+on macOS) adds or removes it, and a click on empty space clears the selection.
+Parts selected in PCB Layout, or symbols selected in the schematic, are outlined
+in the 3D view of the same board, and they stay outlined after a move or an
+undo. Set **Preferences → Views → Follow selection** to **All views**, then
+change the selection in PCB Layout or the schematic to the offscreen part you
+want to see. The selection change, not the preference change, pans the 3D view
+without changing the zoom or orientation.
+Use **Zoom to Selection** in the navigation bar to frame the selected parts.
+Selecting is view state: it doesn't change the project or add an undo step.
+A part is picked by its 3D body, or by its pads when it shows no body. The board
+hides parts on the far side, so turn the board over (or hide **Substrate**) to
+pick a part on the back. Selecting from 3D needs PCB Layout for that board open
+in a pane.
 
 **Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
 in both modes. The raster preview follows the camera during navigation.

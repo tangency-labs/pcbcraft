@@ -17,7 +17,7 @@ mod sexp;
 pub mod symbol_library;
 
 pub use schematic::{Schematic, read_schematic};
-pub use symbol_library::{SymbolLibrary, read_symbol_directory, read_symbol_library};
+pub use symbol_library::{IndexedSymbol, SymbolIndex, SymbolLibrary, read_symbol_directory, read_symbol_library};
 
 use std::collections::BTreeMap;
 use std::fmt;

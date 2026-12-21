@@ -61,7 +61,7 @@ pub fn apply_board_defaults(imported: &mut Imported, settings: &Value) -> Result
     };
     let mut scratch = Session::default();
     scratch.open_snapshot(imported.project.clone());
-    let params = json!({"expected_revision":scratch.revision(),"board":target.board,"rules":values});
+    let params = rules::set_rules_params(target.board, scratch.revision(), Some(values));
     match scratch.apply(rules::SET_RULES, &params) {
         Ok(_) => {
             imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;

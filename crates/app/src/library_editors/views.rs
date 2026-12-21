@@ -454,8 +454,11 @@ impl PcbApp {
         let grid = self.preferences.definition_grid();
         let revision = doc.session.revision();
         let keymap = &self.keymap;
+        let hatch = self.preferences.hatch_unconfirmed_previews;
         let expanded = ui
-            .push_id(("library_document", view, id), |ui| doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel, keymap))
+            .push_id(("library_document", view, id), |ui| {
+                doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel, keymap, hatch)
+            })
             .inner;
         // The bar the canvas measured this frame moves this pane's presentation of the drawing.
         let bar = doc.navigation_bar.take();

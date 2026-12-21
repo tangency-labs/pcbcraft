@@ -1,0 +1,62 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -248,3 +248,2 @@
+-malachite-bigint = "0.12.0"
+-malachite-q = "0.12.0"
+-malachite-base = "0.12.0"
++malachite-bigint = { package = "num-bigint", version = "=0.4.8" }
++num-rational = "=0.4.2"
+@@ -269 +268 @@
+-pymath = { version = "0.2.0", features = ["mul_add", "malachite-bigint", "complex"] }
++pymath = { version = "0.2.0", features = ["mul_add", "num-bigint", "complex"] }
+--- a/crates/common/Cargo.toml
++++ b/crates/common/Cargo.toml
+@@ -53,2 +53 @@
+-malachite-q = { workspace = true }
+-malachite-base = { workspace = true }
++num-rational = { workspace = true }
+--- a/crates/common/src/int.rs
++++ b/crates/common/src/int.rs
+@@ -1 +0,0 @@
+-use malachite_base::{num::conversion::traits::RoundingInto, rounding_modes::RoundingMode};
+@@ -3,2 +2,2 @@
+-use malachite_q::Rational;
+-use num_traits::{One, ToPrimitive, Zero};
++use num_rational::BigRational;
++use num_traits::{ToPrimitive, Zero};
+@@ -8,8 +7,6 @@
+-    let rational = Rational::from_integers_ref(numerator.into(), denominator.into());
+-    match rational.rounding_into(RoundingMode::Nearest) {
+-        // returned value is $t::MAX but still less than the original
+-        (val, core::cmp::Ordering::Less) if val == f64::MAX => f64::INFINITY,
+-        // returned value is $t::MIN but still greater than the original
+-        (val, core::cmp::Ordering::Greater) if val == f64::MIN => f64::NEG_INFINITY,
+-        (val, _) => val,
+-    }
++    if numerator.is_zero() && denominator.sign() == Sign::Minus {
++        return -0.0;
++    }
++    BigRational::new(numerator.clone(), denominator.clone())
++        .to_f64()
++        .expect("a ratio with a nonzero denominator cannot be NaN")
+@@ -20,12 +17 @@
+-    let sign = match core::cmp::PartialOrd::partial_cmp(&value, &0.0)? {
+-        core::cmp::Ordering::Less => Sign::Minus,
+-        core::cmp::Ordering::Equal => return Some((BigInt::zero(), BigInt::one())),
+-        core::cmp::Ordering::Greater => Sign::Plus,
+-    };
+-    Rational::try_from(value).ok().map(|x| {
+-        let (numer, denom) = x.into_numerator_and_denominator();
+-        (
+-            BigInt::from_biguint(sign, numer.into()),
+-            BigUint::from(denom).into(),
+-        )
+-    })
++    BigRational::from_float(value).map(BigRational::into_raw)
+--- a/crates/common/src/format.rs
++++ b/crates/common/src/format.rs
+@@ -5 +4,0 @@
+-use malachite_base::num::basic::floats::PrimitiveFloat;
+@@ -1150 +1149 @@
+-            if num.re != 0.0 || num.re.is_negative_zero() || self.format_type.is_some() {
++            if num.re != 0.0 || num.re.is_sign_negative() || self.format_type.is_some() {

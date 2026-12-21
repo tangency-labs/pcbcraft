@@ -999,6 +999,11 @@ rectangular and circular lands. Fabrication export writes slots to the drill fil
 **Hole tolerance** and **Press-fit** state what a hole must hold after plating; see
 [hole tolerance and press-fit](libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 
+In Symbol Editor, reopen **Library → Preview pin table…** and paste or load a
+revised table. Once it validates, **Changes against current symbol** shows what
+would change without editing the symbol. Review any added or removed terminal
+numbers before choosing **Generate symbol**, which replaces the symbol's units.
+
 For a symbol, **Library → Remap pins…** renumbers logical terminals. To swap two
 pins, enter each other's numbers and choose **Preview current nets** before
 **Apply remap**. The table separates the draft's unchanged name from the pinned
