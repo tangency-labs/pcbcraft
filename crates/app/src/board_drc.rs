@@ -688,18 +688,39 @@ impl Drc {
         self.waiting
     }
 
+    /// Format the current report's verdict, incomplete indicator, filtered match count and overall
+    /// totals consistently for both the card toolbar and collapsed/filtered status-bar summaries.
+    fn report_summary(report: &Report) -> String {
+        let overall = &report.overall;
+        let status = if overall.passed { "Clean" } else { "Not passed" };
+        let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
+        format!(
+            "{status}{incomplete} · {} matches · {} total · {} errors · {} warnings",
+            report.total, overall.total, overall.errors, overall.warnings
+        )
+    }
+
     /// A status-bar summary: not run, clean or the finding count, with the number of waived
-    /// findings when there are any. A result that is out of date or for another board reads as
-    /// not run.
+    /// findings when there are any. When collapsed, filtered, waiting, or showing a notice, any
+    /// retained current report for this board keeps its verdict, incomplete indicator, overall
+    /// total and filtered match count visible. A result that is out of date or for another board
+    /// is never shown as current.
     pub(super) fn status(&self, board: Option<BoardTarget>, session: &pcbcraft_engine::Session) -> String {
+        let current = self.result.as_ref().filter(|ran| ran.current(session, board));
         if self.waiting {
-            return "DRC checking…".into();
+            return match current {
+                Some(ran) => format!("DRC checking… · {}", Self::report_summary(&ran.report)),
+                None => "DRC checking…".into(),
+            };
         }
         if let Some(notice) = &self.notice {
-            return format!("DRC: {notice}");
+            return match current {
+                Some(ran) => format!("DRC: {notice} · {}", Self::report_summary(&ran.report)),
+                None => format!("DRC: {notice}"),
+            };
         }
-        match &self.result {
-            Some(ran) if ran.current(session, board) => {
+        match current {
+            Some(ran) => {
                 let waived = match ran.report.waived.len() {
                     0 => String::new(),
                     count => format!(", {count} waived"),
@@ -710,13 +731,12 @@ impl Drc {
                     total => format!("DRC {total} issues{waived}"),
                 };
                 if self.collapsed || ran.report.filter.active() {
-                    let overall = &ran.report.overall;
-                    format!("{status} · {} errors · {} warnings · {} matches", overall.errors, overall.warnings, ran.report.total)
+                    format!("{status} · {}", Self::report_summary(&ran.report))
                 } else {
                     status
                 }
             }
-            _ => "DRC not run".into(),
+            None => "DRC not run".into(),
         }
     }
 
@@ -794,15 +814,7 @@ impl Drc {
         let mut cancel_deferred_frame = false;
         let short = area.height() < 300. && self.lower_strip(self.canvas).is_none();
         let mut panel = std::mem::take(&mut self.panel);
-        let summary = self.result.as_ref().filter(|ran| ran.current(session, board)).map(|ran| {
-            let overall = &ran.report.overall;
-            let status = if overall.passed { "Clean" } else { "Not passed" };
-            let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
-            format!(
-                "{status}{incomplete} · {} matches · {} total · {} errors · {} warnings",
-                ran.report.total, overall.total, overall.errors, overall.warnings
-            )
-        });
+        let summary = self.result.as_ref().filter(|ran| ran.current(session, board)).map(|ran| Self::report_summary(&ran.report));
         let id = ui.scope_id().with("board_drc");
         let (rect, collapse, header_close) =
             panel.show_responsive(ui, id, "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", summary, |ui| {
@@ -2234,5 +2246,101 @@ mod tests {
         assert!(!drc.restoring);
         assert_eq!(drc.destination, None);
         assert!(drc.result.is_none());
+    }
+
+    /// Collapsed DRC status must keep a current failing/incomplete report's verdict, incomplete
+    /// indicator, overall total and zero-match count visible while a rerun is pending, canceled,
+    /// or errored, while excluding stale or wrong-board reports.
+    #[test]
+    fn drc_collapsed_status_retains_current_summary_across_waiting_cancel_error_and_drops_stale() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let bottom =
+            session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Bottom").unwrap().id.to_string();
+        let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+
+        let poll_done = |drc: &mut Drc, session: &Session| {
+            for _ in 0..200 {
+                drc.poll(session, Some(target));
+                if !drc.pending() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(!drc.pending());
+        };
+
+        let mut drc = Drc::default();
+        drc.draft.nets = vec!["missing".into()];
+        drc.run(&session, target).unwrap();
+        poll_done(&mut drc, &session);
+        let ran = drc.result.as_mut().expect("expected current zero-match report");
+        assert_eq!(ran.report.total, 0);
+        assert!(!ran.report.overall.passed);
+        assert!(ran.report.overall.total >= 1);
+        // Exercise the incomplete indicator explicitly when warnings are present.
+        if ran.report.overall.warnings == 0 {
+            ran.report.overall.warnings = 1;
+            ran.report.overall.total += 1;
+        }
+        let expected_summary = Drc::report_summary(&ran.report);
+        assert!(expected_summary.starts_with("Not passed · incomplete · 0 matches · "));
+        let source = ran.source.clone();
+        let other_board = BoardTarget { board: Uuid::new_v4() };
+
+        // 1. Settled collapsed state keeps verdict, incomplete indicator, matches and overall total.
+        drc.collapsed = true;
+        assert!(drc.status(Some(target), &session).ends_with(&expected_summary));
+        assert_eq!(drc.status(Some(other_board), &session), "DRC not run");
+        assert_eq!(drc.status(None, &session), "DRC not run");
+
+        // 2. Pending unchanged rerun while collapsed keeps the retained current report visible.
+        drc.run(&session, target).unwrap();
+        drc.collapsed = true;
+        assert_eq!(drc.status(Some(target), &session), format!("DRC checking… · {expected_summary}"));
+        assert_eq!(drc.status(Some(other_board), &session), "DRC checking…");
+
+        // 3. Canceling the unchanged rerun and collapsing keeps the retained current report visible.
+        drc.cancel();
+        drc.collapsed = true;
+        assert_eq!(drc.status(Some(target), &session), format!("DRC: Check canceled · {expected_summary}"));
+        assert_eq!(drc.status(Some(other_board), &session), "DRC: Check canceled");
+
+        // 4. Worker error on an unchanged rerun while collapsed keeps the retained current report.
+        drc.waiting = true;
+        drc.finish_completion(
+            &session,
+            Some(target),
+            jobs::Completion {
+                id: drc.generation,
+                source,
+                report: Err("worker disconnected".into()),
+                schedule_failure: None,
+                queue_wait_ns: 0,
+                run_ns: 0,
+            },
+        );
+        drc.collapsed = true;
+        assert_eq!(drc.status(Some(target), &session), format!("DRC: worker disconnected · {expected_summary}"));
+        assert_eq!(drc.status(Some(other_board), &session), "DRC: worker disconnected");
+
+        // 5. Editing the board immediately excludes the stale report before and after poll().
+        let extra = [Point { x_nm: 0, y_nm: 2_000_000 }, Point { x_nm: 5_000_000, y_nm: 2_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":50_000,"points":extra,"expected_revision":session.revision()}))
+            .unwrap();
+        assert_eq!(drc.status(Some(target), &session), "DRC: worker disconnected");
+        drc.waiting = true;
+        assert_eq!(drc.status(Some(target), &session), "DRC checking…");
+        drc.waiting = false;
+        drc.notice = None;
+        assert_eq!(drc.status(Some(target), &session), "DRC not run");
+        drc.poll(&session, Some(target));
+        assert_eq!(drc.status(Some(target), &session), format!("DRC: {OUT_OF_DATE}"));
     }
 }

@@ -3813,6 +3813,64 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// On a failing, incomplete board with a zero-match filter, canceling an unchanged rerun and
+/// collapsing DRC keeps the retained verdict, incomplete indicator, overall totals and zero
+/// matches visible in the status bar; editing the board drops the stale summary.
+#[test]
+fn drc_collapsed_zero_match_cancel_and_edit_keep_truthful_status() {
+    use egui::accesskit::Role;
+    let mut h = routable_named("resistor-0402", 10_160_000, &["1", "2"], 2, Some("N1"));
+    let layer = layer_named(&h, "Top");
+    for x_nm in [0, 10_160_000] {
+        let revision = h.state().session.revision();
+        let points = [-2_000_000, 2_000_000].map(|y_nm| Point { x_nm, y_nm });
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("missing");
+    h.run();
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+
+    let report = h.state().views.active.board.drc.report().expect("expected zero-match report");
+    assert_eq!(report.total, 0);
+    assert!(!report.overall.passed);
+    assert!(report.overall.warnings > 0);
+    let expected_summary = format!(
+        "Not passed · incomplete · 0 matches · {} total · {} errors · {} warnings",
+        report.overall.total, report.overall.errors, report.overall.warnings
+    );
+
+    let target = h.state().views.active.board.target.expect("expected active board target");
+    {
+        let app = h.state_mut();
+        app.views.active.board.drc.run(&app.session, target).unwrap();
+        app.views.active.board.drc.cancel();
+    }
+    h.run();
+    click(&mut h, "Collapse DRC");
+    assert!(
+        h.query_by_label_contains(&format!("DRC: Check canceled · {expected_summary}")).is_some(),
+        "collapsed status bar must keep retained verdict, incomplete indicator, overall totals and zero matches after cancel"
+    );
+
+    // Editing the board invalidates the retained report so stale counts disappear from status.
+    let revision = h.state().session.revision();
+    let extra = [Point { x_nm: 4_000_000, y_nm: -2_000_000 }, Point { x_nm: 4_000_000, y_nm: 2_000_000 }];
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":extra,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    assert!(h.query_by_label_contains(&expected_summary).is_none());
+    assert!(h.query_by_label_contains("This check is out of date").is_some());
+}
+
 /// The model point at each placed footprint's origin, by footprint ID.
 fn footprint_origins(h: &Harness<'_, PcbApp>) -> Vec<(String, Point)> {
     let project = h.state().session.project().unwrap();
