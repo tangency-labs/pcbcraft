@@ -1260,7 +1260,9 @@ impl ParamKind {
                 "net_labels": {"type":"array", "maxItems":net_labels::MAX_LABELS, "uniqueItems":true, "items":Self::NetLabelId.schema()},
                 "texts": {"type":"array", "maxItems":sheet_text::MAX_TEXTS, "uniqueItems":true, "items":Self::SheetTextId.schema()},
                 "graphics": {"type":"array", "maxItems":sheet_graphics::MAX_GRAPHICS, "uniqueItems":true, "items":Self::SheetGraphicId.schema()},
-                "no_connects": {"type":"array", "maxItems":no_connect::MAX_MARKERS, "uniqueItems":true, "items":Self::PartTerminal.schema()}
+                "no_connects": {"type":"array", "maxItems":no_connect::MAX_MARKERS, "uniqueItems":true, "items":Self::PartTerminal.schema()},
+                "buses": {"type":"array", "maxItems":buses::MAX_BUSES, "uniqueItems":true, "items":Self::BusId.schema()},
+                "bus_entries": {"type":"array", "maxItems":buses::MAX_ENTRIES, "uniqueItems":true, "items":Self::BusEntryId.schema()}
             }, "required":["symbols","wires"], "additionalProperties":false}),
             Self::TransformSelection => {
                 let mut schema = Self::Selection.schema();
@@ -2530,7 +2532,7 @@ impl ParamKind {
             Self::MirrorAxis if value.as_str().and_then(schematic::MirrorAxis::parse).is_some() => Ok(()),
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
-            Self::TransformSelection => Err("must contain bounded unique symbol, wire, net label, text and no-connect ID lists"),
+            Self::TransformSelection => Err("must contain bounded unique symbol, wire, net label, text, drawing, bus, bus entry and no-connect ID lists"),
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
             Self::SheetPinId if value.as_str().and_then(|s| schematic::wiring::parse_id(s, "label-")).is_some() => Ok(()),
             Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
@@ -3076,11 +3078,16 @@ const KEEP_WIRES: Param = Param {
     summary: "Keep unselected wires attached to deleted symbols; each ends at the former pin with a free end and stays connected at its other end. Defaults to false, which removes them.",
     kind: ParamKind::KeepWires,
 };
-const ITEMS: Param = Param { required: true, name: "items", summary: "Symbol and wire IDs from project inspection", kind: ParamKind::Selection };
+const ITEMS: Param = Param {
+    required: true,
+    name: "items",
+    summary: "Symbol and wire IDs from project inspection, with optional named-anchor, no-connect, text, drawing, bus and bus entry lists",
+    kind: ParamKind::Selection,
+};
 const TRANSFORMED_ITEMS: Param = Param {
     required: true,
     name: "items",
-    summary: "Symbol, wire, net label, text and no-connect IDs from project inspection; omitted lists are empty",
+    summary: "Symbol, wire, net label, text, drawing, bus, bus entry and no-connect IDs from project inspection; omitted lists are empty",
     kind: ParamKind::TransformSelection,
 };
 /// `dry_run` of the schematic moves and transforms that report `net_changes`.
@@ -4281,7 +4288,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: sheet_split::SPLIT,
         title: "Move to New Sheet",
-        summary: "Move selected objects to a new child sheet as one undo step. Symbols, part instances, wires and labels keep their IDs; each boundary net from the preview becomes a hierarchical label and sheet pin, so the netlist is unchanged. The sheet symbol goes at x_nm, y_nm, or where the moved objects were.",
+        summary: "Move selected objects to a new child sheet as one undo step. Symbols, part instances, wires, labels, buses and bus entries keep their IDs; each boundary net from the preview becomes a hierarchical label and sheet pin, so the netlist is unchanged. The sheet symbol goes at x_nm, y_nm, or where the moved objects were.",
         params: &[ITEMS, sheets::SHEET_NAME, Param { required: false, ..ANCHOR_X }, Param { required: false, ..ANCHOR_Y }, EXPECTED_REVISION],
     },
     Command {
@@ -4704,7 +4711,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MOVE_ITEMS,
         title: "Move Selected Items",
-        summary: "Translate symbols, named-net anchors and wire routes together. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. Nets the move splits, joins or renames are reported. One undoable edit.",
+        summary: "Translate symbols, named-net anchors, wire routes, buses and bus entries together. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. Nets the move splits, joins or renames are reported. One undoable edit.",
         params: &[
             TRANSFORMED_ITEMS,
             Param { required: true, name: "dx_nm", summary: "Horizontal displacement in nanometers", kind: ParamKind::Displacement },
@@ -4725,7 +4732,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MIRROR_ITEMS,
         title: "Mirror Selected Items",
-        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
+        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors, wire routes, buses and bus entries about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
@@ -4881,7 +4888,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_ITEMS,
         title: "Delete Selected Items",
-        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, selected and incident wires and unused components. With keep_wires, wires attached to deleted symbols stay as free-ended routes unless selected. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
+        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, buses, bus entries, selected and incident wires and unused components. With keep_wires, wires attached to deleted symbols stay as free-ended routes unless selected. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
         params: &[ITEMS, EXPECTED_REVISION, KEEP_WIRES],
     },
     Command {

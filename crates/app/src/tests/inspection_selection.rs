@@ -898,7 +898,7 @@ fn select_bus_entry(h: &mut Harness<'_, PcbApp>) -> crate::bus::Item {
         .run(pcbcraft_engine::buses::PLACE_ENTRY, &json!({"x_nm":-20 * g,"y_nm":-20 * g,"direction":"up_right","expected_revision":revision}));
     h.run();
     let item = crate::bus::Item::Entry(h.state().session.project().unwrap().bus_entries()[0].id);
-    h.state_mut().views.active.schematic.selected_bus = Some(item);
+    h.state_mut().views.active.schematic.selection = item.selection();
     item
 }
 
@@ -916,7 +916,7 @@ fn additive_pin_inspection_keeps_bus_entry_keys() {
     h.state_mut().select_inspection(id, vec![target], "add").unwrap();
     h.run();
     assert_eq!(h.state().views.active.inspection, vec![target]);
-    assert_eq!(h.state().views.active.schematic.selected_bus, Some(entry));
+    assert_eq!(h.state().views.active.schematic.selected_bus(), Some(entry));
     h.key_press(Key::R);
     h.run();
     assert_eq!(h.state().session.project().unwrap().bus_entries()[0].direction, pcbcraft_engine::buses::Direction::UpLeft);

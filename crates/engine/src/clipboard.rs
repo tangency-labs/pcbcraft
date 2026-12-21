@@ -134,6 +134,23 @@ pub(crate) fn transform_text(text: &mut crate::sheet_text::Text, anchor: Point, 
     text.validate().map_err(invalid)
 }
 
+/// Move and turn one pasted bus with the whole-group transform and check it again. Quarter
+/// turns keep its legs horizontal or vertical.
+pub(crate) fn transform_bus(bus: &mut crate::buses::Bus, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
+    bus.points = bus.points.iter().map(|&point| transformed(point, anchor, at, turns)).collect::<Result<_, _>>()?;
+    bus.validate().map_err(invalid)
+}
+
+/// Move and turn one pasted bus entry with the whole-group transform, turning its direction
+/// by the same quarter turns so its wire end follows the group, and check it again.
+pub(crate) fn transform_bus_entry(entry: &mut crate::buses::BusEntry, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
+    entry.at = transformed(entry.at, anchor, at, turns)?;
+    for _ in 0..turns % 4 {
+        entry.direction = entry.direction.rotated();
+    }
+    entry.validate().map_err(invalid)
+}
+
 /// Move and turn one pasted drawing with the whole-group transform and check it again. The
 /// committed paste and its preview both use this, so they place drawings by the same rule.
 pub(crate) fn transform_graphic(graphic: &mut crate::sheet_graphics::SheetGraphic, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
@@ -169,6 +186,8 @@ impl Fragment {
         sheet.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
         sheet.texts = Arc::new(project.texts().iter().filter(|t| items.texts.contains(&t.object_id())).cloned().collect());
         sheet.graphics = Arc::new(project.graphics().iter().filter(|g| items.graphics.contains(&g.object_id())).cloned().collect());
+        sheet.buses = Arc::new(project.buses().iter().filter(|b| items.buses.contains(&b.object_id())).cloned().collect());
+        sheet.bus_entries = Arc::new(project.bus_entries().iter().filter(|e| items.bus_entries.contains(&e.object_id())).cloned().collect());
         let symbols: BTreeSet<_> = sheet.symbols.iter().map(|s| s.ordinal).collect();
         let labels: BTreeSet<_> = sheet.net_labels.iter().map(|l| l.id).collect();
         let mut detached = BTreeMap::new();
@@ -207,7 +226,8 @@ impl Fragment {
     /// Persistent net IDs and project-owned part groups stay with the source; pasted named
     /// networks receive destination IDs and duplicated parts start without group membership.
     /// Internal sheet remapping retains intent already qualified by the enclosing capture.
-    /// Only whole-sheet blocks may supply an origin for otherwise anchorless bus drawings.
+    /// A flat capture anchors on its first object, buses and entries last; only whole-sheet
+    /// blocks may supply an origin for otherwise anchorless bus drawings.
     fn captured(
         project: &Project,
         sheets: Vec<crate::sheets::SchematicSheet>,
@@ -289,6 +309,8 @@ impl Fragment {
             .or_else(|| fragment.sheet_symbols().first().map(|s| s.at))
             .or_else(|| fragment.texts().first().map(|t| t.at))
             .or_else(|| fragment.graphics().first().and_then(|g| g.shape.points().first().copied()))
+            .or_else(|| fragment.buses().first().and_then(|b| b.points.first().copied()))
+            .or_else(|| fragment.bus_entries().first().map(|e| e.at))
             .or(fallback_anchor)
             .ok_or_else(|| invalid("nothing to copy"))?;
         Ok(Self { project: Arc::new(fragment), anchor, cut_sheets })
@@ -514,6 +536,8 @@ impl Fragment {
             ("named labels", "sheet", destination.net_labels().len(), self.project.net_labels().len(), crate::net_labels::MAX_LABELS),
             ("text notes", "sheet", destination.texts().len(), self.project.texts().len(), crate::sheet_text::MAX_TEXTS),
             ("drawings", "sheet", destination.graphics().len(), self.project.graphics().len(), crate::sheet_graphics::MAX_GRAPHICS),
+            ("buses", "sheet", destination.buses().len(), self.project.buses().len(), crate::buses::MAX_BUSES),
+            ("bus entries", "sheet", destination.bus_entries().len(), self.project.bus_entries().len(), crate::buses::MAX_ENTRIES),
         ];
         if let Some((items, scope, present, added, max)) = limits.into_iter().find(|&(_, _, present, added, max)| present + added > max) {
             return Err(CommandError::CapExceeded(format!(
@@ -645,6 +669,8 @@ impl Fragment {
         let mut new_wires = Vec::new();
         let mut new_texts = Vec::new();
         let mut new_graphics = Vec::new();
+        let mut new_buses = Vec::new();
+        let mut new_entries = Vec::new();
         for source in self.project.symbols() {
             let mut copy = source.clone();
             copy.ordinal = allocate(&mut cursor)?;
@@ -688,6 +714,20 @@ impl Fragment {
             selected.graphics.insert(copy.object_id());
             new_graphics.push(copy);
         }
+        for source in self.project.buses() {
+            let mut copy = source.clone();
+            copy.id = allocate(&mut cursor)?;
+            transform_bus(&mut copy, self.anchor, at, options.quarter_turns)?;
+            selected.buses.insert(copy.object_id());
+            new_buses.push(copy);
+        }
+        for source in self.project.bus_entries() {
+            let mut copy = source.clone();
+            copy.id = allocate(&mut cursor)?;
+            transform_bus_entry(&mut copy, self.anchor, at, options.quarter_turns)?;
+            selected.bus_entries.insert(copy.object_id());
+            new_entries.push(copy);
+        }
         for source in self.project.wires() {
             let mut copy = source.clone();
             copy.ordinal = allocate(&mut cursor)?;
@@ -720,6 +760,8 @@ impl Fragment {
         Arc::make_mut(&mut sheet.wires).extend(new_wires);
         Arc::make_mut(&mut sheet.texts).extend(new_texts);
         Arc::make_mut(&mut sheet.graphics).extend(new_graphics);
+        Arc::make_mut(&mut sheet.buses).extend(new_buses);
+        Arc::make_mut(&mut sheet.bus_entries).extend(new_entries);
         Arc::make_mut(&mut sheet.no_connect_ends).extend(self.project.no_connect_ends.iter().filter_map(|id| junctions.get(id).copied()));
         sheet.connectivity = Arc::default();
         next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
@@ -811,6 +853,8 @@ impl Session {
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));
         Arc::make_mut(&mut next.sheet_mut().texts).retain(|t| !items.texts.contains(&t.object_id()));
         Arc::make_mut(&mut next.sheet_mut().graphics).retain(|g| !items.graphics.contains(&g.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().buses).retain(|b| !items.buses.contains(&b.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().bus_entries).retain(|e| !items.bus_entries.contains(&e.object_id()));
         Arc::make_mut(&mut next.units).retain(|_, s| !removed_symbols.contains(s));
         let removed: BTreeSet<_> = project
             .symbols()

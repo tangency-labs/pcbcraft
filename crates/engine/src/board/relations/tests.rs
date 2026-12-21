@@ -2344,8 +2344,9 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
 }
 
-/// Drop the optional `graphics` list (#46) from every schematic selection schema in a contract,
-/// so selecting drawings shows as no drift while any other selection change still does.
+/// Drop the optional `graphics` (#46), `buses` and `bus_entries` (#1901) lists from every
+/// schematic selection schema in a contract, so selecting drawings and buses shows as no drift
+/// while any other selection change still does.
 fn without_graphics(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -2354,6 +2355,9 @@ fn without_graphics(value: &mut Value) {
                 && selection.contains_key("wires")
             {
                 selection.remove("graphics");
+                // Optional bus and bus entry lists of the shared selection (#1901).
+                selection.remove("buses");
+                selection.remove("bus_entries");
             }
             map.values_mut().for_each(without_graphics);
         }

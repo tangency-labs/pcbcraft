@@ -27,7 +27,7 @@
 - a component table (Capture → Modify → Edit Component Fields) with one row per physical component,
   display-only filter and column sort, and a grouped field or footprint edit that is previewed
   before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
-- mirror a multi-item selection (symbols, wires and net labels) as one undoable edit about the
+- mirror a multi-item selection (symbols, wires, net labels, buses and bus entries) as one undoable edit about the
   selection center, snapped so pins stay on the grid.
 - Independently drag reference/value/custom text with per-unit visibility, name display, physical
   size/alignment/rotation, offsets and automatic-layout reset.
@@ -38,6 +38,8 @@
 - Bus wires and 45° bus entries (Connect → Bus and Bus entry), drawn on the grid, moved, turned
   and deleted through shared GUI/MCP commands, exported to PDF and imported from KiCad. A bus
   joins no net; inspection and ERC report entries whose wire names no single member of the bus.
+  Buses and entries are part of the shared selection, so Select All, boxes, group Move, Mirror,
+  Delete, Copy/Cut/Paste and Move to New Sheet take them along with wires and labels.
   See [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries).
 - Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
   quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,

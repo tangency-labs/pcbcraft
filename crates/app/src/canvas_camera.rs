@@ -495,7 +495,7 @@ impl Camera {
     }
 
     /// Canvas-relative bounds of the selected symbols, wire paths, named-net anchors, no-connect
-    /// markers, text notes and drawings at the current zoom. Nothing for an empty selection or stale IDs.
+    /// markers, text notes, drawings, buses and bus entries at the current zoom. Nothing for an empty selection or stale IDs.
     /// Label names need a painter to measure, so callers that frame them add those bounds.
     pub(crate) fn selection_bounds(&self, project: &Project, selection: &Selection) -> Rect {
         let mut bounds = Rect::NOTHING;
@@ -530,6 +530,15 @@ impl Camera {
             project.graphics().iter().filter(|graphic| selection.graphics.contains(&graphic.object_id())).map(|graphic| graphic.extent())
         {
             bounds = bounds.union(Rect::from_two_pos(self.screen(min, rect), self.screen(max, rect)));
+        }
+        let buses = project.buses().iter().filter(|bus| selection.buses.contains(&bus.object_id())).flat_map(|bus| bus.points.iter().copied());
+        let entries = project
+            .bus_entries()
+            .iter()
+            .filter(|entry| selection.bus_entries.contains(&entry.object_id()))
+            .flat_map(|entry| [entry.at, entry.wire_end()]);
+        for point in buses.chain(entries) {
+            bounds = bounds.union(Rect::from_pos(self.screen(point, rect)));
         }
         bounds
     }

@@ -404,7 +404,6 @@ pub(crate) fn show(
     selected_leg: Option<&LegTarget>,
     whole_wire_drag: bool,
     selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
-    selected_bus: Option<crate::bus::Item>,
     highlighted: &Selection,
     net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     inspection: &[pcbcraft_engine::board::correspondence::Source],
@@ -674,7 +673,6 @@ pub(crate) fn show(
         highlighted,
         selected_wires: &whole_wires,
         highlighted_wires,
-        selected_bus,
         selected_hierarchy,
         net,
         editing,
@@ -931,7 +929,9 @@ pub(crate) fn show(
             || wires::node_at(project, camera, rect, p, draft, revision).is_some()
             || (filters.symbols && fields::at(ui, project, camera, rect, p, sources).is_some())
     };
-    if let Some(click) = crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, occupied) {
+    if let Some(click) =
+        crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, selected, occupied)
+    {
         return click;
     }
     // Inspection cannot turn a press on a pin into a drag of its owning definition.

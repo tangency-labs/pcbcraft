@@ -15,7 +15,7 @@ use pcbcraft_engine::{
 };
 use serde_json::json;
 
-/// A selected bus or bus entry on the view's sheet.
+/// A bus or bus entry on the view's sheet. Selecting one puts it in the shared item selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Item {
     Bus(u64),
@@ -31,11 +31,19 @@ impl Item {
         }
     }
 
-    /// Whether the item is still on this sheet, so a stale selection can be dropped.
-    pub(crate) fn exists(self, project: &Project) -> bool {
+    /// The shared item selection holding just this item.
+    pub(crate) fn selection(self) -> Selection {
         match self {
-            Self::Bus(id) => project.buses().iter().any(|bus| bus.id == id),
-            Self::Entry(id) => project.bus_entries().iter().any(|entry| entry.id == id),
+            Self::Bus(id) => Selection::one_bus(id),
+            Self::Entry(id) => Selection::one_bus_entry(id),
+        }
+    }
+
+    /// Whether the shared item selection holds this item, alone or with others.
+    pub(crate) fn is_selected(self, selected: &Selection) -> bool {
+        match self {
+            Self::Bus(_) => selected.buses.contains(&self.object_id()),
+            Self::Entry(_) => selected.bus_entries.contains(&self.object_id()),
         }
     }
 }
@@ -49,6 +57,7 @@ pub(crate) enum Event {
     PlaceEntry(Point),
     /// Leave the active bus or entry tool without editing.
     Cancel,
+    /// A plain click on an item, which selects it alone.
     Select(Item),
     /// A drag started on an item at this snapped point.
     Grab(Item, Point),
@@ -169,7 +178,9 @@ fn draft_parts(points: &[Point], to: Point) -> (Vec<Point>, Vec<Point>) {
 /// no part disappears where it crosses the page edge. With `hatch` (the hatched-preview
 /// preference), what the next click or release places is hatched: the leg from the last fixed bus
 /// point to the pointer, the entry under the pointer and a moved item, while the bus points
-/// already clicked stay solid in the placed bus colour.
+/// already clicked stay solid in the placed bus colour. Buses and entries in the shared item
+/// selection take the accent colour, and are hatched too while `moving_selection` previews a
+/// group move or paste of that selection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
     painter: &Painter,
@@ -178,9 +189,10 @@ pub(crate) fn paint(
     project: &Project,
     tool: Option<&Tool>,
     pointer: Option<Point>,
-    selected: Option<Item>,
+    selected: &Selection,
     paper: pcbcraft_chrome::paper::Appearance,
     hatch: bool,
+    moving_selection: bool,
 ) {
     let drawing = matches!(tool, Some(Tool::Bus { .. } | Tool::BusEntry { .. }));
     if project.buses().is_empty() && project.bus_entries().is_empty() && !drawing {
@@ -195,8 +207,12 @@ pub(crate) fn paint(
         }
         _ => point,
     };
-    let color = |item: Item| if selected == Some(item) { tokens.accent } else { tokens.schematic_wire };
-    let moved = |item: Item| hatch && pointer.is_some() && matches!(tool, Some(Tool::BusMove { item: moving, .. }) if *moving == item);
+    let color = |item: Item| if item.is_selected(selected) { tokens.accent } else { tokens.schematic_wire };
+    let moved = |item: Item| {
+        hatch
+            && ((pointer.is_some() && matches!(tool, Some(Tool::BusMove { item: moving, .. }) if *moving == item))
+                || (moving_selection && item.is_selected(selected)))
+    };
     let line = |points: Vec<Pos2>, ink: Stroke| {
         if let Some(underlay) = surface_underlay(ink, paper) {
             painter.add(egui::Shape::line(points.clone(), underlay));
@@ -264,7 +280,9 @@ pub(crate) fn paint(
 /// Route canvas pointer input for the bus tools and for picking buses and entries. The bus and
 /// entry tools own pointer input until cancelled. Without a tool, a click or drag on a bus or
 /// entry selects or moves it unless `occupied` reports another object under the pointer, which
-/// keeps wires, pins and labels first. Returns `None` to let other handlers run.
+/// keeps wires, pins and labels first. A drag on an item of a larger `selected` group moves the
+/// whole group, and Shift or Ctrl clicks add or toggle the item in it, as for other objects;
+/// modified drags still start a box. Returns `None` to let other handlers run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn input(
     ui: &Ui,
@@ -276,6 +294,7 @@ pub(crate) fn input(
     enabled: bool,
     pickable: bool,
     pointer: Option<Point>,
+    selected: &Selection,
     occupied: impl Fn(Pos2) -> bool,
 ) -> Option<Option<Click>> {
     let lost_focus = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
@@ -306,7 +325,15 @@ pub(crate) fn input(
             if !enabled || !pickable || (project.buses().is_empty() && project.bus_entries().is_empty()) {
                 return None;
             }
-            if ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command) {
+            let (add, toggle) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command));
+            if add || toggle {
+                if response.clicked_by(egui::PointerButton::Primary)
+                    && let Some(point) = response.interact_pointer_pos()
+                    && !occupied(point)
+                    && let Some(item) = at(project, camera, rect, point)
+                {
+                    return Some(Some(Click::SelectItems(selected.combine(&item.selection(), add, toggle))));
+                }
                 return None;
             }
             if response.drag_started_by(egui::PointerButton::Primary)
@@ -314,7 +341,11 @@ pub(crate) fn input(
                 && !occupied(origin)
                 && let Some(item) = at(project, camera, rect, origin)
             {
-                return Some(Some(Click::Bus(Event::Grab(item, camera.snap(origin, rect)))));
+                let origin = camera.snap(origin, rect);
+                if item.is_selected(selected) && selected.len() > 1 {
+                    return Some(Some(Click::MoveItems { items: selected.clone(), origin, pickup: false, disconnect: false }));
+                }
+                return Some(Some(Click::Bus(Event::Grab(item, origin))));
             }
             if response.clicked_by(egui::PointerButton::Primary)
                 && let Some(point) = response.interact_pointer_pos()
@@ -377,13 +408,9 @@ impl PcbApp {
                 self.views.active.schematic.tool = Some(Tool::BusEntry { revision: self.session.revision(), direction });
             }
             (Some(Tool::Bus { .. } | Tool::BusEntry { .. }), Event::Cancel) => self.views.active.schematic.tool = None,
-            (None, Event::Select(item)) => {
-                self.select(Selection::default());
-                self.views.active.schematic.selected_bus = Some(item);
-            }
+            (None, Event::Select(item)) => self.select(item.selection()),
             (None, Event::Grab(item, origin)) => {
-                self.select(Selection::default());
-                self.views.active.schematic.selected_bus = Some(item);
+                self.select(item.selection());
                 self.views.active.schematic.tool = Some(Tool::BusMove { item, origin, revision: source.revision });
             }
             (Some(Tool::BusMove { item, origin, revision }), Event::Drop(to)) => {
@@ -442,7 +469,7 @@ impl PcbApp {
         let command = if matches!(item, Item::Bus(_)) { engine::DELETE } else { engine::DELETE_ENTRY };
         self.run(command, &json!({"id":item.object_id(),"expected_revision":source.revision}));
         if self.message.is_none() {
-            self.views.active.schematic.selected_bus = None;
+            self.select(Selection::default());
         }
     }
 
@@ -497,11 +524,11 @@ impl PcbApp {
             }
             Some(_) => false,
             None => {
-                let Some(item) = self.views.active.schematic.selected_bus else { return false };
+                let Some(item) = self.views.active.schematic.selected_bus() else { return false };
                 if self.keymap.consume_schematic_delete(ctx) {
                     self.delete_bus_item(item);
                 } else if key(Key::Escape) {
-                    self.views.active.schematic.selected_bus = None;
+                    self.select(Selection::default());
                 } else if let Item::Entry(id) = item {
                     if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_ROTATE) {
                         self.turn_bus_entry(id, Direction::rotated);
@@ -528,7 +555,7 @@ impl PcbApp {
             Some(Tool::BusEntry { .. }) => Some("Bus entry · Click a bus point · R rotate · X/Y mirror · Esc cancel"),
             Some(Tool::BusMove { .. }) => Some("Move bus item · Esc to cancel"),
             Some(_) => None,
-            None => match self.views.active.schematic.selected_bus? {
+            None => match self.views.active.schematic.selected_bus()? {
                 Item::Bus(_) => Some("Bus selected · Drag to move · Del delete"),
                 Item::Entry(_) => Some("Bus entry selected · Drag to move · R rotate · X/Y mirror · Del delete"),
             },

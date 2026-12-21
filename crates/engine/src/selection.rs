@@ -27,6 +27,13 @@ pub struct Selection {
     /// Standalone lines and rectangles, `graphic-N`; they carry no connections.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub graphics: BTreeSet<String>,
+    /// Bus polylines, `bus-N`. They are no electrical contact, so they move rigidly and never
+    /// stretch, detach or carry anything else along.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub buses: BTreeSet<String>,
+    /// Bus entries, `bus-entry-N`; like buses they carry no contact.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub bus_entries: BTreeSet<String>,
 }
 
 impl Selection {
@@ -65,6 +72,26 @@ impl Selection {
         Self { graphics: [format!("graphic-{id}")].into(), ..Self::default() }
     }
 
+    /// Select exactly one bus polyline.
+    pub fn one_bus(id: u64) -> Self {
+        Self { buses: [format!("bus-{id}")].into(), ..Self::default() }
+    }
+
+    /// Select exactly one bus entry.
+    pub fn one_bus_entry(id: u64) -> Self {
+        Self { bus_entries: [format!("bus-entry-{id}")].into(), ..Self::default() }
+    }
+
+    /// The sole bus, only when no other object is selected.
+    pub fn single_bus(&self) -> Option<u64> {
+        if self.len() == 1 { self.buses.first().and_then(|id| parse_id(id, "bus-")) } else { None }
+    }
+
+    /// The sole bus entry, only when no other object is selected.
+    pub fn single_bus_entry(&self) -> Option<u64> {
+        if self.len() == 1 { self.bus_entries.first().and_then(|id| parse_id(id, "bus-entry-")) } else { None }
+    }
+
     /// The sole standalone drawing, only when no other object is selected.
     pub fn single_graphic(&self) -> Option<u64> {
         if self.len() == 1 { self.graphics.first().and_then(|id| parse_id(id, "graphic-")) } else { None }
@@ -88,12 +115,21 @@ impl Selection {
             && self.no_connects.is_subset(&other.no_connects)
             && self.texts.is_subset(&other.texts)
             && self.graphics.is_subset(&other.graphics)
+            && self.buses.is_subset(&other.buses)
+            && self.bus_entries.is_subset(&other.bus_entries)
     }
 
-    /// Total number of selected symbols, wires, named-net anchors, no-connect markers, texts
-    /// and drawings.
+    /// Total number of selected symbols, wires, named-net anchors, no-connect markers, texts,
+    /// drawings, buses and bus entries.
     pub fn len(&self) -> usize {
-        self.symbols.len() + self.wires.len() + self.net_labels.len() + self.no_connects.len() + self.texts.len() + self.graphics.len()
+        self.symbols.len()
+            + self.wires.len()
+            + self.net_labels.len()
+            + self.no_connects.len()
+            + self.texts.len()
+            + self.graphics.len()
+            + self.buses.len()
+            + self.bus_entries.len()
     }
 
     /// Whether no item is selected.
@@ -123,6 +159,8 @@ impl Selection {
             (&mut result.net_labels, &hits.net_labels),
             (&mut result.texts, &hits.texts),
             (&mut result.graphics, &hits.graphics),
+            (&mut result.buses, &hits.buses),
+            (&mut result.bus_entries, &hits.bus_entries),
         ] {
             for id in incoming {
                 if toggle && out.contains(id) {
@@ -154,6 +192,8 @@ impl Selection {
             .retain(|id| parse_id(id, "graphic-").is_some_and(|id| project.graphics().binary_search_by_key(&id, |graphic| graphic.id).is_ok()));
         self.symbols.retain(|id| parse_id(id, "symbol-").and_then(|id| project.symbol_index(id)).is_some());
         self.wires.retain(|id| parse_id(id, "wire-").is_some_and(|id| project.wires.binary_search_by_key(&id, |wire| wire.ordinal).is_ok()));
+        self.buses.retain(|id| parse_id(id, "bus-").is_some_and(|id| project.buses().iter().any(|bus| bus.id == id)));
+        self.bus_entries.retain(|id| parse_id(id, "bus-entry-").is_some_and(|id| project.bus_entries().iter().any(|entry| entry.id == id)));
     }
 
     /// Parse as [`Self::parse`] does, with the `symbols` and `wires` lists optional as well: a
@@ -172,12 +212,15 @@ impl Selection {
     }
 
     /// Parse bounded canonical ID lists, rejecting extra fields and duplicate identities.
-    /// Optional `net_labels`, `no_connects`, `texts` and `graphics` lists extend the original
-    /// symbol/wire contract.
+    /// Optional `net_labels`, `no_connects`, `texts`, `graphics`, `buses` and `bus_entries` lists
+    /// extend the original symbol/wire contract.
     /// Identities are checked for form only; [`Self::retain`] drops those absent from a project.
     pub fn parse(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
-        if object.keys().any(|key| !matches!(key.as_str(), "symbols" | "wires" | "net_labels" | "no_connects" | "texts" | "graphics")) {
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "symbols" | "wires" | "net_labels" | "no_connects" | "texts" | "graphics" | "buses" | "bus_entries"))
+        {
             return None;
         }
         let read = |key: &str, prefix: &str, limit| -> Option<BTreeSet<String>> {
@@ -207,7 +250,10 @@ impl Selection {
                 }
             }
         }
+        let optional = |key: &str, prefix: &str, limit| if object.contains_key(key) { read(key, prefix, limit) } else { Some(BTreeSet::new()) };
         Some(Self {
+            buses: optional("buses", "bus-", crate::buses::MAX_BUSES)?,
+            bus_entries: optional("bus_entries", "bus-entry-", crate::buses::MAX_ENTRIES)?,
             no_connects,
             symbols: read("symbols", "symbol-", MAX_SYMBOLS)?,
             wires: read("wires", "wire-", MAX_WIRES)?,
@@ -231,7 +277,8 @@ impl Selection {
         found.retain(project);
         if self.is_empty() || &found != self {
             Err(CommandError::InvalidParams(
-                "selection must contain existing symbols, wires, named-net anchors, no-connect markers, texts or drawings".to_owned(),
+                "selection must contain existing symbols, wires, named-net anchors, no-connect markers, texts, drawings, buses or bus entries"
+                    .to_owned(),
             ))
         } else {
             Ok(())
@@ -262,7 +309,10 @@ impl Selection {
     /// Build the same bounded move for a preview or command without changing the source snapshot.
     /// Named anchors retain their identities and attached endpoints. Selected wire routes and
     /// their junctions move once; unselected component pins stay fixed,
-    /// with orthogonal end legs connecting them to the moved route. Any invalid item rejects all.
+    /// with orthogonal end legs connecting them to the moved route. Selected buses and bus
+    /// entries translate rigidly: they are no contact, so unselected buses, entries and bus
+    /// labels stay where they are. An entry whose wire end would land on a no-connect mark is
+    /// refused, as Set Bus Entry refuses it. Any invalid item rejects all.
     pub fn moved(&self, project: &Project, delta: Point) -> Result<Project, CommandError> {
         self.validate(project)?;
         self.validate_marker_owners(project)?;
@@ -292,6 +342,7 @@ impl Selection {
                 graphic.validate().map_err(CommandError::InvalidParams)?;
             }
         }
+        self.map_buses(&mut next, |point| translated(point, delta), |direction| direction)?;
         next.sheet_mut().connectivity = Arc::default();
         let junctions = self.route_junctions(project);
         for (id, point) in Arc::make_mut(&mut next.sheet_mut().junctions) {
@@ -374,6 +425,36 @@ impl Selection {
         Ok(())
     }
 
+    /// Map every selected bus point and entry in a candidate, keeping identities. Entries take
+    /// `turn` for their direction, so a reflection keeps each wire end the image of the old one.
+    /// The results are checked as individual bus edits check them, and a moved entry's wire end
+    /// may not land on a no-connect mark of the candidate. Unselected buses and entries stay.
+    fn map_buses(
+        &self,
+        next: &mut Project,
+        map: impl Fn(Point) -> Result<Point, CommandError>,
+        turn: impl Fn(crate::buses::Direction) -> crate::buses::Direction,
+    ) -> Result<(), CommandError> {
+        if !self.buses.is_empty() {
+            for bus in Arc::make_mut(&mut next.sheet_mut().buses).iter_mut().filter(|bus| self.buses.contains(&bus.object_id())) {
+                bus.points = bus.points.iter().map(|&point| map(point)).collect::<Result<_, _>>()?;
+                bus.validate().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        if !self.bus_entries.is_empty() {
+            for entry in Arc::make_mut(&mut next.sheet_mut().bus_entries).iter_mut().filter(|entry| self.bus_entries.contains(&entry.object_id())) {
+                entry.at = map(entry.at)?;
+                entry.direction = turn(entry.direction);
+                entry.validate().map_err(CommandError::InvalidParams)?;
+            }
+            let policy = next.wire_attachment_policy();
+            for entry in next.bus_entries().iter().filter(|entry| self.bus_entries.contains(&entry.object_id())) {
+                policy.check(entry.wire_end())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Free points and shared junctions owned by the selected wire routes.
     fn route_junctions(&self, project: &Project) -> BTreeSet<u64> {
         project
@@ -396,6 +477,7 @@ impl Selection {
     /// step: a repeated mirror reuses the pivot even for half-grid positions. A lone note
     /// mirrors about its exact anchor, so the lettering flips sides and the anchor stays put, and
     /// a lone drawing mirrors about its exact center, so it flips in place even off the grid.
+    /// Selected bus points and both ends of selected entries count toward the center too.
     fn doubled_pivot(&self, project: &Project, axis: MirrorAxis) -> Result<i64, CommandError> {
         let coordinate = |point: Point| match axis {
             MirrorAxis::Horizontal => point.x_nm,
@@ -414,14 +496,19 @@ impl Selection {
         let texts = project.texts().iter().filter(|text| self.texts.contains(&text.object_id())).map(|text| text.at);
         let graphics =
             project.graphics().iter().filter(|graphic| self.graphics.contains(&graphic.object_id())).flat_map(|graphic| graphic.shape.points());
+        let buses = project.buses().iter().filter(|bus| self.buses.contains(&bus.object_id())).flat_map(|bus| bus.points.iter().copied());
+        let entries =
+            project.bus_entries().iter().filter(|entry| self.bus_entries.contains(&entry.object_id())).flat_map(|entry| [entry.at, entry.wire_end()]);
         let (low, high) = symbols
             .chain(labels)
             .chain(routes)
             .chain(texts)
             .chain(graphics)
+            .chain(buses)
+            .chain(entries)
             .map(coordinate)
             .fold(None, |span: Option<(i64, i64)>, value| Some(span.map_or((value, value), |(low, high)| (low.min(value), high.max(value)))))
-            .ok_or_else(|| CommandError::InvalidParams("mirror needs a selected symbol, wire, named-net anchor, text or drawing".to_owned()))?;
+            .ok_or_else(|| CommandError::InvalidParams("mirror needs a selected symbol, wire, named-net anchor, text, drawing or bus".to_owned()))?;
         let sum = low.checked_add(high).ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()))?;
         if self.single_graphic().is_some() {
             return Ok(sum);
@@ -437,6 +524,7 @@ impl Selection {
     /// routes whose ends both move with the group reflect their authored bends, and every other
     /// wire keeps its bends and follows its pins, as attached wires do under Mirror Symbol.
     /// Keeping those bends makes the mirror its own inverse even when an end stays fixed.
+    /// Selected buses and bus entries reflect rigidly, entries flipping their direction.
     /// Refuse to move a label off a directly contacted pin or a selected route off a power pin outside the selection,
     /// refuse to leave an unselected label on another pin of a mirrored symbol, and refuse
     /// when a wire following its pins would run over a label or power pin of another net.
@@ -516,6 +604,7 @@ impl Selection {
                 graphic.validate().map_err(CommandError::InvalidParams)?;
             }
         }
+        self.map_buses(&mut next, reflect, |direction| direction.mirrored(axis))?;
         let junctions = self.route_junctions(&base);
         for (id, point) in Arc::make_mut(&mut next.sheet_mut().junctions) {
             if junctions.contains(id) {
@@ -597,6 +686,8 @@ fn group_changed(project: &Project, next: &Project) -> bool {
         || next.net_labels != project.net_labels
         || next.texts != project.texts
         || next.graphics != project.graphics
+        || next.buses != project.buses
+        || next.bus_entries != project.bus_entries
 }
 
 impl Session {
@@ -654,8 +745,8 @@ impl Session {
         Ok(())
     }
 
-    /// Remove a validated group of components, wires and named anchors, incident wires,
-    /// orphan junctions and unused live components together. With `keep_wires`, unselected
+    /// Remove a validated group of components, wires, named anchors, buses and bus entries,
+    /// incident wires, orphan junctions and unused live components together. With `keep_wires`, unselected
     /// wires attached to a deleted symbol stay and end at the former pin as a free endpoint;
     /// wires attached to a deleted named anchor are still removed. Accepted footprints
     /// remain pending removal when a board baseline is enabled. A failure leaves
@@ -684,6 +775,12 @@ impl Session {
         Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|label| !items.net_labels.contains(&label.object_id()));
         Arc::make_mut(&mut next.sheet_mut().texts).retain(|text| !items.texts.contains(&text.object_id()));
         Arc::make_mut(&mut next.sheet_mut().graphics).retain(|graphic| !items.graphics.contains(&graphic.object_id()));
+        if !items.buses.is_empty() {
+            Arc::make_mut(&mut next.sheet_mut().buses).retain(|bus| !items.buses.contains(&bus.object_id()));
+        }
+        if !items.bus_entries.is_empty() {
+            Arc::make_mut(&mut next.sheet_mut().bus_entries).retain(|entry| !items.bus_entries.contains(&entry.object_id()));
+        }
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|wire| wire.terminals().iter().all(|pin| !deleted.contains(&pin.symbol)));
         Arc::make_mut(&mut next.units).retain(|_, symbol| !deleted.contains(symbol));
         let used: BTreeSet<_> = next.all_symbols().map(|s| s.component).collect();

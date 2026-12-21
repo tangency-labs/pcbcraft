@@ -615,3 +615,144 @@ fn an_off_bus_entry_waiver_follows_its_wire_names() {
     apply(&mut s, net_labels::SET, json!({"id":label,"name":"OTHER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
     assert_eq!(stale(&s), (0, vec![crate::erc::waivers::Stale::Changed]));
 }
+
+/// Every object on the fixture sheet, as Select All builds the shared selection (#1901).
+fn everything(s: &Session) -> crate::selection::Selection {
+    let p = s.project().unwrap();
+    crate::selection::Selection {
+        symbols: p.symbols().iter().map(|symbol| symbol.id()).collect(),
+        wires: p.wires().iter().map(|wire| wire.id()).collect(),
+        net_labels: p.net_labels().iter().map(|label| label.object_id()).collect(),
+        buses: p.buses().iter().map(Bus::object_id).collect(),
+        bus_entries: p.bus_entries().iter().map(BusEntry::object_id).collect(),
+        ..Default::default()
+    }
+}
+
+/// Moving everything takes buses and entries along with the wires and labels (#1901): the bus
+/// keeps its label, so its group stays named, and every entry stays on its wire. One undo step
+/// restores the sheet.
+#[test]
+fn moving_everything_takes_buses_and_entries_along() {
+    let (mut s, _, _) = fixture();
+    let before = s.snapshot().unwrap();
+    let (items, revision) = (everything(&s), s.revision());
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":items,"dx_nm":10 * G,"dy_nm":0}));
+    assert_eq!(s.revision(), revision + 1);
+    let p = s.snapshot().unwrap();
+    let shifted = |at: Point| Point { x_nm: at.x_nm + 10 * G, ..at };
+    for (old, new) in before.buses().iter().zip(p.buses()) {
+        assert_eq!((new.id, new.points.clone()), (old.id, old.points.iter().copied().map(shifted).collect::<Vec<_>>()));
+    }
+    for (old, new) in before.bus_entries().iter().zip(p.bus_entries()) {
+        assert_eq!((new.id, new.at, new.direction), (old.id, shifted(old.at), old.direction));
+    }
+    assert_eq!(inspect(&mut s)["groups"][0]["status"], "named");
+    assert!(statuses(&mut s).iter().all(|status| status == "connected"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// A bus moved on its own carries nothing else: its label and entries stay, and an entry moved
+/// onto a no-connect mark is refused as Set Bus Entry refuses it.
+#[test]
+fn a_moved_bus_or_entry_moves_rigidly_and_alone() {
+    let (mut s, label, entries) = fixture();
+    let before = s.snapshot().unwrap();
+    let bus = before.buses()[0].object_id();
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":{"buses":[bus]},"dx_nm":0,"dy_nm":-4 * G}));
+    let p = s.snapshot().unwrap();
+    assert_eq!(p.buses()[0].points, before.buses()[0].points.iter().map(|at| Point { y_nm: at.y_nm - 4 * G, ..*at }).collect::<Vec<_>>());
+    assert_eq!((p.bus_entries(), p.net_labels()), (before.bus_entries(), before.net_labels()));
+    assert!(p.net_labels().iter().any(|l| l.object_id() == label));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    apply(&mut s, DRAW_WIRE, json!({"from":point(200 * G, -60 * G),"to":point(200 * G, -66 * G),"bends":[]}));
+    let mark = Point { x_nm: 200 * G, y_nm: -60 * G };
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == mark).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let marked = s.snapshot().unwrap();
+    let end = before.bus_entries()[0].wire_end();
+    let params =
+        json!({"items":{"bus_entries":[entries[0]]},"dx_nm":mark.x_nm - end.x_nm,"dy_nm":mark.y_nm - end.y_nm,"expected_revision":s.revision()});
+    let error = s.execute(crate::MOVE_ITEMS, &params).unwrap_err();
+    assert!(error.to_string().contains(no_connect::WIRE_BLOCKED), "{error}");
+    assert!(Arc::ptr_eq(&marked, &s.snapshot().unwrap()));
+}
+
+/// Deleting everything leaves no bus or entry behind (#1901), in one undo step.
+#[test]
+fn deleting_everything_removes_buses_and_entries() {
+    let (mut s, _, _) = fixture();
+    let before = s.snapshot().unwrap();
+    let items = everything(&s);
+    apply(&mut s, crate::DELETE_ITEMS, json!({"items":items}));
+    let p = s.project().unwrap();
+    assert!(p.buses().is_empty() && p.bus_entries().is_empty() && p.wires().is_empty() && p.net_labels().is_empty());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Mirroring a selection reflects its buses and entries with it, each entry flipping its
+/// direction, so the entries stay on the bus and on their wires.
+#[test]
+fn mirroring_everything_reflects_buses_and_entries() {
+    let (mut s, _, _) = fixture();
+    let before = s.snapshot().unwrap();
+    let items = everything(&s);
+    apply(&mut s, crate::MIRROR_ITEMS, json!({"items":items,"axis":"horizontal"}));
+    let p = s.snapshot().unwrap();
+    let (old, new) = (&before.buses()[0].points, &p.buses()[0].points);
+    let sum = old[0].x_nm + new[0].x_nm;
+    assert!(old.iter().zip(new).all(|(a, b)| a.x_nm + b.x_nm == sum && a.y_nm == b.y_nm), "{old:?} {new:?}");
+    assert!(p.bus_entries().iter().all(|entry| entry.direction == Direction::DownLeft));
+    assert_eq!(inspect(&mut s)["groups"][0]["status"], "named");
+    assert!(statuses(&mut s).iter().all(|status| status == "connected"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Copy and paste carry selected buses and entries, turned with the paste and selected after
+/// it, and Cut removes them.
+#[test]
+fn copy_paste_and_cut_carry_buses_and_entries() {
+    let (mut s, _, entries) = fixture();
+    let bus = s.project().unwrap().buses()[0].object_id();
+    let items = json!({"symbols":[],"wires":[],"buses":[bus],"bus_entries":[entries[0]]});
+    let copied = apply(&mut s, crate::clipboard::COPY, json!({"items":items.clone()}));
+    let text = copied["clipboard"].as_str().unwrap().to_owned();
+    apply(&mut s, crate::clipboard::PASTE, json!({"text":text,"x_nm":0,"y_nm":40 * G,"rotation":90}));
+    let p = s.snapshot().unwrap();
+    assert_eq!((p.buses().len(), p.bus_entries().len()), (2, 5));
+    let (pasted, entry) = (&p.buses()[1], &p.bus_entries()[4]);
+    assert!(pasted.points.iter().all(|at| at.x_nm == 0), "a quarter turn makes the bus vertical: {:?}", pasted.points);
+    assert_eq!(pasted.points[0], Point { x_nm: 0, y_nm: 40 * G });
+    assert_eq!(entry.direction, Direction::DownRight.rotated());
+    assert!(pasted.contains(entry.at));
+    apply(&mut s, crate::clipboard::CUT, json!({"items":items}));
+    let p = s.project().unwrap();
+    assert_eq!((p.buses().len(), p.bus_entries().len()), (1, 4));
+    assert!(p.buses().iter().all(|b| b.object_id() != bus) && p.bus_entries().iter().all(|e| e.object_id() != entries[0]));
+}
+
+/// Splitting everything onto a new sheet takes the bus, its entries and its label along (#1901):
+/// the preview lists them, the parent keeps none and the bus stays named on the child.
+#[test]
+fn split_sheet_moves_buses_and_entries_to_the_child() {
+    let (mut s, _, entries) = fixture();
+    let items = everything(&s);
+    let preview = apply(&mut s, crate::sheet_split::PREVIEW, json!({"items":items.clone(),"name":"Data"}));
+    let listed: BTreeSet<_> =
+        preview["split_preview"]["bus_entries"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    assert_eq!(listed, entries.into_iter().collect::<BTreeSet<_>>());
+    assert_eq!(preview["split_preview"]["buses"].as_array().map(Vec::len), Some(1));
+    apply(&mut s, crate::sheet_split::SPLIT, json!({"items":items,"name":"Data"}));
+    let p = s.project().unwrap();
+    assert!(p.buses().is_empty() && p.bus_entries().is_empty());
+    let child = p.sheets().last().unwrap().target;
+    let reply = s.execute(INSPECT, &json!({"sheet":child.id()})).unwrap();
+    assert_eq!((reply["buses"].as_array().map(Vec::len), reply["bus_entries"].as_array().map(Vec::len)), (Some(1), Some(4)));
+    assert_eq!(reply["groups"][0]["status"], "named");
+    assert!(reply["entries"].as_array().unwrap().iter().all(|entry| entry["status"] == "connected"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().bus_entries().len(), 4);
+}

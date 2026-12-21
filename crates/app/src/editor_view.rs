@@ -555,8 +555,6 @@ pub(super) struct SchematicState {
     pub(super) properties: crate::properties::State,
     pub(super) selection: Selection,
     pub(super) selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
-    /// A selected bus or bus entry; buses are outside the shared item selection.
-    pub(super) selected_bus: Option<crate::bus::Item>,
     /// The direction the bus entry tool starts with, kept from its last use in this view.
     pub(super) bus_entry_direction: pcbcraft_engine::buses::Direction,
     pub(super) selected_leg: Option<LegTarget>,
@@ -572,6 +570,15 @@ pub(super) struct SchematicState {
     pub(super) move_requested: bool,
     /// Status-bar hint after the last click or box reached only objects the filters exclude.
     pub(super) filter_hint: Option<String>,
+}
+
+impl SchematicState {
+    /// The bus or bus entry that is the whole item selection, if one is; buses and entries are
+    /// part of `selection`. Their own keys and status text apply only then; a larger selection
+    /// uses the group commands.
+    pub(super) fn selected_bus(&self) -> Option<crate::bus::Item> {
+        self.selection.single_bus().map(crate::bus::Item::Bus).or_else(|| self.selection.single_bus_entry().map(crate::bus::Item::Entry))
+    }
 }
 
 /// An offer raised by hiding or showing an outer copper layer in the Layers panel: hide the
@@ -2012,11 +2019,9 @@ impl EditorView {
             if let Some(sheet) = &self.sheet_snapshot {
                 self.schematic.selection.retain(sheet);
                 self.schematic.selected_hierarchy = self.schematic.selected_hierarchy.filter(|(kind, id)| kind.exists(sheet, *id));
-                self.schematic.selected_bus = self.schematic.selected_bus.filter(|item| item.exists(sheet));
             } else {
                 self.schematic.selection = Selection::default();
                 self.schematic.selected_hierarchy = None;
-                self.schematic.selected_bus = None;
             }
             // A freshly bound view has neither selection. Do not enumerate the whole PCB
             // just to prune an empty selection and reference.

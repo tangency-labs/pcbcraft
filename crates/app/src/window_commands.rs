@@ -642,7 +642,11 @@ mod live {
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
                     let mut graphics = ids.clone();
                     graphics["maxItems"] = json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut buses = ids.clone();
+                    buses["maxItems"] = json!(pcbcraft_engine::buses::MAX_BUSES);
+                    let mut bus_entries = ids.clone();
+                    bus_entries["maxItems"] = json!(pcbcraft_engine::buses::MAX_ENTRIES);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -2683,7 +2687,7 @@ mod live {
                     board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
-                entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
+                entry["selected_bus"] = json!(view.schematic.selected_bus().map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
                     // The armed routing tool, as `drawing_tool` names the drawing one: `track`
@@ -4183,6 +4187,19 @@ mod live {
             assert_eq!(schema["properties"]["graphics"]["maxItems"], json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS));
             let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"graphics":["graphic-1"]}})).is_ok());
+        }
+
+        /// The published selection schema lists buses and bus entries with the limits
+        /// `Selection::parse` enforces, so a client can select them for group edits.
+        #[test]
+        fn selection_schema_lists_buses() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["buses"]["maxItems"], json!(pcbcraft_engine::buses::MAX_BUSES));
+            assert_eq!(schema["properties"]["bus_entries"]["maxItems"], json!(pcbcraft_engine::buses::MAX_ENTRIES));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            let items = json!({"symbols":[],"wires":[],"buses":["bus-1"],"bus_entries":["bus-entry-2"]});
+            assert!(select.check(&json!({"view":0,"items":items})).is_ok());
+            assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
         }
 
         /// Published library commands retain their nonnegative-integer inspection identifiers;
