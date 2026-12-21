@@ -765,6 +765,7 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
 
 #[test]
 fn connectivity_selection_refuses_a_board_with_teardrops() {
+    use crate::CommandError;
     use crate::board::teardrop::{Length, Parameters, Record};
 
     let mut session = fixture();
