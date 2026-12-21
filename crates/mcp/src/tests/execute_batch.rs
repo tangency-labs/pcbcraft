@@ -8,7 +8,7 @@ use crate::{Backend, EXECUTE_BATCH, Failure, MAX_BATCH_STEPS, Server, tool_defin
 use pcbcraft_engine::{
     ADD_DRAWING, PLACE_SYMBOL, SET_DRAWING, annotation,
     error_codes::ErrorCode,
-    plugin_host::{BATCH_COMMANDS, COMMANDS, MAX_BATCH_REPLY_BYTES},
+    plugin_host::{BATCH_COMMANDS, COMMANDS, MAX_BATCH_REPLY_BYTES, MAX_STEP_RESULT_BYTES},
     schematic::sheet_inspect::INSPECT_SHEET,
 };
 
@@ -664,6 +664,103 @@ fn batch_caps_custom_backend_oversized_error_message_details_and_non_step_fields
     assert!(raw_non_object.to_string().len() <= MAX_BATCH_REPLY_BYTES);
     assert_eq!(body(&raw_non_object)["truncated"], true);
     assert!(body(&raw_non_object)["bytes"].as_u64().unwrap() >= 300_000);
+
+    // 7. Short overall success and failure replies still enforce the 4 KiB per-step limit.
+    let short_ok = run(Ok((
+        json!({
+            "revision": 3,
+            "committed": true,
+            "steps": [{"index": 0, "command": INSPECT_SHEET, "ok": true, "result": "x".repeat(5_000)}]
+        }),
+        Vec::new(),
+    )));
+    assert!(short_ok.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_ne!(short_ok["isError"], true);
+    let short_ok_body = body(&short_ok);
+    assert_eq!(short_ok_body["revision"], 3);
+    assert_eq!(short_ok_body["committed"], true);
+    let short_ok_step = &short_ok_body["steps"][0];
+    assert_eq!(
+        (short_ok_step["index"].as_u64(), short_ok_step["command"].as_str(), short_ok_step["ok"].as_bool()),
+        (Some(0), Some(INSPECT_SHEET), Some(true))
+    );
+    assert_eq!(short_ok_step["result"], json!({"truncated": true, "bytes": 5_002}));
+    assert!(short_ok_step["result"].to_string().len() <= MAX_STEP_RESULT_BYTES);
+
+    let mut short_fail_details = serde_json::Map::new();
+    short_fail_details.insert("committed".into(), json!(false));
+    short_fail_details.insert("failed_step".into(), json!(1));
+    short_fail_details.insert(
+        "steps".into(),
+        json!([
+            {"index": 0, "command": INSPECT_SHEET, "ok": true, "result": "x".repeat(5_000)},
+            {
+                "index": 1,
+                "command": "project.rename",
+                "ok": false,
+                "error": {"code": "invalid_params", "message": "e".repeat(5_000), "details": {"blob": "b".repeat(5_000)}}
+            },
+            {"index": 2, "command": PLACE_SYMBOL, "ok": false, "not_run": true}
+        ]),
+    );
+    let short_fail = run(Err(Failure::new(ErrorCode::InvalidParams, "step 1 failed").with_details(short_fail_details)));
+    assert!(short_fail.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_eq!(short_fail["isError"], true);
+    let parsed_short_fail: Value = serde_json::from_str(short_fail["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_short_fail, short_fail["structuredContent"]);
+    assert_eq!(parsed_short_fail["error"]["details"]["committed"], false);
+    assert_eq!(parsed_short_fail["error"]["details"]["failed_step"], 1);
+    let steps = parsed_short_fail["error"]["details"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!((steps[0]["index"].as_u64(), steps[0]["command"].as_str(), steps[0]["ok"].as_bool()), (Some(0), Some(INSPECT_SHEET), Some(true)));
+    assert_eq!(steps[0]["result"], json!({"truncated": true, "bytes": 5_002}));
+    assert!(steps[0]["result"].to_string().len() <= MAX_STEP_RESULT_BYTES);
+    assert_eq!((steps[1]["index"].as_u64(), steps[1]["command"].as_str(), steps[1]["ok"].as_bool()), (Some(1), Some("project.rename"), Some(false)));
+    assert_eq!(steps[1]["error"]["code"], "invalid_params");
+    assert!(steps[1]["error"]["message"].as_str().unwrap().ends_with("..."));
+    assert_eq!(steps[1]["error"]["details"]["truncated"], true);
+    assert!(steps[1]["error"].to_string().len() <= MAX_STEP_RESULT_BYTES);
+    assert_eq!((steps[2]["index"].as_u64(), steps[2]["command"].as_str(), steps[2]["not_run"].as_bool()), (Some(2), Some(PLACE_SYMBOL), Some(true)));
+
+    // 8. Oversized top-level error message (shortened on early return) still bounds oversized
+    // prior step results and step errors to 4 KiB.
+    let mut msg_and_steps_details = serde_json::Map::new();
+    msg_and_steps_details.insert("committed".into(), json!(false));
+    msg_and_steps_details.insert("failed_step".into(), json!(1));
+    msg_and_steps_details.insert(
+        "steps".into(),
+        json!([
+            {"index": 0, "command": INSPECT_SHEET, "ok": true, "result": "x".repeat(5_000)},
+            {
+                "index": 1,
+                "command": "project.rename",
+                "ok": false,
+                "error": {"code": "unavailable", "message": "e".repeat(5_000), "details": {"blob": "b".repeat(5_000)}}
+            },
+            {"index": 2, "command": PLACE_SYMBOL, "ok": false, "not_run": true}
+        ]),
+    );
+    let oversized_msg_and_steps = run(Err(Failure::new(ErrorCode::Unavailable, "\"".repeat(200_000)).with_details(msg_and_steps_details)));
+    assert!(oversized_msg_and_steps.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    assert_eq!(oversized_msg_and_steps["isError"], true);
+    let rendered_msg = oversized_msg_and_steps["content"][0]["text"].as_str().unwrap();
+    let parsed_err: Value = serde_json::from_str(oversized_msg_and_steps["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_err, oversized_msg_and_steps["structuredContent"]);
+    assert_eq!(parsed_err["error"]["message"], rendered_msg);
+    assert!(rendered_msg.ends_with("..."), "{rendered_msg}");
+    assert_eq!(parsed_err["error"]["details"]["committed"], false);
+    assert_eq!(parsed_err["error"]["details"]["failed_step"], 1);
+    let steps = parsed_err["error"]["details"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!((steps[0]["index"].as_u64(), steps[0]["command"].as_str(), steps[0]["ok"].as_bool()), (Some(0), Some(INSPECT_SHEET), Some(true)));
+    assert_eq!(steps[0]["result"], json!({"truncated": true, "bytes": 5_002}));
+    assert!(steps[0]["result"].to_string().len() <= MAX_STEP_RESULT_BYTES);
+    assert_eq!((steps[1]["index"].as_u64(), steps[1]["command"].as_str(), steps[1]["ok"].as_bool()), (Some(1), Some("project.rename"), Some(false)));
+    assert_eq!(steps[1]["error"]["code"], "unavailable");
+    assert!(steps[1]["error"]["message"].as_str().unwrap().ends_with("..."));
+    assert_eq!(steps[1]["error"]["details"]["truncated"], true);
+    assert!(steps[1]["error"].to_string().len() <= MAX_STEP_RESULT_BYTES);
+    assert_eq!((steps[2]["index"].as_u64(), steps[2]["command"].as_str(), steps[2]["not_run"].as_bool()), (Some(2), Some(PLACE_SYMBOL), Some(true)));
 }
 
 /// Through MCP `tools/call`, `annotate.preview` is marked display-only with no approval token,

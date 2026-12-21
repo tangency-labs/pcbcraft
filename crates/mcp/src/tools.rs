@@ -297,6 +297,8 @@ fn failure_content(message: &str, error: &Value) -> Value {
     })
 }
 
+/// Maximum compact JSON-encoded size of one `engine.execute_batch` step `result` or `error` (4 KiB).
+const BATCH_STEP_RESULT_LIMIT: usize = 4096;
 /// Maximum compact JSON-encoded size of an `engine.execute_batch` MCP tool result (256 KiB).
 const BATCH_REPLY_LIMIT: usize = 256 * 1024;
 /// Maximum JSON-encoded byte length kept for a bounded batch error message.
@@ -503,17 +505,41 @@ fn select_steps_subset(steps: &[Value], keep: usize, highlight: Option<usize>) -
     selected
 }
 
-/// Charge the actual MCP tool result, not just the engine body. Replacing a JSON subtree
-/// saves its escaped size in text plus its compact size when structured content is present.
-/// When a custom backend still exceeds 256 KiB via error messages, non-step fields, oversized
-/// step errors, or oversized step lists, progressively bound those fields while preserving
-/// error/status and step-identity fields.
+fn enforce_step_payload_limits(body: &mut Value, is_error: bool) {
+    let Some(steps) = batch_steps_mut(body, is_error) else {
+        return;
+    };
+    for step in steps.iter_mut() {
+        let Some(map) = step.as_object_mut() else {
+            continue;
+        };
+        if let Some(result) = map.get_mut("result")
+            && !is_truncation_marker(result)
+            && result.to_string().len() > BATCH_STEP_RESULT_LIMIT
+        {
+            *result = truncation_marker(result);
+        }
+        if let Some(error) = map.get_mut("error")
+            && error.to_string().len() > BATCH_STEP_RESULT_LIMIT
+        {
+            bound_step_error_value(error, false);
+        }
+    }
+}
+
+/// Charge the actual MCP tool result, not just the engine body. First enforce the 4 KiB per-step
+/// `result`/`error` cap across every backend (including custom backends) before any early return.
+/// Replacing a JSON subtree then saves its escaped size in text plus its compact size when
+/// structured content is present. When a custom backend still exceeds 256 KiB via error messages,
+/// non-step fields, oversized step errors, or oversized step lists, progressively bound those fields
+/// while preserving error/status and step-identity fields.
 fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
     let (mut body, mut warnings, mut message) = match result {
         Ok((body, warnings)) => (body, warnings, None),
         Err(error) => (json!({"error": error.to_json()}), Vec::new(), Some(error.message().to_owned())),
     };
     let is_error = message.is_some();
+    enforce_step_payload_limits(&mut body, is_error);
     let reply = render_batch_reply(&body, &warnings, message.as_deref());
     let mut excess = reply.to_string().len().saturating_sub(BATCH_REPLY_LIMIT);
     if excess == 0 {
