@@ -1489,3 +1489,91 @@ fn self_loop_converter_does_not_mask_larger_power_cycle() {
     assert!(!tree.unresolved.iter().any(|item| item.kind == UnresolvedKind::PowerCycle), "unexpected PowerCycle: {:?}", tree.unresolved);
     assert!(!tree.roots.iter().any(has_cycle_node), "direct self-loop alone must not set hierarchy cycle flags");
 }
+
+#[test]
+fn finished_output_in_same_scc_does_not_report_false_parent_cycle() {
+    // Source X feeds U1 (inputs X, B; outputs A, B with A sorting before B),
+    // and U2 takes A and drives B. DFS enters U1 from X, follows A -> U2 -> B,
+    // marks B -> U1 as feedback, and finishes B. When U1 then visits its second
+    // output B, B is already Finished and nothing returns to X, so U1 -> B must
+    // remain a shared_reference stub with no false X-to-B PowerCycle finding.
+    let mut h = Harness::new();
+    h.register_part("src", "Source", &[pin("1", ElectricalType::PowerOut)]);
+    h.register_part(
+        "dual-in-dual-out",
+        "Dual-In Dual-Out Converter",
+        &[
+            pin("1", ElectricalType::PowerIn),
+            pin("2", ElectricalType::PowerIn),
+            pin("3", ElectricalType::PowerOut),
+            pin("4", ElectricalType::PowerOut),
+        ],
+    );
+    h.register_part("conv", "Converter", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerOut)]);
+
+    let j1 = h.place_part("src", "J1", "SRC");
+    let u1 = h.place_part("dual-in-dual-out", "U1", "MAIN");
+    let u2 = h.place_part("conv", "U2", "BRIDGE");
+
+    // Rail X: J1.1 -> U1.1
+    h.connect(&j1, "1", &u1, "1");
+    h.label_pin(&j1, "1", "X");
+    // Rail A: U1.3 -> U2.1
+    h.connect(&u1, "3", &u2, "1");
+    h.label_pin(&u1, "3", "A");
+    // Rail B: U2.2 -> U1.2 and U1.4 (direct self-loop on U1 for B)
+    h.connect(&u2, "2", &u1, "2");
+    h.connect(&u1, "2", &u1, "4");
+    h.label_pin(&u1, "4", "B");
+
+    let first = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    let second = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+
+    let tree = h.session.project().unwrap().power_tree(0).unwrap();
+    assert_eq!(tree.summary.rails, 3);
+    assert_eq!(tree.summary.converters, 2);
+
+    assert!(
+        tree.unresolved.iter().any(|item| {
+            item.kind == UnresolvedKind::SelfLoopConverter && item.reference.as_deref() == Some("U1") && item.rail_name.as_deref() == Some("B")
+        }),
+        "direct self-loop on U1/B must remain: {:?}",
+        tree.unresolved
+    );
+
+    let power_cycles: Vec<_> = tree.unresolved.iter().filter(|item| item.kind == UnresolvedKind::PowerCycle).collect();
+    assert_eq!(power_cycles.len(), 1, "only B -> U1 feedback cycle should be reported: {:?}", power_cycles);
+    assert_eq!(power_cycles[0].reference.as_deref(), Some("U1"));
+    assert_eq!(power_cycles[0].rail_name.as_deref(), Some("B"));
+    assert!(!power_cycles[0].detail.contains("from X"), "must not report a false cycle from X back to B: {:?}", power_cycles[0].detail);
+
+    let root_x = tree.roots.iter().find(|r| r.name == "X").expect("X should be a root rail");
+    assert_eq!(root_x.converters.len(), 1);
+    let u1_branch = &root_x.converters[0];
+    assert_eq!(u1_branch.reference, "U1");
+    assert!(!u1_branch.cycle);
+    assert!(!u1_branch.shared_reference);
+    assert_eq!(u1_branch.outputs.len(), 2);
+
+    let rail_a = &u1_branch.outputs[0];
+    assert_eq!(rail_a.name, "A");
+    assert!(!rail_a.cycle);
+    assert!(!rail_a.shared_reference);
+    assert_eq!(rail_a.converters.len(), 1);
+    let u2_branch = &rail_a.converters[0];
+    assert_eq!(u2_branch.reference, "U2");
+    assert_eq!(u2_branch.outputs.len(), 1);
+    let rail_b = &u2_branch.outputs[0];
+    assert_eq!(rail_b.name, "B");
+    assert!(!rail_b.cycle);
+    assert!(!rail_b.shared_reference);
+    let b_to_u1 = rail_b.converters.iter().find(|c| c.reference == "U1").expect("B should list feedback converter U1");
+    assert!(b_to_u1.cycle, "B -> U1 feedback flag must remain set");
+    assert!(b_to_u1.shared_reference);
+
+    let direct_b = &u1_branch.outputs[1];
+    assert_eq!(direct_b.name, "B");
+    assert!(!direct_b.cycle, "U1's direct B output must not be emitted as a cycle stub");
+    assert!(direct_b.shared_reference, "U1's direct B output should be a shared_reference stub");
+}
