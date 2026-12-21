@@ -21,9 +21,10 @@ fn floored(gap_nm: f64, step_nm: f64) -> f64 {
 }
 
 /// Round `required_nm` up to a multiple of `step_nm`, ignoring noise below [`NOISE_NM`], so a
-/// requirement that is already a whole step keeps its value.
+/// requirement that is already a whole step keeps its value. A zero requirement stays positive
+/// zero, which rounding up would otherwise turn into `-0`.
 fn ceiled(required_nm: f64, step_nm: f64) -> f64 {
-    ((required_nm - NOISE_NM) / step_nm).ceil() * step_nm
+    ((required_nm - NOISE_NM) / step_nm).ceil() * step_nm + 0.
 }
 
 /// Millimetres with `decimals` decimals and the unit: `0.1994 mm`.
@@ -104,5 +105,12 @@ mod tests {
         assert_eq!((whole_nm(2_414.), whole_nm_up(need)), ("2414".into(), "2415".into()));
         assert_eq!(whole_nm_up(200_000.), "200000");
         assert_eq!(whole_nm_up(200_000.000_000_1), "200000", "noise above a whole nanometre");
+    }
+
+    /// A zero requirement, such as a silkscreen clearance of 0, reads as zero, not `-0`.
+    #[test]
+    fn a_zero_requirement_has_no_sign() {
+        assert_eq!(whole_nm_up(0.), "0");
+        assert_eq!(gap_and_rule_mm(0., 0.).1, "0.000 mm");
     }
 }
