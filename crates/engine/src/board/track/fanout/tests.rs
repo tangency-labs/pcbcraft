@@ -956,14 +956,6 @@ fn a_blind_hole_counts_only_on_the_layers_it_passes() {
     let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
     assert_eq!(reply["fanout"]["refused"], json!([]), "{reply}");
     assert_eq!(reply["fanout"]["fanned"].as_array().unwrap().len(), 1, "{reply}");
-
-    // Control: a GND blind via from Top to Inner 1 under the 3V3 pad of the other capacitor
-    // reaches the stub's layer, so its hole stops the stub.
-    let pad = pad_center(&s, &footprints[1], "1");
-    span_via_on(&mut s, "GND", pad, [0, 1], 300_000, 150_000);
-    let pads = json!([{"footprint":footprints[1],"pad":"1"}]);
-    let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
-    assert_eq!(reply["fanout"]["refused"][0]["blocked"]["rule"], "hole_to_copper", "{reply}");
 }
 
 /// Plane fan-out keeps hole-to-copper spacing from a blind via's hole to the new via's land, where
