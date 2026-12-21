@@ -121,7 +121,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         package, and list what changed. A refused import writes nothing and exits
                         with 3. --remove-missing also removes net classes and design rules the file
                         does not have. --looser applies limits looser than the project's, which are
-                        kept otherwise.
+                        kept otherwise, and lets --remove-missing remove design rules that limit
+                        something.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]
@@ -859,6 +860,10 @@ enum Loaded {
 /// saved project, opened read-only into `projects`; any other file is a netlist export, read
 /// up to one byte past the size limit and refused before parsing if it exceeds that limit.
 fn load_input(path: &Path, projects: &mut Vec<(Arc<Project>, String)>) -> Result<Loaded, String> {
+    // Unix already checks each component during lookup. Canonicalizing a relative
+    // path there can require access above the process's working directory.
+    #[cfg(windows)]
+    check_parent_traversals(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
     let saved = path.is_dir()
         || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"))
         || path.file_name().is_some_and(|name| name == "project.json");
@@ -890,7 +895,12 @@ fn read_netlist(path: &Path) -> Result<Netlist, String> {
     Netlist::parse(&read_limited(path)?).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Validate all three file paths before Windows can normalize a missing directory away.
 fn twin_report(map: &Path, reference: &Path, twin: &Path) -> Result<Value, String> {
+    #[cfg(windows)]
+    for path in [map, reference, twin] {
+        check_parent_traversals(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    }
     let pins: Vec<TwinPin> = serde_json::from_str(&read_limited(map)?).map_err(|error| format!("{}: {error}", map.display()))?;
     compare_twins(&read_netlist(reference)?, &read_netlist(twin)?, &pins).map_err(|error| error.to_string())
 }
@@ -1068,22 +1078,26 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     path.ancestors().skip(1).find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok()).and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
 }
 
+/// Windows can collapse `..` before the filesystem checks the preceding directory.
+/// Verify each traversal against the original path before classifying or resolving it.
+fn check_parent_traversals(path: &Path) -> io::Result<()> {
+    for ancestor in path.ancestors() {
+        if ancestor.components().next_back() == Some(std::path::Component::ParentDir) {
+            let parent = ancestor.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            if !std::fs::canonicalize(parent)?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve `path` by canonicalizing its closest existing prefix (itself or an ancestor) and
 /// appending any remaining normal components. A `..` after a component that does not exist (or
 /// cannot be canonicalized, such as a broken symlink or unreadable parent) returns `None`
 /// instead of folding lexically across unverified filesystem links.
 fn resolve_path(path: &Path) -> Option<PathBuf> {
-    // Windows can collapse parent components before the filesystem checks the directory.
-    // Verify each parent traversal against the caller's path before any normalization.
-    for ancestor in path.ancestors() {
-        if ancestor.components().next_back() == Some(std::path::Component::ParentDir) {
-            let parent = ancestor.parent()?;
-            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-            if !std::fs::canonicalize(parent).ok()?.is_dir() {
-                return None;
-            }
-        }
-    }
+    check_parent_traversals(path).ok()?;
     let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
     let (existing, mut resolved) =
         absolute.ancestors().find_map(|ancestor| std::fs::canonicalize(ancestor).ok().map(|canonical| (ancestor, canonical)))?;

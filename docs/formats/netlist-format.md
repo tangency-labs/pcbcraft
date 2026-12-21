@@ -107,6 +107,9 @@ the display name and sorted authored names captured in the board's accepted
 baseline. Older baselines without a stored display name derive it from the
 smallest accepted authored name or a historical reference and terminal designator.
 Pending schematic renames do not supply accepted net names.
+A display name carries its sheet path only while another net has the same name. When the last label
+with that name leaves one sheet, the net on the other sheet therefore changes from `Main/B::CLK` to
+`CLK`, with the same `id` and `names`. Match nets between exports by `id`, not by `name`.
 
 `terminals` lists the joined part terminals as `{part, terminal}`, the same
 logical address that commands such as `schematic.set_no_connect` accept. Each
