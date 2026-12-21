@@ -577,29 +577,39 @@ async fn prepare_project(
     // As in ordinary edits, capture provenance and embed newly pinned model bytes before
     // testing save limits. Keep any warnings private until the edit is authorized.
     meter.charge(usize::MAX).await;
-    registered.pin_git(Some(project), &mut candidate, true)?;
-    digest.update(candidate.local_library.encode()?);
+    if let Err(reason) = registered.pin_git(Some(project), &mut candidate, true) {
+        return Err(append_target_notes(reason, target_notes, meter).await);
+    }
+    let encoded_local_library = match candidate.local_library.encode() {
+        Ok(bytes) => bytes,
+        Err(reason) => return Err(append_target_notes(reason, target_notes, meter).await),
+    };
+    digest.update(encoded_local_library);
     let content = format!("{:x}", digest.finalize());
     meter.charge(usize::MAX).await;
     let refused = crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, registered);
     let candidate = Arc::new(candidate);
-    if let Err(mut reason) = validate_candidate(&candidate, meter).await {
-        // The entire selection failed, not one instance. Identify each distinct noted target once.
-        for (key, change) in target_notes {
-            meter.charge(1 + (key.library.len() + key.id.len() + change.note.len()) / 64).await;
-            reason.push_str(&format!(
-                "\n{:?} {}/{}: Publisher note r{} — {}: {}",
-                key.kind,
-                key.library,
-                key.id,
-                key.revision,
-                change.reason.label(),
-                change.note
-            ));
-        }
-        return Err(reason);
+    if let Err(reason) = validate_candidate(&candidate, meter).await {
+        return Err(append_target_notes(reason, target_notes, meter).await);
     }
     Ok((candidate, changes, notes, content, refused))
+}
+
+async fn append_target_notes(mut reason: String, target_notes: Vec<(&Key, &crate::library::revision_change::Change)>, meter: &WorkMeter) -> String {
+    // The entire selection failed, not one instance. Identify each distinct noted target once.
+    for (key, change) in target_notes {
+        meter.charge(1 + (key.library.len() + key.id.len() + change.note.len()) / 64).await;
+        reason.push_str(&format!(
+            "\n{:?} {}/{}: Publisher note r{} — {}: {}",
+            key.kind,
+            key.library,
+            key.id,
+            key.revision,
+            change.reason.label(),
+            change.note
+        ));
+    }
+    reason
 }
 
 async fn validate_candidate(candidate: &Arc<Project>, meter: &WorkMeter) -> Result<(), String> {

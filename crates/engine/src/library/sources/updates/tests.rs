@@ -2438,3 +2438,94 @@ fn opening_or_creating_a_project_clears_pending_adoption_preview() {
         session.execute(APPLY_ADOPTION, &json!({"instances":[id],"expected_revision":session.revision(),"preview":preview["preview"]})).unwrap_err();
     assert!(matches!(err, CommandError::InvalidParams(_)) && err.to_string().contains("no review is pending in this session"), "{err}");
 }
+
+#[test]
+fn git_provenance_document_limit_refusal_keeps_publisher_note() {
+    use crate::library::revision_change::{Change, Reason};
+    use crate::persistence::MAX_DOCUMENT_BYTES;
+
+    let (mut session, mut documents, key) = fixture(2);
+    let native = documents.remove("symbols/later-r2.json").unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
+    documents.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
+
+    // Place two instances of r1 from a Git-backed source so r1 has a GitPin.
+    let mut r1_docs = documents.clone();
+    r1_docs.remove("symbols/later-r2.pcrelease.json");
+    install_git(&mut session, "demo", &r1_docs, "a");
+    place(&mut session, &key);
+    place(&mut session, &key);
+    assert_git_revision(&session, "symbol", 1, "a");
+
+    // Pad library/project-items.json with valid kicad-* symbol items and linked_sizes so it sits
+    // just under MAX_DOCUMENT_BYTES; adding one more GitPin for r2 will cross the per-document limit.
+    let mut encoded = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut local: Value = serde_json::from_slice(&encoded["library/project-items.json"]).unwrap();
+
+    let mut template: Value = serde_json::from_str(&native).unwrap();
+    template["library"] = json!("kicad-pad");
+    template["revision"] = json!(1);
+    let points: Vec<[i64; 2]> = (0..64).map(|i| [i * 127_000, 1_270_000]).collect();
+    let shape = json!({"type": "polyline", "points_nm": points});
+    template["units"][0]["drawing"] = Value::Array(vec![shape; 256]);
+
+    let sample_id = "pad-0000";
+    let mut sample_body = template.clone();
+    sample_body["id"] = json!(sample_id);
+    let sample_item = json!({
+        "key": {"library": "kicad-pad", "kind": "symbol", "id": sample_id, "revision": 1},
+        "body": sample_body,
+    });
+    let item_len = serde_json::to_vec(&sample_item).unwrap().len() + 1;
+    let base_len = serde_json::to_vec(&local).unwrap().len();
+    let item_count = (MAX_DOCUMENT_BYTES - 1_024 - base_len) / item_len;
+    {
+        let items = local["items"].as_array_mut().unwrap();
+        for idx in 0..item_count {
+            let mut body = template.clone();
+            let id = format!("pad-{idx:04}");
+            body["id"] = json!(id);
+            items.push(json!({
+                "key": {"library": "kicad-pad", "kind": "symbol", "id": id, "revision": 1},
+                "body": body,
+            }));
+        }
+    }
+
+    let current_len = serde_json::to_vec(&local).unwrap().len();
+    let linked_count = (MAX_DOCUMENT_BYTES - 120 - current_len) / 76;
+    {
+        let linked = local.as_object_mut().unwrap().entry("linked_sizes").or_insert_with(|| json!({})).as_object_mut().unwrap();
+        for idx in 1..=linked_count {
+            linked.insert(format!("{idx:064x}"), json!(1));
+        }
+    }
+    let padded_bytes = serde_json::to_vec(&local).unwrap();
+    assert!(padded_bytes.len() <= MAX_DOCUMENT_BYTES, "len={}", padded_bytes.len());
+    assert!(MAX_DOCUMENT_BYTES - padded_bytes.len() <= 250, "headroom={}", MAX_DOCUMENT_BYTES - padded_bytes.len());
+    encoded.insert("library/project-items.json".into(), padded_bytes);
+
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(&encoded).unwrap());
+    install_git(&mut session, "demo", &documents, "b");
+
+    let ids: Vec<_> = session
+        .snapshot()
+        .unwrap()
+        .components()
+        .filter(|component| component.definition.library == key.library)
+        .map(|component| component.id())
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    // Partial adoption keeps r1 pinned and adds a second GitPin for r2, crossing MAX_DOCUMENT_BYTES in pin_git.
+    let state = AdoptionState::capture(&session);
+    let partial = json!({"instances":[ids[0]],"expected_revision":session.revision()});
+    let error = session.execute(PREVIEW_ADOPTION, &partial).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("Project library exceeds the native document limit."), "{message}");
+    let attributed = format!("Symbol {}/{}: Publisher note r2 — Error fix: Correct the symbol title", key.library, key.id);
+    assert_eq!(message.matches(&attributed).count(), 1, "{message}");
+    state.assert_unchanged(&session);
+}
