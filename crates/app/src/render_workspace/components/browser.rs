@@ -27,9 +27,13 @@ impl Bodies {
         // Submit at most two imports concurrently. Consume them in placement order
         // so scheduling cannot affect which occurrences fit the triangle budget.
         let mut pending_count: usize = models.iter().map(|m| m.placements.len()).sum();
+        // A model used both ways is listed twice and imported once: its second entry finds the mesh in
+        // `next`, or is skipped when the first one failed or did not fit.
+        let mut seen = std::collections::BTreeSet::new();
         let mut jobs = models.into_iter().map(|model| {
+            let first = seen.insert(model.group_key());
             let cached = PREVIOUS.with_borrow(|old| old.get(&model.group_key()).cloned());
-            let job = if cached.is_none() && model.is_embedded() && model.record.geometry.size_bytes <= 16 * 1024 * 1024 {
+            let job = if first && cached.is_none() && model.is_embedded() && model.record.geometry.size_bytes <= 16 * 1024 * 1024 {
                 model.read(&catalog).ok().and_then(|bytes| {
                     read.call2(&JsValue::UNDEFINED, &JsValue::from_str(&model.record.geometry.sha256), &Uint8Array::from(bytes.as_ref()))
                         .ok()?
@@ -48,8 +52,7 @@ impl Bodies {
             let Some((model, cached, job)) = prefetched.take().or_else(|| jobs.next()) else { break };
             let count = model.placements.len();
             pending_count -= count;
-            let key = model.group_key();
-            let local = if let Some(local) = cached {
+            let local = if let Some(local) = cached.or_else(|| next.get(&model.group_key()).cloned()) {
                 local
             } else {
                 let Some(job) = job else {
@@ -80,7 +83,7 @@ impl Bodies {
             if kept > 0 {
                 remaining -= kept * local.len();
                 next.insert(model.group_key(), Arc::clone(&local));
-                result.groups.insert(key, Group { local, placements: model.placements[..kept].to_vec() });
+                result.place(&model, local, kept);
             }
         }
         // The next import may already be running when this model fills the budget

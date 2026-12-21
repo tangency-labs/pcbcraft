@@ -753,7 +753,7 @@ Optional parameters:
 - `layer`: one copper layer UUID of that board. Other layers are refused.
   Tracks, arcs and zones must be on the layer (a zone on any of its layers) and
   pads must have copper on it.
-  Through vias span every layer and are always included. A footprint is
+  Vias must reach it, as a through via always does. A footprint is
   included when the box around its pads' copper on that layer meets the
   rectangle, so a region between two of its pads still lists it.
 - `kinds`: a nonempty list from `footprints`, `pads`, `tracks`, `arcs`, `vias`
@@ -924,7 +924,9 @@ append their key, such as `:anchor:center`.
 
 `pcb.set_outline_dimension` sets one dimension of a closed outline drawing
 (outer contour, cut-out, or other closed non-text drawing) by moving its
-vertices. Drawings with arc edges are refused. It keeps the vertex count and order, so edge and corner indices stay
+vertices. A drawing with arc edges, such as a board with rounded corners, takes
+only `width` and `height`: the straight edges along that axis change length,
+everything between them moves as one piece, and every radius stays. It keeps the vertex count and order, so edge and corner indices stay
 the same, and it writes ordinary vertices with no file-format change: the
 dimension itself is not stored. It takes `drawing` (UUID), `dimension`, and
 `expected_revision`, plus optional `board` (UUID) and `dry_run`:

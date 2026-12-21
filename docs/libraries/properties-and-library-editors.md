@@ -85,7 +85,8 @@ history shared by its views. Selection, camera, panel visibility, ribbon tab and
 pending fields belong to individual panes. Closing a pane or non-last window
 retains the document and its unapplied fields; Review edits can recover fields
 from a closed pane. The last window and explicit Quit protect unsaved definitions
-before the ordinary project-close decision. Closing the original native window
+before the ordinary project-close decision. The item an editor creates when you
+first open it has nothing to save until you edit it. Closing the original native window
 preserves the remaining window's identity and services.
 
 Definition pane placements currently last for the application session. While

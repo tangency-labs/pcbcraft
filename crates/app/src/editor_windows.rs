@@ -625,6 +625,9 @@ impl PcbApp {
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::NetJoin(review) => {
+                self.views.bind(review.source.view());
+            }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }

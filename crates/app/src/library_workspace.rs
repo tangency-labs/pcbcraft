@@ -151,6 +151,7 @@ impl State {
 enum Action {
     NewLibrary,
     Add,
+    AddConnection,
     Refresh,
     Relocate,
     Remove,
@@ -372,6 +373,14 @@ impl PcbApp {
         // An unconfirmed import turns the tool into its explicit verify action.
         let verify_model = self.library_editors.publisher.unconfirmed() == Some(0);
         // A source tool that cannot act names why in its tooltip and accessible name.
+        let is_git = self.is_git_source(source);
+        let add_connection_refusal = if crate::IN_BROWSER {
+            Some("Add connection: Needs the desktop app")
+        } else if !(idle && self.library_sources.can_add()) {
+            Some("Add connection: Wait for the current library operation to finish")
+        } else {
+            None
+        };
         let [refresh, relocate, remove, delete] =
             [Action::Refresh, Action::Relocate, Action::Remove, Action::Delete].map(|action| self.source_action_refusal(action, source));
         #[cfg(not(target_arch = "wasm32"))]
@@ -385,10 +394,23 @@ impl PcbApp {
                 idle && self.library_sources.can_add(),
             ),
             (
+                Action::AddConnection,
+                ToolIcon::Shared("plus"),
+                "Add connection",
+                add_connection_refusal.unwrap_or("Add connection"),
+                add_connection_refusal.is_none(),
+            ),
+            (
                 Action::Refresh,
                 ToolIcon::LibraryRefresh,
                 "Refresh",
-                refresh.as_deref().unwrap_or(if crate::IN_BROWSER { "Reopen library" } else { "Refresh library" }),
+                refresh.as_deref().unwrap_or(if crate::IN_BROWSER {
+                    "Reopen library"
+                } else if is_git {
+                    "Refresh Git connection"
+                } else {
+                    "Refresh library"
+                }),
                 refresh.is_none(),
             ),
             (
@@ -401,8 +423,8 @@ impl PcbApp {
             (
                 Action::Remove,
                 ToolIcon::LibraryFolder(workspace::LibraryFolderAction::Remove),
-                "Remove",
-                remove.as_deref().unwrap_or("Remove library registration"),
+                if is_git { "Disconnect" } else { "Remove" },
+                remove.as_deref().unwrap_or(if is_git { "Disconnect Git connection" } else { "Remove library registration" }),
                 remove.is_none(),
             ),
             (Action::Delete, ToolIcon::Delete, "Delete library", delete.as_deref().unwrap_or("Delete library folder"), delete.is_none()),
@@ -428,6 +450,8 @@ impl PcbApp {
         ];
         let mut action = None;
         let mut acquisition = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut connect_provider = None;
         let mut authoring_action = None;
         let selected = self.views.active.library.as_ref().and_then(|state| state.selected.as_ref()).is_some_and(|key| {
             matches!(key.kind, Kind::Symbol | Kind::Footprint | Kind::Part | Kind::ManufacturerPart)
@@ -474,6 +498,7 @@ impl PcbApp {
                     })
                     .collect();
                 let mut add_triggered = false;
+                let mut connection_triggered = false;
                 if let Some(index) =
                     workspace::ribbon_group_with_popups(ui, if shown == 0 { "Sources" } else { "Layout" }, &entries, &[], |_ui, index, trigger| {
                         if shown == 0 && index == 0 {
@@ -484,12 +509,21 @@ impl PcbApp {
                                     acquisition = Some(folder);
                                 }
                             });
+                        } else if shown == 0 && index == 1 {
+                            connection_triggered = trigger.clicked();
+                            #[cfg(not(target_arch = "wasm32"))]
+                            egui::Popup::menu(trigger).frame(menu::frame()).show(|ui| {
+                                if let Some(choice) = chrome::connection_choices(ui, &crate::native_sources::connection::PROVIDER_CHOICES) {
+                                    connect_provider = crate::native_sources::connection::PROVIDERS.get(choice).copied();
+                                }
+                            });
                         }
                     })
                 {
-                    // Add opens its anchored menu directly; caption-menu activation uses
-                    // the command's chooser fallback below.
-                    if shown != 0 || index != 0 || !add_triggered {
+                    // Add library and Add connection open their anchored menus directly;
+                    // caption-menu activation uses their dialog fallbacks below.
+                    let handled_by_popup = shown == 0 && ((index == 0 && add_triggered) || (index == 1 && connection_triggered));
+                    if !handled_by_popup {
                         action = Some(rows[index].0);
                     }
                 }
@@ -581,8 +615,16 @@ impl PcbApp {
         }
         // A new action replaces the previous library notice, so an old result or error never
         // looks current; the action sets its own notice or message when it has something to say.
-        if acquisition.is_some() || authoring_action.is_some() || action.is_some() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let opening_connection = connect_provider.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let opening_connection = false;
+        if acquisition.is_some() || opening_connection || authoring_action.is_some() || action.is_some() {
             self.library_editors.notice = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(provider) = connect_provider {
+            self.open_connection_flow(Some(provider));
         }
         if let Some(folder) = acquisition {
             self.message = self.acquire_library(ui.ctx(), None, folder, None).err();
@@ -639,6 +681,41 @@ impl PcbApp {
             self.message = self.library_source_action(ui.ctx(), action, source, None).err();
         }
     }
+    /// Whether `source` is a Git library connection (registered snapshot or loaded Git origin).
+    fn is_git_source(&self, source: Option<&str>) -> bool {
+        let Some(id) = source else { return false };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.library_sources.registered.iter().any(|r| r.source == id && r.path.starts_with(crate::native_sources::git::PREFIX)) {
+            return true;
+        }
+        self.session.libraries().inspect().as_array().into_iter().flatten().any(|s| s["source"] == id && s["git"].is_object())
+    }
+
+    /// Select a newly connected source in the initiating Library workspace pane if it is still
+    /// open as a Library pane. When `view` is `Some` and the pane closed or switched workspaces,
+    /// keep the registration without changing another pane.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn select_library_source(&mut self, view: Option<ViewId>, id: String) {
+        let target = match view {
+            Some(view) if self.views.owner(view).is_some() => self.views.view_mut(view).and_then(|v| v.library.as_mut()),
+            Some(_) => None,
+            None => self.views.active.library.as_mut(),
+        };
+        if let Some(state) = target {
+            let counts = state.tree_cache.counts(self.session.libraries(), &id);
+            state.project = None;
+            state.project_library = None;
+            state.source = Some(id.clone());
+            state.kind = default_source_kind(&id, counts);
+            state.query.clear();
+            state.selected = None;
+            state.compact = 1;
+            state.part_document = None;
+            state.adoption = None;
+            state.sync_preview();
+        }
+    }
+
     /// Why a Sources tool cannot act on the selected source, or `None` when it can. The ribbon
     /// uses the text as the tool's tooltip, accessible name and key, so it starts with the
     /// tool's name: a screen reader names the action, and each tool's text stays unique. A
@@ -647,10 +724,17 @@ impl PcbApp {
     /// a writable folder registered on this desktop. `library_source_action`,
     /// `begin_library_delete` and `check_library_folder` check again when the tool runs.
     fn source_action_refusal(&self, action: Action, source: Option<&str>) -> Option<String> {
+        let is_git = self.is_git_source(source);
         let name = match action {
             Action::Refresh => "Refresh",
             Action::Relocate => "Relocate",
-            Action::Remove => "Remove",
+            Action::Remove => {
+                if is_git {
+                    "Disconnect"
+                } else {
+                    "Remove"
+                }
+            }
             Action::Delete => "Delete library",
             #[cfg(not(target_arch = "wasm32"))]
             Action::Check => "Check library",
@@ -666,6 +750,10 @@ impl PcbApp {
         let loaded = self.session.libraries().inspect();
         let data = loaded.as_array().into_iter().flatten().find(|s| s["source"] == id);
         let registration = self.library_sources.registered.iter().find(|r| r.source == id && !r.path.is_empty());
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_git && matches!(action, Action::Relocate | Action::Delete | Action::Check) {
+            return Some(format!("{name}: Git connections are read-only; use Refresh or Disconnect"));
+        }
         // Checked after the busy test: an idle source missing from the catalog failed to load.
         let failed = !data.is_some_and(|s| s["available"] == true);
         #[cfg(not(target_arch = "wasm32"))]
@@ -781,11 +869,11 @@ impl PcbApp {
         path: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
         use crate::editor_windows::ViewAction;
-        if matches!(action, Action::Add | Action::Refresh | Action::Relocate | Action::Remove | Action::Delete) {
+        if matches!(action, Action::Add | Action::AddConnection | Action::Refresh | Action::Relocate | Action::Remove | Action::Delete) {
             if self.library_mutation_busy() || self.library_sources.installing() {
                 return Err("A library folder operation is running".into());
             }
-            if !matches!(action, Action::Add) {
+            if !matches!(action, Action::Add | Action::AddConnection) {
                 let id = source.as_deref().ok_or("Choose a library first")?;
                 let loaded = self.session.libraries().inspect();
                 if loaded.as_array().into_iter().flatten().any(|s| s["source"] == id && s["builtin"] == true) {
@@ -818,6 +906,22 @@ impl PcbApp {
                 self.dialog = Dialog::AddLibrary(None);
                 Ok(())
             }
+            Action::AddConnection => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    Err("Library connections need the desktop app.".into())
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if self.library_sources.busy() || self.library_mutation_busy() {
+                        return Err("Finish the current library operation first.".into());
+                    }
+                    self.library_sources.clear_staged_git_preview();
+                    let flow = crate::native_sources::connection::Flow::choose_provider().with_view(self.views.active.id());
+                    self.dialog = Dialog::AddConnection(Box::new(flow));
+                    Ok(())
+                }
+            }
             Action::Split => {
                 self.split_editors(ctx, !self.views.is_split());
                 Ok(())
@@ -837,6 +941,7 @@ impl PcbApp {
             Action::Remove => {
                 if let Some(source) = source {
                     self.library_sources.remove(&source, &mut self.session);
+                    ctx.request_repaint();
                 }
                 Ok(())
             }
@@ -849,6 +954,13 @@ impl PcbApp {
                 }
                 if let Some(source) = source {
                     let registration = self.library_sources.registered.iter().find(|r| r.source == source).cloned();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(text) = registration.as_ref().and_then(|r| r.path.strip_prefix(crate::native_sources::git::PREFIX)) {
+                        if matches!(action, Action::Relocate) {
+                            return Err("Disconnect this Git connection and connect the new repository instead".into());
+                        }
+                        return self.library_sources.refresh_git(ctx, self.session.libraries().generation(), source, text);
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(action, Action::Refresh)
                         && let Some(registration) = registration
@@ -887,7 +999,7 @@ impl PcbApp {
             .library_sources
             .registered
             .iter()
-            .find(|row| source == Some(row.source.as_str()) && !row.path.is_empty())
+            .find(|row| source == Some(row.source.as_str()) && !row.path.is_empty() && !row.path.starts_with(crate::native_sources::git::PREFIX))
             .map(|row| std::path::PathBuf::from(&row.path))
             .ok_or("Select a registered native library folder first")?;
         let catalog = self.session.libraries().cache_identity();
@@ -925,6 +1037,32 @@ impl PcbApp {
             return self.begin_library_item_delete(ctx, &source, &key);
         }
         if id == "app.library_source" {
+            let path = params["path"].as_str().map(std::path::PathBuf::from);
+            if path.is_some() && !matches!(params["action"].as_str(), Some("new" | "add" | "relocate")) {
+                return Err("path applies only to new, add and relocate".into());
+            }
+            if ["name", "library_id", "license"].iter().any(|field| params.get(*field).is_some()) && !(path.is_some() && params["action"] == "new") {
+                return Err("name, library_id and license apply only to new with a path".into());
+            }
+            if params["action"] != "git" && ["origin", "reference", "folder"].iter().any(|field| params.get(*field).is_some()) {
+                return Err("origin, reference and folder apply only to git".into());
+            }
+            if matches!(params["action"].as_str(), Some("git" | "cancel_git")) && params.get("source").is_some() {
+                return Err("source does not apply to Git connection or cancellation".into());
+            }
+            if params["action"] == "cancel_git" {
+                return self.library_sources.cancel_git();
+            }
+            if params["action"] == "git" {
+                return self.connect_git(
+                    ctx,
+                    pcbcraft_storage::library::git::Selection {
+                        origin: params["origin"].as_str().ok_or("Specify the repository origin")?.into(),
+                        reference: params["reference"].as_str().ok_or("Specify a branch or tag")?.into(),
+                        folder: params["folder"].as_str().unwrap_or_default().into(),
+                    },
+                );
+            }
             let action = match params["action"].as_str() {
                 Some("new") => Action::NewLibrary,
                 Some("add") => Action::Add,
@@ -939,15 +1077,6 @@ impl PcbApp {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| self.views.view(view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.clone()));
-            let path = params["path"].as_str().map(std::path::PathBuf::from);
-            if path.is_some() && !matches!(action, Action::NewLibrary | Action::Add | Action::Relocate) {
-                return Err("path applies only to new, add and relocate".into());
-            }
-            if ["name", "library_id", "license"].iter().any(|field| params.get(*field).is_some())
-                && !(path.is_some() && matches!(action, Action::NewLibrary))
-            {
-                return Err("name, library_id and license apply only to new with a path".into());
-            }
             self.bind_editor_host(host);
             self.activate_editor(ctx, view);
             let result = match path {
@@ -1051,6 +1180,8 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.library_checks.panel(ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.git_panel(ui);
         self.part_update_actions(ui);
         self.part_document_tabs(ui, &mut state);
         // Move the runtime panel out temporarily: Clone intentionally drops live drags.
@@ -1143,27 +1274,49 @@ impl PcbApp {
     /// Project pins and the two source groups share the pinned toolkit tree presentation.
     /// Within each group, sources are ordered by their shown name, case-insensitively. An open
     /// source lists its kinds with identity counts; an open kind lists its item names (#619).
-    fn library_tree(&self, ui: &mut egui::Ui, state: &mut State, ids: &BTreeSet<String>, loaded: &Value) {
+    fn library_tree(&mut self, ui: &mut egui::Ui, state: &mut State, ids: &BTreeSet<String>, loaded: &Value) {
         egui::ScrollArea::vertical().id_salt("library_source_tree").auto_shrink([false, false]).show(ui, |ui| {
             self.project_library_tree(ui, state, loaded);
             for (builtin, title) in [(true, "Built-in"), (false, "Sources")] {
                 let open = !state.closed.contains(title);
-                let (_, fold) = chrome::tree(
-                    ui,
-                    ui.make_persistent_id(title),
-                    chrome::Node {
-                        label: title,
-                        depth: 0,
-                        fold: Some(open),
-                        selected: false,
-                        count: "",
-                        readonly: false,
-                        problem: None,
-                        icon: ToolIcon::Shared("library"),
-                        accessible: title,
-                        target: None,
-                    },
-                );
+                let header = |ui: &mut egui::Ui| {
+                    chrome::tree(
+                        ui,
+                        ui.make_persistent_id(title),
+                        chrome::Node {
+                            label: title,
+                            depth: 0,
+                            fold: Some(open),
+                            selected: false,
+                            count: "",
+                            readonly: false,
+                            problem: None,
+                            icon: ToolIcon::Shared("library"),
+                            accessible: title,
+                            target: None,
+                        },
+                    )
+                };
+                #[cfg(target_arch = "wasm32")]
+                let (_, fold) = header(ui);
+                #[cfg(not(target_arch = "wasm32"))]
+                let (_, fold) = if builtin {
+                    header(ui)
+                } else {
+                    ui.horizontal(|ui| {
+                        let size = egui::vec2((ui.available_width() - 42.).max(0.), ui.spacing().interact_size.y);
+                        let row = ui.allocate_ui(size, header).inner;
+                        let enabled = !self.library_sources.busy() && !self.library_mutation_busy();
+                        let trigger = controls::named_button(ui, enabled, "+", "library:add_connection").on_hover_text("Add connection");
+                        egui::Popup::menu(&trigger).frame(menu::frame()).show(|ui| {
+                            if let Some(choice) = chrome::connection_choices(ui, &crate::native_sources::connection::PROVIDER_CHOICES) {
+                                self.open_connection_flow(crate::native_sources::connection::PROVIDERS.get(choice).copied());
+                            }
+                        });
+                        row
+                    })
+                    .inner
+                };
                 if fold {
                     toggle(&mut state.closed, title.to_owned());
                 }
@@ -1339,9 +1492,32 @@ impl PcbApp {
         let registration = self.library_sources.registered.iter().find(|r| r.source == source);
         chrome::title(ui, self.library_sources.display_name(source, data.and_then(|s| s["name"].as_str())));
         let builtin = data.is_some_and(|s| s["builtin"] == true);
+        let live_available = data.is_some_and(|s| s["available"] == true);
+        #[cfg(not(target_arch = "wasm32"))]
+        let git_snapshot = registration.and_then(|r| crate::native_sources::git::snapshot_details(&r.path));
+        #[cfg(target_arch = "wasm32")]
+        let git_snapshot: Option<()> = None;
+        let loaded_git = data.and_then(|s| s.get("git")).filter(|v| v.is_object());
+        #[cfg(not(target_arch = "wasm32"))]
+        let snapshot_matches_loaded = git_snapshot.as_ref().is_some_and(|snapshot| {
+            loaded_git.is_some_and(|git| {
+                git["origin"].as_str() == Some(snapshot.selection.origin.as_str())
+                    && git["folder"].as_str() == Some(snapshot.selection.folder.as_str())
+                    && git["commit"].as_str() == Some(snapshot.commit.as_str())
+            })
+        });
+        #[cfg(target_arch = "wasm32")]
+        let snapshot_matches_loaded = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let live_occupies_saved_git = live_available && git_snapshot.is_some() && !snapshot_matches_loaded;
+        #[cfg(target_arch = "wasm32")]
+        let live_occupies_saved_git = false;
+        let is_git = if live_occupies_saved_git { loaded_git.is_some() } else { git_snapshot.is_some() || loaded_git.is_some() };
         let kind = if builtin {
             "Built-in"
-        } else if registration.is_some_and(|r| !r.path.is_empty()) {
+        } else if is_git {
+            "Git"
+        } else if !live_occupies_saved_git && registration.is_some_and(|r| !r.path.is_empty()) {
             "Folder"
         } else {
             "Local files"
@@ -1353,7 +1529,85 @@ impl PcbApp {
                 .small()
                 .color(pcbcraft_chrome::Tokens::get().text_dim),
         );
-        if let Some(path) = self.library_sources.registered.iter().find(|r| r.source == source).map(|r| r.path.as_str()).filter(|s| !s.is_empty()) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if live_occupies_saved_git {
+            if let Some(git) = loaded_git {
+                let origin = git["origin"].as_str().unwrap_or("");
+                let folder = git["folder"].as_str().unwrap_or("");
+                let commit = git["commit"].as_str().unwrap_or("");
+                if !origin.is_empty() {
+                    let location = if folder.is_empty() { origin.to_owned() } else { format!("{origin} · {folder}") };
+                    ui.add(egui::Label::new(egui::RichText::new(&location).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
+                        .on_hover_text(location);
+                }
+                let live_line = if commit.is_empty() { "Loaded in session".to_owned() } else { format!("Revision {commit} · Loaded in session") };
+                ui.add(egui::Label::new(egui::RichText::new(&live_line).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
+                    .on_hover_text(live_line);
+            } else {
+                ui.label(egui::RichText::new("Loaded in session").small().color(pcbcraft_chrome::Tokens::get().text_dim));
+            }
+            if let Some(snapshot) = &git_snapshot {
+                let saved_line =
+                    format!("Saved Git connection: Revision {} ({}) · Superseded by live source", snapshot.commit, snapshot.selection.reference);
+                let saved_hover = if snapshot.selection.folder.is_empty() {
+                    format!("{}\n{saved_line}", snapshot.selection.origin)
+                } else {
+                    format!("{} · {}\n{saved_line}", snapshot.selection.origin, snapshot.selection.folder)
+                };
+                ui.add(egui::Label::new(egui::RichText::new(&saved_line).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
+                    .on_hover_text(saved_hover);
+            }
+        }
+        if !live_occupies_saved_git && is_git {
+            #[cfg(not(target_arch = "wasm32"))]
+            let (origin, folder, reference, commit) = if let Some(snapshot) = &git_snapshot {
+                (
+                    snapshot.selection.origin.as_str(),
+                    snapshot.selection.folder.as_str(),
+                    Some(snapshot.selection.reference.as_str()),
+                    snapshot.commit.as_str(),
+                )
+            } else {
+                (
+                    loaded_git.and_then(|g| g["origin"].as_str()).unwrap_or(""),
+                    loaded_git.and_then(|g| g["folder"].as_str()).unwrap_or(""),
+                    None,
+                    loaded_git.and_then(|g| g["commit"].as_str()).unwrap_or(""),
+                )
+            };
+            #[cfg(target_arch = "wasm32")]
+            let (origin, folder, reference, commit) = (
+                loaded_git.and_then(|g| g["origin"].as_str()).unwrap_or(""),
+                loaded_git.and_then(|g| g["folder"].as_str()).unwrap_or(""),
+                Option::<&str>::None,
+                loaded_git.and_then(|g| g["commit"].as_str()).unwrap_or(""),
+            );
+            if !origin.is_empty() {
+                let location = if folder.is_empty() { origin.to_owned() } else { format!("{origin} · {folder}") };
+                ui.add(egui::Label::new(egui::RichText::new(&location).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
+                    .on_hover_text(location);
+            }
+            let available = if git_snapshot.is_some() { live_available && snapshot_matches_loaded } else { live_available };
+            #[cfg(not(target_arch = "wasm32"))]
+            let cache_unverified = self.library_sources.is_git_cache_unverified(source);
+            #[cfg(target_arch = "wasm32")]
+            let cache_unverified = false;
+            let availability = if available && !cache_unverified {
+                "Available offline (cached)"
+            } else if available {
+                "Loaded in memory; cache cannot reopen offline"
+            } else {
+                self.library_sources.statuses.get(source).map(String::as_str).unwrap_or("Unavailable offline")
+            };
+            let revision_line = match (commit.is_empty(), reference) {
+                (false, Some(reference)) => format!("Revision {commit} ({reference}) · {availability}"),
+                (false, None) => format!("Revision {commit} · {availability}"),
+                (true, Some(reference)) => format!("{reference} · {availability}"),
+                (true, None) => availability.to_owned(),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(&revision_line).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate())
+                .on_hover_text(revision_line);
+        } else if !live_occupies_saved_git && let Some(path) = registration.map(|r| r.path.as_str()).filter(|s| !s.is_empty()) {
             ui.add(egui::Label::new(egui::RichText::new(path).small().color(pcbcraft_chrome::Tokens::get().text_dim)).truncate()).on_hover_text(path);
         }
         let previous_kind = state.kind;

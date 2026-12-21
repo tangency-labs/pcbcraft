@@ -322,7 +322,7 @@ fn changes(
     if before.copper_stack().map(|l| l.layer).ne(after.copper_stack().map(|l| l.layer)) {
         let layers: Vec<_> = before.copper_stack().map(|l| l.layer).collect();
         for via in &project.board.vias {
-            append(&mut objects, &mut budget, "via", via.id.to_string(), &layers)?;
+            append(&mut objects, &mut budget, "via", via.id.to_string(), via.span_layers().as_deref().unwrap_or(&layers))?;
         }
     }
     for zone in &project.board.zones {

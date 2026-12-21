@@ -1578,7 +1578,7 @@ pub fn named_floating_card(
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool, bool) {
     let width = (area.width() * 0.4).min(260.0);
-    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), add)
+    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), None, add)
 }
 
 /// Render a floating card with an explicit host identity, allowing independent native windows.
@@ -1629,7 +1629,7 @@ pub fn floating_card_width(
     width: f32,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
-    let (rect, toggle, _) = floating_card_body(ui, id, title, area, collapsed, right, width, None, add);
+    let (rect, toggle, _) = floating_card_body(ui, id, title, area, collapsed, right, width, None, None, add);
     (rect, toggle)
 }
 
@@ -1646,7 +1646,22 @@ pub fn named_floating_card_width(
     header: &str,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool, bool) {
-    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), add)
+    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), None, add)
+}
+
+/// Right-anchored card with a separate options trigger beside the fold control.
+pub(crate) fn floating_card_menu(
+    ui: &Ui,
+    id: egui::Id,
+    title: &str,
+    area: Rect,
+    collapsed: bool,
+    mut menu: impl FnMut(&mut Ui),
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, bool) {
+    let width = (area.width() * 0.4).min(260.);
+    let (rect, toggle, _) = floating_card_body(ui, id, title, area, collapsed, true, width, None, Some(&mut menu), add);
+    (rect, toggle)
 }
 
 /// Share the layout and collapse response between ordinary and named floating cards.
@@ -1660,6 +1675,7 @@ fn floating_card_body(
     right: bool,
     width: f32,
     header: Option<&str>,
+    menu: Option<&mut dyn FnMut(&mut Ui)>,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool, bool) {
     let t = Tokens::get();
@@ -1694,6 +1710,14 @@ fn floating_card_body(
                 } else {
                     false
                 };
+                if let Some(menu) = menu {
+                    let button = Rect::from_min_max(pos2((rect.right() - FLOATING_HEADER).max(rect.left()), rect.top()), rect.max);
+                    rect.max.x = button.left();
+                    let label = format!("{title} options");
+                    let more = solidcraft_ui_kit::quiet_icon_button_at(ui, button, "dots", &label).on_hover_text(&label);
+                    crate::automation::publish(ui, &more, format!("button:{label}"));
+                    egui::Popup::menu(&more).frame(crate::menu::frame()).align(egui::RectAlign::BOTTOM_END).show(menu);
+                }
                 let response = card_header(ui, id, rect, title, collapsed);
                 if let Some(header) = header {
                     crate::automation::publish(ui, &response, header);

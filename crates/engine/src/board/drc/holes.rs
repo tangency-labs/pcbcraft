@@ -1,8 +1,9 @@
 //! Optional drill-spacing rules shared by the synchronous checker and the resumable job.
 //!
 //! Holes are via drills, plated pad drills and slots, and non-plated holes and slots, all
-//! taken from the checked snapshot. Every hole passes through every copper layer, so the
-//! hole-to-copper rule also applies on layers where the hole has no land. Both rules measure
+//! taken from the checked snapshot. A hole passes through every copper layer, or through those of a
+//! blind or buried via, so the hole-to-copper rule also applies on layers where the hole has no
+//! land, and holes without a layer in common are not compared. Both rules measure
 //! from the finished drill edge and use the shared bounds index, never an all-pairs scan.
 //! Zone fills are left to the copper clearance check; filled copper is not measured here.
 use super::{Findings, Item, Kind, Point, Violation, mm};
@@ -21,6 +22,18 @@ use uuid::Uuid;
 pub(super) struct Hole {
     pub(super) name: String,
     pub(super) contour: Contour,
+    /// The copper layers it passes through; `None` for the whole board.
+    pub(super) layers: Option<Vec<Uuid>>,
+}
+
+impl Hole {
+    /// Whether some copper layer has both holes.
+    fn meets(&self, other: &Self) -> bool {
+        match (&self.layers, &other.layers) {
+            (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
+            _ => true,
+        }
+    }
 }
 
 /// The drilled openings of one projected footprint: plated pad drills and slots first, then
@@ -33,23 +46,28 @@ pub(super) fn footprint_holes<'a>(footprint: &'a FootprintView<'_>) -> impl Iter
             (None, Some(drill)) if drill > 0 => Contour::capsule(pad.center, pad.center, drill as f64 / 2.),
             _ => return None,
         };
-        Some(Hole { name: format!("{id}:{}", pad.number), contour })
+        Some(Hole { name: format!("{id}:{}", pad.number), contour, layers: None })
     });
     let npth = footprint.non_plated_holes.iter().enumerate().map(move |(index, hole)| Hole {
         name: format!("{id}:npth:{}", index + 1),
         contour: Contour::capsule(hole.center, hole.center, hole.diameter_nm as f64 / 2.),
+        layers: None,
     });
-    let slots = footprint
-        .mechanical_slots
-        .iter()
-        .enumerate()
-        .map(move |(index, slot)| Hole { name: format!("{id}:np_slot:{}", index + 1), contour: slot.contour() });
+    let slots = footprint.mechanical_slots.iter().enumerate().map(move |(index, slot)| Hole {
+        name: format!("{id}:np_slot:{}", index + 1),
+        contour: slot.contour(),
+        layers: None,
+    });
     pads.chain(npth).chain(slots)
 }
 
 /// Every via drill of the board, in authored via order.
 fn via_holes(view: BoardView<'_>) -> impl Iterator<Item = Hole> + '_ {
-    view.vias().iter().map(|via| Hole { name: via.id.to_string(), contour: Contour::capsule(via.at, via.at, via.drill_nm as f64 / 2.) })
+    view.vias().iter().map(|via| Hole {
+        name: via.id.to_string(),
+        contour: Contour::capsule(via.at, via.at, via.drill_nm as f64 / 2.),
+        layers: via.span_layers(),
+    })
 }
 
 /// Every drilled opening on the board, footprint drills and via drills, as `(name, contour)`
@@ -183,7 +201,9 @@ impl HoleCheck {
         let bounds = self.holes[index].contour.bounds();
         let candidates = match (copper, self.hole_to_hole, self.hole_to_copper) {
             (false, Some(limit), _) => self.tree.candidates(bounds, limit as f64),
-            (true, _, Some(limit)) => geometry.candidates_near(bounds, limit as f64, &self.copper_layers),
+            (true, _, Some(limit)) => {
+                geometry.candidates_near(bounds, limit as f64, self.holes[index].layers.as_deref().unwrap_or(&self.copper_layers))
+            }
             _ => Vec::new(),
         };
         Cursor { copper, candidates, offset: 0, nearest: BTreeMap::new(), report: None, reported: 0 }
@@ -193,13 +213,13 @@ impl HoleCheck {
     /// `index` and `other` must be valid indices into `self.holes`, even when the rule is
     /// unset, because the holes are indexed before the rule is checked. Returns `None` when
     /// the hole-to-hole rule is unset, when `other <= index` (so each pair is visited once),
-    /// when both holes belong to the same object, or when their gap meets the limit without
+    /// when both holes belong to the same object or share no copper layer, or when their gap meets the limit without
     /// overlapping or touching. Overlapping or touching holes always violate, even with a
     /// zero limit.
     pub(super) fn measure_pair(&self, index: usize, other: usize) -> Option<Violation> {
         let (hole, near) = (&self.holes[index], &self.holes[other]);
         let limit = self.hole_to_hole?;
-        if other <= index || near.name == hole.name {
+        if other <= index || near.name == hole.name || !hole.meets(near) {
             return None;
         }
         let gap = hole.contour.gap(&near.contour);
@@ -248,8 +268,8 @@ impl HoleCheck {
 
     /// Record copper candidate `candidate` in `nearest` when it is of another net, or of no
     /// net, and closer than the hole-to-copper limit to hole `index`. The hole's own lands and
-    /// barrel, and copper on the same physical island or the same single resolved net as
-    /// them, are excluded. Only the nearest land of each copper object is kept.
+    /// barrel, copper on the same physical island or the same single resolved net as them, and
+    /// copper on layers the hole does not pass through are excluded. Only the nearest land of each copper object is kept.
     fn measure_copper(&self, index: usize, candidate: usize, geometry: &BoardGeometry, nearest: &mut BTreeMap<String, (f64, usize)>) {
         let hole = &self.holes[index];
         let Some(limit) = self.hole_to_copper else { return };
@@ -258,6 +278,8 @@ impl HoleCheck {
         if item.mechanical
             || !matches!(item.kind, ObjectKind::Pad | ObjectKind::Track | ObjectKind::Via)
             || item.name == hole.name
+            // The index also returns copper on other layers for an object that spans several.
+            || hole.layers.as_ref().is_some_and(|layers| !item.layers.iter().any(|layer| layers.contains(layer)))
             || owners.iter().any(|&owner| same_net(&geometry.items[owner], item))
         {
             return;

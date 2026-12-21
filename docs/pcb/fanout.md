@@ -121,8 +121,12 @@ do not change.
 The board needs a closed Board Outline and at least one inner copper layer. An
 unknown footprint or pad is refused as `not_found` before anything is planned.
 
-Not covered yet: via grids inside exposed pads, checking that the via lands in
-filled plane copper, and hole-to-hole spacing beyond the copper clearance.
+Enabled hole-to-copper and hole-to-hole rules apply to existing drills and to
+the vias of earlier pads in the same request, as Check design measures them. A
+blind or buried via's hole counts only on the layers it passes.
+
+Not covered yet: via grids inside exposed pads, and checking that the via lands
+in filled plane copper.
 
 ## Escape picked signal pads
 

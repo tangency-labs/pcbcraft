@@ -1,6 +1,6 @@
 use super::*;
 use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, SET_OUTPUT_RECIPE, Session, board::setup::LayerPurpose};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs};
 use uuid::Uuid;
 
@@ -63,12 +63,8 @@ pub(crate) fn isolate_test_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Use the real command path and provider, including a revision change between generations.
-fn runs() -> (GeneratedRun, GeneratedRun) {
-    runs_with_drills(true)
-}
-
-fn runs_with_drills(drill: bool) -> (GeneratedRun, GeneratedRun) {
+/// Build the package fixture's board through shared commands and return its recipe content.
+fn fixture(drill: bool) -> (Session, Value) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
@@ -85,15 +81,26 @@ fn runs_with_drills(drill: bool) -> (GeneratedRun, GeneratedRun) {
                 "closed":true,"expected_revision":session.revision()}),
         )
         .unwrap();
+    let content = json!({"board":target.board,"name":"Package fixture","units":"mm","file_stem":"proto",
+        "gerber_layers":[outline,copper],"drill":drill,"origin":{"kind":"point","x_nm":0,"y_nm":0}});
+    (session, content)
+}
+
+/// Author the recipe through the same command path as other project edits.
+fn set_recipe(session: &mut Session, content: &Value) {
+    session.apply(SET_OUTPUT_RECIPE, &json!({"recipe":RECIPE,"expected_revision":session.revision(),"content":content})).unwrap();
+}
+
+/// Generate two distinct packages for replacement tests, with an edit between captures.
+fn runs() -> (GeneratedRun, GeneratedRun) {
+    runs_with_drills(true)
+}
+
+fn runs_with_drills(drill: bool) -> (GeneratedRun, GeneratedRun) {
+    let (mut session, mut content) = fixture(drill);
     let mut capture = |stem| {
-        session
-            .apply(
-                SET_OUTPUT_RECIPE,
-                &json!({"recipe":RECIPE,"expected_revision":session.revision(),
-            "content":{"board":target.board,"name":"Package fixture","units":"mm","file_stem":stem,
-            "gerber_layers":[outline,copper],"drill":drill,"origin":{"kind":"point","x_nm":0,"y_nm":0}}}),
-            )
-            .unwrap();
+        content["file_stem"] = json!(stem);
+        set_recipe(&mut session, &content);
         session.capture_fabrication_run(RECIPE, session.revision(), None).unwrap()
     };
     let old = capture("old");
@@ -119,6 +126,41 @@ fn expected(run: &GeneratedRun) -> BTreeMap<String, Vec<u8>> {
     let mut manifest = serde_json::to_vec_pretty(run.record()).unwrap();
     manifest.push(b'\n');
     run.files().iter().map(|file| (file.name.clone(), file.contents.as_bytes().to_vec())).chain([(MANIFEST.into(), manifest)]).collect()
+}
+
+/// Running one captured, reopened recipe twice produces the same file names and bytes,
+/// including the on-disk manifest, regardless of the package's destination name.
+#[cfg(target_os = "linux")]
+#[test]
+fn captured_recipe_publishes_byte_identical_packages_and_manifests() {
+    use pcbcraft_engine::{
+        ADD_VIA,
+        persistence::{decode_documents, encode_documents},
+    };
+
+    let (mut authored, content) = fixture(true);
+    authored
+        .apply(ADD_VIA, &json!({"board":content["board"],"at":{"x_nm":2_000_000,"y_nm":3_000_000},"expected_revision":authored.revision()}))
+        .unwrap();
+    set_recipe(&mut authored, &content);
+    let saved = encode_documents(authored.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    let capture = reopened.capture_fabrication_run(RECIPE, reopened.revision(), None).unwrap();
+    let dir = private_parent().unwrap();
+    let first = dir.path().join("first-release");
+    let second = dir.path().join("second-release");
+
+    let run = capture.generate().unwrap();
+    assert_eq!(publish_package_folder(&first, &run, PackageMode::Create).unwrap(), PackagePublication::Published);
+    let repeated = capture.generate().unwrap();
+    assert_eq!(publish_package_folder(&second, &repeated, PackageMode::Create).unwrap(), PackagePublication::Published);
+
+    let first_bytes = read_package(&first);
+    assert_eq!(first_bytes, expected(&run));
+    assert_eq!(first_bytes.len(), 4, "two Gerbers, one drill file and one manifest");
+    assert!(first_bytes["proto-PTH.drl"].split(|byte| *byte == b'\n').any(|line| line.starts_with(b"X")), "the plated via must add a drill hit");
+    assert_eq!(read_package(&second), first_bytes);
 }
 
 /// A handled fault before the first member, between every pair, or after the manifest keeps
@@ -387,6 +429,24 @@ fn publish_distinguishes_rename_refusal_from_post_commit_sync_failure() {
         "{result:?}"
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// Model a child holding an inherited descriptor before exec. The lock must last
+/// through cleanup and the sync interval, but a duplicate must not block the retry.
+#[cfg(target_os = "linux")]
+#[test]
+fn duplicate_parent_descriptor_does_not_extend_publication_lock() -> io::Result<()> {
+    let dir = private_parent()?;
+    let destination = dir.path().join("fab");
+    let stage = Stage::begin(dir.path(), &destination)?;
+    let inherited = stage.parent_fd().try_clone()?;
+    let (cleanup, guard) = stage.clean();
+    cleanup?;
+    assert!(Stage::begin(dir.path(), &destination).is_err());
+    drop(guard);
+    let retry = Stage::begin(dir.path(), &destination)?;
+    drop(inherited);
+    retry.clean().0
 }
 
 /// Stage with the real marker and writer, then intentionally omit cleanup. Dropping the file
@@ -1097,6 +1157,7 @@ fn collaborative_umask_probe() {
     let private = private_parent().unwrap();
     assert_eq!(fs::metadata(private.path()).unwrap().permissions().mode() & 0o777, 0o700);
 
+    captured_recipe_publishes_byte_identical_packages_and_manifests();
     handled_faults_at_every_write_boundary_preserve_the_previous_complete_package();
     staged_verification_failure_never_reaches_rename();
     publish_accepts_user_attributes_on_staged_and_prior_packages().unwrap();

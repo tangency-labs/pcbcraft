@@ -370,6 +370,76 @@ fn refuses_requests_it_cannot_route_cleanly() {
     assert!(refused(&mut f, params).contains(&format!("of {reference}")));
 }
 
+/// Where a track runs over another net's pad into its own end pad, the refusal names that other
+/// pad, not the end pad that the same piece of track also touches.
+#[test]
+fn a_refusal_names_the_other_net_beside_the_tracks_own_pad() {
+    let mut f = fixture(3, 2 * MM, p(30 * MM, 5 * MM));
+    // The third row's end pad moves onto the 45° leg into the first one.
+    let footprint = f.ends[2]["footprint"].clone();
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":28_900_000,"y_nm":5_075_000,"rotation":90}));
+    let reference = view(&f.s).footprints().find(|placed| json!(placed.id) == footprint).unwrap().reference.to_string();
+    let mut params = request(&f, &[p(9 * MM, 7 * MM), p(24 * MM, 7 * MM)]);
+    params["starts"] = json!(f.starts[..2]);
+    params["ends"] = json!(f.ends[..2]);
+    let error = refused(&mut f, params);
+    assert!(error.contains(&format!("pad 1 of {reference}")), "{error}");
+}
+
+/// Pads close together with a 45° leg that would cross the next pad: the tracks run straight past the
+/// pads before they turn, at either end, and the board passes DRC.
+#[test]
+fn tracks_run_past_close_pads_before_they_turn() {
+    for reversed in [false, true] {
+        let mut f = fixture(4, 900_000, p(30 * MM, 5 * MM));
+        let middle = 6_350_000;
+        let mut params = request(&f, &[p(9 * MM, middle), p(26 * MM, middle)]);
+        params["ends"] = json!(f.ends);
+        if reversed {
+            params["centerline"] = json!([p(26 * MM, middle), p(9 * MM, middle)]);
+            (params["starts"], params["ends"]) = (json!(f.ends), json!(f.starts));
+        }
+        let reply = route(&mut f.s, params).unwrap();
+        for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+            let points: Vec<Point> = serde_json::from_value(net["points"].clone()).unwrap();
+            for pair in [[points[0], points[1]], [points[points.len() - 1], points[points.len() - 2]]] {
+                assert_eq!(pair[0].y_nm, pair[1].y_nm, "{points:?}");
+                assert!(pair[0].x_nm.abs_diff(pair[1].x_nm) >= 200_000, "{points:?}");
+            }
+        }
+        let report = view(&f.s).check_design(Rules::default());
+        for kind in [Kind::Clearance, Kind::Short] {
+            assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?}");
+        }
+    }
+}
+
+/// Stubs from staggered pads run closer side by side than the points the plan started from: the
+/// whole tracks are checked again once the stubs are back. Pads in line keep their spacing.
+#[test]
+fn stubs_from_staggered_pads_are_checked_against_each_other() {
+    let stub = 2 * MM;
+    for (stagger, close) in [(MM, true), (0, false)] {
+        // Pads 0.3 mm apart across, or 0.6 mm in line; tracks 0.2 mm wide at 0.2 mm clearance.
+        let across = if close { 300_000 } else { 600_000 };
+        let members = [p(0, 0), p(stagger, across)].map(|start| Member { start, end: None, width_nm: 200_000 });
+        // The plan starts past the pads and turns the tracks apart at once.
+        let mut tracks: Vec<Planned> = members
+            .iter()
+            .enumerate()
+            .map(|(lane, member)| {
+                let from = p(member.start.x_nm + stub, member.start.y_nm);
+                let away = if lane == 0 { -MM } else { MM };
+                Planned { lane, fan_in: vec![from], run: vec![from, p(from.x_nm, from.y_nm + away)], fan_out: Vec::new() }
+            })
+            .collect();
+        assert_eq!(super::conflict(&members, &tracks, false, |_, _| 200_000), None, "the plan's own tracks clear each other");
+        let result = super::restore_stubs(&members, &mut tracks, [stub, 0], |_, _| 200_000);
+        assert_eq!(result.is_err(), close, "{result:?}");
+        assert_eq!(tracks[1].fan_in[0], members[1].start);
+    }
+}
+
 /// On a 45° line rounding can give two tracks more than the asked gap. A gap below the clearance
 /// is refused all the same, and a bundle without members is refused instead of planned.
 #[test]

@@ -143,6 +143,10 @@ pub(super) fn label(kind: Kind) -> &'static str {
         Kind::TrackWidth => "Track width",
         Kind::ViaDiameter => "Via diameter",
         Kind::ViaDrill => "Via drill",
+        Kind::PlatedDrill => "Plated drill",
+        Kind::PlatedSlotWidth => "Plated slot width",
+        Kind::NonPlatedDrill => "Non-plated drill",
+        Kind::NonPlatedSlotWidth => "Non-plated slot width",
         Kind::AnnularRing => "Annular ring",
         Kind::HoleToHole => "Hole to hole",
         Kind::HoleToCopper => "Hole to copper",
@@ -163,6 +167,7 @@ pub(super) fn label(kind: Kind) -> &'static str {
         Kind::DecouplingDistance => "Decoupling distance",
         Kind::DecouplingUnavailable => "Decoupling tie not checked",
         Kind::RuleArea => "Rule area",
+        Kind::JumperNets => "Jumper joins nets",
     }
 }
 
@@ -980,6 +985,115 @@ mod tests {
         assert!(first.result.is_none());
         assert!(first.markers(Some(target), &session).is_empty());
         assert_eq!(first.notice.as_deref(), Some("Board changed; check discarded"));
+    }
+    /// Drill range findings carry distinct labels for plated pads, plated slots, non-plated holes,
+    /// non-plated slots and vias in the GUI DRC presentation.
+    #[test]
+    fn drill_range_finding_labels_are_distinct() {
+        assert_eq!(label(Kind::ViaDrill), "Via drill");
+        assert_eq!(label(Kind::PlatedDrill), "Plated drill");
+        assert_eq!(label(Kind::PlatedSlotWidth), "Plated slot width");
+        assert_eq!(label(Kind::NonPlatedDrill), "Non-plated drill");
+        assert_eq!(label(Kind::NonPlatedSlotWidth), "Non-plated slot width");
+    }
+
+    /// Check the label, focus pad addresses and marker before and after baseline initialization.
+    #[test]
+    fn jumper_nets_finding_shows_label_marker_and_focus_items() {
+        assert_eq!(label(Kind::JumperNets), "Jumper joins nets");
+        let manifest = json!({
+            "format": pcbcraft_engine::library::LIBRARY_FORMAT,
+            "id": "jumper-card",
+            "name": "Jumper card",
+            "license": "MIT OR Apache-2.0"
+        });
+        let footprint = json!({
+            "format": "pcbcraft-footprint/14",
+            "library": "jumper-card",
+            "id": "jumper-2",
+            "revision": 1,
+            "name": "jumper-2",
+            "license": "MIT OR Apache-2.0",
+            "source": {"kind": "original", "reference": "test", "locator": "test"},
+            "pads": [
+                {
+                    "number": "1",
+                    "center": {"x_nm": -2_500_000, "y_nm": 0},
+                    "width_nm": 1_000_000,
+                    "height_nm": 1_000_000,
+                    "rotation": 0,
+                    "shape": "rectangle",
+                    "copper": "component_side"
+                },
+                {
+                    "number": "2",
+                    "center": {"x_nm": 2_500_000, "y_nm": 0},
+                    "width_nm": 1_000_000,
+                    "height_nm": 1_000_000,
+                    "rotation": 0,
+                    "shape": "rectangle",
+                    "copper": "component_side"
+                }
+            ],
+            "graphics": [],
+            "jumper_groups": [{"id": "j1", "pads": ["1", "2"]}]
+        });
+        let documents = json!({
+            "library.json": manifest.to_string(),
+            "footprints/jumper-2.json": footprint.to_string()
+        });
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        session.apply("library.load_source", &json!({"source": "jumper-card", "documents": documents})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+        let symbol = &session.project().unwrap().symbols()[0];
+        let (component, pins) = (symbol.component_id(), symbol.pins());
+        for (name, pin) in ["GND_A", "GND_B"].iter().zip(&pins) {
+            session
+                .apply(
+                    pcbcraft_engine::net_labels::ADD,
+                    &json!({"name": name, "style": "global", "x_nm": pin.x_nm, "y_nm": pin.y_nm, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+        }
+        session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({"component": component, "library": "jumper-card", "definition": "jumper-2", "definition_revision": 1,
+                    "mapping": {"1": "1", "2": "2"}, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component": component, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+
+        for accept in [false, true] {
+            if accept {
+                session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+            }
+            let mut drc = Drc::default();
+            drc.run(&session, target).unwrap();
+            for _ in 0..200 {
+                drc.poll(&session, Some(target));
+                if !drc.pending() {
+                    break;
+                }
+            }
+            assert!(!drc.pending());
+            let ran = drc.result.as_ref().unwrap();
+            assert_eq!(ran.report.counts.get(&Kind::JumperNets), Some(&1));
+            let (index, finding) = ran.report.violations.iter().enumerate().find(|(_, v)| v.kind == Kind::JumperNets).unwrap();
+            assert!(finding.message.contains("GND_A") && finding.message.contains("GND_B"));
+            assert_eq!(finding.nets.len(), 2);
+            let fp_id = session.project().unwrap().board_view(target).unwrap().footprints().next().unwrap().id;
+            assert_eq!(drc.finding_items(&session, target, index), Some([format!("{fp_id}:1"), format!("{fp_id}:2")].as_slice()));
+            assert!(drc.markers(Some(target), &session).iter().any(|&(at, focused)| at == finding.at && !focused));
+        }
     }
 
     /// Mechanical opening addresses (`slot:N`, `np_slot:N`, `hole:N`, `npth:N`) and pad addresses
