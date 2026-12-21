@@ -1778,13 +1778,8 @@ mod reply_size_tests {
             (symbol.component_id(), project.terminal_position(symbol.terminals()[0]).unwrap())
         };
         apply(&mut editor.0, pcbcraft_engine::net_labels::ADD, json!({"name":"TP1","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
-        let package = editor.0.inspect()["footprint_catalog"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|package| package["id"] == "resistor-0402")
-            .unwrap()
-            .clone();
+        let package =
+            editor.0.inspect()["footprint_catalog"].as_array().unwrap().iter().find(|package| package["id"] == "resistor-0402").unwrap().clone();
         apply(
             &mut editor.0,
             ASSIGN_FOOTPRINT,
