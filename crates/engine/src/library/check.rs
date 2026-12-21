@@ -2568,9 +2568,6 @@ fn outside_margin_terms(shapes: &[ClosedRegion]) -> Vec<OutsideMarginTerm> {
     terms
 }
 
-/// Maximum number of concave-envelope splits per outside fabrication sub-interval.
-const MAX_OUTSIDE_MARGIN_SPLITS: usize = 64;
-
 /// One unresolved sub-interval in the concave outside-margin branch-and-bound search.
 #[derive(Clone, Copy)]
 struct MarginInterval {
@@ -2616,15 +2613,15 @@ fn min_outside_margin_on_piece(
         (win_idx, win_val)
     };
     let make_interval = |u: f64, iu: usize, fu: f64, v: f64, iv: usize, fv: f64, prefer_bisect: bool| -> Option<MarginInterval> {
-        if iu == iv || v - u <= 1e-12 {
+        if iu == iv {
             return None;
         }
         let gu_v = terms[iu].eval(at(v));
-        if gu_v >= fv - 1e-9 {
+        if gu_v >= fv {
             return None;
         }
         let gv_u = terms[iv].eval(at(u));
-        if gv_u >= fu - 1e-9 {
+        if gv_u >= fu {
             return None;
         }
         let d0 = fu - gv_u;
@@ -2634,7 +2631,8 @@ fn min_outside_margin_on_piece(
         Some(MarginInterval { u, iu, fu, v, iv, fv, lb, alpha, prefer_bisect })
     };
 
-    work.charge(terms.len().saturating_mul(2))?;
+    // Two endpoint scans and up to two cross-evaluations for the first secant bound.
+    work.charge(terms.len().saturating_mul(2).saturating_add(2))?;
     let (i0, f0) = eval_max(t0);
     let (i1, f1) = eval_max(t1);
     best = best.min(f0).min(f1);
@@ -2642,31 +2640,38 @@ fn min_outside_margin_on_piece(
         return Ok(best);
     };
     let mut queue = vec![first];
-    for _ in 0..MAX_OUTSIDE_MARGIN_SPLITS {
+    let limit = RuleId::FootprintCourtyardEnclosure.limit();
+    loop {
+        work.charge(queue.len())?;
         let Some((pos, _)) = queue.iter().enumerate().min_by(|(_, a), (_, b)| a.lb.total_cmp(&b.lb)) else {
             break;
         };
         let item = queue.swap_remove(pos);
-        if item.lb >= best - 1e-6 {
+        // The least remaining bound must not change either the verdict or the reported nanometres.
+        if !limit.broken_by(item.lb) || (limit.broken_by(best) && item.lb >= best.floor()) {
             break;
         }
         let frac = if item.prefer_bisect || !(item.alpha > 0. && item.alpha < 1.) { 0.5 } else { item.alpha };
-        let t_split = item.u + frac * (item.v - item.u);
+        let mut t_split = item.u + frac * (item.v - item.u);
         if !(t_split > item.u && t_split < item.v) {
-            continue;
+            t_split = (item.u + item.v) / 2.;
+            if !(t_split > item.u && t_split < item.v) {
+                return Err(CheckError::TooLarge { what: "Courtyard subdivision precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize });
+            }
         }
-        work.charge(terms.len())?;
+        // One full scan plus two cross-evaluations per child. Never return a partial result on exhaustion.
+        work.charge(terms.len().saturating_add(4))?;
         let (im, fm) = eval_max(t_split);
         best = best.min(fm);
         let left_bisect = !item.prefer_bisect && frac > 0.95;
         if let Some(left) = make_interval(item.u, item.iu, item.fu, t_split, im, fm, left_bisect)
-            && left.lb < best - 1e-6
+            && left.lb < best
         {
             queue.push(left);
         }
         let right_bisect = !item.prefer_bisect && frac < 0.05;
         if let Some(right) = make_interval(t_split, im, fm, item.v, item.iv, item.fv, right_bisect)
-            && right.lb < best - 1e-6
+            && right.lb < best
         {
             queue.push(right);
         }
@@ -2711,6 +2716,9 @@ fn segment_courtyard_margin(
             let mid_margin = union_courtyard_margin(shapes, at((t0 + t1) / 2.));
             worst = worst.min(mid_margin);
             if mid_margin < 0. {
+                if terms.is_none() {
+                    work.charge(union_units)?;
+                }
                 let terms = terms.get_or_insert_with(|| outside_margin_terms(shapes));
                 worst = min_outside_margin_on_piece(terms, at, *t0, *t1, worst, work)?;
             }

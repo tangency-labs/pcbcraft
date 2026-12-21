@@ -3511,6 +3511,46 @@ fn non_convex_courtyard_fabrication_segment_reports_true_minimum_margin() {
     assert_eq!(poly_report.findings()[0].fabrication, [FabricationRef::Artwork { index: 1 }]);
 }
 
+/// A fixed 64 splits sample only integer millimetres here, missing every half-pitch minimum.
+#[test]
+fn courtyard_refines_many_circle_handoffs_or_returns_a_budget_error() {
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.objects.clear();
+    let mut pad = land("1", 0, (200_000, 200_000), PadShape::Rectangle, None);
+    pad.center.y_nm = 1_000_000;
+    item.objects.insert(1, Primitive::Pad { pad });
+    let mut terms = Vec::new();
+    for i in 0..=128 {
+        let center = Point { x_nm: i as i64 * 1_000_000, y_nm: 1_000_000 };
+        let artwork = Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            graphic: Graphic { geometry: Geometry::Circle { center, radius_nm: 250_000 }, stroke_nm: 10_000, fill: Fill::None },
+        };
+        item.objects.insert(i + 2, Primitive::Artwork { artwork });
+        terms.push(OutsideMarginTerm::Circle { center: (center.x_nm as f64, center.y_nm as f64), radius: 250_000. });
+    }
+    let points = vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 128_000_000, y_nm: 0 }];
+    let artwork = Artwork {
+        height_min_nm: None,
+        height_max_nm: None,
+        purpose: GraphicPurpose::Fabrication,
+        graphic: Graphic { geometry: Geometry::Polyline { points, closed: false }, stroke_nm: 100_000, fill: Fill::None },
+    };
+    item.objects.insert(131, Primitive::Artwork { artwork });
+    let report = check(&Capture::from_item(&item).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured, Quantity { value: -868_034, unit: Unit::Nm });
+    assert_eq!(report.findings()[0].fabrication, [FabricationRef::Artwork { index: 129 }]);
+
+    let at = |t| (128_000_000. * t, 0.);
+    let refine = |work: &mut Budget| min_outside_margin_on_piece(&terms, at, 0., 1., -750_000., work);
+    assert!(matches!(refine(&mut Budget::work(12_000)), Err(CheckError::TooLarge { limit: 12_000, .. })));
+    let mut work = Budget::work(MAX_WORK).with_cancel(Some(Arc::new(AtomicBool::new(true))));
+    assert_eq!(refine(&mut work), Err(CheckError::Cancelled));
+}
+
 /// Exceeding the native format limits for graphics, artwork or silkscreen is a capture error.
 #[test]
 fn oversized_graphics_artwork_or_silkscreen_is_an_error() {

@@ -683,7 +683,9 @@ export interface CommandSignatures {
     "item"?: object;
     "record"?: object;
     "severity"?: {
+      "footprint.courtyard.enclosure"?: ("error" | "warning" | "info");
       "footprint.courtyard.missing"?: ("error" | "warning" | "info");
+      "footprint.pin1.missing"?: ("error" | "warning" | "info");
       "hole.annular_ring.non_plated"?: ("error" | "warning" | "info");
       "package.pad.not_in_footprint"?: ("error" | "warning");
       "package.pad.repeated"?: ("error" | "warning");
@@ -692,6 +694,7 @@ export interface CommandSignatures {
       "pad.annular_ring.plated"?: ("error" | "warning" | "info");
       "pad.number.repeated"?: ("error" | "warning");
       "pad.paste.area_ratio"?: ("error" | "warning" | "info");
+      "pad.silkscreen.overlap"?: ("error" | "warning" | "info");
       "symbol.contact.mixed"?: ("error" | "warning" | "info");
     };
     "stage"?: ("edit" | "publish" | "place");
