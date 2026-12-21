@@ -144,5 +144,5 @@ fn logic_only_pass_answers_library_adoption_commands() {
     assert_eq!(applied["applied"], true, "{applied}");
     assert_eq!(applied["publisher_notes"], preview["publisher_notes"], "{applied}");
     assert_eq!(app.session.revision(), revision + 1);
-    assert!(app.remote_adoption.is_none());
+    assert!(!app.remote_adoption.busy());
 }
