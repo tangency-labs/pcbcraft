@@ -1958,7 +1958,14 @@ mod tests {
         }
         assert_eq!(p.preview(&draft, sizes.0).0, expected);
         assert_eq!(p.current_path(), Some(expected.clone()));
-        p.request(&draft, view.board.target.unwrap(), end, Bend::default(), sizes, Some(Action::Vertex { finish: true, remove_loops_modifier: false }));
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            end,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+        );
         let mut result = None;
         for _ in 0..100 {
             p.mark_preparation_requested();

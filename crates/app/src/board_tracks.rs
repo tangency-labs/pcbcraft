@@ -4544,7 +4544,10 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
         let pointer = camera.screen(contact, rect);
         let none = BTreeSet::new();
-        assert!(route_target(pointer, &camera, rect, view, &bottom.to_string(), false, true, None, None).contact.is_none(), "Bottom has no copper here");
+        assert!(
+            route_target(pointer, &camera, rect, view, &bottom.to_string(), false, true, None, None).contact.is_none(),
+            "Bottom has no copper here"
+        );
 
         let (layer, at, start) = other_layer_pad_start(pointer, &camera, rect, view, &bottom.to_string(), &none).unwrap().unwrap();
         assert_eq!(layer, top.to_string());
