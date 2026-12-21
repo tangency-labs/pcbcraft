@@ -720,6 +720,20 @@ pub(crate) fn net_pieces(
     Ok(topology.edges.iter().filter(|edge| edge.object == object).count())
 }
 
+/// The net a `pcb.measure_routes` call that names only `pair` measures: the pair's positive net
+/// when it resolves on `view`, otherwise its negative net when that one does, so a retired or
+/// unresolvable side does not withhold the pair section and the other side's status. When
+/// neither side resolves the positive net is returned and its resolver error stands.
+fn pair_default_target(project: &Project, view: BoardView<'_>, pair: &crate::nets::Pair) -> ClassTarget {
+    let side = |net| ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+    let (positive, negative) = (side(pair.positive), side(pair.negative));
+    if resolve_net_membership(project, view, &positive).is_err() && resolve_net_membership(project, view, &negative).is_ok() {
+        negative
+    } else {
+        positive
+    }
+}
+
 /// A geometry pad name `footprint:pad` as a `{footprint, pad}` address.
 fn pad_value(name: &str) -> Value {
     let (footprint, pad) = name.split_once(':').unwrap_or((name, ""));
@@ -746,8 +760,9 @@ impl Session {
 ///
 /// With `pair`, the UUID of a saved differential pair, the report adds a `pair` section with the
 /// skew the pair's bends add ([`pair_bends::pair_report`]), and `target` may be omitted: it then
-/// addresses the pair's positive net. An unknown pair is a `NotFound` error, and a request with
-/// neither `target` nor `pair` is refused.
+/// addresses the pair's positive net, or its negative net when only that one resolves
+/// ([`pair_default_target`]). An unknown pair is a `NotFound` error, and a request with neither
+/// `target` nor `pair` is refused.
 pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value, CommandError> {
     let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
     let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
@@ -765,8 +780,9 @@ pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value,
     };
     let target_value = match (params.get("target"), pair) {
         (Some(target), _) => target.clone(),
-        (None, Some(pair)) => serde_json::to_value(ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: pair.positive })
-            .map_err(|error| CommandError::Unavailable(error.to_string()))?,
+        (None, Some(pair)) => {
+            serde_json::to_value(pair_default_target(project, view, pair)).map_err(|error| CommandError::Unavailable(error.to_string()))?
+        }
         (None, None) => return Err(CommandError::InvalidParams("A scoped net target or a differential pair is required.".into())),
     };
     let target = ClassTarget::parse(&target_value)?;

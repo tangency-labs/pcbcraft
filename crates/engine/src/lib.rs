@@ -7047,7 +7047,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "target",
                 required: false,
-                summary: "A scoped net target of this board, persistent or derived; required unless pair is given, which defaults it to the pair's positive net",
+                summary: "A scoped net target of this board, persistent or derived; required unless pair is given, which defaults it to the pair's positive net, or its negative net when only that one resolves",
                 kind: ParamKind::ClassTarget,
             },
             Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },

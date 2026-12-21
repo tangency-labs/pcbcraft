@@ -1573,3 +1573,39 @@ fn measure_routes_reports_the_skew_each_bend_of_a_pair_adds() {
     let neither = f.s.execute(route_length::MEASURE_ROUTES, &json!({}));
     assert!(matches!(neither, Err(CommandError::InvalidParams(_))), "{neither:?}");
 }
+
+/// A saved pair can outlive its positive net's retirement while the negative net stays active.
+/// Without a target `pcb.measure_routes` then measures the negative net and still returns the
+/// pair section: the positive side `unavailable` with its reason, the negative side measured
+/// with its length. An explicit target on the retired net is still refused.
+#[test]
+fn measure_routes_with_only_a_pair_reports_a_retired_positive_side() {
+    use crate::nets::Retirement;
+    let mut f = fixture();
+    let centerline = [p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), p(10 * MM, 10 * MM), p(20 * MM, 10 * MM), p(20 * MM, 6 * MM), p(23 * MM, 6 * MM)];
+    let mut params = request(&f, &centerline);
+    params["end_positive"] = f.end[0].clone();
+    params["end_negative"] = f.end[1].clone();
+    route(&mut f.s, params).unwrap();
+    let mut project = f.s.project().unwrap().clone();
+    let (positive, negative) = (project.differential_pairs()[0].positive, project.differential_pairs()[0].negative);
+    let snapshot = crate::board::update::capture_source(&project).unwrap();
+    let registry = Arc::make_mut(&mut project.net_registry);
+    let record = Arc::make_mut(&mut registry.records).iter_mut().find(|record| record.id == positive).unwrap();
+    record.state = State::Retired { snapshot, reason: Retirement::Removed, successors: Vec::new() };
+
+    let report = route_length::measure_routes(&project, &json!({"pair": f.pair})).unwrap();
+    assert_eq!(report["net"]["target"]["net"], json!(negative), "the target falls back to the active negative net");
+    let pair = &report["pair"];
+    assert_eq!(pair["status"], "unavailable", "{pair}");
+    assert_eq!(pair["positive"]["status"], "unavailable", "{pair}");
+    assert!(pair["positive"]["length_nm"].is_null(), "{pair}");
+    assert!(pair["skew_nm"].is_null(), "{pair}");
+    assert!(pair["reasons"].as_array().unwrap().iter().any(|reason| reason.as_str().is_some_and(|text| text.starts_with("positive: "))), "{pair}");
+    assert_eq!(pair["negative"]["status"], "measured", "{pair}");
+    assert!(pair["negative"]["length_nm"].as_i64().is_some_and(|length| length > 0), "{pair}");
+
+    let target = serde_json::to_value(ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: positive }).unwrap();
+    let explicit = route_length::measure_routes(&project, &json!({"pair": f.pair, "target": target}));
+    assert!(matches!(explicit, Err(CommandError::Unavailable(_))), "{explicit:?}");
+}

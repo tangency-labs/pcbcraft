@@ -28,7 +28,9 @@ it changes no revision, history or saved bytes, works headless and in the live e
   `not_found`, and a lone `from` or `to` with `invalid_params`.
 - `pair` is optional: the UUID of a saved differential pair. It adds the
   [pair bend skew](#pair-bend-skew) to the report. With `pair`, `target` may be
-  omitted and then addresses the pair's positive net. An unknown pair is
+  omitted and then addresses the pair's positive net, or its negative net when
+  the positive one is retired or cannot be resolved, so the `pair` section
+  still reports each side's status. An unknown pair is
   refused with `not_found`, and a request with neither `target` nor `pair`
   with `invalid_params`.
 
