@@ -347,7 +347,9 @@ fn large_board_refill(curved: bool, count: usize) {
     let v = view(&s);
     let edges = board_with_error(v).unwrap().0.boundary_edge_count().unwrap();
     assert_eq!(edges, if curved { 704 } else { 4 });
-    assert_eq!(board_region(v).unwrap().boundary_edge_count().unwrap(), if curved { 2 } else { 4 });
+    let exact = board_region(v).unwrap().boundaries().unwrap();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].outer.len(), if curved { 2 } else { 4 });
     let first = compute(v).unwrap();
     assert_eq!(first.zones.len(), count);
     let limit = r - v.effective_rules().values.edge_clearance_nm;
@@ -393,15 +395,24 @@ fn overlapping_straight_outlines_with_curved_cutout_pour_and_export() {
     let first_outline = view(&s).drawings().into_iter().find(|drawing| drawing.closed).unwrap().id;
     let rect = |x0: i64, y0: i64, x1: i64, y1: i64| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     // Rectangles [0,0]-[20,20] mm and [10,0]-[30,20] mm union to [0,0]-[30,20] mm.
-    s.apply(SET_DRAWING, &json!({"drawing":first_outline,"points":rect(0, 0, 20_000_000, 20_000_000),"closed":true,"expected_revision":s.revision()}))
-        .unwrap();
-    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":rect(10_000_000, 0, 30_000_000, 20_000_000),"closed":true,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply(
+        SET_DRAWING,
+        &json!({"drawing":first_outline,"points":rect(0, 0, 20_000_000, 20_000_000),"closed":true,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer":outline_layer,"points":rect(10_000_000, 0, 30_000_000, 20_000_000),"closed":true,"expected_revision":s.revision()}),
+    )
+    .unwrap();
     // Separate circular cut-out at (5 mm, 5 mm), radius 1 mm.
     let circle_pts = [Point { x_nm: 4_000_000, y_nm: 5_000_000 }, Point { x_nm: 6_000_000, y_nm: 5_000_000 }];
     let circle_arcs = [0, 1].map(|edge| DrawingArc { edge, center: Point { x_nm: 5_000_000, y_nm: 5_000_000 }, direction: Direction::Clockwise });
-    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":circle_pts,"closed":true,"arcs":circle_arcs,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer":outline_layer,"points":circle_pts,"closed":true,"arcs":circle_arcs,"expected_revision":s.revision()}),
+    )
+    .unwrap();
     // Zone [19,9]-[21,11] mm crosses the internal rectangle edge x = 20 mm; retain floating islands.
     let zone = view(&s).zones()[0].id;
     let options = Options { remove_unconnected_islands: false, ..view(&s).zones()[0].options };
@@ -439,8 +450,11 @@ fn overlapping_curved_outlines_pour_across_internal_arc() {
     let r = 10_000_000;
     let circle_pts = |cx: i64| [Point { x_nm: cx - r, y_nm: 0 }, Point { x_nm: cx + r, y_nm: 0 }];
     let circle_arcs = |cx: i64| [0, 1].map(|edge| DrawingArc { edge, center: Point { x_nm: cx, y_nm: 0 }, direction: Direction::Clockwise });
-    s.apply(SET_DRAWING, &json!({"drawing":first_outline,"points":circle_pts(0),"closed":true,"arcs":circle_arcs(0),"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply(
+        SET_DRAWING,
+        &json!({"drawing":first_outline,"points":circle_pts(0),"closed":true,"arcs":circle_arcs(0),"expected_revision":s.revision()}),
+    )
+    .unwrap();
     s.apply(
         ADD_DRAWING,
         &json!({"layer":outline_layer,"points":circle_pts(10_000_000),"closed":true,"arcs":circle_arcs(10_000_000),"expected_revision":s.revision()}),

@@ -243,19 +243,20 @@ fn clears_copper_unions_meeting_contours_and_still_enforces_true_boundaries() {
     let board = outline_with_components(vec![rect_a, rect_b, hole], vec![0, 0, 1]);
 
     // Copper spanning the internal edge x = 20 mm is well inside the unioned board.
-    let across_internal = Regions::polygon(&[[19_000_000, 9_000_000], [21_000_000, 9_000_000], [21_000_000, 11_000_000], [19_000_000, 11_000_000]]).unwrap();
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    let across_internal = rect(19_000_000, 9_000_000, 21_000_000, 11_000_000);
     assert!(board.clears_copper(&across_internal, 250_000).unwrap());
     assert!(board.clears_copper(&across_internal, 0).unwrap());
 
     // Copper violating the outer union edge x = 30 mm or the circular cut-out is still rejected.
-    let near_outer = Regions::polygon(&[[29_000_000, 9_000_000], [29_900_000, 9_000_000], [29_900_000, 11_000_000], [29_000_000, 11_000_000]]).unwrap();
+    let near_outer = rect(29_000_000, 9_000_000, 29_900_000, 11_000_000);
     assert!(!board.clears_copper(&near_outer, 250_000).unwrap());
     let near_hole = Regions::circle([6_100_000, 5_000_000], 200_000).unwrap();
     assert!(!board.clears_copper(&near_hole, 250_000).unwrap());
 
     // Two overlapping circles union into one curved component; copper across their internal arcs passes.
     let curved_union = outline_with_components(vec![circle(p(0, 0), 10_000_000), circle(p(10_000_000, 0), 10_000_000)], vec![0, 0]);
-    let across_arc = Regions::polygon(&[[-1_000_000, -1_000_000], [11_000_000, -1_000_000], [11_000_000, 1_000_000], [-1_000_000, 1_000_000]]).unwrap();
+    let across_arc = rect(-1_000_000, -1_000_000, 11_000_000, 1_000_000);
     assert!(curved_union.clears_copper(&across_arc, 250_000).unwrap());
     let outside_curved = Regions::circle([19_900_000, 0], 400_000).unwrap();
     assert!(!curved_union.clears_copper(&outside_curved, 250_000).unwrap());
