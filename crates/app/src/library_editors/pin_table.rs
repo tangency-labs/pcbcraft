@@ -424,14 +424,8 @@ fn loaded_footprint_options(libraries: &Catalog) -> Vec<FootprintOption> {
         .filter_map(|(_, item)| {
             let pad_count = item.footprint()?.pads.len();
             let reference = Reference { library: item.key.library.clone(), id: item.key.id.clone(), revision: item.key.revision };
-            let label = format!(
-                "{}/{} rev {} ({} {})",
-                reference.library,
-                reference.id,
-                reference.revision,
-                pad_count,
-                plural(pad_count, "pad", "pads"),
-            );
+            let label =
+                format!("{}/{} rev {} ({} {})", reference.library, reference.id, reference.revision, pad_count, plural(pad_count, "pad", "pads"),);
             Some(FootprintOption { reference, label })
         })
         .collect()
@@ -2523,8 +2517,7 @@ mod tests {
     #[test]
     fn loaded_bsdl_file_previews_as_a_tab_separated_pin_table() {
         const TINY: &str = "entity TINY is port (TDI : in bit; TDO : out bit; VCC : linkage bit); constant SOT : PIN_MAP_STRING := \"TDI:1, TDO:2, VCC:3\"; end TINY;";
-        const TINY_REVERSED: &str =
-            "entity TINY is port (TDI : in bit; TDO : out bit; VCC : linkage bit); constant SOT : PIN_MAP_STRING := \"TDI:3, TDO:2, VCC:1\"; end TINY;";
+        const TINY_REVERSED: &str = "entity TINY is port (TDI : in bit; TDO : out bit; VCC : linkage bit); constant SOT : PIN_MAP_STRING := \"TDI:3, TDO:2, VCC:1\"; end TINY;";
         let (mut h, _doc_id) = symbol_harness(egui::vec2(1024.0, 820.0));
         {
             let Dialog::LibraryPinTable(draft) = &mut h.state_mut().dialog else {
