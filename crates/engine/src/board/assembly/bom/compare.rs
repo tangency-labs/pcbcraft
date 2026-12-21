@@ -445,10 +445,17 @@ fn row_references(cell: &str, count: Option<usize>, grouped: bool, bom_only: boo
     if grouped && count != Some(1) { cell.split(',').map(str::trim).collect() } else { vec![cell.trim()] }
 }
 
+/// Candidate single owner decoded from an escaped grouped attachment reference (`\\...` or
+/// `\...,...`). Ordinary grouped lists such as `\J1,\J2` share this syntax, so legacy detection
+/// counts the decoded owner only when an unmarked fitted row already names it.
+fn escaped_owner(cell: &str, grouped: bool) -> Option<&str> {
+    super::single_owner(cell, grouped, true).map(str::trim).filter(|owner| !owner.is_empty())
+}
+
 /// Earlier drafts used a plain `BOM Only` header, also legal custom metadata. Recognize it
-/// only with evidence of attachments in the file itself: more units than owners, or a
-/// repeated owner across fitted rows (such as a schematic row and an attached row, or
-/// multiple attachments on the same owner). Ambiguous legacy text stays custom.
+/// only with evidence of attachments in the file itself: more units than ordinary designators,
+/// a repeated ordinary owner across fitted rows, or an escaped single-owner form (`\\...` or
+/// `\...,...`) corroborated by an unmarked fitted owner. Ambiguous legacy text stays custom.
 fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
     let (Some(&marker), Some(&quantity)) = (index.get("bom only"), index.get("quantity")) else { return false };
     let Some(&reference) = index.get("reference").or_else(|| index.get("references")) else { return false };
@@ -457,22 +464,28 @@ fn legacy_attachment(grid: &Grid, index: &BTreeMap<String, usize>) -> bool {
     let fitted = |row: &[String]| dnp.and_then(|col| row.get(col)).is_none_or(|mark| mark.trim().is_empty());
     let marked = |row: &[String]| row.get(marker).is_some_and(|cell| cell.trim().eq_ignore_ascii_case(BOM_ONLY_VALUE));
     let count_of = |row: &[String]| row.get(quantity).and_then(|cell| cell.trim().parse::<usize>().ok());
-    let mut owners = BTreeSet::new();
+    let mut unmarked = BTreeSet::new();
     for row in &grid.rows {
         if !fitted(row) || marked(row) {
             continue;
         }
         let Some(cell) = row.get(reference) else { continue };
-        owners.extend(row_references(cell, count_of(row), grouped, false).into_iter().filter(|owner| !owner.is_empty()));
+        unmarked.extend(row_references(cell, count_of(row), grouped, false).into_iter().filter(|owner| !owner.is_empty()));
     }
+    let mut marked_owners = BTreeSet::new();
     for row in &grid.rows {
         if !fitted(row) || !marked(row) {
             continue;
         }
         let Some(cell) = row.get(reference) else { continue };
         let count = count_of(row);
-        let refs = row_references(cell, count, grouped, true);
-        if count.is_some_and(|units| units > refs.len()) || refs.iter().any(|owner| !owner.is_empty() && !owners.insert(*owner)) {
+        if escaped_owner(cell, grouped).is_some_and(|owner| unmarked.contains(owner)) {
+            return true;
+        }
+        let refs = row_references(cell, count, grouped, false);
+        if count.is_some_and(|units| units > refs.len())
+            || refs.iter().any(|owner| !owner.is_empty() && (unmarked.contains(*owner) || !marked_owners.insert(*owner)))
+        {
             return true;
         }
     }

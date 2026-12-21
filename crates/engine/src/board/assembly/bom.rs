@@ -199,9 +199,14 @@ fn reference_prefix(reference: &str) -> Option<String> {
     (len > 0).then(|| trimmed[..len].to_ascii_uppercase())
 }
 
-/// A grouped BOM-only row may explicitly mark a single owner, independent of its quantity.
+/// A grouped BOM-only row escapes single owners that contain a comma or start with a backslash,
+/// independent of quantity.
 fn single_owner(references: &str, grouped: bool, bom_only: bool) -> Option<&str> {
-    if grouped && bom_only { references.strip_prefix('\\') } else { None }
+    if !grouped || !bom_only {
+        return None;
+    }
+    let owner = references.strip_prefix('\\')?;
+    (owner.contains(',') || owner.starts_with('\\')).then_some(owner)
 }
 
 /// Category key of a BOM row's Reference/References cell. A grouped row belongs to a prefix

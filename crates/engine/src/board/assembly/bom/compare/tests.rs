@@ -96,6 +96,13 @@ fn legacy_grouped_overlapping_owners_preserve_attachment_role() {
     assert_eq!(before_escaped.parts[1].reference, "J1,A");
     assert!(compare(before_escaped, side_of(read(new_escaped).unwrap()).unwrap()).unwrap().changes.is_empty());
 
+    let old_backslash = "References,Value,Datasheet,Description,BOM Only,Quantity\n\\J1,Conn,,,,1\n\\\\J1,M3 screw,,,Yes,1\n";
+    let new_backslash = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\\J1,Conn,,,,1\n\\\\J1,M3 screw,Yes,,,1\n";
+    let before_backslash = side_of(read(old_backslash).unwrap()).unwrap();
+    assert!(!before_backslash.parts[0].bom_only && before_backslash.parts[1].bom_only);
+    assert_eq!(before_backslash.parts[1].reference, "\\J1");
+    assert!(compare(before_backslash, side_of(read(new_backslash).unwrap()).unwrap()).unwrap().changes.is_empty());
+
     // Unrelated custom `BOM Only = Yes` rows stay ordinary metadata.
     let custom = concat!(
         "References,Value,Datasheet,Description,BOM Only,Quantity\n",
@@ -121,6 +128,87 @@ fn legacy_grouped_overlapping_owners_preserve_attachment_role() {
         assert_eq!(change["kind"], "changed");
         assert_eq!(change["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
     }
+}
+
+/// Ordinary grouped custom `BOM Only = Yes` rows whose designators start with a literal
+/// backslash (such as `\J1` beside `J1`, or grouped `"\J1,\J2"` with quantity 2) stay in the
+/// ordinary matching pool on both unchanged and field-removal comparisons.
+#[test]
+fn legacy_literal_backslash_custom_rows_stay_ordinary() {
+    let side = |text| side_of(read(text).unwrap()).unwrap();
+    let lone_backslash = "References,Value,Datasheet,Description,BOM Only,Quantity\nJ1,Conn,,,,1\n\\J1,Bracket,,,Yes,1\n";
+    let lone_plain = "References,Value,Datasheet,Description,Quantity\nJ1,Conn,,,1\n\\J1,Bracket,,,1\n";
+    let lone_before = side(lone_backslash);
+    assert_eq!(lone_before.parts.len(), 2);
+    assert!(lone_before.parts.iter().all(|part| !part.bom_only));
+    assert_eq!(lone_before.parts[1].reference, "\\J1");
+    assert!(compare(lone_before, side(lone_backslash)).unwrap().changes.is_empty());
+    let lone_removed = compare(side(lone_backslash), side(lone_plain)).unwrap().reply().1;
+    let lone_list = lone_removed.as_array().unwrap();
+    assert_eq!(lone_list.len(), 1);
+    assert_eq!(lone_list[0]["kind"], "changed");
+    assert_eq!(lone_list[0]["before"]["references"], json!(["\\J1"]));
+    assert_eq!(lone_list[0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+
+    let grouped_backslash = "References,Value,Datasheet,Description,BOM Only,Quantity\nJ1,Conn,,,,1\n\"\\J1,\\J2\",Bracket,,,Yes,2\n";
+    let grouped_plain = "References,Value,Datasheet,Description,Quantity\nJ1,Conn,,,1\n\"\\J1,\\J2\",Bracket,,,2\n";
+    let grouped_before = side(grouped_backslash);
+    assert_eq!(grouped_before.parts.len(), 3);
+    assert!(grouped_before.parts.iter().all(|part| !part.bom_only));
+    assert_eq!(grouped_before.parts[1].reference, "\\J1");
+    assert_eq!(grouped_before.parts[2].reference, "\\J2");
+    assert!(compare(grouped_before, side(grouped_backslash)).unwrap().changes.is_empty());
+    let grouped_removed = compare(side(grouped_backslash), side(grouped_plain)).unwrap().reply().1;
+    let grouped_list = grouped_removed.as_array().unwrap();
+    assert_eq!(grouped_list.len(), 1);
+    assert_eq!(grouped_list[0]["kind"], "changed");
+    assert_eq!(grouped_list[0]["before"]["references"], json!(["\\J1", "\\J2"]));
+    assert_eq!(grouped_list[0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+
+    // End-to-end project exports for both cases stay unchanged before field removal and report
+    // only a custom-field change after removing the `BOM Only` custom field.
+    const CUSTOM: &str = "6f9a2a3c-0c6b-4a55-9d2e-2b1d7f0c1a11";
+    let field = json!({"name":"BOM Only","value":"Yes"});
+    let Schematic { mut s, parts: [r1, r2, r3] } = schematic();
+    apply(
+        &mut s,
+        crate::part_instances::SET_FIELDS,
+        json!({"edits":[
+            {"component":r1,"reference":"\\J1","value":"Bracket","fields":{CUSTOM:field}},
+            {"component":r2,"reference":"\\J2","value":"Washer"},
+            {"component":r3,"reference":"J1","value":"Conn"}
+        ]}),
+    );
+    let lone_export = saved(&mut s, "csv", true);
+    assert_eq!(changes(&mut s, json!({"before_bom":lone_export}))["same"], json!(true));
+    apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":r1,"fields":{CUSTOM:null}}]}));
+    let lone_diff = changes(&mut s, json!({"before_bom":lone_export}));
+    assert_eq!(lone_diff["counts"]["changed"], json!(1), "{lone_diff}");
+    assert_eq!(lone_diff["changes"].as_array().unwrap().len(), 1, "{lone_diff}");
+    assert_eq!(lone_diff["changes"][0]["before"]["references"], json!(["\\J1"]));
+    assert_eq!(lone_diff["changes"][0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+
+    apply(
+        &mut s,
+        crate::part_instances::SET_FIELDS,
+        json!({"edits":[
+            {"component":r1,"value":"Bracket","fields":{CUSTOM:field}},
+            {"component":r2,"value":"Bracket","fields":{CUSTOM:field}}
+        ]}),
+    );
+    let grouped_export = saved(&mut s, "csv", true);
+    assert!(grouped_export.contains("\"\\J1,\\J2\""), "{grouped_export}");
+    assert_eq!(changes(&mut s, json!({"before_bom":grouped_export}))["same"], json!(true));
+    apply(
+        &mut s,
+        crate::part_instances::SET_FIELDS,
+        json!({"edits":[{"component":r1,"fields":{CUSTOM:null}},{"component":r2,"fields":{CUSTOM:null}}]}),
+    );
+    let grouped_diff = changes(&mut s, json!({"before_bom":grouped_export}));
+    assert_eq!(grouped_diff["counts"]["changed"], json!(1), "{grouped_diff}");
+    assert_eq!(grouped_diff["changes"].as_array().unwrap().len(), 1, "{grouped_diff}");
+    assert_eq!(grouped_diff["changes"][0]["before"]["references"], json!(["\\J1", "\\J2"]));
+    assert_eq!(grouped_diff["changes"][0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
 }
 
 /// Two per-part CSV texts compared without a project.
