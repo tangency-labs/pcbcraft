@@ -62,10 +62,14 @@ impl CircularPath {
 
     fn at(self, angle: f64) -> Pt {
         let (lo, hi) = self.bounds();
-        if angle == lo && let Some(p) = self.lo_point {
+        if angle == lo
+            && let Some(p) = self.lo_point
+        {
             return p;
         }
-        if angle == hi && let Some(p) = self.hi_point {
+        if angle == hi
+            && let Some(p) = self.hi_point
+        {
             return p;
         }
         let (cos, sin) = cos_sin_rad(angle);
