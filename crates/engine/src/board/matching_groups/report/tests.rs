@@ -1543,6 +1543,55 @@ fn design_check_reports_a_member_outside_tolerance() {
     assert_eq!(matching_findings(&editor), found, "the editor's check gives the same findings");
 }
 
+/// Two groups may share a name, so each finding also names its group's UUID, which
+/// `matching_groups.update` takes: two identical groups give one finding each, told apart only
+/// by that UUID.
+#[test]
+fn matching_group_findings_name_the_group_uuid() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 4_500_000);
+    let tolerance = json!({"kind":"relative_to_reference","length_nm":1_000_000});
+    let groups = [
+        create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), tolerance.clone()),
+        create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), tolerance),
+    ];
+
+    let found = matching_findings(&session.check_design(&json!({})).unwrap());
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert_eq!(found[0]["items"], found[1]["items"], "the findings name the same copper");
+    let messages: Vec<&str> = found.iter().map(|finding| finding["message"].as_str().unwrap()).collect();
+    for group in groups {
+        let prefix = format!("Matching group \"RGMII RX\" (id {group}): ");
+        assert_eq!(messages.iter().filter(|message| message.starts_with(&prefix)).count(), 1, "{prefix:?} in {messages:?}");
+    }
+}
+
+/// The pad centres the design check resolves together for its findings are the ones each
+/// placement gives when resolved alone, on a board with an accepted baseline; a pad or a
+/// placement that is gone is left out.
+#[test]
+fn matching_finding_pad_centres_match_single_lookups() {
+    use crate::board::matching_groups::findings::pad_centers;
+    let (session, _) = two_nets();
+    let board = view(&session);
+    assert!(session.project().unwrap().board.baseline.is_some(), "the fixture accepts a baseline");
+    let footprints: Vec<_> = board.footprints().collect();
+    let mut names: std::collections::BTreeSet<String> =
+        footprints.iter().flat_map(|footprint| footprint.pads.iter().map(|pad| format!("{}:{}", footprint.id, pad.number))).collect();
+    let pads = names.len();
+    names.insert("footprint-999999:1".into());
+    names.insert(format!("{}:missing", footprints[0].id));
+
+    let centers = pad_centers(board, &names);
+    assert_eq!(centers.len(), pads, "{centers:?}");
+    for (name, center) in &centers {
+        let (footprint, pad) = name.split_once(':').unwrap();
+        let alone = board.footprint(footprint).unwrap().pads.into_iter().find(|candidate| candidate.number == pad).unwrap();
+        assert_eq!(*center, alone.center, "{name}");
+    }
+}
+
 /// A group whose members are within tolerance gives no finding. The board copper is prepared
 /// once for the groups, and not at all without them.
 #[test]
@@ -1659,6 +1708,7 @@ fn findings_follow_the_report_verdicts() {
     let none = findings([None, None, None]);
     assert_eq!(kinds(&none), [Unchecked; 4]);
     assert!(none[0].message.contains("no member is measured"), "{}", none[0].message);
+    assert!(none[0].message.starts_with("Matching group \"lane\" (id 00000000-0000-0000-0000-000000000009) is not checked"), "{}", none[0].message);
     assert!(none[1].message.contains("not connected: the pads are not joined"), "{}", none[1].message);
 
     assert_eq!(kinds(&findings([Some(1_000), Some(1_050), None])), [Unchecked]);

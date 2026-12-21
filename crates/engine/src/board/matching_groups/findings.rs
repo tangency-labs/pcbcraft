@@ -87,7 +87,13 @@ impl GroupCheck {
         let project = view.project();
         let groups: Vec<&MatchingGroup> = project.board.matching_groups.iter().collect();
         let rows = groups.iter().map(|group| report::evaluate(group, &self.lengths, &project.net_registry)).collect();
-        Evaluation { view, groups, rows, lengths: self.lengths }
+        let named: BTreeSet<String> = groups
+            .iter()
+            .flat_map(|group| group.members.iter().chain(group.reference.as_ref()))
+            .flat_map(|member| member_pads(member, self.lengths.get(member)))
+            .collect();
+        let pads = pad_centers(view, &named);
+        Evaluation { groups, rows, lengths: self.lengths, pads }
     }
 }
 
@@ -96,10 +102,12 @@ impl GroupCheck {
 /// list of findings keeps memory to the measured lengths: a caller can stream the findings
 /// into a bounded collector, or replay them, without retaining every finding's route objects.
 pub(crate) struct Evaluation<'a> {
-    view: BoardView<'a>,
     groups: Vec<&'a MatchingGroup>,
     rows: Vec<Value>,
     lengths: BTreeMap<Member, MemberLength>,
+    /// The centre of every pad a finding can point at, by its `footprint-N:pad` name, resolved
+    /// once so emitting or replaying the findings resolves no placement.
+    pads: BTreeMap<String, Point>,
 }
 
 impl BoardView<'_> {
@@ -136,18 +144,35 @@ impl Evaluation<'_> {
     /// ([`Kind::MatchingGroupPairSkew`]), and a member that could not be measured or a group
     /// without a settled target ([`Kind::MatchingGroupUnchecked`]). See [`group_findings`].
     pub(crate) fn for_each_finding(&self, sink: &mut dyn FnMut(Violation)) {
-        let view = self.view;
-        let locate = |name: &str| pad_center(view, name);
+        let locate = |name: &str| self.pads.get(name).copied();
         for (group, row) in self.groups.iter().zip(&self.rows) {
             group_findings(group, row, &self.lengths, &locate, sink);
         }
     }
 }
 
-/// The centre of the pad `footprint-N:pad`, or `None` when the placement or pad is gone.
-fn pad_center(view: BoardView<'_>, name: &str) -> Option<Point> {
-    let (footprint, pad) = name.split_once(':')?;
-    view.footprint(footprint)?.pads.into_iter().find(|candidate| candidate.number == pad).map(|candidate| candidate.center)
+/// The centre of each pad of `names`, given as `footprint-N:pad`. The named placements are
+/// resolved together in one traversal that shares the accepted terminal index, rather than one
+/// resolution per name. A name whose placement or pad is gone is left out; where a placement has
+/// two pads of one number, the first one gives the centre.
+pub(super) fn pad_centers(view: BoardView<'_>, names: &BTreeSet<String>) -> BTreeMap<String, Point> {
+    let footprints: BTreeSet<String> = names.iter().filter_map(|name| name.split_once(':')).map(|(footprint, _)| footprint.to_owned()).collect();
+    let mut centers = BTreeMap::new();
+    for footprint in view.footprints_for_ids(&footprints) {
+        for pad in footprint.pads {
+            let name = format!("{}:{}", footprint.id, pad.number);
+            if names.contains(&name) {
+                centers.entry(name).or_insert(pad.center);
+            }
+        }
+    }
+    centers
+}
+
+/// How a finding names a group: its name, which need not be unique, and its UUID, which
+/// `matching_groups.update` takes.
+fn group_label(group: &MatchingGroup) -> String {
+    format!("Matching group \"{}\" (id {})", group.name, group.id)
 }
 
 /// A length in millimetres with three decimals, as other design check messages give it.
@@ -225,7 +250,7 @@ pub(super) fn group_findings(
     locate: &dyn Fn(&str) -> Option<Point>,
     found: &mut dyn FnMut(Violation),
 ) {
-    let name = &group.name;
+    let name = group_label(group);
     let tolerance = group.tolerance.length_nm();
     let target = row["target"]["length_nm"].as_i64();
     let reference = group.reference.as_ref().map(|member| (member, lengths.get(member)));
@@ -247,7 +272,7 @@ pub(super) fn group_findings(
         None
     };
     if let Some(reason) = unsettled {
-        found(finding(Kind::MatchingGroupUnchecked, format!("Matching group \"{name}\" is not checked: {reason}"), group_place(), None));
+        found(finding(Kind::MatchingGroupUnchecked, format!("{name} is not checked: {reason}"), group_place(), None));
     }
     let basis = match group.tolerance {
         Tolerance::Absolute { .. } => "the longest member",
@@ -262,7 +287,7 @@ pub(super) fn group_findings(
             let reasons: Vec<&str> =
                 entry["reasons"].as_array().map(|reasons| reasons.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             let why = if reasons.is_empty() { status.replace('_', " ") } else { format!("{}: {}", status.replace('_', " "), reasons.join("; ")) };
-            let message = format!("Matching group \"{name}\": {label} is not checked ({why})");
+            let message = format!("{name}: {label} is not checked ({why})");
             found(finding(Kind::MatchingGroupUnchecked, message, member_place(member, length, locate), None));
             continue;
         }
@@ -272,7 +297,7 @@ pub(super) fn group_findings(
             (failures.contains(&"length"), entry["length_nm"].as_i64(), entry["deviation_nm"].as_i64(), target)
         {
             let message = format!(
-                "Matching group \"{name}\": {label} is {}, {} from the target {} ({basis}), outside the {} tolerance",
+                "{name}: {label} is {}, {} from the target {} ({basis}), outside the {} tolerance",
                 mm(own),
                 signed_mm(deviation),
                 mm(target),
@@ -284,11 +309,7 @@ pub(super) fn group_findings(
         if let (true, Some(skew), Some(limit)) =
             (failures.contains(&"pair_skew"), entry["pair_skew"]["skew_nm"].as_i64(), entry["pair_skew"]["limit_nm"].as_i64())
         {
-            let message = format!(
-                "Matching group \"{name}\": {label} has {} skew (positive minus negative side), over the {} limit",
-                signed_mm(skew),
-                mm(limit)
-            );
+            let message = format!("{name}: {label} has {} skew (positive minus negative side), over the {} limit", signed_mm(skew), mm(limit));
             let measure = Measure::new(skew.saturating_abs() as f64, limit);
             found(finding(Kind::MatchingGroupPairSkew, message, member_place(member, length, locate), Some(measure)));
         }

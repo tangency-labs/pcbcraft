@@ -40,8 +40,9 @@ value as the board. Use the source, not value equality, to distinguish those two
 - `tie` or `project`: the capacitor's own `max_distance_nm` or the project's
   decoupling default, respectively.
 - `matching_groups`: the [matching group](../formats/matching-groups.md#design-check-findings)
-  named in the message. `tolerance` is its length tolerance and `max_pair_skew_nm`
-  its pair skew limit; `measure.value` is the member's absolute deviation or skew.
+  named, with its UUID, in the message. `tolerance` is its length tolerance and
+  `max_pair_skew_nm` its pair skew limit; `measure.value` is the member's absolute
+  deviation or skew.
 - `implicit`: a built-in predicate rather than an authored dimension. The table
   below and the schema give the symbolic IDs.
 

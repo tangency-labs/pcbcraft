@@ -374,7 +374,9 @@ and path members have `pair_skew: null`.
 
 **Analyze → Checks → DRC** and `pcb.check_design` report each group from the same evaluation
 as `pcb.matching_group_report`, so a member the report fails is a finding and a
-member the report cannot judge is never passed:
+member the report cannot judge is never passed. Each message names its group
+as `Matching group "<name>" (id <group uuid>)`: names need not be unique, and the
+UUID is the `group` that `matching_groups.update` takes.
 
 - `matching_group_length`: a member outside its group's tolerance. The message
   names the group, the member, its length, the target and what the target is
