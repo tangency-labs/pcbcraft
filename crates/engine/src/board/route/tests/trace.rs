@@ -277,10 +277,8 @@ fn trace_rejects_prior_displacements() {
     let samples = s_trace(p(6_000_000, 10_000_000), 4_000_000, 20);
     let (request, trace) = traced(&s, &samples);
     let q = query(&s);
-    let moved_track = crate::board::track::replacements::Replacement {
-        track: track_id,
-        points: vec![p(20_000_000, 11_000_000), p(25_000_000, 11_000_000)],
-    };
+    let moved_track =
+        crate::board::track::replacements::Replacement { track: track_id, points: vec![p(20_000_000, 11_000_000), p(25_000_000, 11_000_000)] };
     let moved_via = crate::board::route::ViaMove { via: via_id, at: p(30_000_000, 13_000_000) };
     let with_track = Request { replacements: vec![moved_track.clone()], ..request.clone() };
     let with_via = Request { via_moves: vec![moved_via], ..request.clone() };
