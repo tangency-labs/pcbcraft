@@ -198,13 +198,13 @@ pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[Referen
     Ok(())
 }
 
-/// Require an ordinary relative locator before passing any asset record to a future resolver.
 /// ` "id"` for an `id` that is a valid identifier, to quote in a refusal, and nothing for any
 /// other text, which could be a local path or file name.
 fn shown_id(id: &str) -> String {
     if valid_id(id) { format!(" {id:?}") } else { String::new() }
 }
 
+/// Require an ordinary relative locator before passing any asset record to a future resolver.
 pub fn is_portable_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
