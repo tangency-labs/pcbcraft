@@ -2,7 +2,7 @@
 //! radius, or the largest clear radius found; a corner without room for any stays sharp. So a
 //! corner radius never refuses a route that is accepted with sharp corners.
 
-use super::{CLEARANCE_SLACK_NM, Corner, Planned, Radius, Remainders, check_radius, dot, norm, plan_arc, rounded, shorten, vector};
+use super::{Corner, Planned, Radius, Remainders, check_radius, comes_nearer, dot, norm, off_line, plan_arc, rounded, shorten, vector};
 use crate::{
     CommandError, Project,
     board::{
@@ -349,7 +349,8 @@ impl<'a> Surroundings<'a> {
 
     /// Whether an arc keeps what its sharp corner had: every joint and contact, and the distance
     /// to other copper, to the board edge and from areas that forbid tracks, each unless the
-    /// corner already fell short of it.
+    /// corner already fell short of it. The distances are measured on the arc and shortened legs
+    /// as they will be stored, with integer ends, so an accepted arc passes the design check.
     fn accepts(&self, plan: &Planned, segments: &[Track]) -> Result<bool, CommandError> {
         let corner = &plan.corner;
         let (incoming, outgoing) = (&segments[corner.incoming.0], &segments[corner.outgoing.0]);
@@ -390,23 +391,35 @@ impl<'a> Surroundings<'a> {
                 }
             }
         }
-        let probe = self.query.probe_membership_excluding(&arc, &layers, &nets, |index| self.own.contains(&objects[index].name))?;
-        let edge = probe.probe_rules.as_ref().map_or(self.rules, |applied| applied.hard_values(self.rules)).edge_clearance_nm;
-        let nearer = probe.decisions.iter().any(|decision| {
-            let before = legs.iter().map(|leg| leg.gap(&objects[decision.second].contour)).fold(f64::INFINITY, f64::min);
-            (decision.clearance_violation || decision.conflicting_nets) && before > decision.gap_nm + CLEARANCE_SLACK_NM
-        });
-        if nearer {
-            return Ok(false);
+        // The arc, and each remaining leg whose new integer end left the segment's line, as
+        // they will be stored.
+        let mut pieces = vec![arc.clone()];
+        for (track, from, to, tangent) in
+            [(incoming, incoming.start, plan.arc.start, plan.arc.start), (outgoing, plan.arc.end, outgoing.end, plan.arc.end)]
+        {
+            if from != to && off_line(track, tangent) {
+                pieces.push(Contour::segment(from, to, track.width_nm)?);
+            }
         }
-        if !self.outline.allows_copper(&arc, edge) {
-            let worse = self.outline.edges.iter().map(std::slice::from_ref).any(|line| {
-                let (gap, crosses) = edge_gap(line, &arc);
-                let [(a, over_a), (b, over_b)] = [0, 1].map(|leg| edge_gap(line, &legs[leg]));
-                (crosses && !over_a && !over_b) || gap < edge as f64 && a.min(b) > gap + CLEARANCE_SLACK_NM
+        for piece in &pieces {
+            let probe = self.query.probe_membership_excluding(piece, &layers, &nets, |index| self.own.contains(&objects[index].name))?;
+            let edge = probe.probe_rules.as_ref().map_or(self.rules, |applied| applied.hard_values(self.rules)).edge_clearance_nm;
+            let nearer = probe.decisions.iter().any(|decision| {
+                let before = legs.iter().map(|leg| leg.gap(&objects[decision.second].contour)).fold(f64::INFINITY, f64::min);
+                (decision.clearance_violation || decision.conflicting_nets) && comes_nearer(before, decision.gap_nm, decision.clearance_nm as f64)
             });
-            if worse {
+            if nearer {
                 return Ok(false);
+            }
+            if !self.outline.allows_copper(piece, edge) {
+                let worse = self.outline.edges.iter().map(std::slice::from_ref).any(|line| {
+                    let (gap, crosses) = edge_gap(line, piece);
+                    let [(a, over_a), (b, over_b)] = [0, 1].map(|leg| edge_gap(line, &legs[leg]));
+                    (crosses && !over_a && !over_b) || gap < edge as f64 && comes_nearer(a.min(b), gap, edge as f64)
+                });
+                if worse {
+                    return Ok(false);
+                }
             }
         }
         // An area the sharp corner enters refuses the route by itself.

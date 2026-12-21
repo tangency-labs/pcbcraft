@@ -63,7 +63,10 @@ accepted assignments without placing them. Reopen Update PCB and choose
 **Place footprints** to resume unplaced work, including after save/reopen. If
 unchecked changes are still pending, this action places only accepted footprints
 and does not apply any remaining changes. Existing placements remain fixed.
-The initial arrangement is not a clearance or manufacturing check.
+The initial arrangement is not a clearance or manufacturing check. A group too
+large to lay out from the board origin without crossing the board coordinate
+range starts centred on the origin instead; the click still places it only where
+it fits.
 
 External edits or a replaced preview still require **Review again**. Re-review
 stays within the same opening and original document; reopening or replacing the
@@ -74,7 +77,9 @@ disposable placement without changing authored geometry.
 `pcb.place_assigned_footprints` exposes the same atomic placement to live/headless
 MCP. Pass explicit `components` (unique canonical IDs in placement order), `board`,
 `x_nm`, `y_nm`, optional quarter-turn `rotation` and `expected_revision`. The engine
-resolves pinned geometry, spaces conservative cells by 2 mm and validates every
+resolves pinned geometry, sizes each grid column and row by its own largest footprint
+(its pad copper, and the full stroke width of its graphics and user layer artwork)
+with a 2 mm gap and validates every
 assignment and final origin before committing. Already placed, excluded, pending,
 unknown or duplicate components refuse the whole group. The engine's disposable
 `Session::preview_footprint_placement` uses that same candidate builder without
