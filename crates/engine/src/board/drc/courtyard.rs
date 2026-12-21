@@ -468,7 +468,8 @@ impl Polygon {
     /// the check never hides one it cannot measure.
     fn overlaps_deeper_than(&self, other: &Self, depth_nm: f64) -> bool {
         let (Some(a), Some(b)) = (self.scaled(), other.scaled()) else { return true };
-        // One scaled unit more than the depth covers rounding the shrunk corners.
+        // One scaled unit more than the depth covers rounding the shrunk corners, so an overlap
+        // of exactly `depth_nm` passes; one deeper by less than 1/1024 nm can pass too.
         let depth = depth_nm * SHRINK_SCALE as f64 + 1.;
         let inside = |thin: &Self, around: &Self| thin.points.iter().all(|&v| around.locate(v) == Location::Inside);
         match (a.shrunk(depth), b.shrunk(depth)) {

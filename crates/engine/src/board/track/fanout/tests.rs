@@ -1001,7 +1001,9 @@ fn fanout_hole_to_copper_spacing_is_strict_below_the_rounding_slack() {
     span_via_on(&mut s, "3V3", beside, [2, 3], 300_000, 150_000);
     let (target, rules) = (view(&s).target.board, view(&s).effective_rules().values);
     run(&mut s, crate::board::rules::SET_RULES, json!({"board":target,"rules":rules,"hole_spacing":{"hole_to_copper_nm":475_001}}));
-    assert_ne!(fan(&mut s)["at"], plain["at"], "a 1 nm shortfall still blocks the spot");
+    let moved = fan(&mut s);
+    assert!(moved.is_object(), "fan-out still places a via: {moved}");
+    assert_ne!(moved["at"], plain["at"], "a 1 nm shortfall still blocks the spot");
 }
 
 /// Signal escape plans on a board with a blind via, where it used to be refused as a whole.
