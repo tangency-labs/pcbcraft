@@ -1300,24 +1300,35 @@ fn findings_follow_the_report_verdicts() {
     assert!(findings([Some(1_000), Some(1_050), Some(1_100)]).is_empty());
 }
 
-/// Route a net along the same three legs as [`route`], up by `rise`, across and down, but as
-/// at least `pieces` collinear tracks of about equal length, added in as many commands as the
-/// path point limit needs. Returns the routed length.
+/// Route a net along the same three legs as [`route`], up by `rise`, across and down, as at
+/// least `pieces` collinear tracks of about equal length plus a 2 mm lead track at each pad,
+/// added in as many commands as the path point limit needs. The leads start at the pad
+/// centres as [`route`]'s tracks do and end well outside the 0.6 mm pad lands, so no piece
+/// end lies inside a land; each piece starts where the previous one ended and none doubles
+/// back. Returns the routed length.
 fn route_in_pieces(session: &mut Session, net: &PadNet, rise: i64, pieces: i64) -> i64 {
+    const LEAD: i64 = 2_000_000;
+    assert!(rise > 2 * LEAD, "the leads fit inside the rise");
     let layer = copper_layers(session)[0];
     let [a, b] = net.ends;
     let top = a.y_nm.min(b.y_nm) - rise;
-    let corners = [a, Point { x_nm: a.x_nm, y_nm: top }, Point { x_nm: b.x_nm, y_nm: top }, b];
+    let corners = [
+        Point { x_nm: a.x_nm, y_nm: a.y_nm - LEAD },
+        Point { x_nm: a.x_nm, y_nm: top },
+        Point { x_nm: b.x_nm, y_nm: top },
+        Point { x_nm: b.x_nm, y_nm: b.y_nm - LEAD },
+    ];
     let leg = |from: Point, to: Point| (to.x_nm - from.x_nm).abs() + (to.y_nm - from.y_nm).abs();
-    let total: i64 = corners.windows(2).map(|pair| leg(pair[0], pair[1])).sum();
-    let mut points = vec![a];
+    let middle: i64 = corners.windows(2).map(|pair| leg(pair[0], pair[1])).sum();
+    let mut points = vec![a, corners[0]];
     for pair in corners.windows(2) {
         let (from, to) = (pair[0], pair[1]);
-        let count = ((pieces * leg(from, to) + total - 1) / total).max(1);
+        let count = ((pieces * leg(from, to) + middle - 1) / middle).max(1);
         for step in 1..=count {
             points.push(Point { x_nm: from.x_nm + (to.x_nm - from.x_nm) * step / count, y_nm: from.y_nm + (to.y_nm - from.y_nm) * step / count });
         }
     }
+    points.push(b);
     let mut start = 0;
     while start + 1 < points.len() {
         let end = (start + crate::board::track::MAX_PATH_POINTS - 1).min(points.len() - 1);
@@ -1326,7 +1337,7 @@ fn route_in_pieces(session: &mut Session, net: &PadNet, rise: i64, pieces: i64) 
             .unwrap();
         start = end;
     }
-    total
+    middle + 2 * LEAD
 }
 
 /// A design check page can end on a matching group finding whatever the length of its route:
@@ -1338,9 +1349,9 @@ fn route_in_pieces(session: &mut Session, net: &PadNet, rise: i64, pieces: i64) 
 fn design_check_pages_after_matching_findings_of_long_and_short_routes() {
     let (mut session, nets) = pad_nets(4);
     route(&mut session, &nets[0], 3_000_000);
-    // About 120 mm in 400 pieces keeps each track longer than its width.
-    route_in_pieces(&mut session, &nets[1], 57_000_000, 400);
-    route_in_pieces(&mut session, &nets[2], 10_000_000, 10);
+    // About 200 mm in 400 pieces keeps each track 0.5 mm long, more than twice its width.
+    route_in_pieces(&mut session, &nets[1], 100_000_000, 400);
+    route_in_pieces(&mut session, &nets[2], 10_000_000, 8);
     let members: Vec<Uuid> = nets.iter().map(|net| net.net).collect();
     create(&mut session, &members, Some(nets[0].net), json!({"kind":"relative_to_reference","length_nm":1_000_000}));
 
