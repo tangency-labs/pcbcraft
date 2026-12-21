@@ -20,6 +20,7 @@ use crate::{
     schematic::{ElectricalType, Point, Shape, SwapGroups, SymbolDefinition, TextAlign},
 };
 pub use ball_grid::{JEDEC_SKIP_LETTERS, generate_identifiers, natural_cmp, natural_sort, row_label};
+pub(crate) use operations::legacy_pin;
 pub use operations::{next_number, number_in_use};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -66,6 +67,7 @@ const CASTELLATED_ITEM_FORMAT: &str = "pcbcraft-library-item/19";
 /// A version-12 symbol draft with explicit pin or gate swap groups.
 const SWAP_GROUP_FORMAT: &str = "pcbcraft-library-item/20";
 const HISTORY: usize = 64;
+const DEFAULT_LICENSE: &str = "MIT OR Apache-2.0";
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
 /// document's `format` names what was chosen instead: a library manifest, a published definition
@@ -331,6 +333,9 @@ pub struct Item {
     /// Exact fork origin for project preview and apply, independent of editable source text.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub(crate) forked_footprint: Option<library::parts::Reference>,
+    /// The exact symbol a fork was made from, which a Project-only symbol copy may replace.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub(crate) forked_symbol: Option<library::parts::Reference>,
     /// A footprint flag the library check uses to report pads drawn without a courtyard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "footprint::present_true")]
     pub courtyard_required: bool,
@@ -677,7 +682,7 @@ impl Item {
             id,
             revision: 1,
             name: if kind == Kind::Symbol { "Custom symbol" } else { "Custom footprint" }.into(),
-            license: "MIT OR Apache-2.0".into(),
+            license: DEFAULT_LICENSE.into(),
             source: "Original user-authored definition".into(),
             reference_prefix: "U".into(),
             default_value: "Custom part".into(),
@@ -694,6 +699,7 @@ impl Item {
             assembly_label: None,
             original_source: None,
             forked_footprint: None,
+            forked_symbol: None,
             courtyard_required: false,
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
@@ -815,25 +821,29 @@ impl Item {
         Self::read_symbol(definition, false)
     }
 
-    /// Share reconstruction with explicit forks, limiting legacy lead integration to the copy path.
-    fn read_symbol(definition: &SymbolDefinition, fork: bool) -> Result<Self, String> {
-        let mut item = Self::new(Kind::Symbol)?;
-        item.objects.clear();
-        item.name = copy_name(&definition.name);
-        item.source = format!("Fork of {}/{} at revision {}", definition.library, definition.id, definition.revision());
+    /// Attribute the pinned source, independently of editable draft metadata.
+    pub(crate) fn symbol_license(definition: &SymbolDefinition) -> String {
+        if let Some(provenance) = &definition.provenance {
+            return provenance.license.clone();
+        }
         let original = if definition.library == "starter" { library::compatibility::starter() } else { library::basic_components() }
-            .symbol(&definition.id)
+            .symbol_revision(&definition.id, definition.revision())
             .cloned();
         let known_original = original.as_ref().is_some_and(|original| {
             serde_json::to_value(library::saved_copy(definition))
                 .ok()
                 .is_some_and(|value| serde_json::to_value(library::saved_copy(original)).ok() == Some(value))
         });
-        item.license = definition
-            .provenance
-            .as_ref()
-            .map(|p| p.license.clone())
-            .unwrap_or_else(|| if known_original { item.license.clone() } else { "Not recorded".into() });
+        if known_original { DEFAULT_LICENSE.into() } else { "Not recorded".into() }
+    }
+
+    /// Share reconstruction with explicit forks, limiting legacy lead integration to the copy path.
+    fn read_symbol(definition: &SymbolDefinition, fork: bool) -> Result<Self, String> {
+        let mut item = Self::new(Kind::Symbol)?;
+        item.objects.clear();
+        item.name = copy_name(&definition.name);
+        item.source = format!("Fork of {}/{} at revision {}", definition.library, definition.id, definition.revision());
+        item.license = Self::symbol_license(definition);
         item.reference_prefix = definition.reference_prefix().into();
         item.default_value = definition.default_value().into();
         item.unit = definition.unit_id().into();
@@ -886,6 +896,9 @@ impl Item {
             library::SWAP_GROUP_FORMAT => item.format = SWAP_GROUP_FORMAT.into(),
             library::SYMBOL_FORMAT_V10 => item.format = SIMULATION_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V11 => item.format = SEMICONDUCTOR_SYMBOL_FORMAT.into(),
+            library::SYMBOL_FORMAT_V13 => {
+                item.format = if definition.swap_groups().is_empty() { SEMICONDUCTOR_SYMBOL_FORMAT } else { SWAP_GROUP_FORMAT }.into();
+            }
             library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
@@ -893,7 +906,13 @@ impl Item {
             library::SYMBOL_FORMAT_V5 => item.format = PIN_FUNCTION_FORMAT.into(),
             _ => {}
         }
-        if !fork {
+        if fork {
+            item.forked_symbol = (!definition.library.is_empty()).then(|| library::parts::Reference {
+                library: definition.library.clone(),
+                id: definition.id.clone(),
+                revision: definition.revision(),
+            });
+        } else {
             item.library = definition.library.clone();
             item.id = definition.id.clone();
             item.name = definition.name.clone();
@@ -1276,6 +1295,12 @@ impl Item {
             }
             origin.validate()?;
         }
+        if let Some(origin) = &self.forked_symbol {
+            if self.kind != Kind::Symbol {
+                return Err("Only a symbol draft can carry a symbol fork origin.".into());
+            }
+            origin.validate()?;
+        }
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
         let unique: std::collections::BTreeSet<_> = all_objects.iter().map(|(id, _)| *id).collect();
         let limit = self.max_objects();
@@ -1491,12 +1516,18 @@ impl Item {
     }
 
     /// Encode deterministic bytes with stable object IDs and recorded provenance.
+    ///
+    /// Project-local symbol fork origins stay on the in-memory draft for live/MCP preview and
+    /// apply and are omitted from standalone saved library-item files: reopening a file never
+    /// recreates a project apply target, and omitting the field keeps saved drafts readable by
+    /// older editors under their existing `pcbcraft-library-item/*` format tags.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
         if self.license == "Not recorded" {
             return Err("Record the source license before saving this library item.".into());
         }
-        let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let standalone = self.forked_symbol.is_some().then(|| Self { forked_symbol: None, ..self.clone() });
+        let mut bytes = serde_json::to_vec_pretty(standalone.as_ref().unwrap_or(self)).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         if bytes.len() > MAX_BYTES {
             return Err("Formatted library item exceeds the 1 MiB limit.".into());
@@ -1522,6 +1553,19 @@ impl Item {
         if self.kind == Kind::Symbol {
             value.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
         }
+        Ok(value)
+    }
+
+    /// Export a native symbol definition for pinning inside a project, retaining structural
+    /// validation without requiring a standalone publication license.
+    /// Standalone external exports still go through [`Self::export_native`].
+    pub(crate) fn export_project_symbol(&self) -> Result<Value, String> {
+        if self.kind != Kind::Symbol {
+            return Err("This document is a footprint.".into());
+        }
+        self.validate()?;
+        let mut value = self.native()?;
+        value.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
         Ok(value)
     }
 

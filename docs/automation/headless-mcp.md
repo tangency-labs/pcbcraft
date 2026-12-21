@@ -165,8 +165,8 @@ supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
 `jumper_nets`, `clearance`, `track_width`, `via_diameter`, `via_drill`, `plated_drill`,
 `plated_slot_width`, `non_plated_drill`, `non_plated_slot_width`, `annular_ring`, `hole_to_hole` and
-`hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
-are set), `unconnected`,
+`hole_to_copper` (for the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing);
+with no hole-to-hole rule, `hole_to_hole` still reports drills that overlap or touch), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `rule_area`, `zone_fabrication`, `silkscreen_clearance`, `solder_mask_bridge`, `mask_sliver` (only when the optional
 [minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set), `parallel_run`
@@ -586,11 +586,12 @@ whole board from then on, also when layers are added again later. Undo brings th
 the spans with the ones the fabricator offers; without a profile any two layers are accepted.
 
 Until they support these vias, the following are refused on a board that has one, with the via
-named: fabrication files, the fabrication drawing, Specctra export, DXF export of holes,
+named: IPC-2581 export, the fabrication drawing, Specctra export, DXF export of holes,
 copying the via or a block's layout, and guided, pair and group routing and length tuning. Fan-out
 and signal escape work on such a board: they add through vias, keep clearance to a blind or
 buried via's copper on its own layers, and measure hole-to-copper spacing to its hole only on the
-layers the hole passes. The 2D board view draws such a via
+layers the hole passes. Fabrication files write each pair of layers such vias join to its own
+[plated drill file](../manufacturing/drill-files.md#blind-and-buried-vias). The 2D board view draws such a via
 like any other. The 3D view shows its copper on the layers it reaches, and its hole with a
 copper-coloured wall from its first to its last layer. The exported board model drills the same hole
 in the substrate but has no separate plating body. A blind hole opens one face, a buried one is
@@ -995,7 +996,12 @@ Other commands that take `items` still require `symbols` and `wires`.
 `pcb.place_assigned_footprints` places a specified list of assigned, accepted
 `components` at `x_nm`/`y_nm`, with optional quarter-turn `rotation`, explicit
 `board` and the current `expected_revision`. Packages use pinned definitions and
-mappings; initial spacing follows their resolved geometry. Existing placements
+mappings; initial spacing follows their resolved geometry: the first footprint's
+origin sits on the anchor, the group fills a near-square grid in `components`
+order, and each column and row is as wide as its own largest footprint plus 2 mm,
+so one large part does not widen every cell. A footprint's size covers its pad
+copper and the full stroke width of its graphics and user layer artwork, not just their centrelines. A group that would run past the
+board coordinate range is refused with its size and the side it crossed. Existing placements
 stay fixed, and the entire group is one undo step. Duplicate/unknown, already
 placed, excluded or pending assignments refuse the whole command, as does a group
 whose new pads would join two nets through existing copper or each other (the
@@ -1093,3 +1099,73 @@ edge of the image is `region.max.x_nm`.
 Personal settings, such as a custom paper colour or layer colours, are not used.
 For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
 live editor window [`ui.screenshot`](ui-automation.md).
+
+## Ordered batches
+
+`engine.execute_batch` runs an ordered list of allowlisted commands on the open
+project inside one shared plugin-host transaction (headless sessions only in
+this release; live editor sessions do not list it and return `unavailable`).
+
+- **Input:** `{expected_revision?: integer, dry_run?: boolean, steps: [{command: string, args?: object}]}`
+  with 1 to 256 steps. More than 256 steps are refused before any step runs with
+  `cap_exceeded` (`details: {limit: 256, steps: N, committed: false}`).
+- **Revision and atomicity:** `expected_revision` is checked against the live
+  session at transaction begin; if omitted on a step whose command declares
+  `expected_revision`, the batch fills in the scratch session's current
+  revision. A stale revision at begin or adoption returns `stale_revision` with
+  `current_revision` and changes nothing. A refused step rolls back the entire
+  batch, reports `failed_step`, and marks later steps `{index, command, ok: false, not_run: true}`.
+  Successful edits adopt as one Undo and one Redo step; a reads-only batch
+  returns `committed: false` and adds no history.
+- **Preview:** `dry_run` defaults to `false`. With `true`, the same steps and
+  final revision checks run, but scratch edits and review tokens are discarded.
+  The reply adds `dry_run: true` and `changes` with `{created, changed, deleted}`
+  counts for `project` (name), `component` (logical part), `symbol` (placed
+  unit), `wire`, `junction` (including free ends), `no_connect_end`, `net`
+  (persistent registry record) and `pair` (differential pair). Counts compare
+  the final scratch state with the starting snapshot by stable ID, including
+  wire healing and net reconciliation during placement. A retained net that
+  becomes retired or a pair flagged for review counts as changed, not deleted.
+  `committed` is false; revision, Undo and Redo stay intact.
+- **Cancellation:** Send a JSON-RPC 2.0 `notifications/cancelled` notification
+  (`"jsonrpc": "2.0"`, no `id`) on CLI stdio with `params.requestId` matching
+  the call ID. Cancellation is cooperative: the current command can finish, but
+  cancellation observed before publication discards the batch. The `cancelled`
+  error's `details` includes `committed: false`, `steps` with the completed
+  results and `not_run` suffix, and `stopped_at` (first unrun zero-based index,
+  or the step count at the publication boundary). If another frame arrives while
+  all four input queue slots are full, the reader cancels outstanding batches
+  before waiting for space, since it cannot read further cancellation notices
+  while blocked. Send calls sequentially to avoid this overload cancellation.
+  Replies remain in request order.
+- **Annotation previews and warnings:** `annotate.apply` is excluded from batch
+  execution because steps carry fixed arguments and scratch review tokens do not
+  cross sessions. `annotate.preview` runs as a display-only preview inside a
+  batch (`display_only: true`, with its scratch-local `token` omitted); run
+  `annotate.preview` and `annotate.apply` through ordinary `execute` to review
+  and apply annotation changes. When a batch newly pins a 3D model in Embed mode
+  whose bytes cannot be embedded, the reply carries the same `model_not_embedded`
+  `warnings` second text part and `structuredContent.warnings` as `execute`.
+- **Bounded result:** `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`.
+  Each step's `result` (or `error`) is capped at 4 KiB (`4096` bytes) and the
+  compact JSON encoding of the MCP tool result at 256 KiB (`262144` bytes), including
+  escaped text, warnings and any structured copy, excluding the JSON-RPC wrapper.
+  Oversized step results become `{"truncated": true, "bytes": N}`. To fit the total,
+  later results are shortened first, without dropping step or commit status. If the
+  warnings still do not fit, both warning lists contain one `{"truncated": true,
+  "count": N}` entry giving the original warning count. If non-step fields, error
+  messages, error details or step lists still exceed 256 KiB (for example from a
+  custom backend), MCP bounds those fields within the same 256 KiB limit. If MCP
+  must also compact individual steps to fit, retained step objects keep integer
+  `index` and boolean `ok`/`not_run` fields (other types become truncation
+  markers), shorten `command` strings exceeding 128 JSON bytes (ending with
+  `...`), and replace non-string `command` values with truncation markers; if
+  the step list itself must be shortened, MCP retains a prefix and the
+  highlighted `failed_step` or `stopped_at` entry (when space allows) and
+  summarizes the omitted steps in a trailing `{"truncated": true,
+  "omitted_steps": M, "total_steps": N}` entry.
+- **Timing:** When `PCBCRAFT_MCP_TIMING` is set, the record adds
+  `batch_begin_ns`, `batch_steps_ns` and `batch_commit_ns` (and separate
+  `stdio_queue_wait_ns` for queued frames on the cancellable transport) under
+  `details`, plus per-step `{index, command, ns, ok}` entries under `steps`,
+  without altering any reply byte.

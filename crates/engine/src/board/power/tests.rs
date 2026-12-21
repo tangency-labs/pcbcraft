@@ -1412,6 +1412,18 @@ pub(crate) mod command {
             assert_eq!(report["method"]["via"]["barrel_formula"], "R = rho * h / (pi * t * (d + t))");
             let kinds: Vec<&str> = report["edges"].as_array().unwrap().iter().map(|edge| edge["kind"].as_str().unwrap()).collect();
             assert!(kinds.contains(&"via_barrel"));
+            assert_eq!(report["islands"], json!([]));
+
+            // From the isolated pad, both layers form one island. Each barrel
+            // belongs to it once, even though it has two layer contacts.
+            let reply = drop_query(&mut session, &target, &pads[1].1, &[(load, "0.5")]).unwrap();
+            let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
+            assert_eq!(islands.len(), 2);
+            let board = view(&session);
+            let mut objects: Vec<_> = board.tracks().iter().map(|track| track.id).collect();
+            objects.extend(board.vias().iter().map(|via| via.id));
+            objects.sort();
+            assert_eq!(islands[1]["objects"], json!(objects));
         }
 
         /// A minimum-size 50 um finished hole via is not rejected by an inward-plating
@@ -1481,6 +1493,34 @@ pub(crate) mod command {
             let report = &reply["voltage_drop"];
             assert_eq!(report["status"], "unsupported");
             assert!(report["reasons"][0].as_str().unwrap().contains("not reachable"));
+            let pin = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+            // The unrequested outer pin belongs to the same U-shaped island.
+            let (_, pads, _) = net_pads(&session);
+            let mut pins = [pin(&pads[0].1), pin(&pads[2].1)];
+            pins.sort();
+            let objects: std::collections::BTreeSet<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+            let routed = |source: bool| json!({"source":source,"pins":pins,"objects":objects,"fills":[]});
+            let isolated = |source: bool| json!({"source":source,"pins":[pin(&spare)],"objects":[],"fills":[]});
+            assert_eq!(report["islands"], json!([routed(true), isolated(false)]));
+
+            let reply = drop_query(&mut session, &target, &spare, &[(source, "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["islands"], json!([isolated(true), routed(false)]));
+        }
+
+        /// Include the source, the load and the island with no requested load.
+        #[test]
+        fn disconnected_unrequested_pad_is_also_reported() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let reply = drop_query(&mut session, &target, &pads[0].1, &[(pads[1].1.clone(), "0.5")]).unwrap();
+            let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
+            assert_eq!(islands.len(), 3);
+            for (index, (_, pad, _)) in pads.iter().enumerate() {
+                let pin = format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+                assert!(islands.iter().any(|island| island["pins"] == json!([pin]) && island["source"] == (index == 0)));
+            }
         }
 
         /// A second parallel route between the same pads refuses to split current.
@@ -1555,6 +1595,11 @@ pub(crate) mod command {
 
         /// A zone-fed net with its board outline, poured zone and pads resolved.
         pub(crate) fn zone_fed_net() -> (crate::Session, Value, Value, Value) {
+            zone_strips(&[(200_000, 17_000_000)])
+        }
+
+        /// Pour horizontal strips across the fixture's row of pads.
+        fn zone_strips(strips: &[(i64, i64)]) -> (crate::Session, Value, Value, Value) {
             let mut session = routed_fixture();
             let board = view(&session).target.board;
             let layer = copper_layers(&session)[0];
@@ -1572,17 +1617,44 @@ pub(crate) mod command {
                         "closed":true,"expected_revision":session.revision()}),
                 )
                 .unwrap();
-            session
-                .apply(
-                    crate::board::zones::ADD_ZONE,
-                    &json!({"board":board,"layer":layer,"points":[
-                        {"x_nm":200_000,"y_nm":1_000_000},{"x_nm":17_000_000,"y_nm":1_000_000},
-                        {"x_nm":17_000_000,"y_nm":3_000_000},{"x_nm":200_000,"y_nm":3_000_000}],
-                        "net":net_uuid,"expected_revision":session.revision()}),
-                )
-                .unwrap();
+            for &(left, right) in strips {
+                session
+                    .apply(
+                        crate::board::zones::ADD_ZONE,
+                        &json!({"board":board,"layer":layer,"points":[
+                            {"x_nm":left,"y_nm":1_000_000},{"x_nm":right,"y_nm":1_000_000},
+                            {"x_nm":right,"y_nm":3_000_000},{"x_nm":left,"y_nm":3_000_000}],
+                            "net":net_uuid,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
             session.apply(REFILL_ZONES, &json!({"board":board})).unwrap();
             (session, source, load, target)
+        }
+
+        /// The strips share only fill, not a pad or any routed object. The third pad is isolated.
+        #[test]
+        fn overlapping_fills_join_pins_before_reachability_and_island_reporting() {
+            let (mut session, left, isolated, target) = zone_strips(&[(200_000, 5_000_000), (4_000_000, 10_000_000)]);
+            let (_, pads, _) = net_pads(&session);
+            let middle = &pads[1].1;
+            let layer = copper_layers(&session)[0];
+            let mut zones: Vec<_> = view(&session).zones().iter().map(|zone| zone.id).collect();
+            zones.sort();
+            assert_eq!(zones.len(), 2);
+            let fills: Vec<_> = zones.iter().map(|id| (*id, layer, 0)).collect();
+            let pin = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+            let mut pins = [pin(&left), pin(middle)];
+            pins.sort();
+
+            let reply = drop_query(&mut session, &target, &isolated, &[(left.clone(), "0.5")]).unwrap();
+            let strips = |source: bool| json!({"source":source,"pins":pins,"objects":zones,"fills":fills});
+            let spare = |source: bool| json!({"source":source,"pins":[pin(&isolated)],"objects":[],"fills":[]});
+            assert_eq!(reply["voltage_drop"]["islands"], json!([spare(true), strips(false)]));
+            let reply = drop_query(&mut session, &target, &left, &[(isolated.clone(), "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["islands"], json!([strips(true), spare(false)]));
+            let reply = drop_query(&mut session, &target, &left, &[(middle.clone(), "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["status"], "calculated");
         }
 
         /// A zone-fed path is one equipotential node: the drop is exactly zero and

@@ -276,6 +276,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            13 => crate::library::SYMBOL_FORMAT_V13,
             crate::library::SWAP_GROUP_FORMAT_VERSION => crate::library::SWAP_GROUP_FORMAT,
             11 => crate::library::SYMBOL_FORMAT_V11,
             10 => crate::library::SYMBOL_FORMAT_V10,
@@ -324,6 +325,11 @@ impl SymbolDefinition {
     /// This qualifies only the symbol definition, not any particular placement or package mapping.
     pub fn gate_swap_pair(&self, from: &str, to: &str) -> Result<(&GateMember, &GateMember), String> {
         self.swap_groups.gate_pair(from, to)
+    }
+
+    /// Only this exact bundled symbol revision has a built-in capacitor terminal contract.
+    pub fn bundled_polarized_capacitor(&self) -> bool {
+        self.library == "basic-components" && self.id == "capacitor-polarized" && self.revision == 1
     }
 
     /// Return the definition revision pinned by a component.

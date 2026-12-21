@@ -259,6 +259,12 @@ impl CapturedRun {
         self.generate_for_variant(None)
     }
 
+    /// Generate files, origin metadata and provenance from this captured snapshot for `variant`
+    /// (`None` for Base). Uses only the captured project, recipe, board and zone fill, records the
+    /// validated fabrication origin (and separate test-netlist origin when present) in the
+    /// manifest, and reviews the assembled ZIP when assembly layers are enabled. Refuses missing
+    /// captured recipe or board state, non-millimeter units, assembly profile selections,
+    /// invalid origin coordinates, or any fabrication/review failure.
     pub(super) fn generate_for_variant(&self, variant: Option<&super::Variant>) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;
@@ -277,6 +283,7 @@ impl CapturedRun {
         let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), variant)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, true);
         manifest.variant = variant.map(|build| build.id);
+        manifest.set_fabrication_origin(fabrication.origin.record()?);
         let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, &manifest)?) } else { None };
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let record = RunRecord {
