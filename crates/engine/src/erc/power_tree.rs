@@ -39,6 +39,9 @@ pub struct PowerTree {
     pub loads: Vec<LoadEntry>,
     pub reference_nets: Vec<ReferenceNet>,
     pub unresolved: Vec<UnresolvedItem>,
+    /// Parts over their voltage rating, exactly as the electrical rules check reports them.
+    /// Holds at most 256 entries; [`Summary::voltage_warnings`] is the exact total.
+    pub voltage_warnings: Vec<VoltageWarning>,
 }
 
 /// Top-level counts matching the flat canonical lists.
@@ -50,6 +53,41 @@ pub struct Summary {
     pub sources: usize,
     pub reference_nets: usize,
     pub unresolved: usize,
+    pub voltage_warnings: usize,
+}
+
+/// One unwaived finding of the existing voltage rating rule, addressed by the tree's component ID.
+/// The tree adds no comparison of its own. Voltages are exact decimal volts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VoltageWarning {
+    /// The finding's key in the electrical rules check.
+    pub key: String,
+    /// `error` over the full rating, `warning` over the usable share of it only.
+    pub severity: &'static str,
+    pub component: String,
+    pub reference: String,
+    pub rating_volts: String,
+    pub limit_volts: String,
+    pub applied_volts: String,
+    /// The two nets with the highest declared voltage between them.
+    pub nets: [String; 2],
+    pub message: String,
+}
+
+impl From<super::voltage_rating::Finding> for VoltageWarning {
+    fn from(finding: super::voltage_rating::Finding) -> Self {
+        Self {
+            key: finding.key,
+            severity: finding.severity,
+            component: finding.part,
+            reference: finding.reference,
+            rating_volts: finding.rating_volts,
+            limit_volts: finding.limit_volts,
+            applied_volts: finding.applied_volts,
+            nets: finding.nets,
+            message: finding.message,
+        }
+    }
 }
 
 /// Canonical voltage quantity using exact decimal text and base unit `V`.
@@ -1079,6 +1117,9 @@ impl Project {
         let converters: Vec<_> = converters.into_iter().map(|(_, entry)| entry).collect();
         let loads: Vec<_> = loads.into_iter().map(|(_, entry)| entry).collect();
 
+        // The same waiver-screened findings as the electrical rules check, which lists them per part.
+        let ratings = super::voltage_rating::screen(self, revision, &mut super::waivers::Screen::new(self.erc_waivers()));
+
         let summary = Summary {
             rails: rails.len(),
             converters: converters.len(),
@@ -1086,6 +1127,7 @@ impl Project {
             sources: sources.len(),
             reference_nets: reference_nets.len(),
             unresolved: unresolved.len(),
+            voltage_warnings: ratings.total_findings,
         };
 
         Ok(PowerTree {
@@ -1100,6 +1142,7 @@ impl Project {
             loads,
             reference_nets,
             unresolved,
+            voltage_warnings: ratings.findings.into_iter().map(VoltageWarning::from).collect(),
         })
     }
 

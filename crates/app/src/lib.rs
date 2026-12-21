@@ -396,8 +396,6 @@ enum Dialog {
     #[default]
     None,
     NoConnects(Box<no_connect::Inspection>),
-    /// Read-only schematic power tree view and deterministic JSON.
-    PowerTree(Box<power_tree::View>),
     /// Which category field holds the voltage rating, and how much of it may be used.
     RatingRules(Box<rating_rules::Edit>),
     /// The reason for accepting one ERC finding.
@@ -656,6 +654,7 @@ pub struct PcbApp {
     fabrication_run: Option<fabrication_check::Run>,
     net_inspector: net_inspector::NetInspector,
     comments: comments::Comments,
+    power_tree: power_tree::View,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
     browser: project_browser::ProjectBrowser,
@@ -3989,7 +3988,6 @@ impl PcbApp {
         }
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
-            Dialog::PowerTree(view) => self.power_tree_dialog(ctx, view),
             Dialog::RatingRules(edit) => self.rating_rules_dialog(ctx, edit),
             Dialog::WaiveErc(draft) => self.waive_erc_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
