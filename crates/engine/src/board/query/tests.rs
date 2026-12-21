@@ -762,3 +762,48 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     assert!(census.is_current(&session));
     assert_eq!(session.snapshot_census(board).unwrap().census, census.census);
 }
+
+#[test]
+fn connectivity_selection_refuses_a_board_with_teardrops() {
+    use crate::board::teardrop::{Length, Parameters, Record};
+
+    let mut session = fixture();
+    let board = view(&session);
+    let board_id = board.target.board;
+    let via = board.vias()[0].id;
+    let track = board.tracks()[0].id;
+    let assigned_pad = board
+        .footprints()
+        .find_map(|fp| fp.pads.iter().find(|pad| pad.net_membership.is_some()).map(|pad| (fp.id.clone(), pad.number.clone())))
+        .unwrap();
+    let unassigned_pad = board
+        .footprints()
+        .find_map(|fp| fp.pads.iter().find(|pad| pad.net_membership.is_none()).map(|pad| (fp.id.clone(), pad.number.clone())))
+        .unwrap();
+    let mut project = (*session.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).teardrops.push(Record {
+        id: Uuid::from_u128(0x7ea2),
+        via,
+        track,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    });
+    session.open_snapshot(std::sync::Arc::new(project));
+    let targets = [
+        json!({"kind":"copper","id":track}),
+        json!({"kind":"pad","footprint":assigned_pad.0,"pad":assigned_pad.1}),
+        json!({"kind":"pad","footprint":unassigned_pad.0,"pad":unassigned_pad.1}),
+    ];
+    for target in targets {
+        let params = json!({"board":board_id,"target":target});
+        let via_execute = session.execute(crate::board::connectivity_selection::RESOLVE, &params);
+        assert!(
+            matches!(&via_execute, Err(CommandError::Unavailable(reason)) if reason == crate::board::teardrop::UNSUPPORTED),
+            "execute({target}): {via_execute:?}"
+        );
+        let direct = session.connectivity_selection(&params);
+        assert!(
+            matches!(&direct, Err(CommandError::Unavailable(reason)) if reason == crate::board::teardrop::UNSUPPORTED),
+            "direct({target}): {direct:?}"
+        );
+    }
+}

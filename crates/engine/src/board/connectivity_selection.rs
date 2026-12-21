@@ -62,29 +62,54 @@ impl CopperPresentation {
     }
 }
 
+enum ResolveError {
+    Invalid(String),
+    Unavailable(String),
+}
+
+impl ResolveError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Invalid(msg) | Self::Unavailable(msg) => msg,
+        }
+    }
+
+    fn into_command_error(self) -> CommandError {
+        match self {
+            Self::Invalid(msg) => CommandError::InvalidParams(msg),
+            Self::Unavailable(msg) => CommandError::Unavailable(msg),
+        }
+    }
+}
+
 impl BoardView<'_> {
     /// Select by accepted membership, never a display name. Use authored contacts like board
     /// queries, so a pending, suppressed or completed pour selects the same authored objects.
     pub fn resolve_connectivity(self, target: Target) -> Result<Selection, String> {
+        self.resolve_connectivity_inner(target).map_err(ResolveError::into_message)
+    }
+
+    fn resolve_connectivity_inner(self, target: Target) -> Result<Selection, ResolveError> {
+        self.require_no_teardrops().map_err(ResolveError::Unavailable)?;
+        let invalid = |msg: &str| ResolveError::Invalid(msg.into());
         let mut result = Selection::default();
         let pad_member = if let Target::Pad { footprint, pad } = &target {
-            let placement = self.footprint(footprint).ok_or("Unknown footprint.")?;
-            let land = placement.pads.iter().find(|p| p.number == *pad).ok_or("Unknown pad.")?;
+            let placement = self.footprint(footprint).ok_or_else(|| invalid("Unknown footprint."))?;
+            let land = placement.pads.iter().find(|p| p.number == *pad).ok_or_else(|| invalid("Unknown pad."))?;
             let Some(member) = land.net_membership else {
-                result.pads.push(Pad::parse(footprint, pad).ok_or("Invalid pad.")?.on_board(self.target.board));
+                result.pads.push(Pad::parse(footprint, pad).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
                 return Ok(result);
             };
             Some(member)
         } else {
             None
         };
-        self.require_no_teardrops()?;
         let intent = self.project().accepted_net_memberships();
-        let routed = self.copper_query_memberships(&intent)?;
+        let routed = self.copper_query_memberships(&intent).map_err(ResolveError::Unavailable)?;
         let member = match target {
             Target::Net { index } => {
                 if !intent.names.contains_key(&index) && self.net_membership_name(index).is_none() {
-                    return Err("Unknown board net.".into());
+                    return Err(invalid("Unknown board net."));
                 }
                 index
             }
@@ -94,18 +119,18 @@ impl BoardView<'_> {
                     .copied()
                     .into_iter()
                     .chain(self.zones().iter().filter(|zone| zone.id == id).filter_map(|zone| intent.ids.get(&zone.net).copied()));
-                let index = matches.next().ok_or("Unknown copper or no unambiguous net.")?;
+                let index = matches.next().ok_or_else(|| invalid("Unknown copper or no unambiguous net."))?;
                 if matches.next().is_some() {
-                    return Err("Ambiguous copper UUID.".into());
+                    return Err(invalid("Ambiguous copper UUID."));
                 }
                 index
             }
-            Target::Pad { .. } => pad_member.ok_or("Unknown pad.")?,
+            Target::Pad { .. } => pad_member.ok_or_else(|| invalid("Unknown pad."))?,
         };
         result.membership = Some(member);
         for footprint in self.footprints() {
             for land in footprint.pads.iter().filter(|p| p.net_membership == Some(member)) {
-                result.pads.push(Pad::parse(&footprint.id, &land.number).ok_or("Invalid pad.")?.on_board(self.target.board));
+                result.pads.push(Pad::parse(&footprint.id, &land.number).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
             }
         }
         let belongs = |id: &Uuid| routed.get(id) == Some(&member);
@@ -124,7 +149,7 @@ impl Session {
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let source = Target::parse(&params["target"]).map_err(|msg| CommandError::InvalidParams(msg.into()))?;
-        let Selection { membership, pads, items } = view.resolve_connectivity(source).map_err(CommandError::InvalidParams)?;
+        let Selection { membership, pads, items } = view.resolve_connectivity_inner(source).map_err(ResolveError::into_command_error)?;
         Ok(
             json!({"board":target.board,"revision":self.revision(),"membership":membership,"pads":pads.into_iter().map(Pad::inspect).collect::<Vec<_>>(),
             "tracks":items.tracks,"arcs":items.arcs,"vias":items.vias,"zones":items.zones}),

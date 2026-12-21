@@ -1511,8 +1511,16 @@ pub(super) fn show(
             let target = pad
                 .map(Target::from)
                 .or_else(|| {
-                    crate::board_tracks::copper_at(pointer, camera, rect, project, layers.0, copper_kinds, state.active_layer.as_deref())
-                        .map(|id| Target::Copper { id })
+                    crate::board_tracks::copper_at(
+                        pointer,
+                        camera,
+                        rect,
+                        project,
+                        layers.0,
+                        crate::board_tracks::Kinds::ALL,
+                        state.active_layer.as_deref(),
+                    )
+                    .map(|id| Target::Copper { id })
                 })
                 .or_else(|| {
                     crate::board_drawing::edge_choices(&state.zones, project, layers.0, pointer, camera, rect).next().map(|id| Target::Copper { id })

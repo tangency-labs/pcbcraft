@@ -184,6 +184,115 @@ fn connectivity_selection_refuses_oversized_net_without_disabling_toggle() {
     assert_eq!(app.views.active.inspection, before[1..]);
 }
 
+/// Right-clicking a filtered or locked visible track on net B while net A is highlighted must
+/// target net B and refuse rather than falling through to net A.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connectivity_context_menu_targets_filtered_or_locked_track_without_falling_through() {
+    use pcbcraft_engine::{CONNECT_PINS, PLACE_FOOTPRINT, PLACE_SYMBOL, board::update::INITIALIZE_BASELINE};
+
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    let edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut value: Value| {
+        value["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &value);
+        assert_eq!(h.state().message, None, "{id}");
+    };
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for i in 0..2 {
+        let y = i * 6_000_000;
+        edit(&mut h, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":y}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        edit(&mut h, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":y}));
+        symbols.push(symbol);
+    }
+    for terminal in ["1", "2"] {
+        edit(
+            &mut h,
+            CONNECT_PINS,
+            json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal}}),
+        );
+    }
+    edit(&mut h, INITIALIZE_BASELINE, json!({}));
+    edit(&mut h, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.run();
+
+    let (board_id, front, net_a_pad, net_b_start, net_b_end) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_target().unwrap();
+        let view = project.board_view(board).unwrap();
+        let front = view
+            .layers()
+            .iter()
+            .find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front))
+            .unwrap()
+            .id;
+        let fps: Vec<_> = view.footprints().collect();
+        let a_pad = json!({"kind":"pad","footprint":fps[0].id,"pad":"1"});
+        let b0 = fps[0].pads.iter().find(|p| p.number == "2").unwrap().center;
+        let b1 = fps[1].pads.iter().find(|p| p.number == "2").unwrap().center;
+        (board.board, front, a_pad, b0, b1)
+    };
+    let net_b_mid = Point { x_nm: net_b_start.x_nm, y_nm: (net_b_start.y_nm + net_b_end.y_nm) / 2 };
+    edit(&mut h, pcbcraft_engine::ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":[net_b_start,net_b_end]}));
+    let net_b_track = {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().tracks()[0].id
+    };
+    edit(&mut h, pcbcraft_engine::SET_COPPER_LOCKED, json!({"board":board_id,"tracks":[net_b_track],"locked":true}));
+    h.run();
+
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    let opening = h.state().session.history_root_revision();
+    let view_id = h.state().views.active.id();
+    h.state_mut()
+        .run_window_command(&ctx, "view.highlight_net", &json!({"view":view_id.0,"expected_revision":revision,"history_root_revision":opening,"target":net_a_pad}))
+        .unwrap();
+    h.run();
+
+    let right_click = |h: &mut Harness<'_, PcbApp>, at: Point| {
+        let pos = h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run();
+        }
+    };
+
+    for (tracks_enabled, include_locked) in [(false, true), (true, false)] {
+        h.state_mut().message = None;
+        h.state_mut().views.active.filters.tracks = tracks_enabled;
+        h.state_mut().views.active.filters.include_locked = include_locked;
+        h.state_mut().views.active.filters.pads = true;
+        h.run();
+        right_click(&mut h, net_b_mid);
+        click(&mut h, "Select Connected Copper");
+        h.run();
+        let msg = h.state().message.as_deref().unwrap_or("");
+        assert!(msg.contains("edit selection filters"), "tracks={tracks_enabled} locked={include_locked}: {msg:?}");
+        assert!(crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap()).is_empty());
+        assert!(h.state().views.active.inspection.is_empty());
+    }
+
+    h.state_mut().message = None;
+    h.state_mut().views.active.filters.tracks = true;
+    h.state_mut().views.active.filters.include_locked = true;
+    h.state_mut().views.active.filters.pads = true;
+    h.run();
+    right_click(&mut h, net_b_mid);
+    click(&mut h, "Select Connected Copper");
+    h.run();
+    assert_eq!(h.state().message, None);
+    let selected = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
+    assert!(selected.tracks.contains(&net_b_track));
+}
+
 #[test]
 fn automatic_fill_updates_real_canvas_and_ratsnest_without_an_authored_edit() {
     let mut h = board();
