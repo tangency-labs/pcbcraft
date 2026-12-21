@@ -3551,6 +3551,53 @@ fn courtyard_refines_many_circle_handoffs_or_returns_a_budget_error() {
     assert_eq!(refine(&mut work), Err(CheckError::Cancelled));
 }
 
+/// Exact-integer handoffs at non-dyadic segment parameters must converge cleanly instead of
+/// failing with a precision error when the secant lower bound rounds a few ULPs below `best.floor()`.
+#[test]
+fn non_convex_courtyard_exact_integer_non_dyadic_handoffs_do_not_abort() {
+    let mm = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let nm = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let l_poly = vec![mm(-5, -5), mm(0, -5), mm(0, 0), mm(5, 0), mm(5, 5), mm(-5, 5)];
+    for (start, end, expected_nm) in [(nm(0, -2_070_000), nm(630_000, 0), -483_000), (nm(0, -4_140_000), nm(1_260_000, 0), -966_000)] {
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.objects.clear();
+        let pad = land("1", -1_000_000, (400_000, 400_000), PadShape::Rectangle, None);
+        item.objects.insert(1, Primitive::Pad { pad });
+        let courtyard = Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            graphic: Graphic { geometry: Geometry::Polyline { points: l_poly.clone(), closed: true }, stroke_nm: 10_000, fill: Fill::None },
+        };
+        let fab = Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Fabrication,
+            graphic: Graphic { geometry: Geometry::Polyline { points: vec![start, end], closed: false }, stroke_nm: 100_000, fill: Fill::None },
+        };
+        item.objects.insert(2, Primitive::Artwork { artwork: courtyard });
+        item.objects.insert(3, Primitive::Artwork { artwork: fab });
+        let report = check(&Capture::from_item(&item).unwrap());
+        assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+        assert_eq!(report.findings()[0].measured, Quantity { value: expected_nm, unit: Unit::Nm });
+        assert_eq!(report.findings()[0].fabrication, [FabricationRef::Artwork { index: 1 }]);
+    }
+
+    // Offset rotated 3-4-5 notch with a small exact -12 nm handoff where coordinate-scale ULP
+    // noise narrows the interval to adjacent `f64` parameters before the bound matches `best.floor()`.
+    let off = 100_000_000.;
+    let terms = [
+        OutsideMarginTerm::Edge(((off, off), (off + 3_000_000., off - 4_000_000.))),
+        OutsideMarginTerm::Edge(((off, off), (off + 4_000_000., off + 3_000_000.))),
+    ];
+    let a = (off + 12., off - 16.);
+    let b = (off + 24., off + 18.);
+    let at = |t: f64| (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+    let mut work = Budget::work(MAX_WORK);
+    let margin = min_outside_margin_on_piece(&terms, at, 0., 1., -10., &mut work).unwrap();
+    assert_eq!(margin.floor() as i64, -12);
+}
+
 /// Exceeding the native format limits for graphics, artwork or silkscreen is a capture error.
 #[test]
 fn oversized_graphics_artwork_or_silkscreen_is_an_error() {

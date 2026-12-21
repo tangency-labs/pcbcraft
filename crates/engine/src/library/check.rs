@@ -2545,6 +2545,16 @@ impl OutsideMarginTerm {
             Self::Edge((c, d)) => -point_to_segment_dist(point, c, d),
         }
     }
+
+    /// Coordinate magnitude of this term, used to bound IEEE-754 ULP rounding noise when a
+    /// concave handoff narrows to adjacent `f64` parameters.
+    fn coord_scale(self) -> f64 {
+        match self {
+            Self::Rect { center, half_w, half_h, .. } => center.0.abs().max(center.1.abs()).max(half_w).max(half_h),
+            Self::Circle { center, radius } => center.0.abs().max(center.1.abs()).max(radius),
+            Self::Edge((c, d)) => c.0.abs().max(c.1.abs()).max(d.0.abs()).max(d.1.abs()),
+        }
+    }
 }
 
 /// Collect the concave outside-margin components of every closed courtyard shape.
@@ -2648,7 +2658,10 @@ fn min_outside_margin_on_piece(
         };
         let item = queue.swap_remove(pos);
         // The least remaining bound must not change either the verdict or the reported nanometres.
-        if !limit.broken_by(item.lb) || (limit.broken_by(best) && item.lb >= best.floor()) {
+        // Allow only local IEEE-754 ULP rounding slack around `best.floor()` so exact-integer
+        // handoffs at non-dyadic `t` do not bisect to adjacent floats over 1-ULP noise.
+        let ulp_tol = (16. * f64::EPSILON * best.abs().max(1.)).min(1e-3);
+        if !limit.broken_by(item.lb) || (limit.broken_by(best) && item.lb >= best.floor() - ulp_tol) {
             break;
         }
         let frac = if item.prefer_bisect || !(item.alpha > 0. && item.alpha < 1.) { 0.5 } else { item.alpha };
@@ -2656,6 +2669,14 @@ fn min_outside_margin_on_piece(
         if !(t_split > item.u && t_split < item.v) {
             t_split = (item.u + item.v) / 2.;
             if !(t_split > item.u && t_split < item.v) {
+                let (pu, pv) = (at(item.u), at(item.v));
+                let coord = pu.0.abs().max(pu.1.abs()).max(pv.0.abs()).max(pv.1.abs());
+                let term = terms[item.iu].coord_scale().max(terms[item.iv].coord_scale());
+                let scale = best.abs().max(coord).max(term).max(1.);
+                let adj_tol = (32. * f64::EPSILON * scale + (pv.0 - pu.0).hypot(pv.1 - pu.1)).min(1e-3);
+                if limit.broken_by(best) && (item.lb >= best.floor() - adj_tol || best - item.lb <= adj_tol) {
+                    continue;
+                }
                 return Err(CheckError::TooLarge { what: "Courtyard subdivision precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize });
             }
         }
