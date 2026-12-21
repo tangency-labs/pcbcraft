@@ -264,9 +264,11 @@ jumpered to it) has routed copper (a track, arc, via, filled zone or touching pa
 the pad, or it shares a copper island, respecting declared direct pad ties), unless
 `include_routed` is `true`; when a moving terminal shares an internal jumper group with
 another terminal (`incompatible_mapping`, preventing an internal short; single-land
-jumpered terminals also never swap onto an unwired net); when one of its terminals maps
-to no pad of the footprint; or, for a whole part, when it has swap groups but no
-placement on the board. A proposal that moves a routed pin is marked `routed`: inclusion
+jumpered terminals also never swap onto an unwired net); when a moving terminal's pad (or
+any pad sharing an accepted internal jumper group with it) participates in a footprint
+`net_tie` (`incompatible_mapping`, even when `include_routed` is `true`, so a swap never
+redirects a permanent copper bridge); when one of its terminals maps to no pad of the
+footprint; or, for a whole part, when it has swap groups but no placement on the board. A proposal that moves a routed pin is marked `routed`: inclusion
 is for estimation only, and does not change copper. On boards with zones, the query
 captures one ready fill; if pours are pending, removed or failed, or zone contacts cannot
 be resolved, the query is unavailable. On zero-zone boards, invalid pad copper, invalid

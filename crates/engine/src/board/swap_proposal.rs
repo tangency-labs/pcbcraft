@@ -277,14 +277,23 @@ fn routed_pads(view: BoardView<'_>, jumpers: &BTreeMap<u64, Vec<JumperSet<'_>>>)
     Ok(routed)
 }
 
-/// Terminals of `footprint` whose pads share an internal jumper set with another terminal.
-/// Moving one side of a cross-terminal jumper would split the jumper across nets.
-fn cross_terminal_jumpered<'a>(footprint: &'a Footprint, sets: &[JumperSet<'_>]) -> BTreeSet<&'a str> {
+/// Terminals of `footprint` anchored by footprint pad groups so they cannot move:
+/// - terminals whose pads share an internal jumper set with another terminal (moving one side
+///   would split the jumper across nets), and
+/// - terminals whose pads (or any pad sharing an accepted internal jumper set with them) belong
+///   to a footprint `net_tie` (moving the terminal would redirect the permanent copper bridge).
+fn blocked_pad_group_terminals<'a>(board: &Board, footprint: &'a Footprint, sets: &[JumperSet<'_>]) -> BTreeSet<&'a str> {
     let by_pad = footprint.terminals_by_pad();
-    let mut blocked = BTreeSet::new();
+    let tied_pads: BTreeSet<&str> = board
+        .definition_for(footprint)
+        .into_iter()
+        .flat_map(|definition| &definition.net_ties)
+        .flat_map(|group| group.pads.iter().map(String::as_str))
+        .collect();
+    let mut blocked: BTreeSet<&'a str> = tied_pads.iter().filter_map(|pad| by_pad.get(pad).copied()).collect();
     for set in sets {
         let terminals: BTreeSet<&str> = set.pads.iter().filter_map(|pad| by_pad.get(pad).copied()).collect();
-        if terminals.len() > 1 {
+        if terminals.len() > 1 || set.pads.iter().any(|pad| tied_pads.contains(pad)) {
             blocked.extend(terminals);
         }
     }
@@ -350,7 +359,7 @@ fn part_candidates(
     include_routed: bool,
 ) -> (Vec<Candidate>, Vec<LeftOut>) {
     let groups = definition.swap_groups();
-    let blocked = cross_terminal_jumpered(footprint, jumpers);
+    let blocked = blocked_pad_group_terminals(board, footprint, jumpers);
     let pads = |terminal: &str| Pads::of(board, footprint, routed, &blocked, terminal);
     let mut candidates = Vec::new();
     let mut skipped = Vec::new();

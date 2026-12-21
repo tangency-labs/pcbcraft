@@ -627,33 +627,128 @@ fn zone_only_contact_requires_ready_fill_and_marks_member_routed() {
     assert_eq!(fixture.session.execute(PROPOSE_SWAPS, &json!({})).unwrap_err().code(), ErrorCode::Unavailable);
 }
 
-/// An approved direct pad net tie stays separate without a ready fill; removing the tie
-/// makes the same physical overlap routed.
+/// An approved direct pad net tie on non-moving pads stays separate without a ready fill and
+/// still allows gate swaps; any net tie touching a moving terminal (directly, via a copper bridge
+/// or through an accepted internal jumper) skips the affected member as `incompatible_mapping`
+/// even when `include_routed` is true.
 #[test]
 fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
-    let fixture = fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0)), ("power", "14", at(5 * MM, 35 * MM))]);
-    let mut project = fixture.session.project().unwrap().clone();
+    use super::super::{
+        definition::USER_ARTWORK_FORMAT,
+        pad_groups::Group,
+        user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+    };
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+
+    // (a) Direct pad net tie on non-moving supply pins 13 and 14 stays unrouted without a ready
+    // fill and does not block swapping gates A and B; removing the tie makes the overlap routed.
+    let fixture_fixed = fixture(&[
+        ("a", "1", at(12 * MM, 0)),
+        ("b", "4", at(-2 * MM, 0)),
+        ("a", "13", at(5 * MM, -10 * MM)),
+        ("power", "14", at(5 * MM, 35 * MM)),
+    ]);
+    let mut project = fixture_fixed.session.project().unwrap().clone();
     let target = project.board_target().unwrap();
     let board = std::sync::Arc::make_mut(&mut project.board);
-    let key = board.footprints()[board.by_component[&fixture.quad]].key().unwrap();
+    let key = board.footprints()[board.by_component[&fixture_fixed.quad]].key().unwrap();
     let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
-    definition.pads.iter_mut().find(|pad| pad.number == "14").unwrap().center = pad_center(1);
-    definition.net_ties = vec![super::super::pad_groups::Group { id: "tie".into(), pads: vec!["1".into(), "14".into()] }];
+    definition.pads.iter_mut().find(|pad| pad.number == "14").unwrap().center = pad_center(13);
+    definition.net_ties = vec![Group { id: "tie".into(), pads: vec!["13".into(), "14".into()] }];
 
     let tied_view = project.board_view(target).unwrap();
     assert!(tied_view.filled_zones().is_none());
     assert!(routed_pads(tied_view, &accepted_jumpers(tied_view)).unwrap().is_empty());
     let tied = tied_view.propose_swaps(None, false, DEFAULT_LIMIT).unwrap();
     assert_eq!(tied.proposals.rows.len(), 1);
+    assert_eq!((tied.proposals.rows[0].from.as_str(), tied.proposals.rows[0].to.as_str()), ("a", "b"));
     assert!(!tied.proposals.rows[0].routed);
+    assert_eq!(tied.proposals.rows[0].drop_nm, 20 * MM);
 
     let board = std::sync::Arc::make_mut(&mut project.board);
     std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).net_ties.clear();
     let untied_view = project.board_view(target).unwrap();
-    assert!(routed_pads(untied_view, &accepted_jumpers(untied_view)).unwrap().contains(&(fixture.footprint.clone(), "1".into())));
-    let untied = untied_view.propose_swaps(None, false, DEFAULT_LIMIT).unwrap();
-    assert!(untied.proposals.rows.is_empty());
-    assert_eq!(untied.skipped.rows[0].reason, SkipReason::Routed);
+    let untied_routed = routed_pads(untied_view, &accepted_jumpers(untied_view)).unwrap();
+    assert!(untied_routed.contains(&(fixture_fixed.footprint.clone(), "13".into())));
+    assert!(untied_routed.contains(&(fixture_fixed.footprint.clone(), "14".into())));
+
+    // (b1) Direct pad net tie touching moving gate A output pad 1 skips unit A as
+    // `incompatible_mapping` under both `include_routed: false` and `include_routed: true`.
+    let fixture_moving = fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0)), ("power", "14", at(5 * MM, 35 * MM))]);
+    let mut project = fixture_moving.session.project().unwrap().clone();
+    let target = project.board_target().unwrap();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let key = board.footprints()[board.by_component[&fixture_moving.quad]].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.pads.iter_mut().find(|pad| pad.number == "14").unwrap().center = pad_center(1);
+    definition.net_ties = vec![Group { id: "tie".into(), pads: vec!["1".into(), "14".into()] }];
+    let moving_view = project.board_view(target).unwrap();
+    assert!(routed_pads(moving_view, &accepted_jumpers(moving_view)).unwrap().is_empty());
+    for include_routed in [false, true] {
+        let report = moving_view.propose_swaps(None, include_routed, DEFAULT_LIMIT).unwrap();
+        assert!(report.proposals.rows.is_empty(), "{report:#?}");
+        assert!(
+            report.skipped.rows.iter().any(|row| row.unit.as_deref() == Some("a") && row.reason == SkipReason::IncompatibleMapping),
+            "unit a must be skipped as incompatible_mapping: {:#?}",
+            report.skipped.rows
+        );
+    }
+
+    // (b2) A `CopperOwner::NetTie` bridge touching moving pin 2 (in both gate A and pin group
+    // [2, 3]) skips both unit A and pin 2 as `incompatible_mapping` even with `include_routed`.
+    let mut fixture_bridge = fixture(&[
+        ("a", "2", at(-2 * MM, 2 * MM)),
+        ("a", "3", at(-2 * MM, MM)),
+        ("power", "14", at(5 * MM, 35 * MM)),
+    ]);
+    let mut snapshot = fixture_bridge.session.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
+    let key = board.footprints()[board.by_component[&fixture_bridge.quad]].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.into();
+    // Place pad 14 at (2 mm, 1 mm) beside pad 2 at (0, 1 mm) and bridge them with NetTie copper.
+    definition.pads.iter_mut().find(|pad| pad.number == "14").unwrap().center = at(2 * MM, MM);
+    definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["2".into(), "14".into()] }];
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+        shape: Graphic { geometry: Geometry::Rectangle { min: at(0, 900_000), max: at(2 * MM, 1_100_000) }, stroke_nm: 0, fill: Fill::Solid },
+    });
+    fixture_bridge.session.open_snapshot(snapshot);
+    for include_routed in [false, true] {
+        let report = fixture_bridge.propose(json!({"include_routed":include_routed}));
+        assert_eq!(report["proposals"], json!({"rows":[],"omitted":0}));
+        let skipped = report["skipped"]["rows"].as_array().unwrap();
+        assert!(
+            skipped.iter().any(|row| row["unit"] == "a" && row["reason"] == "incompatible_mapping"),
+            "unit a must be skipped as incompatible_mapping: {skipped:#?}"
+        );
+        assert!(
+            skipped.iter().any(|row| row["terminal"] == "2" && row["reason"] == "incompatible_mapping"),
+            "pin 2 must be skipped as incompatible_mapping: {skipped:#?}"
+        );
+    }
+
+    // (b3) An auxiliary pad sharing an accepted internal jumper with moving pad 1 and belonging
+    // to a net tie also skips unit A as `incompatible_mapping` under both `include_routed` modes.
+    let mut fixture_jumpered = aux_pad_fixture(&[("a", "1", at(12 * MM, 0)), ("b", "4", at(-2 * MM, 0)), ("power", "14", at(5 * MM, 35 * MM))]);
+    let mut snapshot = fixture_jumpered.session.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snapshot).board);
+    let key = board.footprints()[board.by_component[&fixture_jumpered.quad]].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.pads.iter_mut().find(|pad| pad.number == "1aux").unwrap().center = pad_center(14);
+    definition.jumper_groups = vec![Group { id: "j1".into(), pads: vec!["1".into(), "1aux".into()] }];
+    definition.net_ties = vec![Group { id: "tie".into(), pads: vec!["1aux".into(), "14".into()] }];
+    fixture_jumpered.session.open_snapshot(snapshot);
+    for include_routed in [false, true] {
+        let report = fixture_jumpered.propose(json!({"include_routed":include_routed}));
+        assert_eq!(report["proposals"], json!({"rows":[],"omitted":0}));
+        let skipped = report["skipped"]["rows"].as_array().unwrap();
+        assert!(
+            skipped.iter().any(|row| row["unit"] == "a" && row["reason"] == "incompatible_mapping"),
+            "unit a must be skipped as incompatible_mapping via jumpered net tie: {skipped:#?}"
+        );
+    }
 }
 
 /// Place the quad amplifier on a package where terminal 2 has two lands 2 mm apart at
