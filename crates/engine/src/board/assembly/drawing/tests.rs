@@ -1019,7 +1019,7 @@ fn the_drawing_prints_the_origin_it_records() {
 #[test]
 fn a_far_origin_stays_on_the_page() {
     let (mut s, _) = bare_board();
-    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::BoardOutline).unwrap().id;
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     let p = |x: i64, y: i64| json!({"x_nm": x, "y_nm": y});
     apply(
         &mut s,
