@@ -10,17 +10,31 @@
 //! **Centerline.** It starts in the middle of the picked pads and is drawn as for a pair, with the
 //! same keys for the posture, the corners, sideways steps and the corner radius.
 //!
+//! **Differential pairs.** Where both nets of a saved pair are picked, the two keep a gap of their
+//! own, which the steps of the track gap leave alone.
+//!
+//! **Wider gaps.** The canvas menu on a picked pad gives its net, or the pair it belongs to, a wider gap
+//! on both sides, and can keep all tracks as far apart as their pads until they close up for the end pads.
+//!
 //! **End pads.** A click on another pad of one of the nets finishes there. Every other net ends on its
-//! pad nearest to the clicked one: pads of the same footprint first, then any footprint. Clicking
+//! pad nearest to the clicked one: pads of the same footprint first, then any footprint. A point near
+//! the horizontal or vertical line through the middle of such a row of pads moves onto it. Clicking
 //! where tracks of all the nets end in the open side by side joins them there.
-use super::course::{Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, pad_at, same_route, with_arcs};
-use super::open_pairs::{Approach, Meeting, OpenGroup, open_groups};
+use super::course::{
+    Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, lands, pad_at, same_route, with_arcs,
+};
+use super::open_pairs::{Approach, Meeting, OpenGroup, Wanted, open_groups};
+use super::pair::{default_gap, to_middles};
 use super::planning::Bend;
-use super::radius_step::{CornerRadius, Note, label_at};
+use super::radius_step::{CornerRadius, GapSteps, Note, label_at, stepped_gap};
 use super::*;
 use pcbcraft_engine::{
     ROUTE_BUNDLE,
-    board::track::{MAX_WIDTH_NM, MIN_WIDTH_NM, SidewaysStep, bundle_route::MAX_NETS, bundle_span_nm, pair_centerline},
+    board::track::{
+        MAX_WIDTH_NM, MIN_WIDTH_NM, SidewaysStep,
+        bundle_route::{Gaps, MAX_NETS, places_across},
+        bundle_span_nm, pair_centerline, run_direction, saved_pairs,
+    },
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -36,6 +50,10 @@ struct Member {
     /// The track width its net class asks for, or the board's preferred width.
     width_nm: i64,
     clearance_nm: i64,
+    /// The other net of its saved differential pair, picked or not.
+    partner: Option<usize>,
+    /// Whether it was chosen for the wide gap on both sides.
+    wide: bool,
 }
 
 /// An unfinished group route captured with its input authority and layer.
@@ -50,6 +68,8 @@ struct Draft {
     steps: Vec<SidewaysStep>,
     /// The pads it can end on, once found.
     ends: Option<EndPads>,
+    /// The middle of each row of pads that a click on one of `ends` would finish on.
+    rows: Vec<Point>,
     /// The nets that open ends were last looked up for, and the places where tracks of all of them
     /// end in the open for this route to meet.
     open: (Vec<usize>, Vec<OpenGroup>),
@@ -66,9 +86,37 @@ impl Draft {
         if self.points.is_empty() { vec![self.middle()] } else { self.points.clone() }
     }
 
+    /// Whether the start pads lie side by side rather than above each other.
+    fn side_by_side(&self) -> bool {
+        bounds(self.members.iter().map(|member| member.pad.center)).is_some_and(|(low, high)| high.x_nm - low.x_nm > high.y_nm - low.y_nm)
+    }
+
+    /// Where the start pads lie across the first leg; until that is fixed, across a leg straight out of
+    /// their row.
+    fn across(&self) -> Vec<f64> {
+        let out = if self.side_by_side() { (0., 1.) } else { (1., 0.) };
+        self.across_run(run_direction(&self.points, &self.steps, 0).unwrap_or(out))
+    }
+
+    /// Where the start pads lie across a first leg in the unit `direction`.
+    fn across_run(&self, direction: (f64, f64)) -> Vec<f64> {
+        let pads: Vec<Point> = self.members.iter().map(|member| member.pad.center).collect();
+        places_across(&pads, direction)
+    }
+
     /// The index of the member on board net `membership`.
     fn member(&self, membership: usize) -> Option<usize> {
         self.members.iter().position(|member| member.membership == membership)
+    }
+
+    /// For each member, the index of the other net of its differential pair; `None` for an ordinary
+    /// track, such as a net of a pair whose other net is not picked.
+    fn partners(&self) -> Vec<Option<usize>> {
+        let mate = |member: &Member| {
+            let index = self.member(member.partner?)?;
+            (self.members[index].partner == Some(member.membership)).then_some(index)
+        };
+        self.members.iter().map(mate).collect()
     }
 
     /// Take back the last step: a fixed vertex, or the last picked pad while there are none. Returns
@@ -108,11 +156,27 @@ fn middle(points: impl Iterator<Item = Point>) -> Point {
 /// Open ends offered to the group, with how its tracks meet them or why they cannot.
 type Offer<'a> = (&'a OpenGroup, Result<Meeting, String>);
 
+/// How a free point lines up with the middle of a row of end pads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OnRow {
+    /// The middle of the row.
+    row: Point,
+    /// Whether the point has the row's x, and whether it has its y.
+    axes: (bool, bool),
+}
+
+impl OnRow {
+    /// Whether `at` still lies on every line through the row that the point was moved onto.
+    fn keeps(&self, at: Point) -> bool {
+        (!self.axes.0 || at.x_nm == self.row.x_nm) && (!self.axes.1 || at.y_nm == self.row.y_nm)
+    }
+}
+
 /// What lies under the pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
-    /// A point for the centerline.
-    Free(Point),
+    /// A point for the centerline, and the row of end pads it lines up with, if any.
+    Free(Point, Option<OnRow>),
     /// The pads the tracks end on, in the order of the members.
     Pads(Vec<Pad>),
     /// Open ends of tracks of every net, and how the tracks meet them.
@@ -147,9 +211,27 @@ impl Shown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Size {
     Width,
+    /// Between neighbouring tracks, the two of a differential pair excepted.
     Gap,
+    /// Between the two tracks of every differential pair.
+    PairGap,
+    /// On both sides of the nets chosen for a wider gap.
+    WideGap,
     /// The innermost track's corner radius; zero keeps sharp corners.
     Radius,
+}
+
+impl Size {
+    /// The place of this size in the fields' state, such as [`BundleTool::text`].
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Width => 0,
+            Self::Gap => 1,
+            Self::PairGap => 2,
+            Self::WideGap => 3,
+            Self::Radius => 4,
+        }
+    }
 }
 
 /// The tool that routes several tracks side by side in one board view, never saved in files.
@@ -168,12 +250,16 @@ pub(crate) struct BundleTool {
     pub(crate) notice: Option<String>,
     /// A free click, and whether it finishes the route, held until the dry run for exactly that
     /// course passes, so a refused vertex is never fixed.
-    pending: Option<(Point, bool, Style)>,
+    pending: Option<((Point, Option<OnRow>), bool, Style)>,
     #[cfg(test)]
     pub(crate) hold_click: bool,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
+    /// Last validated click, not the newer pointer request.
+    fixed_ink: Option<Shown>,
+    /// Backspace removes one vertex, not necessarily a whole click.
+    refresh_fixed: bool,
     /// Leave each vertex on a 45° diagonal, or with 90° corners vertically, first. Toggled with `/`.
     diagonal_first: bool,
     /// The board's preferred width and clearance, used until a pad is picked.
@@ -181,18 +267,25 @@ pub(crate) struct BundleTool {
     board_gap_nm: i64,
     width_override: Option<i64>,
     gap_override: Option<i64>,
+    pair_gap_override: Option<i64>,
+    wide_gap_override: Option<i64>,
+    /// Keep the tracks as far apart as their start pads until they close up for the end pads.
+    keep_spacing: bool,
+    /// Steps of the gap that wait to be applied.
+    pub(crate) gap: GapSteps,
     /// Corner radius of the innermost track.
     pub(crate) radius: CornerRadius,
     /// Whether the next leg steps sideways and keeps its direction, instead of turning.
     offset: bool,
     note: Note,
-    /// The keys of the larger and the smaller radius and of the sideways step, as the menu shows them.
-    keys: [String; 3],
+    /// The keys of the larger and the smaller radius, of the sideways step and of the larger and the
+    /// smaller gap, as the menu shows them.
+    keys: [String; 5],
     /// Ribbon field text, whether the field is being edited and whether its text was changed
     /// since it took focus, per [`Size`].
-    pub(crate) text: [String; 3],
-    pub(crate) editing: [bool; 3],
-    pub(crate) edited: [bool; 3],
+    pub(crate) text: [String; 5],
+    pub(crate) editing: [bool; 5],
+    pub(crate) edited: [bool; 5],
 }
 
 impl BundleTool {
@@ -200,8 +293,8 @@ impl BundleTool {
     pub(super) fn start(&mut self) {
         self.cancel();
         self.tool = true;
-        self.editing = [false; 3];
-        self.edited = [false; 3];
+        self.editing = [false; 5];
+        self.edited = [false; 5];
     }
 
     /// Drop the tool, its draft and preview. Size choices remain, and so does `notice`: the host
@@ -220,7 +313,10 @@ impl BundleTool {
         self.pending = None;
         self.requested = None;
         self.shown = None;
+        self.fixed_ink = None;
+        self.refresh_fixed = false;
         self.radius.forget_steps();
+        self.gap.forget();
         self.note = Note::default();
     }
 
@@ -238,22 +334,52 @@ impl BundleTool {
         self.note.show(if corners == Posture::Orthogonal { "90° corners" } else { "45° corners" }, ctx);
     }
 
-    /// Apply this frame's corner radius steps, as [`super::pair::PairTool::step_radius`] does for a pair.
-    pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
+    /// Apply this frame's steps of the corner radius, as [`super::pair::PairTool::step_radius`] does
+    /// for a pair, and of the track gap. Steps taken while a click waits for its dry run are dropped.
+    pub(crate) fn step_sizes(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
         if !self.tool || !enabled || self.pending.is_some() {
             if self.tool && enabled {
                 self.radius.discard_input(response);
+                self.gap.take(response);
             } else {
                 self.radius.forget_steps();
             }
+            self.gap.forget();
             return;
         }
-        self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
-            .map(|id| keymap.display_or_empty(id));
-        if let Some(label) = self.radius.step(response, self.widest_nm(), unit) {
-            self.text[2] = units::edit_label(self.radius.nm, unit);
+        self.keys = [
+            crate::keymap::BOARD_RADIUS_UP,
+            crate::keymap::BOARD_RADIUS_DOWN,
+            crate::keymap::BOARD_ROUTE_OFFSET,
+            crate::keymap::BOARD_GAP_UP,
+            crate::keymap::BOARD_GAP_DOWN,
+        ]
+        .map(|id| keymap.display_or_empty(id));
+        let steps = self.gap.take(response);
+        if steps != 0 {
+            let label = self.step_gap(steps, unit);
+            self.text[Size::Gap.index()] = units::edit_label(self.gap_nm(), unit);
+            // The wide gap can follow the track gap. Text being entered for it stays.
+            if !self.edited[Size::WideGap.index()] {
+                self.text[Size::WideGap.index()] = units::edit_label(self.wide_gap_nm(), unit);
+            }
             self.note.show(label, &response.ctx);
         }
+        if let Some(label) = self.radius.step(response, self.widest_nm(), unit) {
+            self.text[Size::Radius.index()] = units::edit_label(self.radius.nm, unit);
+            self.note.show(label, &response.ctx);
+        }
+    }
+
+    /// Move the gap by `steps` round numbers in `unit`, no closer than the gap the rules give. Back
+    /// there, the gap follows the rules again. The gap within differential pairs stays as it is.
+    /// Returns what to show at the pointer.
+    fn step_gap(&mut self, steps: i32, unit: units::Unit) -> String {
+        let (before, smallest) = (self.gap_nm(), self.rule_gap_nm());
+        let gap = stepped_gap(before, steps, smallest, unit);
+        self.gap_override = (gap != smallest).then_some(gap);
+        let name = if steps < 0 && gap == before { "Smallest gap" } else { "Gap" };
+        format!("{name} {}", units::label(gap, unit))
     }
 
     /// Find the pads where every track of the route in progress finds its end, if not yet done.
@@ -268,6 +394,7 @@ impl BundleTool {
         }
         if draft.points.is_empty() {
             draft.ends = None;
+            draft.rows.clear();
             return;
         }
         if draft.ends.is_some() {
@@ -278,6 +405,7 @@ impl BundleTool {
         draft.ends = Some(EndPads::new(layer, &pads, |net, pad| {
             draft.members.iter().all(|member| member.membership == net || pads.nearest(member.membership, pad).is_ok())
         }));
+        draft.rows = end_rows(&pads, &draft.members);
     }
 
     /// The pads the route in progress can end on; `None` while pads are still picked.
@@ -317,6 +445,12 @@ impl BundleTool {
         self.draft.is_some()
     }
 
+    /// The latest dry-run request.
+    #[cfg(test)]
+    pub(crate) fn requested(&self) -> Option<&Value> {
+        self.requested.as_ref()
+    }
+
     /// Fixed centerline vertices of the draft, and whether a click waits for its dry run.
     #[cfg(test)]
     pub(crate) fn fixed_centerline(&self) -> (Vec<Point>, bool) {
@@ -340,6 +474,8 @@ impl BundleTool {
                 key(crate::keymap::BOARD_ROUTE_OFFSET, "offset"),
                 key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
                 key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
+                key(crate::keymap::BOARD_GAP_DOWN, "smaller gap"),
+                key(crate::keymap::BOARD_GAP_UP, "larger gap"),
             ]
             .concat()
         };
@@ -361,6 +497,8 @@ impl BundleTool {
     pub(super) fn reset_sizes(&mut self) {
         self.width_override = None;
         self.gap_override = None;
+        self.pair_gap_override = None;
+        self.wide_gap_override = None;
     }
 
     /// The board's preferred width and clearance, which apply until the picked nets' rules do.
@@ -374,14 +512,100 @@ impl BundleTool {
         members.map(|member| self.width_override.unwrap_or(member.width_nm)).collect()
     }
 
+    /// For each member, the index of its partner in a differential pair; see [`Draft::partners`].
+    fn partners(&self) -> Vec<Option<usize>> {
+        self.draft.as_ref().map_or_else(Vec::new, Draft::partners)
+    }
+
+    /// Whether both nets of a saved differential pair are picked.
+    pub(crate) fn has_pairs(&self) -> bool {
+        self.partners().iter().any(Option::is_some)
+    }
+
+    /// Whether a net is chosen for the wide gap.
+    pub(crate) fn has_wide(&self) -> bool {
+        self.draft.iter().flat_map(|draft| &draft.members).any(|member| member.wide)
+    }
+
+    /// The picked pad under `pointer` as the index of its member, and whether that net, or its pair, has the
+    /// wide gap.
+    fn wide_at(&self, pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>) -> Option<(usize, bool)> {
+        let draft = self.draft.as_ref()?;
+        let hit = pad_at(pointer, camera, rect, view, Uuid::parse_str(&draft.layer).ok()?)?;
+        let index = draft.members.iter().position(|member| member.pad == hit.pad)?;
+        Some((index, self.gaps().is_wide(index)))
+    }
+
+    /// Give the member at `index`, and the other net of its pair, the wide gap or take it back.
+    fn toggle_wide(&mut self, index: usize) {
+        let gaps = self.gaps();
+        let wide = !gaps.is_wide(index);
+        let Some(draft) = &mut self.draft else { return };
+        for index in [Some(index), gaps.partner(index)].into_iter().flatten() {
+            if let Some(member) = draft.members.get_mut(index) {
+                member.wide = wide;
+            }
+        }
+    }
+
     /// The open ends offered to the tracks at their present sizes, with how they meet them or why
     /// they cannot; see [`OpenGroup::meet`].
     fn open(&self) -> Vec<Offer<'_>> {
-        let widths = self.widths();
-        let widen_nm = bundle_span_nm(&[0, 0], 0, self.radius.nm);
-        let sizes = (self.gap_nm(), widen_nm, self.clearance_nm().unwrap_or(0));
+        let wanted = Wanted {
+            widths_nm: self.widths(),
+            gaps: self.gaps(),
+            clearances_nm: [self.clearance_nm().unwrap_or(0), self.pair_clearance_nm(), self.clearance_nm().unwrap_or(0)],
+            widen_nm: bundle_span_nm(&[0, 0], &[0], self.radius.nm),
+        };
         let groups = self.draft.iter().flat_map(|draft| &draft.open.1);
-        groups.filter_map(|group| Some((group, group.meet(&widths, sizes)?))).collect()
+        groups.filter_map(|group| Some((group, group.meet(&wanted)?))).collect()
+    }
+
+    /// The largest clearance of the nets picked as differential pairs; the board's without any.
+    fn pair_clearance_nm(&self) -> i64 {
+        let paired = self.draft.iter().flat_map(|draft| draft.members.iter().zip(draft.partners()));
+        paired.filter(|(_, partner)| partner.is_some()).map(|(member, _)| member.clearance_nm).max().unwrap_or(self.board_gap_nm)
+    }
+
+    /// The gap within every differential pair: the one chosen, or the one that the pair tool starts
+    /// with for the pair with the largest clearance.
+    fn pair_gap_nm(&self) -> i64 {
+        self.pair_gap_override.unwrap_or_else(|| default_gap(self.pair_clearance_nm()))
+    }
+
+    /// The gap beside the nets chosen for a wider one: the one entered, or twice the track gap. Never less
+    /// than the track gap.
+    fn wide_gap_nm(&self) -> i64 {
+        let gap_nm = self.gap_nm();
+        self.wide_gap_override.unwrap_or(gap_nm * 2).max(gap_nm)
+    }
+
+    /// The gaps to ask for between the picked tracks, as the command lays them.
+    fn gaps(&self) -> Gaps {
+        self.gaps_from(&self.draft.as_ref().map_or_else(Vec::new, Draft::across))
+    }
+
+    /// [`Self::gaps`] for start pads that lie at `across`.
+    fn gaps_from(&self, across: &[f64]) -> Gaps {
+        let wide = self.draft.iter().flat_map(|draft| &draft.members).map(|member| member.wide).collect();
+        let mut gaps = Gaps::new([self.gap_nm(), self.pair_gap_nm(), self.wide_gap_nm()], self.partners(), wide);
+        if self.keep_spacing {
+            gaps.keep_starts(across, &self.widths());
+        }
+        gaps
+    }
+
+    /// How far to the left of the centerline `points` with its sideways `steps` the command lays the
+    /// middle of the tracks with the gaps `asked_nm`; see [`Gaps::middle_shift`].
+    fn middle_shift(&self, (points, steps): (&[Point], &[SidewaysStep]), asked_nm: [i64; 3]) -> f64 {
+        let Some((draft, direction)) = self.draft.as_ref().zip(run_direction(points, steps, 0)) else { return 0. };
+        let across = draft.across_run(direction);
+        self.gaps_from(&across).asking(asked_nm, &self.widths()).middle_shift(&across)
+    }
+
+    /// The gaps between the neighbours of the picked tracks, from left to right.
+    fn neighbour_gaps(&self) -> Vec<i64> {
+        self.draft.as_ref().map_or_else(Vec::new, |draft| self.gaps().between_neighbours(&draft.across(), &self.widths()))
     }
 
     /// The largest clearance of the picked nets; `None` without any.
@@ -394,11 +618,16 @@ impl BundleTool {
         self.widths().into_iter().max().or(self.width_override).unwrap_or(self.board_width_nm)
     }
 
-    /// The gap of the next request: the one chosen, or the largest clearance of the picked nets. Rules
-    /// without a clearance give the width of the widest track, as tracks may not touch.
+    /// The gap of the next request: the one chosen, or the one the rules give.
     fn gap_nm(&self) -> i64 {
+        self.gap_override.unwrap_or_else(|| self.rule_gap_nm())
+    }
+
+    /// The largest clearance of the picked nets. Rules without a clearance give the width of the
+    /// widest track, as tracks may not touch.
+    fn rule_gap_nm(&self) -> i64 {
         let clearance = self.clearance_nm().unwrap_or(self.board_gap_nm);
-        self.gap_override.unwrap_or(if clearance > 0 { clearance } else { self.widest_nm() })
+        if clearance > 0 { clearance } else { self.widest_nm() }
     }
 
     /// What a ribbon field shows: the dimension the next request uses, or "By net" for the width
@@ -408,23 +637,33 @@ impl BundleTool {
             Size::Width if self.widths().windows(2).any(|pair| pair[0] != pair[1]) => return "By net".into(),
             Size::Width => self.widest_nm(),
             Size::Gap => self.gap_nm(),
+            Size::PairGap => self.pair_gap_nm(),
+            Size::WideGap => self.wide_gap_nm(),
             Size::Radius => self.radius.nm,
         };
         units::edit_label(nm, unit)
     }
 
-    /// Choose a width, gap or corner radius. It applies to the current draft at once and to later ones
+    /// Choose a width, a gap or the corner radius. It applies to the current draft at once and to later ones
     /// until the board or its rules change. Refused, unchanged, outside the width limits, for a gap
-    /// that is not above zero, or for a radius outside the command's limits.
+    /// that is not above zero, for a wide gap below the track gap, or for a radius outside the command's
+    /// limits.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
         match size {
             Size::Width if !(MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&value) => {
                 Err(format!("Track width must be between {MIN_WIDTH_NM} nm and {MAX_WIDTH_NM} nm."))
             }
-            Size::Gap if value > pcbcraft_engine::schematic::MAX_CENTER_NM => {
-                Err(format!("Track gap must be at most {} nm.", pcbcraft_engine::schematic::MAX_CENTER_NM))
+            Size::Gap | Size::PairGap | Size::WideGap if value > pcbcraft_engine::schematic::MAX_CENTER_NM => {
+                let name = match size {
+                    Size::PairGap => "Pair gap",
+                    Size::WideGap => "Wide gap",
+                    _ => "Track gap",
+                };
+                Err(format!("{name} must be at most {} nm.", pcbcraft_engine::schematic::MAX_CENTER_NM))
             }
             Size::Gap if value <= 0 => Err("Track gap must be above zero.".into()),
+            Size::PairGap if value <= 0 => Err("Pair gap must be above zero.".into()),
+            Size::WideGap if value < self.gap_nm() => Err(format!("Wide gap must be at least the track gap of {} nm.", self.gap_nm())),
             Size::Width => {
                 self.width_override = Some(value);
                 Ok(())
@@ -433,15 +672,30 @@ impl BundleTool {
                 self.gap_override = Some(value);
                 Ok(())
             }
+            Size::PairGap => {
+                self.pair_gap_override = Some(value);
+                Ok(())
+            }
+            Size::WideGap => {
+                self.wide_gap_override = Some(value);
+                Ok(())
+            }
             Size::Radius => self.radius.select(value),
         }
     }
 
-    /// How the next leg is drawn, with 45° or 90° `corners`.
+    /// How the next leg is drawn, with 45° or 90° `corners`. The widest gap between neighbours sets
+    /// the pitch, so a leg that some track has no room for is left out.
     fn style(&self, corners: Posture) -> Style {
-        let (gap_nm, radius_nm) = (self.gap_nm(), self.radius.nm);
-        let sizes = Sizes { pitch_nm: self.widest_nm() + gap_nm, span_nm: bundle_span_nm(&self.widths(), gap_nm, radius_nm), radius_nm };
+        let (gaps, radius_nm) = (self.neighbour_gaps(), self.radius.nm);
+        let widest_gap_nm = gaps.iter().copied().max().unwrap_or_else(|| self.gap_nm());
+        let sizes = Sizes { pitch_nm: self.widest_nm() + widest_gap_nm, span_nm: bundle_span_nm(&self.widths(), &gaps, radius_nm), radius_nm };
         Style { bend: Bend { posture: corners, flipped: self.diagonal_first }, offset: self.offset, sizes }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixed_tracks(&self) -> Option<Vec<&[Point]>> {
+        Some(self.fixed_ink.as_ref()?.tracks.iter().map(|(points, _)| points.as_slice()).collect())
     }
 
     /// The tracks of the preview validated for the latest request.
@@ -452,7 +706,8 @@ impl BundleTool {
     }
 }
 
-/// `hit` as a member of the group, with the width and clearance its net's rules give there.
+/// `hit` as a member of the group, with the width and clearance its net's rules give there. Its
+/// partner is left for the caller, who looks up the pairs of all picked nets at once.
 fn member(
     view: BoardView<'_>,
     hit: Hit,
@@ -467,7 +722,7 @@ fn member(
         width_nm = policy.track_width(explicit).map_err(|error| error.to_string())?;
         clearance_nm = clearance_nm.max(policy.clearance_nm().map_err(|error| error.to_string())?);
     }
-    Ok(Member { pad: hit.pad, membership, width_nm, clearance_nm })
+    Ok(Member { pad: hit.pad, membership, width_nm, clearance_nm, partner: None, wide: false })
 }
 
 /// A net's name for a message.
@@ -479,13 +734,8 @@ fn net_name(view: BoardView<'_>, membership: usize) -> String {
 fn pads_in(window: Rect, camera: &Camera, rect: Rect, view: BoardView<'_>, layer: Uuid) -> Vec<Hit> {
     let mut hits = Vec::new();
     for footprint in view.footprints() {
-        let id = footprint.id.clone();
-        for pad in footprint.pads {
-            let Some(center) = pad.contact_on(layer).filter(|center| window.contains(camera.screen(*center, rect))) else { continue };
-            if pad.net_membership.is_some() {
-                hits.push(Hit { pad: Pad { footprint: id.clone(), number: pad.number, center }, membership: pad.net_membership, over: true });
-            }
-        }
+        let inside = lands(&footprint, layer).filter(|(land, pad)| land.net_membership.is_some() && window.contains(camera.screen(pad.center, rect)));
+        hits.extend(inside.map(|(land, pad)| Hit { pad, membership: land.net_membership, over: true }));
     }
     hits
 }
@@ -514,6 +764,41 @@ fn end_pads(view: BoardView<'_>, layer: Uuid, draft: &Draft, hit: &Hit) -> Resul
     draft.members.iter().map(nearest).collect()
 }
 
+/// The middle of the pads that the tracks of `members` would end on, for each of `pads` that a click
+/// could choose, each place once.
+fn end_rows(pads: &Candidates, members: &[Member]) -> Vec<Point> {
+    let row = |net: usize, pad: &Pad| {
+        let end = |member: &Member| if member.membership == net { Some(pad.center) } else { Some(pads.nearest(member.membership, pad).ok()?.center) };
+        members.iter().map(end).collect::<Option<Vec<Point>>>().map(|ends| middle(ends.into_iter()))
+    };
+    let mut rows: Vec<Point> = Vec::new();
+    for net in members.iter().map(|member| member.membership) {
+        rows.extend(pads.on(net).filter_map(|pad| row(net, pad)));
+    }
+    rows.sort_unstable_by_key(|at| (at.x_nm, at.y_nm));
+    rows.dedup();
+    rows
+}
+
+/// The one of `rows` on the visible canvas that is nearest to the pointer. Lines through all the rows of a
+/// large board would hold the pointer nearly everywhere.
+fn nearest_row(rows: &[Point], pointer: Pos2, camera: &Camera, rect: Rect) -> Option<Point> {
+    let distance = |row: Point| camera.screen(row, rect).distance(pointer);
+    rows.iter().copied().filter(|row| rect.contains(camera.screen(*row, rect))).min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+}
+
+/// The free centerline point under the pointer: the grid point (see [`grid_from`]), moved onto the
+/// [`nearest_row`] or the horizontal or vertical line through it as [`to_middles`] does for a pair. With
+/// `snap_to_grid` false (Ctrl held) or snapping off in the pane the exact pointer position is used.
+fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> Target {
+    let at = grid_from(pointer, camera, rect, draft.middle(), snap_to_grid);
+    let Some(row) = nearest_row(&draft.rows, pointer, camera, rect).filter(|_| snap_to_grid && camera.snap_enabled()) else {
+        return Target::Free(at, None);
+    };
+    let (at, axes) = to_middles(pointer, camera, rect, at, (&[row], &[]));
+    Target::Free(at, (axes != (false, false)).then_some(OnRow { row, axes }))
+}
+
 /// The target under the pointer. A click is refused where end pads cannot be found and, once the
 /// route left its pads, on the copper of a pad of another net. Near the `open` ends that the tracks can
 /// join, the route runs to them.
@@ -525,7 +810,7 @@ fn target_at(
     (draft, open): (&Draft, &[Offer<'_>]),
     snap_to_grid: bool,
 ) -> (Target, Option<Refusal>) {
-    let free = Target::Free(grid_from(pointer, camera, rect, draft.middle(), snap_to_grid));
+    let free = free_point(pointer, camera, rect, draft, snap_to_grid);
     let Ok(layer) = Uuid::parse_str(&draft.layer) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
@@ -549,37 +834,90 @@ fn target_at(
     }
 }
 
-/// The centerline to `target`, with its sideways steps. `None` over a pad to pick.
-fn course(draft: &Draft, target: &Target, style: Style) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
-    let (to, free) = match target {
-        Target::Free(point) => (*point, true),
-        Target::Pads(pads) => (middle(pads.iter().map(|pad| pad.center)), false),
+/// The centerline to `target`, with its sideways steps. `None` without a draft, over a pad to pick, or
+/// where no centerline to open ends is found that the tracks meet them from.
+/// Where the command lays the tracks beside their centerline, the one to open ends leads as far beside
+/// them, so that tracks running straight on meet them.
+fn course(tool: &BundleTool, target: &Target, style: Style) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
+    let draft = tool.draft.as_ref()?;
+    match target {
+        Target::Free(point, on_row) => Some(free_course((&draft.course(), &draft.steps), *point, *on_row, style)),
+        Target::Pads(pads) => Some(course_to(&draft.course(), &draft.steps, middle(pads.iter().map(|pad| pad.center)), style, false)),
         Target::Open(group, meeting) => {
-            let (low, high) = bounds(draft.members.iter().map(|member| member.pad.center))?;
-            let approach = Approach::new(style, high.x_nm - low.x_nm > high.y_nm - low.y_nm, meeting.room_nm);
-            return Some(group.course(&draft.course(), &draft.steps, approach));
+            let approach = Approach::new(style, draft.side_by_side(), meeting.room_nm);
+            let reach = |left_nm| group.course(&draft.course(), &draft.steps, approach, left_nm);
+            // Which side is left follows from the way the route leaves its pads, which the new end can
+            // change. Without a course that agrees with its own side, the ends are not met.
+            let mut left_nm = 0.;
+            for _ in 0..3 {
+                let line = reach(left_nm);
+                let wanted = tool.middle_shift((&line.0, &line.1), meeting.gaps_nm);
+                if (wanted - left_nm).abs() <= 1. {
+                    return Some(line);
+                }
+                left_nm = wanted;
+            }
+            None
         }
-        Target::Pick(_) => return None,
-    };
-    Some(course_to(&draft.course(), &draft.steps, to, style, free))
+        Target::Pick(_) => None,
+    }
+}
+
+/// The fixed vertices and steps extended to the free `point`. A short leg beside the route's line is left
+/// out as for any free point, unless that would take the point off the row of end pads it lines up
+/// with; where rounded bends have no room for that leg, it is left out all the same.
+fn free_course((points, steps): (&[Point], &[SidewaysStep]), point: Point, on_row: Option<OnRow>, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
+    let settled = course_to(points, steps, point, style, true);
+    let lost = |on_row: OnRow| settled.0.last().is_some_and(|end| !on_row.keeps(*end));
+    if style.offset || !on_row.is_some_and(lost) {
+        return settled;
+    }
+    let exact = Style { sizes: Sizes { pitch_nm: 0, ..style.sizes }, ..style };
+    let exact = course_to(points, steps, point, exact, true);
+    if arcs_fit(&exact.0[points.len().saturating_sub(1)..], style) { exact } else { settled }
+}
+
+/// Whether every leg of `line` has room for a rounded bend of the whole group at both its ends. Always
+/// true with sharp corners.
+fn arcs_fit(line: &[Point], style: Style) -> bool {
+    let Sizes { span_nm, radius_nm, .. } = style.sizes;
+    // How much of a leg an arc takes up: the tangent of half the turn times the radius in the middle.
+    let turn = if style.bend.posture == Posture::Orthogonal { 1. } else { std::f64::consts::FRAC_PI_8.tan() };
+    let room = 2. * turn * (radius_nm as f64 + span_nm as f64 / 2.);
+    radius_nm <= 0 || line.windows(2).all(|leg| ((leg[1].x_nm - leg[0].x_nm) as f64).hypot((leg[1].y_nm - leg[0].y_nm) as f64) >= room)
 }
 
 /// The `pcb.route_bundle` parameters for the fixed centerline extended to `target`. The width is left
-/// to each net's rules unless one was chosen, and a corner radius of zero is left out. `None` with
+/// to each net's rules unless one was chosen, and a corner radius of zero is left out, as are the gap
+/// within pairs while no pair is picked and the wide gap while no net is chosen for it. `None` with
 /// fewer than two nets, over a pad to pick, or while the centerline has a single point.
 fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry_run: bool) -> Option<Value> {
     let draft = tool.draft.as_ref().filter(|draft| draft.members.len() > 1)?;
-    let (centerline, steps) = course(draft, target, tool.pending.map_or_else(|| tool.style(corners), |(_, _, style)| style))?;
+    let (centerline, steps) = course(tool, target, tool.pending.map_or_else(|| tool.style(corners), |(_, _, style)| style))?;
     if centerline.len() < 2 {
         return None;
     }
+    let [gap_nm, pair_gap_nm, wide_gap_nm] = match target {
+        Target::Open(_, meeting) => meeting.gaps_nm,
+        _ => tool.gaps().asked_nm,
+    };
     let mut params = json!({
-        "board": board, "layer": draft.layer, "centerline": centerline, "gap_nm": tool.gap_nm(),
-        "starts": draft.members.iter().map(|member| member.pad.address()).collect::<Vec<_>>(),
+        "board": board, "layer": draft.layer, "centerline": centerline, "gap_nm": gap_nm,
+        "starts": draft.members.iter().map(|member| member.pad.number_address()).collect::<Vec<_>>(),
         "expected_revision": draft.source.revision,
     });
     if let Some(width_nm) = tool.width_override {
         params["width_nm"] = json!(width_nm);
+    }
+    if tool.has_pairs() {
+        params["pair_gap_nm"] = json!(pair_gap_nm);
+    }
+    if tool.has_wide() {
+        params["wide_starts"] = draft.members.iter().enumerate().filter(|(_, member)| member.wide).map(|(index, _)| index).collect();
+        params["wide_gap_nm"] = json!(wide_gap_nm);
+    }
+    if tool.keep_spacing {
+        params["keep_start_spacing"] = json!(true);
     }
     if tool.radius.nm > 0 {
         params["corner_radius_nm"] = json!(tool.radius.nm);
@@ -588,13 +926,12 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
         params["sideways_steps"] = json!(steps);
     }
     if let Target::Pads(pads) = target {
-        params["ends"] = pads.iter().map(Pad::address).collect();
+        params["ends"] = pads.iter().map(Pad::number_address).collect();
     }
-    if let Target::Open(group, meeting) = target {
-        params["gap_nm"] = json!(meeting.gap_nm);
-        if meeting.ends {
-            params["ends"] = json!(group.joints.as_ref()?);
-        }
+    if let Target::Open(group, meeting) = target
+        && meeting.ends
+    {
+        params["ends"] = json!(group.joints.as_ref()?);
     }
     if dry_run {
         params["dry_run"] = json!(true);
@@ -612,7 +949,7 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
     }
     let target = match (target, draft.points.last()) {
         (Some(target), _) => target,
-        (None, Some(last)) => Target::Free(*last),
+        (None, Some(last)) => Target::Free(*last, None),
         (None, None) => return Err("Fix at least one point of the route before finishing it.".into()),
     };
     let params = params(tool, &target, state.corners, board, false).ok_or("Fix at least one point of the route before finishing it.")?;
@@ -630,19 +967,26 @@ enum BundleAction {
     Offset,
     /// Step the corner radius: up as positive.
     Radius(i32),
+    /// Step the track gap: up as positive.
+    Gap(i32),
+    /// Switch between closing up right after the pads and keeping their spacing.
+    KeepSpacing,
+    /// Give the member with this index the wide gap, or take it back.
+    Wide(usize),
     Cancel,
 }
 
 /// Present the tool's commands in the shared canvas menu. Escape cancels the same step as the canvas
-/// shortcut. `progress` is what [`BundleTool::progress`] gives. `keys` are the shortcuts of the larger
-/// and the smaller corner radius and of the switch between angle and offset. `corners` are the
-/// corners of the next leg and the key that switches them.
+/// shortcut. `progress` is what [`BundleTool::progress`] gives. `keys` are [`BundleTool::keys`]. `corners` are the
+/// corners of the next leg and the key that switches them. `keep_spacing` tells whether the pads' spacing is
+/// kept, and `wide` is what [`BundleTool::wide_at`] gives where the menu was opened.
 fn bundle_menu(
     ui: &mut Ui,
     progress: (usize, bool),
     offset: bool,
-    keys: &[String; 3],
+    keys: &[String; 5],
     (corners, corners_key): (Posture, &str),
+    (keep_spacing, wide): (bool, Option<(usize, bool)>),
 ) -> Option<BundleAction> {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.close();
@@ -664,6 +1008,19 @@ fn bundle_menu(
     }
     if MenuItem::new(if offset { "Turn towards the pointer" } else { "Step sideways" }).shortcut(&keys[2]).show(ui) {
         return Some(BundleAction::Offset);
+    }
+    menu::separator(ui);
+    for (label, shortcut, steps) in [("Larger track gap", &keys[3], 1), ("Smaller track gap", &keys[4], -1)] {
+        if MenuItem::new(label).shortcut(shortcut).show(ui) {
+            return Some(BundleAction::Gap(steps));
+        }
+    }
+    if MenuItem::new("Keep pad spacing").toggle(keep_spacing).show(ui) {
+        return Some(BundleAction::KeepSpacing);
+    }
+    // Disabled rather than left out away from a picked pad, so it can be found.
+    if MenuItem::new("Wider gap around this net").toggle(wide.is_some_and(|(_, wide)| wide)).enabled(wide.is_some()).show(ui) {
+        return wide.map(|(index, _)| BundleAction::Wide(index));
     }
     menu::separator(ui);
     for (label, shortcut, steps) in [("Larger corner radius", &keys[0], 1), ("Smaller corner radius", &keys[1], -1)] {
@@ -695,6 +1052,9 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
         .collect();
     let contacts: Vec<_> = hits.iter().map(|hit| hit.pad.center).collect();
     let policies = view.route_rules_for_points(&contacts, Some(layer_id)).map_err(|error| error.to_string())?;
+    let nets: Vec<usize> = hits.iter().filter_map(|hit| hit.membership).collect();
+    let pairs = saved_pairs(view, &nets);
+    let partner = |net: usize| pairs.iter().find_map(|found| Some(found.pair.partner(found.pair.role(net)?)));
     let mut draft = state.bundle.draft.take().unwrap_or_else(|| Draft {
         source,
         layer: layer.to_owned(),
@@ -702,6 +1062,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
         points: Vec::new(),
         steps: Vec::new(),
         ends: None,
+        rows: Vec::new(),
         open: Default::default(),
     });
     let mut refusal = if empty { Some("The box holds no pad with a net on this layer.".to_owned()) } else { None };
@@ -714,7 +1075,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
             break;
         }
         match member(view, hit, state.bundle.width_override, rules) {
-            Ok(member) => draft.members.push(member),
+            Ok(member) => draft.members.push(Member { partner: partner(member.membership), ..member }),
             Err(error) => refusal = Some(error),
         }
     }
@@ -800,8 +1161,12 @@ pub(super) fn interact(
     };
     let menu_open = response.context_menu_opened();
     let progress = state.bundle.progress();
+    // Only while the menu is open or opens, as it looks through the pads of the board.
+    let opened = (menu_open || response.secondary_clicked()).then(|| menu_anchor(response).or_else(|| response.hover_pos())).flatten();
+    let wide = opened.and_then(|pointer| state.bundle.wide_at(pointer, camera, rect, view));
     let action = menu::named_context(response, format!("canvas_menu:{}:route_bundle", source.view().0), |ui| {
-        bundle_menu(ui, progress, state.bundle.offset, &state.bundle.keys, (state.corners, &state.corners_key))
+        let corners = (state.corners, state.corners_key.as_str());
+        bundle_menu(ui, progress, state.bundle.offset, &state.bundle.keys, corners, (state.bundle.keep_spacing, wide))
     })
     .and_then(|menu| menu.inner);
     if action == Some(BundleAction::Cancel) {
@@ -842,11 +1207,27 @@ pub(super) fn interact(
         ui.ctx().request_repaint();
         return out;
     }
+    if let Some(BundleAction::Gap(steps)) = action {
+        state.bundle.gap.steps += steps;
+        ui.ctx().request_repaint();
+        return out;
+    }
+    if action == Some(BundleAction::KeepSpacing) {
+        state.bundle.keep_spacing = !state.bundle.keep_spacing;
+        return out;
+    }
+    if let Some(BundleAction::Wide(index)) = action {
+        state.bundle.toggle_wide(index);
+        return out;
+    }
     if keys.backspace || action == Some(BundleAction::Back) {
         if let Some(draft) = &mut state.bundle.draft {
             state.preparation.cancel();
             if !draft.back() {
                 state.bundle.drop_draft();
+            } else {
+                state.bundle.fixed_ink = None;
+                state.bundle.refresh_fixed = !draft.points.is_empty();
             }
         }
         return out;
@@ -917,9 +1298,9 @@ pub(super) fn interact(
             Ok(command) => out.command = Some(command),
             Err(error) => out.error = Some(error),
         },
-        Target::Free(_) if draft.members.len() < 2 => out.error = Some("Pick at least two pads on different nets.".into()),
-        Target::Free(at) => {
-            state.bundle.pending = Some((at, response.double_clicked() && left, state.bundle.style(state.corners)));
+        Target::Free(..) if draft.members.len() < 2 => out.error = Some("Pick at least two pads on different nets.".into()),
+        Target::Free(at, on_row) => {
+            state.bundle.pending = Some(((at, on_row), response.double_clicked() && left, state.bundle.style(state.corners)));
             settle_click(state, view.target.board, &mut out);
             if state.bundle.pending.is_some() {
                 ui.ctx().request_repaint();
@@ -939,8 +1320,8 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     if state.bundle.hold_click {
         return;
     }
-    let Some((at, finish, style)) = state.bundle.pending else { return };
-    let target = Target::Free(at);
+    let Some(((at, on_row), finish, style)) = state.bundle.pending else { return };
+    let target = Target::Free(at, on_row);
     let Some(request) = params(&state.bundle, &target, corners, board, true) else {
         state.bundle.pending = None;
         return;
@@ -953,13 +1334,13 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         state.bundle.pending = None;
         return;
     }
-    if state.preparation.ready_report().is_none() {
-        return;
-    }
+    let Some(report) = state.preparation.ready_report() else { return };
     state.bundle.pending = None;
+    let Some((points, steps)) = course(&state.bundle, &target, style).filter(|(points, _)| points.len() > 1) else { return };
     let Some(draft) = &mut state.bundle.draft else { return };
-    let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1) else { return };
     out.advanced = draft.points != points || draft.steps != steps;
+    state.bundle.fixed_ink = Shown::from_report(request, &report["route_bundle"]);
+    state.bundle.refresh_fixed = false;
     (draft.points, draft.steps) = (points, steps);
     if finish {
         match commit(state, board, None) {
@@ -972,14 +1353,14 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
 /// Request the dry run for the pointer's current target on the view's copper worker, and adopt its
 /// tracks once they answer the latest request, as [`super::pair::prepare_preview`] does for a pair.
 /// Nothing is requested over a pad to pick or while a box is drawn.
-pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
+pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>, hatch: bool) {
     let rect = response.rect;
     let Some(draft) = &state.bundle.draft else { return };
     if state.preparation.committing() || Some(draft.layer.as_str()) != active {
         return;
     }
-    if let Some((at, _, _)) = state.bundle.pending {
-        (state.bundle.target, state.bundle.off_route) = (Some(Target::Free(at)), None);
+    if let Some(((at, on_row), _, _)) = state.bundle.pending {
+        (state.bundle.target, state.bundle.off_route) = (Some(Target::Free(at, on_row)), None);
     } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pad whose group cannot find its ends is refused, so nothing is previewed there.
@@ -996,8 +1377,12 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     let source = draft.source;
     let tool = &state.bundle;
-    let request =
-        tool.target.as_ref().filter(|_| tool.box_start.is_none()).and_then(|target| params(tool, target, state.corners, view.target.board, true));
+    let refresh = hatch && tool.refresh_fixed && tool.pending.is_none();
+    let request = if refresh {
+        draft.points.last().and_then(|at| params(tool, &Target::Free(*at, None), state.corners, view.target.board, true))
+    } else {
+        tool.target.as_ref().filter(|_| tool.box_start.is_none()).and_then(|target| params(tool, target, state.corners, view.target.board, true))
+    };
     let Some(params) = request else {
         state.preparation.cancel();
         state.bundle.requested = None;
@@ -1009,6 +1394,15 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     let shown = state.preparation.ready_report().and_then(|report| Shown::from_report(params.clone(), &report["route_bundle"]));
     let tool = &mut state.bundle;
+    if refresh {
+        tool.requested = None;
+        if state.preparation.ready() || state.preparation.refusal().is_some() {
+            tool.fixed_ink = shown;
+            tool.refresh_fixed = false;
+            response.ctx.request_repaint();
+        }
+        return;
+    }
     tool.requested = Some(params);
     if shown.is_some() {
         tool.shown = shown;
@@ -1017,7 +1411,8 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 
 /// Paint the draft: the tracks of the latest validated preview with their clearance halo (dimmed while
 /// a newer request is pending or was refused), the centerline, markers on the picked and the end pads,
-/// the box of a drag, and the routing crosshair.
+/// the line to a row of end pads that the route lines up with, the box of a drag, and the routing crosshair.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &egui::Painter,
     response: &Response,
@@ -1026,6 +1421,7 @@ pub(super) fn paint(
     state: &State,
     active: Option<&str>,
     appearance: &Appearance,
+    hatch: bool,
 ) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
@@ -1046,16 +1442,21 @@ pub(super) fn paint(
             let clearance = width_px(camera, rect, draft.members.iter().map(|member| member.clearance_nm).max().unwrap_or_default());
             let color = layer_color(view, appearance, &draft.layer);
             for clearance in [Some(clearance), None] {
-                for (track, width_nm) in &shown.tracks {
-                    let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
-                    pcbcraft_chrome::board::routing_path(p, path, width_px(camera, rect, *width_nm), clearance, color);
+                for (index, (track, width_nm)) in shown.tracks.iter().enumerate() {
+                    if hatch && current && clearance.is_none() && state.preparation.committing_params().is_none() {
+                        let fixed = tool.fixed_ink.as_ref().and_then(|old| old.tracks.get(index)).map_or(&[][..], |(points, _)| points.as_slice());
+                        super::paint_member(p, track, fixed, |pt| camera.screen(pt, rect), width_px(camera, rect, *width_nm), color);
+                    } else {
+                        let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
+                        pcbcraft_chrome::board::routing_path(p, path, width_px(camera, rect, *width_nm), clearance, color);
+                    }
                 }
             }
         }
         let style = tool.pending.map_or_else(|| tool.style(state.corners), |(_, _, style)| style);
         let mut settled = None;
         if let Some(target) = tool.target.as_ref().filter(|_| draft.members.len() > 1 && tool.box_start.is_none())
-            && let Some((points, steps)) = course(draft, target, style)
+            && let Some((points, steps)) = course(tool, target, style)
         {
             let guide = pair_centerline(&points, &steps, style.sizes.span_nm, style.sizes.radius_nm).unwrap_or(points);
             settled = guide.last().copied();
@@ -1079,7 +1480,14 @@ pub(super) fn paint(
                 aim = Some((middle(pads.iter().map(|pad| pad.center)), true));
             }
             // A click fixes the settled point that the guide ends on, not the pointer's grid point.
-            Some(Target::Free(point)) => aim = Some((settled.unwrap_or(*point), false)),
+            Some(Target::Free(point, on_row)) => {
+                let end = settled.unwrap_or(*point);
+                // A point lined up with a row of end pads shows the line to the middle of the row.
+                if let Some(OnRow { row, .. }) = on_row.filter(|on_row| on_row.keeps(end) && on_row.row != end) {
+                    pcbcraft_chrome::board::drawing_alignment(painter, [camera.screen(row, rect), camera.screen(end, rect)]);
+                }
+                aim = Some((end, false));
+            }
             Some(Target::Pick(pad)) => aim = Some((pad.center, true)),
             None => {}
         }
@@ -1100,5 +1508,46 @@ pub(super) fn paint(
             Some(reason) => label_at(painter, pointer, reason),
             None => tool.note.paint(painter, pointer),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MM: i64 = 1_000_000;
+
+    fn p(x_nm: i64, y_nm: i64) -> Point {
+        Point { x_nm, y_nm }
+    }
+
+    /// Only the row nearest the pointer counts, and only while it is on the canvas.
+    #[test]
+    fn the_nearest_visible_row_is_lined_up_with() {
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1000., 800.));
+        let [near, far, outside] = [(600., 400.), (200., 100.), (700., 900.)].map(|(x, y)| camera.unsnapped(egui::pos2(x, y), rect));
+        let rows = [far, outside, near];
+        assert_eq!(nearest_row(&rows, egui::pos2(650., 780.), &camera, rect), Some(near), "the one below the canvas is nearer");
+        assert_eq!(nearest_row(&rows, egui::pos2(200., 300.), &camera, rect), Some(far));
+        assert_eq!(nearest_row(&[outside], egui::pos2(700., 790.), &camera, rect), None);
+    }
+
+    /// A row a little beside the route's line is reached with a short 45° leg instead of being missed by
+    /// that little, unless rounded bends have no room there.
+    #[test]
+    fn a_course_stays_on_the_line_to_a_row() {
+        let fixed = [p(0, 0), p(0, -2 * MM)];
+        let at = p(50_000, -6 * MM);
+        let on_row = Some(OnRow { row: p(50_000, -20 * MM), axes: (true, false) });
+        let end = |on_row, radius_nm| {
+            let sizes = Sizes { pitch_nm: 400_000, span_nm: 1_200_000, radius_nm };
+            let (line, steps) = free_course((&fixed, &[]), at, on_row, Style { bend: Bend::default(), offset: false, sizes });
+            assert!(steps.is_empty() && line.starts_with(&fixed), "{line:?}");
+            line[line.len() - 1]
+        };
+        assert_eq!(end(None, 0), p(0, -6 * MM), "a free point runs straight on");
+        assert_eq!(end(on_row, 0), at);
+        assert_eq!(end(on_row, 500_000), p(0, -6 * MM), "no room for the arcs");
     }
 }

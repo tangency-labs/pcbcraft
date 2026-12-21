@@ -96,6 +96,31 @@ fn a_bare_board_weighs_its_laminate_and_copper() {
     }
 }
 
+/// Only copper on the board weighs: not a track inside a cutout or beside the board, and of one that
+/// crosses the edge the part on the board.
+#[test]
+fn copper_off_the_board_weighs_nothing() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    thickness(&mut s, Some(35_000), Some(1_500_000), None);
+    let layers = copper_layers(&s);
+    for [(x1, y1), (x2, y2)] in [[(12, 25), (18, 25)], [(50, 10), (55, 10)], [(35, 10), (45, 10)], [(5, 30), (15, 30)]] {
+        let points = [json!({"x_nm":x1 * MM,"y_nm":y1 * MM}), json!({"x_nm":x2 * MM,"y_nm":y2 * MM})];
+        apply(&mut s, ADD_TRACKS, json!({"layer":layers[0],"width_nm":MM,"points":points}));
+    }
+    // Drawn after the tracks, as a track off the board is refused.
+    outline_square(&mut s, 0, 0, 40);
+    outline_square(&mut s, 10, 20, 15);
+
+    let mass = report(&mut s, json!({}));
+    // 5 mm of the track over the board edge and 5 mm of the one over the edge of the cutout, each with
+    // one round end.
+    let area = 2. * (5. + std::f64::consts::PI / 8.);
+    near(&mass["bare_board"]["copper"][0]["area_nm2"]["value"], area * 1e12);
+    near(&mass["bare_board"]["copper"][0]["mass_mg"]["value"], area * 0.035 * 8.96);
+}
+
 /// The finished thickness stands in for dielectrics without one. With neither, or with an unpoured
 /// zone, the total is unknown and the reason says what to do.
 #[test]

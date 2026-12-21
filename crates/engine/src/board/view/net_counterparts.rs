@@ -54,6 +54,12 @@ impl BoardView<'_> {
         name.or_else(|| self.project.board_intent_memberships().names.remove(&index))
     }
 
+    /// Named board-local and assigned memberships, including routes without pad contacts.
+    /// Indices are meaningful only in this board snapshot.
+    pub fn net_intent_names(self) -> BTreeMap<usize, String> {
+        self.project.board_intent_memberships().names
+    }
+
     /// Sorted, deduplicated net-class UUIDs currently bound to persistent net `net` in this
     /// project's net registry, filtered to classes present in the project's net-class catalog.
     pub fn net_class_ids(self, net: uuid::Uuid) -> Vec<uuid::Uuid> {

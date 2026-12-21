@@ -988,7 +988,7 @@ fn metal_base_reopens_current_and_preserves_board_bytes_on_schematic_save() {
     let snapshot = crate::project_files::metal_base_test_snapshot();
     let board_path = snapshot.board_document_path().unwrap();
     let mut original = encode_documents(snapshot).unwrap();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&original[&board_path]).unwrap()["format"], "pcbcraft-board/97");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&original[&board_path]).unwrap()["format"], "pcbcraft-board/100");
     original.get_mut(&board_path).unwrap().extend_from_slice(b"\n \t");
     let root = dir.path().join("metal-base");
     let archive = dir.path().join("metal-base.pc");
@@ -1039,7 +1039,7 @@ fn zone_hole_board_format_retains_exact_native_bytes() {
     apply(
         &mut session,
         ADD_ZONE,
-        json!({"layer":layer,"net":registry["nets"][0]["id"],"points":ring(0,8_000_000),"holes":[ring(2_000_000,4_000_000)]}),
+        json!({"layer":layer,"net":registry["nets"][0]["id"],"points":ring(0,8_000_000),"holes":[ring(2_000_000,4_000_000)],"options":pcbcraft_engine::board::zones::Options::default()}),
     );
 
     let snapshot = session.snapshot().unwrap();

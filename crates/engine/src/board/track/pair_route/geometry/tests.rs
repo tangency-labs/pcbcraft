@@ -300,3 +300,23 @@ fn a_rounded_path_follows_the_arc_instead_of_the_corner() {
     let tight = [p(0, 0), p(MM, 0), p(MM, MM)];
     assert_eq!(rounded_path(&tight, 2 * MM), tight);
 }
+
+/// Moving a line sideways rounds its points, which can make a diagonal 90° turn a little sharper. That
+/// turn stays allowed, and a sharper one is still refused, also between short segments.
+#[test]
+fn a_right_angle_stays_allowed_after_rounding() {
+    let um = |x: i64, y: i64| Point { x_nm: x * 1_000, y_nm: y * 1_000 };
+    let line = [um(10_000, 21_800), um(15_000, 21_800), um(25_000, 11_800), um(35_000, 21_800)];
+    let mut rounded_sharper = false;
+    for left in [-200_000., 200_000.] {
+        let moved = beside(&line, left);
+        let turn = dot(direction(moved[1], moved[2]), direction(moved[2], moved[3]));
+        rounded_sharper |= turn < -1e-9;
+        assert_eq!(check_turns(&moved, &[0, 1, 2, 3], &[], &[]), Ok(()), "{left}");
+    }
+    assert!(rounded_sharper, "the line has a turn that rounding makes sharper");
+    for size in [10, 1_000_000] {
+        let sharp = [(0, 0), (size, 0), (0, size)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+        assert!(check_turns(&sharp, &[0, 1, 2], &[], &[]).is_err(), "{size}");
+    }
+}

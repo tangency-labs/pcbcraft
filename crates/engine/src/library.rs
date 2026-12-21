@@ -996,7 +996,7 @@ fn shape(file: ShapeFile, reach_nm: i64) -> Result<Shape, String> {
 
 /// IDs are 1 to 64 lowercase letters, digits and inner hyphens, so they read well in project
 /// files and command parameters.
-fn check_id(id: &str) -> Result<(), String> {
+pub(crate) fn check_id(id: &str) -> Result<(), String> {
     let valid = (1..=64).contains(&id.len())
         && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         && !id.starts_with('-')

@@ -28,6 +28,7 @@ pub const SET_OUTLINE_FROM_DRAWINGS: &str = "pcb.set_outline_from_drawings";
 pub(crate) const MAX_ITEMS: usize = 512;
 
 mod outline_selection;
+mod stretch;
 pub(crate) const MAX_POINTS: usize = 256;
 pub(crate) const MAX_TOTAL_POINTS: usize = 4096;
 pub(crate) const MAX_FILLED_POINTS: usize = 2048;

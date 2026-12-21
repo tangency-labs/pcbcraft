@@ -25,8 +25,8 @@ deleted. **Inner copper** is unavailable on a board without inner copper.
 **Save this view…** stores, under a name you choose:
 
 - which layers are shown and which are hidden;
-- the overlay choices: ratsnest, net names, net colors, dimmed inactive layers, dimensions
-  and relations;
+- the overlay choices: ratsnest, net names, net colors, dimmed inactive layers, dimensions,
+  relations and test points;
 - the [selection filters](../editor-guide.md);
 - the active layer.
 

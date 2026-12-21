@@ -146,7 +146,7 @@ A pad that one spoke reaches still joins the zone, and DRC reports it as
 gets no copper from the zone, and its airwire stays. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
-**Minimum copper width** in zone Properties (`min_width_nm`, 0 by default) removes
+**Minimum copper width** in zone Properties (`min_width_nm`, 0.15 mm in a new zone) removes
 every part of the fill narrower than that width. Each island is shrunk by half
 the width and grown back by the same distance. For complex islands, the
 engine checks the offset curves against the original boundaries and verifies
@@ -154,7 +154,11 @@ that the result stays within the island. If those checks are inconclusive,
 it uses the general offset calculation and clips the result to the island.
 Necks, slivers and spikes narrower than the width disappear, which also removes
 the narrow strips and near-folded corners that fabrication export refuses
-(see below). A removed neck can split an island in two. An island with no
+(see below). A removed neck can split an island in two. Between two rounded
+clearances only slightly closer together than the width, shrinking and growing
+would leave a thinner neck, or two ends that almost touch. The engine cuts such
+a place with a slot 0.1 mm wide, or as wide as the minimum width if that is less,
+so the copper there is either wide enough or clearly separated. An island with no
 part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
 wider copper and inside corners are unchanged. Thermal spokes are never drawn
@@ -177,7 +181,7 @@ own spoke width; pad and footprint overrides are raised the same way without a
 warning, and an override wider than the minimum width keeps its own width.
 A zone on several copper layers applies its minimum width to each layer's fill
 separately, so a neck on any of its layers is removed there.
-The default of 0 leaves existing fills unchanged.
+A value of 0, also in zones saved without the setting, keeps every part of the fill.
 
 ### Hatched fill
 
@@ -412,7 +416,8 @@ each 10000–10000000 nm, and optional `angle_mdeg`, 0 to 89999). The commands r
 `min_unconnected_island_area_nm2` together with
 `remove_unconnected_islands: true`. Omitted options on creation use priority 0,
 inherited clearance, 0.3 mm gap/spoke width, thermal connections, zero minimum
-area, no unconnected island removal and no minimum width.
+area, no unconnected island removal and a 0.15 mm minimum width. An options object without
+`min_width_nm` means 0.
 An omitted `clearance_nm` within a replacement options object restores inherited
 clearance. Explicit stored null is not an alternate encoding.
 
@@ -431,8 +436,8 @@ whose settings, with class thermal settings applied, are valid but probably unin
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
 
-In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** displaying a
-compact board overview above a table of each copper pour's net, layer, priority, pieces, coverage
+In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** panel displaying a
+board overview above a table of each copper pour's net, layer, priority, pieces, coverage
 percentage and stitching via count from the same fill summary. The overview shows the board
 outline and pours across all copper layers. It outlines the selected pour in its layer color and
 marks the visible canvas region with a dashed rectangle when zoomed in. Filled copper appears
@@ -442,6 +447,10 @@ highlight a pour on the canvas and in the overview without panning. Click the ov
 the canvas on that pour at the current zoom. If its layer is hidden, only the highlighted pour is
 temporarily shown. Stepping to another pour or closing the inspector clears that preview without
 changing layer visibility or the board.
+
+The Pour Inspector has its own panel, so Properties stays visible while it is open. It docks on
+the right above Selection filters by default, and can dock left or float. Drag its edge to
+make it wider, or float it and drag its edges to resize it; the overview grows with the panel.
 
 ### Fill geometry
 

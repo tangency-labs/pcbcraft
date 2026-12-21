@@ -215,7 +215,7 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
     let (project, folder) = read_project_with(path, |root| Ok((load(root)?, root.to_owned())))?;
     let mut project = pcbcraft_engine::persistence::prepare_opened(project)?;
-    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), None);
+    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), &[]);
     Ok(project)
 }
 
@@ -621,6 +621,21 @@ mod tests {
         save(&root, Some(&before), &after, &mut |_| Ok(())).unwrap();
         assert_eq!(load(&root).unwrap(), after);
         assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+    }
+
+    /// A project with voltage rating rules owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_rating_rules_project_owns_comments_from_the_first_one() {
+        let rule = serde_json::json!({"category":{"library":"rating-test","id":"capacitor"},"field":"fixture:voltage-rating","percent":50});
+        check_comments_folder_ownership("pcbcraft-project/81", "rating_rules", serde_json::json!([rule]));
+    }
+
+    /// A project with waived ERC findings owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_waiver_project_owns_comments_from_the_first_one() {
+        let waiver =
+            serde_json::json!({"finding":{"key":"no_connect:component-1:1"},"circuit":"0123456789abcdef0123456789abcdef","reason":"Not used"});
+        check_comments_folder_ownership("pcbcraft-project/82", "erc_waivers", serde_json::json!([waiver]));
     }
 
     /// Capture every name and file byte so previews cannot silently create locks or recover data.

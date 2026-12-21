@@ -49,7 +49,7 @@ fn promote(h: &mut Harness<'_, PcbApp>, symbol: &str, terminal: &str) -> String 
 /// terminal 2 joins the two other pads. With `pair`, terminal 1's net is the positive and
 /// terminal 2's the negative member of the saved pair `USB_D`; otherwise both nets are
 /// promoted but in no pair.
-pub(super) fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
+pub(crate) fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
     pair_board_at(pair, p(0, 0))
 }
 
@@ -314,6 +314,32 @@ fn the_first_click_fixes_the_join_and_slash_switches_where_the_tracks_converge()
     h.key_press(Key::Backspace);
     h.run();
     assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0)].as_slice()), "Backspace takes the join and its stub");
+}
+
+#[test]
+fn undo_rebuilds_pair_preview_ink_before_rehover() {
+    let mut h = pair_board(true);
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    start_pair(&mut h);
+    let join = p(0, -1_270_000);
+    hover_until_previewed(&mut h, join);
+    click_board(&mut h, join);
+    let fixed = |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.pair.fixed_tracks().map(|paths| paths.map(<[Point]>::to_vec));
+    let stub_paths = fixed(&h).unwrap();
+    let next = p(0, -2_540_000);
+    hover_until_previewed(&mut h, next);
+    click_board(&mut h, next);
+    let extended = fixed(&h).unwrap();
+    assert_ne!(extended, stub_paths);
+    h.key_press(Key::Backspace);
+    h.run();
+    hover_until_previewed(&mut h, next);
+    assert_eq!(fixed(&h), Some(stub_paths));
+    assert_eq!(h.state().views.active.board.tracks.pair.preview_tracks().unwrap().map(<[Point]>::to_vec), extended);
+    h.key_press(Key::Backspace);
+    h.run();
+    hover_until_previewed(&mut h, join);
+    assert_eq!(fixed(&h), None, "the re-hovered join must hatch from the pads");
 }
 
 /// User report on 0.3.0: the first click fixed the join there and the coupled stub ran on one
@@ -687,9 +713,10 @@ pub(super) fn marked(h: &Harness<'_, PcbApp>) -> Vec<(String, String)> {
     let board = project.board_view(project.board_target().unwrap()).unwrap();
     let pads = board.footprints().flat_map(|footprint| {
         let id = footprint.id.clone();
-        footprint.pads.into_iter().map(move |pad| (id.clone(), pad.number))
+        footprint.pads.into_iter().map(move |pad| (id.clone(), pad.number, pad.center))
     });
-    let mut marked: Vec<_> = pads.filter(|(footprint, number)| ends.contains(footprint, number)).collect();
+    let marked = pads.filter(|(footprint, number, center)| ends.contains(footprint, number, |middle| middle == *center));
+    let mut marked: Vec<_> = marked.map(|(footprint, number, _)| (footprint, number)).collect();
     marked.sort();
     marked
 }
@@ -763,6 +790,70 @@ fn a_pointer_behind_a_via_pair_routes_straight_back() {
     assert_eq!(centerline[via + 1].x_nm, 0, "leave the via straight back: {centerline:?}");
     assert!(centerline[via + 1].y_nm > centerline[via].y_nm);
     assert_eq!(centerline.last(), Some(&p(508_000, -3_810_000)), "then reach the snapped pointer");
+}
+
+/// After **V**, open ends to the side of the via pair, on its line or slightly off it, are reached
+/// with the via pair in place: the route leaves it straight on and bends after that (#1571).
+#[test]
+fn open_ends_beside_a_via_pair_are_reached_after_its_straight_exit() {
+    let via = p(5_080_000, -7_620_000);
+    for (off, radius) in [(40_000, 0), (-40_000, 0), (0, 0), (40_000, 300_000), (-40_000, 300_000)] {
+        let mut h = pair_board(true);
+        let bottom = layer_named(&h, "Bottom");
+        let right = footprint_at(&h, PITCH);
+        let pair = &mut h.state_mut().views.active.board.tracks.pair;
+        pair.select(crate::board_tracks::pair::Size::Radius, radius).unwrap();
+        let [width, gap] = [crate::board_tracks::pair::Size::Width, crate::board_tracks::pair::Size::Gap].map(|size| pair.size(size));
+        // The half from the right pads comes back on Bottom and ends above the via pair to come.
+        let ends = p(via.x_nm + off, -5_080_000);
+        let half = json!({
+            "pair": h.state().session.project().unwrap().differential_pairs()[0].id,
+            "layer": layer_named(&h, "Top"),
+            "centerline": [p(PITCH, 0), p(PITCH, -2_540_000), p(7_620_000, -2_540_000), p(ends.x_nm, -2_540_000), ends],
+            "layer_changes": [{"at":2,"layer":bottom}],
+            "width_nm": width, "gap_nm": gap,
+            "start_positive": {"footprint":right,"pad":"1"}, "start_negative": {"footprint":right,"pad":"2"},
+            "expected_revision": h.state().session.revision(),
+        });
+        h.state_mut().run(ROUTE_PAIR, &half);
+        assert_eq!(h.state().message, None);
+        h.run();
+
+        start_pair(&mut h);
+        click_board(&mut h, p(0, -1_270_000));
+        click_board(&mut h, p(0, via.y_nm));
+        via_pair_at(&mut h, via);
+        let case = format!("{off} nm off, radius {radius}");
+        hover_until_previewed(&mut h, ends);
+        let pair = &h.state().views.active.board.tracks.pair;
+        let request = pair.requested().unwrap().clone();
+        assert_eq!(pair.preview_vias().map(<[Point]>::len), Some(2), "{case}: {:?}", h.state().views.active.board.tracks.preparation_status());
+        let line: Vec<Point> = serde_json::from_value(request["centerline"].clone()).unwrap();
+        assert_eq!(line.last(), Some(&ends), "{case}");
+        let at_via = request["layer_changes"][0]["at"].as_u64().unwrap() as usize;
+        assert_eq!(line[at_via], via, "{case}: the via pair stays");
+        assert!(line[at_via + 1].y_nm == via.y_nm && line[at_via + 1].x_nm > via.x_nm, "{case}: straight on from it: {line:?}");
+
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+        click_board(&mut h, ends);
+        for _ in 0..300 {
+            if h.state().session.revision() != revision {
+                break;
+            }
+            h.step();
+        }
+        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1), "{case}");
+        let gui = (geometry(&tracks(&h)), via_geometry(&h));
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "{case}: one Undo");
+        let mut params = request;
+        params.as_object_mut().unwrap().remove("dry_run");
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().session.execute(ROUTE_PAIR, &params).unwrap();
+        assert_eq!((geometry(&tracks(&h)), via_geometry(&h)), gui, "{case}: the canvas and MCP add the same copper");
+    }
 }
 
 /// Board vias as `(centre, diameter, drill)`, sorted, for comparing two routes.

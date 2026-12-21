@@ -67,6 +67,8 @@ pub const PREVIEW_LOCAL_FOOTPRINT: &str = "library.preview_local_footprint";
 pub const APPLY_LOCAL_FOOTPRINT: &str = "library.apply_local_footprint";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
+/// Read the terminal map of a specific package on an exact published generic part.
+pub const PART_PIN_MAP: &str = "library.part_pin_map";
 /// Review package terminal-to-pad maps and inspect all pads and terminals in natural order.
 pub const REVIEW_PACKAGE_MAP: &str = "library.review_package_map";
 /// Read one symbol definition's pins, drawings and default fields from a loaded library record
@@ -124,7 +126,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 26] = [
+pub(crate) const COMMANDS: [Command; 27] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -231,6 +233,17 @@ pub(crate) const COMMANDS: [Command; 26] = [
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
+        id: PART_PIN_MAP,
+        title: "Read Part Pin Map",
+        summary: "Read a published package's pin map. Return names, electrical types and pad IDs in native symbol order, plus unconnected pads.",
+        params: &[
+            Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
+            Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+            Param { name: "package", summary: "Package ID in this part definition", required: true, kind: ParamKind::LibrarySource },
         ],
     },
     Command {
@@ -428,7 +441,7 @@ pub(crate) const COMMANDS: [Command; 26] = [
     Command {
         id: PREVIEW_PIN_TABLE,
         title: "Preview symbol pin table",
-        summary: "Parse and validate a CSV or TSV pin table and report per-row findings and unit layout estimates. Creates no pins and changes no document.",
+        summary: "Preview a CSV or TSV pin table. Report per-row findings, unit layout estimates and an optional re-import diff against an existing symbol. Creates no pins and changes no document.",
         params: &[
             Param {
                 name: "text",
@@ -453,6 +466,12 @@ pub(crate) const COMMANDS: [Command; 26] = [
                 summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number (single index or list of 1-8 indices with optional number_separator), name, electrical_type, unit and side; omitted or out-of-range fields stay unmapped, and the reply echoes mapping and guessed_columns",
                 required: false,
                 kind: ParamKind::PinTableMapping,
+            },
+            Param {
+                name: "item",
+                summary: "Optional captured native symbol authoring envelope to diff the validated pin table against",
+                required: false,
+                kind: ParamKind::AuthoringItem,
             },
         ],
     },
@@ -563,7 +582,7 @@ pub(crate) const COMMANDS: [Command; 26] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number and package-map findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring and paste area-ratio findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
@@ -644,6 +663,13 @@ pub struct Key {
     pub kind: Kind,
     pub id: String,
     pub revision: u32,
+}
+
+impl Key {
+    /// Name this revision in a status, for example `Symbol parts-demo/resistor r1`.
+    fn describe(&self) -> String {
+        format!("{:?} {}/{} r{}", self.kind, self.library, self.id, self.revision)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -770,8 +796,223 @@ pub struct NativeSource {
     reference_images: BTreeMap<String, Arc<[u8]>>,
     /// Where Embed reads this library's model bytes; none for sources loaded from documents.
     model_reader: Option<model_assets::ModelReader>,
+    git: Option<GitOrigin>,
+    git_history: GitHistory,
 }
+
+/// Immutable addresses retained even after a record leaves this registration's tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHistory {
+    items: Vec<(Key, String)>,
+    assertions: Vec<(Reference, String)>,
+}
+
+impl GitHistory {
+    /// Name the first record that `other` remembers with a different fingerprint, if any.
+    fn conflict(&self, other: &Self) -> Option<String> {
+        fn differs<'a, K: Ord>(left: &'a [(K, String)], right: &[(K, String)]) -> Option<&'a K> {
+            left.iter().find(|(key, digest)| right.binary_search_by(|(k, _)| k.cmp(key)).is_ok_and(|i| right[i].1 != *digest)).map(|(key, _)| key)
+        }
+        if let Some(key) = differs(&self.items, &other.items) {
+            return Some(key.describe());
+        }
+        differs(&self.assertions, &other.assertions).map(|a| format!("lifecycle assertion {}/{} r{}", a.library, a.id, a.revision))
+    }
+}
+
+/// Why an offline restore could not stage a cached Git library.
+enum Refusal {
+    /// The catalog refused the snapshot itself, for example for its size or its history.
+    Install(String),
+    /// Staging it breaks a part, symbol category or manufacturer record that resolves live.
+    Breaks(String),
+}
+
+impl Refusal {
+    fn message(self) -> String {
+        match self {
+            Self::Install(message) | Self::Breaks(message) => message,
+        }
+    }
+}
+
+/// Rounds of one joint try in an offline restore: the libraries together, then once more without
+/// the ones that failed beside them.
+const GIT_RESTORE_ROUNDS: usize = 2;
+
+/// I7 Bounded. With D libraries deferred at the start of an offline restore, the restore runs at
+/// most D passes. One pass stages at most `GIT_RESTORE_CHECKS * D` libraries and makes at most
+/// `GIT_RESTORE_CHECKS * D` `validate_git` calls: each library is staged and validated at most
+/// [`GIT_RESTORE_ROUNDS`] times in the batch of step 1, once alone in step 2, and at most
+/// [`GIT_RESTORE_ROUNDS`] times when the libraries picked in step 2 are published together.
+const GIT_RESTORE_CHECKS: usize = 2 * GIT_RESTORE_ROUNDS + 1;
+
+/// The work of one offline restore pass, counted against [`GIT_RESTORE_CHECKS`].
+#[derive(Clone, Copy, Debug, Default)]
+struct RestoreWork {
+    /// Libraries staged on a candidate catalog, each with its check of live consumers.
+    stagings: usize,
+    /// `validate_git` calls.
+    validations: usize,
+}
+
+impl RestoreWork {
+    /// Validate `source` on the candidate catalog it is staged in, and count the validation.
+    fn validate(&mut self, candidate: &Catalog, source: &NativeSource) -> Result<(), CommandError> {
+        self.validations += 1;
+        candidate.validate_git(source)
+    }
+}
+
+/// The suffix that names the registration holding the other side of a conflict, when known.
+fn in_source(holder: Option<&String>) -> String {
+    holder.map(|id| format!(" in library source {id}")).unwrap_or_default()
+}
+
+/// Portable repository coordinates. Transport state stays in the personal registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitOrigin {
+    /// Credential-free repository address.
+    pub origin: String,
+    /// Exact peeled commit.
+    pub commit: String,
+    /// Library root within that commit.
+    pub folder: String,
+    /// SHA-256 over the ordered native document map.
+    pub snapshot_sha256: String,
+}
+
+impl GitOrigin {
+    /// Validate portable coordinates both when connecting and when reading project pins.
+    pub fn valid_location(origin: &str, folder: &str) -> bool {
+        let safe = |path: &str| {
+            path.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+        };
+        let https = origin
+            .strip_prefix("https://")
+            .and_then(|url| url.split_once('/'))
+            .is_some_and(|(host, path)| !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) && safe(path));
+        let local = origin.starts_with('/') && !origin.starts_with("//")
+            || (origin.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && matches!(origin.as_bytes().get(1..3), Some(b":\\" | b":/")));
+        origin.len() <= 1024
+            && !origin.contains(['@', '?', '#'])
+            && !origin.chars().any(char::is_control)
+            && (https || local)
+            && folder.len() <= 512
+            && (folder.is_empty() || safe(folder))
+    }
+}
+
 impl NativeSource {
+    /// Name the first record on which `other` disputes this snapshot: the same record with
+    /// different content, a different field meaning, a different lifecycle assertion or a
+    /// conflicting revision history of the same library. This snapshot is indexed once, so one
+    /// closure can compare it with many others. Field identities are shared across libraries.
+    fn git_dispute(&self) -> impl Fn(&Self) -> Option<String> + '_ {
+        let keys: BTreeMap<_, _> = self.items.iter().map(|item| (&item.key, item.digest)).collect();
+        let assertions: BTreeMap<_, _> = self.assertions.iter().map(|(_, a)| (&a.address, a)).collect();
+        let mut fields = BTreeMap::new();
+        for category in self.items.iter().filter_map(Item::category) {
+            for (id, field) in &category.fields {
+                fields.insert(id.clone(), field.value_type.clone());
+            }
+        }
+        move |other| {
+            if self.library == other.library
+                && let Some(record) = self.git_history.conflict(&other.git_history)
+            {
+                return Some(format!("revision history of {record}"));
+            }
+            if let Some((_, a)) = other.assertions.iter().find(|(_, a)| assertions.get(&a.address).is_some_and(|previous| *previous != a)) {
+                return Some(format!("lifecycle assertion {}/{} r{}", a.address.library, a.address.id, a.address.revision));
+            }
+            other.items.iter().find_map(|item| {
+                if keys.get(&item.key).is_some_and(|digest| *digest != item.digest) {
+                    return Some(item.key.describe());
+                }
+                let category = item.category()?;
+                let (id, _) = category.fields.iter().find(|(id, field)| fields.get(*id).is_some_and(|ty| !ty.same_meaning(&field.value_type)))?;
+                Some(format!("category field {id}"))
+            })
+        }
+    }
+
+    /// Whether `other` disputes this snapshot at all (see [`Self::git_dispute`]).
+    #[cfg(test)]
+    fn git_rivals(&self) -> impl Fn(&Self) -> bool + '_ {
+        let dispute = self.git_dispute();
+        move |other| dispute(other).is_some()
+    }
+
+    /// Attach verified acquisition coordinates without changing definition equality.
+    pub fn set_git_origin(&mut self, git: GitOrigin) {
+        self.git = Some(git);
+    }
+
+    /// Attach the same verified, sorted history to live and offline catalog candidates.
+    pub fn extend_git_history(&mut self, previous: GitHistory) -> Result<&GitHistory, String> {
+        let items = self.git_item_history(previous.items)?;
+        let assertions = self.git_assertion_history(previous.assertions)?;
+        self.git_history = GitHistory { items, assertions };
+        Ok(&self.git_history)
+    }
+
+    fn git_item_history(&self, previous: Vec<(Key, String)>) -> Result<Vec<(Key, String)>, String> {
+        if previous.len() > MAX_FILES {
+            return Err("Git revision history limit reached".into());
+        }
+        let mut history = BTreeMap::new();
+        for (key, digest) in previous {
+            if key.library != self.library
+                || digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                || history.insert(key, digest).is_some()
+            {
+                return Err("Invalid Git revision history".into());
+            }
+        }
+        for item in &self.items {
+            let digest = format!("{:x}", item.digest);
+            if history.entry(item.key.clone()).or_insert_with(|| digest.clone()) != &digest {
+                return Err("Conflicting Git revision; publish a new revision".into());
+            }
+            if history.len() > MAX_FILES {
+                return Err("Git revision history limit reached".into());
+            }
+        }
+        Ok(history.into_iter().collect())
+    }
+
+    /// Lifecycle addresses have their own namespace, independent of definition keys.
+    fn git_assertion_history(&self, previous: Vec<(Reference, String)>) -> Result<Vec<(Reference, String)>, String> {
+        if previous.len() > MAX_FILES {
+            return Err("Git assertion history limit reached".into());
+        }
+        let mut history = BTreeMap::new();
+        for (address, digest) in previous {
+            address.validate()?;
+            if address.library != self.library
+                || digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                || history.insert(address, digest).is_some()
+            {
+                return Err("Invalid Git assertion history".into());
+            }
+        }
+        for (_, assertion) in &self.assertions {
+            let digest = assertion.digest()?;
+            if history.entry(assertion.address.clone()).or_insert_with(|| digest.clone()) != &digest {
+                return Err("Conflicting Git lifecycle assertion; publish a new revision".into());
+            }
+            if history.len() > MAX_FILES {
+                return Err("Git assertion history limit reached".into());
+            }
+        }
+        Ok(history.into_iter().collect())
+    }
+
     /// Stable manifest identity, including for sources with no valid item documents.
     pub fn library(&self) -> &str {
         &self.library
@@ -784,9 +1025,14 @@ impl NativeSource {
     pub fn items(&self) -> &[Item] {
         &self.items
     }
-    /// Retained native document bytes, the figure [`check_documents`] bounds per source.
+    /// Charge retained Git addresses and hashes even when the current documents are tiny.
     pub fn bytes(&self) -> usize {
-        self.documents.values().map(String::len).sum()
+        let history = &self.git_history;
+        self.documents.values().map(String::len).sum::<usize>()
+            + std::mem::size_of_val(history.items.as_slice())
+            + std::mem::size_of_val(history.assertions.as_slice())
+            + history.items.iter().map(|(k, hash)| k.library.len() + k.id.len() + hash.len()).sum::<usize>()
+            + history.assertions.iter().map(|(a, hash)| a.library.len() + a.id.len() + hash.len()).sum::<usize>()
     }
     /// Per-file schema and adapter diagnostics; catalog conflicts are added during inspection.
     pub fn problems(&self) -> &[String] {
@@ -817,6 +1063,8 @@ impl NativeSource {
             documents: documents.clone(),
             reference_images: BTreeMap::new(),
             model_reader: None,
+            git: None,
+            git_history: GitHistory::default(),
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -1087,6 +1335,12 @@ impl ResolvedPart {
     pub fn schematic_symbol(&self) -> Result<&Arc<SymbolDefinition>, String> {
         self.symbol.as_ref().ok_or_else(|| "This part has no symbol and cannot be placed in a schematic.".into())
     }
+    /// Return the validated map of the named package, never substituting another package or revision.
+    pub fn pin_map(&self, id: &str) -> Result<super::parts::PinMap, String> {
+        let package = self.definition.packages.get(id).ok_or_else(|| format!("Unknown package {id}."))?;
+        let footprint = self.footprints.get(id).ok_or_else(|| format!("Unavailable footprint for package {id}."))?;
+        package.pin_map(self.schematic_symbol()?, footprint)
+    }
     /// Expose exact native documents for shared GUI/MCP inspection without fetching or changing them.
     fn snapshot(&self) -> Value {
         let footprints: BTreeMap<_, _> = self.footprints.iter().map(|(id, definition)| (id, definition.as_ref())).collect();
@@ -1121,6 +1375,19 @@ impl Catalog {
         let external = self.observed.values().filter_map(|history| history.range::<Key, _>(range).next_back().map(|(key, _)| key));
         let bundled = self.builtin.iter().filter_map(|id| self.sources.get(id)).flat_map(|source| source.items.iter().map(|item| &item.key));
         external.chain(bundled.filter(|key| key.library == library && key.kind == kind && key.id == id)).map(|key| key.revision).max().unwrap_or(0)
+    }
+    /// The highest observed revision of every item of `kind` in `library`, by ID, as
+    /// [`Self::highest_revision`] gives it for one ID: omitted and quarantined copies count. An
+    /// ID the catalog has never seen is absent.
+    pub fn highest_revisions(&self, library: &str, kind: Kind) -> BTreeMap<String, u32> {
+        let external = self.observed.values().flat_map(|history| history.keys());
+        let bundled = self.builtin.iter().filter_map(|id| self.sources.get(id)).flat_map(|source| source.items.iter().map(|item| &item.key));
+        let mut highest = BTreeMap::new();
+        for key in external.chain(bundled).filter(|key| key.library == library && key.kind == kind) {
+            let revision: &mut u32 = highest.entry(key.id.clone()).or_default();
+            *revision = (*revision).max(key.revision);
+        }
+        highest
     }
     /// Resolve an exact item, refusing missing, conflicting and unavailable definitions without fallback.
     fn exact(&self, reference: &Reference, kind: Kind) -> Result<&Item, String> {
@@ -1396,6 +1663,8 @@ impl Catalog {
                 documents: Documents::new(),
                 reference_images: BTreeMap::new(),
                 model_reader: None,
+                git: None,
+                git_history: GitHistory::default(),
             });
             let source = if super::bundled_files::MODELS.iter().any(|(library, _, _)| *library == id) {
                 source.with_model_reader(move |record| {
@@ -1446,6 +1715,10 @@ impl Catalog {
     fn source_available(&self, id: &str) -> bool {
         !self.unavailable.contains(id) && !self.disabled_builtin.contains(id)
     }
+    /// Whether `id` is currently loaded and available in the catalog.
+    pub fn has_available_source(&self, id: &str) -> bool {
+        self.sources.contains_key(id) && self.source_available(id)
+    }
     /// Resolve the latest unambiguous native symbol through the same index as an exact revision.
     pub fn latest_symbol(&self, library: &str, id: &str) -> Option<Arc<SymbolDefinition>> {
         self.sources
@@ -1479,12 +1752,151 @@ impl Catalog {
     /// quarantines it even after an intervening snapshot omitted it. Exceeding the per-registration
     /// history limit leaves the current snapshot intact. Bundled registrations are read-only.
     pub fn install(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
+        if source.git.is_some() {
+            let mut candidate = self.clone();
+            candidate.install_inner(id, source.clone())?;
+            candidate.validate_git(&source)?;
+            self.check_git_consumers(id, &candidate)?;
+            *self = candidate;
+            return Ok(());
+        }
+        self.install_inner(id, source)
+    }
+
+    // A valid provider can still drop a definition needed by another registration.
+    // Compare individual consumers so a pre-existing broken reference cannot block repairs.
+    fn check_git_consumers(&self, replaced: &str, candidate: &Self) -> Result<(), CommandError> {
+        for (id, peer) in &self.sources {
+            if !self.source_available(id) {
+                continue;
+            }
+            for item in &peer.items {
+                // A symbol may arrive before its category in a split library. Protect only
+                // bindings that already resolve, including symbols retained by this refresh.
+                if let Some(symbol) = item.symbol()
+                    && let Some(binding) = &symbol.category
+                    && self.item(&item.key).is_ok()
+                    && (id != replaced || candidate.item(&item.key).is_ok())
+                    && self.category(&binding.definition).and_then(|category| binding.validate_category(&category)).is_ok()
+                {
+                    candidate
+                        .category(&binding.definition)
+                        .and_then(|category| binding.validate_category(&category))
+                        .map_err(CommandError::InvalidParams)?;
+                }
+                if id == replaced {
+                    continue;
+                }
+                if let Some(part) = item.part()
+                    && self.resolve_part(&part.reference()).is_ok()
+                {
+                    candidate.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
+                }
+                if let Some(record) = item.manufacturer_part()
+                    && self.manufacturer_part(&record.reference()).is_ok()
+                {
+                    candidate.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
+        // A revision can move between folders after the first folder has already dropped it.
+        for (peer_id, peer) in &self.sources {
+            if !std::ptr::eq(source, peer.as_ref())
+                && peer.library == source.library
+                && let Some(record) = source.git_history.conflict(&peer.git_history)
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "Conflicting Git revision history across sources: {record} in library source {peer_id}"
+                )));
+            }
+        }
+        for item in &source.items {
+            if self.conflicting(&item.key) {
+                let holder = self.git_holder(source, |peer| peer.items.iter().any(|other| other.key == item.key && other.digest != item.digest));
+                let holder =
+                    holder.or_else(|| self.observed.iter().find(|(_, history)| matches!(history.get(&item.key), Some(None))).map(|(id, _)| id));
+                return Err(CommandError::InvalidParams(format!("Conflicting Git revision {}{}", item.key.describe(), in_source(holder))));
+            }
+            if let Some(category) = item.category()
+                && let Some((id, field)) = category.fields.iter().find(|(id, _)| self.field_conflicts.contains(*id))
+            {
+                let holder = self.git_holder(source, |peer| {
+                    peer.items
+                        .iter()
+                        .filter_map(Item::category)
+                        .any(|other| other.fields.get(id).is_some_and(|f| !f.value_type.same_meaning(&field.value_type)))
+                });
+                return Err(CommandError::InvalidParams(format!("Conflicting type definitions for category field {id}{}.", in_source(holder))));
+            }
+            if let Some(part) = item.part() {
+                self.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
+            }
+            if let Some(record) = item.manufacturer_part() {
+                self.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
+            }
+        }
+        if let Some((_, a)) = source.assertions.iter().find(|(_, a)| self.assertion_conflicts.contains(&a.address)) {
+            let holder = self.git_holder(source, |peer| peer.assertions.iter().any(|(_, b)| b.address == a.address && b != a));
+            let holder =
+                holder.or_else(|| self.seen_assertions.iter().find(|(_, seen)| seen.get(&a.address).is_some_and(|b| b != a)).map(|(id, _)| id));
+            let address = &a.address;
+            return Err(CommandError::InvalidParams(format!(
+                "Conflicting Git lifecycle assertion {}/{} r{}{}",
+                address.library,
+                address.id,
+                address.revision,
+                in_source(holder)
+            )));
+        }
+        Ok(())
+    }
+
+    /// The first other registration for which `holds` is true, to name it in a conflict.
+    fn git_holder(&self, source: &NativeSource, holds: impl Fn(&NativeSource) -> bool) -> Option<&String> {
+        self.sources.iter().find(|(_, peer)| !std::ptr::eq(source, peer.as_ref()) && holds(peer)).map(|(id, _)| id)
+    }
+
+    fn install_inner(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {
             return Err(CommandError::InvalidParams("Invalid or reserved source ID".into()));
         }
         self.check_budget(id, source.bytes())?;
         let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
+        if let Some(previous) = self.sources.get(id)
+            && previous.library == source.library
+            && let Some(record) = source.git_history.conflict(&previous.git_history)
+        {
+            return Err(CommandError::InvalidParams(format!("Conflicting Git revision history: {record} in library source {id}")));
+        }
+        for (key, hex) in &source.git_history.items {
+            if hex.len() != 64 {
+                return Err(CommandError::InvalidParams("Invalid Git history digest".into()));
+            }
+            let mut digest = sha2::digest::Output::<Sha256>::default();
+            for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+                *byte = std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    .ok_or_else(|| CommandError::InvalidParams("Invalid Git history digest".into()))?;
+            }
+            if let Some(previous) = observed.get(key) {
+                if *previous != Some(digest) {
+                    return Err(CommandError::InvalidParams(format!("Conflicting Git revision history: {} in library source {id}", key.describe())));
+                }
+            } else {
+                observed.insert(key.clone(), Some(digest));
+            }
+            if observed.len() > MAX_FILES {
+                return Err(CommandError::CapExceeded(format!(
+                    "Source update refused. A registration can remember at most {MAX_FILES} distinct revisions. Remove and re-add the source to reset its history."
+                )));
+            }
+        }
         for item in &source.items {
             observed
                 .entry(item.key.clone())
@@ -1502,6 +1914,19 @@ impl Catalog {
         }
         let mut seen_assertions = self.seen_assertions.get(id).cloned().unwrap_or_default();
         let mut changed_assertions = self.changed_assertions.get(id).cloned().unwrap_or_default();
+        for (address, hex) in &source.git_history.assertions {
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(CommandError::InvalidParams("Invalid Git assertion history digest".into()));
+            }
+            if changed_assertions.contains(address)
+                || seen_assertions.get(address).is_some_and(|previous| previous.digest().ok().as_deref() != Some(hex.as_str()))
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "Conflicting Git lifecycle assertion {}/{} r{} in library source {id}",
+                    address.library, address.id, address.revision
+                )));
+            }
+        }
         for (_, assertion) in &source.assertions {
             if let Some(previous) = seen_assertions.get(&assertion.address) {
                 if previous != assertion {
@@ -1782,10 +2207,12 @@ impl Catalog {
                     problems.push(format!("{}: {error}",item.file));
                 }
             }
-            json!({"source":id,"builtin":self.builtin.contains(id),"library":source.library,"name":source.name,"license":source.license,"available":self.source_available(id),"enabled":!self.disabled_builtin.contains(id),"problems":problems,
+            let mut row = json!({"source":id,"builtin":self.builtin.contains(id),"library":source.library,"name":source.name,"license":source.license,"available":self.source_available(id),"enabled":!self.disabled_builtin.contains(id),"problems":problems,
                 "symbols":source.items.iter().filter(|i|i.key.kind==Kind::Symbol).count(),"footprints":source.items.iter().filter(|i|i.key.kind==Kind::Footprint).count(),
                 "manufacturer_parts":source.items.iter().filter(|i|i.key.kind==Kind::ManufacturerPart).count(),"models":source.items.iter().filter(|i|i.key.kind==Kind::Model).count(),
-                "parts":source.items.iter().filter(|i|i.key.kind==Kind::Part).count(),"categories":source.items.iter().filter(|i|i.key.kind==Kind::Category).count()})
+                "parts":source.items.iter().filter(|i|i.key.kind==Kind::Part).count(),"categories":source.items.iter().filter(|i|i.key.kind==Kind::Category).count()});
+            if let Some(git) = &source.git {row["git"] = json!(git);}
+            row
         }));
         json!(sources)
     }
@@ -1806,6 +2233,218 @@ impl Session {
     /// as library.load_source. This never changes project revision, dirty state or undo history.
     pub fn install_library_source(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         Arc::make_mut(&mut self.libraries).install(id, source)
+    }
+
+    /// Restore cached Git libraries that did not load on their own, with one fixed rule that never
+    /// chooses between libraries that dispute each other:
+    ///
+    /// 1. All of them are tried together as one batch on the live catalog. A library that breaks a
+    ///    part, symbol category or manufacturer record that already resolves is taken out. When
+    ///    members fail to validate on the batch, all of them are taken out at once, together with
+    ///    every member that disputes one of them, and the rest is tried once more together. The
+    ///    batch is installed as a whole when every member validates on it. Of two members that
+    ///    dispute each other, either both stay or both leave, so the batch never chooses one of them.
+    /// 2. Each library still left is tried alone on the resulting catalog. It is installed when it
+    ///    validates alone and no other library that validates alone in the same pass disputes it.
+    ///    Two such libraries that dispute each other both stay out.
+    /// 3. Passes repeat while one installs anything, so a provider restored in one pass lets its
+    ///    dependents restore in the next pass of the same call.
+    ///
+    /// Every library that is not installed stays in `deferred`, and the result says why. Only fully
+    /// validated catalogs are published. The project, its pins, the cached snapshots and any
+    /// checkout are never touched, and nothing is read from disk or the network. [`GIT_RESTORE_CHECKS`]
+    /// bounds the work of one pass.
+    pub fn restore_git_sources(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> BTreeMap<String, String> {
+        self.restore_git_passes(deferred).0
+    }
+
+    /// The restore, the number of passes it ran and the most work one pass did. A pass that does
+    /// not end the restore installs at least one library, so `deferred.len()` passes always
+    /// suffice; that is the cap on passes.
+    fn restore_git_passes(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize, RestoreWork) {
+        // Never overwrite a live source already loaded under the same ID (e.g. via library.load_source).
+        // Park occupied entries aside for this call so they neither participate in validation nor are
+        // permanently lost if the live occupant is later removed.
+        let mut occupied = BTreeMap::new();
+        let occupied_ids: Vec<_> = deferred.keys().filter(|id| self.libraries.has_available_source(id)).cloned().collect();
+        for id in occupied_ids {
+            if let Some(source) = deferred.remove(&id) {
+                occupied.insert(id, source);
+            }
+        }
+        let mut errors = BTreeMap::new();
+        let mut passes = 0;
+        let mut busiest = RestoreWork::default();
+        let libraries = deferred.len();
+        for _ in 0..libraries {
+            passes += 1;
+            let mut work = RestoreWork::default();
+            let mut batch_errors = BTreeMap::new();
+            let mut alone_errors = BTreeMap::new();
+            let batch = self.restore_git_batch(deferred, &mut batch_errors, &mut work);
+            let alone = self.restore_git_alone(deferred, &mut alone_errors, &mut work);
+            debug_assert!(work.stagings.max(work.validations) <= GIT_RESTORE_CHECKS * libraries, "{work:?}");
+            busiest.stagings = busiest.stagings.max(work.stagings);
+            busiest.validations = busiest.validations.max(work.validations);
+            if !(batch || alone) || deferred.is_empty() {
+                for id in deferred.keys() {
+                    let message = match (batch_errors.remove(id), alone_errors.remove(id)) {
+                        (Some(joint), Some(alone)) if joint.starts_with("Conflicting") && !alone.starts_with("Conflicting") => {
+                            format!("{}; alone: {alone}", joint.trim_end_matches('.'))
+                        }
+                        (_, Some(alone)) => alone,
+                        (Some(joint), None) => joint,
+                        (None, None) => continue,
+                    };
+                    errors.insert(id.clone(), message);
+                }
+                break;
+            }
+        }
+        errors.retain(|id, _| deferred.contains_key(id));
+        deferred.extend(occupied);
+        (errors, passes, busiest)
+    }
+
+    /// Stage one deferred library on `base`. The catalog can refuse the snapshot itself, or staging
+    /// it can break a consumer that resolves in the live catalog. `base` itself is never changed.
+    fn git_stage(&self, base: &Catalog, id: &str, source: &Arc<NativeSource>, work: &mut RestoreWork) -> Result<Catalog, Refusal> {
+        work.stagings += 1;
+        if source.git.is_none() {
+            return Err(Refusal::Install("Not a Git snapshot".into()));
+        }
+        let mut staged = base.clone();
+        staged.install_inner(id, source.clone()).map_err(|error| Refusal::Install(error.to_string()))?;
+        self.libraries.check_git_consumers("", &staged).map_err(|error| Refusal::Breaks(error.to_string()))?;
+        Ok(staged)
+    }
+
+    /// Stage `ids` one after another on the live catalog and publish the result once every staged
+    /// library validates on it. A library that cannot be staged is left out. When staged libraries
+    /// fail to validate, all of them are taken out at once. So is every staged library that disputes,
+    /// in either direction, a library taken out this way or refused by the catalog itself (for example
+    /// for its size), repeated until no staged library disputes one that left. Validation can miss a
+    /// dispute (a field meaning is not compared on a category whose key already conflicts), so this
+    /// keeps the batch from choosing between two disputing libraries whatever validation notices. A
+    /// library that breaks a live record is not counted: it never validates alone, so it cannot be
+    /// chosen. The rest is staged and validated once more and published if every one of them
+    /// validates. Otherwise the call publishes nothing, and the libraries that validated in that
+    /// second round stay deferred with the name of one that failed beside them.
+    ///
+    /// The cap is [`GIT_RESTORE_ROUNDS`] rounds. A round stages and validates each id at most once,
+    /// puts each id on the dispute worklist at most once and compares it with at most `ids.len()`
+    /// staged libraries.
+    fn restore_git_together(
+        &mut self,
+        mut ids: Vec<String>,
+        deferred: &mut BTreeMap<String, Arc<NativeSource>>,
+        errors: &mut BTreeMap<String, String>,
+        work: &mut RestoreWork,
+    ) -> bool {
+        let mut beside = String::new();
+        for _ in 0..GIT_RESTORE_ROUNDS {
+            let mut candidate = (*self.libraries).clone();
+            let mut staged = Vec::new();
+            let mut refused = Vec::new();
+            for id in ids {
+                match self.git_stage(&candidate, &id, &deferred[&id], work) {
+                    Ok(next) => {
+                        candidate = next;
+                        staged.push(id);
+                    }
+                    Err(Refusal::Install(error)) => {
+                        errors.insert(id.clone(), error);
+                        refused.push(id);
+                    }
+                    Err(Refusal::Breaks(error)) => {
+                        errors.insert(id, error);
+                    }
+                }
+            }
+            if staged.is_empty() {
+                return false;
+            }
+            let mut failed = BTreeSet::new();
+            for id in &staged {
+                if let Err(error) = work.validate(&candidate, &deferred[id]) {
+                    errors.insert(id.clone(), error.to_string());
+                    failed.insert(id.clone());
+                }
+            }
+            // Every library that left this round takes out the staged ones that dispute it.
+            let mut left: Vec<String> = failed.iter().chain(&refused).cloned().collect();
+            while let Some(id) = left.pop() {
+                let dispute = deferred[&id].git_dispute();
+                for peer in &staged {
+                    if failed.contains(peer) {
+                        continue;
+                    }
+                    if let Some(record) = dispute(&deferred[peer]).or_else(|| deferred[peer].git_dispute()(&deferred[&id])) {
+                        errors.insert(peer.clone(), format!("Conflicting {record} in cached library {id}. Refresh or remove one of them."));
+                        failed.insert(peer.clone());
+                        left.push(peer.clone());
+                    }
+                }
+            }
+            if failed.is_empty() {
+                self.libraries = Arc::new(candidate);
+                deferred.retain(|id, _| !staged.contains(id));
+                return true;
+            }
+            beside = failed.first().cloned().unwrap_or_default();
+            staged.retain(|id| !failed.contains(id));
+            ids = staged;
+        }
+        // The second round failed too: the libraries that validated in it stay deferred.
+        for id in ids {
+            errors.insert(id, format!("Not restored: cached library {beside} failed beside it. Refresh or remove one of them."));
+        }
+        false
+    }
+
+    /// Step 1: one batch of every deferred library, without the ones that break a live consumer
+    /// and, for a second round, without the ones that fail to validate on the batch.
+    fn restore_git_batch(
+        &mut self,
+        deferred: &mut BTreeMap<String, Arc<NativeSource>>,
+        errors: &mut BTreeMap<String, String>,
+        work: &mut RestoreWork,
+    ) -> bool {
+        let ids: Vec<_> = deferred.keys().cloned().collect();
+        self.restore_git_together(ids, deferred, errors, work)
+    }
+
+    /// Step 2: each deferred library alone on the live catalog. Installs, together, the ones that
+    /// validate alone and that no other alone-valid library of this pass disputes.
+    fn restore_git_alone(
+        &mut self,
+        deferred: &mut BTreeMap<String, Arc<NativeSource>>,
+        errors: &mut BTreeMap<String, String>,
+        work: &mut RestoreWork,
+    ) -> bool {
+        let mut alone = Vec::new();
+        for (id, source) in deferred.iter() {
+            let staged = self.git_stage(&self.libraries, id, source, work).map_err(Refusal::message);
+            match staged.and_then(|staged| work.validate(&staged, source).map_err(|error| error.to_string())) {
+                Ok(()) => alone.push(id.clone()),
+                Err(error) => {
+                    errors.insert(id.clone(), error);
+                }
+            }
+        }
+        let mut picks = Vec::new();
+        for id in &alone {
+            let dispute = deferred[id].git_dispute();
+            if let Some((peer, record)) =
+                alone.iter().filter(|peer| *peer != id).find_map(|peer| dispute(&deferred[peer]).map(|record| (peer, record)))
+            {
+                errors.insert(id.clone(), format!("Conflicting {record} in cached library {peer}. Refresh or remove one of them."));
+            } else {
+                picks.push(id.clone());
+            }
+        }
+        // Libraries that do not dispute each other validate together; publication checks that anyway.
+        !picks.is_empty() && self.restore_git_together(picks, deferred, errors, work)
     }
 
     /// Override the catalog's total-data budget, so host tests can reach it without loading a GiB.
@@ -1973,7 +2612,7 @@ impl Session {
                     .map_err(CommandError::InvalidParams)?;
                 serde_json::to_value(value).map_err(|error| CommandError::InvalidParams(error.to_string()))
             }
-            RESOLVE_PART => {
+            RESOLVE_PART | PART_PIN_MAP => {
                 let reference = Reference {
                     library: params["library"].as_str().unwrap_or_default().into(),
                     id: params["definition"].as_str().unwrap_or_default().into(),
@@ -1982,7 +2621,14 @@ impl Session {
                         .and_then(|revision| u32::try_from(revision).ok())
                         .ok_or_else(|| CommandError::InvalidParams("Invalid part revision.".into()))?,
                 };
-                self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
+                let part = self.libraries.resolve_part(&reference).map_err(CommandError::InvalidParams)?;
+                if id == PART_PIN_MAP {
+                    let package = params.get("package").and_then(Value::as_str).unwrap_or_default();
+                    let map = part.pin_map(package).map_err(CommandError::InvalidParams)?;
+                    serde_json::to_value(map).map_err(|error| CommandError::InvalidParams(error.to_string()))
+                } else {
+                    Ok(part.inspect())
+                }
             }
             REVIEW_PACKAGE_MAP => {
                 let has_record = params.get("record").is_some();

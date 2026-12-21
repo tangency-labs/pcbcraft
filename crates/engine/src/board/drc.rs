@@ -214,6 +214,8 @@ impl Page {
 }
 
 pub use super::relations::advisory::RelationAdvisory;
+pub mod waivers;
+pub use waivers::Measure;
 
 /// The shared effective board defaults; hard limits and preferences have distinct fields.
 pub use super::rules::Values as Rules;
@@ -248,6 +250,14 @@ pub enum Kind {
     TrackWidth,
     ViaDiameter,
     ViaDrill,
+    /// Plated circular component pad drill outside the configured minimum/maximum range.
+    PlatedDrill,
+    /// Plated slot finished width outside the configured minimum/maximum range.
+    PlatedSlotWidth,
+    /// Non-plated circular mounting/tooling hole diameter outside the configured minimum/maximum range.
+    NonPlatedDrill,
+    /// Non-plated mechanical slot finished width outside the configured minimum/maximum range.
+    NonPlatedSlotWidth,
     AnnularRing,
     /// Two drilled holes are closer than the optional hole-to-hole rule, or overlap.
     HoleToHole,
@@ -290,6 +300,50 @@ pub enum Kind {
     RuleArea,
 }
 
+impl Kind {
+    /// Every kind in report order.
+    pub const ALL: [Self; 38] = [
+        Self::ZoneNetUnavailable,
+        Self::ZoneDisconnected,
+        Self::ThermalSpokes,
+        Self::ZoneFillUnavailable,
+        Self::ZoneFabrication,
+        Self::NetClassConflict,
+        Self::ViaNetUnresolved,
+        Self::UnsupportedNetClasses,
+        Self::UnsupportedGeometry,
+        Self::Short,
+        Self::Clearance,
+        Self::TrackWidth,
+        Self::ViaDiameter,
+        Self::ViaDrill,
+        Self::PlatedDrill,
+        Self::PlatedSlotWidth,
+        Self::NonPlatedDrill,
+        Self::NonPlatedSlotWidth,
+        Self::AnnularRing,
+        Self::HoleToHole,
+        Self::HoleToCopper,
+        Self::Unconnected,
+        Self::UnconnectedUnavailable,
+        Self::NoOutline,
+        Self::AmbiguousOutline,
+        Self::OutsideBoard,
+        Self::EdgeClearance,
+        Self::CourtyardOverlap,
+        Self::SilkscreenClearance,
+        Self::SilkscreenUnavailable,
+        Self::SolderMaskBridge,
+        Self::MaskSliver,
+        Self::MaskSliverUnavailable,
+        Self::ParallelRun,
+        Self::ParallelRunUnavailable,
+        Self::DecouplingDistance,
+        Self::DecouplingUnavailable,
+        Self::RuleArea,
+    ];
+}
+
 /// Intended membership named by a short or unconnected finding. `net` is snapshot-local
 /// accepted or logical membership, extended by explicit via-only intent, never a persisted ID.
 /// Names are display text only; component-terminal keys identify the involved logical objects
@@ -314,7 +368,8 @@ pub(crate) struct ClearanceMeasurement {
 
 /// One finding: what, where (a representative point in board nanometers) and which items.
 /// Items are footprint IDs (`footprint-N`), pads (`footprint-N:pad`), mechanical
-/// openings (`footprint-N:npth:index`, 1-based in the pinned definition), or track/via UUIDs.
+/// openings (`footprint-N:npth:index` and `footprint-N:np_slot:index`, 1-based in the pinned
+/// definition), or track/via UUIDs.
 /// A copper item or non-plated hole inside a board cut-out also lists the cut-out's Board
 /// Outline drawing UUID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -331,12 +386,16 @@ pub struct Violation {
     /// snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
+    /// The measured value and the limit it missed, for findings that have one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measure: Option<Measure>,
 }
 
 /// The result of one check. `violations` lists one page of the canonical finding order;
 /// `counts` and `total` cover every finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
+    #[serde(serialize_with = "super::rules::serialize_resolved")]
     pub rules: Rules,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
@@ -355,8 +414,14 @@ pub struct Report {
     /// At most `limit` findings starting at canonical position `offset`.
     pub violations: Vec<Violation>,
     pub counts: BTreeMap<Kind, usize>,
-    /// Every finding, listed or not.
+    /// Every finding, listed or not. Waived findings are not counted.
     pub total: usize,
+    /// Findings the board's waivers cover, on every page.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<waivers::Waived>,
+    /// Waivers that cover no finding of this check, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_waivers: Vec<waivers::StaleWaiver>,
     /// Canonical position of the first listed violation: the requested `offset`, or the number
     /// of findings at or before the requested `after` cursor.
     pub offset: usize,
@@ -400,6 +465,7 @@ struct Findings {
     stale_bridge: bool,
     fingerprint: Fingerprint,
     page: Page,
+    waivers: waivers::Applied,
 }
 
 impl Findings {
@@ -407,6 +473,11 @@ impl Findings {
     fn new(page: Page) -> Self {
         let stale_bridge = page.after.as_ref().is_some_and(|after| after.0.0 == Kind::SolderMaskBridge);
         Self { page, stale_bridge, ..Self::default() }
+    }
+
+    /// Collect findings for one page, setting aside those the board's waivers cover.
+    fn with_waivers(page: Page, view: BoardView<'_>) -> Self {
+        Self { waivers: waivers::Applied::new(view), ..Self::new(page) }
     }
 
     /// Retain bounded detail without losing totals; board-level outline findings are reported
@@ -422,8 +493,10 @@ impl Findings {
     }
 
     /// Bridges use the component's snapshot-local index so a compact cursor can recover the
-    /// item tie-breaker from that component before streaming the rest of the board.
+    /// item tie-breaker from that component before streaming the rest of the board. A finding
+    /// the board's waivers cover is set aside here, so bridges are waived like other findings.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        let Some(violation) = self.waivers.take(violation) else { return };
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
@@ -457,6 +530,8 @@ impl Findings {
         let next = listed.last().filter(|_| more).map(|(key, violation)| {
             if key.0 == Kind::SolderMaskBridge { Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4)) } else { Cursor(key.clone()) }
         });
+        let complete = !self.counts.keys().any(|kind| kind.is_incomplete());
+        let (waived, stale_waivers) = self.waivers.finish(view, complete);
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
@@ -467,6 +542,8 @@ impl Findings {
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
             counts: self.counts,
             total: self.total,
+            waived,
+            stale_waivers,
             offset,
             limit,
             next_offset: more.then_some(end),
@@ -505,6 +582,7 @@ fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest
                     items: Vec::new(),
                     clearance: None,
                     nets: Vec::new(),
+                    measure: None,
                 });
             }
             return;
@@ -539,6 +617,7 @@ fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation 
         ],
         clearance: None,
         nets: vec![ShortNet { net: line.net, name: name.unwrap_or_default(), terminals }],
+        measure: None,
     }
 }
 
@@ -636,7 +715,15 @@ fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Op
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
     let clearance = Some(ClearanceMeasurement { gap_nm_bits: decision.gap_nm.to_bits(), required_nm: decision.clearance_nm });
-    Some(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, clearance, nets: Vec::new() })
+    Some(Violation {
+        kind: Kind::Clearance,
+        message,
+        at: clearance_marker(a, b),
+        items: names,
+        clearance,
+        nets: Vec::new(),
+        measure: Some(Measure::new(decision.gap_nm, decision.clearance_nm)),
+    })
 }
 
 /// Format a length for messages in millimeters, independent of the viewer's display units.
@@ -665,6 +752,7 @@ fn capture_class_rules(
                 items: Vec::new(),
                 clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
             return None;
         }
@@ -680,6 +768,19 @@ fn capture_class_rules(
     let tracks: std::collections::BTreeSet<_> =
         view.tracks().iter().map(|track| track.id).chain(view.arc_tracks().iter().map(|arc| arc.id)).map(|id| id.to_string()).collect();
     let vias: std::collections::BTreeSet<_> = view.vias().iter().map(|via| via.id.to_string()).collect();
+    let mut plated_drill_pads = std::collections::BTreeSet::new();
+    let mut plated_slot_pads = std::collections::BTreeSet::new();
+    for footprint in &view.project().board.footprints {
+        let Some(definition) = view.project().board.definition_for(footprint) else { continue };
+        for (pad, _, physical) in footprint.projected_pads(Some(definition)) {
+            let Some(physical) = physical else { continue };
+            if physical.drill_nm.is_some() {
+                plated_drill_pads.insert(format!("footprint-{}:{}", footprint.id, pad.as_str()));
+            } else if physical.plated_slot.is_some() {
+                plated_slot_pads.insert(format!("footprint-{}:{}", footprint.id, pad.as_str()));
+            }
+        }
+    }
     let mut conflicts = BTreeMap::<(usize, String), Vec<String>>::new();
     for (name, &index) in &context.objects {
         let mut needed = vec![ClearanceNm, EdgeClearanceNm];
@@ -689,13 +790,19 @@ fn capture_class_rules(
         if vias.contains(name) {
             needed.extend([MinViaDiameterNm, MaxViaDiameterNm, MinViaDrillNm, MaxViaDrillNm, MinAnnularRingNm]);
         }
+        if plated_drill_pads.contains(name) {
+            needed.extend([MinPlatedDrillNm, MaxPlatedDrillNm]);
+        }
+        if plated_slot_pads.contains(name) {
+            needed.extend([MinPlatedSlotWidthNm, MaxPlatedSlotWidthNm]);
+        }
         if let Err(error) = context.policies[index].require(&needed) {
             conflicts.entry((index, error.to_string())).or_default().push(name.clone());
         }
     }
     for ((_, message), items) in conflicts {
         let at = geometry.items.iter().find(|item| items.contains(&item.name)).map_or(Point { x_nm: 0, y_nm: 0 }, |item| item.at);
-        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, clearance: None, nets: Vec::new() });
+        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, clearance: None, nets: Vec::new(), measure: None });
     }
     Some(context)
 }
@@ -789,7 +896,15 @@ impl BoardView<'_> {
             };
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);
-            found.push(Violation { kind, message: problem.message, at: problem.at, items, clearance: None, nets: Vec::new() });
+            found.push(Violation {
+                kind,
+                message: problem.message,
+                at: problem.at,
+                items,
+                clearance: None,
+                nets: Vec::new(),
+                measure: problem.measure,
+            });
         }
     }
 
@@ -859,7 +974,7 @@ impl BoardView<'_> {
     /// Report an unavailable check without publishing partial findings; its single finding is
     /// listed only when `page` covers canonical position 0.
     fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {
-        let mut found = Findings::new(page);
+        let mut found = Findings::with_waivers(page, self);
         found.push(Violation {
             kind: Kind::UnsupportedGeometry,
             message,
@@ -872,6 +987,7 @@ impl BoardView<'_> {
                 .collect(),
             clearance: None,
             nets: Vec::new(),
+            measure: None,
         });
         found.finish(self, effective.clone(), None)
     }
@@ -885,7 +1001,7 @@ impl BoardView<'_> {
     /// Return the actual edge and missing-terminal counts from the same ratsnest used by DRC.
     pub(super) fn check_design_with_connectivity(self, effective: super::rules::Effective, page: Page) -> (Report, Option<ConnectivityCounts>) {
         let rules = effective.values;
-        let mut found = Findings::new(page.clone());
+        let mut found = Findings::with_waivers(page.clone(), self);
         let geometry = match self
             .require_post_machining_support()
             .and_then(|()| self.require_pad_group_drc_support())
@@ -957,6 +1073,7 @@ impl BoardView<'_> {
                         items: vec![hit.owner.into(), item.name.clone()],
                         clearance: None,
                         nets: Vec::new(),
+                        measure: None,
                     }),
                     Err(message) => Self::rule_area_error(message, found),
                 }
@@ -972,6 +1089,7 @@ impl BoardView<'_> {
             items: Vec::new(),
             clearance: None,
             nets: Vec::new(),
+            measure: None,
         });
     }
 
@@ -991,6 +1109,7 @@ impl BoardView<'_> {
                     items: vec![id.to_string()],
                     clearance: None,
                     nets: Vec::new(),
+                    measure: Some(Measure::new(width as f64, rules.min_track_width_nm)),
                 });
             }
         }
@@ -1007,6 +1126,7 @@ impl BoardView<'_> {
                 items: vec![zone.id.to_string()],
                 clearance: None,
                 nets: Vec::new(),
+                measure: Some(Measure::new(hatch.line_width_nm as f64, rules.min_track_width_nm)),
             });
         }
         for via in self.vias() {
@@ -1023,6 +1143,7 @@ impl BoardView<'_> {
                         items: vec![via.id.to_string()],
                         clearance: None,
                         nets: Vec::new(),
+                        measure: Some(Measure::new(value as f64, if value < min { min } else { max })),
                     });
                 }
             }
@@ -1035,7 +1156,69 @@ impl BoardView<'_> {
                     items: vec![via.id.to_string()],
                     clearance: None,
                     nets: Vec::new(),
+                    measure: Some(Measure::new(ring as f64, rules.min_annular_ring_nm)),
                 });
+            }
+        }
+        let mut check_hole = |kind: Kind, name: &str, value_nm: i64, bounds: (i64, i64), at: Point, item: String| {
+            let message = if value_nm < bounds.0 {
+                format!("{name} is {}, below the {} minimum", mm(value_nm as f64), mm(bounds.0 as f64))
+            } else if value_nm > bounds.1 {
+                format!("{name} is {}, above the {} maximum", mm(value_nm as f64), mm(bounds.1 as f64))
+            } else {
+                return;
+            };
+            let measure = Some(Measure::new(value_nm as f64, if value_nm < bounds.0 { bounds.0 } else { bounds.1 }));
+            found.push(Violation { kind, message, at, items: vec![item], clearance: None, nets: Vec::new(), measure });
+        };
+        for footprint in &self.project().board.footprints {
+            let Some(definition) = self.project().board.definition_for(footprint) else { continue };
+            for (pad, center, physical) in footprint.projected_pads(Some(definition)) {
+                let Some(physical) = physical else { continue };
+                if let Some(drill_nm) = physical.drill_nm {
+                    let key = format!("footprint-{}:{}", footprint.id, pad.as_str());
+                    let limits = context.map_or(rules, |context| context.limits_for(&key, rules));
+                    check_hole(
+                        Kind::PlatedDrill,
+                        "Plated pad drill",
+                        drill_nm,
+                        (limits.min_plated_drill_nm, limits.max_plated_drill_nm),
+                        center,
+                        key,
+                    );
+                } else if let Some(slot) = physical.plated_slot {
+                    let (width_nm, _, _) = slot.dimensions();
+                    let key = format!("footprint-{}:{}", footprint.id, pad.as_str());
+                    let limits = context.map_or(rules, |context| context.limits_for(&key, rules));
+                    check_hole(
+                        Kind::PlatedSlotWidth,
+                        "Plated slot width",
+                        width_nm,
+                        (limits.min_plated_slot_width_nm, limits.max_plated_slot_width_nm),
+                        center,
+                        key,
+                    );
+                }
+            }
+            for (index, hole) in footprint.non_plated_holes(definition).enumerate() {
+                check_hole(
+                    Kind::NonPlatedDrill,
+                    "Non-plated hole drill",
+                    hole.diameter_nm,
+                    (rules.min_non_plated_drill_nm, rules.max_non_plated_drill_nm),
+                    hole.center,
+                    format!("footprint-{}:npth:{}", footprint.id, index + 1),
+                );
+            }
+            for (index, (center, slot)) in footprint.mechanical_slots(definition).enumerate() {
+                check_hole(
+                    Kind::NonPlatedSlotWidth,
+                    "Non-plated slot width",
+                    slot.width_nm(),
+                    (rules.min_non_plated_slot_width_nm, rules.max_non_plated_slot_width_nm),
+                    center,
+                    format!("footprint-{}:np_slot:{}", footprint.id, index + 1),
+                );
             }
         }
     }
@@ -1055,6 +1238,7 @@ impl BoardView<'_> {
                         items: vec![key],
                         clearance: None,
                         nets: Vec::new(),
+                        measure: Some(Measure::new(mouth.ring_nm, minimum)),
                     });
                 }
             }
@@ -1077,6 +1261,7 @@ impl BoardView<'_> {
                     items: vec![key],
                     clearance: None,
                     nets: Vec::new(),
+                    measure: Some(Measure::new(ring, minimum)),
                 });
             }
         }
@@ -1158,6 +1343,7 @@ impl BoardView<'_> {
                     items: vec![via.id.to_string()],
                     clearance: None,
                     nets: Vec::new(),
+                    measure: None,
                 });
             }
         }
@@ -1183,6 +1369,7 @@ impl BoardView<'_> {
                     items: island.iter().map(|n| items[*n].name.clone()).collect(),
                     clearance: None,
                     nets: net.map(|net| ShortNet { net, name: name.unwrap_or_default(), terminals: Vec::new() }).into_iter().collect(),
+                    measure: None,
                 });
             }
         }
@@ -1252,6 +1439,7 @@ impl BoardView<'_> {
                     items: names_of_items,
                     clearance: None,
                     nets,
+                    measure: None,
                 });
             }
         }
@@ -1273,6 +1461,7 @@ impl BoardView<'_> {
                 items: ids.iter().map(Uuid::to_string).collect(),
                 clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
         }
         if polygons.is_empty() {
@@ -1284,6 +1473,7 @@ impl BoardView<'_> {
                     items: Vec::new(),
                     clearance: None,
                     nets: Vec::new(),
+                    measure: None,
                 });
             }
             return;
@@ -1296,6 +1486,7 @@ impl BoardView<'_> {
                 items: drawings.iter().map(Uuid::to_string).collect(),
                 clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
         }
         for item in items {
@@ -1309,7 +1500,7 @@ impl BoardView<'_> {
                     names.extend(outline.blocking_edge(&item.contour, true).map(|(drawing, _, _)| drawing.to_string()));
                     format!("{subject} lies inside a board cut-out")
                 };
-                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, clearance: None, nets: Vec::new() });
+                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, clearance: None, nets: Vec::new(), measure: None });
                 continue;
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
@@ -1331,6 +1522,7 @@ impl BoardView<'_> {
                     items: vec![item.name.clone()],
                     clearance: None,
                     nets: Vec::new(),
+                    measure: Some(Measure { crosses, ..Measure::new(distance, rules.edge_clearance_nm) }),
                 });
             }
         }

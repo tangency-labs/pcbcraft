@@ -1,5 +1,6 @@
 //! Creation of board-local via arrays on the shared copper edit path.
 use super::{MAX_VIAS, Via, param};
+use crate::board::via_span::ViaSpan;
 use crate::{CommandError, schematic::Point, wire::valid_point};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -42,9 +43,9 @@ fn circular_point(origin: Point, radius: i64, index: usize, count: usize) -> Poi
     Point { x_nm, y_nm }
 }
 
-/// Validate all placements before allocating IDs. The caller owns the private candidate;
+/// Add vias between the layers of `span` at each position. Validate all placements before allocating IDs. The caller owns the private candidate;
 /// its shared copper validation checks setup, contacts and class limits before adoption.
-pub(super) fn add(params: &Value, vias: &mut Vec<Via>, added: &mut BTreeSet<Uuid>) -> Result<(), CommandError> {
+pub(super) fn add(params: &Value, span: Option<ViaSpan>, vias: &mut Vec<Via>, added: &mut BTreeSet<Uuid>) -> Result<(), CommandError> {
     let count: usize = param(params, "count")?;
     if count > MAX_VIAS.saturating_sub(vias.len()) {
         return Err(CommandError::InvalidParams(format!("a board can hold at most {MAX_VIAS} vias")));
@@ -92,6 +93,7 @@ pub(super) fn add(params: &Value, vias: &mut Vec<Via>, added: &mut BTreeSet<Uuid
             net_assignment: None,
             locked: false,
             protection: None,
+            span: span.clone(),
             stitch_group: None,
             at,
             diameter_nm,

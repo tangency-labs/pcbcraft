@@ -57,3 +57,20 @@ fn dimension_label_backing_follows_the_canvas_scheme() {
     canvas_scheme::apply(None);
     assert_eq!(fill, Some(canvas_scheme::light().background.gamma_multiply(0.85)));
 }
+
+/// Over copper in the error colour, the ties' dashes lie on an opaque strip and their labels on opaque chips,
+/// both in the canvas background. No line runs over a label, also where two ties cross.
+#[test]
+fn decoupling_ties_stay_readable_over_copper_and_each_other() {
+    let ties = [([pos2(50., 200.), pos2(250., 200.)], "1 mm".to_owned(), true), ([pos2(150., 100.), pos2(150., 300.)], "2 mm".to_owned(), true)];
+    let shapes = painted(|p| decoupling_ties(p, &ties));
+    let (background, error) = (canvas_scheme::active().background, canvas_scheme::active().drc_error);
+    assert!(background.is_opaque());
+    let line = |color| move |shape: &Shape| matches!(shape, Shape::LineSegment { stroke, .. } if stroke.color == color);
+    let strip = shapes.iter().position(line(background));
+    assert!(strip.is_some() && strip < shapes.iter().position(line(error)), "the strip lies behind the dashes");
+    let chip = |shape: &Shape| matches!(shape, Shape::Rect(rect) if rect.fill == background);
+    assert_eq!(shapes.iter().filter(|shape| chip(shape)).count(), 2);
+    let last_line = shapes.iter().rposition(|shape| line(background)(shape) || line(error)(shape));
+    assert!(last_line < shapes.iter().position(chip), "labels lie on top of every line");
+}

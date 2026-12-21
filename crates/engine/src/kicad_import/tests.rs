@@ -688,6 +688,15 @@ fn read_only_sessions_cannot_import() {
     assert!(matches!(result, Err(CommandError::OutOfScope { .. })), "{result:?}");
 }
 
+/// Pins that touch in the file connect there as one stack. Placing a mirrored part does not connect its
+/// pins on the way, which a stack that is not connected yet would refuse.
+#[test]
+fn a_mirrored_part_joins_a_stack_of_touching_pins() {
+    let items = place("T:Tri", "Q1", 0.0, 0.0, 0, "") + &place("T:Tri", "Q2", -7.62, 0.0, 180, "") + &place("T:Tri", "Q3", -7.62, 0.0, 0, "y");
+    let project = import(&file(&items), "Mirrored stack").unwrap().project;
+    assert!(nets(&project).iter().any(|pins| pins.is_superset(&net(&["Q1.1", "Q2.1", "Q3.1"]))), "{:?}", nets(&project));
+}
+
 #[test]
 fn the_net_check_refuses_a_project_whose_connections_differ_from_the_file() {
     let imported = import(DIVIDER, "Divider").unwrap();
@@ -1798,7 +1807,7 @@ fn buses_entries_and_bus_labels_import() {
     assert_eq!(label.style, crate::net_labels::Style::Bus);
     let analysis = project.bus_analysis();
     assert_eq!(analysis.entries.iter().map(|entry| entry.member.clone()).collect::<Vec<_>>(), [Some("D0".into()), Some("D1".into())]);
-    assert_eq!(project.check_buses().total_findings, 0);
+    assert_eq!(project.check_buses(&mut Default::default()).total_findings, 0);
     let notes: Vec<_> = imported.report.notes().collect();
     assert!(!notes.iter().any(|(what, _)| *what == "wire ends that touch nothing"), "wires ending on entries touch them: {notes:?}");
     let saved = encode_documents(imported.project.clone()).unwrap();

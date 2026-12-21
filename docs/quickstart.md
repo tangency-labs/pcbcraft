@@ -564,6 +564,14 @@ separate from its geometry, saved engineering files and document undo.
 counterpart highlight into view without changing zoom. Switching back restores
 the schematic camera. These actions do not modify project data or undo history.
 
+For fixture planning, use the [test-point CSV and JSON command](automation/board-commands.md#test-point-csv-and-json-report)
+on a board with marked pads or vias and an accepted board update. The CSV lists
+the marked test points for the selected purpose with their per-row probe gaps.
+The JSON file adds the board revision, coordinate origin, units and the finding
+records for same-side probe clearance and spacing, plus density findings when
+enabled. Save the JSON file when you need this metadata or the findings. An
+editor export button is not yet available.
+
 The **Selection filters** card below Properties limits which supported object
 types can be selected. **All items** toggles them together and **Reset** enables
 them all. Filters are independent for each view, are retained in local saved
@@ -716,13 +724,23 @@ Properties, or use the **Effective net rules** page in Rules to search for a cur
 Check the classes to assign and choose **Assign classes**. The page shows effective
 hard limits, routing preferences, conflicts, rule IDs/revisions and assignment
 origins. Naming a net does not classify it. See the [editor workflow](pcb/net-class-editor.md)
-for supported targets and the shared MCP commands.
+for supported targets and the shared MCP commands. Before removing a used class
+through MCP, call `net_classes.remove` with its `class`, the inspected
+`expected_revision` and `dry_run: true` to list referencing records. To preserve
+those assignments, remove it with `rebind` naming a different existing class.
+The removal and all rebindings are one Undo step. Part groups use the same flow
+with `part_groups.remove` and `group`.
 
 **Board Setup → Design rules** embeds **Board defaults** and **Net classes** as
 pages using the same editors as **Analyze → Rules**. Navigation retains pending
 fields; each page's Save/Apply action saves that page and keeps other drafts.
 Cancel discards fields that have not been saved. The dialog stays in its originating
 window.
+
+To review name-based differential pair suggestions, open **Analyze → Rules →
+Differential pairs…**, then **Review pair suggestions… → Build review list**. No
+pairs are created by this review. See [Differential pairs](pcb/net-class-editor.md#differential-pairs)
+for suffix patterns and manual creation.
 
 **Board defaults…** in Rules opens the board form with the same bounded fields and
 dimension drawings as the class editor. Clear **Use built-in
@@ -980,6 +998,11 @@ The entire opening must fit inside the copper. Corner radius is zero for
 rectangular and circular lands. Fabrication export writes slots to the drill files.
 **Hole tolerance** and **Press-fit** state what a hole must hold after plating; see
 [hole tolerance and press-fit](libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
+
+In Symbol Editor, reopen **Library → Preview pin table…** and paste or load a
+revised table. Once it validates, **Changes against current symbol** shows what
+would change without editing the symbol. Review any added or removed terminal
+numbers before choosing **Generate symbol**, which replaces the symbol's units.
 
 For a symbol, **Library → Remap pins…** renumbers logical terminals. To swap two
 pins, enter each other's numbers and choose **Preview current nets** before
