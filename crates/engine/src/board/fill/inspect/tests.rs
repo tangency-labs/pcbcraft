@@ -603,8 +603,8 @@ fn coverage_on_circular_board_uses_exact_circle_area_even_below_one_micron() {
     }
 
     // Partially overlapping zone covering the left half of the circle -> denominator is exact π r² / 2.
-    let left_half = [[-15_000_000, -15_000_000], [0, -15_000_000], [0, 15_000_000], [-15_000_000, 15_000_000]]
-        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let left_half =
+        [[-15_000_000, -15_000_000], [0, -15_000_000], [0, 15_000_000], [-15_000_000, 15_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"points":left_half,"expected_revision":s.revision()})).unwrap();
     s = poured(s);
     let v = view(&s);

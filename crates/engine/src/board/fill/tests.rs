@@ -408,11 +408,8 @@ fn overlapping_straight_outlines_with_curved_cutout_pour_and_export() {
     // Separate circular cut-out at (5 mm, 5 mm), radius 1 mm.
     let circle_pts = [Point { x_nm: 4_000_000, y_nm: 5_000_000 }, Point { x_nm: 6_000_000, y_nm: 5_000_000 }];
     let circle_arcs = [0, 1].map(|edge| DrawingArc { edge, center: Point { x_nm: 5_000_000, y_nm: 5_000_000 }, direction: Direction::Clockwise });
-    s.apply(
-        ADD_DRAWING,
-        &json!({"layer":outline_layer,"points":circle_pts,"closed":true,"arcs":circle_arcs,"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":circle_pts,"closed":true,"arcs":circle_arcs,"expected_revision":s.revision()}))
+        .unwrap();
     // Zone [19,9]-[21,11] mm crosses the internal rectangle edge x = 20 mm; retain floating islands.
     let zone = view(&s).zones()[0].id;
     let options = Options { remove_unconnected_islands: false, ..view(&s).zones()[0].options };

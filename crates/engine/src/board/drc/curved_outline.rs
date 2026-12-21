@@ -250,13 +250,7 @@ impl Outline {
                 }
                 grouped
                     .into_iter()
-                    .map(|parts| {
-                        if parts.is_empty() {
-                            Ok(None)
-                        } else {
-                            Regions::union_all(&parts).map(Some).map_err(|error| error.to_string())
-                        }
-                    })
+                    .map(|parts| if parts.is_empty() { Ok(None) } else { Regions::union_all(&parts).map(Some).map_err(|error| error.to_string()) })
                     .collect()
             })
             .as_deref()

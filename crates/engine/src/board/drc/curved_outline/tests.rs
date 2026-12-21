@@ -180,14 +180,7 @@ fn a_notch_tangent_to_the_board_sides_flattens_to_valid_material() {
 fn outline_with_components(polygons: Vec<OutlineContour>, component: Vec<usize>) -> Outline {
     let count = polygons.len();
     let component_count = component.iter().copied().max().map_or(0, |m| m + 1);
-    Outline {
-        drawn: true,
-        drawings: vec![Uuid::nil(); count],
-        component,
-        component_count,
-        polygons,
-        ..Outline::default()
-    }
+    Outline { drawn: true, drawings: vec![Uuid::nil(); count], component, component_count, polygons, ..Outline::default() }
 }
 
 /// Inspect the resolved stock itself, before the fill's clearance is applied.
