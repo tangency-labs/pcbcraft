@@ -4,7 +4,8 @@ use super::{
 };
 use crate::board::{
     arc::{ArcTrack, Direction, SET_ARCS},
-    padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, SET_PAD_PROPERTIES},
+    definition::PadShape,
+    padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
     teardrop::{Length as TeardropLength, Parameters as TeardropParameters, Record as TeardropRecord},
     track::tests::{copper_layers, route, routed_fixture, view},
     via_nets::SET_VIA_NET,
@@ -2720,6 +2721,71 @@ fn unroute_part_keeps_four_layer_bypass_at_selected_smd_pad() {
     assert_eq!(applied["removed_by_net"], json!([]));
     assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
     assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.revision(), rev);
+}
+
+#[test]
+fn unroute_part_keeps_parallel_route_at_offset_land_center() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (net 1 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+            (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 1 -5) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 1 5) (property "Reference" "R3")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 5 0) (property "Reference" "U1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (segment (start 1 -5) (end 1 5) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 0) (end 1 -5) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 1 0) (end 5 0) (width 0.25) (layer "B.Cu") (net 1))
+        (segment (start 5 0) (end 1 0) (width 0.25) (layer "F.Cu") (net 1)))"#;
+    let mut session = import_standalone_session(source);
+    let board = view(&session);
+    let target = board.target.board;
+    let r1 = board.footprints().find(|part| part.reference == "R1").unwrap().id;
+    let u1 = board.footprints().find(|part| part.reference == "U1").unwrap().id;
+    let mut pad = board.pad_properties(&r1, "1").unwrap().effective.clone();
+    let geometry = LandGeometry { width_nm: 3_200_000, height_nm: 1_200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    let land = OffsetLand { geometry, offset: Point { x_nm: 1_000_000, y_nm: 0 } };
+    pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Shape { land } }],
+        ..PadStack::default()
+    }));
+    let set_pad = json!({"footprint": r1, "pad": "1", "properties": pad, "expected_revision": session.revision()});
+    session.apply(SET_PAD_PROPERTIES, &set_pad).unwrap();
+    let add_via = json!({
+        "board": target,
+        "at": Point { x_nm: 5_000_000, y_nm: 0 },
+        "via_diameter_nm": 600_000,
+        "via_drill_nm": 300_000,
+        "expected_revision": session.revision(),
+    });
+    session.apply(ADD_VIA, &add_via).unwrap();
+
+    let board = view(&session);
+    let mut all_tracks: Vec<_> = board.tracks().iter().map(|t| t.id).collect();
+    all_tracks.sort_unstable();
+    assert_eq!(all_tracks.len(), 4);
+    let via_id = board.vias()[0].id;
+    let net = board.project().board.local_nets.copper(all_tracks[0]).unwrap();
+
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let rev = session.revision();
+    let mut args = json!({"board": target, "footprint": u1, "expected_revision": rev, "dry_run": true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.revision(), rev);
+    assert_eq!(preview["removed_by_net"], json!([]));
+    assert_eq!(preview["kept_by_net"], json!([{"net": net, "name": "joined", "tracks": all_tracks, "vias": [via_id]}]));
+    assert_eq!(preview["lock_blocked"], json!([]));
+
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], json!([]));
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], json!([]));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     assert_eq!(session.revision(), rev);
 }

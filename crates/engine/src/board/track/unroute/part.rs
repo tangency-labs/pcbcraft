@@ -624,8 +624,8 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
         let pad = lands.get(node);
         let junction = via(node);
         let center = pad.map(|land| land.center).or_else(|| junction.map(|via| via.at));
-        let here = if pad.is_some() {
-            Some(pad_junction_layers(contacts, lands, node, None).await)
+        let here = if let Some(pad) = pad {
+            Some(pad_junction_layers(contacts, lands, node, pad.center).await)
         } else if let Some(track) = trunk {
             Some(vec![track.layer])
         } else if let Some(via) = junction {
@@ -654,7 +654,7 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
             }
             site = Some(at);
             if lands.get(hit).is_some() {
-                boundary_layers.insert(Some(pad_junction_layers(contacts, lands, hit, Some(at)).await));
+                boundary_layers.insert(Some(pad_junction_layers(contacts, lands, hit, at).await));
             }
         }
     }
@@ -681,12 +681,12 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
     visited.into_iter().all(|seen| seen)
 }
 
-async fn pad_junction_layers(contacts: &Contacts, lands: &[Land], node: usize, at: Option<Point>) -> Vec<Uuid> {
+async fn pad_junction_layers(contacts: &Contacts, lands: &[Land], node: usize, site: Point) -> Vec<Uuid> {
     let mut pad_layers = Vec::new();
     for other in contacts.pad_nodes(node) {
         yield_unit().await;
         if let Some(land) = lands.get(other)
-            && at.is_none_or(|site| land.center == site || land.round_drill.is_some_and(|(drill, _)| drill == site))
+            && (land.center == site || land.round_drill.is_some_and(|(drill, _)| drill == site))
         {
             for &layer in &land.layers {
                 if !pad_layers.contains(&layer) {
