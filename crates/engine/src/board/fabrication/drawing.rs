@@ -176,7 +176,7 @@ struct Tool {
 impl Tool {
     /// The tools of both drill files in the order of their drill chart.
     fn list(plated: &DrillHits, non_plated: &DrillHits) -> Vec<Self> {
-        let chart = DrillChart::new(plated, non_plated);
+        let chart = DrillChart::new(plated, &std::collections::BTreeMap::new(), non_plated);
         let hits = plated.iter().chain(non_plated);
         chart
             .rows

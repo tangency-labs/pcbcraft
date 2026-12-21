@@ -350,6 +350,32 @@ fn a_model_used_twice_keeps_all_its_placements() {
     assert_eq!(bodies.groups[&model.group_key()].placements.len(), 2 * count);
 }
 
+/// The documented example: a body drawn lying along model +X stands up (its +X pointing away
+/// from the board) with `rotation_mdeg.y = 90000` on an imported body and `270000` on a native
+/// binding, and a turn about X tips model +Y onto the board normal in each convention.
+#[test]
+fn model_rotation_about_x_and_y_stands_bodies_up_in_both_conventions() {
+    use pcbcraft_engine::library::parts::{Alignment, RotationMdeg};
+    let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+    let mut placement = project.placed_models()[0].placements[0];
+    placement.rotation = 0;
+    placement.bottom = false;
+    placement.scale_ppm = None;
+    let zero = Vec3::new(0., 0., 0.);
+    for (kicad_rotation, rotation, model_axis, board_axis) in [
+        (true, RotationMdeg { x: 0, y: 90_000, z: 0 }, Vec3::X, Vec3::Z),
+        (false, RotationMdeg { x: 0, y: 270_000, z: 0 }, Vec3::X, Vec3::Z),
+        (true, RotationMdeg { x: 270_000, y: 0, z: 0 }, Vec3::Y, Vec3::Z),
+        (false, RotationMdeg { x: 90_000, y: 0, z: 0 }, Vec3::Y, Vec3::Z),
+    ] {
+        placement.kicad_rotation = kicad_rotation;
+        placement.alignment = Some(Alignment { offset: None, rotation_mdeg: Some(rotation) });
+        let transform = pose(placement, 1_600_000, zero);
+        let delta: Vec3 = transform(model_axis) - transform(zero) - board_axis;
+        assert!(delta.dot(delta) < 1e-12, "imported={kicad_rotation} {rotation:?}: {delta:?}");
+    }
+}
+
 /// Exercise the desktop STEP reader and board placement path after the source disappears.
 #[test]
 fn kicad_import_builds_component_surfaces_offline() {

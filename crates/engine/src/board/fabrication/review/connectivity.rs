@@ -173,10 +173,13 @@ pub(crate) struct Expected {
 }
 
 /// The files the board needs for a connectivity verdict.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Required {
     pub copper_layers: usize,
+    /// Whether the board has plated holes through every copper layer.
     pub plated_drill: bool,
+    /// The 1-based first and last copper layers of each blind or buried via file the board needs.
+    pub plated_spans: BTreeSet<[u8; 2]>,
     pub non_plated_drill: bool,
 }
 
@@ -346,20 +349,20 @@ impl BoardView<'_> {
         expected
     }
 
-    /// The copper layer count of the board setup and whether it has plated or non-plated holes.
-    /// Fails without a board setup, or when a drill size cannot be written.
+    /// The copper layer count of the board setup, whether it has plated through or non-plated
+    /// holes, and the layer pairs of its blind and buried via files. Fails without a board setup,
+    /// when a drill size cannot be written, or when a via ends on a layer that is not copper.
     fn required_files(self) -> Result<Required, String> {
         let setup = self.setup().ok_or("The board has no setup, so its copper layers are unknown.")?;
+        let (through, spans) = self.plated_drill_files(&super::super::copper_order(setup))?;
+        let plated_spans = spans.into_keys().map(|span| span.map(|layer| u8::try_from(layer).unwrap_or(u8::MAX))).collect();
         let copper_layers = setup.layers().iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).count();
-        Ok(Required {
-            copper_layers,
-            plated_drill: !self.plated_drill_hits()?.is_empty(),
-            non_plated_drill: !self.non_plated_drill_hits()?.is_empty(),
-        })
+        Ok(Required { copper_layers, plated_drill: !through.is_empty(), plated_spans, non_plated_drill: !self.non_plated_drill_hits()?.is_empty() })
     }
 }
 
-/// Each required file the package lacks, and any copper plot beyond the board's layer count.
+/// Each required file the package lacks, and any copper plot or via drill file beyond the
+/// board's layer count.
 /// An open or empty profile is unsupported construction.
 fn missing_files(package: &Package, required: Required) -> Vec<Gap> {
     let mut gaps = Vec::new();
@@ -376,12 +379,24 @@ fn missing_files(package: &Package, required: Required) -> Vec<Gap> {
             message: format!("The package plots copper layer L{extra}, but the board has {} copper layers.", required.copper_layers),
         });
     }
+    if let Some([first, last]) = package.layers.iter().filter_map(|layer| layer.drilled).find(|[_, last]| usize::from(*last) > required.copper_layers)
+    {
+        gaps.push(Gap {
+            kind: GapKind::OutOfSync,
+            message: format!("The package drills vias from L{first} to L{last}, but the board has {} copper layers.", required.copper_layers),
+        });
+    }
     let has = |role: LayerRole| package.layers.iter().any(|layer| layer.role == role);
     if !has(LayerRole::Profile) {
         gaps.push(missing("The package has no board profile, so the board's extent is unknown.".into()));
     }
-    if required.plated_drill && !has(LayerRole::PlatedDrill) {
+    if required.plated_drill && !package.layers.iter().any(|layer| layer.role == LayerRole::PlatedDrill && layer.drilled.is_none()) {
         gaps.push(missing("The board has plated holes, but the package has no plated drill file.".into()));
+    }
+    for &[first, last] in &required.plated_spans {
+        if !package.layers.iter().any(|layer| layer.role == LayerRole::PlatedDrill && layer.drilled == Some([first, last])) {
+            gaps.push(missing(format!("The board has vias from L{first} to L{last}, but the package has no plated drill file for them.")));
+        }
     }
     if required.non_plated_drill && !has(LayerRole::NonPlatedDrill) {
         gaps.push(missing("The board has non-plated holes, but the package has no non-plated drill file.".into()));

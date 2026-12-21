@@ -8,7 +8,7 @@
 use super::{MatchingGroup, Member, Tolerance, report};
 use crate::{
     board::{
-        drc::{Kind, Measure, Violation},
+        drc::{Kind, Measure, Origin, Violation},
         route_length::MemberLength,
         view::BoardView,
     },
@@ -115,7 +115,7 @@ fn member_place(member: &Member, length: Option<&MemberLength>, locate: &dyn Fn(
 
 /// A finding without nets or clearance detail.
 fn finding(kind: Kind, message: String, (at, items): (Point, Vec<String>), measure: Option<Measure>) -> Violation {
-    Violation { kind, message, at, items, clearance: None, nets: Vec::new(), measure }
+    Violation { origin: Origin::Standard, kind, message, at, items, clearance: None, nets: Vec::new(), measure }
 }
 
 /// The findings of one group from its report `row`, as [`report::evaluate_groups`] returns it,

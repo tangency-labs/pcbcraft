@@ -438,7 +438,7 @@ impl Selection {
     /// wire keeps its bends and follows its pins, as attached wires do under Mirror Symbol.
     /// Keeping those bends makes the mirror its own inverse even when an end stays fixed.
     /// Refuse to move a label off a directly contacted pin or a selected route off a power pin outside the selection,
-    /// refuse to leave an unselected label on another pin of a mirrored symbol, and refuse
+    /// refuse to leave an unselected net or hierarchical label on another pin of a mirrored symbol, and refuse
     /// when a wire following its pins would run over a label or power pin of another net.
     pub fn mirrored(&self, project: &Project, axis: MirrorAxis, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
         self.validate(project)?;
