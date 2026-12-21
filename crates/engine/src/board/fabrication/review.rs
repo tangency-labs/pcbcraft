@@ -293,7 +293,9 @@ impl Package {
         for (pilot_file, role, scheduled) in machining.into_values() {
             let pilot_layer = layers
                 .iter()
-                .find(|layer| layer.name == pilot_file && layer.role == role)
+                // A machining schedule follows through drilling: a blind or buried via file cannot
+                // hold its pilots, even under the expected name.
+                .find(|layer| layer.name == pilot_file && layer.role == role && layer.drilled.is_none())
                 .ok_or_else(|| format!("Machining schedule has no matching drill file {pilot_file}."))?;
             let pilots: BTreeSet<_> = pilot_layer
                 .marks
