@@ -300,7 +300,8 @@ fn region(mark: &Mark) -> pcbcraft_geometry::Result<Option<Regions>> {
 /// The whole-nanometre offset from a strip's centre line to its left side: the perpendicular of
 /// length `width_nm / 2`, rounded to the nearest nanometre and then, if that made it longer than
 /// half the width, shortened one nanometre at a time along its larger component until it is not.
-/// The ends must differ.
+/// A strip so narrow that shortening would leave no offset at all keeps the rounded offset, so a
+/// positive width never collapses to absent copper. The ends must differ.
 ///
 /// The strip's corners therefore never lie outside the circles of the same width centred on its
 /// ends. Rounded-rectangle and stroked polygon pads draw exactly those circles at the strip ends,
@@ -311,7 +312,8 @@ fn region(mark: &Mark) -> pcbcraft_geometry::Result<Option<Regions>> {
 pub(super) fn strip_offset(a: Point, b: Point, width_nm: i64) -> [i64; 2] {
     let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
     let scale = width_nm as f64 / 2. / dx.hypot(dy);
-    let mut offset = [(-dy * scale).round() as i64, (dx * scale).round() as i64];
+    let rounded = [(-dy * scale).round() as i64, (dx * scale).round() as i64];
+    let mut offset = rounded;
     let limit = i128::from(width_nm).pow(2);
     // Rounding lengthens the offset by under a nanometre, so this runs at most a few times and
     // stops by the zero offset at the latest.
@@ -319,7 +321,7 @@ pub(super) fn strip_offset(a: Point, b: Point, width_nm: i64) -> [i64; 2] {
         let larger = usize::from(offset[1].abs() > offset[0].abs());
         offset[larger] -= offset[larger].signum();
     }
-    offset
+    if offset == [0, 0] { rounded } else { offset }
 }
 
 /// A polygon from distinct vertices, or `None` when repeated or collinear vertices leave no area.

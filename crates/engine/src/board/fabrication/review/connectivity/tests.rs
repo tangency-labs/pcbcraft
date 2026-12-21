@@ -263,3 +263,11 @@ fn a_rotated_rounded_pad_joins_the_track_leaving_its_centre() {
         assert_eq!(group(reference, pin), q2, "{reference}.{pin}: {:?}", found.pads);
     }
 }
+
+/// A strip one nanometre wide cannot keep its corners inside its end circles in whole
+/// nanometres; it keeps its rounded offset rather than collapsing to absent copper.
+#[test]
+fn a_one_nanometre_strip_keeps_its_width() {
+    assert_eq!(strip_offset(at(0, 0), at(1_000_000, 0), 1), [0, 1]);
+    assert_eq!(strip_offset(at(0, 0), at(1_000_000, 0), 2), [0, 1]);
+}
