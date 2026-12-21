@@ -1149,8 +1149,12 @@ this release; live editor sessions do not list it and return `unavailable`).
   warnings still do not fit, both warning lists contain one `{"truncated": true,
   "count": N}` entry giving the original warning count. If non-step fields, error
   messages, error details or step lists still exceed 256 KiB (for example from a
-  custom backend), MCP bounds those fields while preserving error/status and
-  step-identity fields within the same 256 KiB limit.
+  custom backend), MCP bounds those fields within the same 256 KiB limit while
+  preserving top-level error/status fields and step identity/status fields for
+  retained entries; if the step list itself must be shortened, MCP retains a
+  prefix and the highlighted `failed_step` or `stopped_at` entry (when space
+  allows) and summarizes the omitted steps in a trailing
+  `{"truncated": true, "omitted_steps": M, "total_steps": N}` entry.
 - **Timing:** When `PCBCRAFT_MCP_TIMING` is set, the record adds
   `batch_begin_ns`, `batch_steps_ns` and `batch_commit_ns` (and separate
   `stdio_queue_wait_ns` for queued frames on the cancellable transport) under
