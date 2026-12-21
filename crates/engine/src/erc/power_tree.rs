@@ -1226,19 +1226,23 @@ fn compute_multi_rail_sccs(
 
             if let Some(next_v) = next_v {
                 *next_edge += 1;
-                if !index_of.contains_key(&next_v) {
-                    let next_idx = next_index;
-                    next_index += 1;
-                    index_of.insert(next_v, next_idx);
-                    lowlink.insert(next_v, next_idx);
-                    tarjan_stack.push(next_v);
-                    on_stack.insert(next_v);
-                    call_stack.push((next_v, 0));
-                } else if on_stack.contains(&next_v) {
-                    let next_idx = index_of[&next_v];
-                    if let Some(low) = lowlink.get_mut(&vertex) {
-                        *low = (*low).min(next_idx);
+                match index_of.entry(next_v) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let next_idx = next_index;
+                        next_index += 1;
+                        entry.insert(next_idx);
+                        lowlink.insert(next_v, next_idx);
+                        tarjan_stack.push(next_v);
+                        on_stack.insert(next_v);
+                        call_stack.push((next_v, 0));
                     }
+                    std::collections::btree_map::Entry::Occupied(entry) if on_stack.contains(&next_v) => {
+                        let next_idx = *entry.get();
+                        if let Some(low) = lowlink.get_mut(&vertex) {
+                            *low = (*low).min(next_idx);
+                        }
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => {}
                 }
             } else {
                 call_stack.pop();
