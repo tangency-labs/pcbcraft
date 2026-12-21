@@ -68,6 +68,19 @@ fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
     }
 }
 
+/// Assembly advertises the same closed configuration as fabrication, minus the panel field.
+#[test]
+fn only_fabrication_and_recipe_schemas_offer_panels() {
+    let assembly = crate::command(crate::EXPORT_ASSEMBLY).unwrap().to_json();
+    let fabrication = crate::command(crate::EXPORT_FABRICATION).unwrap().to_json();
+    let recipe = crate::command(crate::SET_OUTPUT_RECIPE).unwrap().to_json();
+    let mut config = fabrication["params"]["properties"]["configuration"]["oneOf"][1].clone();
+    assert_eq!(config, recipe["params"]["properties"]["content"]["oneOf"][1]);
+    assert_eq!(config["additionalProperties"], false);
+    assert!(config["properties"].as_object_mut().unwrap().remove("panel").is_some());
+    assert_eq!(config, assembly["params"]["properties"]["configuration"]["oneOf"][1]);
+}
+
 /// Both inline and saved panel configurations must refuse assembly export.
 #[test]
 fn shared_configuration_cannot_silently_export_single_board_placement_for_a_panel() {

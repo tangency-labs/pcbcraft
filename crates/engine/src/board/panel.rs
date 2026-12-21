@@ -29,6 +29,8 @@ pub struct Panel {
     pub tooling_holes: Vec<[i64; 3]>,
 }
 
+/// Require grid dimensions and signed spacing. Bound quarter-turn lists and registration
+/// triples here; validation also checks the grid product and rotation count together.
 pub(super) fn schema() -> Value {
     let dimension = json!({"type":"integer","minimum":0,"maximum":LIMIT});
     let count = json!({"type":"integer","minimum":1,"maximum":COPIES});
@@ -99,6 +101,7 @@ impl Rect {
         i128::from(dx.max(0)).pow(2) + i128::from(dy.max(0)).pow(2) < i128::from(required).pow(2)
     }
 
+    /// The full disk must fit inside the rectangle; touching an edge is allowed.
     fn contains(self, x: i64, y: i64, r: i64) -> bool {
         x - r >= self.0 && x + r <= self.2 && y - r >= self.1 && y + r <= self.3
     }

@@ -1081,6 +1081,15 @@ An optional [bare-board `panel`](../manufacturing/fabrication-mcp.md) stores
 zero widths and empty lists. The recipe's `board` is the only source reference;
 no geometry, copied boards or spacing findings are saved.
 
+**Recovery before saving.** If you enable Recovery snapshots and the recorder
+writes a state containing a panel recipe, recovering that state requires a build
+that reads `pcbcraft-project/86`. This is separate from replaying an interrupted
+folder save. Even if an older build can still open the saved project, it cannot
+recover unrelated edits from that snapshot because it must decode the whole
+project. A failed recovery leaves the files intact, but **Keep for later** does
+not prevent cleanup by age or entry count. Recover with a compatible build or
+copy the recovery files to a safe location before continuing on the older build.
+
 `pcb.set_output_recipe` creates, replaces or removes a recipe in one Undo step.
 With no recipes, a save omits the field and keeps project/68. Output Setup can
 use this configuration to generate a metric Gerber and drill package, with one

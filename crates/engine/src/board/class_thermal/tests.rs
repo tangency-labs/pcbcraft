@@ -115,7 +115,7 @@ fn update_keeps_omitted_thermal_clears_an_empty_object_and_refuses_bad_values() 
 
 /// Thermal settings select project/75 and catalog format 2 only while a class has them. Saves
 /// without them keep their project header and format 1, reopening and saving again is a zero diff,
-/// and an earlier reader reports a newer file rather than the unknown class field.
+/// and the reader rejects project/87 as newer than its /86 ceiling before parsing the unknown class field.
 #[test]
 fn thermal_settings_select_catalog_format_two_and_round_trip() {
     let mut s = schematic_project();
