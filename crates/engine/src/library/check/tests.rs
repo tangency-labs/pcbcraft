@@ -3759,10 +3759,8 @@ fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
     fab_item.objects.insert(1, Primitive::Pad { pad: fab_pad });
     for (start_degrees, sweep_degrees) in arcs {
         fab_item.objects.insert(3, artwork(GraphicPurpose::Fabrication, start_degrees, sweep_degrees));
-        let courtyards = [
-            (rect_courtyard(1_000_000, 4_000_000), rect_courtyard(999_998, 4_000_000)),
-            (poly_courtyard(500_000), poly_courtyard(499_999)),
-        ];
+        let courtyards =
+            [(rect_courtyard(1_000_000, 4_000_000), rect_courtyard(999_998, 4_000_000)), (poly_courtyard(500_000), poly_courtyard(499_999))];
         for (clean, overlap) in courtyards {
             fab_item.objects.insert(2, clean);
             assert!(check(&Capture::from_item(&fab_item).unwrap()).is_clean());
