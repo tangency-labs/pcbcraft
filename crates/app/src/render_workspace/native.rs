@@ -1887,6 +1887,20 @@ struct Gesture {
     click: Option<(egui::Pos2, egui::Modifiers)>,
 }
 
+/// Intersect the starting pointer ray with the view plane through the orbit target.
+/// This works over empty space too, without picking scene geometry on each motion.
+fn zoom_anchor(camera: &Camera, canvas: Rect, point: egui::Pos2) -> Option<solidcore_record::Vec3> {
+    use solidcraft_viewport::vec::Vec3Ops;
+    if !canvas.is_positive() {
+        return None;
+    }
+    let offset = point - canvas.min;
+    let (origin, direction) = camera.ray(f64::from(offset.x), f64::from(offset.y), f64::from(canvas.width()), f64::from(canvas.height()));
+    let normal = camera.basis().2;
+    let distance = (camera.target - origin).dot(normal) / direction.dot(normal);
+    distance.is_finite().then(|| origin + direction * distance)
+}
+
 /// Read pointer motion from this canvas only. Left drag orbits, middle drag pans, and a left
 /// click that does not move past the drag threshold is reported for picking.
 /// Active navigation modes pan, orbit, or zoom without holding a button.
@@ -1933,13 +1947,17 @@ fn navigate(
                 mode_moving = true;
             }
             crate::nav_mode::NavMode::Orbit if delta != egui::Vec2::ZERO => {
-                camera.orbit(f64::from(delta.x), f64::from(delta.y));
+                camera.orbit_unlimited(f64::from(delta.x), f64::from(delta.y));
                 mode_moving = true;
             }
             crate::nav_mode::NavMode::Zoom if delta.y != 0.0 => {
                 let dir = if navigation.reverse_zoom { -1.0 } else { 1.0 };
                 let factor = (f64::from(delta.y) * f64::from(crate::nav_mode::ZOOM_SENSITIVITY) * f64::from(navigation.zoom_speed()) * dir).exp();
-                camera.zoom_at(factor, None);
+                let anchor = match navigation.zoom_around {
+                    crate::ZoomAround::Pointer => nav_toggle.anchor.and_then(|point| zoom_anchor(camera, canvas, point)),
+                    crate::ZoomAround::Center => None,
+                };
+                camera.zoom_at(factor, anchor);
                 mode_moving = true;
             }
             _ => {}

@@ -530,26 +530,14 @@ fn nav_mode_two_d_canvases_schematic_board_and_library_editor() -> TestResult {
 #[test]
 fn nav_mode_three_d_render_pan_orbit_and_zoom() -> TestResult {
     let mut h = new_harness(app_with_nav_keys()?);
-    enter_new_board(&mut h);
-    {
-        let session = h.state_mut().session_mut();
-        let project = session.project().ok_or("project unavailable")?;
-        let target = project.board_target().ok_or("board target unavailable")?;
-        let board = project.board_view(target).ok_or("board view unavailable")?;
-        let outline_layer = board
-            .layers()
-            .into_iter()
-            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
-            .ok_or("outline layer unavailable")?
-            .id;
-        let points = [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]
-            .map(|[x_nm, y_nm]| json!({"x_nm": x_nm, "y_nm": y_nm}));
-        session
-            .apply(
-                pcbcraft_engine::board::drawing::ADD_DRAWING,
-                &json!({"layer": outline_layer, "points": points, "closed": true, "stroke_nm": 250_000, "expected_revision": session.revision()}),
-            )
-            .map_err(|err| format!("add outline failed: {err:?}"))?;
+    click(&mut h, "Home");
+    h.get_by_label("Open example Dual LED flasher").click();
+    for _ in 0..500 {
+        h.step();
+        if h.state().session().project().is_some_and(|project| project.name == "Dual LED · transistor flasher") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     h.run();
     click(&mut h, "Choose workspace");
@@ -589,13 +577,22 @@ fn nav_mode_three_d_render_pan_orbit_and_zoom() -> TestResult {
     assert!((after_orbit.3 - after_pan.3).abs() < 1e-6);
     assert_eq!(cursor_icon(&h), CursorIcon::Grab);
 
+    // A vertical sweep past the poles and back should not lose pitch at a clamp.
+    for y in [20.0, 880.0, 475.0] {
+        move_pointer(&mut h, Pos2::new(770.0, y));
+    }
+    let returned = h.state().active_render_camera().expect("3D camera");
+    assert!((returned.2 - after_orbit.2).abs() < 1e-6);
+
     // 3. Zoom Mode (reverse_zoom = false): moving up (dy < 0) zooms in (smaller distance), ResizeVertical cursor.
+    h.state_mut().preferences_mut().navigation.zoom_around = ZoomAround::Pointer;
     h.state_mut().preferences_mut().navigation.reverse_zoom = false;
     h.state_mut().preferences_mut().navigation.zoom_speed_percent = 100;
     press_key(&mut h, Key::F8);
     assert_eq!(h.state().active_nav_mode(), Some(NavMode::Zoom));
     move_pointer(&mut h, center + Vec2::new(70.0, -35.0));
     let after_zoom_in = h.state().active_render_camera().expect("3D camera");
+    assert_ne!(after_zoom_in.0, after_orbit.0, "off-center pointer zoom shifts the target");
     assert!(after_zoom_in.3 < after_orbit.3, "3D Zoom Mode up should decrease camera distance: {} -> {}", after_orbit.3, after_zoom_in.3);
     assert_eq!(cursor_icon(&h), CursorIcon::ResizeVertical);
 
@@ -609,6 +606,15 @@ fn nav_mode_three_d_render_pan_orbit_and_zoom() -> TestResult {
         after_zoom_in.3,
         after_zoom_rev.3
     );
+
+    for (actual, original) in after_zoom_rev.0.into_iter().zip(after_orbit.0) {
+        assert!((actual - original).abs() < 1e-6, "reverse zoom should reuse the captured anchor");
+    }
+    h.state_mut().preferences_mut().navigation.zoom_around = ZoomAround::Center;
+    move_pointer(&mut h, center + Vec2::new(70.0, -35.0));
+    let centered = h.state().active_render_camera().expect("3D camera");
+    assert_eq!(centered.0, after_zoom_rev.0);
+    assert!(centered.3 < after_zoom_rev.3);
 
     press_key(&mut h, Key::F8);
     assert_eq!(h.state().active_nav_mode(), None);

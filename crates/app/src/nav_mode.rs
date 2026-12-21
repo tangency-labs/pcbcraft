@@ -54,7 +54,7 @@ pub struct NavToggleState {
     /// Currently toggled navigation mode for this view, if any.
     pub active: Option<NavMode>,
     /// Starting pointer position captured when entering or switching modes (used by
-    /// `ZoomAround::Pointer` in 2D canvases).
+    /// `ZoomAround::Pointer` in both 2D and 3D views).
     pub anchor: Option<Pos2>,
     /// Last pointer position owned by this mode; cleared whenever ownership is lost so
     /// releasing buttons, closing popups, or re-entering the window never causes a jump.

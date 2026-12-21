@@ -986,10 +986,6 @@ impl PcbApp {
         &self.session
     }
 
-    pub fn session_mut(&mut self) -> &mut Session {
-        &mut self.session
-    }
-
     pub fn preferences(&self) -> &Preferences {
         &self.preferences
     }
