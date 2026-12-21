@@ -1132,9 +1132,9 @@ fn copper_edit_job_steps_parallel_fix_within_budget_and_cancels_between_steps() 
 /// stalling on third-net candidate admission (regression test for budget=1 progress).
 #[test]
 fn step_one_converges_on_three_net_fixture() {
-    let mut s = fixture(3);
+    let mut s = fixture_with_pairs(2, &[(55, 5), (55, 25), (55, 45)]);
     route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
-    route(&mut s, 25, &[(8 * MM, 15_150_000), (48 * MM, 15_150_000)]);
+    route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
     route(&mut s, 45, &[(8 * MM, 14_350_000), (48 * MM, 14_350_000)]);
     set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
     assert_eq!(parallel_findings(&s).len(), 1);
@@ -1256,45 +1256,47 @@ fn dense_single_layer_index_work_bounded_per_step() {
 /// to a wider band.
 #[test]
 fn global_band_order_prefers_narrower_band_on_second_mover() {
-    let mut s = fixture(3);
+    let mut s = fixture_with_pairs(2, &[(55, 5), (55, 25), (55, 45)]);
     let front = copper_layers(&s)[0];
     let back = copper_layers(&s)[1];
-    // Net 0: one 40 mm straight track along y = 14.80 mm (top copper edge 14.70 mm).
+    // Net 0: one 40 mm straight track along y = 14.80 mm (copper 14.675..14.925 mm).
     route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
-    // Net 1: two unequal-width collinear segments along y = 15.15 mm (0.15 mm gap from net 0):
+    // Net 1: two unequal-width collinear segments along y = 15.20 mm (copper 15.075..15.325 mm,
+    // 0.15 mm gap from net 0):
     // B1 (21 mm, x = 8..29 mm, tried first) is blocked on its outward side (+y),
     // B2 (19 mm, x = 29..48 mm, tried second) is free on its outward side at the 200 um band.
     let pad1 = left_pad(&s, 25);
     apply(
         &mut s,
         ADD_TRACKS,
-        json!({"layer": front, "width_nm": WIDTH, "points": [pad1, Point { x_nm: 8 * MM, y_nm: 25 * MM }, Point { x_nm: 8 * MM, y_nm: 15_150_000 }, Point { x_nm: 29 * MM, y_nm: 15_150_000 }]}),
+        json!({"layer": front, "width_nm": WIDTH, "points": [pad1, Point { x_nm: 8 * MM, y_nm: 25 * MM }, Point { x_nm: 8 * MM, y_nm: 15_200_000 }, Point { x_nm: 29 * MM, y_nm: 15_200_000 }]}),
     );
     apply(
         &mut s,
         ADD_TRACKS,
-        json!({"layer": front, "width_nm": WIDTH + 2_000, "points": [Point { x_nm: 29 * MM, y_nm: 15_150_000 }, Point { x_nm: 48 * MM, y_nm: 15_150_000 }]}),
+        json!({"layer": front, "width_nm": WIDTH + 2_000, "points": [Point { x_nm: 29 * MM, y_nm: 15_200_000 }, Point { x_nm: 48 * MM, y_nm: 15_200_000 }]}),
     );
-    // Net 2: front blocker along B1's outward side (y = 15.40 mm, x = 10..26 mm) so B1 fails at 200 um,
-    // plus two small vias at y = 14.55 mm (x = 20 mm and 36 mm, diameter 100 um -> y = 14.50..14.60 mm)
-    // fed on the back layer: net 0 is clear at y = 14.80 mm (gap 100 um), blocked at 200 um (y = 14.75 mm,
-    // gap 50 um), and clears at 700 um (y = 14.25 mm, gap 150 um).
+    // Net 2: front blocker along B1's outward side (y = 15.46 mm, width 50 um -> top edge 15.435 mm)
+    // so B1 is clear at rest (110 um) but blocked at 200 um (60 um < 100 um), plus two small vias at
+    // y = 14.52 mm (x = 20 mm and 36 mm, diameter 100 um -> y = 14.47..14.57 mm) fed on the back
+    // layer: net 0 is clear at rest (105 um), blocked at 200 um (55 um < 100 um), and clears at
+    // 750 um (y = 14.20 mm, bottom edge 14.325 mm -> 145 um).
     let pad2 = left_pad(&s, 45);
     let via_pad = Point { x_nm: 10 * MM, y_nm: 45 * MM };
-    let via_a = Point { x_nm: 20 * MM, y_nm: 14_550_000 };
-    let via_b = Point { x_nm: 36 * MM, y_nm: 14_550_000 };
+    let via_a = Point { x_nm: 20 * MM, y_nm: 14_520_000 };
+    let via_b = Point { x_nm: 36 * MM, y_nm: 14_520_000 };
     apply(
         &mut s,
         ADD_TRACKS,
-        json!({"layer": front, "width_nm": 50_000, "points": [pad2, via_pad, Point { x_nm: 10 * MM, y_nm: 15_400_000 }, Point { x_nm: 26 * MM, y_nm: 15_400_000 }]}),
+        json!({"layer": front, "width_nm": 50_000, "points": [pad2, via_pad, Point { x_nm: 10 * MM, y_nm: 15_460_000 }, Point { x_nm: 26 * MM, y_nm: 15_460_000 }]}),
     );
     apply(&mut s, ADD_VIA, json!({"at": via_pad, "via_diameter_nm": 400_000, "via_drill_nm": 200_000}));
     apply(&mut s, ADD_TRACKS, json!({"layer": back, "width_nm": 100_000, "points": [via_pad, Point { x_nm: 20 * MM, y_nm: 45 * MM }, via_a, via_b]}));
     apply(&mut s, ADD_VIA, json!({"at": via_a, "via_diameter_nm": 100_000, "via_drill_nm": 50_000}));
     apply(&mut s, ADD_VIA, json!({"at": via_b, "via_diameter_nm": 100_000, "via_drill_nm": 50_000}));
 
-    // Two applicable bands: 200 um (limit 25 mm -> violated by 40 mm run) and 700 um (limit 50 mm -> passes).
-    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 25), limit([None, None], "same", 700, 50)]);
+    // Two applicable bands: 200 um (limit 25 mm -> violated by 40 mm run) and 750 um (limit 50 mm -> passes).
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 25), limit([None, None], "same", 750, 50)]);
     assert_eq!(parallel_findings(&s).len(), 1);
 
     let net0 = net_target(&s, 0);
@@ -1302,7 +1304,7 @@ fn global_band_order_prefers_narrower_band_on_second_mover() {
     let out = propose(&mut s, json!({"nets": [net0, net1], "dry_run": false}))
         .expect("expected narrower band proposal on second mover");
     let proposal = &out["propose_parallel_run_fix"]["proposal"];
-    assert_eq!(proposal["target_gap_nm"], json!(200_000), "must choose narrower 200 um band on net 1 before net 0's 700 um band: {proposal:#}");
+    assert_eq!(proposal["target_gap_nm"], json!(200_000), "must choose narrower 200 um band on net 1 before net 0's 750 um band: {proposal:#}");
     assert_eq!(proposal["after"]["passes"], json!(true));
     assert!(parallel_findings(&s).is_empty());
 }
