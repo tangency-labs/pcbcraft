@@ -1155,13 +1155,17 @@ fn docked_router_settings_keeps_drag_until_release() {
 #[test]
 fn canvas_navigation_bar_sits_above_lower_drc_strip() {
     let mut h = fixture(true);
-    h.set_size(egui::vec2(640., 700.));
+    h.set_size(egui::vec2(660., 760.));
     let app = h.state_mut();
     app.browser.open = false;
     app.properties_open = false;
+    app.views.active.board.properties_panel_hidden = true;
     app.views.active.filters_open = false;
+    app.views.active.panels[LAYERS].set_position(Position::Floating, Some([20., 20.]));
     app.views.active.board.drc.open = true;
     h.run();
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some(), "{canvas:?}");
     let drc = h.state().views.active.board.drc.rect;
     assert!(drc.is_positive(), "{drc:?}");
     let zoom = h.get_by_label("Zoom in (PCB canvas)").rect();

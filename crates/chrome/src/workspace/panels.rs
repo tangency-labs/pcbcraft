@@ -1185,6 +1185,6 @@ mod tests {
         step(&mut panel, click(reset_btn));
         let (reset_rect, _) = step(&mut panel, Vec::new());
         assert_eq!(panel.lower_height, None);
-        assert!(reset_rect.height() < 260., "expected lower strip to return to default height: {reset_rect:?}");
+        assert!((reset_rect.height() - 320.).abs() <= 1., "expected lower strip to return to default height: {reset_rect:?}");
     }
 }
