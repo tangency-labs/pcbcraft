@@ -1081,9 +1081,7 @@ impl PairAnalysisStepper {
                     }
                 }
                 PairAnalysisPhase::PairMemberships { builder } => {
-                    let Some(pairs) = builder.step(view, &mut remaining) else {
-                        return None;
-                    };
+                    let pairs = builder.step(view, &mut remaining)?;
                     self.is_differential_pair = pairs.contains(&(self.nets[0], self.nets[1]));
                     if self.is_differential_pair {
                         return Some(self.finish_with(Vec::new()));
@@ -1610,9 +1608,7 @@ impl NetViolationsStepper {
                     }
                 }
                 NetViolationsPhase::PairMemberships { builder } => {
-                    let Some(pairs) = builder.step(view, &mut remaining) else {
-                        return None;
-                    };
+                    let pairs = builder.step(view, &mut remaining)?;
                     self.pairs = pairs;
                     let by_layer = vec![Vec::new(); self.order.len()];
                     self.phase = NetViolationsPhase::BucketPieces { next: 0, by_layer };

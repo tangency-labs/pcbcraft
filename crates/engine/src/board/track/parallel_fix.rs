@@ -723,7 +723,7 @@ impl SourceInspectState {
                     }
                 }
                 1 => {
-                    let target = self.target.expect("target selected");
+                    let target = self.target.ok_or_else(|| CommandError::Unavailable("missing violation target".into()))?;
                     while *remaining > 0 && self.eval_idx < self.analysis.evaluations.len() {
                         let eval = &self.analysis.evaluations[self.eval_idx];
                         if !eval.violated {
@@ -776,7 +776,7 @@ impl SourceInspectState {
                     }
                 }
                 _ => {
-                    let target = self.target.expect("target selected");
+                    let target = self.target.ok_or_else(|| CommandError::Unavailable("missing violation target".into()))?;
                     while *remaining > 0 && self.limit_idx < self.analysis.applicable_limits.len() {
                         *remaining -= 1;
                         let limit = self.analysis.applicable_limits[self.limit_idx];
@@ -968,8 +968,9 @@ impl CandidateRunsBuilder {
                                         chain.f_max = chain.f_max.max(proj);
                                     }
                                 }
-                                if chain.proj_idx >= work.unlocked.len() {
-                                    let chain = work.chain.take().expect("chain work present");
+                                if chain.proj_idx >= work.unlocked.len()
+                                    && let Some(chain) = work.chain.take()
+                                {
                                     let f_min = chain.f_min.clamp(0., chain.total_len);
                                     let f_max = chain.f_max.clamp(f_min, chain.total_len);
                                     runs.push(StraightRun {
@@ -1497,7 +1498,7 @@ impl Planner {
                 };
                 self.state = PlannerState::PrepareSides(Box::new(SideSetupState {
                     req: inspect.req,
-                    target: inspect.target.expect("target selected"),
+                    target: inspect.target.ok_or_else(|| CommandError::Unavailable("missing violation target".into()))?,
                     before_length_nm: inspect.before_length_nm,
                     before_gap_nm: inspect.before_gap_nm,
                     initial_excess_nm: inspect.initial_excess_nm,
@@ -1996,7 +1997,7 @@ impl Planner {
                             *env.completed = env.completed.saturating_add(start_rem - remaining);
                             continue;
                         }
-                        let (shift_nm, jog_along) = shift.expect("shift cached");
+                        let Some((shift_nm, jog_along)) = *shift else { continue };
                         if space_check.is_none() {
                             remaining -= 1;
                             *env.completed = env.completed.saturating_add(1);
@@ -2029,7 +2030,8 @@ impl Planner {
                         }
                         let side = &search.sides[side_idx];
                         let start_rem = remaining;
-                        let check_res = space_check.as_mut().expect("space check present").step(
+                        let Some(check) = space_check.as_mut() else { continue };
+                        let check_res = check.step(
                             view,
                             env.query,
                             run,
@@ -2041,10 +2043,7 @@ impl Planner {
                         *env.completed = env.completed.saturating_add(start_rem - remaining);
                         match check_res {
                             Ok(false) => continue,
-                            Ok(true) => {
-                                let done = space_check.take().expect("space check present");
-                                Some((shift_nm, done.jog, done.move_len))
-                            }
+                            Ok(true) => space_check.take().map(|done| (shift_nm, done.jog, done.move_len)),
                             Err(error) => {
                                 search.record_error(error);
                                 search.cursors[side_idx].advance_anchor(gap_bands_len, runs_len, search.initial_excess_nm);
