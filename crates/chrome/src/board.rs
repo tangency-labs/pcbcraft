@@ -478,31 +478,54 @@ pub fn dimension(p: &Painter, a: Pos2, b: Pos2, offset: Vec2, label: &str) {
 /// The screen size of the chip [`dimension_label`] draws for `label`, so callers can place
 /// labels clear of each other before painting.
 pub fn dimension_label_size(p: &Painter, label: &str) -> Vec2 {
+    label_chip_size(p, label, f32::INFINITY)
+}
+
+/// The widest a [`refusal_label`] runs before it wraps, in screen points, so a long reason stays
+/// a compact block beside the pointer instead of one line across the canvas.
+pub const REFUSAL_WIDTH: f32 = 320.;
+
+/// The screen size of the chip [`refusal_label`] draws for `label`, wrapped at
+/// [`REFUSAL_WIDTH`] (or the painter's clip width, when narrower), so callers can keep it
+/// inside the canvas.
+pub fn refusal_label_size(p: &Painter, label: &str) -> Vec2 {
+    label_chip_size(p, label, REFUSAL_WIDTH)
+}
+
+/// The size of the chip for `label` wrapped at `wrap` points of text, or the painter's clip
+/// width less the chip's padding when that is narrower.
+fn label_chip_size(p: &Painter, label: &str, wrap: f32) -> Vec2 {
     let t = Tokens::plain();
-    p.layout(label.to_owned(), FontId::proportional(t.font_small), t.text, (p.clip_rect().width() - t.space_8).max(1.)).size()
-        + vec2(t.space_8, t.space_4)
+    p.layout(label.to_owned(), FontId::proportional(t.font_small), t.text, chip_wrap(p, wrap)).size() + vec2(t.space_8, t.space_4)
+}
+
+/// The text width a chip wraps at: `wrap`, but no wider than the painter's clip rect less the
+/// chip's padding, and at least one point.
+fn chip_wrap(p: &Painter, wrap: f32) -> f32 {
+    wrap.min(p.clip_rect().width() - Tokens::plain().space_8).max(1.)
 }
 
 /// Draw a dimension value in a small chip centred on `at`, as [`dimension`] and edge-length
 /// labels do. The chip is [`dimension_label_size`] big.
 pub fn dimension_label(p: &Painter, at: Pos2, label: &str) {
     let t = Tokens::plain();
-    label_chip(p, at, label, t.text, canvas_scheme::active().selection.gamma_multiply(0.6));
+    label_chip(p, at, label, t.text, canvas_scheme::active().selection.gamma_multiply(0.6), f32::INFINITY);
 }
 
 /// Draw a refusal in the same chip as [`dimension_label`], with its text and border in the
 /// theme's error colour, for a canvas tool that says at the pointer why a click there would do
-/// nothing. The chip is [`dimension_label_size`] big.
+/// nothing. Long reasons wrap at [`REFUSAL_WIDTH`]; the chip is [`refusal_label_size`] big.
 pub fn refusal_label(p: &Painter, at: Pos2, label: &str) {
     let t = Tokens::plain();
-    label_chip(p, at, label, t.error, t.error.gamma_multiply(0.6));
+    label_chip(p, at, label, t.error, t.error.gamma_multiply(0.6), REFUSAL_WIDTH);
 }
 
 /// The chip [`dimension_label`] and [`refusal_label`] share: `label` in `ink` on the panel
-/// colour inside a `border`, centred on `at` and wrapped to the painter's clip width.
-fn label_chip(p: &Painter, at: Pos2, label: &str, ink: Color32, border: Color32) {
+/// colour inside a `border`, centred on `at` and wrapped at `wrap` points or the painter's clip
+/// width, whichever is narrower.
+fn label_chip(p: &Painter, at: Pos2, label: &str, ink: Color32, border: Color32, wrap: f32) {
     let t = Tokens::plain();
-    let galley = p.layout(label.to_owned(), FontId::proportional(t.font_small), ink, (p.clip_rect().width() - t.space_8).max(1.));
+    let galley = p.layout(label.to_owned(), FontId::proportional(t.font_small), ink, chip_wrap(p, wrap));
     let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
     p.rect(rect, t.radius_sm, t.panel, Stroke::new(1., border), egui::StrokeKind::Inside);
     p.galley(rect.center() - galley.size() / 2., galley, ink);
@@ -1898,5 +1921,37 @@ mod selection_tests {
         assert_eq!((open[0], open[1], open[63]), (Some(HANDLE_SIDE), None, Some(HANDLE_SIDE)));
         let chamfered = [egui::pos2(0., 0.), egui::pos2(100., 0.), egui::pos2(102., 2.), egui::pos2(102., 100.), egui::pos2(0., 100.)];
         assert!(path_handle_sides(&chamfered, true).iter().all(|side| *side == Some(HANDLE_SIDE)));
+    }
+}
+
+#[cfg(test)]
+mod refusal_label_tests {
+    use super::*;
+
+    /// A long refusal wraps into a block no wider than the refusal width, while a dimension chip
+    /// of the same text stays on one line; a short refusal is as big as its dimension chip.
+    #[test]
+    fn long_refusals_wrap_at_the_refusal_width() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let long =
+            "The tracks are 1.75 mm apart edge to edge, more than the 1 mm a coupled pair allows (4 track widths or 1 mm, whichever is larger)";
+        let mut sizes = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter().with_clip_rect(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.)));
+            sizes = Some((
+                refusal_label_size(&p, long),
+                dimension_label_size(&p, long),
+                refusal_label_size(&p, "Short"),
+                dimension_label_size(&p, "Short"),
+            ));
+        });
+        out.textures_delta.clear();
+        let (refusal, dimension, short_refusal, short_dimension) = sizes.unwrap();
+        let padding = Tokens::plain().space_8;
+        assert!(refusal.x <= REFUSAL_WIDTH + padding, "{refusal:?}");
+        assert!(refusal.y > dimension.y, "wrapped onto more lines: {refusal:?} vs {dimension:?}");
+        assert!(dimension.x > REFUSAL_WIDTH + padding, "{dimension:?}");
+        assert_eq!(short_refusal, short_dimension);
     }
 }
