@@ -932,7 +932,7 @@ mod substitution {
     fn channel_rename_succeeds_with_stale_override_until_reset() {
         use crate::instances::{ChannelLabel, ChannelNaming, DesignatorScheme, InstanceOverrides};
         let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
-        let pin = s.project().unwrap().symbols().next().unwrap().terminals()[0];
+        let pin = s.project().unwrap().symbols()[0].terminals()[0];
         let at = s.project().unwrap().terminal_position(pin).unwrap();
         apply(&mut s, crate::net_labels::ADD, json!({"name":"SIGNAL","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
         let p = s.project().unwrap();
