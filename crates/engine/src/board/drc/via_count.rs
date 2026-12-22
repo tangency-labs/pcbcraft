@@ -301,6 +301,7 @@ impl ViaCountCheck {
     /// The finding for a limited net whose terminals are not all in the accepted connectivity.
     fn not_accepted(name: &str) -> Violation {
         Violation {
+            origin: super::Origin::Standard,
             kind: Kind::ViaCountUnavailable,
             message: format!("Net {name} is not in the board's accepted connectivity, so its via count was not measured."),
             at: Point { x_nm: 0, y_nm: 0 },
@@ -383,6 +384,7 @@ impl ViaCountCheck {
         let unavailable = |message: String, found: &mut Findings| {
             let (at, items) = self.representative_copper(geometry, target.membership);
             found.push(Violation {
+                origin: super::Origin::Standard,
                 kind: Kind::ViaCountUnavailable,
                 message,
                 at,
@@ -486,6 +488,7 @@ impl ViaCountCheck {
                 .unwrap_or_else(|| self.representative_copper(geometry, target.membership).0);
             let noun = if count == 1 { "via" } else { "vias" };
             found.push(Violation {
+                origin: super::Origin::Standard,
                 kind: Kind::ViaCount,
                 message: format!("Net {} has {count} {noun}, above the {} maximum.", target.name, target.limit),
                 at,

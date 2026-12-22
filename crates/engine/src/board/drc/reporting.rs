@@ -77,6 +77,8 @@ impl Violation {
             SilkscreenClearance => ("pad_clearance_nm", "silkscreen"),
             ParallelRun => ("length_nm", "parallel_runs"),
             ParallelRunUnavailable => ("parallel_class_resolution", "parallel_runs"),
+            ViaCount => ("max_via_count", "net_classes"),
+            ViaCountUnavailable => implicit("via_count_availability"),
             DecouplingDistance => ("max_distance_nm", if self.origin == Origin::Project { "project" } else { "tie" }),
             ThermalSpokes => implicit("min_thermal_spokes"),
             ZoneNetUnavailable => implicit("zone_net_resolution"),

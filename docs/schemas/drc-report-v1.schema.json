@@ -105,6 +105,8 @@
         "silkscreen_clearance",
         "parallel_run",
         "parallel_run_unavailable",
+        "via_count",
+        "via_count_unavailable",
         "decoupling_distance"
       ]
     },
@@ -503,6 +505,24 @@
         },
         {
           "properties": {
+            "kind": {"const": "via_count"},
+            "rule_id": {"const": "max_via_count"},
+            "rule_source": {"const": "net_classes"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "via_count_unavailable"},
+            "rule_id": {"const": "via_count_availability"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
             "kind": {"const": "decoupling_distance"},
             "rule_id": {"const": "max_distance_nm"},
             "rule_source": {"enum": ["project", "tie"]},
@@ -724,6 +744,8 @@
             "silkscreen_clearance": {"type": "integer", "minimum": 0},
             "parallel_run": {"type": "integer", "minimum": 0},
             "parallel_run_unavailable": {"type": "integer", "minimum": 0},
+            "via_count": {"type": "integer", "minimum": 0},
+            "via_count_unavailable": {"type": "integer", "minimum": 0},
             "decoupling_distance": {"type": "integer", "minimum": 0}
           },
           "additionalProperties": false

@@ -103,6 +103,21 @@ fn create_class(s: &mut Session, name: &str, max_via_count: Option<u32>) -> Uuid
     s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id
 }
 
+/// One outlined board for the schema inventory: a routed net with one via above a limit of 0,
+/// and an unrouted net of the same class that cannot be measured.
+pub(super) fn report_board() -> Session {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let (from, to, target, net, _) = two_pad_net(&s);
+    route_with_vias(&mut s, from, to, from.y_nm.max(to.y_nm) + 3_000_000, 1);
+    let class = create_class(&mut s, "NoVias", Some(0));
+    let (_, unrouted, _, _) = other_net(&s, net);
+    for target in [target, unrouted] {
+        s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class],"expected_revision":s.revision()})).unwrap();
+    }
+    s
+}
+
 /// Parse one stored JSON document from an encoded map.
 fn document(docs: &Documents, path: &str) -> Value {
     serde_json::from_slice(&docs[path]).unwrap()
@@ -772,6 +787,7 @@ fn via_count_findings_with_many_vias_keep_the_cursor_bounded() {
     let s = routed_fixture();
     let board = view(&s);
     let finding = |kind: Kind, net: u128| Violation {
+        origin: Default::default(),
         kind,
         message: format!("Net {net}"),
         at: Point { x_nm: 0, y_nm: 0 },
