@@ -6488,6 +6488,7 @@ export interface CommandSignatures {
   "schematic.move_sheet"(options: {
     "expected_revision": number;
     "id": string;
+    "join_nets"?: boolean;
     "sheet"?: string;
     "x_nm": number;
     "y_nm": number;
@@ -6495,6 +6496,7 @@ export interface CommandSignatures {
   "schematic.move_sheet_pin"(options: {
     "expected_revision": number;
     "id": string;
+    "join_nets"?: boolean;
     "pin": string;
     "sheet"?: string;
     "x_nm": number;
@@ -6816,6 +6818,7 @@ export interface CommandSignatures {
     "expected_revision": number;
     "height_nm": number;
     "id": string;
+    "join_nets"?: boolean;
     "sheet"?: string;
     "width_nm": number;
     "x_nm": number;

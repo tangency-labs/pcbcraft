@@ -244,7 +244,8 @@ impl HoleCheck {
             let (first, second) = if hole.name <= near.name { (hole, near) } else { (near, hole) };
             format!("Vias {} and {} are on the same position, net and layers; remove one of them", first.name, second.name)
         } else if gap > 0. {
-            format!("Hole-to-hole distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            let (shown, rule) = crate::board::gap_text::gap_and_rule_mm(gap, limit as f64);
+            format!("Hole-to-hole distance {shown} is below the {rule} rule")
         } else if self.hole_to_hole.is_some() {
             format!("Drilled holes overlap or touch; distance {} is below the {} rule", mm(0.), mm(limit as f64))
         } else {
@@ -323,7 +324,8 @@ impl HoleCheck {
         let message = if gap <= 0. {
             format!("Drilled hole touches copper of another net; distance {} is below the {} rule", mm(0.), mm(limit as f64))
         } else {
-            format!("Hole-to-copper distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            let (shown, rule) = crate::board::gap_text::gap_and_rule_mm(gap, limit as f64);
+            format!("Hole-to-copper distance {shown} is below the {rule} rule")
         };
         violation(
             Kind::HoleToCopper,
