@@ -345,7 +345,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
             }
             parallel |= reconnects;
             let barrel_nm =
-                barrel_spans.values().fold(Some(0_i64), |total, (upper, lower)| add_height(total, topology.stackup.distance(*upper, *lower)));
+                barrel_spans.values().try_fold(0_i64, |total, (upper, lower)| topology.stackup.distance(*upper, *lower).map(|height| total + height));
             // Every branch joins the zone check: two end-pad branches touching one
             // pour connect the pads around the path, though they are not stubs.
             stub_objects.extend(objects.iter().map(Uuid::to_string));
