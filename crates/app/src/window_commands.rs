@@ -819,6 +819,19 @@ mod live {
         params: &'static [Param],
     }
 
+    /// `app.library_source` needs `view` for every action except a refresh that names its
+    /// source, which reloads a local folder without a Library pane. Published as the parameters'
+    /// `anyOf`, so the generated client requires `view` for `{action: "remove"}` and for a refresh
+    /// without `source`, matching the handler's refusals. The `view` alternative is a bare
+    /// `required` list (types come from `properties`), which keeps the contract compatible with
+    /// the earlier one that always required `view`.
+    fn library_source_view_rule() -> Value {
+        json!([
+            {"required": ["view"]},
+            {"properties": {"action": {"const": "refresh"}}, "required": ["action", "source"]},
+        ])
+    }
+
     impl WindowCommand {
         /// Describe the command like an engine command, marked as acting on the window.
         fn to_json(self) -> Value {
@@ -837,6 +850,8 @@ mod live {
             let mut params = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
             if self.id == "app.library_pin_remap" {
                 params["oneOf"] = crate::library_editors::remap::phase_schema();
+            } else if self.id == "app.library_source" {
+                params["anyOf"] = library_source_view_rule();
             } else if let Some(object) = params.as_object_mut().filter(|_| self.id == "app.part_pin_map") {
                 object.insert("oneOf".into(), crate::part_documents::pin_map::phase_schema());
             }
@@ -979,9 +994,14 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. Refresh with an explicit source needs no Library pane: omit view to reload that source's local folder from disk (a Git connection needs its pane). Refresh reloads in the background and replies when it starts; with wait: true it replies when the source has reloaded (up to 10 minutes), with library_source {source,name,state,symbols,footprints,models,parts,problems}, or fails with the load error. No project edits.",
             params: &[
-                VIEW,
+                Param {
+                    name: "view",
+                    summary: "A Library workspace view ID from inspect_editor; required except for refresh with source",
+                    required: false,
+                    kind: Kind::View,
+                },
                 Param {
                     name: "action",
                     summary: "Source operation",
@@ -1020,6 +1040,12 @@ mod live {
                     summary: "New with path: SPDX license; defaults to the form's MIT OR Apache-2.0",
                     required: false,
                     kind: Kind::Text(128),
+                },
+                Param {
+                    name: "wait",
+                    summary: "Refresh of a registered local folder only (not git, cancel_git or a Git connection): reply when the source has reloaded, with its counts or the load error, instead of when the reload starts",
+                    required: false,
+                    kind: Kind::Bool,
                 },
             ],
         },
@@ -1267,7 +1293,7 @@ mod live {
         WindowCommand {
             id: "app.library_import_model",
             title: "Import 3D Model",
-            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop; the result arrives in library_editors.notice and publication.",
+            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop. By default the reply returns once the import starts and the result arrives later in library_editors.notice and publication; with wait: true the reply waits for the import (up to 10 minutes) and returns model_import {state:\"saved\", model {source,library,id,revision,name,sha256,size_bytes}, notice}, or fails with the refusal.",
             params: &[
                 Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
                 Param { name: "path", summary: "Absolute path of a .step or .stp file of at most 64 MiB", required: true, kind: Kind::Path },
@@ -1279,6 +1305,12 @@ mod live {
                     kind: Kind::Integer { min: 1, max: u32::MAX as i64, step: 1 },
                 },
                 Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: Kind::Bool },
+                Param {
+                    name: "wait",
+                    summary: "Reply when the import has finished, with the saved model's id, revision and sha256 or the refusal, instead of when it starts",
+                    required: false,
+                    kind: Kind::Bool,
+                },
             ],
         },
         WindowCommand {
@@ -2770,6 +2802,7 @@ mod live {
         inspection["view_presets"] = app.view_presets.inspect();
         #[cfg(not(target_arch = "wasm32"))]
         {
+            inspection["library_sources"] = app.library_sources.folder_status();
             inspection["versions"] = app.inspect_versions();
             inspection["version_restore"] = app.inspect_version_restores();
         }
@@ -3932,6 +3965,29 @@ mod live {
                 return false;
             }
             true
+        }
+
+        /// The published `app.library_source` schema (live discovery and the committed contract
+        /// snapshot) needs `view` except for a refresh that names its source, the same split the
+        /// handler enforces, so generated clients cannot send `{action: "remove"}` without a view.
+        #[test]
+        fn library_source_published_schema_needs_a_view_except_for_refresh_with_source() {
+            let live = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
+            let committed = &snapshot["window_commands"]["app.library_source"];
+            for (origin, schema) in [("window_catalog", &live["params"]), ("command-contracts.json", &committed["params"])] {
+                for refused in [json!({"action": "remove"}), json!({"action": "refresh"}), json!({"action": "add", "source": "lib"})] {
+                    assert!(!schema_accepts(schema, &refused), "{origin} accepted {refused}");
+                }
+                for accepted in [
+                    json!({"action": "refresh", "source": "lib"}),
+                    json!({"action": "refresh", "source": "lib", "wait": true}),
+                    json!({"action": "remove", "view": 3}),
+                    json!({"action": "refresh", "view": 3}),
+                ] {
+                    assert!(schema_accepts(schema, &accepted), "{origin} refused {accepted}");
+                }
+            }
         }
 
         /// The published `app.library_edit` action schema (both live discovery and the committed

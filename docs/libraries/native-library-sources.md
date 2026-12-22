@@ -1060,6 +1060,20 @@ at most 64 MiB + 1 byte, runs the same preparation, writes the asset and then
 the record, and refreshes the catalog, so `library.search` with `kind: "model"`
 lists the model. The outcome is reported in `library_editors.notice`, and an
 uncertain write in `library_editors.publication.unconfirmed` (document `0`).
+By default the command replies as soon as the worker starts, and calling it
+again before it finishes is refused with "Finish the current library operation
+first." Pass `wait: true` to have the reply wait for the outcome instead: it
+returns `model_import` with `state: "saved"`, the saved `model` (`source`,
+`library`, `id`, `revision`, `name`, `sha256`, `size_bytes`) and the `notice`,
+or fails with the refusal or write error as its message. The editor holds such
+a reply for up to 10 minutes, so start `pcbcraft-cli mcp` with a `--wait` at
+least that long (the configuration the editor copies uses 630 seconds); the
+default 5-second client wait gives up first. A waiting request answered before
+the import finishes, because it expired, its client disconnected or it reached
+its reply time, fails with code `no_reply`: the import carries on and may still
+save the model, so follow it up as below rather than assuming nothing changed.
+Without `wait`, poll `inspect_editor` until `library_editors.publication.busy`
+is false, then read `library_editors.notice`.
 While it is unconfirmed, `app.library_verify_model_import` (no parameters)
 verifies it: it writes or confirms that same captured revision, never another.
 In the desktop app, **New › 3D model** becomes **Verify unconfirmed 3D model
@@ -1129,6 +1143,24 @@ choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable par
 `app.library_source` uses the same source actions as the ribbon: `add`, `refresh`,
 `relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add and relocate open a host picker only when `path` is absent (below); export always opens one, and Delete retains
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
+Each action addresses a Library workspace `view`, except `refresh` with an
+explicit `source`: omit `view` and it reloads that registered folder from disk
+without a Library pane, so a script can pick up library files it wrote and then
+preview or apply the new footprint revisions. That reload needs a local folder
+registered on this desktop, with or without `wait`, so it never opens a folder
+picker. It never fetches a Git connection: refreshing one needs its Library pane
+`view`. Without `view`, refresh takes only `source`. The published parameter
+schema says the same, so a generated client needs `view` for every other action
+and for a refresh without `source`. The command returns when the
+reload starts on a worker; pass `wait: true` (below) to have it return when the
+reload has finished, or follow it in `inspect_editor`, which needs no open
+project: `library_sources.reading` names the local folder source being read
+(`null` when none), and `library_sources.sources` gives each registered local
+folder's status (`Loading…`, `Available`, or why it didn't load). Wait until
+`reading` is no longer your source, then read its status. In a project,
+`library.available_revisions` is refused while the reload runs and then lists the
+new revisions; `library.search` is not refused and can still return the old
+catalog.
 
 On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
 the picker, so an agent can finish the step without a person. `new` with `path`
@@ -1147,6 +1179,24 @@ a longer `path` is refused when the command is admitted, and a longer folder fro
 a picker is refused before it registers, because saved registrations keep at most
 4096 bytes. The library is
 registered when `inspect_editor` shows it as a source.
+
+`refresh` rereads the folder on a worker and replies as soon as the read starts.
+Pass `wait: true` with it to have the reply wait for the reload instead: the
+usual reply then also carries `library_source` with the `source`, its `name`,
+`state: "available"` and its `symbols`, `footprints`, `models` and `parts`
+counts plus the number of `problems`, or the command fails (code `unavailable`)
+with the source's load error. `wait` applies only to `refresh` of a local folder
+registered on this desktop, which never opens a picker; it is refused before
+anything starts for other actions, including `git` and `cancel_git`, and for a
+Git connection, whose refresh can be cancelled and keep its old snapshot. The editor holds such a
+reply for up to 10 minutes, so start `pcbcraft-cli mcp` with a `--wait` at least
+that long (the configuration the editor copies uses 630 seconds); the default
+5-second client wait gives up first. The reply reports the outcome of the read
+this refresh started, with the counts that read loaded, even if another read of
+the source starts or finishes after it. A waiting request answered before the
+reload finishes, because it expired, its client disconnected or it reached its
+reply time, fails with code `no_reply`: the reload carries on and may still
+update the source. Follow it in `inspect_editor.library_sources` as above.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
 exact symbol/footprint/part/orderable, or switches to the open document when that

@@ -1137,6 +1137,37 @@ fn if_then_for_newly_added_enum_variant_is_compatible() {
     assert!(changes.iter().any(|c| c.breaking), "{changes:?}");
 }
 
+/// An `anyOf` added to a schema that always required `view`, whose first alternative is only
+/// `required: ["view"]`, accepts every old call, so loosening `view` to "required except for a
+/// refresh with source" is compatible. An alternative with other keywords, one naming a name the
+/// old schema did not require, or an existing `anyOf` stays breaking (review of #1819).
+#[test]
+fn an_added_any_of_covering_old_required_names_is_compatible() {
+    let old = json!({"params": {
+        "type": "object", "additionalProperties": false, "required": ["view", "action"],
+        "properties": {"view": {"type": "integer"}, "action": {"enum": ["refresh", "remove"]}, "source": {"type": "string"}},
+    }});
+    let rule = json!([{"required": ["view"]}, {"properties": {"action": {"const": "refresh"}}, "required": ["action", "source"]}]);
+    let mut new = old.clone();
+    new["params"]["required"] = json!(["action"]);
+    new["params"]["anyOf"] = rule.clone();
+    let changes = compare("app.library_source", &old, &new);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    let mut typed = new.clone();
+    typed["params"]["anyOf"][0] = json!({"properties": {"view": {"type": "integer"}}, "required": ["view"]});
+    let mut uncovered = new.clone();
+    uncovered["params"]["anyOf"][0] = json!({"required": ["source"]});
+    let mut empty = new.clone();
+    empty["params"]["anyOf"][0] = json!({"required": []});
+    let mut existing = old.clone();
+    existing["params"]["anyOf"] = json!([{"required": ["action"]}]);
+    for (old, new) in [(&old, typed), (&old, uncovered), (&old, empty), (&existing, new)] {
+        let changes = compare("app.library_source", old, &new);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.anyOf")), "{changes:?}");
+    }
+}
+
 /// Adding `oneOf: [{"required":["netlist"]}, {"required":["inputs"]}]` to `project.compare_netlist`
 /// is compatible with the older closed single-`netlist` contract, whereas open schemas, extra
 /// branch keywords, branches matching existing optional keys, or pre-existing `oneOf` stay breaking.
