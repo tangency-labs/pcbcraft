@@ -2092,6 +2092,57 @@ fn placement_report_shares_live_and_headless_reports() {
     assert_eq!(placement["limit"], 3);
 }
 
+/// Force vectors are one engine read on both hosts: live and headless MCP return the same rows
+/// with inspection suppressed, and the live revision is unchanged by the read.
+#[test]
+fn placement_forces_shares_live_and_headless_reports() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, board::placement_forces::PLACEMENT_FORCES};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
+    let components: Vec<_> = setup.project().unwrap().components().map(|component| component.id().to_owned()).collect();
+    let package = setup.project().unwrap().footprint_catalog().into_iter().find(|package| package.id == "resistor-0402").unwrap();
+    for (index, component) in components.iter().enumerate() {
+        apply(
+            &mut setup,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":package.library,"definition":package.id,
+                "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(&mut setup, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":index as i64 * 4_000_000}));
+    }
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut setup, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let project = setup.snapshot().unwrap();
+    let query = json!({"command":PLACEMENT_FORCES,"inspect":false,"params":{"limit":5}});
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let revision = session.revision();
+    let mut live = OpenEditor { session, blocked: false };
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        assert!(catalog.as_array().unwrap().iter().any(|entry| entry["id"] == PLACEMENT_FORCES), "the force vectors are discoverable");
+    }
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    assert_eq!(report["revision"], revision);
+    let forces = &report["placement_forces"];
+    assert_eq!(forces["limit"], 5);
+    let rows = forces["footprints"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    // One airwire: each part may move onto the other's pad, which leaves it zero long.
+    for row in rows {
+        assert_eq!(row["airwires"], 1);
+        assert_eq!(row["airwire_length_nm"], 4_000_000);
+        assert_eq!(row["length_nm"], 4_000_000);
+        assert_eq!(row["airwire_length_at_target_nm"], 0);
+    }
+}
+
 /// Route length is one engine command on both hosts: live and headless MCP list it
 /// and return the same report with inspection suppressed, and the live revision is
 /// unchanged by the read.
