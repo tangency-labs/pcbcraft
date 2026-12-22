@@ -505,7 +505,16 @@ impl BoardView<'_> {
             probes.extend(opening_probes(footprint, reference).map(|probe| (None, probe)));
         }
         for via in self.vias() {
-            let opens = |bottom| self.via_protection(via).is_some_and(|protection| protection.opens_mask(bottom));
+            let faces = [self.via_on_face(via, false), self.via_on_face(via, true)];
+            // A blind via is a land on the one face it reaches, with no hole through the board; a
+            // buried via has nothing on either face to probe.
+            let access = match faces {
+                [true, true] => Access::Both,
+                [true, false] => Access::Front,
+                [false, true] => Access::Back,
+                [false, false] => continue,
+            };
+            let opens = |bottom: bool| faces[usize::from(bottom)] && self.via_protection(via).is_some_and(|protection| protection.opens_mask(bottom));
             probes.push((
                 nets.via(via.id)?,
                 Probe {
@@ -513,8 +522,8 @@ impl BoardView<'_> {
                     reference: String::new(),
                     pin: String::new(),
                     at: (via.at.x_nm, via.at.y_nm),
-                    access: Access::Both,
-                    hole: Some(Hole { diameter_nm: via.drill_nm, plated: true }),
+                    hole: (access == Access::Both).then_some(Hole { diameter_nm: via.drill_nm, plated: true }),
+                    access,
                     size_nm: (via.diameter_nm, 0),
                     rotation: 0,
                     covered: Some([!opens(false), !opens(true)]),
