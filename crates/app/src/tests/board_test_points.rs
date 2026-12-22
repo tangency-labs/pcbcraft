@@ -13,20 +13,28 @@ fn edit(h: &mut Harness<'_, PcbApp>, command: &str, mut params: serde_json::Valu
 
 /// Three surface resistors in a row on the top, joined at two nodes, in an open PCB view.
 fn open_board<'a>() -> Harness<'a, PcbApp> {
+    open_board_of(3, "2")
+}
+
+/// `parts` surface resistors on the top, 32 to a row, in an open PCB view. Pad 1 of each is
+/// joined to pad `from` of the one before: "2" makes a chain of nodes, "1" one net of all.
+fn open_board_of<'a>(parts: i64, from: &str) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
     h.state_mut().run("project.new", &json!({"create_board":true}));
     let mut symbols = Vec::new();
-    for index in 0..3 {
-        edit(&mut h, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":index * 10_000_000,"y_nm":0}));
+    for index in 0..parts {
+        let (column, row) = (index % 32, index / 32);
+        edit(&mut h, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":column * 10_000_000,"y_nm":row * 12_700_000}));
         let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
-        let place = json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":index * 10_000_000,"y_nm":0});
+        let place =
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":column * 10_000_000,"y_nm":row * 10_000_000});
         edit(&mut h, PLACE_FOOTPRINT, place);
         symbols.push(symbol);
     }
     for pair in symbols.windows(2) {
-        edit(&mut h, CONNECT_PINS, json!({"from":{"symbol":pair[0],"terminal":"2"},"to":{"symbol":pair[1],"terminal":"1"}}));
+        edit(&mut h, CONNECT_PINS, json!({"from":{"symbol":pair[0],"terminal":from},"to":{"symbol":pair[1],"terminal":"1"}}));
     }
     edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
     edit(&mut h, INITIALIZE_UPDATE_BASELINE, json!({}));
@@ -456,4 +464,50 @@ fn a_mark_keeps_the_unapplied_fields_of_its_pad() {
     edit(&mut h, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"1","properties":properties}));
     h.run();
     assert!(!staged(&h), "another change of the pad drops the typed width");
+}
+
+/// Draw a board outline of 4096 edges, the most a board holds, around the parts of
+/// [`open_board_of`]: a rectangle with a toothed top edge and 15 toothed slots above the parts.
+fn draw_a_detailed_outline(h: &mut Harness<'_, PcbApp>) {
+    let layers = h.state().session.project().unwrap().boards().next().unwrap().layers();
+    let layer = layers.into_iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
+    let point = |x_um: i64, y_um: i64| json!({"x_nm":x_um * 1000,"y_nm":y_um * 1000});
+    let mut outer = vec![point(-10_000, -10_000), point(330_000, -10_000)];
+    outer.extend((0..254).map(|tooth| point(330_000 - 340_000 * tooth / 253, if tooth % 2 == 0 { 110_000 } else { 109_500 })));
+    // A slot 3 mm long with 128 points along each toothed side.
+    let hole = |index: i64| -> Vec<serde_json::Value> {
+        let left = index * 20_000 - 1500;
+        let top = (0..128).map(|tooth| point(left + 3000 * tooth / 127, 81_000 + 200 * (tooth % 2)));
+        let bottom = (0..128).map(|tooth| point(left + 3000 - 3000 * tooth / 127, 79_000 - 200 * (tooth % 2)));
+        top.chain(bottom).collect()
+    };
+    for points in std::iter::once(outer).chain((0..15).map(hole)) {
+        assert_eq!(points.len(), 256);
+        edit(h, pcbcraft_engine::ADD_DRAWING, json!({"layer":layer,"points":points,"closed":true}));
+    }
+}
+
+/// A real request over the work limit, through the form. The board has one connected net of
+/// 160 pads inside an outline of 4096 edges, so its survey alone needs more than the limit and
+/// "All with two or more pads" is a request for that one net. The form shows the engine's
+/// reason, offers no narrower request, sends hand marking to Properties, and marks nothing.
+#[test]
+fn a_request_over_the_work_limit_on_the_only_net_offers_no_narrower_request() {
+    let mut h = open_board_of(160, "1");
+    draw_a_detailed_outline(&mut h);
+    h.run();
+    let revision = h.state().session.revision();
+    open_form(&mut h);
+    choose(&mut h, "Test", "Bare board");
+    choose(&mut h, "Probe from", "Top");
+    // The smallest land the form starts with refuses every 0402 pad before the outline is asked.
+    retype(&mut h, "Smallest land (mm)", "0.1");
+    h.get_by_label_contains("The automatic choice is not available for this net");
+    h.get_by_label_contains("under Test point in Properties");
+    for narrower in ["fewer nets", "over MCP", "Mark as Test Point", "Points per net."] {
+        assert!(h.query_by_label_contains(narrower).is_none(), "{narrower}");
+    }
+    click(&mut h, "Mark Test Points");
+    assert!(matches!(h.state().dialog, Dialog::TestPoints(_)));
+    assert_eq!((h.state().session.revision(), marked(&h)), (revision, 0));
 }

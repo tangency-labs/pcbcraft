@@ -21,10 +21,18 @@ already marked count.
 The controls have live MCP targets (`test_points:VIEW_ID:…`).
 
 A request that takes [too much work](#the-report) is refused and marks nothing, and the form
-shows the reason. The form has no list of nets. To ask for fewer nets, set **Nets** to the nets of
-the selected parts, or cancel, select parts that reach fewer nets and open the form again. If no
-selection is small enough, name the nets in `pcb.choose_test_points` over MCP, or
-[mark single pads and vias](#mark-a-single-pad-or-via).
+shows the reason and only the next steps that can help. The engine resolves the nets, so on a
+board with one connected net **All with two or more pads** is a request for one net.
+
+- **Fewer nets**, when the request covers several. The form has no list of nets: set **Nets** to
+  the nets of the selected parts, or cancel, select parts that reach fewer nets and open the form
+  again. If no selection is small enough, name the nets in `pcb.choose_test_points` over MCP.
+- **Fewer points**, when choosing the points ran out of work and not the survey: lower
+  **Points per net**.
+- **By hand**, always: set **Test point** in
+  [Properties](#mark-a-single-pad-or-via) on single pads and vias. It has the test and the side
+  the form asked for. **Mark as Test Point** in the context menu does not: it marks for the
+  assembled board only.
 
 ## See the marked points
 
@@ -45,6 +53,7 @@ the side of the active layer is used, or the bottom. If the solder mask covers b
 via, the mark still goes on a side with copper, and Properties says that it has no open copper.
 **Remove Test Point** clears the mark; a
 pad or via marked for both tests has one Remove row for each.
+The context menu never marks for the bare board: use Properties for that.
 
 To choose the test and the side, select one via, or one pad with the **Pads** selection filter
 on. **Test point** in Properties then has a side for **Assembled board** and for **Bare board**.
@@ -149,7 +158,8 @@ ran out:
 - **The survey of one net.** The automatic choice is not available for that net
   under the current limits, and neither `nets` nor `per_net` can make the request
   smaller. Its pads and vias can still be
-  [marked one at a time](#mark-a-single-pad-or-via).
+  [marked one at a time](#mark-a-single-pad-or-via): `pcb.set_test_point` with the
+  `purpose` and `sides` of the request, or **Test point** in Properties.
 - **The pick.** Ask for fewer points with `per_net`, or name fewer nets in `nets`
   when the request covers more than one.
 

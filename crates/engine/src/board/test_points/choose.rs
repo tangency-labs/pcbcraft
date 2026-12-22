@@ -48,6 +48,48 @@ const MAX_WORK: u64 = 30_000_000;
 /// counted comparison in a release build: 2048 pads against 256 edges took 0.4 s.
 const EDGE_WORK: usize = 50;
 
+/// The survey of several nets ran out of work.
+const SURVEY_OF_NETS: &str = "Surveying the pads and vias of these nets takes too much work; nothing was marked. Name fewer nets in `nets`; asking for fewer points with `per_net` does not help, because the survey does not depend on it.";
+/// The survey of one net ran out of work: no request for this net is smaller.
+const SURVEY_OF_ONE_NET: &str = "Surveying the pads and vias of this net takes too much work; nothing was marked. The automatic choice is not available for this net under the current limits, and asking for fewer points with `per_net` does not help. Its pads and vias can still be marked one at a time with `pcb.set_test_point`.";
+/// The pick for several nets ran out of work.
+const PICK_OF_NETS: &str =
+    "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`, or ask for fewer points with `per_net`.";
+/// The pick for one net ran out of work.
+const PICK_OF_ONE_NET: &str = "Choosing the test points of this net takes too much work; nothing was marked. Ask for fewer points with `per_net`, or mark its pads and vias one at a time with `pcb.set_test_point`.";
+/// The report is over [`MAX_REPORT_BYTES`].
+const REPORT_TOO_LONG: &str = "The report of these test points is too long; nothing was marked. Name fewer nets in `nets`.";
+
+/// What still makes a request smaller after the command refused it for its size. A caller that
+/// offers a next step reads this, so that it offers only what the nets the command resolved
+/// and the step that ran out allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Remedy {
+    /// The request covers several nets, and one for fewer of them takes less work.
+    pub fewer_nets: bool,
+    /// Fewer points for each net take less work: the pick ran out, not the survey.
+    pub fewer_points: bool,
+}
+
+impl Remedy {
+    /// The remedy of a refusal `pcb.choose_test_points` made for the size of a request, or `None`
+    /// for any other error. The command resolves the nets, so a request without `nets` on a
+    /// board where one net has two or more pads is a request for one net.
+    pub fn of(error: &CommandError) -> Option<Self> {
+        let CommandError::CapExceeded(refusal) = error else {
+            return None;
+        };
+        let (fewer_nets, fewer_points) = match refusal.as_str() {
+            SURVEY_OF_NETS | REPORT_TOO_LONG => (true, false),
+            SURVEY_OF_ONE_NET => (false, false),
+            PICK_OF_NETS => (true, true),
+            PICK_OF_ONE_NET => (false, true),
+            _ => return None,
+        };
+        Some(Self { fewer_nets, fewer_points })
+    }
+}
+
 /// The step of a request that takes comparisons: the survey of the board, then the pick.
 #[derive(Clone, Copy)]
 enum Phase {
@@ -72,18 +114,10 @@ impl Work {
     /// fewer points only in the pick, and single marks when one net alone is too much.
     fn new(steps: u64, phase: Phase, nets: usize) -> Self {
         let refusal = match (phase, nets > 1) {
-            (Phase::Survey, true) => {
-                "Surveying the pads and vias of these nets takes too much work; nothing was marked. Name fewer nets in `nets`; asking for fewer points with `per_net` does not help, because the survey does not depend on it."
-            }
-            (Phase::Survey, false) => {
-                "Surveying the pads and vias of this net takes too much work; nothing was marked. The automatic choice is not available for this net under the current limits, and asking for fewer points with `per_net` does not help. Its pads and vias can still be marked one at a time with `pcb.set_test_point`."
-            }
-            (Phase::Pick, true) => {
-                "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`, or ask for fewer points with `per_net`."
-            }
-            (Phase::Pick, false) => {
-                "Choosing the test points of this net takes too much work; nothing was marked. Ask for fewer points with `per_net`, or mark its pads and vias one at a time with `pcb.set_test_point`."
-            }
+            (Phase::Survey, true) => SURVEY_OF_NETS,
+            (Phase::Survey, false) => SURVEY_OF_ONE_NET,
+            (Phase::Pick, true) => PICK_OF_NETS,
+            (Phase::Pick, false) => PICK_OF_ONE_NET,
         };
         Self { left: Cell::new(steps), refusal }
     }
@@ -572,7 +606,7 @@ const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
 /// `CapExceeded`, with the advice to name fewer nets.
 fn check_size(report: &Value, limit: usize) -> Result<(), CommandError> {
     if report.to_string().len() > limit {
-        return Err(CommandError::CapExceeded("The report of these test points is too long; nothing was marked. Name fewer nets in `nets`.".into()));
+        return Err(CommandError::CapExceeded(REPORT_TOO_LONG.into()));
     }
     Ok(())
 }

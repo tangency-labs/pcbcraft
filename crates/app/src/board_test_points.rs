@@ -14,7 +14,10 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::{
     CHOOSE_TEST_POINTS, CommandError, Project,
-    board::{test_points::choose::MAX_PER_NET, view::BoardTarget},
+    board::{
+        test_points::choose::{MAX_PER_NET, Remedy},
+        view::BoardTarget,
+    },
     schematic::Point,
 };
 use serde_json::{Value, json};
@@ -356,24 +359,38 @@ fn fields(ui: &mut Ui, edit: &mut Edit, scope: &str) {
     }
 }
 
-/// What else helps when no selection of parts makes the request small enough.
-const WITHOUT_THE_FORM: &str =
-    "If no selection is small enough, name the nets in `pcb.choose_test_points` over MCP, or use Mark as Test Point on single pads and vias.";
+/// How one pad or via is marked by hand for the test and side the form asked for. The context
+/// menu's Mark as Test Point is not offered here: it marks for the assembled board only.
+const BY_HAND: &str = "To mark single pads and vias by hand, select one via, or one pad with the Pads selection filter on, and set its side for this test under Test point in Properties.";
 
-/// What the form shows for a refused request: the engine's reason and, when the request is over
-/// the work limit, how this form can ask for fewer nets. The form has no list of nets: it asks
-/// for every net, or with `only_selected` for the nets of the parts that were selected when it
-/// opened, of which there are `selected`. One selected net cannot be narrowed, so it gets the
-/// engine's reason alone.
+/// What the form shows for a refused request: the engine's reason and, for a request the engine
+/// refused for its size, what this form can still do about it.
 fn refused(error: &CommandError, only_selected: bool, selected: usize) -> String {
-    let reason = error.to_string();
-    if !matches!(error, CommandError::CapExceeded(_)) || (only_selected && selected < 2) {
+    advice(error.to_string(), Remedy::of(error), only_selected, selected)
+}
+
+/// `reason`, followed by the next steps `remedy` allows; `reason` alone without one. The engine
+/// resolved the nets and knows which step ran out, so fewer nets and fewer points are offered
+/// only when its remedy has them: a request for every net on a board with one connected net is
+/// a request for one net. The form has no list of nets: it asks for every net, or with
+/// `only_selected` for the nets of the parts that were selected when it opened, of which there
+/// are `selected`. Marking by hand is always possible.
+fn advice(reason: String, remedy: Option<Remedy>, only_selected: bool, selected: usize) -> String {
+    let Some(remedy) = remedy else {
         return reason;
+    };
+    let mut steps = vec![reason];
+    if remedy.fewer_points {
+        steps.push("To ask for fewer points here, lower Points per net.".into());
     }
-    let offered = if !only_selected && selected > 0 { "set Nets to \"Nets of the selected parts\", or " } else { "" };
-    format!(
-        "{reason}\n\nTo ask for fewer nets here, {offered}cancel, select parts that reach fewer nets and open Choose Test Points again. {WITHOUT_THE_FORM}"
-    )
+    if remedy.fewer_nets {
+        let offered = if !only_selected && selected > 0 { "set Nets to \"Nets of the selected parts\", or " } else { "" };
+        steps.push(format!(
+            "To ask for fewer nets here, {offered}cancel, select parts that reach fewer nets and open Choose Test Points again. If no selection is small enough, name the nets in `pcb.choose_test_points` over MCP."
+        ));
+    }
+    steps.push(BY_HAND.into());
+    steps.join("\n\n")
 }
 
 /// What the dry run found, or why the request cannot be used.
@@ -440,20 +457,33 @@ mod tests {
         assert_eq!(nothing.summary[0], "Every net has enough test points.");
     }
 
-    /// A request over the work limit says how this form can ask for fewer nets. Other refusals
-    /// and a request for one selected net keep the engine's reason alone.
+    /// A request over the work limit gets only the next steps the engine's remedy allows, and
+    /// marking by hand goes through Properties, which has the test and the side. Another
+    /// refusal keeps the engine's reason alone.
     #[test]
-    fn a_request_over_the_work_limit_says_how_the_form_can_narrow_it() {
-        let over = CommandError::CapExceeded("Too much work. Name fewer nets in `nets`.".into());
-        let reason = over.to_string();
-        let all = refused(&over, false, 0);
-        assert!(all.starts_with(&reason) && all.contains("cancel, select parts that reach fewer nets and open Choose Test Points again"), "{all}");
-        assert!(all.contains("`pcb.choose_test_points` over MCP") && all.contains("Mark as Test Point") && !all.contains("set Nets to"), "{all}");
-        let offered = refused(&over, false, 3);
-        assert!(offered.contains("set Nets to \"Nets of the selected parts\", or cancel, select parts") && offered.contains("over MCP"), "{offered}");
-        let several = refused(&over, true, 3);
-        assert!(several.contains("select parts that reach fewer nets") && !several.contains("set Nets to"), "{several}");
-        assert_eq!(refused(&over, true, 1), reason);
+    fn a_request_over_the_work_limit_offers_only_what_can_make_it_smaller() {
+        let advice = |fewer_nets, fewer_points, only_selected, selected| {
+            super::advice("Too much work.".into(), Some(Remedy { fewer_nets, fewer_points }), only_selected, selected)
+        };
+        let narrow = "cancel, select parts that reach fewer nets and open Choose Test Points again";
+        let all = advice(true, false, false, 0);
+        assert!(all.starts_with("Too much work.") && all.contains(narrow) && all.contains("`pcb.choose_test_points` over MCP"), "{all}");
+        assert!(!all.contains("set Nets to") && !all.contains("Points per net"), "{all}");
+        let offered = advice(true, false, false, 3);
+        assert!(offered.contains("set Nets to \"Nets of the selected parts\", or cancel, select parts"), "{offered}");
+        let several = advice(true, true, true, 3);
+        assert!(several.contains(narrow) && several.contains("lower Points per net") && !several.contains("set Nets to"), "{several}");
+        // One net, whether it was selected or is the only connected net of the board.
+        for (only_selected, selected) in [(true, 1), (false, 0), (false, 3)] {
+            let survey = advice(false, false, only_selected, selected);
+            assert_eq!(survey, format!("Too much work.\n\n{BY_HAND}"));
+            let pick = advice(false, true, only_selected, selected);
+            assert!(pick.contains("lower Points per net") && !pick.contains("fewer nets") && !pick.contains("over MCP"), "{pick}");
+        }
+        for text in [all, offered, several] {
+            assert!(text.ends_with(BY_HAND) && !text.contains("Mark as Test Point"), "{text}");
+        }
+        assert!(BY_HAND.contains("Test point in Properties") && BY_HAND.contains("for this test"));
         let other = CommandError::InvalidParams("no placed pad is on a net named X".into());
         assert_eq!(refused(&other, false, 3), other.to_string());
     }

@@ -494,6 +494,52 @@ fn a_survey_over_the_bound_on_one_net_says_the_automatic_choice_is_unavailable()
     assert!(!text.contains("fewer nets"), "{text}");
 }
 
+/// The three-resistor fixture before its second connection: one net has two or more pads, so
+/// a request without `nets` covers one net.
+fn one_net_board() -> Session {
+    let mut session = crate::board::ratsnest::tests::fixture();
+    let setup = json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()});
+    session.apply(crate::INITIALIZE_BOARD_SETUP, &setup).unwrap();
+    session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    session
+}
+
+/// The remedy of the refusal a dry run with `budget` comparisons gets.
+fn remedy(session: &mut Session, extra: Value, budget: u64) -> Option<Remedy> {
+    let mut params = request(session, "fabrication", "top", extra);
+    params["dry_run"] = json!(true);
+    Remedy::of(&session.choose_test_points_within(&params, budget).unwrap_err())
+}
+
+/// A caller reads from the refusal what still makes the request smaller: fewer nets only when
+/// the command resolved several, fewer points only when the pick ran out. A request without
+/// `nets` on a board with one connected net is a request for one net, so nothing narrows its
+/// survey. Other errors have no remedy.
+#[test]
+fn the_remedy_of_a_refusal_follows_the_resolved_nets_and_the_step() {
+    let mut session = routed_fixture();
+    let [(member, name), _] = two_nets(&session);
+    assert_eq!(remedy(&mut session, json!({}), 0), Some(Remedy { fewer_nets: true, fewer_points: false }));
+    assert_eq!(remedy(&mut session, json!({"nets":[name]}), 0), Some(Remedy { fewer_nets: false, fewer_points: false }));
+    let surveyed = pads_on(&session, member);
+    assert_eq!(remedy(&mut session, json!({"nets":[name]}), surveyed), Some(Remedy { fewer_nets: false, fewer_points: true }));
+    let every = needed(&mut session, "fabrication", "top", json!({}));
+    assert_eq!(remedy(&mut session, json!({}), every - 1), Some(Remedy { fewer_nets: true, fewer_points: true }));
+
+    let mut alone = one_net_board();
+    assert_eq!(covered(view(&alone), &json!({})).unwrap().len(), 1);
+    let text = refusal(&mut alone, json!({}), 0);
+    assert!(text.contains("not available for this net") && !text.contains("fewer nets"), "{text}");
+    assert_eq!(remedy(&mut alone, json!({}), 0), Some(Remedy { fewer_nets: false, fewer_points: false }));
+    let fits = needed(&mut alone, "fabrication", "top", json!({}));
+    assert_eq!(remedy(&mut alone, json!({}), fits - 1), Some(Remedy { fewer_nets: false, fewer_points: true }));
+
+    let long = check_size(&json!({"added":[{"net":"SUPPLY"}]}), 1).unwrap_err();
+    assert_eq!(Remedy::of(&long), Some(Remedy { fewer_nets: true, fewer_points: false }));
+    assert_eq!(Remedy::of(&CommandError::CapExceeded("another limit".into())), None);
+    assert_eq!(Remedy::of(&CommandError::InvalidParams(SURVEY_OF_NETS.into())), None);
+}
+
 /// A pick that runs out of work keeps the advice to ask for fewer points, and advises fewer
 /// nets only when the request has more than one.
 #[test]
