@@ -157,7 +157,9 @@ Each Linux binary carries a GNU build ID, which `readelf --notes` prints. The
 `symbols-` artifact stores one debug file per binary under
 `.build-id/<first two digits>/<remaining digits>.debug`. Its `BUILD.txt`
 lists the revision, target and build ID of each packaged binary, so symbols
-from another build of the same version cannot be mistaken for a match.
+from another build of the same version cannot be mistaken for a match. A
+release commit packaged before the `--symbols` option gives the same tree
+without `BUILD.txt`.
 
 Extract the artifact to a folder such as `symbols`, then start GDB with that
 folder as its debug file directory:

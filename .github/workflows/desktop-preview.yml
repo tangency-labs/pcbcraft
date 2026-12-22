@@ -88,10 +88,12 @@ jobs:
           if python -B scripts/package-desktop.py --help | grep -q -- --symbols; then
             echo "option=--symbols dist/symbols" >> "$GITHUB_OUTPUT"
           else
-            # A release commit from before --symbols: save the symbols before its packager strips the copies.
-            mkdir -p dist/symbols
+            # A release commit from before --symbols: save the symbols in the same build ID tree before
+            # its packager strips the copies.
             for program in pcbcraft pcbcraft-cli pcbcraft-cli-bundle; do
-              objcopy --only-keep-debug "target/release/$program" "dist/symbols/$program.debug"
+              id="$(readelf --notes "target/release/$program" | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p')"
+              mkdir -p "dist/symbols/.build-id/${id:0:2}"
+              objcopy --only-keep-debug "target/release/$program" "dist/symbols/.build-id/${id:0:2}/${id:2}.debug"
             done
           fi
       - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview ${{ steps.symbols.outputs.option }}
