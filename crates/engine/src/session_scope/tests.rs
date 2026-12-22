@@ -480,6 +480,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 },
                 "footprint": {"id": "r-0603-generated", "name": "R_0603_generated"}
             }),
+            sources::LAND_PATTERN_PRESETS => json!({}),
             sources::CHECK_LAND_PATTERN_DEVIATION => json!({
                 "library": "basic-components",
                 "definition": "resistor-0603",

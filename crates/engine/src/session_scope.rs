@@ -193,6 +193,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
+            | sources::LAND_PATTERN_PRESETS
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREVIEW_LOCAL_FOOTPRINT
             | sources::PREVIEW_LOCAL_SYMBOL

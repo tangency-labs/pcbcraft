@@ -218,7 +218,8 @@ limit are shown in exact nanometers.
 ### Footprints generated from a land pattern
 
 The read-only `library.generate_land_pattern_footprint` command builds a new
-footprint draft from the same `input` (`board::land_pattern::generate`). The
+footprint draft from the same `input` (`board::land_pattern::generate`), or from
+a built-in [package preset](#chip-package-presets) in its place. The
 `footprint` parameter names it: an explicit `id` and display `name`, never
 derived from each other; `body_length` limits along the lead rows, required for
 `gull_wing` and refused for `chip`; and optional `reference_prefix` (default
@@ -248,8 +249,59 @@ values before round-off:
   Gull-wing drafts also get a pin 1 bar, the width of land 1 and the same
   distance beyond its outer end along the row.
 
-The source summary records the edition, table and density level. The Footprint
-Editor dialog is not available yet.
+The source summary records the edition, table and density level, and the preset with
+its data sheet when one was used. The Footprint Editor dialog is not available yet.
+
+### Chip package presets
+
+The read-only `library.land_pattern_presets` command lists built-in packages whose
+dimension limits were read from a manufacturer's data sheet. It takes no parameters
+and needs no open project. Each preset has an `id`, `revision`, `name`, `license`,
+`dimensions` and the `source` table they come from:
+
+| Preset | Package | Source |
+|---|---|---|
+| `chip-resistor-1005` | 0402 | Panasonic Fixed Resistors 2026.12, page 7, ERJ2G |
+| `chip-resistor-1608` | 0603 | the same, page 7, ERJ3G |
+| `chip-resistor-2012` | 0805 | the same, page 7, ERJ6G |
+| `chip-resistor-3216` | 1206 | the same, page 43, ERJP08 |
+| `chip-capacitor-1005` | 0402 | Yageo X5R 4 V to 50 V, V.32, page 3, Table 1, code CB |
+| `chip-capacitor-1608` | 0603 | the same, code DB |
+| `chip-capacitor-2012` | 0805 | the same, code EA |
+| `chip-capacitor-3216` | 1206 | the same, code FB |
+
+To use one, pass `preset` instead of `input` to
+`library.generate_land_pattern_footprint`. Density and process tolerances stay part
+of the request:
+
+```json
+{
+  "preset": {
+    "id": "chip-resistor-1608",
+    "density": "b",
+    "fabrication_tolerance_nm": 100000,
+    "placement_tolerance_nm": 50000
+  },
+  "footprint": {"id": "r-0603", "name": "R 0603", "reference_prefix": "R"}
+}
+```
+
+The reply also names the `preset` with its `revision`. The draft is the same as with
+the preset's dimensions typed into `input`. A request with both `input` and `preset`,
+or with neither, is refused, and so is an unknown preset ID.
+
+A preset describes the cited series, not every part of that size. Thicker capacitors
+of the same size code can have wider limits, for example; compare the limits with
+your part's data sheet and type them into `input` when they differ.
+
+The presets are compiled in from `libraries/land-pattern-presets/chip.json`, in the
+format `pcbcraft-land-pattern-presets/1`: an object with `format` and `presets`. This
+version describes `chip` packages only.
+IDs are unique and stay fixed; a corrected dimension raises `revision`. `source.page`
+is the page number printed in the document. Unknown fields, missing source fields,
+dimensions the calculator refuses and a `nominal_length_nm` more than 10% of itself
+outside the `lead_span` limits make the whole file invalid. Your own preset files can't
+be loaded yet.
 
 ## Definition and placement contract
 
