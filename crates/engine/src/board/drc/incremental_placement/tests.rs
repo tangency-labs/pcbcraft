@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, APPLY_UPDATE, ASSIGN_FOOTPRINT, CONNECT_PINS, DELETE_DRAWING, DELETE_FOOTPRINTS, DELETE_TRACKS,
     INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, MOVE_TRACKS, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PREVIEW_UPDATE, SET_DRAWING,
-    SET_FOOTPRINT_TRANSFORM, SET_SILKSCREEN, SET_VIA_NET, SET_VIA_SIZE, Session,
+    SET_FOOTPRINT_TRANSFORM, SET_SILKSCREEN, SET_VIA_NET, SET_VIA_SIZE, SET_VIA_SPAN, Session,
     board::{
         definition::GraphicPurpose,
         drc::{Cursor, Kind, MAX_LISTED, MAX_PAGE_OFFSET, Page},
@@ -649,6 +649,32 @@ fn hole_edits_vias_tracks_and_nets_match_full_design_check() {
     check.update(capture(&session, &rules)).unwrap();
     assert_matches_full(&check, &session, "hole: net reassignment to automatic");
     assert!(check.reused().holes <= 5 && check.reused().holes > 0, "clearing via net invalidates h0_pad1 and v_net");
+}
+
+/// Two vias on one point, net and layers are named as duplicates. Making one of them a blind
+/// via leaves both drills where they were, so the pair must be decided again from the holes'
+/// layers: it becomes a plain overlap.
+#[test]
+fn hole_pair_of_duplicate_vias_follows_a_span_change() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"board": board, "copper_layers": 4}));
+    let rules = json!({});
+    add_via(&mut session, 0, 0, 600_000, 300_000);
+    let moved = add_via(&mut session, MM, 0, 600_000, 300_000);
+    apply(&mut session, MOVE_TRACKS, json!({"vias": [moved], "dx_nm": -MM, "dy_nm": 0}));
+    let named = |check: &PlacementCheck| check.report().violations.iter().filter(|finding| finding.message.starts_with("Vias ")).count();
+
+    let mut check = PlacementCheck::new(capture(&session, &rules)).unwrap();
+    assert_matches_full(&check, &session, "duplicate vias");
+    assert_eq!((named(&check), check.report().counts.get(&Kind::HoleToHole)), (1, Some(&1)));
+
+    let stack: Vec<_> = view(&session).setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
+    apply(&mut session, SET_VIA_SPAN, json!({"vias": [moved], "span": {"start": stack[0], "end": stack[1]}}));
+    check.update(capture(&session, &rules)).unwrap();
+    assert_matches_full(&check, &session, "one via made blind");
+    assert_eq!((named(&check), check.report().counts.get(&Kind::HoleToHole)), (0, Some(&1)));
 }
 
 /// With more than 1,000 placement findings, `report()` returns the first capped page and
