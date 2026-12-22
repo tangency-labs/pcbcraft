@@ -441,7 +441,8 @@ pub fn run(project: &Project, revision: u64) -> Report {
 
 /// Run the registry, optionally checking passive-only nets as well.
 pub fn run_with_strict(project: &Project, revision: u64, strict: bool) -> Report {
-    let mut screen = Screen::new(project.erc_waivers());
+    let passive_only = |waiver: &waivers::Waiver| waiver.finding.key.strip_prefix(PASSIVE_ONLY_NET.id).is_some_and(|rest| rest.starts_with('/'));
+    let mut screen = Screen::new(project.erc_waivers().iter().filter(|waiver| strict || !passive_only(waiver)));
     let rules = RULES
         .iter()
         .map(|rule| {

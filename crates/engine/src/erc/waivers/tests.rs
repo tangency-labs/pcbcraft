@@ -324,6 +324,20 @@ fn net_population_findings_can_be_waived_including_strict_passive_only() {
     let strict_after = erc::run_with_strict(session.project().unwrap(), session.revision(), true);
     assert_eq!((strict_after.passive_only_net().unwrap().total_findings, strict_after.waived.len()), (0, 1));
     assert!(matches!(&strict_after.waived[0].finding, Finding::NetPopulation(f) if f.key == passive_key));
+
+    let non_strict = report(&session);
+    assert!(non_strict.waived.is_empty());
+    let stale: Vec<_> = non_strict.stale_waivers.iter().map(|s| s.waiver.finding.key.as_str()).collect();
+    assert_eq!(stale, [single_key.as_str()]);
+
+    apply(&mut session, REMOVE, json!({"finding":{"key":single_key}})).unwrap();
+    let default_after = erc::run(session.project().unwrap(), session.revision());
+    assert!(default_after.waived.is_empty());
+    assert!(default_after.stale_waivers.is_empty());
+    let strict_rerun = erc::run_with_strict(session.project().unwrap(), session.revision(), true);
+    assert_eq!((strict_rerun.passive_only_net().unwrap().total_findings, strict_rerun.waived.len()), (0, 1));
+    assert!(strict_rerun.stale_waivers.is_empty());
+    assert!(matches!(&strict_rerun.waived[0].finding, Finding::NetPopulation(f) if f.key == passive_key));
 }
 
 /// Attaching an excluded `no_connect` terminal to a waived single-pin net changes the net's

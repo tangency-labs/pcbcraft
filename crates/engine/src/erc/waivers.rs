@@ -138,8 +138,8 @@ pub(crate) struct Screen<'a> {
 }
 
 impl<'a> Screen<'a> {
-    pub(crate) fn new(waivers: &'a [Waiver]) -> Self {
-        Self { open: waivers.iter().map(|waiver| (waiver, false)).collect(), ..Self::default() }
+    pub(crate) fn new(waivers: impl IntoIterator<Item = &'a Waiver>) -> Self {
+        Self { open: waivers.into_iter().map(|waiver| (waiver, false)).collect(), ..Self::default() }
     }
 
     /// Whether a waiver without its finding so far, or a finding to record, is left to look for.
