@@ -1477,6 +1477,66 @@ fn net_targets_resolve_one_per_step_and_cancel_after_the_shared_build() {
     assert_eq!(progress(&job), Some((true, 0, true)));
 }
 
+/// The board outline is built once per proposal, in a step of its own, however many candidates are
+/// checked against it. Net 0 is blocked at both ends, so at least three candidates need the outline.
+#[test]
+fn board_outline_is_built_once_for_all_candidates_and_ends_its_step() {
+    let mut s = fixture_with_pairs(2, &[(55, 5), (55, 25), (55, 1)]);
+    route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    route_via_x(&mut s, 1, 9 * MM, &[(9 * MM, 14_420_000), (48 * MM, 14_420_000)]);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+    let params = Arc::new(json!({"nets": [net_target(&s, 0), net_target(&s, 1)]}));
+    let target = s.project().unwrap().board_target().unwrap();
+    let prep = s.copper_preparation(target).unwrap();
+    let source = prep.source();
+    let query = Arc::new(ClearanceQuery::for_source(source).unwrap());
+    let uncanceled = AtomicBool::new(false);
+    // Whether the outline is built, and the progress of the space check in flight.
+    let progress = |planner: &Planner| match &planner.state {
+        PlannerState::Search(search) => {
+            let check = search.cursors.iter().find_map(|cursor| match &cursor.active.as_ref()?.phase {
+                RunPrepPhase::Ready { space_check, .. } => space_check.as_ref().map(|check| (check.last_item, check.seg_idx)),
+                RunPrepPhase::CollectOthers { .. } => None,
+            });
+            (search.outline.is_some(), check)
+        }
+        _ => (false, None),
+    };
+
+    for budget in [1, usize::MAX] {
+        let mut planner = Planner::new(source.clone(), query.clone(), params.clone());
+        drc::take_outline_builds();
+        let mut builds = 0;
+        let mut candidates = 0;
+        let mut steps = 0usize;
+        let plan = loop {
+            let before = progress(&planner);
+            let plan = planner.step(budget, &uncanceled).unwrap();
+            let after = progress(&planner);
+            let built = drc::take_outline_builds();
+            if built > 0 {
+                assert_eq!((built, before.0, after), (1, false, (true, Some((None, 0)))), "the build must end its step at budget {budget}");
+                // Canceling right after the build stops before the waiting candidate is checked.
+                assert!(planner.step(budget, &AtomicBool::new(true)).is_err());
+                assert_eq!(progress(&planner), after);
+            }
+            builds += built;
+            candidates += usize::from(before.1.is_none() && after.1.is_some());
+            if let Some(plan) = plan {
+                break plan;
+            }
+            steps += 1;
+            assert!(steps < 50_000, "planning did not converge at budget {budget}");
+        };
+        assert_eq!(builds, 1, "budget {budget}");
+        if budget == 1 {
+            assert!(candidates >= 3, "expected several candidates to share the outline, got {candidates}");
+        }
+        assert_eq!(plan.report["proposal"]["after"]["passes"], json!(true));
+    }
+}
+
 /// Walking two member sets one pair at a time visits their whole product once, in order.
 #[test]
 fn member_pairs_walk_the_whole_product_in_order() {

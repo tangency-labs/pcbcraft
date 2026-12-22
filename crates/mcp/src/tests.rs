@@ -6044,8 +6044,8 @@ fn tuning_a_track_length_matches_over_headless_and_live() {
 }
 
 /// Headless and live dispatch both list `pcb.propose_parallel_run_fix`, preview without mutating,
-/// apply as one undo step with the same spacing proposal, clear the `parallel_run` DRC finding,
-/// and restore the original tracks on one Undo.
+/// and apply the same spacing proposal in one revision. The headless edit clears the
+/// `parallel_run` DRC finding, and one Undo restores its original tracks.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {

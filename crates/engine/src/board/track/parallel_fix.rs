@@ -1271,6 +1271,7 @@ impl SpaceCheckWork {
         &mut self,
         view: BoardView<'_>,
         query: &ClearanceQuery,
+        outline: &drc::Outline,
         run: &StraightRun,
         mover_net: usize,
         other_net: usize,
@@ -1360,7 +1361,7 @@ impl SpaceCheckWork {
             let probe = query.probe_membership_excluding(&contour, &[run.layer], &[mover_net], |idx| run.items.contains(&idx))?;
             let base_rules = query.authority().rules().values;
             let edge_clearance = probe.probe_rules.as_ref().map_or(base_rules, |applied| applied.hard_values(base_rules)).edge_clearance_nm;
-            if !view.outline_edges().allows_copper(&contour, edge_clearance) {
+            if !outline.allows_copper(&contour, edge_clearance) {
                 return Err(CommandError::InvalidParams(format!(
                     "spacing track {} outward would leave the board or come within the {edge_clearance} nm edge clearance",
                     run.tracks[0]
@@ -1567,6 +1568,8 @@ struct SearchState {
     verify_trials: usize,
     first_error: Option<CommandError>,
     verifying: Option<Box<ActiveVerify>>,
+    /// Board outline shared by every candidate's space check, built once before the first one.
+    outline: Option<drc::Outline>,
 }
 
 impl SearchState {
@@ -1819,6 +1822,7 @@ impl Planner {
                     verify_trials: 0,
                     first_error: setup.first_error,
                     verifying: None,
+                    outline: None,
                 }));
                 Ok(None)
             }
@@ -2257,12 +2261,19 @@ impl Planner {
                                 *space_check = Some(Box::new(SpaceCheckWork::new(jog, move_len, run)));
                                 continue;
                             }
+                            let Some(outline) = &search.outline else {
+                                // One shared call walks the whole outline, so it ends the step.
+                                search.outline = Some(view.outline_edges());
+                                *env.completed = env.completed.saturating_add(1);
+                                return Ok(None);
+                            };
                             let side = &search.sides[side_idx];
                             let start_rem = remaining;
                             let Some(check) = space_check.as_mut() else { continue };
                             let check_res = check.step(
                                 view,
                                 env.query,
+                                outline,
                                 run,
                                 side.mover_net,
                                 side.other_net,

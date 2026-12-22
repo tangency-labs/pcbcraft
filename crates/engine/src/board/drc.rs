@@ -234,6 +234,13 @@ pub use waivers::Measure;
 #[cfg(test)]
 std::thread_local! {
     static JUMPER_PAD_INDEX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OUTLINE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset this thread's count of [`BoardView::outline_edges`] builds.
+#[cfg(test)]
+pub(super) fn take_outline_builds() -> usize {
+    OUTLINE_BUILDS.with(|count| count.replace(0))
 }
 
 /// The shared effective board defaults; hard limits and preferences have distinct fields.
@@ -2579,6 +2586,8 @@ impl BoardView<'_> {
     /// edges only; closed drawings contribute a contour and their closing edge, preserving
     /// true circular-arc edges without chord approximation.
     pub(super) fn outline_edges(self) -> Outline {
+        #[cfg(test)]
+        OUTLINE_BUILDS.with(|count| count.set(count.get() + 1));
         let mut outline = self.authored_outline();
         let owned: Vec<_> = self.footprint_outline().collect();
         let cutout_error = self

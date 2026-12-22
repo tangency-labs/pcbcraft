@@ -358,8 +358,8 @@ fn limit_can_cover_net(classes: &BTreeMap<usize, BTreeSet<Uuid>>, limit: &Limit,
     member(limit.classes[0]) || member(limit.classes[1])
 }
 
-/// Evaluate one pair's accumulated stretches with [`Coverage`]: returns `(length, noise, [net0, net1])`
-/// where `length` is the longer of the two nets' covered lengths, matching [`ParallelCheck::finding`].
+/// Evaluate one pair's accumulated stretches with [`Coverage`]: returns
+/// `(covered, length, noise, [net0, net1])` where `covered` is each net's coverage and `length` is the longer of the two nets' covered lengths, matching [`ParallelCheck::finding`].
 fn evaluate_runs(pieces: &[Piece], runs: &Runs) -> ([Coverage; 2], f64, f64, [f64; 2]) {
     let covered = runs.stretches.each_ref().map(|stretches| {
         let placed = stretches.iter().filter_map(|(piece, stretch)| pieces.get(*piece).map(|piece| (piece.layer, piece.path, *stretch)));
