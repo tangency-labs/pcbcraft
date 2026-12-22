@@ -460,9 +460,16 @@ fn verify_2d_canvas_nav_modes(h: &mut Harness<'_, PcbApp>, canvas_label: &str) -
     h.state_mut().preferences_mut().navigation.zoom_around = ZoomAround::Center;
     move_pointer(h, start);
     press_key(h, Key::F8);
+    let (z_center_before, off_center_before) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     move_pointer(h, start + Vec2::new(0.0, -20.0));
     let (z_center, off_center_zoom) = h.state().active_camera_2d().ok_or("2D camera unavailable")?;
     assert!((z_center / z_before - expected_factor).abs() < 1e-3);
+    // The offset is measured from the canvas center, so keeping that center fixed on screen
+    // scales the offset by exactly the zoom factor; any other anchor adds a constant shift.
+    for (after, before) in off_center_zoom.into_iter().zip(off_center_before) {
+        let expected = before * z_center / z_center_before;
+        assert!((after - expected).abs() < 1e-2, "{canvas_label}: Center zoom must keep the canvas center fixed: got {after} expected {expected}");
+    }
     assert!(
         (off_center_zoom[0] - off_pointer_zoom[0]).abs() > 1.0 || (off_center_zoom[1] - off_pointer_zoom[1]).abs() > 1.0,
         "{canvas_label}: Center anchor ({off_center_zoom:?}) should differ from off-center Pointer anchor ({off_pointer_zoom:?})"
@@ -684,20 +691,20 @@ fn nav_mode_window_commands_and_ctrl_k_command_search() -> TestResult {
     Ok(())
 }
 
-/// Verify that Pan Mode and Zoom Mode are refused on the Parts Library browser (both via the
+/// Verify that Pan, Orbit and Zoom Mode are refused on the Parts Library browser (both via the
 /// window dispatcher and via Command Search, with Escape closing the search cleanly), while
 /// activating them from Command Search and exiting with Escape continues to work on every
 /// editable canvas (Schematic, PCB Layout, Symbol Editor, and Footprint Editor).
 #[test]
 fn nav_mode_refuses_parts_library_browser_and_allows_editable_canvases() -> TestResult {
-    // Parts Library browser refuses Pan Mode and Zoom Mode via window command and Command Search.
+    // Parts Library browser refuses every mode via window command and Command Search.
     let mut h = new_harness(app_with_nav_keys()?);
     enter_new_schematic(&mut h);
     switch_workspace(&mut h, "Parts Library");
     let ctx = h.ctx.clone();
     let view = h.state().active_view_id();
 
-    for id in [keymap::VIEW_PAN_MODE, keymap::VIEW_ZOOM_MODE] {
+    for id in [keymap::VIEW_PAN_MODE, keymap::VIEW_ORBIT_MODE, keymap::VIEW_ZOOM_MODE] {
         let toggle = h.state_mut().run_window_command(&ctx, id, &json!({"view": view}));
         assert!(toggle.is_err(), "{id} toggle should be refused on Parts Library browser");
         let set = h.state_mut().run_window_command(&ctx, id, &json!({"view": view, "on": true}));
@@ -705,7 +712,7 @@ fn nav_mode_refuses_parts_library_browser_and_allows_editable_canvases() -> Test
         assert_eq!(h.state().active_nav_mode(), None);
     }
 
-    for title in ["Pan Mode", "Zoom Mode"] {
+    for title in ["Pan Mode", "Orbit Mode", "Zoom Mode"] {
         h.key_press_modifiers(Modifiers::COMMAND, Key::K);
         h.run();
         h.event(Event::Text(title.to_owned()));

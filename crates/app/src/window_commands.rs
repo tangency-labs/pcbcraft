@@ -3084,8 +3084,13 @@ mod live {
                     if let Some(mode) = crate::nav_mode::toggle_mode(id)
                         && let Some(view) = self.views.view_mut(view)
                     {
-                        if view.library.is_some() && matches!(mode, crate::nav_mode::NavMode::Pan | crate::nav_mode::NavMode::Zoom) {
-                            return Err("Pan Mode and Zoom Mode are not available in the Parts Library browser.".into());
+                        // Neither view moves with a navigation mode, and `nav_mode_shortcuts` skips both, so
+                        // a mode started here could not be stopped with Escape.
+                        if view.library.is_some() {
+                            return Err("Pan, Orbit and Zoom Mode are not available in the Parts Library browser.".into());
+                        }
+                        if view.unavailable() {
+                            return Err("Pan, Orbit and Zoom Mode are not available while the view's document is unavailable.".into());
                         }
                         let on = params.get("on").and_then(Value::as_bool);
                         view.nav_toggle.apply_command(mode, on, None);
