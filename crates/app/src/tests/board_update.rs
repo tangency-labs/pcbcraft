@@ -1017,9 +1017,12 @@ fn partial_update_lists_remaining_differences_before_placement() {
     click(&mut h, "Place footprints");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().views.active.board.placement.as_ref().unwrap().components, accepted);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let before_placement = h.state().session.snapshot().unwrap();
     click(&mut h, "PCB canvas");
-    assert_eq!(h.state().session.revision(), revision + 2);
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().footprints().count(), 2);
+    edit(&mut h, "edit.undo", json!({}));
+    super::assert_same_content(&before_placement, &h.state().session.snapshot().unwrap());
 }
 
 /// Zero remaining differences let placement start. An unavailable comparison does not, so its
