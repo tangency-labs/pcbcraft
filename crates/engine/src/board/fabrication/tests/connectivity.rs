@@ -420,7 +420,7 @@ fn a_missing_blind_or_through_drill_file_leaves_the_check_incomplete() {
 /// names and is still compared.
 #[test]
 fn a_panel_of_several_copies_is_unsupported_rather_than_open() {
-    let s = four_layer_board();
+    let mut s = four_layer_board();
     let mut configuration = full_recipe(&s, "panel");
     configuration["panel"] = json!({"rows":1,"columns":2,"spacing_nm":2 * MM,"rotations":[0,90]});
     let files = s.export_fabrication(&json!({"configuration":configuration})).unwrap();
