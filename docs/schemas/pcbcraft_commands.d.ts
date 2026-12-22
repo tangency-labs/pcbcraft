@@ -2114,6 +2114,16 @@ export interface CommandSignatures {
     "part_instance": string;
     "unconnected_pads"?: Array<string>;
   }): unknown;
+  "pcb.apply_footprint_revisions"(options: {
+    "board": string;
+    "expected_revision": number;
+    "updates": Array<{
+      "acceptance": string;
+      "mapping": Record<string, (string | Array<string>)>;
+      "part_instance": string;
+      "unconnected_pads"?: Array<string>;
+    }>;
+  }): unknown;
   "pcb.apply_plane_zone"(options: {
     "acceptance": string;
     "board": string;

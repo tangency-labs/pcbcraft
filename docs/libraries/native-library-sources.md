@@ -393,6 +393,28 @@ an obsolete request before editing. Run the board design checks after applying;
 this command does not repair routing. One Undo restores the prior package and
 mapping. Neither preview nor Apply writes to a library source.
 
+To apply several reviewed revisions on one board at once, use
+`pcb.apply_footprint_revisions` with `board`, `expected_revision` and `updates`:
+1 to 1024 objects, each with the `part_instance`, `acceptance`, `mapping` and
+optional `unconnected_pads` that `pcb.apply_footprint_revision` takes for that
+instance, from an unfiltered preview at the current revision. Each part instance
+may appear once. Every update is checked against the same project, with the same
+rules as the single command; if any is refused, nothing is applied and the error
+starts with `Update N (part-instance):` and keeps that update's error code. A
+malformed update, such as a `mapping` of the wrong shape or one terminal mapped to
+more than 128 pads, is refused the same way, with the single command's reason,
+before any work starts. A copper short between the replaced footprints and their
+surroundings (`affected_short`) is found only on the combined result, and its details
+name the nets, not footprints. The error then names the update whose replaced
+footprint carries one of those nets, or reads `Update 1 (…) and Update 2 (…)
+together:` when several do, and `The batch's updates together:` when none does.
+When all pass, the replacements are one edit, and one Undo
+reverts the whole batch. In the live editor the batch is prepared a few updates at
+a time on a worker, so a cancelled or expired request stops between updates and
+leaves the project and its Undo history unchanged.
+The desktop app has no menu command for footprint revisions, one or many; both
+commands run through MCP, the live editor or headless sessions.
+
 A board relation that names this footprint pins its old revision. Apply
 checks relations the same way as other board edits, but the preview's
 `acceptance` covers only the package change. If a relation would need a remap

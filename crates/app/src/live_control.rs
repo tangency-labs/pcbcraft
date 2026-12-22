@@ -13,7 +13,7 @@ use std::{
 
 use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
-    APPLY_FOOTPRINT_REVISION, CommandError, Session,
+    CommandError, Session,
     board::{
         drc,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
@@ -22,6 +22,7 @@ use pcbcraft_engine::{
         work::{Progress, Source},
     },
     error_codes::ErrorCode,
+    is_footprint_revision,
     library::sources::{FootprintRevisionJob, PreparedFootprintRevision},
     nets::{self, NetClassBulkJob, PreparedNetClassBulk},
     package_completion::{PackageCompletionJob, PreparedPackageCompletion, ProjectEditSource},
@@ -502,7 +503,7 @@ fn is_copper_job(body: &Value) -> bool {
     let call = &body["params"];
     body["method"] == "engine.execute"
         && call["command"].as_str().is_some_and(|command| {
-            command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(command) || can_prepare_copper_edit(command, &call["params"])
+            is_footprint_revision(command) || matching_groups::is_edit(command) || can_prepare_copper_edit(command, &call["params"])
         })
 }
 
@@ -970,7 +971,7 @@ impl PreparedRemoteEdit {
 
 /// Preserve the existing copper diagnostics and distinguish footprint and matching-group preparation.
 fn edit_subject(command: &str) -> &'static str {
-    if command == APPLY_FOOTPRINT_REVISION {
+    if is_footprint_revision(command) {
         "Footprint revision"
     } else if matching_groups::is_edit(command) {
         "Matching group edit"
@@ -983,7 +984,7 @@ fn edit_subject(command: &str) -> &'static str {
 fn edit_request_subject(command: &str) -> &'static str {
     if matching_groups::is_edit(command) {
         "Matching group edit"
-    } else if command == APPLY_FOOTPRINT_REVISION {
+    } else if is_footprint_revision(command) {
         "Footprint revision"
     } else {
         "Copper edit"
@@ -1378,7 +1379,7 @@ impl PcbApp {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
             }
-            let subject = if command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(&command) { "An edit" } else { "A copper edit" };
+            let subject = if is_footprint_revision(&command) || matching_groups::is_edit(&command) { "An edit" } else { "A copper edit" };
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
@@ -1400,8 +1401,8 @@ impl PcbApp {
             request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
         }
         let exec_start = timed.then(Instant::now);
-        let job = if command == APPLY_FOOTPRINT_REVISION {
-            self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
+        let job = if is_footprint_revision(&command) {
+            self.session.prepare_footprint_revisions(&command, &request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else if matching_groups::is_edit(&command) {
             self.session
                 .prepare_matching_group_edit(&command, &request.body()["params"]["params"])
@@ -2759,6 +2760,15 @@ mod tests {
         assert_eq!(waits.for_request(&other), waits.command);
     }
 
+    /// A batch of footprint revisions runs on the edit worker with the deferred wait, as one does.
+    #[test]
+    fn footprint_revision_batches_are_deferred_jobs() {
+        for command in [pcbcraft_engine::APPLY_FOOTPRINT_REVISION, pcbcraft_engine::APPLY_FOOTPRINT_REVISIONS] {
+            let body = json!({"method":"engine.execute","params":{"command":command,"params":{}}});
+            assert!(is_copper_job(&body) && is_deferred_job(&body), "{command}");
+        }
+    }
+
     /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which
     /// may already have run, is closed without one so the client reports `no_reply` (#794).
     #[test]
@@ -3002,7 +3012,7 @@ mod copper_tests {
     #[test]
     fn large_board_live_footprint_revision_defers_and_bounds_editor_work() {
         use pcbcraft_engine::{
-            ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL,
+            APPLY_FOOTPRINT_REVISION, ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL,
             authoring::{
                 Item, Kind, Primitive,
                 publishing::{new_library, prepare},
@@ -3135,7 +3145,7 @@ mod copper_tests {
     #[test]
     fn deferred_footprint_revision_reply_carries_model_warnings() {
         use pcbcraft_engine::{
-            PLACE_ASSIGNED_FOOTPRINT,
+            APPLY_FOOTPRINT_REVISION, PLACE_ASSIGNED_FOOTPRINT,
             library::{
                 parts::Reference,
                 sources::{PREVIEW_FOOTPRINT_REVISION, part_digest},
@@ -3174,6 +3184,52 @@ mod copper_tests {
         assert_eq!(warnings.len(), 1, "{answer}");
         assert_eq!(warnings[0]["code"], "model_not_embedded");
         assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
+    }
+
+    /// A live `pcb.apply_footprint_revisions` batch takes the same deferred edit path as the single
+    /// command: it is held for the worker, publishes one revision and keeps the model warnings.
+    #[test]
+    fn deferred_footprint_revision_batch_runs_from_a_live_window() {
+        use pcbcraft_engine::{
+            APPLY_FOOTPRINT_REVISIONS, PLACE_ASSIGNED_FOOTPRINT,
+            library::{
+                parts::Reference,
+                sources::{PREVIEW_FOOTPRINT_REVISION, part_digest},
+            },
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        app.session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,
+                "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let part = app.session.project().unwrap().components().next().unwrap().id();
+        app.session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":part,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let report = app.session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":board,"part_instance":part})).unwrap();
+        let revision = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":APPLY_FOOTPRINT_REVISIONS,"inspect":false,"params":{
+            "board":board,"expected_revision":revision,
+            "updates":[{"part_instance":part,"acceptance":report["acceptance"],"mapping":{"1":"1","2":"2"}}]}}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        let answer = (0..64)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("the footprint revision batch finishes within 64 worker batches");
+        assert_eq!(answer["result"]["revision"], json!(revision + 1), "{answer}");
+        assert_eq!(app.session.revision(), revision + 1);
+        let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {answer}"));
+        assert_eq!(warnings[0]["code"], "model_not_embedded", "{answer}");
     }
 
     /// An Assistant edit run on the editor thread that pins a model it cannot embed answers with
