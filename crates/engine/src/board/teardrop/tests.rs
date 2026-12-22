@@ -317,6 +317,31 @@ pub(crate) mod regeneration {
         }
     }
 
+    /// Batch refusals read as sentences naming the IDs, with a stable reason for
+    /// clients, and leave the board unchanged (#1953).
+    #[test]
+    fn batch_refusals_are_readable_and_carry_a_reason() {
+        let (mut session, intent) = checked_site();
+        let board = intent.board.board;
+        let other = ViaTeardrop { id: Uuid::from_u128(0x1953), ..intent };
+        let cases = [
+            (json!({"add":[Record::from(intent)],"remove":[]}), "duplicate_teardrop_id", intent.id.to_string()),
+            (json!({"add":[Record::from(other)],"remove":[]}), "duplicate_teardrop_site", intent.via.to_string()),
+            (json!({"add":[],"remove":[other.id]}), "unknown_teardrop", other.id.to_string()),
+            (json!({"add":[Record::from(ViaTeardrop { id: Uuid::nil(), ..intent })],"remove":[]}), "invalid_teardrop_id", "nil".to_owned()),
+        ];
+        let revision = session.revision();
+        for (edits, reason, named) in cases {
+            let error = session.execute(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":revision,"edits":edits})).unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams, "{message}");
+            assert_eq!(error.details()["reason"], reason, "{message}");
+            assert!(message.contains(&named) && !message.contains('{'), "{reason}: {message}");
+        }
+        assert_eq!(session.revision(), revision);
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+    }
+
     /// A new obstacle can hit the taper's clearance without hitting the underlying via or
     /// track. The rule block leaves both the authored snapshot and its history untouched.
     #[test]

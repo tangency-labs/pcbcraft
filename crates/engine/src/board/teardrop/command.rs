@@ -43,6 +43,28 @@ impl Batch {
     }
 }
 
+/// A readable refusal for a teardrop batch the planner rejected as a whole. Batch
+/// errors are `invalid_params` with a stable `reason` and the offending IDs in the
+/// message; too many teardrops is `cap_exceeded`. A rule evaluator's own error
+/// passes through unchanged, and a malformed rule report is `unavailable`.
+fn edit_refusal(error: edit::Error<CommandError>) -> CommandError {
+    let (reason, message) = match error {
+        edit::Error::RuleEvaluation { cause, .. } => return cause,
+        edit::Error::InvalidRuleReport(_) => return CommandError::Unavailable("invalid teardrop rule report".into()),
+        edit::Error::TooManyIntents => {
+            return CommandError::CapExceeded(format!("A board can hold at most {} teardrops.", edit::MAX_INTENTS));
+        }
+        edit::Error::InvalidIdentity => ("invalid_teardrop_id", "Teardrop IDs must not be the nil UUID.".to_owned()),
+        edit::Error::WrongBoard(id) => ("teardrop_on_other_board", format!("Teardrop {id} belongs to a different board than the one edited.")),
+        edit::Error::DuplicateId(id) => ("duplicate_teardrop_id", format!("Teardrop {id} is listed more than once or already exists.")),
+        edit::Error::DuplicateSite { via, track } => {
+            ("duplicate_teardrop_site", format!("The teardrop where track {track} meets via {via} is listed more than once or already exists."))
+        }
+        edit::Error::MissingRemoval(id) => ("unknown_teardrop", format!("Teardrop {id} cannot be removed because the board has no such teardrop.")),
+    };
+    CommandError::InvalidValue { reason, message }
+}
+
 /// Publish the bounded board-local record vocabulary in the shared catalog.
 pub(crate) fn schema() -> Value {
     let uuid = json!({"type":"string","format":"uuid"});
@@ -215,11 +237,7 @@ impl Session {
         let diff = edit::plan(board, &current, &edits, |addition, retained, _| {
             evaluator.as_mut().ok_or_else(|| CommandError::Unavailable("missing teardrop clearance query".into()))?.check(board, addition, retained)
         })
-        .map_err(|error| match error {
-            edit::Error::RuleEvaluation { cause, .. } => cause,
-            edit::Error::InvalidRuleReport(_) => CommandError::Unavailable("invalid teardrop rule report".into()),
-            error => CommandError::InvalidParams(format!("invalid teardrop edit: {error:?}")),
-        })?;
+        .map_err(edit_refusal)?;
         let removed: Vec<_> = diff.removed.iter().copied().map(Record::from).collect();
         let added: Vec<_> = diff.added.iter().map(|addition| Record::from(addition.intent)).collect();
         let report = report(target, &diff, &added, &removed, dry_run);
