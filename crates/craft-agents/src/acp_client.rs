@@ -109,26 +109,27 @@ impl AcpBackend {
 
     /// Forget the session a sign-in demand ended, with every request sent in it. A late reply to
     /// its prompt must not end a task of the session opened after sign-in, and a late reply to a
-    /// setting must not ask for sign-in again. The prompt's cancellation deadline goes with it,
-    /// since no reply can clear it any more.
+    /// setting must not ask for sign-in again. A cancellation deadline stays: the demand does not
+    /// say the stopped prompt ended, so an agent that ignores Stop is still disconnected.
     fn retire_session(&mut self) {
         self.session = None;
         self.modern_config = false;
         self.config_pending = None;
         self.pending.retain(|_, request| matches!(request, Pending::Initialize | Pending::SessionNew | Pending::Authenticate));
-        self.cancelling = None;
     }
 
     /// Apply one message from the agent: match a reply to its request, or pass on what it streams and asks.
     fn handle(&mut self, msg: Incoming, out: &mut Vec<Event>) {
         match msg {
             Incoming::Reply { id, result } => {
+                // The stopped prompt answered: its deadline is over, also when a sign-in demand
+                // already retired the prompt itself.
+                if self.cancelling.is_some_and(|(request, _)| request == id) {
+                    self.cancelling = None;
+                }
                 let Some(what) = self.pending.remove(&id) else { return };
                 if matches!(what, Pending::Initialize | Pending::SessionNew) {
                     self.setup_since = None;
-                }
-                if self.cancelling.is_some_and(|(request, _)| request == id) {
-                    self.cancelling = None;
                 }
                 match (what, result) {
                     (Pending::Initialize, Ok(v)) => {
@@ -143,8 +144,10 @@ impl AcpBackend {
                         Some(s) => {
                             // New chat has opened successfully: retire the old turn before Ready.
                             // Its late reply and cancellation deadline must not end the new turn.
-                            if let Some((request, _)) = self.cancelling.take() {
-                                self.pending.remove(&request);
+                            // A prompt a sign-in demand retired has no turn left to end.
+                            if let Some((request, _)) = self.cancelling.take()
+                                && self.pending.remove(&request).is_some()
+                            {
                                 out.push(Event::TurnEnded { reason: "cancelled".into() });
                             }
                             self.session = Some(s.to_string());
@@ -531,21 +534,42 @@ mod tests {
         }
     }
 
-    /// A sign-in demand also retires the deadline of a prompt that was being stopped: the agent is
-    /// not disconnected while the person signs in.
+    /// A sign-in demand keeps the deadline of a prompt that was being stopped. An agent that never
+    /// answers the stop is still disconnected; one that answers stays for sign-in, and neither that
+    /// answer nor the session opened after sign-in reports an ended task.
     #[test]
-    fn a_sign_in_demand_retires_the_stopped_prompts_deadline() {
-        let mut backend = ready_backend().unwrap();
-        backend.prompt(&[PromptPart::Text("old task".into())]);
-        backend.set_model("smart");
-        let setting = backend.next_id;
-        backend.cancel();
-        let mut events = Vec::new();
-        backend.handle(Incoming::Reply { id: setting, result: Err((acp::AUTH_REQUIRED, "Authentication required".into())) }, &mut events);
-        assert!(matches!(events.as_slice(), [Event::AuthRequired { .. }]), "{events:?}");
-        assert!(backend.poll_at(Instant::now() + CANCEL_GRACE).is_empty(), "the ended session's prompt has no deadline left");
-        assert!(backend.pid().is_some() && !backend.exited);
-        backend.shutdown(true);
+    fn a_sign_in_demand_keeps_the_stopped_prompts_deadline() {
+        for case in ["silent", "answers", "signs in first"] {
+            let mut backend = ready_backend().unwrap();
+            backend.prompt(&[PromptPart::Text("old task".into())]);
+            let old_prompt = backend.next_id;
+            backend.set_model("smart");
+            let setting = backend.next_id;
+            backend.cancel();
+            let started = backend.cancelling.unwrap().1;
+            let mut events = Vec::new();
+            backend.handle(Incoming::Reply { id: setting, result: Err((acp::AUTH_REQUIRED, "Authentication required".into())) }, &mut events);
+            assert!(matches!(events.as_slice(), [Event::AuthRequired { .. }]), "{case}: {events:?}");
+            events.clear();
+            if case == "silent" {
+                assert!(backend.poll_at(started + CANCEL_GRACE - Duration::from_millis(1)).is_empty(), "{case}");
+                let late = backend.poll_at(started + CANCEL_GRACE);
+                assert!(matches!(late.as_slice(), [Event::Exited { .. }]), "Stop must still end an agent that ignores it: {late:?}");
+                continue;
+            }
+            if case == "answers" {
+                backend.handle(Incoming::Reply { id: old_prompt, result: Ok(json!({"stopReason":"cancelled"})) }, &mut events);
+            } else {
+                backend.authenticate("browser");
+                backend.handle(Incoming::Reply { id: backend.next_id, result: Ok(json!({})) }, &mut events);
+                backend.handle(Incoming::Reply { id: backend.next_id, result: Ok(json!({"sessionId":"s2"})) }, &mut events);
+                assert!(matches!(events.last(), Some(Event::Ready { .. })), "{case}: {events:?}");
+            }
+            assert!(!events.iter().any(|e| matches!(e, Event::TurnEnded { .. })), "{case}: the sign-in demand already closed that task: {events:?}");
+            assert!(backend.poll_at(started + CANCEL_GRACE).is_empty(), "{case}: the deadline is over");
+            assert!(backend.pid().is_some() && !backend.exited, "{case}");
+            backend.shutdown(true);
+        }
     }
 
     fn snapshot(session: &str, value: &str) -> Value {
