@@ -13725,6 +13725,14 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             board::land_pattern::generate::validate_request_value(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::AnnotationOptions) {
             annotation::options::parse(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::AuthoringItem) {
+            // Say why the item does not decode, as saving the same item does (#1955).
+            param.kind.validate(value).map_err(|shape| {
+                serde_json::to_vec(value)
+                    .ok()
+                    .and_then(|bytes| authoring::Item::decode(&bytes).err())
+                    .map_or_else(|| shape.to_owned(), |reason| format!("{shape}: {reason}"))
+            })
         } else if matches!(param.kind, ParamKind::PartMetadata) {
             // Name the broken field rule rather than only saying the metadata is invalid.
             param.kind.validate(value).map_err(|shape| {
