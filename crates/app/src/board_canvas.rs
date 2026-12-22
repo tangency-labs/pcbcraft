@@ -48,6 +48,9 @@ pub(super) struct Placement {
     pub(super) candidate: std::sync::Arc<pcbcraft_engine::Project>,
     /// Await the originating native host's first focused frame without starting a gesture there.
     pub(super) handoff: bool,
+    /// The anchor `candidate` was laid out at, unturned: its footprints are drawn moved from
+    /// there to `position` and turned by `rotation` about it.
+    pub(super) origin: Point,
     pub(super) position: Point,
     pub(super) rotation: u16,
 }
@@ -1748,7 +1751,7 @@ fn place_group(
         placement.position = camera.snap(pointer, response.rect);
     }
     let transform = |point: Point| {
-        let (x, y) = rotate(point.x_nm, point.y_nm, (placement.rotation / 90) as u8);
+        let (x, y) = rotate(point.x_nm - placement.origin.x_nm, point.y_nm - placement.origin.y_nm, (placement.rotation / 90) as u8);
         Point { x_nm: placement.position.x_nm + x, y_nm: placement.position.y_nm + y }
     };
     if let Some(board) = placement.candidate.board_view(project.target) {
@@ -3410,6 +3413,7 @@ mod tests {
                     components: footprints.iter().map(|f| f.component.clone()).collect(),
                     candidate: s.snapshot().unwrap(),
                     handoff: false,
+                    origin: Point { x_nm: 0, y_nm: 0 },
                     position: shift,
                     rotation: 90,
                 });
@@ -3499,6 +3503,7 @@ mod tests {
                     components: footprints.iter().map(|f| f.component.clone()).collect(),
                     candidate: s.snapshot().unwrap(),
                     handoff: false,
+                    origin: Point { x_nm: 0, y_nm: 0 },
                     position: shift,
                     rotation: 90,
                 });
@@ -3682,7 +3687,9 @@ mod tests {
         }
     }
 
-    /// The placement painter draws the imported guide at its rotated group destination.
+    /// The placement painter draws the imported guide at its rotated group destination, moved
+    /// from the anchor the candidate was laid out at: a large Update PCB group starts centred on
+    /// the board origin rather than at it.
     #[test]
     fn footprint_user_artwork_moves_in_group_placement_preview() {
         use crate::editor_view::{EditorView, ViewId};
@@ -3695,11 +3702,13 @@ mod tests {
         let source = editor.input(&session).unwrap();
         let mut state = BoardState::default();
         let shift = Point { x_nm: 7_000_000, y_nm: -8_000_000 };
+        let origin = Point { x_nm: 2_000_000, y_nm: -3_000_000 };
         state.placement = Some(Placement {
             source,
             components: vec![footprint.component],
             candidate: session.snapshot().unwrap(),
             handoff: false,
+            origin,
             position: shift,
             rotation: 90,
         });
@@ -3737,7 +3746,7 @@ mod tests {
                 false,
             );
             let moved = |point: Point| {
-                let (x, y) = rotate(point.x_nm, point.y_nm, 1);
+                let (x, y) = rotate(point.x_nm - origin.x_nm, point.y_nm - origin.y_nm, 1);
                 camera.screen(Point { x_nm: shift.x_nm + x, y_nm: shift.y_nm + y }, rect)
             };
             expected = GUIDE_POINTS.map(moved);

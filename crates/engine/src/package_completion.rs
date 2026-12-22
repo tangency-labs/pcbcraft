@@ -76,6 +76,7 @@ impl ProjectEditSource {
             && self.opening == session.history_root_revision()
             && self.revision == session.revision()
             && self.defer_net_reconciliation == session.defer_net_reconciliation
+            && self.relation_stage == session.relation_stage
             && session.snapshot().is_some_and(|p| Arc::ptr_eq(&p, &self.snapshot))
     }
 }

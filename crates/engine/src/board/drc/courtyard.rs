@@ -170,6 +170,7 @@ impl Courtyard {
                 match hit.map(|hit| (hit.owner, hit.name)) {
                     Ok((owner, _)) if only_owner.is_some_and(|only| only != owner) => {}
                     Ok((owner, name)) if seen.insert((owner, name)) => found.push(Violation {
+                        origin: super::Origin::Standard,
                         kind: Kind::RuleArea,
                         message: if conservative {
                             format!("Courtyard bounds overlap {name}; unsupported courtyard geometry is compared conservatively.")
@@ -233,6 +234,7 @@ impl Courtyard {
             format!("{message} in height: {} and {}", heights.0.describe(), heights.1.describe())
         };
         Some(Violation {
+            origin: super::Origin::Standard,
             kind: Kind::CourtyardOverlap,
             message,
             at,

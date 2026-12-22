@@ -835,6 +835,7 @@ fn classification_cases(coverage: &mut Coverage) {
             ("net_classes.update", Edit, json!({"class":class,"name":"Signal","rules":{"clearance_nm":450_000},"expected_revision":null})),
             ("nets.inspect_classes", Payload("net_assignments"), json!({"target":target})),
             ("nets.set_classes", Edit, json!({"target":target,"classes":[class],"expected_revision":null})),
+            ("nets.set_classes_bulk", Edit, json!({"targets":[{"target":target,"classes":[class]}],"expected_revision":null})),
             ("part_groups.remove", Edit, json!({"group":group,"expected_revision":null})),
             ("part_groups.update", Edit, json!({"group":group,"name":"Inputs","expected_revision":null})),
         ],
@@ -866,6 +867,24 @@ fn classification_cases(coverage: &mut Coverage) {
     assert_eq!(undone["can_undo"], false);
     assert_eq!(memberships(&mut pair), memberships_before);
     assert!(coverage.0.insert("part_instances.set_groups"));
+
+    // The bulk form takes complete group sets per part instance and is one Undo step as well.
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let revision = before["revision"].as_u64().unwrap();
+    let edited = pair.same_reply(
+        "engine.execute",
+        json!({"command":"part_instances.set_groups_bulk","params":{"part_instances":[{"part_instance":part,"groups":[group]}],"expected_revision":revision}}),
+    );
+    assert_eq!(edited, pair.inspect());
+    assert_eq!(edited["revision"], revision + 1);
+    assert_eq!(edited["can_undo"], true);
+    assert_eq!(memberships(&mut pair), json!([{"part_instance":part,"groups":[group]}]));
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone["project"], before["project"]);
+    assert_eq!(undone["can_undo"], false);
+    assert_eq!(memberships(&mut pair), memberships_before);
+    assert!(coverage.0.insert("part_instances.set_groups_bulk"));
 }
 
 /// Compare hierarchy edits against an existing child and its authored interface.
@@ -999,6 +1018,11 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.edit_outline_corners",
                 EditReport("outline_corners"),
                 json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
+            ),
+            (
+                "pcb.check_output_origins",
+                Payload("origin_check"),
+                json!({"outputs":[{"name":"placement.csv","origin":{"kind":"board_origin","at":{"x_nm":0,"y_nm":0}}}]}),
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_dxf", Payload("dxf"), json!({})),
@@ -1663,6 +1687,7 @@ fn command_parity_catalog_and_successful_cases() {
     assembly_cases(&mut coverage);
     replication_cases(&mut coverage);
     local_footprint_cases(&mut coverage);
+    local_symbol_cases(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }
@@ -1868,4 +1893,85 @@ fn local_footprint_cases(coverage: &mut Coverage) {
     assert_eq!(undone["project"], before["project"]);
     assert_eq!(undone["can_undo"], false);
     assert!(coverage.0.insert("library.apply_local_footprint"));
+}
+
+/// Preview and apply a Project-only symbol variant across both dispatchers, canonicalizing only
+/// the fresh `symbol-<simple-uuid>` identity minted independently by each session.
+fn local_symbol_cases(coverage: &mut Coverage) {
+    /// Replace exact string values without changing object keys and return the number of replacements.
+    fn replace_id(value: &mut Value, needle: &str, replacement: &str) -> usize {
+        match value {
+            Value::String(text) if text == needle => {
+                *text = replacement.to_owned();
+                1
+            }
+            Value::Array(items) => items.iter_mut().map(|item| replace_id(item, needle, replacement)).sum(),
+            Value::Object(map) => map.values_mut().map(|item| replace_id(item, needle, replacement)).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":false})).unwrap();
+    let placed = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
+    let component = placed["project"]["components"][0]["id"].as_str().unwrap().to_owned();
+    let pinned = s.project().unwrap().components().next().unwrap().definition.clone();
+    let mut draft = engine::authoring::Item::from_symbol(&pinned).unwrap();
+    for primitive in draft.objects.values_mut() {
+        if let engine::authoring::Primitive::Pin { number, name, .. } = primitive
+            && number == "1"
+        {
+            *name = Some("IN".into());
+        }
+    }
+    let item = serde_json::to_value(&draft).unwrap();
+
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let before_text = before.to_string();
+    let revision = before["revision"].as_u64().unwrap();
+    let params = json!({"instances":[component],"item":item,"expected_revision":revision});
+
+    let normalize_local_id = |reply: &mut Value, label: &str| -> String {
+        let raw = reply["local_symbol"]["id"].as_str().expect("local symbol id").to_owned();
+        let uuid = raw.strip_prefix("symbol-").expect("symbol- prefix");
+        assert_eq!(uuid.len(), 32, "{label}: {raw}");
+        assert!(uuid.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{label}: {raw}");
+        assert!(!before_text.contains(&raw), "{label}: reused existing identity {raw}");
+        reply["local_symbol"]["id"] = json!("<allocated-local-symbol>");
+        raw
+    };
+
+    let (mut headless_preview, mut live_preview) =
+        pair.replies("engine.execute", &json!({"command":"library.preview_local_symbol","params":params,"inspect":false}));
+    let h_preview_id = normalize_local_id(&mut headless_preview, "/local_symbol/id (preview headless)");
+    let l_preview_id = normalize_local_id(&mut live_preview, "/local_symbol/id (preview live)");
+    assert_ne!(h_preview_id, l_preview_id);
+    assert_eq!(headless_preview, live_preview, "library.preview_local_symbol reply");
+    assert_eq!(headless_preview["applied"], false);
+    assert_eq!(headless_preview["revision"], revision);
+    assert_eq!(headless_preview["delta"]["changed_pin_count"], 1);
+    assert_eq!(pair.inspect(), before);
+    assert!(coverage.0.insert("library.preview_local_symbol"));
+
+    let (mut headless_apply, mut live_apply) =
+        pair.replies("engine.execute", &json!({"command":"library.apply_local_symbol","params":params,"inspect":false}));
+    let h_apply_id = normalize_local_id(&mut headless_apply, "/local_symbol/id (apply headless)");
+    let l_apply_id = normalize_local_id(&mut live_apply, "/local_symbol/id (apply live)");
+    assert_ne!(h_apply_id, l_apply_id);
+    assert_eq!(headless_apply, live_apply, "library.apply_local_symbol reply");
+    assert_eq!(headless_apply["applied"], true);
+    assert_eq!(headless_apply["revision"], revision + 1);
+
+    let (mut headless_after, mut live_after) = pair.replies("project.inspect", &json!({}));
+    assert!(replace_id(&mut headless_after, &h_apply_id, "<allocated-local-symbol>") >= 1);
+    assert!(replace_id(&mut live_after, &l_apply_id, "<allocated-local-symbol>") >= 1);
+    assert_eq!(headless_after, live_after, "library.apply_local_symbol inspect");
+    assert_eq!(headless_after["revision"], revision + 1);
+    assert_eq!(headless_after["can_undo"], true);
+    assert_ne!(headless_after["project"], before["project"]);
+
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone, pair.inspect());
+    assert_eq!(undone["project"], before["project"]);
+    assert!(coverage.0.insert("library.apply_local_symbol"));
 }

@@ -40,6 +40,11 @@ export interface CommandSignatures {
     "expected_revision": number;
   }): unknown;
   /** Window command. */
+  "app.library_apply_local_symbol"(options: {
+    "document": number;
+    "expected_revision": number;
+  }): unknown;
+  /** Window command. */
   "app.library_browse"(options: {
     "browser_width"?: number;
     "definition_revision"?: number;
@@ -677,6 +682,11 @@ export interface CommandSignatures {
     "item": object;
     "part_instance": string;
   }): unknown;
+  "library.apply_local_symbol"(options: {
+    "expected_revision": number;
+    "instances": Array<string>;
+    "item": object;
+  }): unknown;
   "library.available_revisions"(options: Record<string, never>): unknown;
   "library.check"(options: {
     "documents": Record<string, string>;
@@ -918,6 +928,11 @@ export interface CommandSignatures {
     "expected_revision"?: number;
     "item": object;
     "part_instance": string;
+  }): unknown;
+  "library.preview_local_symbol"(options: {
+    "expected_revision"?: number;
+    "instances": Array<string>;
+    "item": object;
   }): unknown;
   "library.preview_pin_remap"(options: {
     "base_revision"?: string;
@@ -1441,6 +1456,7 @@ export interface CommandSignatures {
   }): unknown;
   "nets.set_classes"(options: {
     "classes": Array<string>;
+    "dry_run"?: boolean;
     "expected_revision": number;
     "target": ({
       "anchor"?: never;
@@ -1468,6 +1484,39 @@ export interface CommandSignatures {
       "project"?: never;
       "scope"?: never;
     });
+  }): unknown;
+  "nets.set_classes_bulk"(options: {
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "targets": Array<{
+      "classes": Array<string>;
+      "target": ({
+        "anchor"?: never;
+        "kind": "persistent";
+        "net": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("schematic" | "board");
+        };
+      } | {
+        "anchor": {
+          "kind": ("label" | "port" | "terminal");
+          "object": number;
+          "occurrence": string;
+          "project": string;
+          "scope": {
+            "id": string;
+            "kind": ("board" | "schematic");
+          };
+          "terminal": string;
+        };
+        "kind": "derived";
+        "net"?: never;
+        "project"?: never;
+        "scope"?: never;
+      });
+    }>;
   }): unknown;
   "nets.set_properties"(options: {
     "changes": {
@@ -1632,9 +1681,18 @@ export interface CommandSignatures {
     "part_instance"?: string;
   }): unknown;
   "part_instances.set_groups"(options: {
+    "dry_run"?: boolean;
     "expected_revision": number;
     "groups": Array<string>;
     "part_instance": string;
+  }): unknown;
+  "part_instances.set_groups_bulk"(options: {
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "part_instances": Array<{
+      "groups": Array<string>;
+      "part_instance": string;
+    }>;
   }): unknown;
   "part_instances.set_pin_function"(options: {
     "dry_run"?: boolean;
@@ -2274,6 +2332,31 @@ export interface CommandSignatures {
     "max_nm": number;
     "side"?: ("front" | "back");
   }): unknown;
+  "pcb.check_output_origins"(options: ({
+    "board"?: string;
+    "outputs"?: Array<{
+      "name": string;
+      "origin"?: ({
+        "at"?: {
+          "x_nm"?: number;
+          "y_nm"?: number;
+        };
+        "axes"?: ("x_right_y_up" | "x_right_y_down" | null);
+        "bottom_side"?: ("viewed_from_top" | "viewed_from_bottom" | null);
+        "kind"?: ("board_origin" | "placement_origin" | "drill_origin" | "absolute");
+        "units"?: ("mm" | "in" | "ten_thousandth_inch" | null);
+      } | null);
+    }>;
+    "package"?: string;
+    "package_name"?: string;
+    "recipe"?: string;
+  } & ({
+    "package": unknown;
+  } | {
+    "recipe": unknown;
+  } | {
+    "outputs": unknown;
+  }))): unknown;
   "pcb.check_reference_copper"(options: ({
     "board": string;
     "expected_revision": number;
@@ -2853,6 +2936,7 @@ export interface CommandSignatures {
   "pcb.export_assembly_drawing"(options: {
     "board"?: string;
     "notes_layer"?: string;
+    "origin"?: ("board_origin" | "placement_origin");
     "variant"?: (null | string);
   }): unknown;
   "pcb.export_dxf"(options: {
@@ -5455,7 +5539,7 @@ export interface CommandSignatures {
       "pad": string;
     };
     "to_nm"?: number;
-    "track": string;
+    "track"?: string;
   } & ({
     "add_length_nm": unknown;
     "from"?: never;
