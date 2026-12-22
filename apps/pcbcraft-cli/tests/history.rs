@@ -196,8 +196,11 @@ fn mcp_lists_and_restores_replaced_saves() {
         let listed = saved.command_line_list();
         assert_eq!(listed.as_array().unwrap().len(), 2);
         assert!(listed[0]["saved_until"].as_u64() > listed[1]["saved_until"].as_u64(), "{listed}");
-        let copy = saved.dir.join(if encoding == Encoding::Zip { "copy.pc" } else { "copy" });
-        let kept = saved.dir.join("kept");
+        // The copies and the lock files that saving a folder leaves beside it go here.
+        let copies = saved.dir.join("copies");
+        fs::create_dir(&copies).unwrap();
+        let copy = copies.join(if encoding == Encoding::Zip { "copy.pc" } else { "copy" });
+        let kept = copies.join("kept");
         let before = files(&saved.dir);
         let replies = saved.session(&[
             execute("project.rename", json!({"name":"Unsaved edit"})),
@@ -219,7 +222,7 @@ fn mcp_lists_and_restores_replaced_saves() {
         assert_eq!(copy.is_file().then(|| fs::read(&copy).unwrap()), saved.first_bytes);
         assert_eq!(pcbcraft_storage::open(&copy).unwrap().name, "First");
         let mut after = files(&saved.dir);
-        after.retain(|path, _| !path.starts_with(&copy) && !path.starts_with(&kept));
+        after.retain(|path, _| !path.starts_with(&copies));
         assert_eq!(after, before);
     }
 }
