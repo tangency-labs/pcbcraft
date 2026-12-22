@@ -246,6 +246,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::OutlinePreview { .. } => ("outline_preview", Some("Set Board Outline"), fixed(dialog_target!("outline_preview", "cancel"))),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::StepExport(_) => ("step_export", Some("Export STEP"), fixed(dialog_target!("step_export", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::ReplacePackage(replace) => ("replace_package", Some("Replace fabrication package"), owned(replace.dismiss_target())),
@@ -494,6 +496,7 @@ mod tests {
             | Dialog::BrowseRenderBoard(_)
             | Dialog::Agent { .. }
             | Dialog::FootprintModel(_)
+            | Dialog::StepExport(_)
             | Dialog::ModelImport(_)
             | Dialog::ReplacePackage(_) => Checked::Source,
         }

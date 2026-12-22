@@ -301,6 +301,11 @@ fn zones_are_filled_without_changing_the_project() {
     assert_eq!(render_layout(view(&session), &outline, [400, 300]).unwrap().pours, Pours::Hidden);
     assert_eq!((session.revision(), documents(&session)), before);
 
+    // Give the same fixture a finished thickness for mechanical export.
+    let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    session.apply(pcbcraft_engine::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": session.revision()})).unwrap();
+
     // Without its net the zone has no fill on any layer, which is not a hidden one.
     let labels: Vec<_> = session.project().unwrap().net_labels().iter().map(|label| label.id).collect();
     for id in labels {
@@ -310,5 +315,17 @@ fn zones_are_filled_without_changing_the_project() {
     for view_of in [LayoutView::default(), outline] {
         let pours = render_layout(view(&session), &view_of, [400, 300]).unwrap().pours;
         assert!(matches!(&pours, Pours::Unavailable(message) if message.contains("net")), "{pours:?}");
+    }
+
+    // A picture can report an unavailable pour, but a STEP file must not silently omit it.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::render_workspace::step_export::{Options, export};
+        let assembly = |include_copper| {
+            export(session.project().unwrap(), view(&session), None, Options { include_components: false, include_copper, ..Options::default() })
+        };
+        let error = assembly(true).unwrap_err().to_string();
+        assert!(error.contains("zone fill failed") && error.contains("net"), "{error}");
+        assembly(false).unwrap();
     }
 }

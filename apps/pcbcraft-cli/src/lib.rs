@@ -1,6 +1,8 @@
 //! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout (including
-//! headless 3D board snapshots via `pcb.render_snapshot`); `pcbcraft-cli snapshot` writes a PNG
-//! of a named 3D view; `pcbcraft-cli check` and `export` run the checks and a saved output recipe.
+//! headless 3D board snapshots via `pcb.render_snapshot` and STEP assemblies via
+//! `pcb.export_step`); `pcbcraft-cli snapshot` writes a PNG of a named 3D view;
+//! `pcbcraft-cli export-step` writes the board assembly as STEP; `pcbcraft-cli check` and
+//! `export` run the checks and a saved output recipe.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -15,6 +17,7 @@ use pcbcraft_app::board_snapshot::{
 };
 use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_comparison, render_layout};
 use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
+use pcbcraft_app::step_export::{self, Options as StepOptions};
 use pcbcraft_engine::{
     Project, SessionScope,
     board::view::BoardTarget,
@@ -38,6 +41,7 @@ use serde_json::{Value, json};
 const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
 const RENDER_SHEET_COMMAND: &str = "schematic.render_sheet";
 const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
+const EXPORT_STEP_COMMAND: &str = "pcb.export_step";
 
 mod checks;
 mod inspection;
@@ -45,6 +49,8 @@ mod merge;
 mod new_output;
 mod recovery;
 mod rules;
+#[cfg(test)]
+mod step_tests;
 
 use new_output::NewOutput;
 
@@ -95,6 +101,17 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Copper pours are filled as in the 3D view; removed pours stay removed.
                         Use a new output path outside the input project folder, if any.
                         The default size is 800x600.
+       pcbcraft-cli export-step PROJECT OUTPUT.step [--no-components] [--copper] [--exclude-dnp] [--origin-nm X Y Z]
+                        Write the board and each placed part's bound 3D model as one STEP assembly
+                        whose parts are named by reference designator. --no-components writes the
+                        board alone, --copper adds the outer copper layers, and --exclude-dnp
+                        leaves out do-not-populate parts and placements waiting for removal.
+                        With --copper, unavailable pours or via teardrops stop the export.
+                        The board needs a Board Outline and a finished thickness in Board Setup. Parts
+                        with unavailable models or without redistribution permission are listed.
+                        A model size or hash mismatch stops export. Choose a new path outside the project.
+                        On Unix keep the output directory and its ancestors stable: concurrent moves
+                        can leave output inside a split project on success or failure.
        pcbcraft-cli check PROJECT [--erc] [--drc] [--fail-on error|warning|none] [--json FILE]
                         Run the electrical and design rules checks and print a summary. --erc or
                         --drc runs only that check. --json writes the full reports to a new file,
@@ -149,7 +166,8 @@ fn usage() -> String {
     )
 }
 
-/// Dispatch the CLI and report file or server errors on stderr.
+/// Dispatch the CLI and report file or server errors on stderr. `export-step` takes a project,
+/// a new output path and optional flags; invalid arguments or a refused export exit unsuccessfully.
 pub fn run(args: Vec<OsString>) -> ExitCode {
     let result = match args.as_slice() {
         [command, options @ ..] if command == "preroute-check" => {
@@ -171,6 +189,10 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
             Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
             None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
+        },
+        [command, project, output, options @ ..] if command == "export-step" => match step_options(options) {
+            Some(options) => write_step(Path::new(project), Path::new(output), options),
+            None => Err(format!("unrecognized export-step options\n{}", usage())),
         },
         [command, project, options @ ..] if command == "check" => {
             let Some(options) = checks::Options::parse(options) else {
@@ -230,7 +252,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 return usage_error();
             };
             let project = path.map(|path| load_project(path, scope)).transpose();
-            project.and_then(|project| serve(Box::new(CliHeadless::new(headless(scope, path, project)))))
+            project.and_then(|project| serve(Box::new(CliHeadless::from_opened(scope, path, project))))
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{}", usage());
@@ -388,16 +410,112 @@ fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
     Ok(reply)
 }
 
+/// Only a session without a split project can export without a directory guard.
+/// A failed binding is distinct from an archive or a new project.
+type StepFolder = Result<Option<pcbcraft_storage::SessionFolder>, String>;
+
 /// Headless MCP backend that augments `Headless` with read-only picture and
-/// mechanical inspection commands, keeping live
-/// `ui.screenshot` semantics untouched.
+/// mechanical inspection commands and the STEP assembly export (`pcb.export_step`),
+/// keeping live `ui.screenshot` semantics untouched.
 struct CliHeadless {
     inner: Headless,
+    /// Directory identity from the split reader, used to check STEP destinations.
+    protected: StepFolder,
 }
 
 impl CliHeadless {
     fn new(inner: Headless) -> Self {
-        Self { inner }
+        Self { inner, protected: Ok(None) }
+    }
+
+    /// Move the reader's output guard into the backend before handing the save baseline to `headless`.
+    fn from_opened(scope: SessionScope, path: Option<&Path>, mut project: Option<Opened>) -> Self {
+        let folder = project.as_mut().map_or(Ok(None), |opened| std::mem::replace(&mut opened.folder, Ok(None)));
+        Self::new(headless(scope, path, project)).with_protected_folder(folder)
+    }
+
+    /// Refuse `pcb.export_step` destinations inside `folder`, the opened project's own folder.
+    fn with_protected_folder(mut self, folder: StepFolder) -> Self {
+        self.protected = folder;
+        self
+    }
+
+    fn export_step_descriptor() -> Value {
+        json!({
+            "id": EXPORT_STEP_COMMAND,
+            "title": "Export STEP Assembly",
+            "summary": "Write the board solid and each placed footprint's bound 3D model as one AP242 STEP assembly at a new absolute path, as File › Export STEP… does. Component occurrences are named by reference designator (disambiguated when shared or reserved; returned in `components[].reference`); the board is `board`. The board needs a Board Outline and a declared finished thickness. Missing or unreadable models are listed in `unbound`; models without redistribution permission and parts left out by the options are listed in `excluded`. A selected model's size or hash mismatch stops export. Identical inputs including available models give identical bytes. Edit scope only. Creates a new file and checks it is outside the split project. On Unix keep the output directory and its ancestors stable: concurrent moves can leave output inside the project on success or failure. For split projects the reply names the resolved destination.",
+            "params": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path"],
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Absolute path of the new .step file"},
+                    "board": {"type": "string", "description": "Board UUID when the project has multiple boards; defaults to the sole board"},
+                    "include_components": {"type": "boolean", "default": true, "description": "Place each footprint's bound 3D model"},
+                    "include_copper": {"type": "boolean", "default": false, "description": "Add outer copper as solids on the board faces. Refuse unavailable pours or via teardrops; intentionally removed pours stay unfilled."},
+                    "origin_nm": {"type":"array", "items":{"type":"integer"}, "minItems":3, "maxItems":3, "default":[0,0,0], "description":"Board/1 point [X,Y,Z] in nm mapped to STEP zero (+Y up, +Z above board)"},
+                    "exclude_dnp": {"type": "boolean", "default": false, "description": "Leave out do-not-populate parts and placements waiting for removal"}
+                }
+            }
+        })
+    }
+
+    /// Write the open project's board assembly to a new file. Scope, then parameters, then the
+    /// destination are checked before anything is read or written.
+    fn execute_export_step(&self, request: &Value) -> Result<Value, Failure> {
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        if self.scope() != Some(SessionScope::Edit) {
+            return Err(pcbcraft_engine::CommandError::OutOfScope { command: EXPORT_STEP_COMMAND }.into());
+        }
+        let protected = self
+            .protected
+            .as_ref()
+            .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("Cannot verify the project folder for STEP export: {error}")))?;
+        let params =
+            picture_params(EXPORT_STEP_COMMAND, request, &["path", "board", "include_components", "include_copper", "exclude_dnp", "origin_nm"])?;
+        let path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty() && path.chars().count() <= 4096 && Path::new(path).is_absolute())
+            .map(PathBuf::from)
+            .ok_or_else(|| invalid("`path` must be an absolute path of at most 4096 characters".into()))?;
+        let flag = |key: &str, default: bool| match params.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(value) => value.as_bool().ok_or_else(|| invalid(format!("`{key}` must be true or false"))),
+        };
+        let defaults = StepOptions::default();
+        let options = StepOptions {
+            include_components: flag("include_components", defaults.include_components)?,
+            include_copper: flag("include_copper", defaults.include_copper)?,
+            exclude_dnp: flag("exclude_dnp", defaults.exclude_dnp)?,
+            origin_nm: match params.get("origin_nm") {
+                None => defaults.origin_nm,
+                Some(value) => {
+                    serde_json::from_value(value.clone()).map_err(|_| invalid("`origin_nm` must be three integer coordinates [X,Y,Z]".into()))?
+                }
+            },
+        };
+        if pcbcraft_storage::output_filename(&path).is_none() {
+            return Err(invalid(format!("{} must name an ordinary file", path.display())));
+        }
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(invalid(format!("{} already exists; existing files are never replaced. Choose an unused destination.", path.display())));
+        }
+        let folder = protected.as_ref().map(pcbcraft_storage::SessionFolder::for_export).transpose().map_err(|e| invalid(e.to_string()))?;
+        let destination = NewOutput::bind(&path, folder.as_ref(), "STEP output").map_err(invalid)?;
+        let written_path =
+            destination.destination().into_os_string().into_string().map_err(|_| invalid("resolved output path is not UTF-8".into()))?;
+        let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
+        let target = picture_board(&project, &params)?;
+        let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
+        let catalog = self.inner.model_catalog();
+        let export = step_export::export(&project, board, Some(&*catalog), options)
+            .map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
+        destination.write(&export.step).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let mut reply = export.summary();
+        reply["path"] = json!(written_path);
+        Ok(reply)
     }
 
     fn render_snapshot_descriptor() -> Value {
@@ -601,6 +719,7 @@ impl CliHeadless {
             RENDER_SNAPSHOT_COMMAND => Some(self.execute_render_snapshot(request)),
             RENDER_SHEET_COMMAND => Some(self.execute_render_sheet(request)),
             RENDER_LAYOUT_COMMAND => Some(self.execute_render_layout(request)),
+            EXPORT_STEP_COMMAND => Some(self.execute_export_step(request)),
             _ => None,
         }
     }
@@ -608,7 +727,12 @@ impl CliHeadless {
     /// Add the picture commands to a command list. Anything but a list is returned as it is.
     fn append_descriptors(mut commands: Value) -> Value {
         if let Some(list) = commands.as_array_mut() {
-            list.extend([Self::render_snapshot_descriptor(), Self::render_sheet_descriptor(), Self::render_layout_descriptor()]);
+            list.extend([
+                Self::render_snapshot_descriptor(),
+                Self::render_sheet_descriptor(),
+                Self::render_layout_descriptor(),
+                Self::export_step_descriptor(),
+            ]);
             list.extend(inspection::descriptors());
         }
         commands
@@ -634,9 +758,14 @@ impl Backend for CliHeadless {
         self.inner.scope()
     }
 
+    /// The picture and inspection commands run in every scope; `pcb.export_step` writes a file,
+    /// so it requires edit scope and a successful folder check for a split project.
     fn admits_command(&self, id: &str) -> bool {
-        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | inspection::MEASURE | inspection::SECTION)
-            || self.inner.admits_command(id)
+        match id {
+            EXPORT_STEP_COMMAND => self.scope() == Some(SessionScope::Edit) && self.protected.is_ok(),
+            RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | inspection::MEASURE | inspection::SECTION => true,
+            _ => self.inner.admits_command(id),
+        }
     }
 
     fn describe(&self) -> String {
@@ -821,6 +950,7 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
 /// A project opened for a headless session: the snapshot it serves and, in edit scope, that
 /// same snapshot with the storage baseline that `file.save` writes back against.
 struct Opened {
+    folder: StepFolder,
     project: Arc<Project>,
     saved: Option<(Arc<Project>, Baseline)>,
 }
@@ -834,7 +964,7 @@ struct Opened {
 /// warrant a warning, but a failed stderr write must not prevent MCP startup.
 fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     let opened = match scope {
-        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None }),
+        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None, folder: Ok(None) }),
         SessionScope::Edit => open_for_edit(path),
     }
     .map_err(|error| format!("could not open {}: {error}", path.display()))?;
@@ -858,9 +988,21 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 /// then it is written with the upgrade. The baseline's disk check still uses the bytes read.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let (read, baseline) = pcbcraft_storage::in_place::open(&path)?;
+    finish_edit_open(&path, pcbcraft_storage::in_place::open_for_export(&path))
+}
+
+/// If export-specific checks fail, take both the snapshot and its save baseline from the
+/// ordinary reader. Do not try to acquire export authority from the pathname afterwards.
+fn finish_edit_open(path: &Path, bound: Result<(Arc<Project>, Baseline, Option<pcbcraft_storage::SessionFolder>), String>) -> Result<Opened, String> {
+    let (read, baseline, folder) = match bound {
+        Ok((read, baseline, folder)) => (read, baseline, Ok(folder)),
+        Err(error) => {
+            let (read, baseline) = pcbcraft_storage::in_place::open(path)?;
+            (read, baseline, Err(error))
+        }
+    };
     let project = prepare_opened(read)?;
-    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)) })
+    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)), folder })
 }
 
 /// One `compare` input as read: a netlist file, or the position of a saved project.
@@ -974,7 +1116,7 @@ fn print_comparison(report: Result<Value, String>, success: &str) -> ExitCode {
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
-        Some(Opened { project, saved }) => (Some(project), saved),
+        Some(Opened { project, saved, .. }) => (Some(project), saved),
         None => (None, None),
     };
     let source = source.and_then(|source| std::path::absolute(source).ok());
@@ -1241,6 +1383,54 @@ fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &P
         Pours::None | Pours::Filled | Pours::Hidden => {}
         Pours::Removed => println!("Copper pours are removed on this board; use Pour copper to show them."),
         Pours::Unavailable(message) => println!("Copper pours are not shown: {message}"),
+    }
+    Ok(())
+}
+
+/// The `export-step` flags, each at most once; `None` for anything else.
+fn step_options(options: &[OsString]) -> Option<StepOptions> {
+    let mut chosen = StepOptions::default();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut args = options.iter();
+    while let Some(flag) = args.next() {
+        let flag = flag.to_str()?;
+        if !seen.insert(flag) {
+            return None;
+        }
+        match flag {
+            "--no-components" => chosen.include_components = false,
+            "--copper" => chosen.include_copper = true,
+            "--exclude-dnp" => chosen.exclude_dnp = true,
+            "--origin-nm" => {
+                for coordinate in &mut chosen.origin_nm {
+                    *coordinate = args.next()?.to_str()?.parse().ok()?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(chosen)
+}
+
+/// Export the project's board assembly from a no-lock preview to a new STEP file outside the
+/// input's split project folder, as [`NewOutput`] does, and say what it holds. Models come from
+/// the project and the bundled libraries, as in a headless session.
+fn write_step(project: &Path, output: &Path, options: StepOptions) -> Result<(), String> {
+    let refused = |error: String| format!("could not open {}: {error}", project.display());
+    let resolved = if project.is_dir() { std::fs::canonicalize(project).map_err(|error| refused(error.to_string()))? } else { project.to_owned() };
+    let (opened, folder_root) = pcbcraft_storage::preview_with_folder_root(&resolved).map_err(refused)?;
+    let destination = NewOutput::bind(output, folder_root.as_ref(), "STEP output")?;
+    let target = opened.board_target().ok_or("the project has no addressed board")?;
+    let board = opened.board_view(target).ok_or("the project has no addressed board")?;
+    let catalog = pcbcraft_engine::Session::default().model_catalog();
+    let export = step_export::export(&opened, board, Some(&*catalog), options).map_err(|error| error.to_string())?;
+    destination.write(&export.step)?;
+    println!("STEP assembly written to {}: the board and {} component(s)", output.display(), export.components.len());
+    if !export.copper_layers.is_empty() {
+        println!("Copper layers: {}", export.copper_layers.join(", "));
+    }
+    for line in export.omissions() {
+        println!("{line}");
     }
     Ok(())
 }

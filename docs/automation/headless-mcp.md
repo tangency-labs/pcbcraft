@@ -1100,6 +1100,34 @@ Personal settings, such as a custom paper colour or layer colours, are not used.
 For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
 live editor window [`ui.screenshot`](ui-automation.md).
 
+### Board assembly STEP
+
+An edit-scope headless session writes the board and its placed parts as one
+STEP assembly with `pcb.export_step`, as **File → Export STEP…** does:
+
+```json
+{"command":"pcb.export_step","params":{"path":"/absolute/path/board.step","include_copper":true}}
+```
+
+`path` must be absolute and unused, and outside the opened project folder.
+For split projects the result names the resolved output directory. On Unix,
+keep that directory and its ancestors stable: a concurrent move can put the
+file inside the project even if the command fails, or escape the final check.
+On Windows, reopen the session after moving the project; export refuses a
+missing or replaced project directory.
+`include_components` (default `true`), `include_copper` (default `false`) and
+`exclude_dnp` (default `false`) choose what the file holds, and `board` names a
+board when the project has several. `origin_nm` (default `[0, 0, 0]`) gives the
+board/1 point `[x, y, z]` in nanometres that maps to STEP zero. Parts are named
+by reference designator (disambiguated as occurrence names on collisions or
+reserved names). The result lists `components` (each with its generated
+occurrence name in `reference` and placement ID in `footprint`), `excluded` and
+`unbound` parts, `copper_layers`, `origin_nm`, `thickness_nm`, `bytes` and
+`path`. A board without an outline or a declared
+finished thickness is refused with `unavailable` and the reason; a read-only
+session refuses the command with `out_of_scope`. See
+[Board assembly STEP export](../pcb/step-export.md).
+
 ## Ordered batches
 
 `engine.execute_batch` runs an ordered list of allowlisted commands on the open

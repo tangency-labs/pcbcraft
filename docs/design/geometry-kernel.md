@@ -131,8 +131,12 @@ and component models as one AP242 STEP assembly, which SolidCraft's Insert STEP
 opens as a component per part. The caller supplies the models and binds each to
 a placed footprint with an alignment in the model frame. The board is one
 product at the identity, each used model one product written once, and each bound
-footprint one occurrence named `component:<footprint>` at the component pose
-in the board/1 frame:
+footprint one occurrence named by its reference designator at the component pose
+in the board/1 frame. A reference shared by another bound footprint is
+followed by the footprint ID (`R? (footprint-12)`); an empty reference is
+replaced by the footprint ID. `BoardAssembly::build_parts` takes models of several
+bodies each, and fixed parts (such as copper) placed once at the identity after
+the board:
 
 ```text
 P = T(x, −y, 0) · Rz(r) · S · A
@@ -140,14 +144,17 @@ S = I                         on the top side
 S = T(0, 0, −t) · Ry(180°)    on the bottom side
 ```
 
-A bottom part is turned over about Y, not mirrored. The assembly needs a
-declared finished thickness; no nominal value stands in for it. A footprint
+A bottom part is turned over about Y, not mirrored. A board without a Board
+Outline drawing is refused first (`AssemblyError::NoOutline`). The assembly
+needs a declared finished thickness; no nominal value stands in for it. A footprint
 without a binding is listed and gets no body. Unused models are ignored. The
 same input gives the same bytes. If a move leaves the substrate geometry
 unchanged, only the moved model occurrences change geometrically. Moving a
 footprint with drills can also move its openings in the substrate. Nothing is
 stored: the bound-model record, the Craft bridge exchange file and refreshing a
-linked board in place in SolidCraft are later work.
+linked board in place in SolidCraft are later work. The editor, CLI and MCP
+[board STEP export](../pcb/step-export.md) supply the bound models of a project
+to this builder.
 
 ### Later integrations
 

@@ -350,10 +350,10 @@ pub(super) fn subtract_drills(copper: &mut Regions, drills: &BTreeSet<([i64; 2],
     Ok(())
 }
 
-type SlotCutter = ([f64; 4], Regions);
+pub(super) type SlotCutter = ([f64; 4], Regions);
 
 /// Build each through-slot profile once, using the same placed openings as the substrate.
-fn slot_cutters(footprints: &[FootprintView<'_>]) -> Result<Vec<SlotCutter>> {
+pub(super) fn slot_cutters(footprints: &[FootprintView<'_>]) -> Result<Vec<SlotCutter>> {
     let slots = footprints
         .iter()
         .flat_map(|footprint| footprint.pads.iter().filter_map(|pad| pad.plated_slot).chain(footprint.mechanical_slots.iter().copied()));
@@ -372,7 +372,7 @@ fn overlap_bounds(a: [f64; 4], b: [f64; 4]) -> bool {
 }
 
 /// Clip only where a board-wide slot can intersect the copper envelope.
-fn subtract_slots(copper: &mut Regions, slots: &[SlotCutter]) -> Result<()> {
+pub(super) fn subtract_slots(copper: &mut Regions, slots: &[SlotCutter]) -> Result<()> {
     let Some(bounds) = copper.bounds_nm() else { return Ok(()) };
     for (_, profile) in slots.iter().filter(|(slot, _)| overlap_bounds(bounds, *slot)) {
         *copper = copper.boolean(profile, Operation::Difference)?;

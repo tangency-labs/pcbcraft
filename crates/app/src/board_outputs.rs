@@ -79,6 +79,8 @@ pub(super) enum Kind {
     Statistics,
     /// The schematic PDF from the File menu.
     Schematic,
+    /// The board assembly STEP file from the File menu.
+    Step,
 }
 
 impl Kind {
@@ -96,6 +98,7 @@ impl Kind {
             Self::FabricationDrawing => "fabrication drawing",
             Self::Statistics => "board statistics",
             Self::Schematic => "schematic PDF",
+            Self::Step => "STEP assembly",
         }
     }
 
@@ -113,6 +116,7 @@ impl Kind {
             Self::FabricationDrawing => "fabrication drawing export",
             Self::Statistics => "board statistics export",
             Self::Schematic => "schematic PDF export",
+            Self::Step => "STEP export",
         }
     }
 }
@@ -558,6 +562,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),
         Kind::Statistics => ("Save board statistics", "Report file"),
         Kind::Schematic => ("Save schematic PDF", "PDF document"),
+        Kind::Step => ("Save STEP assembly", "STEP file"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {
