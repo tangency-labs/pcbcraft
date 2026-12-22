@@ -1,9 +1,12 @@
 //! Project-owned part groups: named sets of part instances addressed by UUID, with explicit
 //! membership stored by part-instance identity in the project's instance home.
 
+mod bulk;
 mod candidates;
 mod commands;
 mod rebind;
+pub use bulk::{PartGroupBulkJob, PreparedPartGroupBulk};
+pub(crate) use bulk::{parse as parse_assignments, schema as assignments_schema};
 pub use rebind::{GroupRebindJob, PreparedGroupRebind, is_rebind};
 #[cfg(test)]
 mod tests;
@@ -24,6 +27,8 @@ pub const REMOVE: &str = "part_groups.remove";
 pub const INSPECT: &str = "part_groups.inspect";
 /// Replace the complete group set of one part instance.
 pub const SET_GROUPS: &str = "part_instances.set_groups";
+/// Replace complete group sets on multiple part instances in one transaction.
+pub const SET_GROUPS_BULK: &str = "part_instances.set_groups_bulk";
 /// Inspect the group memberships of one part instance, or of every grouped part instance.
 pub const INSPECT_GROUPS: &str = "part_instances.inspect_groups";
 /// List part instances whose named part field matches a value pattern, without editing anything.
@@ -148,8 +153,8 @@ fn check_memberships(
 /// (sorted, unique, never empty) is its own shared allocation, so an edit to one part instance
 /// copies this index (one key and one pointer per grouped part instance) and builds only that
 /// instance's set; every other set stays shared with the previous snapshot. Each Undo step
-/// therefore keeps one copy of this index (at most 4,096 entries of 24 bytes) plus the edited
-/// set, not a copy of every membership.
+/// therefore keeps one copy of the index (at most 4,096 entries) plus every set changed by
+/// that transaction. A dense bulk step can replace all 4,096 sets of up to 256 UUIDs each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Memberships {
     by_part_instance: Vec<(PartInstanceKey, Arc<[Uuid]>)>,
@@ -258,16 +263,30 @@ impl Memberships {
         self.by_part_instance.binary_search_by_key(&part_instance, |(key, _)| *key)
     }
 
-    /// Replace one part instance's set with sorted, unique groups; an empty set removes it.
-    fn replace(&mut self, part_instance: PartInstanceKey, groups: &BTreeSet<Uuid>) {
-        match (self.position(part_instance), groups.is_empty()) {
-            (Ok(index), true) => {
-                self.by_part_instance.remove(index);
-            }
-            (Ok(index), false) => self.by_part_instance[index].1 = groups.iter().copied().collect(),
-            (Err(_), true) => {}
-            (Err(index), false) => self.by_part_instance.insert(index, (part_instance, groups.iter().copied().collect())),
+    /// Replace all addressed sets without shifting the flat index for each insertion/removal.
+    /// Untouched sets remain shared; an empty replacement removes its entry.
+    fn replace_all(
+        &mut self,
+        replacements: std::collections::BTreeMap<PartInstanceKey, BTreeSet<Uuid>>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> bool {
+        if cancelled() {
+            return false;
         }
+        self.by_part_instance.retain(|(key, _)| !replacements.contains_key(key));
+        for (key, groups) in replacements {
+            if cancelled() {
+                return false;
+            }
+            if !groups.is_empty() {
+                self.by_part_instance.push((key, groups.into_iter().collect()));
+            }
+        }
+        if cancelled() {
+            return false;
+        }
+        self.by_part_instance.sort_unstable_by_key(|(key, _)| *key);
+        true
     }
 }
 
