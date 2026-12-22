@@ -970,6 +970,9 @@ impl BoardFragment {
                 policy.quarter_turns = 0;
                 let before = projection.symbols().len();
                 let (candidate, _) = circuit.fragment.placed(&projection, placement.at, cursor, &policy)?;
+                // Pins landing on pins already on the sheet connect, and joining two nets is
+                // refused with the merges listed, exactly as `schematic.paste` does by default.
+                let candidate = candidate.landed(&projection, crate::wire::Landing::default())?;
                 for (source, copy) in circuit.fragment.project.symbols().iter().zip(&candidate.symbols()[before..]) {
                     components.insert(source.component, copy.component);
                 }

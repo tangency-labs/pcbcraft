@@ -739,3 +739,31 @@ fn board_clipboard_keeps_the_source_sheet_expression_context() {
     assert_eq!(captured.resolved_net_name_on_page("${SHEETNAME}-${TITLE}-${#}-${##}", Some((1, 2))), expected);
     s.apply(PASTE, &paste_params(&s, text)).unwrap();
 }
+
+/// A duplicated circuit whose schematic copy lands its pins on the originals' pins would join
+/// their nets; board paste refuses it with the merges listed, as `schematic.paste` does, and
+/// the same paste at a clear anchor succeeds (#1952).
+#[test]
+fn schematic_copy_landing_on_existing_pins_refuses_net_joins() {
+    let mut s = fixture();
+    let result = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
+    let text = result["clipboard"].as_str().unwrap();
+    let fragment = BoardFragment::from_text(text).unwrap();
+    let sheet = s.project().unwrap().sheet_target().id();
+    let on_originals: BTreeMap<_, _> =
+        fragment.circuits().iter().map(|c| (c.source_sheet, SchematicDestination { sheet, at: c.fragment.anchor() })).collect();
+    let mut params = paste_params(&s, text);
+    params["schematic_targets"] = json!(on_originals);
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let error = s.apply(PASTE, &params).unwrap_err();
+    assert!(matches!(error, CommandError::JoinsNets { .. }), "{error}");
+    assert_eq!(error.details()["reason"], "joins_nets");
+    assert!(!error.details()["merges"].as_array().unwrap().is_empty());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+
+    let clear = paste_params(&s, text);
+    s.apply(PASTE, &clear).unwrap();
+    assert_eq!(s.project().unwrap().board.footprints().len(), 4);
+}
