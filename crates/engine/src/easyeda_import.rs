@@ -216,6 +216,7 @@ fn read_error(error: pcbcraft_easyeda::Error) -> CommandError {
 pub struct Progress {
     total: Arc<std::sync::atomic::AtomicU64>,
     done: Arc<std::sync::atomic::AtomicU64>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Progress {
@@ -231,9 +232,18 @@ impl Progress {
         self.total.store(steps as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Count one finished step.
-    pub(crate) fn advance(&self) {
+    /// Ask the import to stop. It ends with an error at its next step.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Count one finished step, or fail if [`Progress::cancel`] was called.
+    pub(crate) fn advance(&self) -> Result<(), CommandError> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CommandError::Unavailable("The EasyEDA import was canceled.".into()));
+        }
         self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -518,7 +528,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     // Keyed by (source footprint UUID, built for a bottom placement with swapped side rules) so a
     // generated variant can never alias another source footprint's own key.
     let mut definitions = BTreeMap::<DefinitionKey, FootprintDefinition>::new();
-    let mut definition_pad_ids = BTreeMap::<DefinitionKey, BTreeMap<String, String>>::new();
+    let mut definition_pad_ids = BTreeMap::<DefinitionKey, BTreeMap<PadKey, String>>::new();
     let mut definition_layer4: BTreeMap<DefinitionKey, FootprintLayer4> = BTreeMap::new();
     // Build each referenced footprint definition once.
     let mut referenced_footprints = BTreeSet::new();
@@ -607,7 +617,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     // Place components in document order.
     progress.set_total(board_doc.components.len());
     for component in &board_doc.components {
-        progress.advance();
+        progress.advance()?;
         if excluded_components.contains(&component.id) {
             continue;
         }
@@ -732,7 +742,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
                 if net_name.is_empty() {
                     continue;
                 }
-                let native_number = pad_ids.get(pad_id).or_else(|| pad_ids.get(&format!("\u{1}num:{pad_number}"))).cloned();
+                let native_number = pad_ids.get(&PadKey::Id(pad_id.clone())).or_else(|| pad_ids.get(&PadKey::Number(pad_number.clone()))).cloned();
                 let Some(native_number) = native_number else {
                     // The pad was left out of the footprint, which its own report line names.
                     let _ = (pad_number, pad_id);
@@ -2097,10 +2107,18 @@ fn pad_geometry(def: &PadDef, center: Point, report: &mut Report) -> Result<(i64
     }
 }
 
+/// What a `PAD_NET` row can name a footprint pad by. Source ids and pad numbers are separate
+/// kinds, so no source id can stand in for another pad's number.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PadKey {
+    Id(String),
+    Number(String),
+}
+
 /// A footprint definition and its local pad-id mapping plus opposite-side silkscreen source.
 struct BuiltFootprint {
     definition: FootprintDefinition,
-    pad_ids: BTreeMap<String, String>,
+    pad_ids: BTreeMap<PadKey, String>,
     layer4: FootprintLayer4,
 }
 
@@ -2193,12 +2211,10 @@ fn build_footprint_definition(
                 }
                 if let Some(mut rect) = converted.pad {
                     rect.number = number.clone();
-                    // Source ids and number aliases share one map; the alias prefix starts with a
-                    // control character so a printable source id cannot overwrite an alias.
-                    pad_ids.insert(pad.id.clone(), number.clone());
+                    pad_ids.insert(PadKey::Id(pad.id.clone()), number.clone());
                     // The number fallback is only safe when the source number names exactly one land.
                     if !duplicate {
-                        pad_ids.entry(format!("\u{1}num:{}", pad.number)).or_insert(number);
+                        pad_ids.entry(PadKey::Number(pad.number.clone())).or_insert(number);
                     }
                     definition.pads.push(rect);
                 }
@@ -3309,6 +3325,14 @@ mod tests {
         let notes: BTreeMap<&str, usize> = imported.report.notes().collect();
         assert_eq!(notes.get("unsupported EasyEDA board record type \"FUTURE_THING\" left out"), Some(&1));
         assert_eq!(imported.project.boards().next().unwrap().tracks().len(), 1);
+    }
+
+    /// A canceled import ends with an error instead of building a project.
+    #[test]
+    fn a_canceled_import_stops() {
+        let progress = Progress::default();
+        progress.cancel();
+        assert!(matches!(progress.advance(), Err(CommandError::Unavailable(_))));
     }
 
     #[test]

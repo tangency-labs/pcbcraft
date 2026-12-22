@@ -59,6 +59,12 @@ impl ProjectFiles {
             self.import_progress = None;
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        // The EasyEDA converter checks for this between steps, so the abandoned worker ends early.
+        if operation == "import_easyeda"
+            && let Some(progress) = self.easyeda_progress.take()
+        {
+            progress.cancel();
+        }
         self.stalled.push(receiver);
         let notice = if operation == "import_kicad" {
             "KiCad import canceled. The current project is unchanged."

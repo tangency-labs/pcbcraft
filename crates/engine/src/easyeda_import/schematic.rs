@@ -1237,7 +1237,7 @@ fn place_components(
             }
         }
         builder.apply(PLACE_SYMBOL, params, &format!("placing component {}", component.id))?;
-        builder.progress.advance();
+        builder.progress.advance()?;
         let project = builder.project()?;
         let native = newest(project.symbols(), |s| s.ordinal, builder.high)
             .ok_or_else(|| step("placing a symbol")(CommandError::NotFound("symbol".into())))?;
@@ -1382,12 +1382,16 @@ fn wire_page(
         }
     }
     for (at, here) in &pins_at {
+        // A pin already on a wire end is joined there; only the others need the line scan.
+        if ends.contains(at) {
+            continue;
+        }
         let through = |lines: &BTreeMap<i64, Vec<(i64, i64, usize)>>, line: i64, along: i64| -> Vec<usize> {
             lines.get(&line).into_iter().flatten().filter(|(low, high, _)| along > *low && along < *high).map(|(_, _, index)| *index).collect()
         };
         let mut crossed = through(&on_row, at.y_nm, at.x_nm);
         crossed.extend(through(&on_column, at.x_nm, at.y_nm));
-        if !ends.contains(at) && !crossed.is_empty() {
+        if !crossed.is_empty() {
             let what = if here.iter().any(|(_, _, power)| *power) { "a power or net port" } else { "a pin" };
             refusals.skip(format!(
                 "page {:?}: {what} at ({:.2}, {:.2}) mm sits on the middle of a wire, which would join it to that wire; the wire through it is left out",
@@ -1430,7 +1434,7 @@ fn wire_page(
             .collect();
         let bends: Vec<Value> = route.bends.iter().map(|b| json!({"x_nm": b.x_nm, "y_nm": b.y_nm})).collect();
         builder.apply(DRAW_WIRE, json!({"from": anchors[0], "to": anchors[1], "bends": bends, "auto_heal": false}), "drawing a wire")?;
-        builder.progress.advance();
+        builder.progress.advance()?;
         let project = builder.project()?;
         let wire = newest(project.wires(), crate::schematic::Wire::ordinal, builder.high)
             .ok_or_else(|| step("drawing a wire")(CommandError::NotFound("wire".into())))?;
