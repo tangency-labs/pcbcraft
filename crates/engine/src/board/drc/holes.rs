@@ -237,7 +237,7 @@ impl HoleCheck {
             return None;
         }
         let gap = hole.contour.gap(&near.contour);
-        if !violates(gap, limit) {
+        if !reportable(gap, limit) {
             return None;
         }
         let message = if hole.duplicates(near) {
@@ -304,7 +304,7 @@ impl HoleCheck {
             return;
         }
         let gap = hole.contour.clearance_gap(&item.contour, hole.contour.gap(&item.contour), limit as f64);
-        if violates(gap, limit) && nearest.get(item.name.as_str()).is_none_or(|(best, _)| gap < *best) {
+        if reportable(gap, limit) && nearest.get(item.name.as_str()).is_none_or(|(best, _)| gap < *best) {
             nearest.insert(item.name.clone(), (gap, candidate));
         }
     }
@@ -353,8 +353,16 @@ struct Cursor {
 const CANDIDATES_PER_UNIT: usize = 64;
 
 /// A strict minimum: equality passes, while contact or overlap fails even at a zero limit.
+/// Fan-out and escape planning place drills with this, so nothing they accept is reported.
 pub(in crate::board) fn violates(gap: f64, limit: i64) -> bool {
     gap <= 0. || gap < limit as f64
+}
+
+/// The design check's minimum: equality and a gap within
+/// [`ROUNDING_SLACK_NM`](crate::board::clearance::ROUNDING_SLACK_NM) of the limit pass, while
+/// contact or overlap fails even at a zero limit. Every gap this reports also [`violates`].
+fn reportable(gap: f64, limit: i64) -> bool {
+    gap <= 0. || crate::board::clearance::short_of_rule(gap, limit as f64)
 }
 
 /// Copper on the hole owner's physical island, or on its one resolved net, is the same net.

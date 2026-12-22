@@ -1551,6 +1551,15 @@ fn has_unresolved_via(project: &Project, nodes: &[usize], vias: &[Via], via_star
 }
 
 impl Decision {
+    /// Whether a design check reports this decision as a clearance finding. Contact that the
+    /// decision already rejects (an unapproved tie bridge, a non-plated hole, a short at a zero
+    /// rule) is always reported. A gap short of the rule is reported only when it misses by
+    /// more than [`ROUNDING_SLACK_NM`]; interactive tools keep the strict `clearance_violation`,
+    /// so nothing they accept is ever reported.
+    pub(crate) fn reportable(&self) -> bool {
+        self.clearance_violation && (self.touches || short_of_rule(self.gap_nm, self.clearance_nm as f64))
+    }
+
     /// A mechanical opening remains blocked on contact even at zero configured copper clearance.
     /// Contact with an opening cannot be reported as electrical conflict.
     fn mechanical_clearance(mut self) -> Self {
@@ -1577,6 +1586,23 @@ impl ClearanceQuery {
         self.geometry.tie_clearance.apply_probe(&mut result, item, probe.bridge_net, probe.incoming_pad, unchanged);
         if item.mechanical { result.mechanical_clearance() } else { result }
     }
+}
+
+/// How far a measured gap may fall short of a spacing rule and still meet it, in nanometres.
+/// Board coordinates are whole nanometres, so a rotated pad's corners, an arc's centre or a
+/// track's end each round by up to about 0.7 nm; two such contours set exactly at the rule can
+/// measure up to about 1.4 nm closer. A rounded-rectangle pad's core is derived from its rounded
+/// corners and rounded again, so two of them can measure up to about 2.83 nm closer; the slack is
+/// 3 nm. Design checks treat a gap within this slack of the rule as meeting it.
+pub(crate) const ROUNDING_SLACK_NM: f64 = 3.0;
+
+/// Whether `gap_nm` breaks a minimum spacing of `required_nm` for a design-check finding.
+/// Equality passes, and so does a gap within [`ROUNDING_SLACK_NM`] of the rule. Contact or
+/// overlap (`gap_nm <= 0`) always breaks a positive rule. Callers decide contact and crossing
+/// at a zero rule on their own (copper contact, outline crossing, touching holes), so the slack
+/// never hides copper that touches or crosses.
+pub(crate) fn short_of_rule(gap_nm: f64, required_nm: f64) -> bool {
+    gap_nm < required_nm - ROUNDING_SLACK_NM || (required_nm > 0. && gap_nm <= 0.)
 }
 
 /// Unknown membership never proves same-net clearance exemption. Conflicted islands retain all

@@ -741,7 +741,7 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
 
 /// Use the full check's item order for text and a canonical item key for the report.
 fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Option<Violation> {
-    if !decision.clearance_violation {
+    if !decision.reportable() {
         return None;
     }
     let (a, b) = (&items[decision.first?], &items[decision.second]);
@@ -1754,11 +1754,7 @@ impl BoardView<'_> {
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
             let required = rules.edge_clearance_nm as f64;
-            let below = if item.contour.arc_geometry().is_some() {
-                distance < required - super::arc::geometry::CONTACT_TOLERANCE_NM
-            } else {
-                distance < required
-            };
+            let below = super::clearance::short_of_rule(distance, required);
             if crosses || below {
                 found.push(Violation {
                     origin: Origin::Standard,

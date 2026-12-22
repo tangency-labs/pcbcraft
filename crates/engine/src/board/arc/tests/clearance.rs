@@ -38,7 +38,9 @@ fn arc_clearance_and_checker_agree_at_tangency_and_equality() {
     s.apply(SET_ARCS, &params(&s, &[arc.clone(), other_layer.clone()])).unwrap();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
-    for (required, violated) in [(199_999, false), (200_000, false), (200_001, true)] {
+    // The strict decision breaks at 1 nm short; the design check allows the rounding slack
+    // (`ROUNDING_SLACK_NM`, 3 nm) and reports 4 nm short.
+    for (required, violated, reported) in [(199_999, false, false), (200_000, false, false), (200_001, true, false), (200_004, true, true)] {
         let q = s.clearance_query(target, required).unwrap();
         let index = |id: &str| q.objects().iter().position(|item| item.name == id).unwrap();
         let (arc_id, line_id, other_id) = (index(&arc.id.to_string()), index(&line), index(&other_layer.id.to_string()));
@@ -61,7 +63,7 @@ fn arc_clearance_and_checker_agree_at_tangency_and_equality() {
                     && finding["items"].as_array().unwrap().iter().any(|item| item == &arc_name)
                     && finding["items"].as_array().unwrap().iter().any(|item| item == &line)
             }),
-            violated
+            reported
         );
         let mut job = s.design_check_job(&request).unwrap();
         let mut complete = false;

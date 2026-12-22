@@ -1082,7 +1082,8 @@ fn command_segment_width_arity_matches_schema_cases() {
 /// Planner certification and a fresh revision on an ordinary raw edit are distinct.
 #[test]
 fn command_raw_mixed_width_add_is_not_a_clearance_certificate() {
-    let fixture = neck_down_board(200_000, 25_001);
+    // 4 nm beyond the 25 µm gap: past the design check's rounding slack.
+    let fixture = neck_down_board(200_000, 25_004);
     let mut s = Session::default();
     s.open_snapshot(fixture.snapshot().unwrap());
     let rev = s.revision();

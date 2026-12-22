@@ -17,6 +17,25 @@ fn p(x_nm: i64, y_nm: i64) -> Point {
 /// Seed a validated original definition, then assign and place it through normal commands.
 /// The first pad is the contour under test; the second is a small circular probe or a remote pad.
 pub(crate) fn fixture(shape: PadShape, width_nm: i64, height_nm: i64, probe: Point, probe_width: i64) -> Session {
+    seeded(|definition| {
+        let pad = &mut definition.pads[0];
+        pad.center = p(0, 0);
+        pad.width_nm = width_nm;
+        pad.height_nm = height_nm;
+        pad.shape = shape.clone();
+        pad.corner_radius_nm = if shape == PadShape::RoundedRectangle { 150_000 } else { 0 };
+        let pad = &mut definition.pads[1];
+        pad.center = probe;
+        pad.width_nm = probe_width;
+        pad.height_nm = probe_width;
+        pad.shape = PadShape::Circle;
+        pad.corner_radius_nm = 0;
+    })
+}
+
+/// Seed an original two-pad definition shaped by `pads`, then assign and place it at the origin
+/// through normal commands.
+fn seeded(pads: impl FnOnce(&mut super::super::definition::FootprintDefinition)) -> Session {
     let mut definition = (*super::super::definition::basic_components("resistor-0402").unwrap()).clone();
     definition.library = "drc-contours".into();
     definition.id = "two-pads".into();
@@ -28,18 +47,7 @@ pub(crate) fn fixture(shape: PadShape, width_nm: i64, height_nm: i64, probe: Poi
     definition.graphics.clear();
     definition.artwork.clear();
     definition.silkscreen.clear();
-    let pad = &mut definition.pads[0];
-    pad.center = p(0, 0);
-    pad.width_nm = width_nm;
-    pad.height_nm = height_nm;
-    pad.shape = shape.clone();
-    pad.corner_radius_nm = if shape == PadShape::RoundedRectangle { 150_000 } else { 0 };
-    let pad = &mut definition.pads[1];
-    pad.center = probe;
-    pad.width_nm = probe_width;
-    pad.height_nm = probe_width;
-    pad.shape = PadShape::Circle;
-    pad.corner_radius_nm = 0;
+    pads(&mut definition);
     definition.validate().unwrap();
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -188,8 +196,9 @@ fn rounded_corners_do_not_create_false_pad_track_or_via_clearance_findings() {
     }
 }
 
-/// Equality passes while a one-nanometer deficit fails for every shape and copper pairing.
-/// Odd circle/oval diameters and odd probe widths retain their half-nanometer radii.
+/// Equality and a deficit within the 3 nm rounding slack pass, while a 4 nm deficit fails, for
+/// every shape and copper pairing. Odd circle/oval diameters and odd probe widths retain their
+/// half-nanometer radii.
 #[test]
 fn pad_clearance_boundaries_preserve_fractional_radii_and_rectangles() {
     for shape in [PadShape::Circle, PadShape::Oval, PadShape::RoundedRectangle, PadShape::Rectangle] {
@@ -198,7 +207,7 @@ fn pad_clearance_boundaries_preserve_fractional_radii_and_rectangles() {
         let width = if shape == PadShape::Circle { height } else { 1_000_000 + i64::from(odd) };
         for kind in ["pad", "track", "via"] {
             let diameter = if kind == "via" { 60_000 } else { 10_000 } + i64::from(odd);
-            for (delta, rotation) in [-1, 0, 1].into_iter().flat_map(|delta| [0, 90].map(|rotation| (delta, rotation))) {
+            for (delta, rotation) in [-4, -1, 0, 1].into_iter().flat_map(|delta| [0, 90].map(|rotation| (delta, rotation))) {
                 let at = p(0, (height + diameter) / 2 + 20_000 + delta);
                 let probe = if kind == "pad" { at } else { p(10_000_000, 0) };
                 let mut session = fixture(shape.clone(), width, height, probe, diameter);
@@ -207,9 +216,53 @@ fn pad_clearance_boundaries_preserve_fractional_radii_and_rectangles() {
                 let (x, y) = crate::board::rotate(at.x_nm, at.y_nm, rotation);
                 let (ex, ey) = crate::board::rotate(at.x_nm + 10_000, at.y_nm, rotation);
                 obstacle(&mut session, kind, p(x, y), p(ex, ey), diameter, layer);
-                assert_eq!(clearance(&session, 20_000).len(), usize::from(delta < 0), "{shape:?}, {kind}, {delta}, {rotation}");
+                assert_eq!(clearance(&session, 20_000).len(), usize::from(delta < -3), "{shape:?}, {kind}, {delta}, {rotation}");
             }
         }
+    }
+}
+
+/// Two 0402-sized pads `gap_nm` apart along the footprint's x axis, each 0.5 by 0.55 mm.
+fn pad_pair(shape: PadShape, gap_nm: i64) -> Session {
+    seeded(|definition| {
+        for (pad, x_nm) in definition.pads.iter_mut().zip([-(gap_nm / 2 + 250_000), gap_nm - gap_nm / 2 + 250_000]) {
+            pad.center = p(x_nm, 0);
+            pad.width_nm = 500_000;
+            pad.height_nm = 550_000;
+            pad.shape = shape.clone();
+            pad.corner_radius_nm = if shape == PadShape::RoundedRectangle { 100_000 } else { 0 };
+        }
+    })
+}
+
+/// Pads set exactly at the clearance rule stay clear at every rotation, although rounding
+/// their rotated corners to whole nanometres can bring them up to about 2 nm closer (#1909).
+/// The same pair 1 µm short of the rule is reported at every rotation, with its measured gap.
+#[test]
+fn rotated_pads_at_the_rule_are_clear_and_short_pads_are_reported_at_every_angle() {
+    const RULE: i64 = 200_000;
+    for shape in [PadShape::Rectangle, PadShape::RoundedRectangle] {
+        let (mut at_rule, mut short) = (pad_pair(shape.clone(), RULE), pad_pair(shape.clone(), RULE - 1_000));
+        for rotation in 0..360 {
+            pose(&mut at_rule, rotation, false);
+            assert_eq!(clearance(&at_rule, RULE), Vec::new(), "{shape:?} at {rotation}°");
+            pose(&mut short, rotation, false);
+            let found = clearance(&short, RULE);
+            assert_eq!(found.len(), 1, "{shape:?} at {rotation}°: {found:?}");
+            let gap = found[0].measure.as_ref().map(|measure| measure.value).unwrap();
+            assert!((gap - (RULE - 1_000)).abs() <= 3, "{shape:?} at {rotation}°: measured {gap}");
+        }
+    }
+}
+
+/// The slack covers only rounding: 4 nm short of the rule is reported on an unrotated pair.
+#[test]
+fn pads_four_nanometres_short_of_the_rule_are_reported() {
+    for rotation in [0, 90] {
+        let mut session = pad_pair(PadShape::Rectangle, 199_996);
+        pose(&mut session, rotation, false);
+        assert_eq!(clearance(&session, 200_000).len(), 1, "{rotation}°");
+        assert!(clearance(&session, 199_999).is_empty(), "{rotation}°: 3 nm short is within the slack");
     }
 }
 
