@@ -258,8 +258,26 @@ Each member row has `member`, `reference` (whether it is the reference),
 crosses, in order; empty otherwise), `pair` (`null` unless the member is a
 pair), `deviation_nm`, `within_tolerance`, `pair_skew` (`null` unless the
 member is a pair and the group sets `max_pair_skew_nm`; see
-[pair members](#pair-members)) and `failures`, the checks the member is proven
-to fail: `length` when `within_tolerance` is `false`, and `pair_skew`.
+[pair members](#pair-members)), `failures`, the checks the member is proven
+to fail: `length` when `within_tolerance` is `false`, and `pair_skew`,
+`segments` and `tuning`. `segments` and `tuning` describe a path member; a net
+or pair member has an empty `segments` and a `null` `tuning`.
+
+**Path segments and tuning.** `segments` lists each net a path crosses, in order
+from its `from` pad, with `index`, `net_name`, `net` (the persistent net UUID,
+`null` when it has none), `from` and `to` (the pads the path enters and leaves
+the net by), `status` and `length_nm`, that net's own routed length. The path's
+`length_nm` is their sum plus the series parts' spans. `tuning` has:
+
+| Field | Meaning |
+| --- | --- |
+| `needed_nm` | The group target less the member's length, `0` when the member already reaches it, `null` while the target is not settled (an `absolute` group with an unmeasured member, or no measured reference). |
+| `track` | The straight track [`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group) meanders when the request names none: the longest one on the path that is not locked, that no other member of the group uses (a track on a net where another member is not measured counts as used), and that other copper joins only at its ends; the first from the `from` pad among equals. `null` with a `reason` when none qualifies or the member is not measured. |
+| `track_length_nm` | That track's length. |
+| `segment` | The `index` of the segment the track is on. |
+| `reason` | Why there is no `track`; otherwise `null`. |
+
+A request may name another track of the path to tune instead.
 
 **Member length.** A net member is measured between the net's only two pads,
 exactly as [`pcb.measure_routes`](../pcb/route-length.md#report) measures
@@ -387,6 +405,6 @@ makes a saved board unreadable. See
 ## Next steps
 
 Members measured between chosen pads of a branched net, path members with
-explicitly named series parts, skew limits from pair classes, DRC findings and pair
-classes are separate work. The Matching groups window does not yet add path members or
+explicitly named series parts, delay targets with package pin delays, skew limits from
+pair classes, DRC findings and pair classes are separate work. The Matching groups window does not yet add path members or
 highlight a member's copper on the canvas.

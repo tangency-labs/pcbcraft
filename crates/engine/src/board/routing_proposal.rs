@@ -24,8 +24,13 @@ use super::{
 };
 use crate::{ADD_TRACKS, CommandError, Project, Session, schematic::Point};
 
+mod job;
 mod report;
+pub use job::{MAX_CLOSED_ROUTING_RECEIPTS, MAX_LIVE_ROUTING_RECEIPTS, RoutingAsk, RoutingJob, RoutingJobs, RoutingReceipt};
 pub use report::{ReferenceLimits, RoutingJobOutcome, RoutingJobReport, RoutingRun, RoutingWorkload, UnresolvedConnection, UnresolvedReason};
+
+/// One full design check of a detached snapshot, with its ratsnest counts when available.
+type CheckedSnapshot = (DrcReport, Option<super::drc::ConnectivityCounts>);
 
 #[cfg(test)]
 mod tests;
@@ -78,6 +83,13 @@ pub struct ProposalDrcReport {
 }
 
 impl ProposalDrcReport {
+    /// Compare the captured baseline check with the candidate check, keeping both listings.
+    fn compare(baseline: CheckedSnapshot, candidate: CheckedSnapshot) -> Self {
+        let ((baseline, before), (candidate, after)) = (baseline, candidate);
+        let new_violations = diff_new_violations(&baseline.violations, &candidate.violations);
+        Self { baseline, candidate, new_violations, connectivity_before_after: [before, after] }
+    }
+
     /// True when the proposal introduces zero DRC findings beyond the captured baseline.
     ///
     /// A clean candidate needs no baseline listing. Otherwise require both full listings
@@ -448,17 +460,19 @@ impl RoutingProposal {
         self.checked_candidate().map(|(_, report)| report)
     }
 
+    /// The resumable [`RoutingJob`] runs these same steps one phase at a time.
     fn checked_candidate(&self) -> Result<(Project, ProposalDrcReport), CommandError> {
         let source = self.baseline()?;
         let project = self.build_candidate(&source)?;
-        let check = |snapshot: &Project| {
-            let view = snapshot.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
-            Ok::<_, CommandError>(view.check_design_with_connectivity(self.authority.rules().clone(), Page::default()))
-        };
-        let (baseline, before) = check(&source)?;
-        let (candidate, after) = check(&project)?;
-        let new_violations = diff_new_violations(&baseline.violations, &candidate.violations);
-        Ok((project, ProposalDrcReport { baseline, candidate, new_violations, connectivity_before_after: [before, after] }))
+        let baseline = self.check_snapshot(&source)?;
+        let candidate = self.check_snapshot(&project)?;
+        Ok((project, ProposalDrcReport::compare(baseline, candidate)))
+    }
+
+    /// Run one complete design check of `snapshot` under the captured rules, listing the first page.
+    fn check_snapshot(&self, snapshot: &Project) -> Result<CheckedSnapshot, CommandError> {
+        let view = snapshot.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
+        Ok(view.check_design_with_connectivity(self.authority.rules().clone(), Page::default()))
     }
 
     /// DRC exempts same-island pairs. Test against the original pads before a new contact
