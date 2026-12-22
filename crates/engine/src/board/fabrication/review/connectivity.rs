@@ -196,8 +196,9 @@ impl PreparedCheck {
     /// Extract the copper connectivity of `package`, the package passed to
     /// [`BoardView::prepare_fabrication_check`], and compare it with the captured nets. This is
     /// the costly part: a union of every copper layer's marks, clipped to the profile, and a
-    /// contact search between islands, holes and pads. It cannot be interrupted, reads no
-    /// session state and returns the same report as [`BoardView::check_fabrication_package`].
+    /// contact search between islands, holes and pads. It cannot be interrupted, but its work is
+    /// bounded: a package that needs more gives an incomplete report. It reads no session state
+    /// and returns the same report as [`BoardView::check_fabrication_package`].
     pub fn run(self, package: &Package) -> Report {
         if let Some(report) = self.stopped {
             return report;
