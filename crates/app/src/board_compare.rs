@@ -26,6 +26,8 @@ use std::{
     },
 };
 
+mod design;
+use design::{Review, Source};
 pub(crate) mod marks;
 #[cfg(test)]
 mod tests;
@@ -154,6 +156,9 @@ pub(crate) struct State {
     pub(crate) open: bool,
     pub(crate) rect: Option<Rect>,
     collapsed: bool,
+    source: Source,
+    reviewing: Option<Receiver<Result<Review, String>>>,
+    review: Option<Review>,
     shown: Shown,
     reading: Option<Receiver<Result<Option<Earlier>, String>>>,
     earlier: Option<Earlier>,
@@ -197,6 +202,7 @@ impl State {
             return Err("Finish opening the other copy first.".into());
         }
         let (send, receive) = mpsc::sync_channel(1);
+        let read_copy = if self.source == Source::Saved { pcbcraft_storage::preview_saved } else { pcbcraft_storage::preview };
         let picker = path.is_none().then(|| crate::native_picker::NativePicker::start(ctx));
         let ctx = ctx.clone();
         std::thread::Builder::new()
@@ -204,7 +210,7 @@ impl State {
             .spawn(move || {
                 let path = path.or_else(|| pick(directory.as_deref()));
                 drop(picker);
-                let read = |path: PathBuf| match pcbcraft_storage::preview(&path) {
+                let read = |path: PathBuf| match read_copy(&path) {
                     Ok(project) => Ok(Some(Earlier { path, project })),
                     Err(error) => Err(format!("Could not open {}: {error}", path.display())),
                 };
@@ -222,21 +228,26 @@ impl State {
     /// Take finished work and start the next comparison when the board has changed since the last
     /// one. At most one comparison runs at a time; a result for an older revision stays on screen
     /// until the next one is ready. Returns whether finished work changed what the card shows.
-    pub(crate) fn poll(&mut self, ctx: &egui::Context, session: &Session, target: Option<BoardTarget>) -> bool {
+    fn poll(&mut self, ctx: &egui::Context, session: &Session, target: Option<BoardTarget>, files: &crate::project_files::ProjectFiles) -> bool {
         let mut finished = false;
         if let Some(result) = take(&mut self.reading, "Opening the copy stopped before it finished.") {
             finished = true;
             match result {
                 Ok(Some(earlier)) => {
                     self.earlier = Some(earlier);
+                    self.review = None;
+                    self.reviewing = None;
                     self.error = None;
                     self.report = None;
                     self.compared = None;
                     self.chosen = None;
                 }
-                Ok(None) => self.open = self.earlier.is_some(),
+                Ok(None) => {}
                 Err(error) => self.read_error = Some(error),
             }
+        }
+        if self.open && self.source != Source::Board {
+            return self.poll_design(ctx, session, target, files) || finished;
         }
         if let Some(result) = take(&mut self.comparing, "The comparison stopped before it finished.") {
             finished = true;
@@ -276,6 +287,52 @@ impl State {
             }
         }
         finished
+    }
+
+    /// Discard stale results before displaying them. Switching sources drops the receiver.
+    fn poll_design(
+        &mut self,
+        ctx: &egui::Context,
+        session: &Session,
+        target: Option<BoardTarget>,
+        files: &crate::project_files::ProjectFiles,
+    ) -> bool {
+        let (Some(target), Some(current)) = (target, session.snapshot()) else { return false };
+        let wanted = (target, session.revision());
+        if let Some(result) = take(&mut self.reviewing, "The comparison stopped before it finished.")
+            && self.compared == Some(wanted)
+        {
+            match result {
+                Ok(review) => self.review = Some(review),
+                Err(message) => self.error = Some(message),
+            }
+            return true;
+        }
+        if self.reviewing.is_some() || self.compared == Some(wanted) {
+            return false;
+        }
+        let saved = match self.source {
+            Source::Saved => {
+                let Some(earlier) = &self.earlier else { return false };
+                Some(earlier.project.clone())
+            }
+            Source::Outstanding => None,
+            Source::Board => return false,
+        };
+        self.review = None;
+        self.error = None;
+        self.compared = Some(wanted);
+        let (send, receive) = mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        let original = files.design_upgrade();
+        match std::thread::Builder::new().name("design-compare".into()).spawn(move || {
+            let _ = send.send(Review::build(&current, saved.as_deref(), target, original.as_deref()));
+            ctx.request_repaint();
+        }) {
+            Ok(_) => self.reviewing = Some(receive),
+            Err(error) => self.error = Some(format!("Could not start the comparison: {error}")),
+        }
+        true
     }
 
     /// Show the current board again, for a tool that works on it.
@@ -323,9 +380,10 @@ impl State {
         json!({
             "path": self.earlier.as_ref().map(|earlier| earlier.path.display().to_string()),
             "shown": self.shown.key(),
-            "busy": self.reading.is_some() || self.comparing.is_some(),
+            "source": self.source.key(),
+            "busy": self.reading.is_some() || self.comparing.is_some() || self.reviewing.is_some(),
             "error": self.read_error.as_ref().or(self.error.as_ref()),
-            "comparison": comparison,
+            "comparison": comparison.or_else(|| self.review.as_ref().zip(self.compared).map(|(review, (_, revision))| review.inspect(revision))),
         })
     }
 
@@ -335,15 +393,25 @@ impl State {
         let mut close = false;
         let id = ui.scope_id().with("board_compare");
         let (rect, collapse, header_close) =
-            workspace::named_floating_card_width(ui, id, "Compare boards", area, self.collapsed, true, CARD_WIDTH, "board_compare:collapse", |ui| {
+            workspace::named_floating_card_width(ui, id, "Compare", area, self.collapsed, true, CARD_WIDTH, "board_compare:collapse", |ui| {
                 properties::inspector_body(ui);
+                let mut source = self.source;
+                if self.reading.is_none()
+                    && menu::named_choice(ui, "Source", &mut source, &Source::ALL, "board_compare:source")
+                    && source != self.source
+                {
+                    *self = Self { open: true, source, ..Self::default() };
+                    ui.ctx().request_repaint();
+                }
                 if let Some(earlier) = &self.earlier {
-                    ui.add(egui::Label::new(shell::dim(format!("Earlier version: {}", short_path(&earlier.path)))).truncate())
+                    ui.add(egui::Label::new(shell::dim(format!("Copy: {}", short_path(&earlier.path)))).truncate())
                         .on_hover_text(earlier.path.display().to_string());
                 }
                 ui.horizontal_wrapped(|ui| {
                     let label = if self.earlier.is_some() { "Choose another copy…" } else { "Choose a copy…" };
-                    if controls::named_button(ui, self.reading.is_none(), label, "board_compare:choose").clicked() {
+                    if self.source != Source::Outstanding
+                        && controls::named_button(ui, self.reading.is_none(), label, "board_compare:choose").clicked()
+                    {
                         action = Some(Action::Choose);
                     }
                     close = controls::named_button(ui, true, "Close", "board_compare:close").clicked();
@@ -355,6 +423,15 @@ impl State {
                     ui.label(shell::dim("Opening the copy…"));
                     return;
                 }
+                if self.source != Source::Board {
+                    if self.reviewing.is_some() || self.compared.is_some_and(|(_, rev)| rev != revision) {
+                        ui.label(shell::dim("Comparing…"));
+                    } else if let Some(review) = &mut self.review {
+                        review.show(ui);
+                        return;
+                    }
+                }
+                ui.add(egui::Label::new(shell::dim(diff::design::MEASUREMENT_LIMIT)).wrap());
                 let Some(report) = self.report.clone() else {
                     if self.comparing.is_some() {
                         ui.label(shell::dim("Comparing…"));
@@ -665,8 +742,11 @@ fn layer_name(board: BoardView<'_>, id: &str) -> Option<String> {
 }
 
 impl PcbApp {
-    /// Open the comparison card of a board view and read `path`, or the copy the person picks.
-    /// Refused without a board in that view, during a project operation or behind a dialog.
+    /// Open the comparison card of a board view. A first call with `path: None` opens the card
+    /// without starting a picker so a comparison source can be chosen; subsequent no-path calls
+    /// open the copy picker unless Outstanding is selected, and an explicit `path` switches to
+    /// board revision comparison and reads that copy. Refused without a board in that view,
+    /// during a project operation or behind a dialog.
     pub(super) fn compare_board(&mut self, ctx: &egui::Context, id: ViewId, path: Option<PathBuf>) -> Result<(), String> {
         if self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return Err("Finish the current project operation before comparing boards.".into());
@@ -678,7 +758,14 @@ impl PcbApp {
             .view_mut(id)
             .filter(|view| has_board && view.workspace == crate::editor_view::Workspace::Board && !view.auxiliary())
             .ok_or("Open the board in this view first.")?;
-        view.board.compare.read(ctx, path, directory)?;
+        if path.is_some() && view.board.compare.source != Source::Board {
+            view.board.compare.close();
+        }
+        if path.is_none() && !view.board.compare.open {
+            view.board.compare.open = true;
+        } else if view.board.compare.source != Source::Outstanding {
+            view.board.compare.read(ctx, path, directory)?;
+        }
         // The other check cards take the same place.
         view.board.drc.cancel();
         view.board.drc.open = false;
@@ -691,7 +778,7 @@ impl PcbApp {
     /// does this too, so a live client can read the result.
     pub(super) fn poll_board_comparisons(&mut self, ctx: &egui::Context) {
         for view in self.views.all_mut() {
-            if view.board.compare.poll(ctx, &self.session, view.board.target) {
+            if view.board.compare.poll(ctx, &self.session, view.board.target, &self.files) {
                 ctx.request_repaint();
             }
         }

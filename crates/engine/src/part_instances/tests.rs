@@ -207,18 +207,8 @@ fn selective_board_update_does_not_restore_cleared_part_package() {
     assert_eq!(pending["changes"]["components"], json!([{"kind":"package","component":old_id}]));
 }
 
-/// Part placement and package edits use their real native inner assignments, not a second relation preparation.
-#[test]
-fn a_nest_native_part_placement_and_package_edit_prepare_only_outer() {
-    use crate::board::{
-        relations::{
-            commands::LIST,
-            probes::trace,
-            tests::{Observe, add, assert_stage, origin, pick, run},
-        },
-        update,
-    };
-    use std::sync::Arc;
+/// A resolved part carries both packages even when only one is assigned.
+fn two_package_session() -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     let mut docs = documents();
@@ -231,6 +221,59 @@ fn a_nest_native_part_placement_and_package_edit_prepare_only_outer() {
     part["packages"]["alternate"]["mapping"] = json!({"1":["2"],"2":["1"]});
     docs.insert("parts/resistor.json".into(), part.to_string());
     s.execute(sources::LOAD, &json!({"source":"native-parts","documents":docs})).unwrap();
+    s
+}
+
+/// Only the unused package embeds the board's accepted pin in the selected save.
+#[test]
+fn design_compares_unassigned_package_dependencies_after_reopen() {
+    use crate::board::{diff::design, update};
+    let mut s = two_package_session();
+    let mut params = placement(&s, false);
+    params["package"] = json!("0603");
+    apply(&mut s, PLACE_PART, params);
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let id = s.project().unwrap().components().next().unwrap().id();
+    apply(&mut s, SET_PART, json!({"component":id,"package":"alternate"}));
+    apply(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":id,"x_nm":0,"y_nm":0}));
+    apply(&mut s, update::INITIALIZE_BASELINE, json!({}));
+    let board = s.snapshot().unwrap();
+    let compare = |docs: &crate::persistence::Documents| {
+        let saved = decode_documents(docs).unwrap();
+        assert!(saved.board.definitions.keys().all(|key| key.1 != "resistor-alt"));
+        design::compare(&board, &saved, board.board_target().unwrap()).unwrap().library
+    };
+    assert_eq!(compare(&docs).total, 0);
+    let path = "library/footprints/parts-demo/resistor-alt.r1.json";
+    let mut fp: Json = serde_json::from_slice(&docs[path]).unwrap();
+    fp["name"] = json!("Revised alternate");
+    docs.insert(path.into(), serde_json::to_vec(&fp).unwrap());
+    assert!(matches!(compare(&docs).rows[0].exact_pin, design::ExactPin::DifferentContent));
+    docs.remove(path);
+    fp["revision"] = json!(2);
+    docs.insert("library/footprints/parts-demo/resistor-alt.r2.json".into(), serde_json::to_vec(&fp).unwrap());
+    let part = docs.get_mut("library/parts/parts-demo/resistor.r1.json").unwrap();
+    let mut record: Json = serde_json::from_slice(part).unwrap();
+    record["packages"]["alternate"]["footprint"]["revision"] = json!(2);
+    *part = serde_json::to_vec(&record).unwrap();
+    let newer = compare(&docs);
+    assert!(matches!(newer.rows[0].exact_pin, design::ExactPin::Missing));
+    assert_eq!(newer.rows[0].newest_saved_revision, Some(2));
+}
+
+/// Part placement and package edits use their real native inner assignments, not a second relation preparation.
+#[test]
+fn a_nest_native_part_placement_and_package_edit_prepare_only_outer() {
+    use crate::board::{
+        relations::{
+            commands::LIST,
+            probes::trace,
+            tests::{Observe, add, assert_stage, origin, pick, run},
+        },
+        update,
+    };
+    use std::sync::Arc;
+    let mut s = two_package_session();
     let mut params = placement(&s, false);
     params["package"] = json!("0603");
     apply(&mut s, PLACE_PART, params.clone());

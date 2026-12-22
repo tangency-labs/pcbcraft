@@ -754,9 +754,36 @@ which lists added, removed and changed objects with their old and new values
 default, and `counts` is complete either way. A copy that cannot be opened returns
 `unavailable`; a project without this board returns `invalid_params`.
 
+To compare the open board's **accepted schematic baseline** with the schematic
+and embedded footprints in a saved copy of this project, use:
+
+```json
+{"command":"file.compare_design","params":{"path":"/absolute/path/selected.pc"}}
+```
+
+`path` names a folder or archive. Both comparisons take an optional `board` ID
+and read without locking, recovering or changing the copy. `file.compare_design`
+returns `path`, session `revision` and a [design report](../pcb/board-object-diff.md#accepted-design)
+under `comparison`, with fixed row limits instead of a `limit` parameter.
+`source` defaults to `saved`. A missing board baseline, unrelated project or conflicting
+board returns `unavailable`. Without a shared accepted record, matches are uncertain
+or unresolved. Inspect `limitations` even when the change counts are zero.
+
+For **outstanding changes** in the open project instead, omit `path`:
+
+```json
+{"command":"file.compare_design","params":{"source":"outstanding"}}
+```
+
+`comparison.changes` contains the same component, net and blocker rows as
+`pcb.preview_update`, with up to 64 component details under `comparison.details`.
+No plan is created or applied. An empty board without a baseline starts from empty
+input with a notice; a populated board without one returns `unavailable`.
+Neither source measures copper connectivity or routed lengths.
+
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
 `describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
-`file.restore_version` and `file.compare_board` with the session's scope; a `--read-only`
+`file.restore_version`, `file.compare_board` and `file.compare_design` with the session's scope; a `--read-only`
 session refuses them with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:

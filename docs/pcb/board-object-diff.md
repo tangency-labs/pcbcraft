@@ -2,7 +2,11 @@
 
 ## In PCB Layout
 
-Open **Analyze → Reports → Compare** and choose an earlier copy of the project: the
+Open **Analyze → Reports → Compare** and select a source. **Outstanding schematic changes**
+needs no file. **Saved schematic** compares against a project copy. Both show category
+counts and selected details [without applying changes](#accepted-design).
+
+For **Board revision**, choose an earlier copy of the project: the
 entry file of a project folder, or a `.pc` archive. The copy is only read. The card
 lists what changed on the board since then and updates after every edit, including
 edits that are not saved yet.
@@ -81,6 +85,71 @@ The object comparison does not resolve geometry or connectivity, so it does not 
 which net a track belongs to. It does not compute copper fill or routed length, or
 compare the schematic. It cannot open a Git commit yet
 ([#1457](https://github.com/tangency-labs/pcbcraft/issues/1457)).
+
+## Accepted design
+
+**Outstanding schematic changes** uses the same accepted input, proposed packages,
+net reconciliation and placement checks as Update PCB. After selective updates, it
+shows deferred and new changes, not a diff from the last schematic file. Missing
+packages and incompatible overrides appear as blockers. Live reference and value
+edits alone are not Update PCB actions. A new empty board can start from empty
+input; an existing populated board without a baseline cannot be compared this way.
+
+**Saved schematic** in the card or [`file.compare_design`](../automation/headless-mcp.md)
+compares what the open board last accepted (`before`) with board-eligible parts
+and package intent in a selected save of the same project (`after`). The save
+may have no board, but not a different board. Neither copy is updated.
+
+Neither source measures routed length or copper connectivity, including zones
+and via barrels. See `limitations` for gaps. Missing input is not a clean result.
+
+`matching.shared_history` requires the same accepted record in both copies:
+project and board, capture UUID and source digest, format, parts and nets after
+bundled library normalization. Only then do accepted component numbers anchor
+matches. Otherwise same-number candidates go to `uncertain` even if identical;
+one-sided numbers go to `unresolved_board_part_instances` or
+`unresolved_selected_parts`. This includes schematic-only copies and different
+accepted captures, even if related. Footprint definitions remain comparable.
+
+`matching` gives the matching basis, both saved number watermarks,
+the divergence signal (null if either watermark is missing) and whether typed
+quantities can be compared. A part, symbol or wire present only on one side at
+or below the other save's watermark, **in both directions** across the two live
+schematics, suggests separate edits. Undo can also trigger this; identical
+allocations can hide divergence. Numbers are not permanent identities.
+
+- `components` lists additions, removals and edits. Designators never pair parts.
+  Removed and added numbers with the same reference and versioned symbol give
+  reciprocal `possible_matches` only. An absent accepted number above the
+  selected watermark, or without one, goes in `unresolved_board_part_instances`.
+- `uncertain` shows both candidates and their groups if symbol and reference
+  both changed, or if the divergence signal accompanies any compared difference.
+  These groups are not counted as ordinary connection changes. For example,
+  two copies can independently allocate the same component number to an `R3`
+  with the same resistor symbol but different values. With evidence of separate
+  edits, the board report lists both candidates as `uncertain`, even if only
+  the value differs. With shared history but no such signal, a value edit appears in
+  `components`. This conservative check can flag genuine edits too.
+- The baseline supports reference, text value, primary quantity in newer formats,
+  symbol library/ID/revision, terminal numbers, footprint and mapping. It does
+  not capture unit locations, part kind or arbitrary component metadata.
+- `connections` compares whole sets of two or more logical terminals, not names,
+  single pins, copper or overlap-based net guesses. Groups containing unresolved
+  numbers are omitted. `library` checks each accepted footprint at its exact
+  library, ID and revision. Component comparisons apply the editor's bundled
+  library migration checks to both inputs, so saving an upgraded copy does not
+  turn a reference edit into a symbol change. For the library check the session
+  retains the original accepted pins until the next board acceptance. The exact
+  saved address takes precedence, even if the content changed. Only when absent
+  can the matching `starter` or `basic-components` counterpart count as present,
+  and only if both definitions match the bundled migration pair at that revision.
+  A row for such a match names the address in the selected file.
+  The search includes unselected part packages, variant substitutes and saved
+  project-local footprints. Missing or changed content is reported; a newer
+  embedded revision is information only, never a replacement.
+
+Each `rows` list shows up to 64 entries with a full `total`; groups show up to
+16 terminals with a full `terminal_count`. Limits apply after comparison.
 
 ## Routed length and connectivity (engine only)
 

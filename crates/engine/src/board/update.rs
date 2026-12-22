@@ -328,6 +328,12 @@ pub struct Baseline {
     pub nets: Vec<NetState>,
 }
 
+/// Logical board input, independent of the saved baseline envelope or a capture ID.
+pub(crate) struct LogicalInput {
+    pub components: BTreeMap<u64, PartInstanceState>,
+    pub nets: Vec<NetState>,
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// Counts full baseline encodes on the calling test thread.
@@ -335,6 +341,11 @@ std::thread_local! {
 }
 
 impl Baseline {
+    /// In older captures a missing quantity is unknown, not evidence of a plain value.
+    pub(crate) fn supports_primary_quantity(&self) -> bool {
+        matches!(self.format.as_str(), QUANTITY_FORMAT | DISPLAY_FORMAT | NET_ORIGIN_FORMAT)
+    }
+
     /// Create an empty accepted input for a newly created board with no prior forward update.
     pub fn empty(project: Uuid, board: Uuid, source: SourceCapture) -> Result<Self, String> {
         let baseline = Self { format: FORMAT.into(), project, board, source, components: BTreeMap::new(), nets: Vec::new() };
@@ -359,6 +370,26 @@ impl Baseline {
         if desired.keys().any(|id| !project.components.contains_key(id)) {
             return Err("desired package points to an unknown live component".into());
         }
+        let LogicalInput { components, nets } = Self::logical_input(project, desired, adopt_placed);
+        let format = baseline_format(&components, &nets);
+        let baseline = Self { format: format.into(), project: target.project, board: target.board, source, components, nets };
+        baseline.validate()?;
+        baseline.validate_assets(project)?;
+        baseline.encode()?;
+        for (&id, component) in &baseline.components {
+            if let Some(package) = &component.package
+                && package.library.is_none()
+                && !project.board.footprints().iter().any(|footprint| footprint.component == id && Package::from_footprint(footprint) == *package)
+            {
+                return Err("a legacy marker choice requires its existing accepted placement".into());
+            }
+        }
+        Ok(baseline)
+    }
+
+    /// Project the same eligible components, package intent and terminal groups used by
+    /// the board update. Comparison can use this without hashing or encoding a save.
+    pub(crate) fn logical_input(project: &Project, desired: &BTreeMap<u64, Package>, adopt_placed: bool) -> LogicalInput {
         let mut components = BTreeMap::new();
         let mut terminal_keys = BTreeMap::new();
         for (&id, component) in project.components.iter() {
@@ -424,20 +455,7 @@ impl Baseline {
             }
         }
         nets.sort_by(|left, right| left.terminals.cmp(&right.terminals));
-        let format = baseline_format(&components, &nets);
-        let baseline = Self { format: format.into(), project: target.project, board: target.board, source, components, nets };
-        baseline.validate()?;
-        baseline.validate_assets(project)?;
-        baseline.encode()?;
-        for (&id, component) in &baseline.components {
-            if let Some(package) = &component.package
-                && package.library.is_none()
-                && !project.board.footprints().iter().any(|footprint| footprint.component == id && Package::from_footprint(footprint) == *package)
-            {
-                return Err("a legacy marker choice requires its existing accepted placement".into());
-            }
-        }
-        Ok(baseline)
+        LogicalInput { components, nets }
     }
 
     /// Collect existing assignment intent, falling back to an unchanged placed
@@ -867,6 +885,25 @@ fn promotion(accepted: &NetState, from: &str, proposed: &NetState, to: &str) -> 
         to: to.into(),
         records_origin: if origin_known { None } else { proposed.accepted_origin() },
     })
+}
+
+/// Shared read-only reconciliation. Only Update PCB goes on to create a selectable plan.
+pub(super) fn reconcile(snapshot: &Project) -> Result<(Arc<Baseline>, Baseline, Preview), crate::CommandError> {
+    use crate::CommandError;
+    let source = capture_source(snapshot)?;
+    let accepted = if let Some(baseline) = &snapshot.board.baseline {
+        Arc::clone(baseline)
+    } else if snapshot.board.footprints().is_empty() {
+        let target = snapshot.board_target().ok_or_else(|| CommandError::Unavailable("no physical board is available".into()))?;
+        Arc::new(Baseline::empty(target.project, target.board, source.clone()).map_err(CommandError::InvalidParams)?)
+    } else {
+        return Err(CommandError::Unavailable(
+            "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
+        ));
+    };
+    let proposed = Baseline::proposed(snapshot, &Baseline::current_choices(snapshot), source).map_err(CommandError::InvalidParams)?;
+    let changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+    Ok((accepted, proposed, changes))
 }
 
 /// Add placement checks to the logical review. Both the cached preview and
