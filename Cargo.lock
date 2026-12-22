@@ -3961,6 +3961,7 @@ dependencies = [
  "pcbcraft-mcp",
  "pcbcraft-simulation",
  "pcbcraft-storage",
+ "pollster 0.4.0",
  "rfd",
  "rustix 1.1.6",
  "rustls",

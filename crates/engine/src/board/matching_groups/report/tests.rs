@@ -186,6 +186,34 @@ fn routed_group_within_tolerance_passes() {
     assert!(first["net_name"].is_string());
 }
 
+/// A member whose route starts and ends with short pieces drawn inside its pads reads the full
+/// drawn length, the same as measuring the net alone, so the group's spread compares the copper
+/// actually drawn.
+#[test]
+fn pieces_drawn_inside_member_pads_count_in_the_report() {
+    let (mut session, nets) = two_nets();
+    let whole = route(&mut session, &nets[0], 3_000_000);
+    let layer = copper_layers(&session)[0];
+    let [a, b] = nets[1].ends;
+    let top = a.y_nm.min(b.y_nm) - 3_000_000;
+    let (inner_a, inner_b) = (Point { x_nm: a.x_nm + 50_000, y_nm: a.y_nm }, Point { x_nm: b.x_nm - 50_000, y_nm: b.y_nm });
+    let points = [a, inner_a, Point { x_nm: inner_a.x_nm, y_nm: top }, Point { x_nm: inner_b.x_nm, y_nm: top }, inner_b, b];
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    let split = (a.y_nm - top) + (b.x_nm - a.x_nm) + (b.y_nm - top);
+    create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":1_000_000}));
+
+    let reply = session.execute(REPORT, &json!({})).unwrap();
+    let evaluated = &reply["matching_group_report"]["groups"][0];
+    let project = session.snapshot().unwrap();
+    let alone = crate::board::route_length::measure_two_pad_net(&project, view(&session), nets[1].net);
+    let reported = row(evaluated, nets[1].net);
+    assert_eq!(reported["status"], "measured", "{reported:#}");
+    assert_eq!(reported["length_nm"], split, "the pieces inside the pads count");
+    assert_eq!(alone.length_nm, Some(split));
+    assert_eq!(row(evaluated, nets[0].net)["length_nm"], whole);
+    assert_eq!(evaluated["spread_nm"], (whole - split).abs());
+}
+
 /// While zones are unpoured, members are judged by zone outlines from the same single board
 /// preparation: the net whose trace its own zone's outline covers is `ambiguous`, the other
 /// net is still `measured`, and the geometry is prepared once for both.
@@ -306,6 +334,7 @@ fn absolute_mismatch_is_proven_without_every_member() {
         objects_complete: false,
         nets: Vec::new(),
         pair: None,
+        segments: Vec::new(),
     };
     let group = MatchingGroup {
         id: Uuid::from_u128(9),
@@ -788,6 +817,196 @@ fn tuning_a_path_member_reaches_the_group_target() {
     assert_eq!(reply["matching_group_report"]["groups"][0]["status"], "pass");
 }
 
+/// A group of a clock path and a shorter data path, each through one series resistor, with the
+/// clock as reference. Returns the session, the group UUID, the data and clock members, and their
+/// expected lengths in that order.
+fn clock_and_data() -> (Session, Value, [Value; 2], [i64; 2]) {
+    let (mut session, ends, lengths) = two_paths(1_000_000);
+    let (data, clock) = (path(&ends[0]), path(&ends[1]));
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"SPI","members":[data,clock],"reference":clock,
+            "tolerance":{"kind":"relative_to_reference","length_nm":100_000}}),
+        )
+        .unwrap();
+    (session, created["matching_group"]["id"].clone(), [data, clock], lengths)
+}
+
+/// A path member's report row lists each net it crosses with its own routed length, the length
+/// it still needs to reach the group target, and the track the tuner would meander by default:
+/// the longest straight track on its path, the first in walking order among equals. Net members
+/// carry no segments and no tuning.
+#[test]
+fn path_rows_report_segments_needed_length_and_default_track() {
+    let (mut session, group, [data, clock], lengths) = clock_and_data();
+    let row = member_row(&mut session, &group, &data);
+    let segments = row["segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 2, "{row:#}");
+    for (index, segment) in segments.iter().enumerate() {
+        assert_eq!(segment["index"], index);
+        assert_eq!(segment["status"], "measured");
+        assert!(segment["net"].is_string(), "each crossed net has a persistent identity: {segment:#}");
+    }
+    let routed: i64 = segments.iter().map(|segment| segment["length_nm"].as_i64().unwrap()).sum();
+    assert!(routed < lengths[0] && lengths[0] - routed < 2_000_000, "the resistor span is the rest of the path: {row:#}");
+    assert_eq!(segments[0]["from"], data["from"]);
+    assert_eq!(segments[1]["to"], data["to"]);
+
+    let tuning = &row["tuning"];
+    assert_eq!(tuning["needed_nm"], lengths[1] - lengths[0], "{row:#}");
+    let first = tracks_above(&session, 0)[0];
+    assert_eq!(tuning["track"], json!(first), "the first segment's crossing track is the longest, first among equals");
+    assert_eq!(tuning["segment"], 0);
+    let track = view(&session).tracks().iter().find(|track| track.id == first).unwrap().clone();
+    assert_eq!(tuning["track_length_nm"], track.length_nm());
+    assert_eq!(tuning["reason"], Value::Null);
+    assert_eq!(member_row(&mut session, &group, &clock)["tuning"]["needed_nm"], 0, "the reference needs nothing");
+
+    let (mut nets_session, nets) = two_nets();
+    route(&mut nets_session, &nets[0], 3_000_000);
+    route(&mut nets_session, &nets[1], 4_500_000);
+    let nets_group = json!(create(&mut nets_session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let net_row = member_row(&mut nets_session, &nets_group, &json!({"kind":"net","net":nets[0].net}));
+    assert_eq!((net_row["segments"].clone(), net_row["tuning"].clone()), (json!([]), Value::Null));
+}
+
+/// A path whose longest track lies past the first 1000 objects of its walk still gets that track
+/// as its default: the selection reads the whole measured path, while the `pcb.measure_signal_path`
+/// reply lists only the first 1000 objects with the full total.
+#[test]
+fn the_default_track_past_a_thousand_path_objects_is_the_longest() {
+    use crate::board::route_length::signal_path::{
+        MEASURE_SIGNAL_PATH,
+        tests::{chain_fixture, netted_pad, pad_on, resistor, route_u},
+    };
+    let parts = vec![resistor(); 6];
+    let (mut session, footprints) = chain_fixture(&parts, &[((0, "2"), (1, "1")), ((1, "2"), (2, "1")), ((3, "2"), (4, "1")), ((4, "2"), (5, "1"))]);
+    let layer = copper_layers(&session)[0];
+    let mut members = Vec::new();
+    for start in [0, 3] {
+        let (from, first, from_at) = netted_pad(&session, &footprints[start]);
+        let (to, second, to_at) = netted_pad(&session, &footprints[start + 2]);
+        let (_, entry) = pad_on(&session, &footprints[start + 1], first);
+        let (_, exit) = pad_on(&session, &footprints[start + 1], second);
+        if start == 0 {
+            // Down from the driver, a serpentine of short legs away from the resistor, then one
+            // long leg back under it and up into its pad: the long leg is walked last.
+            let top = from_at.y_nm - 2_000_000;
+            let mut points = vec![from_at, Point { x_nm: from_at.x_nm, y_nm: top }];
+            // An odd count ends the last tooth low, so the return leg continues straight down.
+            for tooth in 1..=601 {
+                let x = from_at.x_nm - tooth * 250_000;
+                let (near, far) = if tooth % 2 == 1 { (top, top - 1_000_000) } else { (top - 1_000_000, top) };
+                points.push(Point { x_nm: x, y_nm: near });
+                points.push(Point { x_nm: x, y_nm: far });
+            }
+            let bottom = top - 3_000_000;
+            let last = *points.last().unwrap();
+            points.extend([Point { x_nm: last.x_nm, y_nm: bottom }, Point { x_nm: entry.x_nm, y_nm: bottom }, entry]);
+            let mut begin = 0;
+            while begin + 1 < points.len() {
+                let end = (begin + crate::board::track::MAX_PATH_POINTS - 1).min(points.len() - 1);
+                session
+                    .apply(
+                        ADD_TRACKS,
+                        &json!({"layer":layer,"points":&points[begin..=end],"width_nm":200_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                begin = end;
+            }
+        } else {
+            route_u(&mut session, from_at, entry, -3_000_000);
+        }
+        route_u(&mut session, exit, to_at, 3_000_000);
+        members.push(path(&(from, to)));
+    }
+    let longest = view(&session).tracks().iter().max_by_key(|track| track.length_nm()).cloned().unwrap();
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"LONG","members":[members[0],members[1]],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = created["matching_group"]["id"].clone();
+
+    let reply = session.execute(MEASURE_SIGNAL_PATH, &json!({"from":members[0]["from"],"to":members[0]["to"]})).unwrap();
+    let segment = &reply["signal_path"]["segments"][0];
+    assert_eq!(segment["status"], "measured", "{}", segment["reasons"]);
+    let listed = segment["objects"].as_array().unwrap();
+    assert_eq!(listed.len(), 1000, "the reply caps the list");
+    assert!(segment["object_total"].as_u64().unwrap() > 1000, "{}", segment["object_total"]);
+    assert!(!listed.contains(&json!(longest.id)), "the longest track is past the reply's cap");
+
+    let row = member_row(&mut session, &group, &members[0]);
+    assert_eq!(row["status"], "measured", "{}", row["reasons"]);
+    let tuning = &row["tuning"];
+    assert_eq!(tuning["track"], json!(longest.id), "{tuning:#}");
+    assert_eq!(tuning["track_length_nm"], longest.length_nm());
+    assert_eq!(tuning["segment"], 0);
+}
+
+/// The data path, tuned toward the clock without naming a track, is meandered on its default
+/// segment until the whole path reaches the clock's length. Saved and reopened, the group report
+/// is unchanged and still agrees with the path's own measurement.
+#[test]
+fn tuning_a_path_by_its_default_segment_survives_save_and_reopen() {
+    use crate::{
+        board::route_length::signal_path::MEASURE_SIGNAL_PATH,
+        persistence::{decode_documents, encode_documents},
+    };
+    let (mut session, group, [data, clock], lengths) = clock_and_data();
+    let default = member_row(&mut session, &group, &data)["tuning"]["track"].clone();
+    let revision = session.revision();
+    let reply = session
+        .execute(
+            crate::TUNE_TRACK_LENGTH,
+            &json!({"expected_revision":revision,"group":group,"member":data,"amplitude_max_nm":3_000_000,"side":"left"}),
+        )
+        .unwrap();
+    assert_eq!(session.revision(), revision + 1, "one tuning is one edit");
+    let tuned = &reply["tune_track_length"];
+    assert_eq!(tuned["track"], default, "{tuned:#}");
+    assert_eq!(tuned["track_source"], "longest_path_segment");
+    assert_eq!((tuned["length"]["before_nm"].clone(), tuned["length"]["target_nm"].clone()), (json!(lengths[0]), json!(lengths[1])));
+
+    let report = |session: &mut Session| session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"].clone();
+    let before = report(&mut session);
+    assert_eq!(before["groups"][0]["status"], "pass", "{before:#}");
+    let row = member_row(&mut session, &group, &data);
+    assert!((row["length_nm"].as_i64().unwrap() - lengths[1]).abs() <= 1_000, "{row:#}");
+    assert!(row["tuning"]["needed_nm"].as_i64().unwrap() <= 1_000, "{row:#}");
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(report(&mut reopened), before, "the reopened board reports the same group");
+    for member in [&data, &clock] {
+        let measured = reopened.execute(MEASURE_SIGNAL_PATH, &json!({"from":member["from"],"to":member["to"]})).unwrap();
+        assert_eq!(measured["signal_path"]["length_nm"], member_row(&mut reopened, &group, member)["length_nm"], "{member}");
+    }
+}
+
+/// Without a track, only a path member is tuned: a net member and an added length are refused,
+/// with the board unchanged.
+#[test]
+fn tuning_without_a_track_needs_a_path_member() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 4_500_000);
+    let group = json!(create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let revision = session.revision();
+    for params in [
+        json!({"expected_revision":revision,"group":group,"member":{"kind":"net","net":nets[0].net},"amplitude_max_nm":3_000_000}),
+        json!({"expected_revision":revision,"add_length_nm":1_000_000,"amplitude_max_nm":3_000_000}),
+    ] {
+        let error = session.execute(crate::TUNE_TRACK_LENGTH, &params).unwrap_err().to_string();
+        assert!(error.contains("track is required"), "{params}: {error}");
+        assert_eq!(session.revision(), revision);
+    }
+}
+
 /// Tuning toward a group is refused, with the board unchanged, for an unknown group, a member
 /// outside the group, a track off the member's path, a target given as well, a member already
 /// within tolerance and a member longer than the target.
@@ -868,6 +1087,131 @@ fn tuning_a_track_shared_with_the_target_member_is_refused() {
     tune_to_group(&mut session, track, &apart, path(&ends[0])).unwrap();
     let row = member_row(&mut session, &apart, &path(&ends[0]));
     assert!((row["length_nm"].as_i64().unwrap() - lengths[1]).abs() <= 1_000, "{row:#}");
+}
+
+/// Two paths from one driver pad over a shared trunk: A to B and A to C, with no series parts.
+/// While both are measured, the default track for A to B is the only track C's path does not
+/// list. A loop on C's branch, beyond the trunk, makes C's path ambiguous and lists no route, so
+/// every track on the shared net may be C's: the default is refused rather than meandering the
+/// trunk C would also lengthen, in the report and in the tuner, with the board unchanged.
+#[test]
+fn the_default_track_skips_nets_where_a_member_is_not_measured() {
+    use crate::board::route_length::signal_path::tests::{chain_fixture, netted_pad, resistor};
+    let (mut session, footprints) = chain_fixture(&[resistor(), resistor(), resistor()], &[((0, "2"), (1, "1")), ((0, "2"), (2, "1"))]);
+    let (a_pad, _, a) = netted_pad(&session, &footprints[0]);
+    let (b_pad, _, b) = netted_pad(&session, &footprints[1]);
+    let (c_pad, _, c) = netted_pad(&session, &footprints[2]);
+    let layer = copper_layers(&session)[0];
+    let low = a.y_nm + 3_000_000;
+    let (corner, junction, knee) = (Point { x_nm: a.x_nm, y_nm: low }, Point { x_nm: b.x_nm, y_nm: low }, Point { x_nm: c.x_nm, y_nm: low });
+    for points in [vec![a, corner, junction, b], vec![junction, knee, c]] {
+        session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    }
+    let track = |session: &Session, start: Point, end: Point| {
+        view(session)
+            .tracks()
+            .iter()
+            .find(|track| (track.start, track.end) == (start, end) || (track.start, track.end) == (end, start))
+            .map(|track| track.id)
+            .expect("the track is routed")
+    };
+    let (trunk, spur) = (track(&session, corner, junction), track(&session, junction, b));
+    let (to_b, to_c) = (path(&(a_pad.clone(), b_pad)), path(&(a_pad, c_pad)));
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"FANOUT","members":[to_b,to_c],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = created["matching_group"]["id"].clone();
+    let row = member_row(&mut session, &group, &to_b);
+    assert_eq!(member_row(&mut session, &group, &to_c)["status"], "measured");
+    assert_eq!(row["tuning"]["track"], json!(spur), "the trunk is on both paths, so only the spur to B is B's alone: {row:#}");
+
+    // A second route from the junction to C's branch: C's length is no longer unique.
+    let below = low + 3_000_000;
+    let points = [junction, Point { x_nm: b.x_nm, y_nm: below }, Point { x_nm: c.x_nm, y_nm: below }, knee];
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    let other = member_row(&mut session, &group, &to_c);
+    assert_eq!(other["status"], "ambiguous", "{other:#}");
+    let row = member_row(&mut session, &group, &to_b);
+    assert_eq!(row["status"], "measured", "the loop hangs off B's path as a stub: {row:#}");
+    assert_eq!(row["tuning"]["track"], Value::Null, "the trunk {trunk} may be on C's route: {row:#}");
+    let reason = row["tuning"]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("without a measured route are skipped"), "{reason}");
+
+    let revision = session.revision();
+    let error = session
+        .execute(crate::TUNE_TRACK_LENGTH, &json!({"expected_revision":revision,"group":group,"member":to_b,"amplitude_max_nm":3_000_000}))
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams, "{error}");
+    assert!(error.to_string().contains("no segment to tune by default"), "{error}");
+    assert_eq!(session.revision(), revision, "a refusal changes nothing");
+}
+
+/// A to B on one net shares its trunk with a path from A to C through a series resistor. While
+/// both are measured, B's default track is the spur only B uses. A second resistor connected in
+/// parallel with the first leaves C's path with two possible chains and no segments; any chain
+/// starts on A's net, so the trunk may still be on C's route and no track of that net is the
+/// default.
+#[test]
+fn the_default_track_skips_the_nets_of_a_member_whose_chain_is_ambiguous() {
+    use crate::board::route_length::signal_path::tests::{chain_fixture, netted_pad, pad_on, resistor, route_u};
+    let links = [((0, "2"), (1, "1")), ((0, "2"), (2, "1")), ((2, "2"), (3, "1"))];
+    let (mut session, footprints) = chain_fixture(&vec![resistor(); 5], &links);
+    let (a_pad, source, a) = netted_pad(&session, &footprints[0]);
+    let (b_pad, _, b) = netted_pad(&session, &footprints[1]);
+    let (c_pad, load, c) = netted_pad(&session, &footprints[3]);
+    let (_, entry) = pad_on(&session, &footprints[2], source);
+    let (_, exit) = pad_on(&session, &footprints[2], load);
+    let layer = copper_layers(&session)[0];
+    let low = a.y_nm + 3_000_000;
+    let (corner, junction, knee) = (Point { x_nm: a.x_nm, y_nm: low }, Point { x_nm: b.x_nm, y_nm: low }, Point { x_nm: entry.x_nm, y_nm: low });
+    for points in [vec![a, corner, junction, b], vec![junction, knee, entry]] {
+        session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    }
+    route_u(&mut session, exit, c, -3_000_000);
+    let track = |session: &Session, start: Point, end: Point| {
+        view(session)
+            .tracks()
+            .iter()
+            .find(|track| (track.start, track.end) == (start, end) || (track.start, track.end) == (end, start))
+            .map(|track| track.id)
+            .expect("the track is routed")
+    };
+    let (trunk, spur) = (track(&session, corner, junction), track(&session, junction, b));
+    let (to_b, to_c) = (path(&(a_pad.clone(), b_pad)), path(&(a_pad, c_pad)));
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"FANOUT","members":[to_b,to_c],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = created["matching_group"]["id"].clone();
+    let other = member_row(&mut session, &group, &to_c);
+    assert_eq!(other["status"], "measured", "{other:#}");
+    let row = member_row(&mut session, &group, &to_b);
+    assert_eq!(row["tuning"]["track"], json!(spur), "the trunk is on both paths: {row:#}");
+
+    // The fifth resistor in parallel with the third gives C's path two chains.
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    for (from, to) in [((0, "2"), (4, "1")), ((2, "2"), (4, "2"))] {
+        let params = json!({"from":{"symbol":symbols[from.0],"terminal":from.1},"to":{"symbol":symbols[to.0],"terminal":to.1},
+            "expected_revision":session.revision()});
+        session.apply(CONNECT_PINS, &params).unwrap();
+    }
+    crate::board::drc::short_tests::accept_update(&mut session);
+    let other = member_row(&mut session, &group, &to_c);
+    assert_eq!(other["status"], "ambiguous", "{other:#}");
+    assert_eq!(other["segments"], json!([]), "no chain is chosen: {other:#}");
+    let row = member_row(&mut session, &group, &to_b);
+    assert_eq!(row["status"], "measured", "{row:#}");
+    assert_ne!(row["tuning"]["track"], json!(trunk), "{row:#}");
+    assert_eq!(row["tuning"]["track"], Value::Null, "every track of the source net may be on C's route: {row:#}");
+    let reason = row["tuning"]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("without a measured route are skipped"), "{reason}");
 }
 
 /// A group request is checked in order: membership, the member's measurement, then the group

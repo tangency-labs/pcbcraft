@@ -549,3 +549,73 @@ fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
     assert_eq!(s.available("edit.undo"), undo_before);
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), docs_before);
 }
+
+/// Pour coverage on a circular board uses the exact authored circle area (and its exact
+/// intersection with a partial zone) rather than the chord polygon or the 500 nm sub-micron
+/// fill stock inset.
+#[test]
+fn coverage_on_circular_board_uses_exact_circle_area_even_below_one_micron() {
+    use crate::{
+        SET_DRAWING, SET_RULES,
+        board::{arc::Direction, drawing::DrawingArc, rules::Values},
+    };
+
+    let mut s = fixture(Connection::Solid, 0);
+    let drawing = view(&s).drawings().into_iter().find(|d| d.closed).unwrap().id;
+    let zone = view(&s).zones()[0].id;
+    let r = 10_000_000_i64;
+    let circle_pts = [Point { x_nm: -r, y_nm: 0 }, Point { x_nm: r, y_nm: 0 }];
+    let circle_arcs = [0, 1].map(|edge| DrawingArc { edge, center: Point { x_nm: 0, y_nm: 0 }, direction: Direction::Clockwise });
+    s.apply(SET_DRAWING, &json!({"drawing":drawing,"points":circle_pts,"closed":true,"arcs":circle_arcs,"expected_revision":s.revision()})).unwrap();
+
+    // Oversized zone strictly enclosing the 10 mm circle -> denominator must be exact π r².
+    let oversized = [[-15_000_000, -15_000_000], [15_000_000, -15_000_000], [15_000_000, 15_000_000], [-15_000_000, 15_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = Options { remove_unconnected_islands: false, ..view(&s).zones()[0].options };
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"points":oversized,"options":options,"expected_revision":s.revision()})).unwrap();
+
+    let exact_circle_area = std::f64::consts::PI * (r as f64) * (r as f64);
+    for edge_clearance_nm in [250_000_i64, 500, 0] {
+        s.apply(
+            SET_RULES,
+            &json!({"board":view(&s).target.board,"rules":Values { edge_clearance_nm, ..Values::default() },"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        s = poured(s);
+        let v = view(&s);
+        let board = super::super::board_region(v).unwrap();
+        let board_area = board.area().unwrap().value_nm2;
+        assert!((board_area - exact_circle_area).abs() < 1e3, "clearance={edge_clearance_nm}: exact board area {board_area} != {exact_circle_area}");
+
+        let fill = v.filled_zones().unwrap().unwrap();
+        let filled_area: f64 = fill.zones[0].islands.iter().map(|island| island.region.area().unwrap().value_nm2.max(0.0)).sum();
+        let expected_cov = (filled_area / exact_circle_area) * 100.0;
+        let summary = super::summarize_fill(v, &fill).unwrap();
+        let report = s.execute(INSPECT_FILL, &json!({})).unwrap();
+        let reported_cov = report["zone_fill"]["result"]["zones"][0]["coverage_percent"].as_f64().unwrap();
+        assert!(
+            (summary[0].coverage_percent - expected_cov).abs() < 1e-6,
+            "clearance={edge_clearance_nm}: coverage {:.9}% != exact {:.9}%",
+            summary[0].coverage_percent,
+            expected_cov
+        );
+        assert!((reported_cov - summary[0].coverage_percent).abs() < 1e-9);
+    }
+
+    // Partially overlapping zone covering the left half of the circle -> denominator is exact π r² / 2.
+    let left_half =
+        [[-15_000_000, -15_000_000], [0, -15_000_000], [0, 15_000_000], [-15_000_000, 15_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"points":left_half,"expected_revision":s.revision()})).unwrap();
+    s = poured(s);
+    let v = view(&s);
+    let fill = v.filled_zones().unwrap().unwrap();
+    let filled_area: f64 = fill.zones[0].islands.iter().map(|island| island.region.area().unwrap().value_nm2.max(0.0)).sum();
+    let expected_half_cov = (filled_area / (exact_circle_area / 2.0)) * 100.0;
+    let summary = super::summarize_fill(v, &fill).unwrap();
+    assert!(
+        (summary[0].coverage_percent - expected_half_cov).abs() < 1e-5,
+        "half-circle coverage {:.9}% != exact {:.9}%",
+        summary[0].coverage_percent,
+        expected_half_cov
+    );
+}
