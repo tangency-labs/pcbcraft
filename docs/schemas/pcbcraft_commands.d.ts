@@ -3348,7 +3348,8 @@ export interface CommandSignatures {
       "footprint": string;
       "pad": string;
     };
-    "target": ({
+    "pair"?: string;
+    "target"?: ({
       "anchor"?: never;
       "kind": "persistent";
       "net": string;

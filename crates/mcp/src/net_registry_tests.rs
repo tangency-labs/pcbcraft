@@ -2109,7 +2109,8 @@ fn route_length_shares_live_and_headless_reports() {
         [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
     {
         let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == MEASURE_ROUTES).expect("route length is discoverable");
-        assert_eq!(command["params"]["required"], json!(["target"]));
+        // `target` may be left out when `pair` names a saved pair, so nothing is required.
+        assert_eq!(command["params"]["required"], json!([]));
     }
     let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);

@@ -531,6 +531,12 @@ pub(crate) struct CopperEdge {
     /// The barrel's stackup distance, `None` when a stratum between the layers has
     /// no thickness. Always `None` for track and arc edges.
     pub height_nm: Option<i64>,
+    /// The stretch of `object` the edge covers, at `from` and then at `to`: for a track
+    /// sub-segment the fractions of the way from the track's start to its end, for a sub-arc
+    /// the swept angles in radians from the arc's start in its own direction, and `[0, 0]`
+    /// for a barrel. A path walked through a junction partway along a track uses it to
+    /// recover the walked part.
+    pub span: [f64; 2],
 }
 
 /// One track or arc on the net with its full centerline or swept length.
@@ -1154,7 +1160,7 @@ pub(crate) fn topology_in(
         }
         let id = identity(&item.name)?;
         let layer = item.layers[0];
-        let edge = |from: usize, to: usize, kind: EdgeKind, length_nm: f64, width_nm: i64| CopperEdge {
+        let edge = |from: usize, to: usize, kind: EdgeKind, length_nm: f64, width_nm: i64, span: [f64; 2]| CopperEdge {
             from,
             to,
             object: id,
@@ -1164,6 +1170,7 @@ pub(crate) fn topology_in(
             layer,
             barrel_to: None,
             height_nm: None,
+            span,
         };
         if let Some(track) = tracks.get(&id) {
             let mut points: Vec<(f64, i64, i64, usize)> = Vec::new();
@@ -1191,7 +1198,7 @@ pub(crate) fn topology_in(
                     builder.join(a.3, b.3);
                     continue;
                 }
-                edges.push(edge(a.3, b.3, EdgeKind::Track, length_nm, track.width_nm));
+                edges.push(edge(a.3, b.3, EdgeKind::Track, length_nm, track.width_nm, [a.0, b.0]));
             }
         } else if let Some(arc) = arcs.get(&id) {
             let Some(arc_geometry) = item.contour.arc_geometry() else { continue };
@@ -1215,7 +1222,7 @@ pub(crate) fn topology_in(
                     builder.join(pair[0].1, pair[1].1);
                     continue;
                 }
-                edges.push(edge(pair[0].1, pair[1].1, EdgeKind::Arc, radius * span, arc.width_nm));
+                edges.push(edge(pair[0].1, pair[1].1, EdgeKind::Arc, radius * span, arc.width_nm, [pair[0].0, pair[1].0]));
             }
         }
     }
@@ -1244,6 +1251,7 @@ pub(crate) fn topology_in(
                 layer: layer_a,
                 barrel_to: Some(layer_b),
                 height_nm: stackup.distance(layer_a, layer_b),
+                span: [0., 0.],
             });
         }
     }

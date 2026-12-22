@@ -26,6 +26,13 @@ it changes no revision, history or saved bytes, works headless and in the live e
 - `from` and `to` are optional, but come together. Without them the report
   has net totals only. A pad that is not on the net is refused with
   `not_found`, and a lone `from` or `to` with `invalid_params`.
+- `pair` is optional: the UUID of a saved differential pair. It adds the
+  [pair bend skew](#pair-bend-skew) to the report. With `pair`, `target` may be
+  omitted and then addresses the pair's positive net, or its negative net when
+  the positive one is retired or cannot be resolved, so the `pair` section
+  still reports each side's status. An unknown pair is
+  refused with `not_found`, and a request with neither `target` nor `pair`
+  with `invalid_params`.
 
 ## Report
 
@@ -101,7 +108,8 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
   are not listed in `path`; they count in `totals`.
 - **Zones** have no routed length; see `ambiguous` above.
 
-Lengths are geometric: no propagation delay or skew is computed.
+Lengths are geometric: no propagation delay is computed, and skew only for a
+`pair`; see [Pair bend skew](#pair-bend-skew).
 [Length-matching groups](../formats/matching-groups.md#evaluating-groups) are
 evaluated by `pcb.matching_group_report`, which measures each member net as
 `path` here. A differential pair member measures both of its nets this way and
@@ -109,6 +117,78 @@ reports their mean as its length, with the skew between them; see
 [pair members](../formats/matching-groups.md#pair-members). Straight track records in project inspection also carry
 `length_nm`, so a caller can sum a selection without this command; see
 [board commands](../automation/board-commands.md#footprint-moves-and-dragged-tracks).
+
+## Pair bend skew
+
+With `pair`, the report adds a `pair` section that shows where a routed
+differential pair's skew comes from. Each conductor of a bend is a different
+length: the outer one goes further round. The section lists each bend both
+conductors take together and the skew it adds, so a tuner or a designer can see
+which bends cause the mismatch and whether later bends cancel it.
+
+```json
+{"command": "pcb.measure_routes", "params": {"pair": "<pair uuid>"}}
+```
+
+Each side is measured between its net's only two pads, exactly as a
+[matching-group pair member](../formats/matching-groups.md#pair-members) is.
+Only the stretch of each track or arc that the path walks counts, so a path
+that joins a track partway along, at a T-junction, bends where it joins and
+leaves the rest of the track out. A stub that meets a track or arc partway
+along the path does not split it: the arc is still one bend.
+The section has `pair` (the UUID), `name`, `status`, `reasons`, and:
+
+| Field | Meaning |
+| --- | --- |
+| `skew_nm` | The positive side's routed path length minus the negative side's; `null` unless both are measured. |
+| `bend_skew_nm` | The skew all coupled bends add together, including any beyond the 1000 listed in `bends`, summed before rounding; `null` unless `measured`. |
+| `other_skew_nm` | `skew_nm` minus the unrounded `bend_skew_nm`: what uncoupled bends (such as the steps at the pads and via pairs) and straight runs of different length add; `null` unless `measured`. |
+| `positive`, `negative` | Each side's `net`, `net_name`, `status`, `length_nm`, `bends` (all its bends) and `uncoupled_bends` (bends that pair with no bend of the other side). |
+| `bends` | The bends the pair takes together, in order from the positive side's first pad, up to 1000, with `bend_total` and `bends_omitted`. |
+
+Each entry of `bends` has `index`, `kind` (`corner` or `arc`), `layer`, `at`
+(the centerline corner, midway between the two conductors' corners, or the
+arcs' common centre), `angle_deg` (how far the route turns), `inner`
+(`positive` or `negative`), `pitch_nm` (centre to centre through the bend),
+`inner_length_nm`, `outer_length_nm` and `skew_nm`: the positive conductor's
+length through the bend minus the negative one's, so it is positive where the
+positive conductor runs outside.
+
+- **Arcs.** Two concentric arcs that start on one radius are one bend. Each
+  conductor's length through it is its arc's swept length, so a 90° bend adds
+  `(π/2) × pitch`.
+- **Corners.** Two sharp corners on one bisector, the conductors parallel
+  before and after at one pitch, are one bend when the cross-sections through
+  the inner corner, square to each leg, land on the outer conductor's legs.
+  Corners on aligned lines whose conductors never run beside each other stay
+  uncoupled. The lengths are measured between those cross-sections: zero for
+  the inner conductor and `2 × pitch × tan(angle / 2)` for the outer one, so a
+  45° corner adds
+  `0.83 × pitch` and a 90° corner `2 × pitch`. A 90° turn chamfered into two
+  45° corners adds `1.66 × pitch`.
+- **Pairing.** A bend of one conductor pairs with a bend of the other when both
+  are on one layer and turn by the same angle from parallel legs. The negative
+  side is walked from the end nearer the positive side's first pad, so the two
+  may be routed in opposite directions. Bends that pair with nothing, such as
+  the steps from the pads onto the pair and to a via pair, are counted in
+  `uncoupled_bends`, and their skew is in `other_skew_nm`.
+
+`status` is:
+
+- `measured`: both sides are measured and the bends pair up.
+- `unmatched`: both sides are measured, but the bends cannot be paired without
+  guessing. A bend pairs with more than one bend of the other side, the paired
+  bends come in a different order on the two sides, or one conductor bends on
+  its own between two paired bends with no via between them, so the conductors
+  do not run side by side there. `skew_nm` is still reported; the bend fields
+  are `null` and `bends` is empty. The reason names where.
+- a side's status, positive side first, when it is not measured
+  (`not_connected`, `ambiguous`, `unsupported` or `unavailable`), with that
+  side's reasons prefixed by `positive:` or `negative:`.
+
+A pair that needs review is still measured, and `reasons` says so. The report
+changes nothing, and the `conventions` gain a `pair_bends` entry stating these
+rules.
 
 ## Signal paths through series parts
 

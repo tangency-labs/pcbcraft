@@ -708,8 +708,11 @@ routed path between them with its per-layer lengths, the vias it crosses and
 the stubs that leave it. A track ending inside a pad is measured from its own
 end, arcs by swept length, and barrels separately with a `with_vias_nm` total.
 Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
-`not_connected`. The read-only report is identical headless and live and kept
-with `inspect: false`; see [Route length](pcb/route-length.md).
+`not_connected`. Given a saved differential `pair`, it also reports the pair's
+skew and each bend both conductors take together, with its inner and outer
+length and the skew it adds; `target` then defaults to the positive net. The
+read-only report is identical headless and live and kept with
+`inspect: false`; see [Route length](pcb/route-length.md).
 
 `pcb.round_track_corners` replaces corners between selected straight segments
 with tangent arcs of `radius_nm` or `radius_widths`, concentric for both
