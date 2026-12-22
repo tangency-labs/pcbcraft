@@ -375,6 +375,11 @@ impl Catalog {
         self.definitions.iter().any(|class| !class.authored_intent.is_empty())
     }
 
+    /// Whether any class carries a current or temperature-rise target, which needs a newer project header.
+    pub(crate) fn has_sizing(&self) -> bool {
+        self.definitions.iter().any(|class| class.authored_intent.has_sizing())
+    }
+
     /// Whether any class carries thermal settings.
     pub fn has_thermal(&self) -> bool {
         self.definitions.iter().any(|class| !class.thermal.is_empty())
