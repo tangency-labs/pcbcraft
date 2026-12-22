@@ -366,6 +366,10 @@
   autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
   its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
   [Specctra DSN export](../formats/specctra-dsn-export.md).
+- `pcb.export_idf` writes the board as IDF 3.0 board and library files for mechanical tools: outline,
+  cutouts, drilled holes, keepouts and placements with side and rotation, and each part's courtyard
+  outline with its recorded height. Parts without a height are listed, not given one. Importing IDF
+  and a GUI entry are not available yet. See [IDF export](../formats/idf-export.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

@@ -145,6 +145,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::dxf::EXPORT_DXF
             | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::idf::EXPORT_IDF
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::CHECK_OUTPUT_ORIGINS

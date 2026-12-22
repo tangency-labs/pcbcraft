@@ -1170,6 +1170,11 @@ fn board_cases(coverage: &mut Coverage) {
         &s,
         &[(pcbcraft_engine::board::via_nets::INSPECT_VIA_CONTACTS, Payload("vias"), json!({"board":board,"vias":[via],"expected_revision":null}))],
     );
+    // IDF needs a recorded board thickness, so the fixture records one before the export.
+    let mut setup = state["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    seed(&mut s, "pcb.set_board_setup", json!({"setup":setup}));
+    coverage.run(&s, &[("pcb.export_idf", Payload("idf"), json!({}))]);
 }
 
 /// Resolve a named schematic bus to its board connections and pads through both dispatchers.

@@ -361,9 +361,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
             }
             board::fabrication::drawing::EXPORT_FABRICATION_DRAWING => json!({"board":board}),
-            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING | board::idf::EXPORT_IDF => {
                 // A read refused the same way on both hosts: the fixture board has no placed
-                // part and no outline. The successful runs are in the tests of each drawing.
+                // part, no outline and no recorded thickness. The successful runs are in the tests of
+                // each export.
                 let params = json!({"board":board});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");

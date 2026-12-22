@@ -84,6 +84,9 @@ fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: 
         pcbcraft_engine::board::fill::INSPECT_FILL => {
             "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
         }
+        pcbcraft_engine::board::idf::EXPORT_IDF => {
+            "The IDF export exceeds the 16 MiB live reply limit. Save the project and run pcb.export_idf in a headless session."
+        }
         pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
             "The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog."
         }
@@ -1336,6 +1339,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                     id,
                     pcbcraft_engine::board::fill::INSPECT_FILL
                         | pcbcraft_engine::schematic_pdf::EXPORT_PDF
+                        | pcbcraft_engine::board::idf::EXPORT_IDF
                         | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
                 ) {
                     let size_start = Instant::now();
@@ -1959,6 +1963,50 @@ mod reply_size_tests {
             let error = run(size - 1).unwrap_err();
             assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
             assert!(error.message().contains("`sheet`"));
+            assert_eq!(run(size).unwrap(), reply);
+        }
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+    }
+
+    /// Both socket paths refuse an IDF file pair one byte over the live frame with `cap_exceeded`
+    /// and the headless route, answer it at its exact size, and leave the project untouched.
+    #[test]
+    fn idf_export_reply_limit_includes_the_envelope() {
+        use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, board::idf::EXPORT_IDF, board::setup::LayerPurpose};
+
+        let mut editor = TestEditor(Session::default());
+        let apply = |session: &mut Session, command: &str, mut params: Value| {
+            if command != "project.new" {
+                params["expected_revision"] = json!(session.revision());
+            }
+            session.apply(command, &params).unwrap();
+        };
+        apply(&mut editor.0, "project.new", json!({"create_board":true}));
+        apply(&mut editor.0, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        let mut setup = editor.0.inspect()["project"]["board"]["setup"].clone();
+        setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+        apply(&mut editor.0, SET_BOARD_SETUP, json!({"setup":setup}));
+        let layers = editor.0.snapshot().unwrap().boards().next().unwrap().setup().unwrap().layers().to_vec();
+        let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}]);
+        apply(&mut editor.0, ADD_DRAWING, json!({"layer":outline,"points":points,"closed":true}));
+
+        let request = json!({"method":"engine.execute","params":{"command":EXPORT_IDF,"params":{},"inspect":false}});
+        let before = editor.0.snapshot().unwrap();
+        let reply = editor.0.execute(EXPORT_IDF, &json!({})).unwrap();
+        let size = serde_json::to_vec(&success_reply(&request, reply.clone())).unwrap().len();
+        for timed in [false, true] {
+            let mut run = |limit| {
+                let authorize = || panic!("IDF export requested commit authority");
+                if timed {
+                    call_editor_with_commit_limit_timed(&mut editor, &request, limit, &mut EditorTiming::default(), authorize)
+                } else {
+                    call_editor_with_commit_limit(&mut editor, &request, limit, authorize)
+                }
+            };
+            let error = run(size - 1).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::CapExceeded.as_str(), "timed={timed}");
+            assert!(error.message().contains("pcb.export_idf") && error.message().contains("headless"), "{error}");
             assert_eq!(run(size).unwrap(), reply);
         }
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
