@@ -613,6 +613,12 @@ pub(crate) fn zone_length(ui: &mut Ui, field: (&str, &str), value: i64, unit: un
     )
 }
 
+/// Outline pullback lengths accept 0 through `MAX_OUTLINE_PULLBACK_NM` with the same unit parser.
+pub(crate) fn pullback_length(ui: &mut Ui, field: (&str, &str), value: i64, unit: units::Unit, source: (u64, bool)) -> (Option<i64>, bool) {
+    let (label, handle) = field;
+    length_edit(ui, (label, handle, Some(handle)), value, 0..=pcbcraft_engine::board::zones::MAX_OUTLINE_PULLBACK_NM, unit, source, false)
+}
+
 /// A disabled clearance override no longer has an applicable input or validation error.
 pub(crate) fn discard_zone_length(ui: &Ui, field: (&str, &str)) {
     let id = ui.scope_id().with(field);

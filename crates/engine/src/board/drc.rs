@@ -854,10 +854,10 @@ fn capture_class_rules(
 }
 
 impl BoardView<'_> {
-    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
-    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
-    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
-    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+    /// Validate strictly closed stock for synchronous opt-in operations (whole-board and
+    /// outline-tied plane generation). Bounds the resolver's pairwise work before admitting input,
+    /// including footprint paths.
+    fn validated_closed_outline(self) -> Result<Outline, String> {
         const MAX_PATHS: usize = 128;
         const MAX_VERTICES: usize = 4096;
         const MAX_CONTOURS: usize = 64;
@@ -916,6 +916,14 @@ impl BoardView<'_> {
         if stock.is_empty() {
             return Err("Draw a closed Board Outline before generating a full-board zone.".into());
         }
+        Ok(outline)
+    }
+
+    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
+    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
+    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
+    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+        let outline = self.validated_closed_outline()?;
         // Voids are enclosed and cannot widen their aggregate envelope. Each contour carries
         // its exact integer extrema; keep those rather than rounding the kernel's millimetres
         // back to nanometres, which could expand a coordinate past the native limit.
@@ -925,6 +933,39 @@ impl BoardView<'_> {
             .map(|polygon| polygon.bounds)
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
             .ok_or_else(|| "The Board Outline has no closed contours.".into())
+    }
+
+    /// Resolve the sole straight closed exterior contour of the board stock, ignoring enclosed
+    /// cutouts (which normal fill clips). Refuses open, curved, self-crossing or multi-exterior
+    /// outlines. Any circular-arc edge, on the exterior or on a cut-out, is refused up front:
+    /// the contour resolver below works on vertices only and would flatten an arc to its chord.
+    pub(super) fn closed_stock_exterior(self) -> Result<Vec<Point>, String> {
+        const CURVED: &str = "An outline-tied or pulled-back plane needs a Board Outline of straight edges; curved Board Outline edges, including circular cut-outs, are not supported. Replace the arcs with straight segments, break the outline tie, or draw an ordinary zone.";
+        // Footprint-owned outline paths carry no arcs, so the authored drawings decide this.
+        if self.authored_outline().iter().any(|drawing| !drawing.arcs.is_empty()) {
+            return Err(CURVED.into());
+        }
+        let outline = self.validated_closed_outline()?;
+        if outline.polygons.iter().any(|polygon| polygon.curved) {
+            return Err(CURVED.into());
+        }
+        let paths: Vec<_> = outline
+            .polygons
+            .iter()
+            .map(|polygon| pcbcraft_geometry::substrate::OutlinePath {
+                points: polygon.edges.iter().map(|edge| pcbcraft_geometry::substrate::BoardPoint([edge.start().x_nm, edge.start().y_nm])).collect(),
+                closed: true,
+            })
+            .collect();
+        let exteriors = pcbcraft_geometry::substrate::outline_exteriors(&paths).map_err(|error| format!("Invalid Board Outline: {error}"))?;
+        match exteriors.as_slice() {
+            [] => Err("Draw a closed Board Outline before generating a full-board zone.".into()),
+            [sole] => Ok(sole.iter().map(|&pcbcraft_geometry::substrate::BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect()),
+            _ => Err(
+                "The Board Outline has multiple separate exteriors. An outline-tied or pulled-back plane requires a single closed exterior contour."
+                    .into(),
+            ),
+        }
     }
 
     /// Native and isolated browser zone diagnostics share the same stable finding mapping.

@@ -124,6 +124,10 @@ fn indexed_compare_matches_mixed_copper_contact_oracle() {
 /// last two share a second net, on a two-layer board with an accepted baseline. Built through
 /// the shared production commands.
 pub(crate) fn routed_fixture() -> Session {
+    routed_fixture_with_layers(2)
+}
+
+pub(crate) fn routed_fixture_with_layers(layers: usize) -> Session {
     let mut session = super::super::ratsnest::tests::fixture();
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
     session
@@ -133,7 +137,7 @@ pub(crate) fn routed_fixture() -> Session {
         )
         .unwrap();
     session
-        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":layers,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
         .unwrap();
     session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
     session

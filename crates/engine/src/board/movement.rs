@@ -70,12 +70,29 @@ impl MovePlan {
         {
             return Err(invalid("Unlock the affected copper before moving this selection."));
         }
+        if let Some(tied) = view.zones().iter().find(|z| items.zones.contains(&z.id) && z.outline_tie.is_some()) {
+            let outline = view.authored_outline();
+            let owners = view.footprint_exterior_owners();
+            let has_outline = !outline.is_empty() || !owners.is_empty();
+            let outline_moves = outline.iter().all(|d| items.drawings.contains(&d.id)) && owners.iter().all(|id| items.footprints.contains(id));
+            if !has_outline || !outline_moves {
+                return Err(invalid(format!(
+                    "Zone {} is tied to the Board Outline. Break the outline tie in Properties before moving it independently.",
+                    tied.id
+                )));
+            }
+        }
         Ok(Self { source, target, items, carried, stationary: std::sync::OnceLock::new() })
     }
     /// Translate from the original coordinates, never from a previous preview. Selected tracks
     /// move rigidly once; unselected track ends on selected pads follow the existing carry policy.
     /// Out-of-range coordinates refuse the whole disposable candidate.
     pub fn at(&self, delta: Point) -> Result<Arc<Project>, CommandError> {
+        self.finish_preview(self.translated(delta)?, false)
+    }
+    /// Translate only the explicit selection. The profile may be temporarily invalid until
+    /// dimension followers (including their footprint cutouts) reach their final positions.
+    fn translated(&self, delta: Point) -> Result<Arc<Project>, CommandError> {
         if delta == (Point { x_nm: 0, y_nm: 0 }) {
             return Ok(self.source.clone());
         }
@@ -141,7 +158,12 @@ impl MovePlan {
     /// selection without tracks or vias, or a zero delta, previews exactly like [`Self::at`].
     /// The preview does not check detachment, locks or shorts; the command still does.
     pub fn connected_at(&self, delta: Point) -> Result<Arc<Project>, CommandError> {
-        let candidate = self.at(delta)?;
+        self.finish_preview(self.translated_with_contacts(delta)?, false)
+    }
+    /// Translate the explicit selection and reshape attached track legs for `preserve_contacts`.
+    /// Like [`Self::translated`], the returned profile may remain unfinished until followers move.
+    fn translated_with_contacts(&self, delta: Point) -> Result<Arc<Project>, CommandError> {
+        let candidate = self.translated(delta)?;
         if Arc::ptr_eq(&candidate, &self.source) || self.items.tracks.is_empty() && self.items.vias.is_empty() {
             return Ok(candidate);
         }
@@ -149,15 +171,30 @@ impl MovePlan {
         self.reshape_tracks(&mut next, delta)?;
         Ok(Arc::new(next))
     }
+    /// Preview the complete drag, moving dimension followers before synchronizing tied planes.
+    /// Use this entry point when followers may be needed to keep a tied Board Outline valid.
+    pub fn followed_at(&self, delta: Point, preserve_contacts: bool) -> Result<Arc<Project>, CommandError> {
+        let translated = if preserve_contacts { self.translated_with_contacts(delta)? } else { self.translated(delta)? };
+        self.followed(translated)
+    }
     /// A preview from [`Self::at`] or [`Self::connected_at`] with the parts that follow the
     /// selection to keep driving dimensions (see `relations::follow`) and their track ends, placed
-    /// as the committed move places them. An error is the refusal the command would give.
+    /// as the committed move places them. On a board with outline-tied planes where followers are
+    /// needed to keep the outline valid, call [`Self::followed_at`] instead so tied-plane sync
+    /// runs after followers move. An error is the refusal the command would give.
     pub fn followed(&self, shown: Arc<Project>) -> Result<Arc<Project>, CommandError> {
-        if Arc::ptr_eq(&shown, &self.source) || shown.board.relations.is_none() {
+        self.finish_preview(shown, true)
+    }
+    /// Optionally move dimension followers on `shown` and then synchronize outline-tied zones.
+    fn finish_preview(&self, shown: Arc<Project>, follow: bool) -> Result<Arc<Project>, CommandError> {
+        if Arc::ptr_eq(&shown, &self.source) {
             return Ok(shown);
         }
         let mut next = Arc::unwrap_or_clone(shown);
-        self.follow_selection(&mut next)?;
+        if follow {
+            self.follow_selection(&mut next)?;
+        }
+        super::plane_zone::sync_tied_zones(&self.source, &mut next)?;
         Ok(Arc::new(next))
     }
     /// Move the parts that follow the selection in `next`, a candidate of this plan, and bring the
@@ -283,16 +320,17 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
         view.require_linear_copper().map_err(CommandError::Unavailable)?;
     }
     let plan = MovePlan::new(source.clone(), target, items)?;
-    let candidate = plan.at(delta)?;
+    let candidate = plan.translated(delta)?;
     if Arc::ptr_eq(&candidate, source) {
         return Ok(None);
     }
-    let mut next = candidate.as_ref().clone();
+    let mut next = Arc::unwrap_or_clone(candidate);
     let reshaped = if preserve_contacts { plan.reshape_tracks(&mut next, delta)? } else { BTreeSet::new() };
     if preserve_contacts && next.board == source.board {
         return Ok(None);
     }
     let (followers, followed) = plan.follow_selection(&mut next)?;
+    super::plane_zone::sync_tied_zones(source, &mut next)?;
     let mut footprints = plan.items.footprints.clone();
     footprints.extend(followers);
     let (mut tracks, mut vias) = (next.board.tracks.clone(), next.board.vias.clone());

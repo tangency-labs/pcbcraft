@@ -62,7 +62,15 @@ existing footprint movement policy.
 
 With a zone selected, **Properties** edits its net, copper layers, priority,
 clearance override, thermal gap, spoke width, connection style and
-[island removal](#island-removal). Lengths use the selected display units and accept explicit unit suffixes.
+[island removal](#island-removal). When a plane zone is tied to the Board
+Outline, **Properties** also shows its **Outline pullback** and a **Break
+outline tie** action. While tied, an accepted Board Outline edit regenerates the zone
+with the same pullback in the same undo step. An edit the zone cannot follow is
+[refused in full](reference-planes.md#generate-a-full-board-zone). Direct edits to the
+zone's outline or independent moves are refused until you break the tie. Breaking the
+tie is one undoable edit (`pcb.set_zone` with `outline_tie: null`), after which
+the zone behaves like an ordinary fixed polygon and future outline edits leave
+it unchanged. Lengths use the selected display units and accept explicit unit suffixes.
 Island area is shown in mm². Each committed change is one undoable transaction;
 the resulting fill is recalculated from the new saved intent.
 
@@ -105,6 +113,9 @@ zone lie edge to edge on the same net. Run DRC afterwards to check that the
 filled copper still connects the way you want.
 The outlines are stored in whole nanometres, so a corner made on a slanted edge
 can lie up to 1 nm beside that edge.
+For an outline-tied plane, **Split zone**, **Subtract shape from zone** and
+**Merge zones** require breaking the outline tie first; **Split zone by layer**
+and **Copy zone to layer** keep the outline tie on each resulting layer.
 
 The stored net UUID follows the existing registry's anchored continuation after
 a split. When an edit merges the zone's net into a fresh identity, or an

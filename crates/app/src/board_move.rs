@@ -375,10 +375,8 @@ impl PcbApp {
                 let delta = Point { x_nm: at.x_nm - d.anchor.x_nm, y_nm: at.y_nm - d.anchor.y_nm };
                 if delta != d.delta {
                     d.delta = delta;
-                    let shown = if d.preserve { d.plan.connected_at(delta) } else { d.plan.at(delta) };
-                    // The followers that keep driving dimensions show before release, as the command places them.
-                    let shown = shown.and_then(|shown| d.plan.followed(shown));
-                    match shown {
+                    // Resolve the profile after driving dimensions place their followers, just as on release.
+                    match d.plan.followed_at(delta, d.preserve) {
                         Ok(shown) => {
                             d.shown = shown;
                             d.error = None;

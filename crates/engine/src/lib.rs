@@ -448,6 +448,10 @@ enum ParamKind {
     BoardSetup,
     SilkscreenSettings,
     ZoneOptions,
+    /// Non-negative inward pullback from the Board Outline in nanometres (0..=100_000_000).
+    OutlinePullback,
+    /// Board Outline tie record (`{pullback_nm}`) or `null` to break the tie.
+    OutlineTie,
     ZonePoints,
     ZoneHoles,
     ZoneIds,
@@ -950,6 +954,8 @@ impl ParamKind {
                 json!({"type":"string","enum":["resistance","capacitance","inductance","voltage","current","power","frequency","time","length","temperature","ratio"]})
             }
             Self::ZoneOptions => board::zones::options_schema(),
+            Self::OutlinePullback => board::zones::pullback_schema(),
+            Self::OutlineTie => board::zones::outline_tie_schema(),
             Self::ZonePoints => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_POINTS);
                 schema["minItems"] = json!(3);
@@ -1995,6 +2001,20 @@ impl ParamKind {
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
                 .map_err(|_| "must contain complete zone options")
                 .and_then(|options| options.validate().map_err(|_| "zone option values are out of range")),
+            Self::OutlinePullback => value
+                .as_i64()
+                .filter(|n| (0..=board::zones::MAX_OUTLINE_PULLBACK_NM).contains(n))
+                .map(|_| ())
+                .ok_or("must be an integer from 0 to 100000000 nm"),
+            Self::OutlineTie => {
+                if value.is_null() {
+                    Ok(())
+                } else {
+                    serde_json::from_value::<board::zones::OutlineTie>(value.clone())
+                        .map_err(|_| "must be null or {pullback_nm}")
+                        .and_then(|tie| tie.validate().map_err(|_| "pullback_nm must be from 0 to 100000000 nm"))
+                }
+            }
             Self::ClassRules => serde_json::from_value::<net_classes::Rules>(value.clone())
                 .map_err(|_| "must contain supported integer-nanometre class rules")
                 .and_then(|rules| net_classes::validate_rules(&rules).map_err(|_| "class dimensions are invalid or contradictory")),
@@ -5201,6 +5221,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param { name: "net", required: false, summary: "Registered net UUID", kind: ParamKind::DrawingId },
             Param { name: "target", required: false, summary: "Scoped persistent net or current derived anchor", kind: ParamKind::ClassTarget },
             Param { name: "options", required: false, summary: "Replace all zone settings; omitted retains settings", kind: ParamKind::ZoneOptions },
+            Param {
+                name: "outline_tie",
+                required: false,
+                summary: "Tie the zone to the Board Outline with {pullback_nm}, or pass null to break an existing tie; omitted retains the current tie",
+                kind: ParamKind::OutlineTie,
+            },
         ],
     },
     Command {
@@ -7315,6 +7341,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             },
             Param { name: "options", required: false, summary: "Identical zone options to the reviewed preview", kind: ParamKind::ZoneOptions },
             Param {
+                name: "pullback_nm",
+                required: false,
+                summary: "Inward pullback from the Board Outline in integer nanometres (0 to 100000000); defaults to 0",
+                kind: ParamKind::OutlinePullback,
+            },
+            Param {
+                name: "tie_to_outline",
+                required: false,
+                summary: "When true, keep the generated plane tied to the Board Outline so outline edits regenerate it in the same undo step; defaults to false",
+                kind: ParamKind::Closed,
+            },
+            Param {
                 name: "acceptance",
                 required: true,
                 summary: "Exact acceptance digest from pcb.preview_plane_zone",
@@ -7341,6 +7379,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Complete ordinary zone settings; omitted uses defaults",
                 kind: ParamKind::ZoneOptions,
+            },
+            Param {
+                name: "pullback_nm",
+                required: false,
+                summary: "Inward pullback from the Board Outline in integer nanometres (0 to 100000000); defaults to 0",
+                kind: ParamKind::OutlinePullback,
+            },
+            Param {
+                name: "tie_to_outline",
+                required: false,
+                summary: "When true, preview a plane tied to the Board Outline so outline edits regenerate it in the same undo step; defaults to false",
+                kind: ParamKind::Closed,
             },
         ],
     },
@@ -13058,6 +13108,10 @@ impl Session {
         allow_regeneration: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
         use board::relations;
+        // Only the outer candidate has all drawings and footprint poses in their final locations.
+        if let Some(previous) = previous {
+            board::plane_zone::sync_tied_zones(previous, project)?;
+        }
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if had_relations || project.board.relations.is_some() || !input.choices.is_empty() || input.review {
             relations::verify_final_with_contacts(previous, project, revision, input, contacts)?

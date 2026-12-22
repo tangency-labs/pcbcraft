@@ -237,6 +237,7 @@ impl Draft {
         self.choices = None;
         self.reaffirmed.retain(|binding| board.reference_binding_state(*binding).is_some_and(|state| state != ReferenceBindingState::Ready));
         self.generation.option_input_pending = false;
+        self.generation.pullback_input_pending = false;
         self.generation.reset_option_input = true;
         self.invalidate_review();
     }
@@ -254,7 +255,10 @@ struct Generation {
     review: Option<PlaneZoneReview>,
     notice: Option<String>,
     options: Options,
+    pullback_nm: i64,
+    tie_to_outline: bool,
     option_input_pending: bool,
+    pullback_input_pending: bool,
     reset_option_input: bool,
 }
 
@@ -521,7 +525,10 @@ impl Generation {
                 self.notice = None;
                 self.net = None;
                 self.options = Options::new_zone();
+                self.pullback_nm = 0;
+                self.tie_to_outline = false;
                 self.option_input_pending = false;
+                self.pullback_input_pending = false;
                 self.reset_option_input = true;
             }
             // A ready saved default prefills the net; any other saved default needs review and
@@ -539,7 +546,10 @@ impl Generation {
                 self.review = None;
                 self.notice = None;
                 self.options = Options::new_zone();
+                self.pullback_nm = 0;
+                self.tie_to_outline = false;
                 self.option_input_pending = false;
+                self.pullback_input_pending = false;
                 self.reset_option_input = true;
             }
             if needs_review {
@@ -547,28 +557,52 @@ impl Generation {
             }
             if let Some(layer) = self.layer {
                 let key = format!("{HANDLE}:generate:options");
+                let pullback_handle = format!("{HANDLE}:generate:pullback");
                 let before = self.options.clone();
+                let tie_before = self.tie_to_outline;
+                let pullback_before = self.pullback_nm;
                 controls::named_collapsing(ui, "plane_zone_options", "Zone settings", false, None, key.clone(), |ui| {
                     ui.push_id(layer, |ui| {
-                        if std::mem::take(&mut self.reset_option_input) {
+                        let reset_inputs = std::mem::take(&mut self.reset_option_input);
+                        if reset_inputs {
                             crate::board_zones::discard_options_input(ui, &key);
+                            crate::board_panels::properties::discard_zone_length(ui, ("Outline pullback", &pullback_handle));
                         }
                         self.option_input_pending =
                             crate::board_zones::edit_options(ui, &mut self.options, &key, unit, (revision, true), choices.min_track_width_nm);
+                        let tie_toggle = controls::checkbox(ui, &mut self.tie_to_outline, "Tie to Board Outline");
+                        automation::publish(ui, &tie_toggle, format!("{HANDLE}:generate:tie_to_outline"));
+                        ui.label("Outline pullback");
+                        let (next_pullback, pullback_waiting) = crate::board_panels::properties::pullback_length(
+                            ui,
+                            ("Outline pullback", &pullback_handle),
+                            self.pullback_nm,
+                            unit,
+                            (revision, true),
+                        );
+                        if let Some(pullback) = next_pullback {
+                            self.pullback_nm = pullback;
+                        }
+                        self.pullback_input_pending = pullback_waiting;
                     });
                 });
-                if self.option_input_pending || self.options != before {
+                if self.option_input_pending
+                    || self.pullback_input_pending
+                    || self.options != before
+                    || self.tie_to_outline != tie_before
+                    || self.pullback_nm != pullback_before
+                {
                     self.review = None;
                     self.notice = None;
                 }
-                if self.option_input_pending {
+                if self.option_input_pending || self.pullback_input_pending {
                     ui.label(shell::dim("Finish or cancel the input in Zone settings before previewing."));
                 }
             }
             let mut action = None;
             if controls::named_button(
                 ui,
-                available && self.layer.is_some() && self.net.is_some() && !self.option_input_pending,
+                available && self.layer.is_some() && self.net.is_some() && !self.option_input_pending && !self.pullback_input_pending,
                 "Preview whole-board zone",
                 format!("{HANDLE}:generate:preview"),
             )
@@ -600,18 +634,23 @@ impl Generation {
 fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
     let plan = &review.plan;
     properties::section(ui, "Zone preview");
-    // Engine review points 0 and 2 are opposite corners of the canonical rectangle.
-    let [lower, _, upper, _] = plan.points;
+    let bounds = plan.points.iter().fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |[min_x, min_y, max_x, max_y], p| {
+        [min_x.min(p.x_nm), min_y.min(p.y_nm), max_x.max(p.x_nm), max_y.max(p.y_nm)]
+    });
     let length = |nm| units::label(nm, unit);
-    ui.label(format!("Envelope: X {} to {}, Y {} to {}", length(lower.x_nm), length(upper.x_nm), length(lower.y_nm), length(upper.y_nm)))
-        .on_hover_text(format!("Exact envelope: X {} to {} nm, Y {} to {} nm", lower.x_nm, upper.x_nm, lower.y_nm, upper.y_nm));
+    ui.label(format!("Envelope: X {} to {}, Y {} to {}", length(bounds[0]), length(bounds[2]), length(bounds[1]), length(bounds[3])))
+        .on_hover_text(format!("Exact envelope: X {} to {} nm, Y {} to {} nm", bounds[0], bounds[2], bounds[1], bounds[3]));
+    let exact = |nm| units::edit_label(nm, unit);
+    if plan.pullback_nm > 0 || plan.tied_to_outline {
+        let mode = if plan.tied_to_outline { "Tied to Board Outline" } else { "Fixed outline" };
+        ui.label(format!("Outline pullback: {} · {mode}", exact(plan.pullback_nm)));
+    }
     let settings = &plan.options;
     let connection = match settings.connection {
         Connection::Thermal => "Thermal",
         Connection::Solid => "Solid",
         Connection::None => "None",
     };
-    let exact = |nm| units::edit_label(nm, unit);
     let clearance = settings.clearance_nm.map_or_else(|| "board rules".to_owned(), exact);
     ui.label(format!("Priority {} · {connection} connection · Clearance: {clearance}", settings.priority));
     ui.label(format!("Thermal gap: {} · Spoke width: {}", exact(settings.thermal_gap_nm), exact(settings.spoke_width_nm)));
@@ -627,6 +666,8 @@ fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
     }
     if let Some(zone) = plan.existing_zone {
         ui.label(format!("Zone {zone} already matches this preview. Confirming it will not edit the board."));
+    } else if plan.tied_to_outline {
+        ui.label("Creates a plane zone tied to the Board Outline. Future outline edits regenerate it with the same pullback in the same undo step until you break the tie in Properties.");
     } else {
         ui.label("Creates one ordinary editable zone. Its fixed outline will not follow future board-outline changes. Normal pouring clips copper to the board and cutouts.");
     }
@@ -647,6 +688,12 @@ impl PcbApp {
             Action::Preview => {
                 generation.review = None;
                 params["options"] = json!(generation.options);
+                if generation.pullback_nm > 0 {
+                    params["pullback_nm"] = json!(generation.pullback_nm);
+                }
+                if generation.tie_to_outline {
+                    params["tie_to_outline"] = json!(true);
+                }
                 match self.session.execute(PREVIEW_PLANE_ZONE, &params).map_err(|error| error.to_string()).and_then(|result| {
                     serde_json::from_value::<PlaneZoneReview>(result).map_err(|error| format!("Could not read zone review: {error}"))
                 }) {
@@ -664,12 +711,21 @@ impl PcbApp {
                         && review.plan.layer == layer
                         && review.plan.net == net
                         && review.plan.options == generation.options
+                        && review.plan.pullback_nm == generation.pullback_nm
+                        && review.plan.tied_to_outline == generation.tie_to_outline
                         && !generation.option_input_pending
+                        && !generation.pullback_input_pending
                 }) else {
                     return;
                 };
                 params["acceptance"] = Value::String(review.acceptance);
                 params["options"] = json!(review.plan.options);
+                if review.plan.pullback_nm > 0 {
+                    params["pullback_nm"] = json!(review.plan.pullback_nm);
+                }
+                if review.plan.tied_to_outline {
+                    params["tie_to_outline"] = json!(true);
+                }
                 self.run(APPLY_PLANE_ZONE, &params);
                 if let Some(error) = self.message.take() {
                     Some(error)
