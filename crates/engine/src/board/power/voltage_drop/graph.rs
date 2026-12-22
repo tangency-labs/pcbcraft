@@ -1346,8 +1346,9 @@ fn join_width_contacts(
         if find(&mut reach, first) == find(&mut reach, second) {
             continue;
         }
+        // `reach` holds only centreline, own-copper, via and land connections: two width-only
+        // contacts between the same pieces both join, so competing routes stay visible.
         join_pair(builder, geometry, a, b, tracks, arcs)?;
-        union(&mut reach, first, second);
     }
     builder.defer_width = true;
     Ok(())

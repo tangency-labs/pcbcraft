@@ -1006,6 +1006,35 @@ fn legs_touching_through_their_width_keep_the_copper_between_them() {
     assert_eq!(path["object_total"], 7, "every drawn track is on the path");
 }
 
+/// A route whose two tips both reach another route's side through their width gives two
+/// competing connections. Both join, so the path is `ambiguous` whatever the item order,
+/// rather than measured through whichever contact came first.
+#[test]
+fn two_width_only_contacts_between_routes_are_both_kept() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    assert!(a.x_nm < b.x_nm - 2_000_000, "the fixture's pads are apart: {a:?} {b:?}");
+    let low = a.y_nm - 3_000_000;
+    let (left, right) = (b.x_nm - 1_000_000, b.x_nm + 1_000_000);
+    route(&mut session, layer, &[a, Point { x_nm: a.x_nm, y_nm: low }, Point { x_nm: right + 2_000_000, y_nm: low }]);
+    // Both tips stop 150 µm short of the base's centreline, inside its 200 µm copper.
+    let tip = low + 150_000;
+    let upper = [
+        Point { x_nm: left, y_nm: tip },
+        Point { x_nm: left, y_nm: b.y_nm },
+        b,
+        Point { x_nm: right, y_nm: b.y_nm },
+        Point { x_nm: right, y_nm: tip },
+    ];
+    route(&mut session, layer, &upper);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let path = &reply["route_length"]["path"];
+    assert_eq!(path["status"], "ambiguous", "{path}");
+}
+
 /// Two routes that meet only where one's copper overlaps the other's side, with nothing else
 /// linking them, still connect there.
 #[test]
