@@ -25,10 +25,11 @@ shows the reason and only the next steps that can help. The engine resolves the 
 board with one connected net **All with two or more pads** is a request for one net.
 
 - **Fewer nets**, when the request covers several. The form has no list of nets: set **Nets** to
-  the nets of the selected parts, or cancel, select parts that reach fewer nets and open the form
-  again. If no selection is small enough, name the nets in `pcb.choose_test_points` over MCP.
-- **Fewer points**, when choosing the points ran out of work and not the survey: lower
-  **Points per net**.
+  the nets of the selected parts when they reach fewer nets than all, or cancel, select parts
+  that reach fewer nets and open the form again. If no selection is small enough, name the nets
+  in `pcb.choose_test_points` over MCP.
+- **Fewer points**, when choosing the points ran out of work and not the survey, and
+  **Points per net** is above 1: lower it.
 - **By hand**, always: set **Test point** in
   [Properties](#mark-a-single-pad-or-via) on single pads and vias. It has the test and the side
   the form asked for. **Mark as Test Point** in the context menu does not: it marks for the
@@ -160,8 +161,10 @@ ran out:
   smaller. Its pads and vias can still be
   [marked one at a time](#mark-a-single-pad-or-via): `pcb.set_test_point` with the
   `purpose` and `sides` of the request, or **Test point** in Properties.
-- **The pick.** Ask for fewer points with `per_net`, or name fewer nets in `nets`
-  when the request covers more than one.
+- **The pick.** Ask for fewer points with `per_net` when it is above 1, or name
+  fewer nets in `nets` when the request covers more than one. One point for one
+  net cannot be made smaller: the automatic choice is not available for that net,
+  and its pads and vias can still be marked one at a time.
 
 Like other `pcb.*` edits, the command is refused on boards with stored circular
 tracks or via teardrops.

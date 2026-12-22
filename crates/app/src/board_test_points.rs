@@ -15,8 +15,8 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     CHOOSE_TEST_POINTS, CommandError, Project,
     board::{
-        test_points::choose::{MAX_PER_NET, Remedy},
-        view::BoardTarget,
+        test_points::choose::{MAX_PER_NET, Remedy, covered},
+        view::{BoardTarget, BoardView},
     },
     schematic::Point,
 };
@@ -278,13 +278,17 @@ impl PcbApp {
         let mut params = request.clone();
         params["dry_run"] = json!(true);
         params["expected_revision"] = json!(revision);
-        edit.result = self
-            .session
-            .execute(CHOOSE_TEST_POINTS, &params)
-            .map(|reply| choice(&reply))
-            .map_err(|error| refused(&error, edit.only_selected, edit.selected_nets.len()));
+        let result = self.session.execute(CHOOSE_TEST_POINTS, &params);
+        edit.result = result.map(|reply| choice(&reply)).map_err(|error| refused(&error, self.selection_is_narrower(edit)));
         edit.key = Some((revision, snapshot, request));
         true
+    }
+
+    /// Whether switching `edit` from every net to the nets of its selected parts asks for fewer
+    /// nets on its board as the board is now.
+    fn selection_is_narrower(&self, edit: &Edit) -> bool {
+        !edit.only_selected
+            && self.session.project().and_then(|project| project.board_view(edit.board)).is_some_and(|view| narrower(view, &edit.selected_nets))
     }
 
     /// Render the form and mark the points through the shared engine command at the checked
@@ -334,7 +338,7 @@ impl PcbApp {
                 }
                 Some(error) => {
                     self.message = None;
-                    edit.result = Err(refused(&error, edit.only_selected, edit.selected_nets.len()));
+                    edit.result = Err(refused(&error, self.selection_is_narrower(&edit)));
                 }
             }
         }
@@ -365,17 +369,25 @@ const BY_HAND: &str = "To mark single pads and vias by hand, select one via, or 
 
 /// What the form shows for a refused request: the engine's reason and, for a request the engine
 /// refused for its size, what this form can still do about it.
-fn refused(error: &CommandError, only_selected: bool, selected: usize) -> String {
-    advice(error.to_string(), Remedy::of(error), only_selected, selected)
+fn refused(error: &CommandError, narrower: bool) -> String {
+    advice(error.to_string(), Remedy::of(error), narrower)
+}
+
+/// Whether setting Nets to "Nets of the selected parts" asks for fewer nets than the request
+/// for every net with two or more pads on `view`, as the engine resolves both. The selection may
+/// reach every net, and then switching to it is no smaller.
+pub(crate) fn narrower(view: BoardView<'_>, selected: &BTreeSet<String>) -> bool {
+    let Ok(all) = covered(view, &json!({})) else { return false };
+    !selected.is_empty() && covered(view, &json!({"nets":selected})).is_ok_and(|nets| nets.len() < all.len())
 }
 
 /// `reason`, followed by the next steps `remedy` allows; `reason` alone without one. The engine
 /// resolved the nets and knows which step ran out, so fewer nets and fewer points are offered
 /// only when its remedy has them: a request for every net on a board with one connected net is
-/// a request for one net. The form has no list of nets: it asks for every net, or with
-/// `only_selected` for the nets of the parts that were selected when it opened, of which there
-/// are `selected`. Marking by hand is always possible.
-fn advice(reason: String, remedy: Option<Remedy>, only_selected: bool, selected: usize) -> String {
+/// a request for one net. The form has no list of nets: it asks for every net, or for the nets
+/// of the parts that were selected when it opened, and offers the switch to those only when it
+/// is `narrower`. Marking by hand is always possible.
+fn advice(reason: String, remedy: Option<Remedy>, narrower: bool) -> String {
     let Some(remedy) = remedy else {
         return reason;
     };
@@ -384,7 +396,7 @@ fn advice(reason: String, remedy: Option<Remedy>, only_selected: bool, selected:
         steps.push("To ask for fewer points here, lower Points per net.".into());
     }
     if remedy.fewer_nets {
-        let offered = if !only_selected && selected > 0 { "set Nets to \"Nets of the selected parts\", or " } else { "" };
+        let offered = if narrower { "set Nets to \"Nets of the selected parts\", or " } else { "" };
         steps.push(format!(
             "To ask for fewer nets here, {offered}cancel, select parts that reach fewer nets and open Choose Test Points again. If no selection is small enough, name the nets in `pcb.choose_test_points` over MCP."
         ));
@@ -462,22 +474,20 @@ mod tests {
     /// refusal keeps the engine's reason alone.
     #[test]
     fn a_request_over_the_work_limit_offers_only_what_can_make_it_smaller() {
-        let advice = |fewer_nets, fewer_points, only_selected, selected| {
-            super::advice("Too much work.".into(), Some(Remedy { fewer_nets, fewer_points }), only_selected, selected)
-        };
+        let advice = |fewer_nets, fewer_points, narrower| super::advice("Too much work.".into(), Some(Remedy { fewer_nets, fewer_points }), narrower);
         let narrow = "cancel, select parts that reach fewer nets and open Choose Test Points again";
-        let all = advice(true, false, false, 0);
+        let all = advice(true, false, false);
         assert!(all.starts_with("Too much work.") && all.contains(narrow) && all.contains("`pcb.choose_test_points` over MCP"), "{all}");
         assert!(!all.contains("set Nets to") && !all.contains("Points per net"), "{all}");
-        let offered = advice(true, false, false, 3);
+        let offered = advice(true, false, true);
         assert!(offered.contains("set Nets to \"Nets of the selected parts\", or cancel, select parts"), "{offered}");
-        let several = advice(true, true, true, 3);
+        let several = advice(true, true, false);
         assert!(several.contains(narrow) && several.contains("lower Points per net") && !several.contains("set Nets to"), "{several}");
         // One net, whether it was selected or is the only connected net of the board.
-        for (only_selected, selected) in [(true, 1), (false, 0), (false, 3)] {
-            let survey = advice(false, false, only_selected, selected);
+        for narrower in [false, true] {
+            let survey = advice(false, false, narrower);
             assert_eq!(survey, format!("Too much work.\n\n{BY_HAND}"));
-            let pick = advice(false, true, only_selected, selected);
+            let pick = advice(false, true, narrower);
             assert!(pick.contains("lower Points per net") && !pick.contains("fewer nets") && !pick.contains("over MCP"), "{pick}");
         }
         for text in [all, offered, several] {
@@ -485,6 +495,6 @@ mod tests {
         }
         assert!(BY_HAND.contains("Test point in Properties") && BY_HAND.contains("for this test"));
         let other = CommandError::InvalidParams("no placed pad is on a net named X".into());
-        assert_eq!(refused(&other, false, 3), other.to_string());
+        assert_eq!(refused(&other, true), other.to_string());
     }
 }

@@ -511,3 +511,21 @@ fn a_request_over_the_work_limit_on_the_only_net_offers_no_narrower_request() {
     assert!(matches!(h.state().dialog, Dialog::TestPoints(_)));
     assert_eq!((h.state().session.revision(), marked(&h)), (revision, 0));
 }
+
+/// "Nets of the selected parts" is offered as a narrower request only when the selection reaches
+/// fewer nets than every net with two or more pads, as the engine resolves both: a selection
+/// that reaches every net, no selection and a name no longer on the board are not narrower.
+#[test]
+fn the_selected_parts_are_narrower_only_when_they_reach_fewer_nets() {
+    use crate::board_test_points::narrower;
+    let h = open_board();
+    let project = h.state().session.project().unwrap();
+    let view = project.board_view(h.state().views.active.board.target.unwrap()).unwrap();
+    let all: BTreeSet<String> = pcbcraft_engine::board::test_points::choose::covered(view, &json!({})).unwrap().into_values().collect();
+    assert_eq!(all.len(), 2);
+    let first: BTreeSet<String> = all.iter().take(1).cloned().collect();
+    assert!(narrower(view, &first));
+    assert!(!narrower(view, &all));
+    assert!(!narrower(view, &BTreeSet::new()));
+    assert!(!narrower(view, &BTreeSet::from(["NO SUCH NET".to_string()])));
+}

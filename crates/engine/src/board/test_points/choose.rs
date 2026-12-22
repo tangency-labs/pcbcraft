@@ -57,6 +57,10 @@ const PICK_OF_NETS: &str =
     "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`, or ask for fewer points with `per_net`.";
 /// The pick for one net ran out of work.
 const PICK_OF_ONE_NET: &str = "Choosing the test points of this net takes too much work; nothing was marked. Ask for fewer points with `per_net`, or mark its pads and vias one at a time with `pcb.set_test_point`.";
+/// The pick of one point for each of several nets ran out of work: `per_net` is at its least.
+const PICK_OF_NETS_AT_ONE: &str = "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`; one point for each net is already the least `per_net` asks for.";
+/// The pick of one point for one net ran out of work: no request for this net is smaller.
+const PICK_OF_ONE_NET_AT_ONE: &str = "Choosing a test point for this net takes too much work; nothing was marked. The automatic choice is not available for this net under the current limits, and one point is already the least `per_net` asks for. Its pads and vias can still be marked one at a time with `pcb.set_test_point`.";
 /// The report is over [`MAX_REPORT_BYTES`].
 const REPORT_TOO_LONG: &str = "The report of these test points is too long; nothing was marked. Name fewer nets in `nets`.";
 
@@ -80,8 +84,8 @@ impl Remedy {
             return None;
         };
         let (fewer_nets, fewer_points) = match refusal.as_str() {
-            SURVEY_OF_NETS | REPORT_TOO_LONG => (true, false),
-            SURVEY_OF_ONE_NET => (false, false),
+            SURVEY_OF_NETS | PICK_OF_NETS_AT_ONE | REPORT_TOO_LONG => (true, false),
+            SURVEY_OF_ONE_NET | PICK_OF_ONE_NET_AT_ONE => (false, false),
             PICK_OF_NETS => (true, true),
             PICK_OF_ONE_NET => (false, true),
             _ => return None,
@@ -109,15 +113,18 @@ struct Work {
 }
 
 impl Work {
-    /// A budget of `steps` comparisons for `phase` of a request that covers `nets` nets. The
-    /// refusal advises only what makes that phase smaller: fewer nets when there are several,
-    /// fewer points only in the pick, and single marks when one net alone is too much.
-    fn new(steps: u64, phase: Phase, nets: usize) -> Self {
-        let refusal = match (phase, nets > 1) {
-            (Phase::Survey, true) => SURVEY_OF_NETS,
-            (Phase::Survey, false) => SURVEY_OF_ONE_NET,
-            (Phase::Pick, true) => PICK_OF_NETS,
-            (Phase::Pick, false) => PICK_OF_ONE_NET,
+    /// A budget of `steps` comparisons for `phase` of a request that covers `nets` nets with
+    /// `per_net` points each. The refusal advises only what makes that phase smaller: fewer nets
+    /// when there are several, fewer points only in the pick and only above one, and single
+    /// marks when one net alone is too much.
+    fn new(steps: u64, phase: Phase, nets: usize, per_net: usize) -> Self {
+        let refusal = match (phase, nets > 1, per_net > 1) {
+            (Phase::Survey, true, _) => SURVEY_OF_NETS,
+            (Phase::Survey, false, _) => SURVEY_OF_ONE_NET,
+            (Phase::Pick, true, true) => PICK_OF_NETS,
+            (Phase::Pick, true, false) => PICK_OF_NETS_AT_ONE,
+            (Phase::Pick, false, true) => PICK_OF_ONE_NET,
+            (Phase::Pick, false, false) => PICK_OF_ONE_NET_AT_ONE,
         };
         Self { left: Cell::new(steps), refusal }
     }
@@ -620,11 +627,12 @@ fn address(target: Target) -> Address {
 }
 
 /// The nets a request covers, with their names: those named in `nets`, or every net with two or
-/// more pads. A net with a single pad connects nothing, so it is only covered by name.
+/// more pads. A net with a single pad connects nothing, so it is only covered by name. A caller
+/// that offers a narrower request compares two of these.
 ///
 /// # Errors
 /// `InvalidParams` naming the first requested name that no placed pad carries.
-fn covered(view: BoardView<'_>, params: &Value) -> Result<BTreeMap<usize, String>, CommandError> {
+pub fn covered(view: BoardView<'_>, params: &Value) -> Result<BTreeMap<usize, String>, CommandError> {
     let mut pads = BTreeMap::<usize, (String, usize)>::new();
     for pad in view.footprints().flat_map(|footprint| footprint.pads) {
         if let (Some(member), Some(name)) = (pad.net_membership, pad.net) {
@@ -672,11 +680,11 @@ impl Session {
         }
         let request = Request::parse(params)?;
         let names = covered(view, params)?;
-        let work = Work::new(max_work, Phase::Survey, names.len());
+        let work = Work::new(max_work, Phase::Survey, names.len(), request.per_net);
         let survey = Survey::capture(view, &request, &names, &work)?;
         let wanted: Vec<usize> = names.keys().copied().collect();
         // The pick goes on with what the survey left, under its own advice.
-        let work = Work::new(work.left.get(), Phase::Pick, names.len());
+        let work = Work::new(work.left.get(), Phase::Pick, names.len(), request.per_net);
         let picks = survey.pick(&wanted, &request, &work)?;
         let report = report(&survey, &picks, &names, &request);
         check_size(&report, MAX_REPORT_BYTES)?;
