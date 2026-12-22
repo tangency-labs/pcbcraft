@@ -1149,7 +1149,9 @@ without a Library pane, so a script can pick up library files it wrote and then
 preview or apply the new footprint revisions. That reload needs a local folder
 registered on this desktop, with or without `wait`, so it never opens a folder
 picker. It never fetches a Git connection: refreshing one needs its Library pane
-`view`. Without `view`, refresh takes only `source`. The command returns when the
+`view`. Without `view`, refresh takes only `source`. The published parameter
+schema says the same, so a generated client needs `view` for every other action
+and for a refresh without `source`. The command returns when the
 reload starts on a worker; pass `wait: true` (below) to have it return when the
 reload has finished, or follow it in `inspect_editor`, which needs no open
 project: `library_sources.reading` names the local folder source being read

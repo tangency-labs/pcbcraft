@@ -218,7 +218,7 @@ export interface CommandSignatures {
     "export"?: boolean;
   }): unknown;
   /** Window command. */
-  "app.library_source"(options: {
+  "app.library_source"(options: ({
     "action": ("new" | "add" | "refresh" | "relocate" | "remove" | "delete" | "export" | "git" | "cancel_git");
     "folder"?: string;
     "library_id"?: string;
@@ -230,7 +230,12 @@ export interface CommandSignatures {
     "source"?: string;
     "view"?: number;
     "wait"?: boolean;
-  }): unknown;
+  } & ({
+    "view": unknown;
+  } | {
+    "action": "refresh";
+    "source": unknown;
+  }))): unknown;
   /** Window command. */
   "app.library_verify_model_import"(options: Record<string, never>): unknown;
   /** Window command. */

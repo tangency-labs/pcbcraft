@@ -819,6 +819,19 @@ mod live {
         params: &'static [Param],
     }
 
+    /// `app.library_source` needs `view` for every action except a refresh that names its
+    /// source, which reloads a local folder without a Library pane. Published as the parameters'
+    /// `anyOf`, so the generated client requires `view` for `{action: "remove"}` and for a refresh
+    /// without `source`, matching the handler's refusals. The `view` alternative is a bare
+    /// `required` list (types come from `properties`), which keeps the contract compatible with
+    /// the earlier one that always required `view`.
+    fn library_source_view_rule() -> Value {
+        json!([
+            {"required": ["view"]},
+            {"properties": {"action": {"const": "refresh"}}, "required": ["action", "source"]},
+        ])
+    }
+
     impl WindowCommand {
         /// Describe the command like an engine command, marked as acting on the window.
         fn to_json(self) -> Value {
@@ -837,6 +850,8 @@ mod live {
             let mut params = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
             if self.id == "app.library_pin_remap" {
                 params["oneOf"] = crate::library_editors::remap::phase_schema();
+            } else if self.id == "app.library_source" {
+                params["anyOf"] = library_source_view_rule();
             } else if let Some(object) = params.as_object_mut().filter(|_| self.id == "app.part_pin_map") {
                 object.insert("oneOf".into(), crate::part_documents::pin_map::phase_schema());
             }
@@ -3926,6 +3941,29 @@ mod live {
                 return false;
             }
             true
+        }
+
+        /// The published `app.library_source` schema (live discovery and the committed contract
+        /// snapshot) needs `view` except for a refresh that names its source, the same split the
+        /// handler enforces, so generated clients cannot send `{action: "remove"}` without a view.
+        #[test]
+        fn library_source_published_schema_needs_a_view_except_for_refresh_with_source() {
+            let live = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
+            let committed = &snapshot["window_commands"]["app.library_source"];
+            for (origin, schema) in [("window_catalog", &live["params"]), ("command-contracts.json", &committed["params"])] {
+                for refused in [json!({"action": "remove"}), json!({"action": "refresh"}), json!({"action": "add", "source": "lib"})] {
+                    assert!(!schema_accepts(schema, &refused), "{origin} accepted {refused}");
+                }
+                for accepted in [
+                    json!({"action": "refresh", "source": "lib"}),
+                    json!({"action": "refresh", "source": "lib", "wait": true}),
+                    json!({"action": "remove", "view": 3}),
+                    json!({"action": "refresh", "view": 3}),
+                ] {
+                    assert!(schema_accepts(schema, &accepted), "{origin} refused {accepted}");
+                }
+            }
         }
 
         /// The published `app.library_edit` action schema (both live discovery and the committed

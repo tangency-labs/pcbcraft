@@ -42062,6 +42062,24 @@
     "app.library_source": {
       "params": {
         "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "view"
+            ]
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "refresh"
+              }
+            },
+            "required": [
+              "action",
+              "source"
+            ]
+          }
+        ],
         "properties": {
           "action": {
             "enum": [
