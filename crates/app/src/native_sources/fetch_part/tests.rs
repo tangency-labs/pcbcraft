@@ -733,14 +733,7 @@ fn fast_forward_refresh(split: bool) {
     let resolve_err = session.execute("library.resolve_part", &params).unwrap_err().to_string();
     assert!(resolve_err.contains("fetch the part again"), "{resolve_err}");
     let inspect_stale = session.libraries().inspect();
-    let parts_problems = inspect_stale
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["source"] == "parts")
-        .unwrap()["problems"]
-        .as_array()
-        .unwrap();
+    let parts_problems = inspect_stale.as_array().unwrap().iter().find(|row| row["source"] == "parts").unwrap()["problems"].as_array().unwrap();
     assert!(parts_problems.iter().any(|p| p.as_str().is_some_and(|s| s.contains("fetch the part again"))), "{inspect_stale}");
     let place_err = session
         .apply(
@@ -776,14 +769,7 @@ fn fast_forward_refresh(split: bool) {
     assert_ne!(h.state().session.libraries().generation(), before_generation);
     let inspect_clean = h.state().session.libraries().inspect();
     for source_id in ["parts", target_id] {
-        let problems = inspect_clean
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["source"] == source_id)
-            .unwrap()["problems"]
-            .as_array()
-            .unwrap();
+        let problems = inspect_clean.as_array().unwrap().iter().find(|row| row["source"] == source_id).unwrap()["problems"].as_array().unwrap();
         assert!(problems.is_empty(), "{source_id} still has problems: {problems:?}");
     }
     let resolved2 = h.state_mut().session.execute("library.resolve_part", &params).unwrap();
@@ -979,14 +965,13 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
         .apply("pcb.place_assigned_footprint", &json!({"component": component, "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}))
         .unwrap();
     let lite = "11111111-1111-4111-8111-111111111111";
-    session
-        .apply("project.create_variant", &json!({"variant": lite, "name": "Lite", "expected_revision": session.revision()}))
-        .unwrap();
+    session.apply("project.create_variant", &json!({"variant": lite, "name": "Lite", "expected_revision": session.revision()})).unwrap();
 
     let alt_resolved = session
         .execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1}))
         .unwrap();
-    let sub_params = json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1, "definition_digest": alt_resolved["digest"]});
+    let sub_params =
+        json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1, "definition_digest": alt_resolved["digest"]});
     let before_sub_rev = session.revision();
     session
         .apply(
