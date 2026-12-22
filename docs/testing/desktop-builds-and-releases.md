@@ -24,9 +24,11 @@ supervisor controls the process doing the work directly. On macOS a failed
 standalone signing or notarization check omits only the optional ZIP.
 
 Linux packaging strips the staged binaries and keeps the original Cargo outputs
-intact. The desktop workflow retains matching Linux symbols in a separate
-`symbols-` artifact for 14 days. Use the artifact from the same workflow run
-when investigating a crash.
+intact. The Linux build keeps line tables, and packaging copies them into
+separate debug files before stripping, so downloads stay the same size. The
+desktop workflow retains these files in a separate `symbols-` artifact for 14
+days. Use the artifact from the same workflow run when investigating a crash;
+[Debug a Linux crash](#debug-a-linux-crash) shows how.
 
 Each download group includes `SHA256SUMS.txt`. Packages include the build
 revision and the project and dependency notices. The packaging check runs the
@@ -127,14 +129,44 @@ match [the bundle packaging script](../../packaging/macos/package.sh) before
 building on macOS.
 
 ```sh
+export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle -p pcbcraft-appimage
-python3 -B scripts/package-desktop.py linux-x86_64 --bin-dir target/release --output dist/preview
+python3 -B scripts/package-desktop.py linux-x86_64 --bin-dir target/release --output dist/preview --symbols dist/symbols
 ```
 
-Use `windows-x64` or `macos-aarch64` for those native platforms. On Windows,
+Linux packaging also needs `objcopy`, `nm` and `addr2line` from binutils. It
+refuses binaries without line tables, writes the debug files to the new
+`--symbols` directory and checks that each stripped binary resolves its `main`
+function to its source line. Use `windows-x64` or `macos-aarch64` for those
+native platforms, without `--symbols` or the line-table setting. On Windows,
 use `python` if the interpreter is installed under that name. If Cargo uses a
 different target directory, point `--bin-dir` at its release directory. Choose
 a new output directory for each run.
+
+## Debug a Linux crash
+
+Each Linux binary carries a GNU build ID, which `readelf --notes` prints. The
+`symbols-` artifact stores one debug file per binary under
+`.build-id/<first two digits>/<remaining digits>.debug`. Its `BUILD.txt`
+lists the revision, target and build ID of each packaged binary, so symbols
+from another build of the same version cannot be mistaken for a match.
+
+Extract the artifact to a folder such as `symbols`, then start GDB with that
+folder as its debug file directory:
+
+```sh
+gdb -iex "set debug-file-directory $PWD/symbols" ./pcbcraft
+```
+
+GDB finds the debug file whose build ID matches the binary. Backtraces then show
+source files and line numbers, for example
+`main () at apps/pcbcraft/src/main.rs:87`, and `info line pcbcraft::main`
+prints `Line 81 of "apps/pcbcraft/src/main.rs"`. When the folder has no file for
+that build ID, frames show addresses only and `info line pcbcraft::main`
+reports `Function "pcbcraft::main" not defined.` A file from another build is
+skipped with the warning `has a different build-id, file skipped`. Check that
+the build ID in `BUILD.txt` matches `readelf --notes` for the binary and
+download the artifact from the run that built it.
 
 ## Qualify the downloads
 
