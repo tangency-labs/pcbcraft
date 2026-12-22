@@ -235,9 +235,9 @@ pub(super) fn blocking<'a>(
 
 /// Phrase how close a bump comes to `what`: `overlap <what>` when the copper meets or
 /// crosses it (gap at or below zero), otherwise `come <gap> nm from <what>` with the real
-/// edge-to-edge gap rounded to whole nanometres.
+/// edge-to-edge gap rounded down to whole nanometres, so a gap below a rule never reads as equal.
 pub(super) fn approach(gap_nm: f64, what: &str) -> String {
-    if gap_nm <= 0. { format!("overlap {what}") } else { format!("come {gap_nm:.0} nm from {what}") }
+    if gap_nm <= 0. { format!("overlap {what}") } else { format!("come {} nm from {what}", crate::board::gap_text::whole_nm(gap_nm)) }
 }
 
 /// Refuse a member kind the tuner cannot reach a group target for. Net and path members are a
