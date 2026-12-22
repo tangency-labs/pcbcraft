@@ -169,9 +169,9 @@ pub(super) fn candidate(source: &Source, query: &ClearanceQuery, params: &Value)
             d.conflicting_nets || d.clearance_violation && !(endpoint_contact && object.intended_nets.is_empty()) || d.touches && !endpoint_contact
         }) {
             return Err(CommandError::InvalidParams(format!(
-                "Radius route blocked by {}: gap {:.0} nm, required clearance {} nm.",
+                "Radius route blocked by {}: gap {} nm, required clearance {} nm.",
                 query.objects()[d.second].name,
-                d.gap_nm,
+                crate::board::gap_text::whole_nm(d.gap_nm),
                 d.clearance_nm
             )));
         }
