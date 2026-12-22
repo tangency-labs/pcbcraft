@@ -63,7 +63,8 @@ fn mm(nm: i64) -> String {
 }
 
 /// Write a string field: `"` has no escape in IDF, so it becomes `'`, and control characters
-/// become `_`. The value is quoted when empty or when it holds a blank.
+/// become `_`. The value is quoted when empty, when it holds a blank, and when it starts with
+/// `#`, which would otherwise begin a comment line.
 fn field(value: &str) -> String {
     let cleaned: String = value
         .chars()
@@ -77,7 +78,7 @@ fn field(value: &str) -> String {
             }
         })
         .collect();
-    if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) { format!("\"{cleaned}\"") } else { cleaned }
+    if cleaned.is_empty() || cleaned.starts_with('#') || cleaned.chars().any(char::is_whitespace) { format!("\"{cleaned}\"") } else { cleaned }
 }
 
 /// Twice the signed area of a closed polygon; positive is counterclockwise with Y up.
@@ -286,13 +287,14 @@ impl BoardView<'_> {
             }
         }
         left_out(&mut findings, "partial_via", partial_vias, "blind or buried vias, which IDF drilled holes cannot describe");
-        let (mut slots, mut machining) = (0, 0);
+        let (mut slots, mut machining, mut requirements) = (0, 0, 0);
         for footprint in &footprints {
             let owner = refdes(&footprint.reference);
             for pad in &footprint.pads {
                 if let Some(drill) = pad.drill_nm {
                     hole(drill, pad.center, "PTH", &owner, "PIN");
                     hole_count += 1;
+                    requirements += usize::from(pad.finished_hole.is_some());
                 }
                 slots += usize::from(pad.plated_slot.is_some());
             }
@@ -300,6 +302,7 @@ impl BoardView<'_> {
                 hole(npth.diameter_nm, npth.center, "NPTH", &owner, "MTG");
                 hole_count += 1;
                 machining += npth.machining.len();
+                requirements += usize::from(npth.finished_hole.is_some());
             }
             // Placed pads do not carry their machining; the definition does.
             machining += self.footprint_definition(&footprint.id).map_or(0, |definition| definition.pads.iter().map(|pad| pad.machining.len()).sum());
@@ -307,13 +310,15 @@ impl BoardView<'_> {
         }
         left_out(&mut findings, "slot", slots, "plated or mechanical slots, which IDF drilled holes cannot describe");
         left_out(&mut findings, "hole_machining", machining, "counterbores or countersinks; their pilot holes are written");
+        left_out(&mut findings, "hole_requirement", requirements, "hole tolerances or press-fit requirements; the nominal holes are written");
         let _ = write!(emn, ".DRILLED_HOLES\n{holes}.END_DRILLED_HOLES\n");
 
         let order = super::padstack::copper_order(setup);
         let (top, bottom) = (order.first().copied(), order.last().copied());
         let wanted = [Restriction::Tracks, Restriction::Vias, Restriction::Footprints];
         let areas = super::footprint_rule_area::placed(self, |area| area.disallow.iter().any(|rule| wanted.contains(rule)))?;
-        let (mut keepouts, mut with_openings, mut unsided, mut net_exceptions, mut scoped_vias) = (0, 0, 0, 0, 0);
+        let (mut keepouts, mut with_openings, mut unsided, mut net_exceptions) = (0, 0, 0, 0);
+        let mut scoped_vias = Vec::new();
         for placed in &areas {
             let area = &placed.area;
             if !area.holes.is_empty() {
@@ -367,7 +372,9 @@ impl BoardView<'_> {
                 // A footprint restriction has no net, and named pads without a net let nothing through.
                 net_exceptions += usize::from(*rule != Restriction::Footprints && !placed.exception.nets().is_empty());
                 // A via keepout record names no layers, so one on some copper layers widens to all.
-                scoped_vias += usize::from(*rule == Restriction::Vias && !order.iter().all(|layer| area.layers.contains(layer)));
+                if *rule == Restriction::Vias && !order.iter().all(|layer| area.layers.contains(layer)) {
+                    scoped_vias.push(&area.name);
+                }
             }
         }
         left_out(&mut findings, "keepout_opening", with_openings, "footprint rule areas with openings");
@@ -378,12 +385,11 @@ impl BoardView<'_> {
             net_exceptions,
             "route or via keepouts whose pad-net exception IDF cannot carry; they are written for every net",
         );
-        left_out(
-            &mut findings,
-            "via_keepout_layers",
-            scoped_vias,
-            "copper layer limits of via keepouts, which IDF cannot name; they are written for a via on any layer",
-        );
+        if !scoped_vias.is_empty() {
+            let count = scoped_vias.len();
+            findings.push(json!({"kind":"via_keepout_layers","count":count,"areas":scoped_vias,
+                "message":format!("Not exported: {count} copper layer limits of via keepouts, which IDF cannot name; they are written for a via on any layer.")}));
+        }
         let unsupported = footprints
             .iter()
             .filter_map(|footprint| self.footprint_definition(&footprint.id))
@@ -412,6 +418,11 @@ impl BoardView<'_> {
                     "message":format!("{} has no closed courtyard, so its outline is unknown; it is not exported.", footprint.reference)}));
                 continue;
             };
+            if !is_simple(&outline) {
+                findings.push(json!({"kind":"courtyard_crossing","reference":footprint.reference,"footprint":footprint.id,
+                    "message":format!("{} has a courtyard that crosses or touches itself, so its outline is unknown; it is not exported.", footprint.reference)}));
+                continue;
+            }
             let Some(max) = band.max_nm else {
                 without_height += 1;
                 findings.push(json!({"kind":"no_height","reference":footprint.reference,"footprint":footprint.id,

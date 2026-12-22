@@ -91,18 +91,21 @@ still written, because they belong to the board.
 | `no_height` | A part left out because its courtyard records no height; names its reference and footprint |
 | `no_courtyard` | A part left out because it has no closed courtyard |
 | `no_definition` | A placement left out because it has no library definition (a legacy marker placement); names its reference and footprint |
+| `courtyard_crossing` | A part left out because its courtyard outline crosses or touches itself; names its reference and footprint |
 | `courtyard_bounds` | A part with several courtyard outlines, written as their bounding rectangle |
 | `open_outline` | Open Board Outline paths left out |
 | `outline_piece` | Closed contours outside the outline or inside a cutout, left out |
 | `slot` | Plated or mechanical slots, which IDF drilled holes cannot describe |
 | `partial_via` | Blind or buried vias, which IDF drilled holes cannot describe |
 | `hole_machining` | Counterbores or countersinks; their pilot holes are written |
+| `hole_requirement` | Plated and non-plated holes written at their nominal size although they carry a tolerance or a press-fit requirement |
 | `keepout_net_exception` | Route or via keepouts written for every net although their rule area lets the net of a named pad through; a named pad without a net lets nothing through and is not counted |
-| `via_keepout_layers` | Via keepouts written for a via on any layer although their rule area covers only some copper layers; an IDF via keepout names no layers |
+| `via_keepout_layers` | Via keepouts written for a via on any layer although their rule area covers only some copper layers; an IDF via keepout names no layers. `areas` names each rule area, in the order their keepouts are written |
 | `keepout_opening` | Footprint rule areas with openings, left out |
 | `keepout_layers` | Keepouts on a copper layer set IDF cannot name |
 | `keepout_restriction` | Pour and pad restrictions of footprint rule areas, which have no IDF keepout; the area's other restrictions are still written |
 | `pour_keepout` | Copper pour keepouts, which have no IDF section |
 
-Strings with a blank are quoted. IDF has no escape for `"`, so a `"` in a name
+Strings that are empty, hold a blank or start with `#` are quoted; an unquoted
+`#` would start a comment line. IDF has no escape for `"`, so a `"` in a name
 is written as `'`.

@@ -588,6 +588,9 @@ fn a_via_keepout_on_some_copper_layers_is_reported() {
     let listed = findings_of(&listed, "via_keepout_layers");
     assert_eq!(listed.len(), 1, "{listed:#?}");
     assert_eq!(listed[0]["count"], json!(1));
+    // The finding names the rule area, so the widened outline can be found on the board.
+    let flat = view(&s).footprints().nth(6).unwrap().id.replacen("footprint-", "", 1);
+    assert_eq!(listed[0]["areas"], json!([format!("Footprint {flat} rule area keep")]), "{listed:#?}");
     let mut through = definition("through", None, true);
     through.rule_areas[0].layers = vec![CopperSelector::Mounting, CopperSelector::Opposite];
     through.rule_areas[0].disallow = vec![Restriction::Vias];
@@ -596,4 +599,68 @@ fn a_via_keepout_on_some_copper_layers_is_reported() {
     let report = export(&mut s);
     assert_eq!(sections(&file(&report, ".emn"), ".VIA_KEEPOUT").len(), 2, "{report:#}");
     assert_eq!(findings_of(&report, "via_keepout_layers")[0]["count"], json!(1), "{report:#}");
+}
+
+/// A line that starts with `#` is an IDF comment, so a name that starts with `#` is quoted in
+/// the placement and library records instead of being read as one.
+#[test]
+fn a_name_starting_with_a_hash_is_quoted() {
+    let mut s = board();
+    let mut hashed = definition("hashed", Some((0, MM)), false);
+    hashed.name = "#body".into();
+    hashed.validate().unwrap();
+    add_part(&mut s, &hashed, (30, 35, 0, false));
+    let report = export(&mut s);
+    let (emn, emp) = (file(&report, ".emn"), file(&report, ".emp"));
+    assert!(emn.lines().any(|line| line.starts_with("\"#body\" ")), "{emn}");
+    assert!(emp.lines().any(|line| line.starts_with("\"#body\" ")), "{emp}");
+    assert!(!emn.lines().chain(emp.lines()).any(|line| line.starts_with('#')), "{emn}{emp}");
+}
+
+/// A courtyard drawn as one closed path that crosses itself has no inside: the part is listed
+/// in a finding and left out of both files instead of getting a meaningless outline.
+#[test]
+fn a_self_crossing_courtyard_is_listed_not_written() {
+    let mut s = board();
+    let mut crossed = definition("crossed", Some((0, MM)), false);
+    crossed.artwork[0].graphic.geometry = Geometry::Polyline { points: vec![p(-MM, -MM), p(MM, MM), p(MM, -MM), p(-MM, MM)], closed: true };
+    crossed.validate().unwrap();
+    add_part(&mut s, &crossed, (30, 35, 0, false));
+    let report = export(&mut s);
+    let part = view(&s).footprints().last().unwrap();
+    let listed = findings_of(&report, "courtyard_crossing");
+    assert_eq!(listed.len(), 1, "{report:#}");
+    assert_eq!(listed[0]["reference"], json!(part.reference));
+    assert_eq!(report["counts"]["placements"], json!(6));
+    assert_eq!(report["counts"]["library_parts"], json!(1));
+    assert!(!file(&report, ".emp").contains("crossed"), "{report:#}");
+}
+
+/// A hole tolerance or a press-fit requirement has no IDF record: the nominal plated and
+/// non-plated holes are still written and the holes that lose a requirement are counted.
+#[test]
+fn finished_hole_requirements_are_reported_and_the_holes_are_kept() {
+    use crate::board::finished_hole::{FinishedHole, Tolerance};
+    let mut s = board();
+    let mut pressed = (*basic_components("header-1x02-254").unwrap()).clone();
+    pressed.library = "idf-export".into();
+    pressed.id = "pressed".into();
+    pressed.revision = 1;
+    pressed.source = Source { kind: "original".into(), reference: "Original IDF geometry".into(), locator: "Command-built test fixture".into() };
+    pressed.pads[0].finished_hole = Some(FinishedHole { tolerance: Some(Tolerance { plus_nm: 50_000, minus_nm: 50_000 }), press_fit: true });
+    let tolerance = FinishedHole { tolerance: Some(Tolerance { plus_nm: 50_000, minus_nm: 0 }), press_fit: false };
+    pressed.non_plated_holes =
+        vec![CircularNpth { center: p(0, 5 * MM), diameter_nm: 2 * MM, machining: Vec::new(), finished_hole: Some(tolerance) }];
+    pressed.format = crate::board::definition::write_format(&pressed.pads, &pressed.non_plated_holes, &pressed.artwork, &pressed.rule_areas).into();
+    pressed.validate().unwrap();
+    add_part(&mut s, &pressed, (30, 30, 0, false));
+    let report = export(&mut s);
+    let part = view(&s).footprints().last().unwrap();
+    let emn = file(&report, ".emn");
+    let holes = section(&emn, ".DRILLED_HOLES");
+    assert_eq!(holes.iter().filter(|line| line.ends_with(&format!("PTH {} PIN ECAD", part.reference))).count(), 2, "{holes:#?}");
+    assert!(holes.iter().any(|line| line.starts_with("2.0 ") && line.ends_with(&format!("NPTH {} MTG ECAD", part.reference))), "{holes:#?}");
+    let listed = findings_of(&report, "hole_requirement");
+    assert_eq!(listed.len(), 1, "{report:#}");
+    assert_eq!(listed[0]["count"], json!(2));
 }
