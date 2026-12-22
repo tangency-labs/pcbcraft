@@ -18,7 +18,11 @@ next has moved can need a second run.
 These points stay where they are:
 
 - both ends of the route;
-- every contact with a pad, via, branch or locked track.
+- every contact with a pad, via, branch, locked track or circular track.
+
+A route that ends on the start or the end of a circular track is straightened like one that ends
+on a straight track. The new copper meets the circular track at that point only: a shorter path
+that would run along the arc, cross it farther along or touch it partway along is not taken.
 
 Widths, layers and nets stay the same. Other nets and parts never move, so a route
 that another net holds in place stays as it is. Vias are not removed.
