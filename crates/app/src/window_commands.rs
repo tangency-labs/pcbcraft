@@ -3084,12 +3084,12 @@ mod live {
                     if let Some(mode) = crate::nav_mode::toggle_mode(id)
                         && let Some(view) = self.views.view_mut(view)
                     {
-                        // Neither view moves with a navigation mode, and `nav_mode_shortcuts` skips both, so
-                        // a mode started here could not be stopped with Escape.
+                        // The Parts Library browser and the unavailable-document placeholder have no canvas
+                        // to navigate, and `nav_mode_shortcuts` skips both, so Escape could not stop a mode.
                         if view.library.is_some() {
                             return Err("Pan, Orbit and Zoom Mode are not available in the Parts Library browser.".into());
                         }
-                        if view.unavailable() {
+                        if view.shows_unavailable_document() {
                             return Err("Pan, Orbit and Zoom Mode are not available while the view's document is unavailable.".into());
                         }
                         let on = params.get("on").and_then(Value::as_bool);

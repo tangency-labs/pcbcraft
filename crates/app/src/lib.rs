@@ -4942,7 +4942,7 @@ impl PcbApp {
             || self.project_action_pending()
             || self.parts.is_modal()
             || self.views.active.library.is_some()
-            || self.views.active.unavailable()
+            || self.views.active.shows_unavailable_document()
             || self.views.active.schematic.text_edit.is_some()
         {
             return;

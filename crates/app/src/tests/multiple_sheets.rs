@@ -281,6 +281,61 @@ fn nav_mode_ends_and_is_refused_while_a_sheet_is_unavailable() {
     assert_eq!(h.state().active_nav_mode(), None);
 }
 
+/// A workspace opened in place of a deleted sheet has a working canvas, so navigation modes start
+/// there by command and by key, and Escape stops them.
+#[test]
+fn nav_mode_works_in_a_workspace_that_replaced_an_unavailable_sheet() {
+    use crate::nav_mode::NavMode;
+    use pcbcraft_chrome::workspace::Placement;
+
+    let mut h = sheet_harness(1400.0);
+    h.state_mut().keymap_mut().bind(keymap::VIEW_PAN_MODE, "F6", false).unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(CREATE_SHEET, &json!({"name":"Power","expected_revision":revision}));
+    h.run();
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    click(&mut h, "Power");
+    let id = h.state().views.active.id();
+    let ctx = h.ctx.clone();
+    let on = json!({"view": id.0, "on": true});
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(DELETE_SHEET, &json!({"sheet":power.id(),"expected_revision":revision})).unwrap();
+    h.run();
+    assert!(h.state().views.active.shows_unavailable_document());
+
+    for workspace in ["symbol_editor", "footprint_editor", "manufacturing", "render"] {
+        h.state_mut().enter_workspace(&ctx, workspace, Placement::Here).unwrap();
+        h.run_steps(4);
+        assert_eq!(h.state().views.active.id(), id);
+        assert!(h.state().views.active.unavailable(), "{workspace}: the missing sheet stays recorded");
+        assert!(!h.state().views.active.shows_unavailable_document());
+        for (command, mode) in [("view.pan_mode", NavMode::Pan), ("view.orbit_mode", NavMode::Orbit), ("view.zoom_mode", NavMode::Zoom)] {
+            h.state_mut().run_window_command(&ctx, command, &on).unwrap();
+            assert_eq!(h.state().active_nav_mode(), Some(mode), "{workspace}: {command}");
+            h.key_press(egui::Key::Escape);
+            h.run_steps(2);
+            assert_eq!(h.state().active_nav_mode(), None, "{workspace}: Escape should stop {command}");
+        }
+        // The other two have no canvas to point at without a package or a board.
+        if workspace.ends_with("_editor") {
+            let canvas = h.get_by_label("Library canvas").rect().center();
+            h.hover_at(canvas);
+            h.run_steps(2);
+            h.key_press(egui::Key::F6);
+            h.run_steps(2);
+            assert_eq!(h.state().active_nav_mode(), Some(NavMode::Pan), "{workspace}: the shortcut should start Pan Mode");
+            h.key_press(egui::Key::Escape);
+            h.run_steps(2);
+            assert_eq!(h.state().active_nav_mode(), None, "{workspace}: Escape should stop Pan Mode");
+        }
+    }
+
+    // Back on a sheet, the pane is an ordinary schematic canvas again.
+    h.state_mut().enter_workspace(&ctx, "schematic", Placement::Here).unwrap();
+    h.run();
+    assert!(!h.state().views.active.unavailable());
+}
+
 /// Deleting the active sheet externally cannot disable project-wide Save/Save As. A real
 /// folder save still preserves the unavailable view, and its pending job blocks a second save.
 #[cfg(not(target_arch = "wasm32"))]

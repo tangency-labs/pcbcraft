@@ -1562,6 +1562,12 @@ impl EditorView {
         self.unavailable.is_some()
     }
 
+    /// Whether the pane paints the unavailable-document placeholder. A library, fabrication or 3D
+    /// workspace opened in such a pane covers it, while the missing document stays recorded.
+    pub(super) fn shows_unavailable_document(&self) -> bool {
+        self.unavailable() && !self.auxiliary()
+    }
+
     /// Create an unbound schematic presentation with fresh navigation and interaction state.
     pub(super) fn new(id: ViewId) -> Self {
         Self::new_in_workspace(id, Workspace::Schematic)
