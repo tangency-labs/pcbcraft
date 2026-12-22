@@ -35,6 +35,7 @@ pub mod finished_hole;
 pub mod footprint_assets;
 pub(crate) mod footprint_delta;
 pub mod footprint_rule_area;
+pub(crate) mod gap_text;
 pub mod geometry;
 pub mod height;
 pub mod identity;

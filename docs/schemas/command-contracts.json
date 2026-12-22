@@ -37655,6 +37655,9 @@
             "pattern": "^(sheet-symbol|label)-[1-9][0-9]*$",
             "type": "string"
           },
+          "join_nets": {
+            "type": "boolean"
+          },
           "sheet": {
             "format": "uuid",
             "type": "string"
@@ -37690,6 +37693,9 @@
           "id": {
             "pattern": "^(sheet-symbol|label)-[1-9][0-9]*$",
             "type": "string"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "pin": {
             "pattern": "^label-[1-9][0-9]*$",
@@ -39365,6 +39371,9 @@
           "id": {
             "pattern": "^(sheet-symbol|label)-[1-9][0-9]*$",
             "type": "string"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "sheet": {
             "format": "uuid",
