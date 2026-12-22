@@ -1576,6 +1576,18 @@
     "library.generate_land_pattern_footprint": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "input"
+            ]
+          },
+          {
+            "required": [
+              "preset"
+            ]
+          }
+        ],
         "properties": {
           "footprint": {
             "additionalProperties": false,
@@ -1789,10 +1801,45 @@
               ]
             },
             "type": "object"
+          },
+          "preset": {
+            "additionalProperties": false,
+            "properties": {
+              "density": {
+                "enum": [
+                  "a",
+                  "b",
+                  "c"
+                ],
+                "type": "string"
+              },
+              "fabrication_tolerance_nm": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+                "type": "string"
+              },
+              "placement_tolerance_nm": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "density",
+              "fabrication_tolerance_nm",
+              "placement_tolerance_nm"
+            ],
+            "type": "object"
           }
         },
         "required": [
-          "input",
           "footprint"
         ],
         "type": "object"
@@ -1899,6 +1946,14 @@
           "assertion",
           "assertion_revision"
         ],
+        "type": "object"
+      }
+    },
+    "library.land_pattern_presets": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
         "type": "object"
       }
     },

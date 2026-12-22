@@ -1737,6 +1737,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.check_land_pattern_deviation",
         "library.generate_land_pattern_footprint",
         "library.generate_symbol_from_pin_table",
+        "library.land_pattern_presets",
         pcbcraft_engine::library::sources::lifecycle::LOOKUP,
         "library.list_sources",
         "library.load_source",
@@ -7183,6 +7184,25 @@ fn land_pattern_footprint_generation_is_shared_by_headless_read_only_and_live_mc
     let mut editor = OpenEditor(live_session);
     let live_reply = call_editor(&mut editor, &json!({"method": "engine.execute", "params": execute})).unwrap();
     assert_eq!(live_reply, reply);
+    assert_eq!(editor.0.inspect(), before);
+
+    // Presets list and generate identically on every route.
+    let list = json!({"command": sources::LAND_PATTERN_PRESETS, "params": {}, "inspect": false});
+    let preset = json!({"id": "chip-resistor-1608", "density": "b", "fabrication_tolerance_nm": 100_000, "placement_tolerance_nm": 50_000});
+    let from_preset = json!({
+        "command": sources::GENERATE_LAND_PATTERN_FOOTPRINT,
+        "params": {"preset": preset, "footprint": {"id": "r-0603-preset", "name": "R 0603 preset"}},
+        "inspect": false
+    });
+    for request in [&list, &from_preset] {
+        let reply = call(&mut headless_server, "execute", request.clone());
+        assert_ne!(reply["isError"], true, "{reply}");
+        let reader_reply = call(&mut reader_server, "execute", request.clone());
+        assert_ne!(reader_reply["isError"], true, "{reader_reply}");
+        assert_eq!(body(&reader_reply), body(&reply));
+        let live_reply = call_editor(&mut editor, &json!({"method": "engine.execute", "params": request})).unwrap();
+        assert_eq!(live_reply, body(&reply));
+    }
     assert_eq!(editor.0.inspect(), before);
 
     // A gull-wing request without its body length is refused.

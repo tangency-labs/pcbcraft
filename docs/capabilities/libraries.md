@@ -231,6 +231,9 @@ Read-only `library.generate_land_pattern_footprint` builds a new chip or gull-wi
 footprint draft from the same inputs (pads, fabrication outline, courtyard and
 silkscreen with a pin 1 mark) and returns it unsaved for `library.prepare_publication`;
 see [the footprint library guide](../libraries/footprint-library.md#footprints-generated-from-a-land-pattern).
+Instead of typed dimensions it takes a built-in preset for 0402, 0603, 0805 and 1206 chip
+resistors and capacitors; read-only `library.land_pattern_presets` lists them with their
+[data sheet sources](../libraries/footprint-library.md#chip-package-presets).
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective

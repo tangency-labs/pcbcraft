@@ -101,6 +101,8 @@ pub const GENERATE_SYMBOL_FROM_PIN_TABLE: &str = "library.generate_symbol_from_p
 pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
 /// Generate a new footprint draft from IPC-7351 lands computed from package dimensions.
 pub const GENERATE_LAND_PATTERN_FOOTPRINT: &str = "library.generate_land_pattern_footprint";
+/// List the built-in package presets a land pattern footprint can start from.
+pub const LAND_PATTERN_PRESETS: &str = "library.land_pattern_presets";
 
 /// Accept missing legacy attribution only when every definition field otherwise matches.
 /// Complete source definitions still compare their full content, including provenance.
@@ -133,7 +135,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 29] = [
+pub(crate) const COMMANDS: [Command; 30] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -559,13 +561,19 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: GENERATE_LAND_PATTERN_FOOTPRINT,
         title: "Generate footprint from land pattern",
-        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions. Returns an unsaved authoring item; changes no library, document or project.",
+        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions or a built-in package preset. Returns an unsaved authoring item; changes no library, document or project.",
         params: &[
             Param {
                 name: "input",
-                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width",
-                required: true,
+                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width. Provide either `input` or `preset`",
+                required: false,
                 kind: ParamKind::LandPatternInput,
+            },
+            Param {
+                name: "preset",
+                summary: "Built-in package preset id from library.land_pattern_presets with density level and fabrication/placement tolerances (nm); provide either `input` or `preset`",
+                required: false,
+                kind: ParamKind::LandPatternPreset,
             },
             Param {
                 name: "footprint",
@@ -574,6 +582,12 @@ pub(crate) const COMMANDS: [Command; 29] = [
                 kind: ParamKind::LandPatternFootprint,
             },
         ],
+    },
+    Command {
+        id: LAND_PATTERN_PRESETS,
+        title: "List land pattern package presets",
+        summary: "List built-in chip package presets for land pattern footprints. Returns each preset's id, revision, name, license, dimension limits (nm) and data sheet source. Read-only; needs no project.",
+        params: &[],
     },
     Command {
         id: WHERE_USED,
@@ -2563,6 +2577,7 @@ impl Session {
             GENERATE_LAND_PATTERN_FOOTPRINT => {
                 crate::board::land_pattern::generate::generate_from_params(params).map_err(CommandError::InvalidParams)
             }
+            LAND_PATTERN_PRESETS => crate::board::land_pattern::presets::list().map_err(CommandError::InvalidParams),
             PREVIEW_PIN_REMAP => {
                 let fail = CommandError::InvalidParams;
                 let item = crate::authoring::Item::decode(&serde_json::to_vec(&params["item"]).map_err(|e| fail(e.to_string()))?).map_err(fail)?;

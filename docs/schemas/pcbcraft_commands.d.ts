@@ -808,7 +808,7 @@ export interface CommandSignatures {
       })>;
     })>;
   }): unknown;
-  "library.generate_land_pattern_footprint"(options: {
+  "library.generate_land_pattern_footprint"(options: ({
     "footprint": {
       "body_length"?: {
         "max_nm": number;
@@ -819,7 +819,7 @@ export interface CommandSignatures {
       "name": string;
       "reference_prefix"?: string;
     };
-    "input": {
+    "input"?: {
       "body_width"?: {
         "max_nm": number;
         "min_nm": number;
@@ -844,7 +844,19 @@ export interface CommandSignatures {
         "min_nm": number;
       };
     };
-  }): unknown;
+    "preset"?: {
+      "density": ("a" | "b" | "c");
+      "fabrication_tolerance_nm": number;
+      "id": string;
+      "placement_tolerance_nm": number;
+    };
+  } & ({
+    "input": unknown;
+    "preset"?: never;
+  } | {
+    "input"?: never;
+    "preset": unknown;
+  }))): unknown;
   "library.generate_symbol_from_pin_table"(options: {
     "delimiter"?: ("auto" | "comma" | "tab" | "semicolon");
     "has_header"?: boolean;
@@ -858,6 +870,7 @@ export interface CommandSignatures {
     };
     "text": string;
   }): unknown;
+  "library.land_pattern_presets"(options: Record<string, never>): unknown;
   "library.lifecycle_assertion"(options: {
     "assertion": string;
     "assertion_revision": number;
