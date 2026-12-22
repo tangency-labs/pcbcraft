@@ -49,8 +49,8 @@ pub(super) struct Edit {
     revealed: Option<(usize, Vec<String>)>,
     /// What the comparison after Apply found, or why it is unavailable.
     residual_summary: Option<String>,
-    /// Apply succeeded but its comparison failed; an empty report is not zero differences.
-    comparison_unavailable: bool,
+    /// Differences left after Apply; `None` before Apply or when the comparison failed.
+    remaining: Option<usize>,
 }
 
 /// Frozen report text and the part instances it describes, independently of approval.
@@ -119,7 +119,7 @@ impl Edit {
     pub(super) fn record_residual(&mut self, residual: Result<BoardUpdateResidual, CommandError>) {
         self.excluded.clear();
         self.confirm_removals = false;
-        self.comparison_unavailable = residual.is_err();
+        self.remaining = residual.as_ref().ok().map(|residual| residual.differences().change_count());
         match residual {
             Ok(residual) => {
                 let differences = residual.differences();
@@ -134,9 +134,10 @@ impl Edit {
         }
     }
 
-    /// True only after a committed Apply whose comparison could not be returned.
-    pub(super) fn comparison_unavailable(&self) -> bool {
-        self.comparison_unavailable
+    /// Placement closes this dialog, so Apply starts it only when the comparison found nothing
+    /// left to list. Otherwise the report stays open and offers Place footprints.
+    pub(super) fn starts_placement(&self) -> bool {
+        self.place_new_footprints && self.remaining == Some(0)
     }
 
     /// Changed chooser or project inputs invalidate a successful update result. Preserve the
@@ -185,7 +186,7 @@ impl PcbApp {
             report: Vec::new(),
             revealed: None,
             residual_summary: None,
-            comparison_unavailable: false,
+            remaining: None,
         };
         if edit.phase == Phase::Review {
             edit.error = self.review_board_update(&mut edit).err();
@@ -224,7 +225,7 @@ impl PcbApp {
         edit.selection_needs_review = false;
         edit.revealed = None;
         edit.residual_summary = None;
-        edit.comparison_unavailable = false;
+        edit.remaining = None;
         edit.report = report_entries(&preview.differences(), preview.change_choices);
         if edit.report.is_empty() {
             edit.report.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));
@@ -402,7 +403,12 @@ impl PcbApp {
                     }
                     Phase::Applied => {
                         ui.add_enabled_ui(false, |ui| form::options(ui, &mut edit.place_new_footprints));
-                        ui.label("PCB updated.");
+                        let unplaced = project.as_ref().filter(|_| source_current).map_or(0, |project| ready_to_place(project).len());
+                        ui.label(if edit.place_new_footprints && unplaced > 0 {
+                            "PCB updated. Review this report, then choose Place footprints."
+                        } else {
+                            "PCB updated."
+                        });
                         ui.horizontal_wrapped(|ui| {
                             if let Some(summary) = &edit.residual_summary {
                                 ui.strong(summary);
@@ -417,9 +423,7 @@ impl PcbApp {
                             draw_report(ui, &mut edit, &mut action, true, source_current, &report_scope);
                         }
                         if source_current {
-                            if let Some(project) = project.as_ref() {
-                                draw_unplaced(ui, ready_to_place(project).len(), &mut action, true);
-                            }
+                            draw_unplaced(ui, unplaced, &mut action, true);
                         } else {
                             ui.label("The design changed after this update. Review again before continuing.");
                         }
@@ -559,13 +563,8 @@ impl PcbApp {
         self.views.sync(&self.session);
         self.repaint_editors(ctx);
         edit.error = result.err();
-        // Keep an unavailable comparison's explanation visible instead of starting placement.
-        if matches!(action, Action::Apply)
-            && edit.phase == Phase::Applied
-            && edit.error.is_none()
-            && edit.place_new_footprints
-            && !edit.comparison_unavailable()
-        {
+        // Keep remaining differences, or why they are unknown, visible instead of starting placement.
+        if matches!(action, Action::Apply) && edit.phase == Phase::Applied && edit.error.is_none() && edit.starts_placement() {
             match self.begin_updated_footprints(&edit, ctx) {
                 Ok(true) => return,
                 Ok(false) => {}

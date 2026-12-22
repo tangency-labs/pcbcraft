@@ -28,7 +28,8 @@ earlier accepted state. Cancelling a later preview does not undo either action.
 
 The dialog groups the report into **Errors**, **Warnings**, **Changes** and
 **Details**. Each heading shows a count. Collapsing a group leaves its selection
-intact. Use **Place new footprints after updating** to start placement on Apply.
+intact. Use **Place new footprints after updating** to start placement on Apply
+when no differences remain.
 Legacy net renames and origin updates start checked like other changes. Uncheck a change
 to leave it for the next review. Rows that would leave invalid connections or
 mappings if separated share a checkbox choice. Missing packages and pad-override
@@ -49,13 +50,13 @@ Compatible terminal and pad numbers are preselected, including named terminals;
 revision-qualified library data handles known alternative numbering. Existing mappings for the
 selected package take precedence, and every default remains editable. Terminal
 functions stay visible beside the controls.
-The current placement option controls whether acceptance starts the cursor tool.
-If placement is off or no footprints are ready to place, the dialog stays open
-and lists the remaining differences so you can read or copy them. Accepted
-changes disappear from this report. Deferred or blocked changes remain, with
-reasons for blockers. If the comparison is unavailable, the dialog also stays
-open and says why instead of starting placement. Choose **Review again** for a
-new selectable plan.
+After Apply, the dialog lists the remaining differences so you can read or copy
+them. Accepted changes disappear from this report. Deferred or blocked changes
+remain, with reasons for blockers. Choose **Place footprints** to place the
+accepted footprints, or **Review again** for a new selectable plan. If the
+comparison is unavailable, the dialog says why.
+With the placement option on, the dialog closes and the cursor tool starts at
+once only when no differences remain and a footprint is ready to place.
 Reference/value fields remain shared project data. Group transfer and selective
 field synchronization are not options in this dialog. It does not remove locked
 footprints.

@@ -970,16 +970,74 @@ fn update_without_a_placement_group_keeps_the_blocked_residual_visible() {
     assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
 }
 
-/// A committed Apply whose comparison is unavailable is flagged, so the dialog keeps its
-/// explanation instead of starting placement; zero differences are not flagged.
+/// With automatic placement left on, accepting two of five additions first lists the other
+/// three. Place footprints then takes only the two accepted parts.
 #[test]
-fn unavailable_residual_is_flagged_for_the_placement_gate() {
+fn partial_update_lists_remaining_differences_before_placement() {
+    let mut h = fixture(true);
+    for index in 1_i64..5 {
+        edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":index * 10_000_000}));
+        let project = h.state().session.project().unwrap();
+        let component = project.components().last().unwrap().id();
+        let package = project.footprint_catalog().into_iter().find(|p| p.id == "resistor-0402").unwrap();
+        edit(
+            &mut h,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+    }
+    let row = |index: usize| format!("Add footprint R{index}: basic-components / resistor-0402 · r4.");
+    let revision = h.state().session.revision();
+    open(&mut h);
+    for index in 3..=5 {
+        click(&mut h, &row(index));
+    }
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(matches!(h.state().dialog, Dialog::BoardUpdate(_)));
+    assert!(h.state().views.active.board.placement.is_none());
+    h.get_by_label("PCB updated. Review this report, then choose Place footprints.");
+    h.get_by_label("3 remaining differences.");
+    for index in 1..=5 {
+        assert_eq!(h.query_by_label(&row(index)).is_some(), index >= 3, "R{index}");
+    }
+    h.get_by_label("2 footprints ready to place");
+
+    let accepted: Vec<_> = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .footprint_assignments()
+        .iter()
+        .filter(|assignment| assignment["pending_update"] == false)
+        .map(|assignment| assignment["component"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(accepted.len(), 2);
+    click(&mut h, "Place footprints");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.board.placement.as_ref().unwrap().components, accepted);
+    click(&mut h, "PCB canvas");
+    assert_eq!(h.state().session.revision(), revision + 2);
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().footprints().count(), 2);
+}
+
+/// Zero remaining differences let placement start. An unavailable comparison does not, so its
+/// explanation stays open.
+#[test]
+fn unavailable_residual_does_not_start_placement() {
     let mut h = fixture(true);
     open(&mut h);
-    let Dialog::BoardUpdate(edit) = &mut h.state_mut().dialog else { panic!("Update PCB is not open") };
-    assert!(!edit.comparison_unavailable());
+    let app = h.state_mut();
+    let plan = app.session.cached_board_update().unwrap().plan_token;
+    let revision = app.session.revision();
+    let residual = app.session.apply_board_update_with_report(&json!({"plan_token":plan,"expected_revision":revision})).unwrap();
+    let Dialog::BoardUpdate(edit) = &mut app.dialog else { panic!("Update PCB is not open") };
+    assert!(!edit.starts_placement());
+    edit.record_residual(residual);
+    assert!(edit.starts_placement());
     edit.record_residual(Err(pcbcraft_engine::CommandError::Unavailable("report budget".into())));
-    assert!(edit.comparison_unavailable());
+    assert!(!edit.starts_placement());
 }
 
 /// Native package selection keeps its parent review on cancellation and refreshes it after Apply.

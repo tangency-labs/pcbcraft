@@ -137,7 +137,8 @@ Use **Update PCB** to review the parts and connections that will transfer. In
 this two-resistor example, Update PCB is waiting for a footprint for R2. Choose
 **Assign footprint to R2** to resolve the error, then review the mappings and
 connections before applying the update. If **Place new footprints after updating**
-is checked, the new footprints follow the pointer until you click to place them.
+is checked and no differences remain, the new footprints follow the pointer until
+you click to place them. Otherwise, choose **Place footprints** in the report.
 
 [![Update PCB from Schematic lists the proposed footprint and net changes and offers Assign footprint to R2 beside the missing-package error.](book/images/update-pcb.png)](book/images/update-pcb.png)
 
