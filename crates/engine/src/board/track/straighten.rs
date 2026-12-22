@@ -1,8 +1,8 @@
 //! Straighten existing routes: remove corners and detours between the points a route must keep.
 //!
 //! A route is one chain of same-width segments on one layer, as [`super::chains`] resolves it.
-//! Its fixed points are its two ends and every pad, via, branch or locked track it touches in
-//! between. Between two fixed points the planner joins two of the route's own corners with at
+//! Its fixed points are its two ends and every pad, via, branch, locked track or circular track
+//! it touches in between. Between two fixed points the planner joins two of the route's own corners with at
 //! most one straight and one 45° leg, and keeps the result when it is shorter, or as short with
 //! fewer corners, and clear of everything else. It repeats over all selected routes until none
 //! can improve, or for at most [`MAX_ROUNDS`] passes. Running the command again then changes
@@ -19,6 +19,7 @@ use super::{
 };
 use crate::board::local_nets::LocalNets;
 use crate::board::{
+    arc::Direction,
     class_rules::{PairRules, zone_clearance_rules},
     clearance::{ClearanceQuery, ObjectKind, index::Tree},
     drc::Outline,
@@ -173,6 +174,37 @@ fn joins_openly(route: &Route, leg: [Point; 2], other: [Point; 2]) -> bool {
     })
 }
 
+/// Whether a new leg of half-width `radius` may touch a circular track of its net. As
+/// [`joins_openly`] asks for a straight track, the leg ends on a point that was already part of
+/// the route, here the start or the end of the arc, and leaves it at 45° or more from the arc.
+/// The rest of the leg stays off the arc's copper, so it cannot cross the arc farther along or
+/// move the contact along it.
+fn joins_arc_end(route: &Route, leg: [Point; 2], arc: &ArcGeometry, radius: f64) -> bool {
+    let (center_x, center_y) = arc.center();
+    [(leg[0], leg[1]), (leg[1], leg[0])].into_iter().filter(|&(at, _)| route.holds(at)).any(|(at, away)| {
+        let (radial_x, radial_y) = (at.x_nm as f64 - center_x, at.y_nm as f64 - center_y);
+        // The way the arc runs at this point, from its start to its end.
+        let forward = if arc.direction() == Direction::Clockwise { (-radial_y, radial_x) } else { (radial_y, -radial_x) };
+        let (into_x, into_y) = if at == arc.start_point() {
+            forward
+        } else if at == arc.end_point() {
+            (-forward.0, -forward.1)
+        } else {
+            return false;
+        };
+        let (dx, dy) = ((away.x_nm - at.x_nm) as f64, (away.y_nm - at.y_nm) as f64);
+        let span = dx.hypot(dy);
+        if dx * into_x + dy * into_y > span * into_x.hypot(into_y) * (std::f64::consts::FRAC_1_SQRT_2 + 1e-6) {
+            return false;
+        }
+        // Two straight tracks that part at 45° or more are clear of each other past this length.
+        // Whatever the leg touches of the arc beyond it is a second contact.
+        let past = (arc.half_width() + radius) * std::f64::consts::SQRT_2 + 1.;
+        let from = Point { x_nm: (at.x_nm as f64 + dx * past / span).round() as i64, y_nm: (at.y_nm as f64 + dy * past / span).round() as i64 };
+        span <= past || !arc.touches_segment_radius(from, away, radius)
+    })
+}
+
 /// A copper zone that its net's state lets fill.
 struct Area {
     /// Its position in [`BoardView::zones`].
@@ -287,9 +319,10 @@ impl Scene<'_> {
             if decision.conflicting_nets || (decision.clearance_violation && !joined) {
                 return Ok(false);
             }
-            let keeps = match is_track {
-                Some(other) => joined && joins_openly(route, leg, [other.start, other.end]),
-                None => object.kind != ObjectKind::Track && contacts.contains(&object.name),
+            let keeps = match (is_track, object.contour.arc_geometry()) {
+                (Some(other), _) => joined && joins_openly(route, leg, [other.start, other.end]),
+                (None, Some(arc)) if object.kind == ObjectKind::Track => joined && joins_arc_end(route, leg, arc, track.width_nm as f64 / 2.),
+                (None, _) => object.kind != ObjectKind::Track && contacts.contains(&object.name),
             };
             if decision.touches && !keeps {
                 return Ok(false);
