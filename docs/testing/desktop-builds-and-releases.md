@@ -25,7 +25,7 @@ standalone signing or notarization check omits only the optional ZIP.
 
 Linux packaging strips the staged binaries and keeps the original Cargo outputs
 intact. The Linux build keeps line tables, and packaging copies them into
-separate debug files before stripping, so downloads stay the same size. The
+separate debug files before stripping the packaged binaries. The
 desktop workflow retains these files in a separate `symbols-` artifact for 14
 days. Use the artifact from the same workflow run when investigating a crash;
 [Debug a Linux crash](#debug-a-linux-crash) shows how.
@@ -129,10 +129,14 @@ match [the bundle packaging script](../../packaging/macos/package.sh) before
 building on macOS.
 
 ```sh
-export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
-cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle -p pcbcraft-appimage
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle
+cargo build --locked --release -p pcbcraft-appimage
 python3 -B scripts/package-desktop.py linux-x86_64 --bin-dir target/release --output dist/preview --symbols dist/symbols
 ```
+
+Build the AppImage packager separately because it copies itself into the image
+as the runtime. It does not need line tables.
 
 Linux packaging also needs `objcopy`, `nm` and `addr2line` from binutils. It
 refuses binaries without line tables, writes the debug files to the new
