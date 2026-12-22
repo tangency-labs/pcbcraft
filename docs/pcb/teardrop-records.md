@@ -46,6 +46,14 @@ Deleting either source or breaking the centered attachment removes the intent;
 an attachment whose requested taper no longer fits also loses its intent.
 Undo restores the copper edit and any removed intents in one step.
 
+`pcb.edit_teardrops` refuses a whole batch, changing nothing, when it lists a
+teardrop ID or a via and track site twice or again after it already exists,
+removes a teardrop the board does not have, uses a nil ID or addresses another
+board. The refusal is `invalid_params` with `details.reason` set to
+`duplicate_teardrop_id`, `duplicate_teardrop_site`, `unknown_teardrop`,
+`invalid_teardrop_id` or `teardrop_on_other_board`. More than 8192 teardrops on
+a board is `cap_exceeded`.
+
 Copper preparation checks surviving polygons against the new copper and
 outline using the same rules as an addition. The native worker builds a
 private per-layer and spanning spatial index in batches. Each taper queries
