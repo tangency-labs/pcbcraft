@@ -80,6 +80,8 @@ pub(crate) enum UpdatesRefusal {
 /// Check a batch's `updates` for catalog validation: 1 to [`MAX_FOOTPRINT_REVISIONS`] objects
 /// with exactly the per-instance members, each valid as the single command's parameter. A
 /// refusal about one update names its number and part instance (empty when that is missing).
+/// An oversized `mapping` or `unconnected_pads` gets the single command's capacity reason (for
+/// example the 128-pad limit of one terminal) before its syntax is checked.
 pub(crate) fn validate_updates(value: &Value) -> Result<(), UpdatesRefusal> {
     let items = value
         .as_array()
@@ -95,12 +97,15 @@ pub(crate) fn validate_updates(value: &Value) -> Result<(), UpdatesRefusal> {
         if !item.get("part_instance").is_some_and(Value::is_string) {
             return Err(refuse("an update needs a part_instance"));
         }
+        let check = |name: &str, kind: ParamKind, value: &Value| match kind.footprint_size_error(value) {
+            Some(message) => Err(refuse(&format!("`{name}` {message}"))),
+            None => kind.validate(value).map_err(|message| refuse(&format!("`{name}` {message}"))),
+        };
         for (name, kind) in [("acceptance", ParamKind::LibraryDigest), ("mapping", ParamKind::FootprintMapping)] {
-            let value = item.get(name).ok_or_else(|| refuse("an update needs acceptance and mapping"))?;
-            kind.validate(value).map_err(|message| refuse(&format!("`{name}` {message}")))?;
+            check(name, kind, item.get(name).ok_or_else(|| refuse("an update needs acceptance and mapping"))?)?;
         }
         if let Some(pads) = item.get("unconnected_pads") {
-            ParamKind::UnconnectedPads.validate(pads).map_err(|message| refuse(&format!("`unconnected_pads` {message}")))?;
+            check("unconnected_pads", ParamKind::UnconnectedPads, pads)?;
         }
     }
     Ok(())
@@ -365,7 +370,13 @@ impl FootprintRevisionJob {
             Project::reconcile_nets,
             |disclosure| disclosure.refuse_decisions(WOULD_LOSE, REMAP_REQUIRED),
         )
-        .map_err(|error| if self.command == APPLY_FOOTPRINT_REVISIONS { attribute_relation_refusal(error, &replaced) } else { error })?;
+        .map_err(|error| {
+            if self.command == APPLY_FOOTPRINT_REVISIONS {
+                attribute_relation_refusal(error, &replaced, project, self.params["board"].as_str())
+            } else {
+                error
+            }
+        })?;
         self.catalog.pin_git(Some(project), &mut candidate, true).map_err(CommandError::InvalidParams)?;
         let candidate = Project::with_allocation_watermark(Arc::new(candidate), project.numeric_id_high_water);
         self.pending = Some((candidate.clone(), highest, DocumentsEncoder::new(candidate), model_refusals));
@@ -480,18 +491,48 @@ fn update_prefix(index: usize, instance: &str) -> String {
     format!("Update {} ({instance}): ", index + 1)
 }
 
-/// A batch's relation refusal from finalization, named as the first update whose replaced
-/// footprint (from `replaced`, in update order) one of its rows references, or as the only
-/// update. Its reason, rows and error code are kept; any other error is returned unchanged.
-fn attribute_relation_refusal(error: CommandError, replaced: &[(u64, String)]) -> CommandError {
-    let CommandError::RelationRefused { rows, .. } = &error else { return error };
+/// A batch's relation refusal from finalization, named as the update it is about: the first
+/// update whose replaced footprint (from `replaced`, in update order) one of its rows references,
+/// or the only update. An `affected_short` names only the two shorted nets, so it names the
+/// updates whose replaced footprints have a pad on either net in the captured `project` (the
+/// batch's `board`): one such update alone, several as applied together, and none as the whole
+/// batch applied together. Its reason, rows and error code are kept; any other error is returned
+/// unchanged.
+fn attribute_relation_refusal(error: CommandError, replaced: &[(u64, String)], project: &Project, board: Option<&str>) -> CommandError {
+    let CommandError::RelationRefused { reason, rows, .. } = &error else { return error };
     let mut referenced = BTreeSet::new();
     referenced_footprints(rows, &mut referenced);
     let index = replaced.iter().position(|(footprint, _)| referenced.contains(footprint)).or((replaced.len() == 1).then_some(0));
-    match index {
-        Some(index) => in_update(error, &update_prefix(index, &replaced[index].1)),
-        None => error,
-    }
+    let prefix = match index {
+        Some(index) => update_prefix(index, &replaced[index].1),
+        None if *reason == "affected_short" => {
+            let nets: BTreeSet<&str> = rows["nets"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            match updates_on_nets(project, board, replaced, &nets).as_slice() {
+                [index] => update_prefix(*index, &replaced[*index].1),
+                [] => "The batch's updates together: ".to_owned(),
+                [first @ .., last] => {
+                    let name = |index: &usize| format!("Update {} ({})", index + 1, replaced[*index].1);
+                    format!("{} and {} together: ", first.iter().map(name).collect::<Vec<_>>().join(", "), name(last))
+                }
+            }
+        }
+        None => return error,
+    };
+    in_update(error, &prefix)
+}
+
+/// The indexes, in update order, of the updates whose replaced footprint has a pad on one of
+/// `nets` in `project`'s `board`. Empty without nets or when the board can't be resolved.
+fn updates_on_nets(project: &Project, board: Option<&str>, replaced: &[(u64, String)], nets: &BTreeSet<&str>) -> Vec<usize> {
+    let view = if nets.is_empty() { None } else { project.resolve_board(board).ok().and_then(|target| project.board_view(target)) };
+    let Some(view) = view else { return Vec::new() };
+    let ids: BTreeSet<String> = replaced.iter().map(|(footprint, _)| format!("footprint-{footprint}")).collect();
+    let on_nets: BTreeSet<String> = view
+        .footprints_for_ids(&ids)
+        .filter(|footprint| footprint.pads.iter().any(|pad| pad.net.as_deref().is_some_and(|net| nets.contains(net))))
+        .map(|footprint| footprint.id)
+        .collect();
+    replaced.iter().enumerate().filter(|(_, (footprint, _))| on_nets.contains(&format!("footprint-{footprint}"))).map(|(index, _)| index).collect()
 }
 
 /// Collect every `fp` footprint ID in relation refusal rows, at any depth.

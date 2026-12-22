@@ -401,8 +401,14 @@ instance, from an unfiltered preview at the current revision. Each part instance
 may appear once. Every update is checked against the same project, with the same
 rules as the single command; if any is refused, nothing is applied and the error
 starts with `Update N (part-instance):` and keeps that update's error code. A
-malformed update, such as a `mapping` of the wrong shape, is refused the same way
-before any work starts. When all pass, the replacements are one edit, and one Undo
+malformed update, such as a `mapping` of the wrong shape or one terminal mapped to
+more than 128 pads, is refused the same way, with the single command's reason,
+before any work starts. A copper short between the replaced footprints and their
+surroundings (`affected_short`) is found only on the combined result, and its details
+name the nets, not footprints. The error then names the update whose replaced
+footprint carries one of those nets, or reads `Update 1 (…) and Update 2 (…)
+together:` when several do, and `The batch's updates together:` when none does.
+When all pass, the replacements are one edit, and one Undo
 reverts the whole batch. In the live editor the batch is prepared a few updates at
 a time on a worker, so a cancelled or expired request stops between updates and
 leaves the project and its Undo history unchanged.
