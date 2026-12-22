@@ -49,7 +49,7 @@ pub mod part_instances;
 pub mod persistence;
 pub mod phase_timing;
 pub mod pin_functions;
-#[cfg(feature = "plugins")]
+#[cfg(feature = "plugin-host")]
 pub mod plugin_host;
 pub mod project_merge;
 pub mod query;
@@ -721,6 +721,8 @@ enum ParamKind {
     NetPropertyTargets,
     /// Sparse wire appearance and class membership changes for a batch.
     NetPropertyChanges,
+    ClassAssignments,
+    PartGroupAssignments,
     ViaDiameter,
     ViaDrill,
     ViaArrayCount,
@@ -1199,6 +1201,8 @@ impl ParamKind {
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
+            Self::ClassAssignments => nets::class_assignments_schema(),
+            Self::PartGroupAssignments => part_groups::assignments_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::DesignRuleQuery => design_rules::query_schema(),
@@ -2030,6 +2034,12 @@ impl ParamKind {
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
             Self::PlacementReportLimit => board::placement_report::validate_limit(value),
             Self::TemperatureKelvin => board::power::validate_temperature(value),
+            Self::ClassAssignments => {
+                nets::parse_class_assignments(value).map(|_| ()).map_err(|_| "must contain 1–4096 complete target/classes entries")
+            }
+            Self::PartGroupAssignments => {
+                part_groups::parse_assignments(value).map(|_| ()).map_err(|_| "must contain 1–4096 complete part_instance/groups entries")
+            }
             Self::ImpedanceSection => board::impedance::validate_section(value),
             Self::ImpedanceCover => board::impedance::validate_cover(value),
             Self::ImpedanceTarget => board::impedance::validate_target(value),
@@ -3022,6 +3032,10 @@ fn junction_revision(value: &Value) -> Option<u64> {
 
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
+const PREVIEW_CLASS_ASSIGNMENT: Param =
+    Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Preview before/after bindings for registered nets without editing" };
+const PREVIEW_GROUP_ASSIGNMENT: Param =
+    Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Preview before/after memberships without editing" };
 const RULE_SET: Param = Param {
     required: true,
     name: "document",
@@ -8381,7 +8395,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::SET_CLASSES,
         title: "Set Net Classes",
-        summary: "Replace a net's complete class set, promoting an eligible derived target in the same undo step. An empty set removes assignments.",
+        summary: "Replace a net's class set in one undo step. Edits promote eligible derived targets; previews require a registered net. An empty set removes assignments.",
         params: &[
             EXPECTED_REVISION,
             Param {
@@ -8396,6 +8410,22 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "Complete set of class UUIDs; origin is retained for unchanged assignments",
             },
+            PREVIEW_CLASS_ASSIGNMENT,
+        ],
+    },
+    Command {
+        id: nets::SET_CLASSES_BULK,
+        title: "Set Net Classes in Bulk",
+        summary: "Replace class sets on registered nets in one step. Undoable; one invalid target refuses the whole command.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "targets",
+                kind: ParamKind::ClassAssignments,
+                required: true,
+                summary: "Complete target/classes entries for registered nets",
+            },
+            PREVIEW_CLASS_ASSIGNMENT,
         ],
     },
     Command {
@@ -8543,11 +8573,22 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: part_groups::SET_GROUPS,
         title: "Set Part-Instance Groups",
-        summary: "Replace a part instance's complete group set in one undoable step. An empty set removes its memberships.",
+        summary: "Replace a part instance's group set in one step. Undoable; an empty set removes its memberships.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "part_instance", kind: ParamKind::Text, required: true, summary: "Stable part-instance ID from project inspection" },
             Param { name: "groups", kind: ParamKind::ClassSet, required: true, summary: "Complete set of part-group UUIDs" },
+            PREVIEW_GROUP_ASSIGNMENT,
+        ],
+    },
+    Command {
+        id: part_groups::SET_GROUPS_BULK,
+        title: "Set Part-Instance Groups in Bulk",
+        summary: "Replace group sets on part instances in one step. Undoable; one invalid target refuses the whole command.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "part_instances", kind: ParamKind::PartGroupAssignments, required: true, summary: "Complete part_instance/groups entries" },
+            PREVIEW_GROUP_ASSIGNMENT,
         ],
     },
     Command {
@@ -9823,6 +9864,7 @@ impl Session {
             | nets::REMOVE_PAIR
             | nets::PROPOSE_PAIRS
             | nets::SET_CLASSES
+            | nets::SET_CLASSES_BULK
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
             | nets::intent::SET
@@ -9840,6 +9882,7 @@ impl Session {
             | part_groups::REMOVE
             | part_groups::INSPECT
             | part_groups::SET_GROUPS
+            | part_groups::SET_GROUPS_BULK
             | part_groups::INSPECT_GROUPS
             | part_groups::FIND_GROUP_CANDIDATES
             | nets::PROMOTE
@@ -10230,6 +10273,7 @@ impl Session {
     /// review report. Queries never change authored project state or history.
     /// Removal previews collect authored references once, checking the source and replacement
     /// but not simulating eventual edit validation.
+    /// Assignment `dry_run` previews return before/after membership sets without publishing an edit.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
     /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
@@ -10284,6 +10328,14 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(result);
+        }
+        if is_assignment_preview(id, params) {
+            self.validate_project_command(id, params)?;
+            return if matches!(id, nets::SET_CLASSES | nets::SET_CLASSES_BULK) {
+                self.preview_net_class_assignments(params)
+            } else {
+                self.preview_part_group_assignments(params)
+            };
         }
         if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
             let removal = self.prepare_class_removal(id, params)?;
@@ -11124,8 +11176,9 @@ impl Session {
 
     /// Run the shared command without building an inspection snapshot. Returns the current
     /// revision, which remains unchanged on a no-op. Failed commands leave the project intact.
-    /// Class-removal previews use the same read-only validation as `execute`. Other previews
-    /// may replace runtime-only cached authority without an authored edit.
+    /// Assignment previews validate the same final candidate as `execute` without publishing it;
+    /// class-removal previews use the same read-only validation as `execute`. Other preview
+    /// commands may replace runtime-only cached authority without an authored edit.
     /// `pcb.preview_relation` requires [`Self::execute`] to return its token; `apply` refuses
     /// it without replacing the current preview.
     /// Property and package dry runs validate a candidate without notifying the edit observer.
@@ -11166,6 +11219,18 @@ impl Session {
         }
         if id == board::clipboard::CUT {
             self.cut_board(params)?;
+            return Ok(self.revision);
+        }
+        if is_assignment_preview(id, params) {
+            self.validate_project_command(id, params)?;
+            let candidate = if matches!(id, nets::SET_CLASSES | nets::SET_CLASSES_BULK) {
+                self.prepare_net_class_assignments(params, false)?.0
+            } else {
+                self.prepare_part_group_assignments(params, false)?.0
+            };
+            if let Some(candidate) = candidate {
+                self.prepare_change(candidate)?;
+            }
             return Ok(self.revision);
         }
         if matches!(id, net_classes::REMOVE | part_groups::REMOVE) && params["dry_run"].as_bool() == Some(true) {
@@ -11687,6 +11752,7 @@ impl Session {
                 | nets::REMOVE_PAIR
                 | nets::PROPOSE_PAIRS
                 | nets::SET_CLASSES
+                | nets::SET_CLASSES_BULK
                 | nets::INSPECT_CLASSES
                 | nets::FIND_CLASS_CANDIDATES
                 | nets::intent::SET
@@ -11712,6 +11778,7 @@ impl Session {
                 | part_groups::REMOVE
                 | part_groups::INSPECT
                 | part_groups::SET_GROUPS
+                | part_groups::SET_GROUPS_BULK
                 | part_groups::INSPECT_GROUPS
                 | part_groups::FIND_GROUP_CANDIDATES
                 | board::matching_groups::CREATE
@@ -11904,7 +11971,7 @@ impl Session {
             nets::intent::INSPECT => {
                 self.inspect_electrical_intent(params)?;
             }
-            nets::SET_CLASSES => self.set_net_classes(params)?,
+            nets::SET_CLASSES | nets::SET_CLASSES_BULK => self.set_net_classes(params)?,
             nets::FIND_CLASS_CANDIDATES => {
                 self.find_net_class_candidates(params)?;
             }
@@ -11930,7 +11997,7 @@ impl Session {
                 self.inspect_net_appearance(params)?;
             }
             part_groups::CREATE | part_groups::UPDATE | part_groups::REMOVE => self.edit_part_group(id, params)?,
-            part_groups::SET_GROUPS => self.set_part_instance_groups(params)?,
+            part_groups::SET_GROUPS | part_groups::SET_GROUPS_BULK => self.set_part_instance_groups(params)?,
             part_groups::INSPECT | part_groups::INSPECT_GROUPS => {
                 self.part_group_query(id, params)?;
             }
@@ -12922,6 +12989,19 @@ impl Session {
         Ok(prepared)
     }
 
+    /// Run the same transaction preparation on an immutable source, including on a worker.
+    pub(crate) fn prepare_snapshot_change(source: &package_completion::ProjectEditSource, project: Project) -> Result<(Project, u64), CommandError> {
+        Self::prepare_change_from_snapshot(
+            Some(&source.snapshot),
+            source.revision(),
+            source.defer_net_reconciliation,
+            source.relation_stage,
+            project,
+            Project::reconcile_nets,
+            board::relations::Disclosure::require_no_decisions,
+        )
+    }
+
     /// The one preparation for a detached candidate that a deferred job publishes directly
     /// (footprint revision, package completion, track merge). It validates and reconciles the
     /// candidate against a captured immutable snapshot, so it can run off the editor thread
@@ -13649,6 +13729,12 @@ fn assert_same_content(expected: &Arc<Project>, actual: &Arc<Project>) {
     let expected = Project::with_allocation_watermark(expected.clone(), actual.numeric_id_high_water);
     let expected = Project::with_assembly_profile_watermarks(expected, actual);
     assert_eq!(persistence::encode_documents(expected).unwrap(), persistence::encode_documents(actual.clone()).unwrap());
+}
+
+/// Assignment previews use the ordinary edit commands and never publish a candidate.
+fn is_assignment_preview(id: &str, params: &Value) -> bool {
+    matches!(id, nets::SET_CLASSES | nets::SET_CLASSES_BULK | part_groups::SET_GROUPS | part_groups::SET_GROUPS_BULK)
+        && params["dry_run"].as_bool() == Some(true)
 }
 
 /// Validate declared inputs, requiring mandatory parameters and rejecting unknown or invalid values.
