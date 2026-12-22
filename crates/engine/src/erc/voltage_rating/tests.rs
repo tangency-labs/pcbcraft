@@ -27,6 +27,16 @@ fn apply(session: &mut Session, command: &str, mut params: Json) -> Result<u64, 
 
 /// A project whose library has the capacitors `unrated` and `rated`, the second fixed at 6.3 V.
 fn session() -> Session {
+    with_parts(&[("unrated", None), ("rated", Some("6.3"))])
+}
+
+mod polarity;
+
+/// Build a test session with capacitor definitions in `LIBRARY`, using bundled
+/// `capacitor-polarized` r1 for `"electrolytic"` and custom `pcbcraft-part/8` roles for
+/// `"tantalum"` and `"ambiguous"`.
+fn with_parts(parts: &[(&str, Option<&str>)]) -> Session {
+    use crate::library::parts::CapacitorPolarity;
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":false})).unwrap();
     let field = |name: &str, quantity, unit: &str| Field { name: name.into(), value_type: FieldType::Quantity { quantity, unit: unit.into() } };
@@ -47,11 +57,18 @@ fn session() -> Session {
         ("categories/capacitor.json".into(), category.encode().unwrap()),
     ]);
     session.execute(sources::LOAD, &json!({"source":LIBRARY,"documents":documents})).unwrap();
-    for (id, rating) in [("unrated", None), ("rated", Some("6.3"))] {
-        let mut draft = Draft::new_part(Reference { library: "basic-components".into(), id: "capacitor".into(), revision: 3 }).unwrap();
+    for &(id, rating) in parts {
+        let (symbol, revision) = if id == "electrolytic" { ("capacitor-polarized", 1) } else { ("capacitor", 3) };
+        let mut draft = Draft::new_part(Reference { library: "basic-components".into(), id: symbol.into(), revision }).unwrap();
         let Draft::Part(part) = &mut draft else { panic!("expected a generic part") };
         part.id = id.into();
         part.name = format!("Capacitor {id}");
+        part.capacitor_polarity = match id {
+            "tantalum" => Some(CapacitorPolarity::Terminals { positive: "2".into(), negative: "1".into() }),
+            "ambiguous" => Some(CapacitorPolarity::Unknown {}),
+            _ => None,
+        };
+        part.use_authored_format();
         part.category = Some(CategoryBinding { definition: category.reference(), primary_value: None });
         if let Some(volts) = rating {
             part.fixed_parameters.insert(FIELD.into(), Value::Quantity { value: volts.into(), unit: "V".into() });

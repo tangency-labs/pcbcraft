@@ -35,6 +35,41 @@ fn embedded_and_external_documents_are_the_same_native_items() {
     assert!(sources.as_array().unwrap().iter().any(|s| s["library"] == "basic-components" && s["name"] == "Basic components"));
 }
 
+/// A supply terminal names a net even when the library declares it as a power output.
+#[test]
+fn repeated_power_symbols_do_not_count_as_competing_drivers() {
+    let (_, mut docs) = bundled_documents().find(|(id, _)| *id == "power").unwrap();
+    let mut supply: Value = serde_json::from_str(&docs["symbols/5v.json"]).unwrap();
+    supply["terminals"][0]["electrical_type"] = json!("power_out");
+    docs.clear();
+    docs.insert("library.json".into(), json!({"format":"pcbcraft-library/1","id":"rails","name":"Rails","license":"MIT OR Apache-2.0"}).to_string());
+    docs.insert("symbols/5v.json".into(), supply.to_string());
+    supply.as_object_mut().unwrap().remove("behavior");
+    supply["id"] = json!("source");
+    supply["reference_prefix"] = json!("U");
+    docs.insert("symbols/source.json".into(), supply.to_string());
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(sources::LOAD, &json!({"source":"custom","documents":docs})).unwrap();
+    place(&mut session, "rails", "5v", 0, 0, "+5V");
+    place(&mut session, "rails", "5v", 20 * GRID_NM, 0, "+5V");
+
+    let project = session.project().unwrap();
+    let graph = project.electrical_connectivity();
+    assert_eq!(graph.nets.len(), 1);
+    assert_eq!(graph.net_name(0), "+5V");
+    assert_eq!(crate::erc::multiply_driven::check(project, session.revision()).total_findings, 0);
+
+    place(&mut session, "rails", "source", 0, 0, "A");
+    place(&mut session, "rails", "source", 20 * GRID_NM, 0, "B");
+    let report = crate::erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!(report.total_errors, 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.conflicting_pairs, ["power_out:power_out"]);
+    assert_eq!(finding.total_drivers, 2);
+    assert!(finding.drivers.iter().all(|pin| pin.reference.starts_with('U')));
+}
+
 /// Arbitrary library and item identities carry power semantics through normal component fields,
 /// common pose edits, history, offline pinning, renaming and independent sheet scope.
 #[test]

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Read a typed part-instance address. Membership in the current project is checked by the caller.
-fn parse_part_instance(value: &Value) -> Result<PartInstanceKey, CommandError> {
+pub(super) fn parse_part_instance(value: &Value) -> Result<PartInstanceKey, CommandError> {
     value
         .as_str()
         .and_then(part_instance_key)
@@ -25,7 +25,7 @@ fn membership(project: &Project, part_instance: PartInstanceKey) -> Value {
 impl Project {
     /// Prepare a candidate for group persistence, adopting the current folder and occurrence
     /// metadata when a legacy snapshot is edited. Undo restores the earlier representation.
-    fn group_candidate(&self) -> Result<Project, CommandError> {
+    pub(super) fn group_candidate(&self) -> Result<Project, CommandError> {
         let mut candidate = if self.layout.is_none() { self.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { self.clone() };
         if !candidate.has_sheet_occurrences() {
             candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
@@ -98,27 +98,18 @@ impl Session {
         self.change(candidate)
     }
 
-    /// Replace one part instance's complete group set in one undo step. An unchanged set is a
-    /// no-op; an unknown part instance or group refuses the whole request.
+    /// Replace complete group sets in one undo step, sharing unchanged per-instance sets.
+    /// Single, bulk and dry-run callers use the same validation and candidate preparation.
     pub(crate) fn set_part_instance_groups(&mut self, params: &Value) -> Result<(), CommandError> {
-        self.check_revision(params)?;
-        let original = self.open_project()?;
-        let part_instance = parse_part_instance(&params["part_instance"])?;
-        if !original.has_part_instance(part_instance) {
-            return Err(CommandError::InvalidParams("Unknown part instance.".into()));
+        let (candidate, _) = self.prepare_part_group_assignments(params, false)?;
+        if let Some(candidate) = candidate {
+            if params["dry_run"].as_bool() == Some(true) {
+                self.prepare_change(candidate)?;
+            } else {
+                self.change(candidate)?;
+            }
         }
-        let groups: BTreeSet<_> = crate::net_classes::parse_set(&params["groups"])?.into_iter().collect();
-        if groups.iter().any(|group| original.part_groups.get(*group).is_none()) {
-            return Err(CommandError::InvalidParams("Unknown part group.".into()));
-        }
-        if original.groups_of_part_instance(part_instance).eq(groups.iter().copied()) {
-            return Ok(());
-        }
-        let mut candidate = original.group_candidate()?;
-        // The part instance and every group were checked above and the set is sorted and unique;
-        // every other set comes unchanged from the valid open snapshot, so nothing else needs a scan.
-        Arc::make_mut(&mut candidate.part_group_memberships).replace(part_instance, &groups);
-        self.change(candidate)
+        Ok(())
     }
 
     /// Return catalog or membership data even when MCP suppresses full project inspection.

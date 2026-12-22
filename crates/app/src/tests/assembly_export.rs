@@ -3,7 +3,7 @@
 use super::{board_views::board_harness, *};
 use pcbcraft_engine::{
     BOM, EXPORT_ASSEMBLY,
-    board::fabrication::{Archive, Output},
+    board::fabrication::{Archive, Manifest, Output},
     persistence::encode_documents,
 };
 
@@ -64,7 +64,8 @@ fn export_archive(h: &mut Harness<'_, PcbApp>, params: Value) -> Archive {
         .map(|file| Output { name: file["name"].as_str().unwrap().into(), contents: file["contents"].as_str().unwrap().into() })
         .collect();
     assert_eq!(files.len(), 3);
-    Archive::new(&files).unwrap()
+    let manifest: Manifest = serde_json::from_value(result["assembly"]["manifest"].clone()).unwrap();
+    Archive::with_manifest(&files, &manifest).unwrap()
 }
 
 /// The PCB fixture with live control running, as an MCP client sees it.
