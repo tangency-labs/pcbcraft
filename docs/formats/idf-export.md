@@ -100,7 +100,7 @@ still written, because they belong to the board.
 | `hole_machining` | Counterbores or countersinks; their pilot holes are written |
 | `hole_requirement` | Plated and non-plated holes written at their nominal size although they carry a tolerance or a press-fit requirement |
 | `keepout_net_exception` | Route or via keepouts written for every net although their rule area lets the net of a named pad through; a named pad without a net lets nothing through and is not counted |
-| `via_keepout_layers` | Via keepouts written for a via on any layer although their rule area covers only some copper layers; an IDF via keepout names no layers. `areas` names each rule area, in the order their keepouts are written |
+| `via_keepout_layers` | Via keepouts written for a via on any layer although their rule area covers only some copper layers; an IDF via keepout names no layers. `keepouts` lists each widened one as its `record`, its place among the `.VIA_KEEPOUT` sections counted from 1, and its rule `area` |
 | `keepout_opening` | Footprint rule areas with openings, left out |
 | `keepout_layers` | Keepouts on a copper layer set IDF cannot name |
 | `keepout_restriction` | Pour and pad restrictions of footprint rule areas, which have no IDF keepout; the area's other restrictions are still written |

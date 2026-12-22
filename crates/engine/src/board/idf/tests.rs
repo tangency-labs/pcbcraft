@@ -588,17 +588,23 @@ fn a_via_keepout_on_some_copper_layers_is_reported() {
     let listed = findings_of(&listed, "via_keepout_layers");
     assert_eq!(listed.len(), 1, "{listed:#?}");
     assert_eq!(listed[0]["count"], json!(1));
-    // The finding names the rule area, so the widened outline can be found on the board.
-    let flat = view(&s).footprints().nth(6).unwrap().id.replacen("footprint-", "", 1);
-    assert_eq!(listed[0]["areas"], json!([format!("Footprint {flat} rule area keep")]), "{listed:#?}");
+    // Each widened keepout names its record among the via keepouts and its rule area.
+    let name = |footprint: &str| format!("Footprint {} rule area keep", footprint.replacen("footprint-", "", 1));
+    let flat = name(&view(&s).footprints().nth(6).unwrap().id);
+    assert_eq!(listed[0]["keepouts"], json!([{"record":1,"area":flat}]), "{listed:#?}");
     let mut through = definition("through", None, true);
     through.rule_areas[0].layers = vec![CopperSelector::Mounting, CopperSelector::Opposite];
     through.rule_areas[0].disallow = vec![Restriction::Vias];
     through.validate().unwrap();
     add_part(&mut s, &through, (30, 35, 0, false));
+    // A second widened keepout after an all-layer one: its record number skips the all-layer one.
+    add_part(&mut s, &definition("flat", None, true), (40, 35, 0, false));
+    let second = name(&view(&s).footprints().last().unwrap().id);
     let report = export(&mut s);
-    assert_eq!(sections(&file(&report, ".emn"), ".VIA_KEEPOUT").len(), 2, "{report:#}");
-    assert_eq!(findings_of(&report, "via_keepout_layers")[0]["count"], json!(1), "{report:#}");
+    assert_eq!(sections(&file(&report, ".emn"), ".VIA_KEEPOUT").len(), 3, "{report:#}");
+    let listed = findings_of(&report, "via_keepout_layers");
+    assert_eq!(listed[0]["count"], json!(2), "{report:#}");
+    assert_eq!(listed[0]["keepouts"], json!([{"record":1,"area":flat},{"record":3,"area":second}]), "{report:#}");
 }
 
 /// A line that starts with `#` is an IDF comment, so a name that starts with `#` is quoted in
@@ -626,14 +632,20 @@ fn a_self_crossing_courtyard_is_listed_not_written() {
     crossed.artwork[0].graphic.geometry = Geometry::Polyline { points: vec![p(-MM, -MM), p(MM, MM), p(MM, -MM), p(-MM, MM)], closed: true };
     crossed.validate().unwrap();
     add_part(&mut s, &crossed, (30, 35, 0, false));
+    // This one crosses itself but has a non-zero signed area, so only the edge check catches it.
+    let mut folded = definition("folded", Some((0, MM)), false);
+    let corners = vec![p(-2 * MM, -2 * MM), p(2 * MM, 2 * MM), p(2 * MM, -2 * MM), p(-2 * MM, MM)];
+    folded.artwork[0].graphic.geometry = Geometry::Polyline { points: corners, closed: true };
+    folded.validate().unwrap();
+    add_part(&mut s, &folded, (40, 35, 0, false));
     let report = export(&mut s);
-    let part = view(&s).footprints().last().unwrap();
-    let listed = findings_of(&report, "courtyard_crossing");
-    assert_eq!(listed.len(), 1, "{report:#}");
-    assert_eq!(listed[0]["reference"], json!(part.reference));
+    let references: Vec<Value> = view(&s).footprints().skip(7).map(|part| json!(part.reference)).collect();
+    let listed: Vec<Value> = findings_of(&report, "courtyard_crossing").iter().map(|finding| finding["reference"].clone()).collect();
+    assert_eq!(listed, references, "{report:#}");
+    assert_eq!(listed.len(), 2, "{report:#}");
     assert_eq!(report["counts"]["placements"], json!(6));
     assert_eq!(report["counts"]["library_parts"], json!(1));
-    assert!(!file(&report, ".emp").contains("crossed"), "{report:#}");
+    assert!(!file(&report, ".emp").contains("crossed") && !file(&report, ".emp").contains("folded"), "{report:#}");
 }
 
 /// A hole tolerance or a press-fit requirement has no IDF record: the nominal plated and

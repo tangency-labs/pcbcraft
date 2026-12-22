@@ -317,7 +317,7 @@ impl BoardView<'_> {
         let (top, bottom) = (order.first().copied(), order.last().copied());
         let wanted = [Restriction::Tracks, Restriction::Vias, Restriction::Footprints];
         let areas = super::footprint_rule_area::placed(self, |area| area.disallow.iter().any(|rule| wanted.contains(rule)))?;
-        let (mut keepouts, mut with_openings, mut unsided, mut net_exceptions) = (0, 0, 0, 0);
+        let (mut keepouts, mut with_openings, mut unsided, mut net_exceptions, mut via_records) = (0, 0, 0, 0, 0);
         let mut scoped_vias = Vec::new();
         for placed in &areas {
             let area = &placed.area;
@@ -371,9 +371,12 @@ impl BoardView<'_> {
                 keepouts += 1;
                 // A footprint restriction has no net, and named pads without a net let nothing through.
                 net_exceptions += usize::from(*rule != Restriction::Footprints && !placed.exception.nets().is_empty());
-                // A via keepout record names no layers, so one on some copper layers widens to all.
-                if *rule == Restriction::Vias && !order.iter().all(|layer| area.layers.contains(layer)) {
-                    scoped_vias.push(&area.name);
+                if *rule == Restriction::Vias {
+                    via_records += 1;
+                    // A via keepout record names no layers, so one on some copper layers widens to all.
+                    if !order.iter().all(|layer| area.layers.contains(layer)) {
+                        scoped_vias.push(json!({"record":via_records,"area":area.name}));
+                    }
                 }
             }
         }
@@ -387,7 +390,7 @@ impl BoardView<'_> {
         );
         if !scoped_vias.is_empty() {
             let count = scoped_vias.len();
-            findings.push(json!({"kind":"via_keepout_layers","count":count,"areas":scoped_vias,
+            findings.push(json!({"kind":"via_keepout_layers","count":count,"keepouts":scoped_vias,
                 "message":format!("Not exported: {count} copper layer limits of via keepouts, which IDF cannot name; they are written for a via on any layer.")}));
         }
         let unsupported = footprints
