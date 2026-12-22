@@ -222,3 +222,36 @@ fn reshapes_stay_within_the_bend_limit() {
     assert_eq!(session.inspect(), before);
     assert_eq!(routes(&session)[0], route);
 }
+
+/// Sliding one net's wire leg or corner onto another net's wire would heal the two together;
+/// both moves are refused with the joined pair listed, and change nothing (#1959).
+#[test]
+fn sliding_onto_another_nets_wire_is_refused() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Two nets"})).unwrap();
+    for (x, y) in [(0, 0), (20, 0), (0, 20), (20, 20)] {
+        run(&mut session, PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": x * GRID_NM, "y_nm": y * GRID_NM})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    for pair in [[0, 1], [2, 3]] {
+        let (from, to) = (&symbols[pair[0]], &symbols[pair[1]]);
+        run(&mut session, CONNECT_PINS, json!({"from": {"symbol": from, "terminal": "2"}, "to": {"symbol": to, "terminal": "1"}})).unwrap();
+    }
+    let project = session.project().unwrap();
+    let [first, second] = [0, 1].map(|index| project.wire_path(&project.wires()[index]));
+    let lower = project.wires()[1].id();
+    let middle = |path: &[Point]| Point { x_nm: (path[0].x_nm + path[path.len() - 1].x_nm) / 2, y_nm: path[0].y_nm };
+    let (from, onto) = (middle(&second), middle(&first));
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let error = run(&mut session, crate::MOVE_WIRE_SEGMENT, json!({"wire": lower, "at": from, "to": onto})).unwrap_err();
+    assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error}");
+    assert_eq!(error.details()["merges"].as_array().map(Vec::len), Some(1), "{}", error.details());
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+
+    // A slide that stays clear of the other net still moves the leg.
+    let clear = Point { x_nm: from.x_nm, y_nm: (from.y_nm + onto.y_nm) / 2 };
+    run(&mut session, crate::MOVE_WIRE_SEGMENT, json!({"wire": lower, "at": from, "to": clear})).unwrap();
+    assert_eq!(session.project().unwrap().connectivity().nets.len(), 2);
+}

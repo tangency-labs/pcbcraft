@@ -262,6 +262,12 @@ impl Session {
             }
         }
         let next = project.reshaped(edit, to)?.healed_with_connections(project, self.revision(), super::auto_heal(params), &connections)?;
+        // Sliding a leg or corner is not a request to connect: one that heals onto another net's
+        // wire is refused like any other unreviewed join (#1959). Free ends asked to connect,
+        // and junction or free-end moves, connect as before.
+        if matches!(edit, Reshape::Segment { .. } | Reshape::Corner { .. }) && connections.is_empty() {
+            refuse_joined_nets(project, &next)?;
+        }
         // A bus entry connects a wire ending on it, so a marked end may not be moved onto one.
         let was_on_entry =
             |target: &crate::no_connect::WireTarget| project.wire_end_marks().any(|(old, at, _)| old == *target && project.on_bus_entry(at));
@@ -273,6 +279,39 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// Refuse `next` when it puts pins of two different nets of `before` on one net. Each joined
+/// pair is listed once, named by its net name or, for an unnamed net, by its first pin, in the
+/// same `joins_nets` error that other edits report.
+fn refuse_joined_nets(before: &Project, next: &Project) -> Result<(), CommandError> {
+    let (old, new) = (before.connectivity(), next.connectivity());
+    let label = |index: usize| {
+        old.borrowed_net_name(index)
+            .map(str::to_owned)
+            .or_else(|| old.nets[index].first().map(|pin| crate::schematic::align::pin_name(before, *pin)))
+            .unwrap_or_else(|| "an unnamed net".to_owned())
+    };
+    let mut owner: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut joins: Vec<[usize; 2]> = Vec::new();
+    for (index, pins) in old.nets.iter().enumerate() {
+        for pin in pins {
+            let Some(merged) = new.net_index_for(*pin) else { continue };
+            let first = *owner.entry(merged).or_insert(index);
+            if first != index && !joins.contains(&[first, index]) {
+                joins.push([first, index]);
+            }
+        }
+    }
+    if joins.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<[String; 2]> = joins.iter().map(|pair| pair.map(label)).collect();
+    let text: Vec<String> = pairs.iter().map(|[a, b]| format!("{a} and {b}")).collect();
+    Err(CommandError::JoinsNets {
+        message: format!("This would join nets: {}. Draw a wire between them to connect them on purpose.", text.join("; ")),
+        details: serde_json::json!({"reason": "joins_nets", "merges": pairs.iter().map(|nets| serde_json::json!({"nets": nets})).collect::<Vec<_>>()}),
+    })
 }
 
 #[cfg(test)]
