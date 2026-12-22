@@ -13,7 +13,9 @@
 //! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
 //! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
 //! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth compares
-//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]).
+//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]). The ninth
+//! checks pull resistor presence and resistance range on open-collector and open-emitter nets
+//! ([`pull_resistor`]).
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -30,6 +32,7 @@ pub mod hierarchy_pairing;
 pub mod multiply_driven;
 mod net_pins;
 pub mod pin_conflict;
+pub mod pull_resistor;
 pub mod undriven_input;
 pub mod voltage_rating;
 pub mod waivers;
@@ -87,8 +90,12 @@ pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ra
 /// Polarized capacitors with their positive terminal at the lower DC potential.
 pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, title: "Capacitor polarity", evaluate: capacitor_polarity::evaluate };
 
+/// Pull resistor presence and resistance range on open-collector and open-emitter nets.
+pub const PULL_RESISTOR: Rule = Rule { id: pull_resistor::RULE_ID, title: "Pull resistors", evaluate: pull_resistor::evaluate };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, CAPACITOR_POLARITY];
+static RULES: &[Rule] =
+    &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, CAPACITOR_POLARITY, PULL_RESISTOR];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -150,6 +157,8 @@ pub enum RuleResult {
     VoltageRating(voltage_rating::Report),
     /// Reversed polarized capacitors, and polarized parts that could not be checked.
     CapacitorPolarity(capacitor_polarity::Report),
+    /// Missing or out-of-range pull resistors, and pull resistors whose value could not be checked.
+    PullResistor(pull_resistor::Report),
 }
 
 impl RuleResult {
@@ -164,6 +173,7 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.total_findings,
             Self::VoltageRating(report) => report.total_findings,
             Self::CapacitorPolarity(report) => report.total_findings,
+            Self::PullResistor(report) => report.total_findings,
         }
     }
 
@@ -179,6 +189,7 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.error_count,
             Self::VoltageRating(report) => report.total_errors,
             Self::CapacitorPolarity(report) => report.total_findings,
+            Self::PullResistor(_) => 0,
         }
     }
 
@@ -193,6 +204,7 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.truncated,
             Self::VoltageRating(report) => report.truncated,
             Self::CapacitorPolarity(report) => report.truncated,
+            Self::PullResistor(report) => report.truncated,
         }
     }
 
@@ -248,6 +260,14 @@ impl RuleResult {
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         match self {
             Self::VoltageRating(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the pull-resistor report, when it is that rule's result.
+    pub fn pull_resistor(&self) -> Option<&pull_resistor::Report> {
+        match self {
+            Self::PullResistor(report) => Some(report),
             _ => None,
         }
     }
@@ -346,6 +366,11 @@ impl Report {
     /// The voltage rating rule's report, which the schematic findings list navigates.
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         self.rules.iter().find_map(|run| run.result.voltage_rating())
+    }
+
+    /// The pull-resistor rule's report, which the schematic findings list navigates.
+    pub fn pull_resistor(&self) -> Option<&pull_resistor::Report> {
+        self.rules.iter().find_map(|run| run.result.pull_resistor())
     }
 }
 

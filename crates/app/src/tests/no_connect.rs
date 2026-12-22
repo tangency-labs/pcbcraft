@@ -1194,6 +1194,69 @@ fn capacitor_polarity_dialog_and_live_report_navigate_to_the_part() {
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(id.as_str()));
 }
 
+/// Verify the ERC dialog displays out-of-range pull resistor findings, matches live MCP
+/// `erc.report`, and selects the affected resistor when Show is clicked.
+#[test]
+fn pull_resistor_dialog_and_live_report_navigate_to_the_resistor() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let mut docs = std::collections::BTreeMap::new();
+    docs.insert(
+        "library.json".into(),
+        json!({"format":"pcbcraft-library/1","id":"pull-ui-test","name":"Pull UI test","license":"MIT OR Apache-2.0"}).to_string(),
+    );
+    docs.insert(
+        "symbols/oc.json".into(),
+        json!({
+            "format":"pcbcraft-symbol/1","id":"oc","revision":1,"name":"OC","reference_prefix":"U","default_value":"OC",
+            "terminals":[{"id":"1","electrical_type":"open_collector"}],
+            "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],"pins":[{"terminal":"1","at_nm":[0,0]}]}]
+        })
+        .to_string(),
+    );
+    app.session.execute(pcbcraft_engine::library::sources::LOAD, &json!({"source":"custom","documents":docs})).unwrap();
+    let def = app.session.libraries().latest_symbol("pull-ui-test", "oc").unwrap();
+    let digest = pcbcraft_engine::library::sources::symbol_digest(&def).unwrap();
+    app.run(
+        pcbcraft_engine::PLACE_SYMBOL,
+        &json!({"library":"pull-ui-test","definition":"oc","definition_revision":def.revision(),"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+    );
+    let oc_sym = app.session.project().unwrap().symbols().last().unwrap().id();
+    app.run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":app.session.revision()}));
+    let r_sym = app.session.project().unwrap().symbols().last().unwrap().id();
+    let r_part = app.session.project().unwrap().symbols().last().unwrap().component_id();
+    app.run("part.set_fields", &json!({"part":r_part,"value":"470","expected_revision":app.session.revision()}));
+    app.run(
+        pcbcraft_engine::PLACE_SYMBOL,
+        &json!({"library":"power","definition":"3v3","x_nm":50_800_000,"y_nm":0,"expected_revision":app.session.revision()}),
+    );
+    let pwr_sym = app.session.project().unwrap().symbols().last().unwrap().id();
+    app.run(
+        pcbcraft_engine::CONNECT_PINS,
+        &json!({"from":{"symbol":oc_sym,"terminal":"1"},"to":{"symbol":r_sym,"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    app.run(
+        pcbcraft_engine::CONNECT_PINS,
+        &json!({"from":{"symbol":r_sym,"terminal":"2"},"to":{"symbol":pwr_sym,"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let finding = &shown.pull_resistor().unwrap().findings[0];
+    h.get_by_label(&finding.message);
+    let ctx = h.ctx.clone();
+    let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read["erc_report"], json!(&*shown));
+    let reference = finding.reference.as_deref().unwrap();
+    click(&mut h, &format!("Show {reference}"));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(r_sym.as_str()));
+}
+
 /// Live MCP can read the revision and findings shown in the open ERC dialog without rerunning
 /// the check or relaxing other modal refusals. An MCP rerun is what the dialog shows next;
 /// after an MCP edit both say the report is stale. `check_no_connects` is unchanged.

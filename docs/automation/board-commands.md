@@ -413,6 +413,14 @@ The rules, in this order, are:
   net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
   `not_checked` gives reasons separately. Each list holds up to 256 entries
   before the shared reply budget; totals count beyond the lists.
+- `pull_resistor`: `result.pull_resistor` checks pull resistor presence and
+  resistance range (1 kΩ–100 kΩ) on wired or named nets with `open_collector`
+  or `open_emitter` pins. Nets without a two-terminal passive resistor to a
+  power rail (resolved from electrical types, power symbols, or declared working
+  voltage) emit a `missing_pull_resistor` warning; pull resistors outside
+  1 kΩ–100 kΩ emit `pull_resistor_out_of_range`; pull resistors with unparseable
+  values appear in `not_checked`. Each list holds up to 256 entries before the
+  shared reply budget.
 
 Two runs on one revision return identical bytes.
 

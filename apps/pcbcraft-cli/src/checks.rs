@@ -298,6 +298,10 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     for finding in polarity.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
     }
+    let pull = report.pull_resistor();
+    for finding in pull.into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
     let ratings = report.voltage_rating();
     for finding in ratings.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
@@ -310,6 +314,10 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         notes.into_iter().filter(|(count, ..)| *count > 0).map(|(count, noun, rest)| format!("{}{rest}", counted(count, noun))).collect();
     if let Some(report) = polarity.filter(|r| r.total_not_checked > 0) {
         notes.push(format!("{} not checked for polarity", counted(report.total_not_checked, "capacitor")));
+        notes.extend(report.not_checked.iter().take(PRINTED).map(|part| part.message.clone()));
+    }
+    if let Some(report) = pull.filter(|r| r.total_not_checked > 0) {
+        notes.push(format!("{} not checked for pull range", counted(report.total_not_checked, "pull resistor")));
         notes.extend(report.not_checked.iter().take(PRINTED).map(|part| part.message.clone()));
     }
     let errors = report.total_errors();

@@ -89,6 +89,8 @@ pub enum Finding {
     VoltageRating(super::voltage_rating::Finding),
     /// A reversed polarized capacitor finding.
     CapacitorPolarity(super::capacitor_polarity::Finding),
+    /// A missing or out-of-range pull resistor finding.
+    PullResistor(super::pull_resistor::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {

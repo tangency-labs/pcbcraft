@@ -331,6 +331,8 @@ fn rule_label(rule: &str) -> &'static str {
         erc::pin_conflict::RULE_ID => "Connection types conflict",
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
         erc::capacitor_polarity::RULE_ID => "Reversed capacitor",
+        erc::pull_resistor::MISSING_PULL_RESISTOR => "Missing pull resistor",
+        erc::pull_resistor::PULL_RESISTOR_OUT_OF_RANGE => "Pull resistor out of range",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -438,6 +440,11 @@ impl<'a> Rows<'a> {
                 let positions = finding.appearances.iter().map(Navigation::from).collect();
                 row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
             }
+            Finding::PullResistor(finding) => {
+                let label = finding.reference.clone().unwrap_or_else(|| finding.net_name.clone());
+                let positions = finding.appearances.iter().map(Navigation::from).collect();
+                row(label, finding.message.clone(), positions, finding.rule)
+            }
         }
     }
 
@@ -515,6 +522,17 @@ impl<'a> Rows<'a> {
         if let Some(polarity) = report.capacitor_polarity() {
             rows.extend(polarity.findings.iter().map(|found| self.open(&found.key, None, &Finding::CapacitorPolarity(found.clone()))));
             rows.extend(polarity.not_checked.iter().map(|part| Row {
+                target: None,
+                label: part.reference.clone(),
+                summary: part.message.clone(),
+                positions: part.appearances.iter().map(Navigation::from).collect(),
+                issue: None,
+                waiver: None,
+            }));
+        }
+        if let Some(pull) = report.pull_resistor() {
+            rows.extend(pull.findings.iter().map(|found| self.open(&found.key, None, &Finding::PullResistor(found.clone()))));
+            rows.extend(pull.not_checked.iter().map(|part| Row {
                 target: None,
                 label: part.reference.clone(),
                 summary: part.message.clone(),
@@ -603,6 +621,7 @@ impl PcbApp {
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let conflicts = current_report.and_then(|report| report.pin_conflict());
         let polarity = current_report.and_then(|report| report.capacitor_polarity());
+        let pull = current_report.and_then(|report| report.pull_resistor());
         // Without a part to compare, the dialog does not claim that ratings were checked.
         let ratings = current_report
             .and_then(|report| report.voltage_rating())
@@ -668,13 +687,21 @@ impl PcbApp {
                             report.not_checked.len()
                         ));
                     }
+                    let unchecked_pull = pull.map_or(0, |report| report.total_not_checked);
+                    if let Some(report) = pull.filter(|r| r.total_not_checked > 0 || r.total_findings > 0) {
+                        ui.label(format!(
+                            "Pull resistors: {} findings · {unchecked_pull} not checked ({} shown)",
+                            report.total_findings,
+                            report.not_checked.len()
+                        ));
+                    }
                     // Accepted findings and waivers that no longer apply are not "no problems".
                     let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
                     if waived + stale > 0 {
                         let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
                         ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
                     }
-                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
+                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + unchecked_pull + waived + stale == 0 {
                         ui.label("No problems found.");
                     }
                 }
@@ -700,6 +727,7 @@ impl PcbApp {
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
                     + ran.undriven_input().map_or(0, |report| report.findings.len())
                     + polarity.map_or(0, |report| report.findings.len())
+                    + pull.map_or(0, |report| report.findings.len())
                     + ratings.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.

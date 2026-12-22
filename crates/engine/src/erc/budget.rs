@@ -109,6 +109,10 @@ pub(super) fn fit(report: &mut Report, limit: usize) {
                 trim(&mut r.not_checked, &mut excess, &mut r.truncated);
                 trim(&mut r.findings, &mut excess, &mut r.truncated);
             }
+            RuleResult::PullResistor(r) => {
+                trim(&mut r.not_checked, &mut excess, &mut r.truncated);
+                trim(&mut r.findings, &mut excess, &mut r.truncated);
+            }
             RuleResult::VoltageRating(r) => {
                 trim(&mut r.not_checked, &mut excess, &mut r.truncated);
                 trim(&mut r.findings, &mut excess, &mut r.truncated);
