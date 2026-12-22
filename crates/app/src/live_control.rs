@@ -1331,7 +1331,7 @@ impl PcbApp {
                     let report = report.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))?;
                     let is_routed_impedance = matches!(report, RemoteCheckReport::RoutedImpedance(_));
                     if let RemoteCheckReport::RoutedImpedance(ref routed) = report {
-                        self.session.cache_routed_impedance_geometry(&completion.source, routed);
+                        self.session.cache_routed_impedance_geometry(routed);
                     }
                     let reply = report.reply(&completion.source);
                     if is_routed_impedance && pcbcraft_mcp::live::check_reply_size(&reply).is_err() {

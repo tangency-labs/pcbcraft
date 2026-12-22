@@ -42,7 +42,7 @@ use crate::{
     CommandError, Session,
     board::{
         arc::ArcTrack,
-        clearance::{BoardGeometry, ObjectKind},
+        clearance::{BoardGeometry, Cached, ObjectKind},
         padstack::copper_order,
         power::{net_target_anchor, resolve_net_membership, voltage_drop::graph::track_length_nm},
         reference_intent::ReferenceProfile,
@@ -484,8 +484,9 @@ fn json_bytes(value: &impl Serialize) -> usize {
 /// Completed routed-net impedance report ready for direct, headless, or live delivery.
 pub struct RoutedImpedanceReport {
     payload: Value,
-    /// Newly prepared board geometry built by the worker (absent when reused from cache).
-    built_geometry: Option<Arc<BoardGeometry>>,
+    /// Geometry the worker built and verified for the session cache. Absent when it was reused
+    /// from the cache or the board fails a clearance-query precondition.
+    cacheable: Option<Cached>,
 }
 
 impl RoutedImpedanceReport {
@@ -497,15 +498,15 @@ impl RoutedImpedanceReport {
         })
     }
 
-    /// Consume the report into its protocol envelope and any newly prepared [`BoardGeometry`] so
-    /// the session can populate its snapshot cache for subsequent pages or reads.
-    fn into_parts(self, source: &Source) -> (Value, Option<Arc<BoardGeometry>>) {
+    /// Consume the report into its protocol envelope and any verified geometry, so the session
+    /// can populate its snapshot cache for subsequent pages or reads.
+    fn into_parts(self, source: &Source) -> (Value, Option<Cached>) {
         (
             json!({
                 "revision": source.revision(),
                 "routed_impedance": self.payload,
             }),
-            self.built_geometry,
+            self.cacheable,
         )
     }
 }
@@ -530,7 +531,7 @@ enum JobState {
     Solving {
         membership: usize,
         geometry: Arc<BoardGeometry>,
-        built_geometry: bool,
+        cacheable: Option<Cached>,
         groups: Vec<PreparedGroup>,
         next_index: usize,
         total_groups: usize,
@@ -621,15 +622,23 @@ impl RoutedImpedanceJob {
                 if self.canceled.load(Ordering::Acquire) {
                     return true;
                 }
-                let (geometry, built_geometry) = match cached_geometry {
-                    Some(geometry) => (geometry, false),
-                    None => match BoardGeometry::try_with_arcs(view) {
-                        Ok(geometry) => (Arc::new(geometry), true),
-                        Err(error) => {
-                            self.state = JobState::Failed(error);
+                let (geometry, cacheable) = match cached_geometry {
+                    Some(geometry) => (geometry, None),
+                    None => {
+                        let geometry = match BoardGeometry::try_with_arcs(view) {
+                            Ok(geometry) => Arc::new(geometry),
+                            Err(error) => {
+                                self.state = JobState::Failed(error);
+                                return true;
+                            }
+                        };
+                        if self.canceled.load(Ordering::Acquire) {
                             return true;
                         }
-                    },
+                        // These checks can scan the whole board, so the session only stores the result.
+                        let cacheable = Cached::verify(&self.source.snapshot, self.source.target, &geometry);
+                        (geometry, cacheable)
+                    }
                 };
                 if self.canceled.load(Ordering::Acquire) {
                     return true;
@@ -712,7 +721,7 @@ impl RoutedImpedanceJob {
                 if page_groups.is_empty() {
                     let report = self.finalize_report(
                         view,
-                        if built_geometry { Some(geometry) } else { None },
+                        cacheable,
                         total_groups,
                         total_length_nm,
                         Vec::new(),
@@ -729,7 +738,7 @@ impl RoutedImpedanceJob {
                 self.state = JobState::Solving {
                     membership,
                     geometry,
-                    built_geometry,
+                    cacheable,
                     groups: page_groups,
                     next_index: 0,
                     total_groups,
@@ -749,7 +758,7 @@ impl RoutedImpedanceJob {
             JobState::Solving {
                 membership,
                 geometry,
-                built_geometry,
+                cacheable,
                 groups,
                 mut next_index,
                 total_groups,
@@ -852,7 +861,7 @@ impl RoutedImpedanceJob {
                 if !group_rows.is_empty() && used_bytes.saturating_add(entry_bytes) > self.reply_budget {
                     let report = self.finalize_report(
                         view,
-                        if built_geometry { Some(geometry) } else { None },
+                        cacheable,
                         total_groups,
                         total_length_nm,
                         group_rows,
@@ -885,7 +894,7 @@ impl RoutedImpedanceJob {
                 if next_index >= groups.len() {
                     let report = self.finalize_report(
                         view,
-                        if built_geometry { Some(geometry) } else { None },
+                        cacheable,
                         total_groups,
                         total_length_nm,
                         group_rows,
@@ -901,7 +910,7 @@ impl RoutedImpedanceJob {
                     self.state = JobState::Solving {
                         membership,
                         geometry,
-                        built_geometry,
+                        cacheable,
                         groups,
                         next_index,
                         total_groups,
@@ -980,7 +989,7 @@ impl RoutedImpedanceJob {
     fn finalize_report(
         &self,
         view: BoardView<'_>,
-        built_geometry: Option<Arc<BoardGeometry>>,
+        cacheable: Option<Cached>,
         total_groups: usize,
         total_length_nm: f64,
         group_rows: Vec<Value>,
@@ -1036,17 +1045,17 @@ impl RoutedImpedanceJob {
                 "coupled crosstalk impedance (coupling is geometry only)"
             ]
         });
-        RoutedImpedanceReport { payload, built_geometry }
+        RoutedImpedanceReport { payload, cacheable }
     }
 }
 
 impl Session {
-    /// Store worker-prepared geometry from a completed [`RoutedImpedanceReport`] in this
-    /// session's snapshot cache when the board satisfies clearance-query preconditions, so
-    /// subsequent pages or reads on the same snapshot reuse it without rebuilding.
-    pub fn cache_routed_impedance_geometry(&self, source: &Source, report: &RoutedImpedanceReport) {
-        if let Some(geometry) = &report.built_geometry {
-            self.cache_board_geometry(&source.snapshot, source.target, geometry);
+    /// Store any geometry the worker verified for a completed [`RoutedImpedanceReport`] in this
+    /// session's snapshot cache, so subsequent pages or reads on the same snapshot reuse it.
+    /// The worker has already checked the board, so this does no board work on the UI thread.
+    pub fn cache_routed_impedance_geometry(&self, report: &RoutedImpedanceReport) {
+        if let Some(verified) = &report.cacheable {
+            self.cache_board_geometry(verified.clone());
         }
     }
 
@@ -1160,9 +1169,9 @@ impl Session {
             .take_report()
             .map_err(CommandError::Unavailable)?
             .ok_or_else(|| CommandError::Unavailable("Routed net impedance solve canceled.".into()))?;
-        let (reply, built_geometry) = report.into_parts(job.source());
-        if let Some(geometry) = built_geometry {
-            self.cache_board_geometry(&job.source().snapshot, job.source().target, &geometry);
+        let (reply, cacheable) = report.into_parts(job.source());
+        if let Some(verified) = cacheable {
+            self.cache_board_geometry(verified);
         }
         Ok(reply)
     }
@@ -1176,9 +1185,9 @@ impl Session {
             .take_report()
             .map_err(CommandError::Unavailable)?
             .ok_or_else(|| CommandError::Unavailable("Routed net impedance solve canceled.".into()))?;
-        let (reply, built_geometry) = report.into_parts(job.source());
-        if let Some(geometry) = built_geometry {
-            self.cache_board_geometry(&job.source().snapshot, job.source().target, &geometry);
+        let (reply, cacheable) = report.into_parts(job.source());
+        if let Some(verified) = cacheable {
+            self.cache_board_geometry(verified);
         }
         Ok(reply)
     }

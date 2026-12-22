@@ -29,10 +29,24 @@ pub use overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults};
 
 /// At most one prepared geometry per session, shared across its views without retaining history
 /// snapshots. A contended/poisoned cache is a miss; no geometry is built while holding its lock.
+#[derive(Clone)]
 pub(crate) struct Cached {
     snapshot: Weak<Project>,
     target: BoardTarget,
     geometry: Arc<BoardGeometry>,
+}
+
+impl Cached {
+    /// Pair prepared geometry with its snapshot if the board meets every clearance-query
+    /// precondition, or return `None`. This scans footprints and may project the whole board's
+    /// holes, so background jobs call it on their worker.
+    pub(super) fn verify(snapshot: &Arc<Project>, target: BoardTarget, geometry: &Arc<BoardGeometry>) -> Option<Self> {
+        let view = snapshot.board_view(target)?;
+        view.require_no_teardrops().ok()?;
+        view.require_pad_group_drc_support().ok()?;
+        view.require_post_machining_support().ok()?;
+        Some(Self { snapshot: Arc::downgrade(snapshot), target, geometry: Arc::clone(geometry) })
+    }
 }
 
 impl std::fmt::Debug for Cached {
@@ -287,17 +301,11 @@ impl Session {
         })
     }
 
-    /// Store a prepared [`BoardGeometry`] in the session cache when the board satisfies all
-    /// clearance-query preconditions, so subsequent reads on the same snapshot avoid rebuilding.
-    pub(super) fn cache_board_geometry(&self, snapshot: &Arc<Project>, target: BoardTarget, geometry: &Arc<BoardGeometry>) {
-        let Some(view) = snapshot.board_view(target) else {
-            return;
-        };
-        if view.require_no_teardrops().is_err() || view.require_pad_group_drc_support().is_err() || view.require_post_machining_support().is_err() {
-            return;
-        }
+    /// Store geometry already checked by [`Cached::verify`], so subsequent reads on the same
+    /// snapshot avoid rebuilding. This never reads the board or waits for the cache.
+    pub(super) fn cache_board_geometry(&self, verified: Cached) {
         if let Ok(mut cache) = self.clearance_cache.try_lock() {
-            *cache = Some(Cached { snapshot: Arc::downgrade(snapshot), target, geometry: Arc::clone(geometry) });
+            *cache = Some(verified);
         }
     }
 

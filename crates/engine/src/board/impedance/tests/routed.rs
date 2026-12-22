@@ -925,3 +925,43 @@ fn routed_impedance_job_resolves_board_net_in_first_step() {
     }
     assert_eq!(pending, 1, "only the extended net waits for a board update");
 }
+
+/// The job checks whether its geometry may be shared, and the session only stores the result. A
+/// board that fails a clearance-query precondition still gets a report but leaves the cache empty.
+#[test]
+fn routed_impedance_job_shares_only_verified_geometry() {
+    let mut f = four_layer_fixture();
+    let origin = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    add_net_via(&mut f.session, f.board, &f.net_a, origin);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[origin, Point { x_nm: 15_000_000, y_nm: 10_000_000 }]);
+    let params = json!({"board": f.board, "target": f.net_a});
+
+    for supported in [true, false] {
+        if !supported {
+            // Bridge the two pads of every part. Some parts have them on different nets, so the
+            // jumper has no single accepted net and clearance queries refuse the board.
+            let mut project = f.session.project().unwrap().clone();
+            for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
+                Arc::make_mut(definition).jumper_groups =
+                    vec![crate::board::pad_groups::Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+            }
+            f.session.open_snapshot(Arc::new(project));
+        }
+        let snapshot = f.session.snapshot().unwrap();
+        let target = snapshot.resolve_board(None).unwrap();
+        assert_eq!(snapshot.board_view(target).unwrap().require_pad_group_drc_support().is_ok(), supported);
+
+        let mut job = f.session.routed_impedance_job(&params).unwrap();
+        while !job.step() {}
+        let report = job.take_report().unwrap().expect("the job was not canceled");
+        assert!(f.session.cached_board_geometry(&snapshot, target).is_none(), "the job must not touch the session cache");
+        let reply = report.reply(job.source());
+        assert_eq!(reply["routed_impedance"]["status"], "estimated", "{reply}");
+        assert_eq!(reply["routed_impedance"]["total_length_nm"], 5_000_000);
+
+        f.session.cache_routed_impedance_geometry(&report);
+        assert_eq!(f.session.cached_board_geometry(&snapshot, target).is_some(), supported);
+        assert_eq!(f.session.execute(SOLVE_ROUTED_NET, &params).unwrap(), reply);
+        assert_eq!(f.session.cached_board_geometry(&snapshot, target).is_some(), supported);
+    }
+}
