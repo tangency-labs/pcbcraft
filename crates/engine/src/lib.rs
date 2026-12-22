@@ -7564,7 +7564,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
-        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. A saved output recipe or placement_columns sets the placement column order and custom titles. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name, text and a placement preview without editing the project; dry_run returns the file names, findings and placement preview without full file text.",
+        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board and is not excluded from the BOM is listed once in the per-part BOM, placed or not. BOM-only parts attached to a component have their own BOM rows with their quantity, even when the component is excluded from the BOM or the board, and never enter the placement file. Parts the build does not fit (Base do-not-populate, or the variant's choice), with their attached BOM-only parts, are marked DNP and left out of the grouped quantities and placement file. A saved output recipe or placement_columns sets the placement column order and custom titles. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name, text and a placement preview without editing the project; dry_run returns the file names, findings and placement preview without full file text.",
         params: &[
             BOARD,
             VARIANT,
@@ -7739,7 +7739,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_VARIANT_MATRIX,
         title: "Export Assembly Variant Matrix",
-        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part the BOM or placement file can list (no power symbols or parts excluded from the board), in natural reference order, and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
+        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part the BOM or placement file can list, including owners of attached BOM-only parts (power symbols and other parts excluded from the board without attached BOM-only parts have no row), in natural reference order, and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
         params: &[],
     },
     board::assembly::bom::check::COMMAND,
@@ -12427,6 +12427,8 @@ impl Session {
         self.place_symbol_from(definition, params, false)
     }
 
+    /// Place a unit from a library or catalog. New components start without BOM-only parts;
+    /// another unit of an existing component retains that component's attachments.
     fn place_symbol_from(&mut self, definition: Arc<SymbolDefinition>, params: &Value, catalog: bool) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -12493,6 +12495,7 @@ impl Session {
                 part: None,
                 no_connects: BTreeMap::new(),
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
             }
         };
         let component_id = component.ordinal;

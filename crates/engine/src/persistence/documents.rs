@@ -102,6 +102,8 @@ pub(crate) const CLASS_HOLE_PROJECT_FORMAT: &str = "pcbcraft-project/84";
 /// required `matching_groups` list. Written only while a project without a board has matching
 /// groups; a registered board saves them in its own document.
 pub const MATCHING_PROJECT_FORMAT: &str = "pcbcraft-project/85";
+/// Project/85 with optional schematic matching groups and required BOM-only parts on at least one component.
+pub const BOM_PARTS_PROJECT_FORMAT: &str = "pcbcraft-project/86";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -110,6 +112,7 @@ pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     PLACEMENT_COLUMNS_PROJECT_FORMAT,
     CLASS_HOLE_PROJECT_FORMAT,
     MATCHING_PROJECT_FORMAT,
+    BOM_PARTS_PROJECT_FORMAT,
 ];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
@@ -487,12 +490,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | PLACEMENT_COLUMNS_PROJECT_FORMAT
                     | CLASS_HOLE_PROJECT_FORMAT
                     | MATCHING_PROJECT_FORMAT
+                    | BOM_PARTS_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/85`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/86`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -507,11 +511,12 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
+            | BOM_PARTS_PROJECT_FORMAT
     )
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/85` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/86` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -526,7 +531,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` to `/85` do when their `comments` field is true. In other projects that folder
+/// does, and `/80` to `/86` do when their `comments` field is true. In other projects that folder
 /// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -570,11 +575,14 @@ struct EnvelopeNeeds {
     placement_columns: bool,
     /// Matching groups of a project without a board.
     matching_groups: bool,
+    bom_parts: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.matching_groups {
+    if needs.bom_parts {
+        BOM_PARTS_PROJECT_FORMAT
+    } else if needs.matching_groups {
         MATCHING_PROJECT_FORMAT
     } else if needs.class_hole_limits {
         CLASS_HOLE_PROJECT_FORMAT
@@ -644,6 +652,7 @@ fn project_write_format(project: &Project) -> &'static str {
         erc_waivers: !project.erc_waivers.is_empty(),
         placement_columns: has_placement_columns(project),
         matching_groups: !project.schematic_matching_groups().is_empty(),
+        bom_parts: project.components.values().any(|part| !part.bom_parts.is_empty()),
     })
 }
 
@@ -760,7 +769,7 @@ struct ProjectDocument {
     /// Project/82, which requires it, and later: accepted ERC findings.
     #[serde(default, deserialize_with = "present")]
     erc_waivers: Option<Vec<crate::erc::waivers::Waiver>>,
-    /// Project/85 only, which requires it: the matching groups of a project without a board.
+    /// Required in Project/85, optional in Project/86: the matching groups of a project without a board.
     #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
     matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
@@ -873,7 +882,8 @@ impl ProjectDocument {
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
-            | MATCHING_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | MATCHING_PROJECT_FORMAT
+            | BOM_PARTS_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1211,6 +1221,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// requires `erc_waivers`. Project/83 makes waivers optional and requires custom placement columns.
 /// Project/84 makes the columns optional and requires class hole limits.
 /// Project/85 makes class hole limits optional as well and requires `matching_groups` and no registered board.
+/// Project/86 makes schematic matching groups optional and requires BOM-only parts.
 /// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
@@ -1274,13 +1285,20 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // Project/84 requires class hole limits and makes the layout optional.
     // Project/85 makes both optional, and requires `matching_groups` in a project without a board. The
     // groups are checked below, once the net registry is loaded.
+    let bom_parts_format = project.format == BOM_PARTS_PROJECT_FORMAT;
+    match (bom_parts_format, project.components.iter().any(|part| part.bom_parts.is_some())) {
+        (false, true) => return Err(format!("{ENTRY_POINT}: BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}.")),
+        (true, false) => return Err(format!("{ENTRY_POINT}: {BOM_PARTS_PROJECT_FORMAT} holds BOM-only parts, and that format requires them.")),
+        _ => {}
+    }
     let matching_format = project.format == MATCHING_PROJECT_FORMAT;
     let schematic_groups = project.matching_groups.take();
-    if matching_format != schematic_groups.is_some() {
+    if !bom_parts_format && matching_format != schematic_groups.is_some() {
         check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
     }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
-    let placement_format = matching_format || class_hole_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let requires_columns = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let placement_format = bom_parts_format || matching_format || class_hole_format || requires_columns;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1348,7 +1366,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
-            | MATCHING_PROJECT_FORMAT,
+            | MATCHING_PROJECT_FORMAT
+            | BOM_PARTS_PROJECT_FORMAT,
             Some(true),
         ) => true,
         (
@@ -1361,7 +1380,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
-            | MATCHING_PROJECT_FORMAT,
+            | MATCHING_PROJECT_FORMAT
+            | BOM_PARTS_PROJECT_FORMAT,
             Some(false),
         ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
@@ -1390,7 +1410,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT} or {MATCHING_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1487,7 +1507,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         has_columns = true;
     }
-    if placement_format && !class_hole_format && !matching_format && !has_columns {
+    if requires_columns && !has_columns {
         return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
     }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
@@ -1845,15 +1865,15 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
     let class_holes = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits);
-    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format) {
+    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format && !bom_parts_format) {
         return Err(format!(
-            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT} or {MATCHING_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
+            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
         ));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
     if has_thermal && !class_thermal_format && !alternates_format && !open_format {
         return Err(format!(
-            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT} or {PAGE_REFERENCE_PROJECT_FORMAT}."
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}."
         ));
     }
     if class_thermal_format && !has_thermal {
@@ -3132,6 +3152,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let mut function_count = 0;
     let mut designator_locks = BTreeSet::new();
     let mut alternates = BTreeMap::new();
+    let mut bom_parts = BTreeMap::new();
     let mut marker_count = layouts.iter().map(|(_, _, _, _, _, ends)| ends.len()).sum::<usize>();
     for component in &mut project.components {
         if let Some(records) = component.pin_functions.take() {
@@ -3150,6 +3171,13 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             }
             crate::part_instances::alternates::validate(&list).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
             alternates.insert(component.id, list);
+        }
+        if let Some(list) = component.bom_parts.take() {
+            if list.is_empty() {
+                return Err(format!("{ENTRY_POINT}: BOM-only parts are a nonempty list; omit an empty one."));
+            }
+            crate::part_instances::bom_parts::validate(&list).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+            bom_parts.insert(component.id, list);
         }
         if let Some(records) = component.no_connects.take() {
             let intents = crate::no_connect::read_intents(records)?;
@@ -3370,6 +3398,10 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     for (id, list) in alternates {
         let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing alternate-part owner.")?;
         part.alternates = list;
+    }
+    for (id, list) in bom_parts {
+        let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing BOM-only part owner.")?;
+        part.bom_parts = list;
     }
     for (id, intents) in no_connects {
         let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing no-connect part.")?;
@@ -3748,7 +3780,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = MATCHING_PROJECT_FORMAT;
+    const NEWEST: &'static str = BOM_PARTS_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3997,6 +4029,7 @@ struct ProjectHeaderFacts {
     has_source_settings: bool,
     has_variable_names: bool,
     has_alternates: bool,
+    has_bom_parts: bool,
     marker_count: usize,
 }
 
@@ -4301,9 +4334,10 @@ impl DocumentsEncoder {
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
         let groups = p.schematic_matching_groups();
-        // /75, /76 and /78 to /85 own the setup document only through this flag; /74 owns it implicitly.
+        // /75, /76 and /78 to /86 own the setup document only through this flag; /74 owns it implicitly.
         if (p.net_classes.has_thermal()
             || self.header.has_alternates
+            || self.header.has_bom_parts
             || p.page_reference_settings.is_some()
             || p.owns_comments
             || !p.decoupling.is_empty()
@@ -4335,6 +4369,7 @@ impl DocumentsEncoder {
                         self.header.has_pinned_models |= part.part.as_ref().is_some_and(|selection| !selection.resolved.models.is_empty());
                         self.header.has_source_settings |= part.simulation_source.is_some();
                         self.header.has_alternates |= !part.alternates.is_empty();
+                        self.header.has_bom_parts |= !part.bom_parts.is_empty();
                         self.header.has_variable_names |= part.definition.power_terminal().is_some() && part.value().contains("${");
                         if !crate::no_connect::valid_terminal_markers(part) {
                             return Err("No-connect intent exceeds its terminal or project limits.".into());
@@ -4527,6 +4562,7 @@ impl DocumentsEncoder {
                         erc_waivers: !p.erc_waivers.is_empty(),
                         placement_columns: has_placement_columns(p),
                         matching_groups: !p.schematic_matching_groups().is_empty(),
+                        bom_parts: self.header.has_bom_parts,
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
                         self.documents.insert(comment_path(id), bytes);
@@ -4597,9 +4633,10 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /85 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    // /80 to /86 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if p.owns_comments
-                        && (!p.decoupling.is_empty()
+                        && (self.header.has_bom_parts
+                            || !p.decoupling.is_empty()
                             || !p.rating_rules.is_empty()
                             || !p.erc_waivers.is_empty()
                             || has_placement_columns(p)
@@ -4706,6 +4743,7 @@ impl DocumentsEncoder {
                                 pin_functions: self.project.pin_functions.owner(c.ordinal).and_then(crate::pin_functions::write_choices),
                                 designator_locked: c.designator_locked.then_some(true),
                                 alternates: (!c.alternates.is_empty()).then(|| c.alternates.clone()),
+                                bom_parts: (!c.bom_parts.is_empty()).then(|| c.bom_parts.clone()),
                             },
                         )?;
                         if c.part.is_some() {

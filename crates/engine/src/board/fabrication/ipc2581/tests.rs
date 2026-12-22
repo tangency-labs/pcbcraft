@@ -146,6 +146,27 @@ fn the_bom_marks_parts_that_are_not_fitted() {
     assert_eq!(report["counts"]["components"], 3);
 }
 
+/// Four screws share one mechanical BOM line and do not replace their owner's placement.
+#[test]
+fn attached_screws_have_quantity_without_a_placement() {
+    let mut s = round_trip_fixture().unwrap();
+    let owner = s.project().unwrap().components().next().unwrap().id();
+    let edit = json!({"component":owner,"reference":"J1","bom_parts":[{"value":"M3 screw","mpn":"M3-8","quantity":4}]});
+    s.execute(crate::part_instances::SET_FIELDS, &json!({"expected_revision":s.revision(),"edits":[edit]})).unwrap();
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let items = all(&document, "BomItem");
+    let screws = items.iter().find(|item| item.attribute("OEMDesignNumberRef") == Some("M3-8")).unwrap();
+    assert_eq!(screws.attribute("quantity"), Some("4"));
+    assert_eq!(screws.attribute("category"), Some("MECHANICAL"));
+    assert_eq!(screws.attribute("pinCount"), None);
+    assert_eq!(child(*screws, "RefDes").attribute("packageRef"), None);
+    let components = all(&document, "Component");
+    assert_eq!(components.len(), 3);
+    assert!(components.iter().all(|component| component.attribute("part") != Some("M3-8")));
+}
+
 /// Every placement has the ID of the BOM entry that lists its reference: for equal values in
 /// different packages, for MPNs that only differ in a character the format cannot hold, and for a
 /// part left out of the BOM.

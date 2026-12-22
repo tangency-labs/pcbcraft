@@ -3,7 +3,9 @@
 //! and empty required fields. Nothing is edited.
 //!
 //! Only fitted parts count, so do-not-populate parts and parts kept off the BOM or the board are
-//! never reported. Parts that share a line of the grouped BOM share their findings.
+//! not checked themselves. BOM-only parts attached to a fitted component are checked, except for
+//! their footprint, and reported under that component, even when it is kept off the BOM or the
+//! board. Parts that share a line of the grouped BOM share their findings.
 use super::{
     super::{Part, reference_order},
     Tables, VARIANT,
@@ -32,7 +34,7 @@ const ALWAYS_FILLED: [&str; 4] = ["reference", "references", "component id", "qu
 pub(crate) const COMMAND: Command = Command {
     id: CHECK_BOM,
     title: "Check BOM",
-    summary: "List the parts of a build that cannot be ordered as the BOM states. Rules and their default severities: part_number.missing (warning) is a part without a manufacturer part number; part_number.conflict (error) is one number used with different values, footprints or manufacturers; package.mismatch (error) is a part whose footprint on the board is another one than the footprint assigned to it, because the board was not updated after the choice changed; field.required (error) is an empty cell in a column named by required_fields. severity replaces a rule's default, and off skips the rule. Do-not-populate parts and parts excluded from the BOM or the board are left out. Each finding has its rule, severity, message, and the references and component IDs of its parts; parts that share a grouped BOM line share their findings. unknown counts the fitted parts whose footprints could not be compared because the part has no assigned footprint or is not placed on the board. Edits nothing.",
+    summary: "List the parts of a build that cannot be ordered as the BOM states. Rules and their default severities: part_number.missing (warning) is a part without a manufacturer part number; part_number.conflict (error) is one number used with different values, footprints or manufacturers; package.mismatch (error) is a part whose footprint on the board is another one than the footprint assigned to it, because the board was not updated after the choice changed; field.required (error) is an empty cell in a column named by required_fields. severity replaces a rule's default, and off skips the rule. Do-not-populate parts and parts excluded from the BOM or the board are left out. BOM-only parts attached to a component are checked by every rule but package.mismatch and reported under its reference and component ID, even when the component is excluded from the BOM or the board; those of a component the build does not fit are left out. Each finding has its rule, severity, message, and the references and component IDs of its parts; parts that share a grouped BOM line share their findings. unknown counts the fitted parts whose footprints could not be compared because the part has no assigned footprint or is not placed on the board. Edits nothing.",
     params: &[
         VARIANT,
         Param {
@@ -154,6 +156,7 @@ pub(crate) fn is_names(value: &Value) -> bool {
 struct Line<'a> {
     cells: &'a [String],
     parts: Vec<&'a PartInstance>,
+    bom_only: bool,
 }
 
 /// How the footprint a part has on the board differs from the one assigned to it, if it does. It
@@ -176,16 +179,20 @@ fn package_mismatch(project: &Project, assigned: &BTreeMap<u64, Assignment>, par
 
 /// Check the fitted parts of `tables` at the given levels.
 fn check(project: &Project, tables: &Tables, required: &[&str], level: impl Fn(Rule) -> Level) -> Report {
-    let listed = tables.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom && tables.fitted(part));
-    let listed: Vec<Part> = listed.map(|part| tables.bom_part(part)).collect();
+    let listed: Vec<Part> = tables.listed_rows(true);
     let mut lines: Vec<Line> = Vec::new();
     let mut index = BTreeMap::<&[String], usize>::new();
-    for Part { part, cells } in &listed {
+    for Part { part, cells, bom_only, .. } in &listed {
         match index.entry(cells) {
-            Entry::Occupied(entry) => lines[*entry.get()].parts.push(*part),
+            Entry::Occupied(entry) => {
+                let line = &mut lines[*entry.get()];
+                if line.parts.last().copied() != Some(*part) {
+                    line.parts.push(*part);
+                }
+            }
             Entry::Vacant(entry) => {
                 entry.insert(lines.len());
-                lines.push(Line { cells, parts: vec![*part] });
+                lines.push(Line { cells, parts: vec![*part], bom_only: *bom_only });
             }
         }
     }
@@ -193,6 +200,8 @@ fn check(project: &Project, tables: &Tables, required: &[&str], level: impl Fn(R
     let mut report = |rule, parts: &[&PartInstance], message| {
         let mut parts = parts.to_vec();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+        // A number conflict can span several BOM lines belonging to one component.
+        parts.dedup_by_key(|part| part.ordinal);
         findings.push(Finding {
             rule,
             level: level(rule),
@@ -235,7 +244,7 @@ fn check(project: &Project, tables: &Tables, required: &[&str], level: impl Fn(R
     let mut unknown_packages = 0;
     if runs(Rule::PackageMismatch) {
         let assigned = project.effective_package_assignments();
-        for line in &lines {
+        for line in lines.iter().filter(|line| !line.bom_only) {
             let mut groups = BTreeMap::<String, Vec<&PartInstance>>::new();
             for part in &line.parts {
                 match package_mismatch(project, &assigned, part) {

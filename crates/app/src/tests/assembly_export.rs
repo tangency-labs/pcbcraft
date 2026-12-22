@@ -1334,3 +1334,109 @@ fn bom_table_lists_problems_and_goes_to_their_parts() {
     live_click(&mut h, "dialog:bom:rows:parts");
     assert!(h.query_by_label_contains("at most 64").is_some(), "the BOM says that it was not checked");
 }
+
+/// Reverting General in the dialog supersedes the inspector draft when OK saves only hardware.
+#[test]
+fn bom_only_ok_retires_reverted_inspector_edit() {
+    let mut h = schematic_harness();
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol.clone()));
+    h.state_mut().properties_open = true;
+    h.run();
+    let scope = format!("properties:{}:symbol:{symbol}", h.state().views.active.id().0);
+    let original = h.get_by_label("Value").value().unwrap();
+    live_click(&mut h, &format!("{scope}:value"));
+    h.event(egui::Event::Text("Edited".into()));
+    h.run();
+    live_click(&mut h, &format!("{scope}:more"));
+    assert!(h.get_by_label("Value").value().unwrap().contains("Edited"));
+    h.get_by_label("Value").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label("Value").type_text(&original);
+    h.run();
+    live_click(&mut h, &format!("{scope}:tab:bom_parts"));
+    live_click(&mut h, &format!("{scope}:bom_part:add"));
+    live_click(&mut h, "edit_fields:primary");
+    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
+    live_click(&mut h, &format!("{scope}:bom_part:0:value"));
+    h.event(egui::Event::Text("M3 screw".into()));
+    h.run();
+    live_click(&mut h, "edit_fields:primary");
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().message, None);
+    let owner = h.state().session.project().unwrap().components().next().unwrap();
+    assert_eq!(owner.display_value(), original);
+    assert_eq!(owner.bom_parts[0].value, "M3 screw");
+}
+
+/// Symbol Properties -> BOM-only parts attaches 4 M3 screws to a component; the live BOM dialog
+/// shows one row of quantity 4, and deleting the component removes the screws from the live BOM.
+#[test]
+fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_component() {
+    let mut h = schematic_harness();
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    edit(&mut h, pcbcraft_engine::part_instances::SET_FIELDS, json!({"edits":[{"component":component,"reference":"J1","value":"Conn_4P"}]}));
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol.clone()));
+    h.state_mut().properties_open = true;
+    h.run();
+
+    let scope = format!("properties:{}:symbol:{symbol}", h.state().views.active.id().0);
+    // Start in the compact inspector so opening the dialog copies a dirty General draft.
+    live_click(&mut h, &format!("{scope}:value"));
+    h.event(egui::Event::Text("Edited".into()));
+    h.run();
+    live_click(&mut h, &format!("{scope}:more"));
+    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
+    live_click(&mut h, &format!("{scope}:tab:bom_parts"));
+    live_click(&mut h, &format!("{scope}:bom_part:add"));
+    // The blank part fails validation; both it and the General draft remain editable.
+    live_click(&mut h, &format!("{scope}:bom_part:save"));
+    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
+
+    live_click(&mut h, &format!("{scope}:bom_part:0:value"));
+    h.event(egui::Event::Text("M3 screw".into()));
+    h.run();
+    live_click(&mut h, &format!("{scope}:bom_part:0:quantity"));
+    h.key_press(egui::Key::Backspace);
+    h.key_press(egui::Key::Delete);
+    h.event(egui::Event::Text("4".into()));
+    h.run();
+    live_click(&mut h, &format!("{scope}:bom_part:0:mpn"));
+    h.event(egui::Event::Text("91292A113".into()));
+    h.run();
+    // Changing footprint leaves this editor, so it must wait for the draft to be saved or reset.
+    live_click(&mut h, &format!("{scope}:tab:general"));
+    let targets = pcbcraft_chrome::automation::targets(&h.ctx);
+    assert!(!targets.iter().find(|target| target.name == format!("{scope}:footprint")).unwrap().enabled);
+    live_click(&mut h, &format!("{scope}:tab:bom_parts"));
+    live_click(&mut h, &format!("{scope}:bom_part:save"));
+    // The inspector sees the new revision without warning that General edits were discarded.
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
+    assert_eq!(h.state().message, None);
+    let saved = &h.state().session.project().unwrap().components().next().unwrap().bom_parts;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].value, "M3 screw");
+    assert_eq!(saved[0].quantity, 4);
+    assert_eq!(saved[0].mpn.as_deref(), Some("91292A113"));
+    live_click(&mut h, "edit_fields:primary");
+    let owner = h.state().session.project().unwrap().components().next().unwrap();
+    assert!(owner.display_value().contains("Edited"));
+    assert_eq!(owner.bom_parts.len(), 1);
+
+    // Live BOM view shows M3 screw with quantity 4 (3 schematic parts + 4 screws = 7 parts, 4 rows).
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("4 rows · 7 parts").is_some());
+    assert!(h.query_by_label("M3 screw").is_some());
+    live_click(&mut h, "dialog:bom:close");
+
+    // Delete J1: its 4 M3 screws disappear from the live BOM (2 schematic parts remain).
+    edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("2 rows · 2 parts").is_some());
+    assert!(h.query_by_label("M3 screw").is_none());
+}

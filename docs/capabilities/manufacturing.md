@@ -58,7 +58,8 @@
   board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
   Ranked [alternate parts](../automation/part-commands.md#alternate-parts) of a component get
-  their own columns after its MPN.
+  their own columns after its MPN. [BOM-only parts](../manufacturing/bom-and-placement.md#bom-only-parts)
+  attached to a component, such as screws, get their own rows with their quantity.
   **Compare** lists what changed since another build or a BOM file saved earlier, with
   quantities, changed parts and renumbered designators apart (`project.compare_bom`).
   **Problems** lists missing and conflicting part numbers, wrong footprints and empty required
