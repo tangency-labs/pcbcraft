@@ -7,7 +7,7 @@ use crate::{
         assembly::variants::Variant,
         definition::{FootprintDefinition, GraphicPurpose, basic_components},
         view::{BoardView, rectangle_points},
-        zones::validate_outline,
+        zones::validate_simple_polygon,
     },
     library::parts::{ManufacturerPart, Package},
     library_graphics::Geometry,
@@ -211,7 +211,7 @@ fn polygon_outline(writer: &mut Gerber, placement: &Footprint, points: &[Point],
     let rest = rest.strip_suffix(&[*first]).unwrap_or(rest);
     let relative: Vec<_> =
         std::iter::once(first).chain(rest).map(|p| Point { x_nm: p.x_nm - placement.x_nm, y_nm: p.y_nm - placement.y_nm }).collect();
-    if validate_outline(&relative).is_err() {
+    if validate_simple_polygon(&relative).is_err() {
         return;
     }
     writer.aperture(Aperture::Circle(OUTLINE_STROKE_NM), Some(function));

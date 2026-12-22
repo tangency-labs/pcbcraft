@@ -378,9 +378,7 @@ impl PourKeepoutSteps {
             validate_outline_edges(ring, self.edge, end, &mut self.twice_area)?;
             self.edge = end;
             if end == ring.len() {
-                if self.twice_area == 0 {
-                    return Err("A zone must enclose a nonzero area.".into());
-                }
+                enclosed_area(self.twice_area)?;
                 self.edge = 0;
                 self.twice_area = 0;
                 self.ring += 1;
@@ -440,13 +438,40 @@ fn validate_outline_edges(points: &[Point], start: usize, end: usize, area: &mut
     }
     Ok(())
 }
-/// Require at least three distinct bounded vertices, nonzero area and no crossing/touching edges.
+/// Smallest area, in square nanometres, that a zone outline or hole may enclose. The planar
+/// kernel cannot build a face from a loop only a few nanometres across, and one such zone would
+/// make the whole board's fill unavailable.
+pub const MIN_AREA_NM2: i128 = 1_000_000;
+
+/// Refuse a ring whose accumulated twice-signed area, from [`validate_outline_edges`], is zero or
+/// encloses less than [`MIN_AREA_NM2`].
+fn enclosed_area(twice_area: i128) -> Result<(), String> {
+    if twice_area == 0 {
+        Err("A zone must enclose a nonzero area.".into())
+    } else if twice_area.abs() < 2 * MIN_AREA_NM2 {
+        Err("A zone outline must enclose at least 1 µm²; this one is too small to fill.".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Require at least three distinct bounded vertices, an area of at least [`MIN_AREA_NM2`] and no
+/// crossing/touching edges: a zone outline, hole or other copper-area ring.
 pub fn validate_outline(points: &[Point]) -> Result<(), String> {
     validate_outline_vertices(points)?;
     let mut area = 0i128;
     validate_outline_edges(points, 0, points.len(), &mut area)?;
+    enclosed_area(area)
+}
+/// Require a simple polygon with at least three distinct bounded vertices, nonzero area and no
+/// crossing/touching edges, without the zone minimum area; for drawn outlines such as component
+/// outlines in fabrication output.
+pub fn validate_simple_polygon(points: &[Point]) -> Result<(), String> {
+    validate_outline_vertices(points)?;
+    let mut area = 0i128;
+    validate_outline_edges(points, 0, points.len(), &mut area)?;
     if area == 0 {
-        return Err("A zone must enclose a nonzero area.".into());
+        return Err("A polygon must enclose a nonzero area.".into());
     }
     Ok(())
 }
@@ -656,9 +681,7 @@ impl ZoneValidationSteps {
                 *budget -= 1;
                 self.edge_cursor = end;
                 if self.edge_cursor == z.points.len() {
-                    if self.area == 0 {
-                        return Err("A zone must enclose a nonzero area.".into());
-                    }
+                    enclosed_area(self.area)?;
                     self.edge_cursor = 0;
                     self.area = 0;
                     if z.holes.is_empty() {
@@ -679,9 +702,7 @@ impl ZoneValidationSteps {
                 *budget -= 1;
                 self.edge_cursor = end;
                 if self.edge_cursor == hole.len() {
-                    if self.area == 0 {
-                        return Err("A zone must enclose a nonzero area.".into());
-                    }
+                    enclosed_area(self.area)?;
                     self.ring_cursor += 1;
                     self.edge_cursor = 0;
                     self.area = 0;
