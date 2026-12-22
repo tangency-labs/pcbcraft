@@ -17,6 +17,18 @@ use uuid::Uuid;
 const MM: i64 = 1_000_000;
 const WIDTH: i64 = 250_000;
 
+/// A missing class (normally refused) before a working limit exercises saved indices.
+pub(super) fn report_board() -> Session {
+    let mut s = side_by_side();
+    apply(&mut s, net_classes::CREATE, json!({"name":"Gone","rules":{}}));
+    let class = s.project().unwrap().net_classes().definitions.last().unwrap().id;
+    limits(&mut s, &[limit([Some(class), None], "same", 300, 20), limit([None, None], "same", 300, 20)]);
+    let mut project = s.project().unwrap().clone();
+    std::sync::Arc::make_mut(&mut project.net_classes).definitions.clear();
+    s.open_snapshot(std::sync::Arc::new(project));
+    s
+}
+
 /// Apply one command at the current revision.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());

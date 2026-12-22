@@ -203,6 +203,35 @@ R(a, b, c) = Rx(a) · Ry(b) · Rz(c)        (column vectors, p' = R · p)
 This is the same rotation as Z, then Y, then X about fixed axes. It is not X,
 then Y, then Z about fixed axes.
 
+### Imported footprint bodies
+
+A footprint's `imported_body_models` entries (set with the `library_edit`
+operation `set_footprint_assets`) also take `rotation_mdeg` as
+`{ "x", "y", "z" }`, each a whole number of millidegrees from 0 to 359,999,
+and turn the body about all three axes. Which order applies depends on the
+body:
+
+- **The linked library default** (asset `pcbcraft-default-step`, written by the
+  footprint's 3D model chooser) uses the native rotation above,
+  `Rx(a) · Ry(b) · Rz(c)`.
+- **Every other imported body**, such as one imported from a KiCad footprint or
+  added directly with `set_footprint_assets`, stores the inverse rotation:
+
+  ```text
+  R = Rz(−c) · Ry(−b) · Rx(−a)        (column vectors, p' = R · p)
+  ```
+
+  This is X, then Y, then Z about the fixed model axes, each turned clockwise
+  as seen from the positive end of its axis. It is the transpose of the native
+  rotation with the same angles.
+
+`offset` is applied after the rotation in both cases, as `A = T(offset) · R`.
+For example, a connector drawn lying with its mating axis along model +X
+stands up, mating axis away from the board, with `{ "x": 0, "y": 90000, "z": 0 }`
+on an imported body and `{ "x": 0, "y": 270000, "z": 0 }` on the linked default.
+The 3D model chooser converts between the two forms with the exact inverse
+rotation, so a compound turn previews as the board shows it.
+
 ### Component pose
 
 A placed footprint at board position `(x, y)`, with rotation `r` whole degrees

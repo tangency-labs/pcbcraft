@@ -151,6 +151,17 @@ part for native parts after clearing any MPN selection) in one undoable edit
 without changing external libraries or sibling instances. See
 [Project-only footprint variants](../libraries/native-library-sources.md#project-only-footprint-variants)
 for restrictions and how to return to Layout.
+Schematic **Edit Symbol in This Project…** opens a placed symbol in the Symbol
+Editor, and **Apply to part instance** (or `library.preview_local_symbol` /
+`library.apply_local_symbol`) pins a Project-only symbol variant for the selected
+part instances in one undoable edit. The variant records its exact fork base in
+`provenance.origin`. Apply refuses a detached or stale draft, changed connections, unit
+membership or simulation model, invalid package mappings, broken assembly variant
+substitutions and an uncleared MPN selection, and leaves external libraries and
+other instances untouched. Saving a project with a Project-only symbol variant
+writes `pcbcraft-symbol/13`, which builds stopping at symbol format 12 cannot
+reopen. See
+[Project-only symbol variants](../libraries/native-library-sources.md#project-only-symbol-variants).
 
 The symbol editor can declare [alternate pin functions](../libraries/symbol-schema.md#alternate-pin-functions)
 with an electrical type. A placed part's **Pin functions** tab and

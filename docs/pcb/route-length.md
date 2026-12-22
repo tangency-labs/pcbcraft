@@ -75,7 +75,19 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
 
 - **Pad entry.** A track or arc that ends inside a pad or via is measured from
   its own end. The pad centre is never used, and the land's own copper is not
-  counted: only the drawn track copper is.
+  counted: only the drawn track copper is. Track pieces drawn wholly inside a
+  pad or via on the way to the route's end count too, so a route split into
+  short pieces there measures the same as one track: the path reaches the land
+  at the free end of those pieces. A piece inside both a pad and a via in that
+  pad counts once. A track that ends on the middle of a piece inside a land
+  reaches the land along both halves of it, so that path is `ambiguous`, and so
+  does a track that crosses the middle of such a piece without ending inside the
+  land. A route that passes straight through a land, with copper arriving on
+  both sides and no free end inside, reaches it at the point of its copper
+  nearest the land's centre, along a straight track or around an arc's curve,
+  however its tracks and arcs are split. A track end counts
+  as inside a land when the track's copper around it reaches the land, so a
+  joint drawn on or just past a pad's edge measures like one just inside it.
 - **Junctions.** Tracks split where another track meets them, so a T-junction
   counts each side once, and the branch is a stub.
 - **Arcs** count their swept centerline length (radius times sweep).
@@ -189,7 +201,9 @@ not counted, and segment copper ending inside the pad is measured from its own
 end, as for `pcb.measure_routes`. Pin and package delays and tuning are not part of this command. A
 [matching group](../formats/matching-groups.md) can store a signal path as a
 `path` member; `pcb.matching_group_report` measures it with this command's
-automatic chain.
+automatic chain, lists each segment's length, and names the segment
+[`pcb.tune_track_length`](length-tuning.md#tuning-to-a-matching-group) meanders to bring the
+whole path to the group's target.
 
 ## How it is computed
 

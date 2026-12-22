@@ -327,9 +327,9 @@ pub(super) struct Scene {
     pub(super) tips: Vec<Point>,
 }
 
-/// Only text labels and power terminals also connect a bare pin at the marker.
+/// Text labels, hierarchical labels and power terminals also connect a bare pin at the marker.
 fn joined_pins(project: &Project) -> BTreeSet<(i64, i64)> {
-    project.wire_markers().filter(|(end, ..)| !matches!(end, crate::WireEndpoint::Label(_))).map(|(_, _, at, _)| (at.x_nm, at.y_nm)).collect()
+    project.wire_markers().map(|(_, _, at, _)| (at.x_nm, at.y_nm)).collect()
 }
 
 impl Scene {

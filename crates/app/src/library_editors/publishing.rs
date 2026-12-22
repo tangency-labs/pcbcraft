@@ -764,6 +764,9 @@ impl PcbApp {
         let known = self.session.libraries().highest_revision(&library, sources::Kind::Model, &metadata.item_id());
         let base = params["base_revision"].as_u64().and_then(|revision| u32::try_from(revision).ok());
         let allow_older = params["allow_older"] == true;
+        // Refuse an unconfirmed new revision against the loaded catalog here, so the call itself
+        // fails and names `base_revision`; the worker repeats the check against the folder.
+        model_import::check_revision(&metadata, &library, known, base, allow_older)?;
         let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
         let generation = self.session.libraries().generation();
         let result = self.library_editors.publisher.start(ctx, move |send| {

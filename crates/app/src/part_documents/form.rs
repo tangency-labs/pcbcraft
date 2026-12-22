@@ -138,6 +138,7 @@ impl PcbApp {
                             typed_fields(ui, &category, &mut part.fixed_parameters, &mut doc.pending, &mut doc.error, "Fixed parameters");
                         }
                         map_action = package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied, &mut import_step);
+                        capacitor_polarity(ui, part, symbol.as_deref());
                         properties::section(ui, "Orderable parts");
                         for orderable in catalog.manufacturers_for(&part.reference()) {
                             if controls::button(ui, format!("{} · {} · r{}", orderable.manufacturer, orderable.mpn, orderable.revision)).clicked() {
@@ -310,6 +311,43 @@ const KEYWORDS_KEY: &str = "metadata/keywords";
 /// A link row whose text is valid but waits for earlier rows to be authored before it is
 /// committed. The marker keeps the row identity stable instead of appending the link early.
 const LINK_READY_FIELD: &str = "ready";
+
+/// Render capacitor polarity controls for a generic part draft. Shows fixed roles for the bundled
+/// `basic-components/capacitor-polarized` r1 symbol, hides the section for non-two-terminal
+/// symbols unless a declaration is already present, and updates `part.capacitor_polarity` in place
+/// for two-terminal custom symbols so the enclosing draft session records one undoable edit.
+fn capacitor_polarity(ui: &mut egui::Ui, part: &mut PartDefinition, symbol: Option<&pcbcraft_engine::schematic::SymbolDefinition>) {
+    use pcbcraft_engine::library::parts::CapacitorPolarity::{Terminals, Unknown};
+    if symbol.is_some_and(|s| s.bundled_polarized_capacitor()) {
+        ui.label("Capacitor polarity: + 1, − 2 (from symbol)");
+        return;
+    }
+    let pins = symbol.map_or(&[][..], |s| s.pins());
+    if pins.len() != 2 && part.capacitor_polarity.is_none() {
+        return;
+    }
+    controls::collapsing(ui, "capacitor_polarity", "Capacitor polarity", false, None, |ui| {
+        let preview = match &part.capacitor_polarity {
+            None => "Not declared".into(),
+            Some(Unknown {}) => "Polarized, roles unknown".into(),
+            Some(Terminals { positive, negative }) => format!("+ {positive}, − {negative}"),
+        };
+        ui.label(format!("Draft: {preview}"));
+        if let [a, b] = pins {
+            for (positive, negative) in [(a, b), (b, a)] {
+                if controls::button(ui, format!("Set + {}, − {}", positive.number, negative.number)).clicked() {
+                    part.capacitor_polarity = Some(Terminals { positive: positive.number.clone(), negative: negative.number.clone() });
+                }
+            }
+            if controls::button(ui, "Polarized, roles unknown").clicked() {
+                part.capacitor_polarity = Some(Unknown {});
+            }
+        }
+        if controls::button(ui, "Clear polarity").clicked() {
+            part.capacitor_polarity = None;
+        }
+    });
+}
 
 fn link_key(index: usize, field: &str) -> String {
     format!("metadata/link/{index}/{field}")
