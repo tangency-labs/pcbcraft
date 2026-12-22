@@ -5741,7 +5741,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`. Omit `corner_radius_nm` when `remove_loops` is true.",
+        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`. Loop removal follows the realized route, including its rounded corners.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5939,6 +5939,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "Each track UUID with its start, end and optional intermediate bends for a connected drag",
                 kind: ParamKind::TrackEnds,
+            },
+            Param {
+                name: "remove_loops",
+                required: false,
+                summary: "Remove redundant old loops closed by the reshaped tracks while keeping locked copper, wider paths, and copper needed for surviving connections or pours",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "remove_vias",
+                required: false,
+                summary: "Allow loop removal to delete redundant internal old vias along removed loops (defaults to true when remove_loops is set)",
+                kind: ParamKind::Flag,
             },
         ],
     },
@@ -10296,6 +10308,9 @@ impl Session {
         {
             return self.add_tracks_with_report(params);
         }
+        if id == RESHAPE_TRACKS && params.get("remove_loops").and_then(Value::as_bool) == Some(true) {
+            return self.reshape_tracks_with_report(params);
+        }
         if id == nets::intent::INSPECT {
             self.validate_project_command(id, params)?;
             return self.inspect_electrical_intent(params);
@@ -10967,6 +10982,9 @@ impl Session {
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
         {
             return self.add_tracks_with_report(params);
+        }
+        if id == RESHAPE_TRACKS && params.get("remove_loops").and_then(Value::as_bool) == Some(true) {
+            return self.reshape_tracks_with_report(params);
         }
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, false);

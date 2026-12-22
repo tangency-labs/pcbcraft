@@ -172,6 +172,8 @@ pub(super) struct Interaction {
     pub(super) reference_pick: Option<String>,
     pub(super) placement: Option<Placement>,
     pub(super) net_probe: Option<Option<usize>>,
+    pub(super) toggle_auto_remove_loops: bool,
+    pub(super) toggle_remove_loops_with_vias: bool,
     pub(super) dimension: Option<crate::board_dimension::Click>,
 }
 
@@ -317,6 +319,7 @@ pub(super) fn show(
     owner_enabled: bool,
     navigation_enabled: bool,
     navigation: Navigation,
+    routing: crate::preferences::RoutingPreferences,
     opacity: u8,
     grid_style: pcbcraft_chrome::grid::Style,
     label: &str,
@@ -343,7 +346,7 @@ pub(super) fn show(
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let enabled = owner_enabled && !popup_open;
-    let route_menu_open = state.tracks.route_tool_armed() && response.context_menu_opened();
+    let route_menu_open = (state.tracks.route_tool_armed() || state.tracks.dragging()) && response.context_menu_opened();
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
@@ -578,6 +581,19 @@ pub(super) fn show(
         state.move_requested = false;
         state.tracks.move_requested = true;
     }
+    // Resolve cached connectivity with net IDs ahead of routing/shaping interaction so active
+    // routes can snap mid-segment strictly onto same-net tracks and both routing and shaping
+    // honor per-net loop overrides.
+    let palette = appearance.net_palette(project.target, state.net_colors_visible());
+    let route_connectivity = (state.tracks.tool
+        || state.tracks.radius.active
+        || state.tracks.dragging()
+        || state.tracks.drag_segment_requested
+        || !state.tracks.selected.is_empty()
+        || primary_drag)
+        .then(|| state.copper_connectivity(project, source, true));
+    let route_connectivity = route_connectivity.as_ref();
+    let route_copper = route_connectivity.and_then(|result| result.as_ref().ok()).map(AsRef::as_ref);
     // An actual pad can claim its click. The footprint envelope never masks exposed copper.
     let route_eligible = state.draft.is_none()
         && state.box_drag.is_none()
@@ -587,6 +603,7 @@ pub(super) fn show(
         && state.drawing.tool.is_none()
         && state.drawing.source().is_none();
     state.tracks.corners_key = keymap.display_or_empty(crate::keymap::BOARD_ROUTE_CORNERS);
+    state.tracks.loop_toggle_key = keymap.display_or_empty(crate::keymap::BOARD_TOGGLE_LOOP_REMOVAL);
     let route = crate::board_tracks::interact(
         ui,
         &response,
@@ -600,44 +617,58 @@ pub(super) fn show(
         owner_enabled && popup_open && route_eligible,
         if primary_drag { press_on_pad } else { over_pad.is_some() },
         copper_kinds,
+        routing,
+        appearance,
+        route_copper,
     );
-    let zone = crate::board_drawing::interact(
-        ui,
-        &response,
-        camera,
-        project,
-        &mut state.zones,
-        state.tracks.width_nm,
-        state.active_layer.as_deref(),
-        &state.hidden_layers,
-        source,
-        enabled
-            && state.draft.is_none()
-            && state.box_drag.is_none()
-            && !footprint_drag
-            && !route.consumed
-            && !state.tracks.busy()
-            && state.drawing.tool.is_none()
-            && state.drawing.source().is_none(),
-        state.move_requested,
-        filters.zones,
-    );
+    let suspend_for_last_route = enabled && state.tracks.is_last_route_commit(source);
+    let zone = if suspend_for_last_route {
+        state.zones.clear_key_requests();
+        crate::board_drawing::Interaction::default()
+    } else {
+        crate::board_drawing::interact(
+            ui,
+            &response,
+            camera,
+            project,
+            &mut state.zones,
+            state.tracks.width_nm,
+            state.active_layer.as_deref(),
+            &state.hidden_layers,
+            source,
+            enabled
+                && state.draft.is_none()
+                && state.box_drag.is_none()
+                && !footprint_drag
+                && !route.consumed
+                && !state.tracks.busy()
+                && state.drawing.tool.is_none()
+                && state.drawing.source().is_none(),
+            state.move_requested,
+            filters.zones,
+        )
+    };
     let drawing_enabled =
         enabled && state.draft.is_none() && state.box_drag.is_none() && !footprint_drag && !route.consumed && !zone.consumed && !state.tracks.busy();
-    let edge = crate::board_drawing::interact(
-        ui,
-        &response,
-        camera,
-        project,
-        &mut state.drawing,
-        state.tracks.width_nm,
-        state.active_layer.as_deref(),
-        &state.hidden_layers,
-        source,
-        drawing_enabled,
-        state.move_requested,
-        filters.graphics,
-    );
+    let edge = if suspend_for_last_route {
+        state.drawing.clear_key_requests();
+        crate::board_drawing::Interaction::default()
+    } else {
+        crate::board_drawing::interact(
+            ui,
+            &response,
+            camera,
+            project,
+            &mut state.drawing,
+            state.tracks.width_nm,
+            state.active_layer.as_deref(),
+            &state.hidden_layers,
+            source,
+            drawing_enabled,
+            state.move_requested,
+            filters.graphics,
+        )
+    };
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
     if secondary_click {
         // Exposed copper is above a footprint's body, and a footprint's own pads above copper.
@@ -671,6 +702,8 @@ pub(super) fn show(
         track_edit: route.command,
         reference_edit,
         reference_pick,
+        toggle_auto_remove_loops: route.toggle_auto_remove_loops,
+        toggle_remove_loops_with_vias: route.toggle_remove_loops_with_vias,
         dimension,
         ..Interaction::default()
     };
@@ -899,7 +932,6 @@ pub(super) fn show(
     board::canvas(&p, rect, camera.screen(Point { x_nm: 0, y_nm: 0 }, rect), camera.snap_step(), opacity, grid_style);
     let ratsnest = state.ratsnest(project, source);
     let requested = std::mem::take(&mut state.net_highlight_requested) && enabled;
-    let palette = appearance.net_palette(project.target, state.net_colors_visible());
     // Per-net and per-class ratsnest filters and class colours resolve each airwire's persistent net.
     let style_airwires = ratsnest.is_some() && (!state.ratsnest_nets.is_default() || !state.ratsnest_classes.is_default());
     let live_routing = ratsnest.is_some() && state.tracks.routing();
@@ -912,7 +944,9 @@ pub(super) fn show(
         || live_moving
         || highlighted_net.is_some()
         || state.tracks.route_contact().is_some())
-    .then(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires))
+    // Routing always requests IDs, a superset of either render request. Keep errors too:
+    // transient clipboard and move previews have no revision-keyed cache.
+    .then(|| route_connectivity.cloned().unwrap_or_else(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires)))
     .transpose();
     let connectivity = match connectivity {
         Ok(value) => value,
@@ -926,6 +960,7 @@ pub(super) fn show(
             net_under(pointer, camera, rect, project, footprints, (&state.hidden_layers, &colors), state.active_layer.as_deref(), connectivity)
         }));
     }
+    let active_route_connectivity = route_copper.or(connectivity.as_deref());
     state.tracks.find_end_pads(project);
     if route.consumed {
         crate::board_tracks::prepare_preview(
@@ -934,12 +969,13 @@ pub(super) fn show(
             project,
             &mut state.tracks,
             state.active_layer.as_deref(),
+            routing,
+            appearance,
+            active_route_connectivity,
             hatch_unconfirmed_previews,
         );
     }
-    if hatch_unconfirmed_previews {
-        state.tracks.prepare_first_shove(ui.ctx());
-    }
+    state.tracks.prepare_first_shove(ui.ctx(), routing, hatch_unconfirmed_previews);
     let net_colors = palette.zip(connectivity.as_deref()).map(|(palette, connectivity)| crate::board_appearance::NetColors { palette, connectivity });
     let focus =
         connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), out.net_probe.unwrap_or(highlighted_net)));
@@ -1423,6 +1459,7 @@ pub(super) fn show(
             state.box_drag = None;
         }
     }
+    crate::board_tracks::paint_loop_removal_preview(&p, rect, camera, project, &mut state.tracks);
     if route.consumed {
         crate::board_tracks::paint_draft(
             &p,
@@ -1432,6 +1469,7 @@ pub(super) fn show(
             &mut state.tracks,
             state.active_layer.as_deref(),
             appearance,
+            active_route_connectivity,
             hatch_unconfirmed_previews,
         );
     }
@@ -3437,6 +3475,7 @@ mod tests {
                     preview,
                     preview,
                     Navigation::default(),
+                    crate::preferences::RoutingPreferences::default(),
                     0,
                     pcbcraft_chrome::grid::Style::Off,
                     "PCB canvas",
@@ -3527,6 +3566,7 @@ mod tests {
                     preview,
                     preview,
                     Navigation::default(),
+                    crate::preferences::RoutingPreferences::default(),
                     0,
                     pcbcraft_chrome::grid::Style::Off,
                     "PCB canvas",
@@ -3734,6 +3774,7 @@ mod tests {
                 true,
                 true,
                 Navigation::default(),
+                crate::preferences::RoutingPreferences::default(),
                 0,
                 pcbcraft_chrome::grid::Style::Off,
                 "PCB canvas",

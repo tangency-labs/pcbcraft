@@ -179,6 +179,7 @@ fn paint(ui: &mut Ui, board: BoardView<'_>, camera: &mut Camera, state: &mut Boa
         false,
         false,
         Default::default(),
+        Default::default(),
         0,
         Default::default(),
         "PCB layout",

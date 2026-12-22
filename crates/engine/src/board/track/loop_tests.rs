@@ -5063,6 +5063,255 @@ fn split_tail_external_copper_pair_cap_cancels_removal_without_cap_exceeded() {
     }
 }
 
+/// Two unrelated 520-spoke islands exceed the contact cap together. Neither should
+/// consume the source-ring budget for a reshape of an isolated third track.
+#[test]
+fn unrelated_dense_islands_do_not_block_reshape_capture() {
+    let s = tests::routed_fixture();
+    let layer = tests::copper_layers(&s)[0];
+    let mut project = s.project().unwrap().clone();
+    let data = std::sync::Arc::make_mut(&mut project.board);
+    let edited = Uuid::from_u128(1);
+    data.tracks = vec![Track { id: edited, layer, width_nm: 100_000, start: at(0, 0), end: at(MM, 0), locked: false }];
+    for x in [-50 * MM, 50 * MM] {
+        let hub = at(x, 10 * MM);
+        for i in 0..520 {
+            let id = Uuid::from_u128(data.tracks.len() as u128 + 1);
+            let end = at(x + (i - 260) * 100_000, 14 * MM);
+            data.tracks.push(Track { id, layer, width_nm: 100_000, start: hub, end, locked: false });
+        }
+    }
+    let source = std::sync::Arc::new(project.clone());
+    std::sync::Arc::make_mut(&mut project.board).tracks[0].end = at(2 * MM, 0);
+    let mut planner = loops::Planner::with_preserved(
+        source,
+        std::sync::Arc::new(project),
+        std::sync::Arc::new(Vec::new()),
+        vec![vec![0], (1..521).collect(), (521..1041).collect()],
+        BTreeSet::from([edited]),
+        None,
+        true,
+        Default::default(),
+        true,
+    );
+    loop {
+        if let Some(result) = planner.step(64) {
+            assert!(!result.unwrap().1.changed());
+            break;
+        }
+    }
+}
+
+/// Preparation preserves both branches without publishing; Undo restores the exact ring.
+#[test]
+fn reshaping_one_side_of_a_closed_pad_ring_preserves_both_branches() {
+    let mut s = tests::routed_fixture();
+    let layer = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    let branch = |offset| [a, at(a.x_nm, a.y_nm + offset), at(b.x_nm, b.y_nm + offset), b];
+    add(&mut s, layer, DEFAULT_WIDTH_NM, &branch(4 * MM));
+    let lower = branch(-4 * MM);
+    add(&mut s, layer, DEFAULT_WIDTH_NM, &lower);
+    let ids = all_tracks(&s);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let moved = branch(-5 * MM);
+    let view = tests::view(&s);
+    let tracks: Vec<_> = lower
+        .windows(2)
+        .zip(moved.windows(2))
+        .map(|(old, new)| {
+            let id = view.tracks().iter().find(|t| t.start == old[0] && t.end == old[1]).unwrap().id;
+            json!({"track":id,"start":new[0],"end":new[1]})
+        })
+        .collect();
+    let params = json!({"board": board(&s), "mode":"walkaround", "tracks":tracks, "remove_loops":true, "expected_revision":s.revision()});
+    let mut free = params.clone();
+    free["mode"] = json!("highlight");
+    free["allow_copper_collisions"] = json!(true);
+    let mut job = s.prepare_copper_edit(RESHAPE_TRACKS, &free).unwrap();
+    while !job.step(64) {}
+    let free_edit = job.take_result().unwrap().unwrap();
+    assert_eq!(free_edit.loop_removal().unwrap().report(board(&s), false)["cleanup_skipped"], "allow_copper_collisions");
+    let mut job = s.prepare_copper_edit(RESHAPE_TRACKS, &params).unwrap();
+    while !job.step(64) {}
+    let edit = job.take_result().unwrap().unwrap();
+    assert!(edit.loop_removal_preview().is_none());
+    assert!(!edit.loop_removal().unwrap().changed());
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.commit_copper_edit(edit).unwrap();
+    assert_eq!(all_tracks(&s), ids);
+    assert!(tests::view(&s).tracks().iter().any(|t| t.start == moved[1] && t.end == moved[2]));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// `pcb.reshape_tracks` with `remove_loops: true` reuses the shared loop-removal engine:
+/// prepared edits expose exact `loop_removal_preview()` segments/vias/split tails before
+/// commit, committing deletes the redundant old span (and internal vias when `remove_vias`
+/// is true) in one undo step, single Undo restores the exact original board, and locked /
+/// wider protection rules apply identically to routing.
+#[test]
+fn reshape_tracks_remove_loops_preview_commit_undo_and_protections() {
+    let mut s = tests::routed_fixture();
+    let layers = tests::copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let pads = accepted_pads(&s);
+    let (p0, p1) = (pads[0], pads[1]);
+    let b = board(&s);
+    let w = DEFAULT_WIDTH_NM;
+
+    // Upper detour with an internal layer-change via pair: p0 -> (p0.x, +6mm) -> via -> back -> via -> (p1.x, +6mm) -> p1.
+    let v1 = at(p0.x_nm + 2 * MM, p0.y_nm + 6 * MM);
+    let v2 = at(p1.x_nm - 2 * MM, p1.y_nm + 6 * MM);
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "board": b,
+            "layer": front,
+            "width_nm": w,
+            "points": [p0, at(p0.x_nm, p0.y_nm + 6 * MM), v1, v2, at(p1.x_nm, p1.y_nm + 6 * MM), p1],
+            "layer_changes": [{"at": 2, "layer": back}, {"at": 3, "layer": front}],
+            "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+            "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let old_detour_tracks = all_tracks(&s);
+    let old_vias = all_vias(&s);
+    assert_eq!(old_vias.len(), 2);
+
+    // Lower stub attached only at p0, with a vertical tail 2 mm left of p1.
+    let lower_y = p0.y_nm - 4 * MM;
+    let drag_x = p1.x_nm - 2 * MM;
+    add(&mut s, front, w, &[p0, at(p0.x_nm, lower_y), at(drag_x, lower_y), at(drag_x, p1.y_nm)]);
+    let view = tests::view(&s);
+    let h_stub = view.tracks().iter().find(|t| t.start == at(p0.x_nm, lower_y) && t.end == at(drag_x, lower_y)).unwrap().id;
+    let v_drag = view.tracks().iter().find(|t| t.start == at(drag_x, lower_y) && t.end == at(drag_x, p1.y_nm)).unwrap().id;
+    let before_snapshot = encode_documents(s.snapshot().unwrap()).unwrap();
+    let rev0 = s.revision();
+
+    // 1. Prepared reshape with remove_loops=true exposes removed segments & vias in loop_removal_preview()
+    // without mutating the board, and committing removes the entire upper detour + vias in 1 undo step.
+    let reshape_params = json!({
+        "board": b,
+        "mode": "walkaround",
+        "remove_loops": true,
+        "remove_vias": true,
+        "tracks": [
+            {"track": h_stub, "start": at(p0.x_nm, lower_y), "end": at(p1.x_nm, lower_y)},
+            {"track": v_drag, "start": at(p1.x_nm, lower_y), "end": p1}
+        ],
+        "expected_revision": rev0,
+    });
+    let mut job = s.prepare_copper_edit(RESHAPE_TRACKS, &reshape_params).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    let preview = prepared.loop_removal_preview().expect("reshape preview must report removed loop copper");
+    for id in &old_detour_tracks {
+        assert!(preview.removed_tracks.contains(id), "expected old detour track {id} in preview");
+    }
+    for id in &old_vias {
+        assert!(preview.removed_vias.contains(id), "expected old detour via {id} in preview");
+    }
+    assert_eq!(s.revision(), rev0, "preparing preview must not mutate session");
+    s.commit_copper_edit(prepared).unwrap();
+    assert_eq!(s.revision(), rev0 + 1);
+    for id in &old_detour_tracks {
+        assert!(!all_tracks(&s).contains(id), "old detour track {id} must be deleted on commit");
+    }
+    assert!(all_vias(&s).is_empty(), "old detour vias must be deleted when remove_vias=true");
+    assert_eq!(pad_groups(&s).into_iter().filter(|g| g.len() >= 2).count(), 1, "pads remain connected");
+
+    // Single Undo restores exact original board.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_snapshot);
+
+    // 2. With remove_vias=false, the via detour is preserved.
+    let keep_via_reply = s
+        .execute(
+            RESHAPE_TRACKS,
+            &json!({
+                "board": b,
+                "mode": "walkaround",
+                "remove_loops": true,
+                "remove_vias": false,
+                "tracks": [
+                    {"track": h_stub, "start": at(p0.x_nm, lower_y), "end": at(p1.x_nm, lower_y)},
+                    {"track": v_drag, "start": at(p1.x_nm, lower_y), "end": p1}
+                ],
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(keep_via_reply["loop_removal"]["changed"], json!(false));
+    assert_eq!(all_vias(&s), old_vias);
+    s.apply("edit.undo", &json!({})).unwrap();
+
+    // 3. Locking one old detour track preserves the old loop and reports kept_locked.
+    let locked_id = old_detour_tracks[0];
+    s.apply(SET_COPPER_LOCKED, &json!({"board": b, "tracks": [locked_id], "locked": true, "expected_revision": s.revision()})).unwrap();
+    let locked_reply = s
+        .execute(
+            RESHAPE_TRACKS,
+            &json!({
+                "board": b,
+                "mode": "walkaround",
+                "remove_loops": true,
+                "remove_vias": true,
+                "tracks": [
+                    {"track": h_stub, "start": at(p0.x_nm, lower_y), "end": at(p1.x_nm, lower_y)},
+                    {"track": v_drag, "start": at(p1.x_nm, lower_y), "end": p1}
+                ],
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(locked_reply["loop_removal"]["changed"], json!(false));
+    assert_eq!(locked_reply["loop_removal"]["kept_locked"], json!([locked_id]));
+    assert_eq!(all_vias(&s), old_vias);
+}
+
+/// `loop_removal_preview()` splits a mid-segment intercepted straight track into its exact
+/// surviving outer tails (`split_tails`) and exact cut middle span (`removed_segments`).
+#[test]
+fn loop_removal_preview_reports_exact_split_middle_span_and_outer_tails() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (p0, p1) = (pads[0], pads[1]);
+    let y_trunk = p0.y_nm - 4 * MM;
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[p0, at(p0.x_nm, y_trunk), at(p1.x_nm, y_trunk), p1]);
+    let trunk = tests::view(&s).tracks().iter().find(|t| t.start.y_nm == y_trunk && t.end.y_nm == y_trunk).unwrap().clone();
+    let left_x = trunk.start.x_nm.min(trunk.end.x_nm);
+    let right_x = trunk.start.x_nm.max(trunk.end.x_nm);
+    let cut_a = at(left_x + 2 * MM, y_trunk);
+    let cut_b = at(right_x - 2 * MM, y_trunk);
+
+    let params = json!({
+        "board": board(&s),
+        "layer": front,
+        "width_nm": DEFAULT_WIDTH_NM,
+        "points": [cut_a, at(cut_a.x_nm, y_trunk - 3 * MM), at(cut_b.x_nm, y_trunk - 3 * MM), cut_b],
+        "remove_loops": true,
+        "remove_vias": true,
+        "expected_revision": s.revision(),
+    });
+    let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    let preview = prepared.loop_removal_preview().expect("split track preview");
+    assert!(preview.removed_tracks.is_empty(), "split track belongs in split_tails, not whole removed_tracks");
+    let tails = preview.split_tails.get(&trunk.id).expect("split_tails entry for trunk");
+    assert_eq!(tails.len(), 2, "both outer tails survive");
+    assert_eq!(preview.removed_segments.len(), 1, "exactly one middle span removed");
+    let cut = &preview.removed_segments[0];
+    assert_eq!(cut.track, trunk.id);
+    let (c0, c1) = if cut.start.x_nm <= cut.end.x_nm { (cut.start, cut.end) } else { (cut.end, cut.start) };
+    assert_eq!((c0, c1), (cut_a, cut_b));
+}
+
 /// Round the corner that `points` makes, on a track routed for this with `width_nm`. Returns the
 /// straight tracks and the arcs of the result.
 fn add_rounded(session: &mut Session, layer: Uuid, width_nm: i64, points: &[Point], radius_nm: i64) -> (Vec<Uuid>, Vec<Uuid>) {
@@ -5482,5 +5731,35 @@ fn prepared_inspection_leaves_out_the_removed_path() {
         let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
         assert_eq!(all_tracks(&s).len(), count, "three tracks replace three");
         assert_eq!(inspection, s.inspect());
+    }
+}
+
+/// A rounded `pcb.add_tracks` dry run with loop cleanup disabled combines straight tracks and
+/// rounded-corner arcs into `loop_removal.added_tracks` in sorted UUID order without mutating
+/// the board.
+#[test]
+fn rounded_add_tracks_dry_run_without_cleanup_returns_sorted_added_tracks() {
+    let (mut s, front, _) = blank_two_layer_board();
+    let rev = s.revision();
+    let points = [at(0, 0), at(10 * MM, 0), at(10 * MM, 10 * MM), at(20 * MM, 10 * MM), at(20 * MM, 20 * MM)];
+    let params = json!({
+        "board": board(&s),
+        "layer": front,
+        "width_nm": DEFAULT_WIDTH_NM,
+        "points": points,
+        "corner_radius_nm": 2 * MM,
+        "remove_loops": false,
+        "dry_run": true,
+        "expected_revision": rev,
+    });
+    for _ in 0..16 {
+        let reply = s.execute(ADD_TRACKS, &params).unwrap();
+        let report = &reply["loop_removal"];
+        assert_eq!(report["dry_run"], json!(true));
+        assert_eq!(report["changed"], json!(false));
+        let added = ids(report, "added_tracks");
+        assert_eq!(added.len(), 7, "four straight segments plus three corner arcs: {report}");
+        assert_eq!(added, sorted(added.clone()), "added_tracks must be sorted in UUID order: {added:?}");
+        assert_eq!(s.revision(), rev);
     }
 }

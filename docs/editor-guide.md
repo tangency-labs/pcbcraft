@@ -129,7 +129,8 @@ The app bar shows the project name and an unsaved marker beside **Undo**, **Redo
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
 pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, hatched unconfirmed previews, units), Navigation (whether the wheel
 zooms or pans, zoom direction, speed and anchor, and how middle- and right-button drag behave), Views (selection following),
-a list of Shortcuts and, on the desktop, the AI page for the Assistant. The
+PCB Editor (interactive routing contact finish, continue-past-contact modifier, and loop removal),
+a list of Shortcuts (including the customizable post-placement loop-removal shortcut) and, on the desktop, the AI page for the Assistant. The
 [schematic keyboard shortcuts](schematic/keyboard-shortcuts.md) page inventories the
 schematic bindings with their focus and selection conditions; the
 [board keyboard shortcuts](pcb/board-keyboard-shortcuts.md) page does the same for
@@ -1418,8 +1419,8 @@ When the next leg would end with a sideways step shorter than the track width, f
 point clicked or a pad centre a little off the run, the last corner slides along its own leg so
 the run goes straight (or at exactly 45°) into the point instead. Vertices on that run move with
 the corner, and the earlier legs keep their directions. The preview shows the moved corner, and a
-click places what the preview shows. A corner with a via, a corner whose leg would reverse and
-the route's start never move.
+click places what the preview shows. A corner with a via, a corner placed on a same-net contact,
+a corner whose leg would reverse and the route's start never move.
 
 **Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
 **.** and **,** make it larger and smaller, and so does the wheel over the canvas with
@@ -1757,15 +1758,100 @@ length-matched nets are left alone, and the dialog says so. A net that you tuned
 by hand without a matching group is straightened like any other, so lock its
 tracks first. See [Straighten tracks](pcb/straighten-tracks.md).
 
-When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old span (and any now-redundant
-internal vias unless `remove_vias: false` is set, reporting any removed authored
+While interactively routing (**X**), the cursor snaps onto pads, vias, track ends,
+and — strictly for **same-net** tracks on the active layer — mid-segment track bodies,
+so nearby other-net tracks never pull the route off path. In **Preferences → PCB Editor**,
+**Automatically finish on contact** defaults **on**: clicking a same-net pad, via, track
+endpoint, or mid-segment track body snaps onto it and finishes the route immediately.
+Turn it off to drop vertices at same-net contacts and keep routing until you double-click,
+press **Enter**, or choose **Finish track**. Even when **Automatically finish on contact**
+is on, holding the **Continue past contact** modifier (default **Option/Alt + Left Click**,
+customizable in **Preferences → PCB Editor** and distinct from **Ctrl** grid-snap bypass
+and **Shift**) lands all previewed sections onto a same-net contact and continues routing
+without ending early. Both routing modifier pickers offer **⌘ + Left Click** only on
+macOS; Linux and Windows report no separate Super modifier, so a ⌘ choice synced from a
+Mac shows as unavailable there with a prompt to pick another modifier. When **Follow
+circles with Alt** is on in Router Settings (default), holding **Alt** alone while routing
+over empty space selects the nearest eligible visible circular guide; when the pointer is
+over an eligible same-net contact and matches a configured contact gesture (such as
+**Continue past contact** or **Remove loops when holding modifier during placement**),
+the contact gesture takes precedence over automatic circle pickup, including when **Alt**
+was already held before reaching the contact. Explicit **Follow circle** routing keeps
+precedence until you exit or choose **Route normally**. When the clicked modifiers include
+**Shift** and also match a routing modifier, the routing modifier wins over
+**Shift+Click** (Place next section).
+
+Interactive loop removal is configured in **Preferences → PCB Editor** through three
+independent checkboxes (all three remain editable regardless of whether Automatic is
+checked, because **Shift+D** or a per-net override can disable Automatic on the fly) plus
+the **Remove loops with vias** sub-option (default **on**, active whenever any of the
+three modes or a per-net **Remove loops** override is enabled):
+
+- **Automatic loop removal** (default **on**): closing a loop on the same net while routing
+  or shaping an existing track (**D** / drag) previews the old segments (including cut spans
+  of split straight tracks), arcs and redundant internal vias that will be removed. The
+  removal overlay includes affected copper on hidden layers without turning those layers on;
+  if affected old copper extends outside the viewport, cleanup waits with edge indicators
+  pointing toward the off-screen copper until you pan or zoom it into view (or press **Esc**
+  to cancel).
+  The edit and cleanup commit together in one undo step across Walkaround, Highlight, Shove,
+  Shove-through-vias, and Stop modes. Canceling (**Esc** or **Cancel**) leaves the board
+  unchanged. A free Highlight drag that allows copper collisions skips cleanup and
+  shows a notice because the drag can change connectivity.
+  Press **Shift+D** while routing or shaping (listed in **Preferences → Shortcuts**
+  as **Toggle automatic loop removal while routing**) — or use the **Auto-clean up tracks**
+  and **Remove loops with vias** toggles in **Router Settings** or in the right-click menu
+  while routing or shaping a track — to change it without leaving the edit; loops closed while
+  toggled off stay intact when toggled back on, even if you continued past the contact.
+  A finishing click or shape drop uses the cleanup and via settings in effect at that
+  moment, even if you toggle them while validation runs. If Walkaround stops short of a
+  contact, the click places a bend instead. A subsequent **Enter** uses the settings at
+  that keypress, even if the bend is still being validated. Backspace past a continued
+  contact to undo the closure. Cleanup follows rounded corners too.
+- **Remove loops when holding modifier during placement** (default **off**): when
+  Automatic is off globally, toggled off with **Shift+D**, or overridden to **Allow loops**
+  on the net, holding the chosen placement modifier (customizable in **Preferences → PCB
+  Editor**, preventing collision with **Ctrl**, **Shift**, and the continue-past-contact
+  modifier) on a route-finishing click or **Enter** removes the redundant old loop in the
+  same undo step. This also applies to the click that places an ordinary route onto a
+  selected circle guide, before you start the guided arc.
+- **Post-placement "Remove loops from last route" shortcut** (default **off**;
+  customizable in **Preferences → Shortcuts**, default **Alt+L**): must be enabled **before**
+  placing a route so the editor records that route at commit time (enabling it afterward
+  cannot recover a previously placed route, and radius or circle-guide placements do not
+  record a last-route receipt). Whenever an ordinary interactive route finishes without loop
+  removal while this option is enabled, the editor remembers that route's tracks, vias, and
+  board revision until the next board edit or Undo. Pressing the shortcut runs
+  cleanup on just that recorded route as one separate undo step (the first Undo restores the old span while
+  keeping the new route; a second Undo removes the new route). If no eligible last route
+  exists, it leaves the board unchanged and shows a brief status hint. If cleanup makes
+  no change because it would need to remove vias, you can turn on **Remove loops with
+  vias** and retry the shortcut before making another edit.
+
+To keep intentional power or ground rings even when Automatic loop removal is on (or force
+loop removal on a specific net when Automatic is off), set the per-net **Loop removal**
+override (**Follow global**, **Remove loops**, or **Allow loops**) in PCB Layout
+**Properties** (with a track, via, pad, or zone selected) or in **Rules → Effective net
+rules**. Per-net **Loop removal** overrides are saved in this editor profile only
+(alongside local net colors), not in the shared board file: collaborators or fresh
+profiles opening the same board start with their own profile's global default
+(**Automatic loop removal** on) and must set **Allow loops** in their profile or turn off
+automatic cleanup before editing an intentional ring. When an old loop is preserved
+because the new route is narrower than the old tracks or an old track is locked, the
+status bar shows a brief non-blocking notice.
+
+When re-routing an existing connection through `pcb.add_tracks` or reshaping existing tracks
+through `pcb.reshape_tracks`, passing `remove_loops: true` deletes the redundant old span (and
+any now-redundant internal vias unless `remove_vias: false` is set, reporting any removed authored
 teardrops in `removed_teardrops`) of the cycle closed by the new route in the
 same undo step, splitting straight segments at interior contact points so
 surviving outer tails stay intact (a teardrop on a split segment moves to the
 tail that still ends at its via) while pad connectivity and copper outside the
-cycle remain unchanged; a ring that already had two old paths keeps both. Loop
-removal works alongside `replacements` and `via_moves` (excluding displaced
+cycle remain unchanged; a ring that already had two old paths keeps both. On
+`pcb.reshape_tracks`, if `mode: "highlight"` is combined with `allow_copper_collisions: true`,
+loop cleanup is skipped even when `remove_loops: true`, and the report includes
+`"cleanup_skipped": "allow_copper_collisions"` so callers do not assume the old span was
+removed. Loop removal works alongside `replacements` and `via_moves` (excluding displaced
 copper from loop removal) and keeps and reports old paths that are wider than
 the new route, contain locked copper, contain an internal via with an explicit
 net assignment (including board-local net assignments) or a test-point mark,
@@ -1789,11 +1875,17 @@ route** in preview and on apply, even if the new route itself misses the area.
 This can happen if rounding moves the tail into the area or the tail loses a
 pad-net exception. An exact subsegment can keep an existing violation.
 
-To preview loop removal without changing the board, set both `remove_loops: true`
-and `dry_run: true`. The preview returns the same `loop_removal` diff fields
-(including `split_tracks` and `kept_vias`), but newly allocated IDs are
-provisional. Use `split_tracks[].kept_tracks` from the applied response for
-the actual tail IDs.
+To preview loop removal without changing the board with `pcb.add_tracks`, set both
+`remove_loops: true` and `dry_run: true` (this command-level preview recipe applies only
+to `pcb.add_tracks`; `pcb.reshape_tracks` rejects `dry_run`). The preview returns the
+same `loop_removal` diff fields (including `split_tracks` and `kept_vias`), but newly
+allocated IDs are provisional. Use `split_tracks[].kept_tracks` from the applied response
+for the actual tail IDs.
+
+The post-placement shortcut is an editor action, not a command for cleaning up an
+arbitrary selection. Moving one side of an existing ring does not erase the other
+side. Moving an open stub into contact can create a new loop, in which case the
+preview marks the redundant old copper before you commit.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind

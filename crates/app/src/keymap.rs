@@ -93,6 +93,7 @@ pub const BOARD_ROTATE_CW: &str = "board.rotate_cw";
 pub const BOARD_FLIP: &str = "board.flip";
 pub const BOARD_SELECT_CONNECTED: &str = "board.select_connected";
 pub const BOARD_DRAG_TRACK: &str = "board.drag_track";
+pub const BOARD_TOGGLE_LOOP_REMOVAL: &str = "board.toggle_loop_removal";
 /// Switch between an angle and a step sideways while routing a differential pair.
 pub const BOARD_ROUTE_OFFSET: &str = "board.route_offset";
 /// Make the corner radius larger while routing.
@@ -329,7 +330,8 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 9] = [
+const NEWER_DEFAULTS: [(&str, Scope); 10] = [
+    (BOARD_TOGGLE_LOOP_REMOVAL, Scope::Board),
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
@@ -402,6 +404,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_FLIP, "Board", "Flip", &["F"], Scope::Board),
     spec(BOARD_SELECT_CONNECTED, "Board", "Select connected copper", &["U"], Scope::Board),
     spec(BOARD_DRAG_TRACK, "Board", "Drag track segment", &["D"], Scope::Board),
+    spec(BOARD_TOGGLE_LOOP_REMOVAL, "Board", "Toggle automatic loop removal while routing", &["Shift+D"], Scope::Board),
     spec(BOARD_ROUTE_OFFSET, "Board", "Turn or step sideways while routing", &["O"], Scope::Board),
     spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
     spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
@@ -3535,6 +3538,20 @@ mod tests {
         assert_eq!(km.bind(LIBRARY_PLACE_LINE, "Equals", false), Ok(()));
         assert_eq!(km.bind(BOARD_MEASURE, "Shift+Equals", false), Ok(()));
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
+    }
+
+    /// A newly introduced default must yield to saved bindings in overlapping scopes.
+    #[test]
+    fn loop_toggle_preserves_saved_shortcuts_in_overlapping_scopes() {
+        for id in [BOARD_FLIP, FILE_PREFERENCES] {
+            let saved = Keymap::load(&json!({(id): "Shift+D"}));
+            let loaded = Keymap::load(&saved.prefs());
+            assert_eq!(loaded.keys(id), ["Shift+D"]);
+            assert!(loaded.display_or_empty(BOARD_TOGGLE_LOOP_REMOVAL).is_empty());
+        }
+        for saved in [json!({}), json!({SCHEMATIC_MOVE: "Shift+D"})] {
+            assert_eq!(Keymap::load(&saved).keys(BOARD_TOGGLE_LOOP_REMOVAL), ["Shift+D"]);
+        }
     }
 
     /// Pair shortcuts leave pre-existing board and schematic assignments intact across reloads.

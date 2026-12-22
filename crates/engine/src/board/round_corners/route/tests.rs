@@ -279,10 +279,9 @@ fn a_reduced_vertex_on_one_layer_does_not_change_a_revisited_point() {
     assert_eq!(drawn.arcs.iter().map(|(vertex, _)| *vertex).collect::<Vec<_>>(), [3]);
 }
 
-/// A dry run lists the corners that get less than the radius and changes nothing. Loop removal,
-/// which cannot follow arcs, is refused and names the two steps that work.
+/// The loop solver follows both arcs even when they consume the entire intervening segment.
 #[test]
-fn a_dry_run_lists_reduced_corners_and_loop_removal_is_refused() {
+fn a_dry_run_lists_reduced_corners_and_loop_removal_protects_new_arcs() {
     let path = [p(-60., -30.), p(-50., -30.), p(-50., -28.), p(-40., -28.)];
     let mut s = routed_fixture();
     let layer = copper_layers(&s)[0];
@@ -298,9 +297,18 @@ fn a_dry_run_lists_reduced_corners_and_loop_removal_is_refused() {
         json!([{"vertex": 1, "at": p(-50., -30.), "radius_nm": MM}, {"vertex": 2, "at": p(-50., -28.), "radius_nm": MM}])
     );
     assert!(reply.get("arc_ids").is_none() && reply.get("track_ids").is_none(), "nothing was created: {reply}");
-    let refused = run(&mut s, ADD_TRACKS, route(json!({"remove_loops": true}))).unwrap_err().to_string();
-    assert!(refused.contains("Omit remove_loops") && !refused.contains("pcb.round_track_corners"), "{refused}");
     assert_eq!(s.revision(), revision);
+    let detour = [path[0], p(-60., -35.), p(-40., -35.), path[3]];
+    let old = run(&mut s, ADD_TRACKS, json!({"layer": layer, "points": detour})).unwrap();
+    let mut old_ids: Vec<Uuid> = serde_json::from_value(old["track_ids"].clone()).unwrap();
+    old_ids.sort_unstable();
+    let preview = run(&mut s, ADD_TRACKS, route(json!({"dry_run": true, "remove_loops": true}))).unwrap();
+    assert_eq!(preview["loop_removal"]["removed_tracks"], json!(old_ids));
+    assert_eq!(s.revision(), revision + 1);
+    let applied = run(&mut s, ADD_TRACKS, route(json!({"remove_loops": true}))).unwrap();
+    assert_eq!(applied["loop_removal"]["removed_tracks"], json!(old_ids));
+    assert_eq!(arcs(&s, &applied).len(), 2);
+    assert_eq!(s.revision(), revision + 2);
 }
 
 /// Two vias block the requested radius and the midpoint, leaving a larger clear interval between them.

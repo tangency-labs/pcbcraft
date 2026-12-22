@@ -551,6 +551,7 @@ impl PcbApp {
             true,
             true,
             self.preferences.navigation,
+            self.preferences.routing,
             self.preferences.grid_opacity(true),
             self.preferences.board_grid_style,
             label,

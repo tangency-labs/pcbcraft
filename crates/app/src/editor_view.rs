@@ -1002,6 +1002,18 @@ impl BoardState {
         self.draft.is_some() || self.reference_drag.is_some() || self.movement.active()
     }
 
+    /// Whether an uncommitted board gesture or captured revision authority would be discarded by
+    /// another board edit. Merely arming a tool without points or captured source returns `false`.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.clipboard.active()
+            || self.editing_footprint()
+            || self.tracks.has_pending_edit()
+            || self.drawing.has_pending_edit()
+            || self.zones.has_pending_edit()
+            || self.placement.is_some()
+            || self.box_drag.is_some()
+    }
+
     /// Reuse connectivity for the same board and view/revision authority. Missing authority
     /// recomputes without caching, so disposable previews cannot borrow another opening's data.
     pub(super) fn copper_connectivity(
@@ -1972,6 +1984,9 @@ impl EditorView {
             self.binding = binding;
         }
         self.board.target = board_target;
+        if self.board.tracks.last_route.as_ref().is_some_and(|last| !last.matches(self.board.target, session.revision())) {
+            self.board.tracks.last_route = None;
+        }
         let snapshot_changed = !self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| std::sync::Arc::ptr_eq(old, new));
         if snapshot_changed || self.sheet_snapshot.as_ref().map(|p| p.sheet_target()) != self.sheet {
             self.sheet_snapshot = root.as_ref().and_then(|p| {

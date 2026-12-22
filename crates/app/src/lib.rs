@@ -225,6 +225,7 @@ const ASSISTANT_LAYOUT_KEY: &str = "pcbcraft.assistant.layout";
 #[cfg(not(target_arch = "wasm32"))]
 const ASSISTANT_SETTINGS_KEY: &str = "pcbcraft.assistant.settings";
 
+pub(crate) const POST_PLACEMENT_SHORTCUT_ACTION: &str = "Remove loops from last route";
 /// A browser keeps Ctrl+N and Ctrl+Q for itself, and has no window of ours to quit.
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
 
@@ -630,6 +631,9 @@ pub struct PcbApp {
     remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
+    /// Brief non-blocking status notice from interactive loop removal (`kept_narrower`, `kept_locked`,
+    /// live `Shift+D` toggle, or post-placement shortcut hint).
+    pub(crate) loop_notice: Option<String>,
     /// The refusal last shown in the status bar, in the display units.
     status_text: status_text::Cache,
     duplicate_notice: annotation_review::DuplicateNotice,
@@ -889,7 +893,8 @@ impl PcbApp {
             library_preferences: placement_filters::Settings::parse(cc.storage.and_then(|s| s.get_string(placement_filters::STORAGE_KEY))),
             board_appearance: board_appearance::Appearance::from_storage(
                 cc.storage.and_then(|storage| storage.get_string(board_appearance::STORAGE_KEY)),
-            ),
+            )
+            .with_loop_storage(cc.storage.and_then(|storage| storage.get_string(board_appearance::LOOP_STORAGE_KEY))),
             routing_presets: board_presets::Presets::from_storage(cc.storage.and_then(|storage| storage.get_string(board_presets::STORAGE_KEY))),
             view_presets: board_view_presets::Presets::from_storage(
                 cc.storage.and_then(|storage| storage.get_string(board_view_presets::STORAGE_KEY)),
@@ -1071,6 +1076,7 @@ impl PcbApp {
         nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>,
     ) -> Option<pcbcraft_engine::CommandError> {
         self.file_notice = None;
+        self.loop_notice = None;
         let mut params = params.clone();
         self.window_defaults(id, &mut params);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1278,6 +1284,7 @@ impl PcbApp {
     fn pick_project_file(&mut self, ctx: &egui::Context) {
         self.message = self.files.open(&self.session, ctx).err();
         self.file_notice = None;
+        self.loop_notice = None;
     }
 
     /// Start the open the desktop command line asked for, once, on the frame that first runs
@@ -1292,6 +1299,7 @@ impl PcbApp {
         let Some(path) = self.startup_open.take() else { return };
         let path = Self::resolve_startup_path(path);
         self.file_notice = None;
+        self.loop_notice = None;
         if let Some(error) = self.files.open_startup_path(path, self.session.revision(), ctx).err() {
             self.startup_live_mcp = None;
             self.print_startup_failure(&error);
@@ -2659,6 +2667,10 @@ impl PcbApp {
                     if self.views.active.board.drawing.tool == Some(board_drawing::Tool::Code) {
                         ui.label(dim("Click to place · R to rotate · Esc to cancel"));
                     }
+                    // Keep the inspection prompt ahead of long tool hints on narrow canvases.
+                    if let Some(status) = self.views.active.board.tracks.preparation_status() {
+                        ui.label(dim(status));
+                    }
                     if self.views.active.board.tracks.tool {
                         ui.label(dim(if self.views.active.board.tracks.routing() {
                             "Route · Shift+Click next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
@@ -2671,9 +2683,6 @@ impl PcbApp {
                     }
                     if self.views.active.board.tracks.bundle.tool {
                         ui.label(dim(self.views.active.board.tracks.bundle.prompt(&self.keymap)));
-                    }
-                    if let Some(status) = self.views.active.board.tracks.preparation_status() {
-                        ui.label(dim(status));
                     }
                     if !empty {
                         ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, &self.session)));
@@ -2690,6 +2699,9 @@ impl PcbApp {
                     }
                     if cancelable.is_some() {
                         cancel_pour = pcbcraft_chrome::controls::small_button(ui, "Cancel pour").clicked();
+                    }
+                    if let Some(notice) = &self.loop_notice {
+                        ui.label(dim(notice.as_str()));
                     }
                     // File results, such as a saved fabrication archive, would otherwise be hidden
                     // behind the board status in this workspace.
@@ -3490,6 +3502,30 @@ impl PcbApp {
         tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
     }
 
+    /// Dispatch the last-route chord before modifier-tolerant fallbacks, but yield to exact
+    /// keymap bindings and unfinished board edits. Merely arming a tool without points is safe.
+    fn post_placement_shortcut(&mut self, ctx: &egui::Context) {
+        let routing = self.preferences.routing;
+        let shortcut = routing.post_placement_shortcut;
+        if routing.post_placement_loop_removal
+            && !self.home
+            && self.views.active.workspace == Workspace::Board
+            && ctx.input(|i| i.focused && i.key_pressed(shortcut.key.egui_key()))
+            && !self.project_action_pending()
+            && matches!(self.dialog, Dialog::None)
+            && !self.parts.is_modal()
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.egui_wants_keyboard_input()
+            && self.views.active.schematic.text_edit.is_none()
+            && !self.views.active.schematic.clipboard.active()
+            && !self.views.active.board.has_pending_edit()
+            && shortcut.conflict_warning(&self.keymap).is_none()
+            && ctx.input_mut(|input| shortcut.consume_exact(input))
+        {
+            self.trigger_post_placement_loop_removal();
+        }
+    }
+
     /// Route shortcuts only from the addressed view, outside text fields and dialogs. A different
     /// view leaves the keys unconsumed. Assistant focus suppresses canvas tools.
     /// On Home, Escape returns to the workspace and the canvas keys do nothing. In the workspace,
@@ -3729,15 +3765,45 @@ impl PcbApp {
             }
             self.view_preset_shortcuts(ctx, self.views.active.id());
             self.views.active.board.tracks.connected_requested = self.keymap.consume(ctx, keymap::BOARD_SELECT_CONNECTED);
+            if (self.views.active.board.tracks.tool
+                || self.views.active.board.tracks.dragging()
+                || self.views.active.board.tracks.radius.approaching())
+                && self.keymap.consume(ctx, keymap::BOARD_TOGGLE_LOOP_REMOVAL)
+            {
+                self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
+                self.views.active.board.tracks.invalidate_preview_preparation();
+                self.loop_notice = Some(if self.preferences.routing.auto_remove_loops {
+                    "Automatic loop removal enabled.".to_owned()
+                } else {
+                    "Automatic loop removal disabled.".to_owned()
+                });
+            }
             self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
             if self.views.active.board.tracks.tool {
+                let routing = self.preferences.routing;
                 let corners = self.keymap.consume(ctx, keymap::BOARD_ROUTE_CORNERS);
                 let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_UP, true));
                 let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_DOWN, true));
                 let tracks = &mut self.views.active.board.tracks;
                 tracks.corners_requested = corners;
                 tracks.corner_radius.steps += i32::from(larger) - i32::from(smaller);
-                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter));
+                // The frame can end with different modifiers than the Enter press. Consume
+                // eligible presses like consume_key, retaining the first press's exact intent.
+                let mut enter = None;
+                ctx.input_mut(|i| {
+                    i.events.retain(|event| {
+                        let egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } = event else { return true };
+                        let held = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(*modifiers);
+                        let bypass = Modifiers { ctrl: modifiers.ctrl, ..Modifiers::NONE };
+                        if held || modifiers.matches_logically(bypass) {
+                            enter.get_or_insert(held);
+                            return false;
+                        }
+                        true
+                    });
+                });
+                tracks.finish_requested = enter.is_some();
+                tracks.finish_remove_loops_modifier = enter.unwrap_or(false);
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
@@ -4197,6 +4263,7 @@ impl PcbApp {
             Dialog::Recovery => self.recovery_dialog(ctx),
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
+                window.per_net_loop_removal = self.board_appearance.has_any_remove_loops_override();
                 #[cfg(not(target_arch = "wasm32"))]
                 let outcome = window.show(
                     ctx,
@@ -4961,6 +5028,7 @@ impl PcbApp {
         let had_dialog = !matches!(self.dialog, Dialog::None);
         let was_home = self.home;
         self.pointer = self.pointer_next.take();
+        self.post_placement_shortcut(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         let assistant_keys = main && self.assistant_shortcuts(&ctx, &[]);
         #[cfg(target_arch = "wasm32")]
@@ -5123,6 +5191,9 @@ impl eframe::App for PcbApp {
         }
         if let Some(text) = self.board_appearance.storage_text() {
             storage.set_string(board_appearance::STORAGE_KEY, text);
+        }
+        if let Some(text) = self.board_appearance.loop_storage_text() {
+            storage.set_string(board_appearance::LOOP_STORAGE_KEY, text);
         }
         self.board_appearance.dirty = false;
         #[cfg(not(target_arch = "wasm32"))]

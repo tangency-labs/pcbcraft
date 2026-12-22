@@ -426,6 +426,30 @@ pub fn collision_via(p: &Painter, center: Pos2, radius: f32, drill_radius: f32) 
     via_land(p, center, radius, drill_radius, canvas_scheme::active().collision);
 }
 
+/// Highlight an old track span that automatic cleanup will remove when the active edit commits.
+pub fn removal_track(p: &Painter, ends: [Pos2; 2], width: f32) {
+    let color = canvas_scheme::active().collision;
+    let body = width.max(1.5);
+    let tint = color.gamma_multiply(0.28);
+    p.line_segment(ends, Stroke::new(body, tint));
+    for end in ends {
+        p.circle_filled(end, body / 2., tint);
+    }
+    p.extend(clipped_dashes(ends[0], ends[1], p.clip_rect(), Stroke::new(1.5, color), [5., 4.]));
+}
+
+/// Highlight an old via that automatic cleanup will remove when the active edit commits.
+pub fn removal_via(p: &Painter, center: Pos2, radius: f32, drill_radius: f32) {
+    let color = canvas_scheme::active().collision;
+    let radius = radius.max(2.5);
+    via_land(p, center, radius, drill_radius, color.gamma_multiply(0.32));
+    let stroke = Stroke::new(1.5, color);
+    p.circle_stroke(center, radius + 1., stroke);
+    let arm = (radius * 0.85).max(3.);
+    p.line_segment([center + egui::vec2(-arm, -arm), center + egui::vec2(arm, arm)], stroke);
+    p.line_segment([center + egui::vec2(-arm, arm), center + egui::vec2(arm, -arm)], stroke);
+}
+
 /// Draw a filled annulus around the actual via drill, which shows the plated-hole colour.
 fn via_land(p: &Painter, center: Pos2, radius: f32, drill_radius: f32, fill: Color32) {
     let radius = radius.max(2.);
@@ -536,12 +560,25 @@ pub fn decoupling_ties(p: &Painter, ties: &[([Pos2; 2], String, bool)]) {
 /// The dashes of the relation line `a`-`b` that can show in `clip`. The kept part starts on a
 /// whole dash period from `a`, so every dash stays where the unclipped line puts it.
 fn relation_dashes(a: Pos2, b: Pos2, clip: Rect) -> Vec<Shape> {
-    let [dash, gap] = RELATION_DASH;
+    clipped_dashes(a, b, clip, relation_stroke(), RELATION_DASH)
+}
+
+#[test]
+fn removal_dashes_expand_only_visible_periods() {
+    let clip = Rect::from_min_max(Pos2::ZERO, Pos2::new(900., 600.));
+    let dashes = |y| clipped_dashes(Pos2::new(-409_600., y), Pos2::new(409_600., y), clip, Stroke::NONE, [5., 4.]);
+    assert!((100..=103).contains(&dashes(300.).len()));
+    assert!(dashes(-100.).is_empty());
+}
+
+/// Clip before expanding dashes, backing up to a period boundary to preserve phase
+/// relative to `a`. Callers supply finite positive dash and gap lengths.
+fn clipped_dashes(a: Pos2, b: Pos2, clip: Rect, stroke: Stroke, [dash, gap]: [f32; 2]) -> Vec<Shape> {
     let length = a.distance(b);
     let Some((start, end)) = clip_span(a, b, clip.expand(dash)).filter(|_| length > 0.) else { return Vec::new() };
     let period = dash + gap;
     let start = (start * length / period).floor() * period / length;
-    Shape::dashed_line(&[a + (b - a) * start, a + (b - a) * end], relation_stroke(), dash, gap)
+    Shape::dashed_line(&[a + (b - a) * start, a + (b - a) * end], stroke, dash, gap)
 }
 
 /// The part of the segment `a`-`b` inside `clip`, as start and end fractions of the segment;

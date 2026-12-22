@@ -93,6 +93,24 @@ impl PcbApp {
         self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::MERGE_TRACKS, params));
     }
 
+    /// Run cleanup on the last interactive route placed without loop removal,
+    /// as one separate undo step. Clears stale tracking and shows a brief status hint when no
+    /// eligible route exists.
+    pub(super) fn trigger_post_placement_loop_removal(&mut self) {
+        if !self.preferences.routing.post_placement_loop_removal {
+            return;
+        }
+        let Some(source) = self.views.active.input(&self.session) else { return };
+        let Some(target) = self.views.active.board.target else { return };
+        let eligible = self.views.active.board.tracks.last_route.clone().filter(|last| last.matches(Some(target), self.session.revision()));
+        let Some(last) = eligible else {
+            self.views.active.board.tracks.last_route = None;
+            self.loop_notice = Some("No recent route available for loop removal.".to_owned());
+            return;
+        };
+        self.prepare_last_route(source, last);
+    }
+
     /// Preview the same selection and revision that confirmation will commit.
     fn set_outline_from_selection(&mut self) {
         let Some(target) = self.views.active.board.target else { return };
@@ -644,9 +662,12 @@ impl PcbApp {
             panel.set_position(Position::Floating, Some([(area.width() - width) / 2.0, 20.0]));
         }
         let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
+        let loop_controls_enabled = enabled && !state.editing_footprint();
         let (original, original_merge) = state.tracks.policy();
         let (mut mode, mut merge) = (original, original_merge);
         let mut drag_mode = state.tracks.drag_policy;
+        let mut routing = self.preferences.routing;
+        let original_routing = routing;
         let mut close = false;
         let (rect, toggle, header_close) =
             panel.show_dismissible(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
@@ -726,6 +747,21 @@ impl PcbApp {
                 })
                 .response
                 .on_disabled_hover_text("Finish or cancel the current edit to change router policy.");
+                ui.separator();
+                ui.add_enabled_ui(loop_controls_enabled, |ui| {
+                    ui.label("Loop removal");
+                    let mut label = String::from("Auto-clean up tracks");
+                    if let Some(key) = self.keymap.display_for(crate::keymap::BOARD_TOGGLE_LOOP_REMOVAL) {
+                        label.push_str(&format!(" ({key})"));
+                    }
+                    let auto = settings::checkbox(ui, &label, &label, &mut routing.auto_remove_loops);
+                    pcbcraft_chrome::automation::publish(ui, &auto, "router:loop_removal:remove_loops");
+                    let per_net = state.target.is_some_and(|board| self.board_appearance.has_remove_loops_override(board));
+                    ui.add_enabled_ui(routing.via_loop_removal_applicable(per_net), |ui| {
+                        let vias = settings::checkbox(ui, "Remove loops with vias", "Remove loops with vias", &mut routing.remove_loops_with_vias);
+                        pcbcraft_chrome::automation::publish(ui, &vias, "router:loop_removal:remove_vias");
+                    });
+                });
                 let dismiss = controls::button(ui, "Close");
                 pcbcraft_chrome::automation::publish(ui, &dismiss, "router:close");
                 close = dismiss.clicked();
@@ -738,6 +774,10 @@ impl PcbApp {
                 state.tracks.select_same_net_merge(merge);
             }
             state.tracks.drag_policy = drag_mode;
+        }
+        if loop_controls_enabled && routing != original_routing {
+            self.preferences.routing = routing;
+            state.tracks.invalidate_preview_preparation();
         }
         state.router_settings_collapsed ^= toggle;
         if close || header_close {
@@ -1427,6 +1467,7 @@ impl PcbApp {
         if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
             return;
         }
+        self.loop_notice = None;
         self.views.active.board.drawing.cancel();
         self.views.active.board.zones.cancel();
         self.views.active.board.measure.cancel();
@@ -1435,7 +1476,8 @@ impl PcbApp {
             (self.views.active.input(&self.session), self.views.active.board.target, self.views.active.board.active_layer.clone())
             && let Some(view) = self.session.project().and_then(|p| p.board_view(target))
         {
-            match self.views.active.board.tracks.resume_route(view, source, &layer) {
+            let connectivity = self.views.active.board.copper_connectivity(view, Some(source), true).ok();
+            match self.views.active.board.tracks.resume_route(view, source, &layer, connectivity.as_deref()) {
                 Ok(true) => return,
                 Err(error) => {
                     self.message = Some(error);
@@ -1628,6 +1670,7 @@ impl PcbApp {
                         owner_enabled,
                         navigation_enabled,
                         navigation,
+                        self.preferences.routing,
                         self.preferences.grid_opacity(true),
                         self.preferences.board_grid_style,
                         &label,
@@ -1657,6 +1700,19 @@ impl PcbApp {
         let pair = &mut view.board.tracks.pair;
         if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
             self.message = None;
+        }
+        if pick.toggle_auto_remove_loops && owner_enabled {
+            self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
+            self.loop_notice = Some(if self.preferences.routing.auto_remove_loops {
+                "Automatic loop removal enabled.".to_owned()
+            } else {
+                "Automatic loop removal disabled.".to_owned()
+            });
+            self.repaint_editors(ui.ctx());
+        }
+        if pick.toggle_remove_loops_with_vias && owner_enabled {
+            self.preferences.routing.remove_loops_with_vias = !self.preferences.routing.remove_loops_with_vias;
+            self.repaint_editors(ui.ctx());
         }
         if let Some(net) = pick.net_probe
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))

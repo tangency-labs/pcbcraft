@@ -197,6 +197,7 @@ fn a_picture_paints_what_the_editor_paints() {
                 enabled,
                 enabled,
                 Default::default(),
+                Default::default(),
                 0,
                 Default::default(),
                 "PCB layout",
