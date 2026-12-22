@@ -43,6 +43,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
+            | crate::STITCH_ZONES
             | fanout::FANOUT_PADS
             | ESCAPE_PADS
     )
@@ -306,6 +307,8 @@ pub struct CopperEditJob {
     relation_pad_contacts: bool,
     relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
+    stitch: Option<crate::board::stitch::region::Planner>,
+    browser_fill: bool,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
     /// The zone fills a straightening asks the browser for while it is planned.
@@ -523,6 +526,8 @@ impl Session {
             relation_pad_contacts: false,
             relation_groups: None,
             unroute: None,
+            stitch: None,
+            browser_fill: cfg!(all(target_arch = "wasm32", target_os = "unknown")),
             merge: None,
             fanout: None,
             host_fill: Default::default(),
@@ -647,7 +652,7 @@ impl Session {
     }
 }
 impl CopperEditJob {
-    /// Whether this routing job is a dry run whose validated candidate is dropped
+    /// Whether this copper edit is a dry run whose candidate (if any) is dropped
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
         matches!(
@@ -659,6 +664,7 @@ impl CopperEditJob {
                 | super::bundle_route::ROUTE_BUNDLE
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
+                | crate::STITCH_ZONES
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 
@@ -861,6 +867,9 @@ impl CopperEditJob {
     /// several times. A board that can't be encoded for the worker, or is too large for it, is
     /// filled in a later step.
     pub fn next_browser_fill_request(&mut self) -> Option<String> {
+        if self.command == crate::STITCH_ZONES {
+            return self.stitch.as_mut().and_then(crate::board::stitch::region::Planner::next_browser_fill_request);
+        }
         let mut snapshot = self.host_fill.take_wanted()?;
         // The planned board still lists the tracks it removes in these records, which publication
         // cleans up or refuses. The worker would not open such a board, and a fill needs no relations.
@@ -890,6 +899,9 @@ impl CopperEditJob {
     /// # Errors
     /// A malformed, foreign or obsolete response, or no request.
     pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
+        if self.command == crate::STITCH_ZONES {
+            return self.stitch.as_mut().ok_or_else(|| "No isolated copper edit fill work was requested.".to_owned())?.accept_browser_fill(response);
+        }
         let mut job = self.fill_worker.take().ok_or("No isolated zone fill was requested.")?;
         let fill = job.accept_worker_fill(response)?;
         if self.command == super::straighten::STRAIGHTEN_TRACKS {
@@ -904,6 +916,16 @@ impl CopperEditJob {
     pub fn source(&self) -> &Source {
         &self.context.source
     }
+    /// Select the fill driver before the first step. Synchronous dispatch has no worker host.
+    pub(crate) fn with_browser_fill(mut self, enabled: bool) -> Self {
+        debug_assert!(self.stitch.is_none());
+        self.browser_fill = enabled;
+        self
+    }
+    /// Whether this copper edit uses isolated browser fill workers before completing.
+    pub fn uses_browser_fill(&self) -> bool {
+        self.browser_fill && self.command == crate::STITCH_ZONES
+    }
     /// Report work progress without treating partial validation as a valid candidate.
     pub fn progress(&self) -> Progress {
         if self.escape_documents.is_some() {
@@ -914,6 +936,14 @@ impl CopperEditJob {
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == crate::STITCH_ZONES && (self.phase == 0 || self.phase == PHASE_DONE) {
+            let done = self.phase == PHASE_DONE;
+            return Progress {
+                stage: if done { "Prepared" } else { "Planning zone stitching" },
+                completed: self.work,
+                total: self.work.saturating_add(usize::from(!done)),
+            };
         }
         if self.phase == PHASE_LOOP_REMOVAL {
             return Progress { stage: "Removing redundant loops", completed: self.work, total: self.work.saturating_add(1) };
@@ -987,6 +1017,9 @@ impl CopperEditJob {
     /// Finish a cancelled job: drop pending work and any result, so `take_result` returns
     /// `Ok(None)` like other cancelled snapshot jobs.
     fn finish_canceled(&mut self) -> bool {
+        self.stitch = None;
+        self.unroute = None;
+        self.merge = None;
         self.fanout = None;
         self.fill_worker = None;
         self.worker_fill = None;
@@ -1010,11 +1043,11 @@ impl CopperEditJob {
         if self.phase == PHASE_DONE && self.escape_documents.is_none() {
             return true;
         }
-        if budget == 0 {
-            return false;
-        }
         if self.canceled.load(Ordering::Acquire) {
             return self.finish_canceled();
+        }
+        if budget == 0 {
+            return false;
         }
         if let Some(search) = self.stop.take() {
             return search.step(self, budget);
@@ -1032,6 +1065,7 @@ impl CopperEditJob {
         let done = match advanced {
             Ok(done) => done,
             Err(error) => {
+                self.stitch = None;
                 self.regeneration = None;
                 self.finalize = None;
                 self.loop_planner = None;
@@ -1392,6 +1426,7 @@ impl CopperEditJob {
                 | ALIGN_FOOTPRINTS
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
+                | crate::STITCH_ZONES
         ) {
             return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
         }
@@ -1442,6 +1477,14 @@ impl CopperEditJob {
                 }
                 Err(error) => view.inspect_routed_with_contacts(Err(&error)),
             });
+        }
+        if self.relation_only_contacts {
+            let needs_relations = self.needs_relation_islands(&candidate);
+            self.lands = needs_relations.then(|| Arc::new(lands));
+            self.relation_groups = needs_relations.then_some(merged);
+            self.relation_only_contacts = false;
+            self.finish_prepared()?;
+            return Ok(true);
         }
         let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         if !self.allows_copper_collisions()
@@ -1540,6 +1583,31 @@ impl CopperEditJob {
     /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
     /// through the synchronous command's `move_candidate`, then needs only relation contacts.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if self.command == crate::STITCH_ZONES && self.phase == 0 {
+            let source = &self.context.source;
+            let canceled = self.canceled.clone();
+            let planner = self.stitch.get_or_insert_with(|| {
+                crate::board::stitch::region::Planner::with_browser_isolation(
+                    source.snapshot.clone(),
+                    source.target(),
+                    self.params.clone(),
+                    canceled,
+                    self.browser_fill,
+                )
+            });
+            let result = planner.step(budget);
+            self.work = planner.completed();
+            let Some(result) = result else { return Ok(false) };
+            let (candidate, report) = result?;
+            self.stitch = None;
+            self.candidate = candidate.map(Arc::new);
+            self.report = Some(report);
+            if self.enter_post_edit_contacts()? {
+                return Ok(false);
+            }
+            self.finish_prepared()?;
+            return Ok(true);
+        }
         // Radius authoring reuses the source query across superseded pointer requests.
         if self.phase == 0
             && let Some(operation) = through_vias_only(self.command)

@@ -85,6 +85,51 @@ fn check_request_size(request: &str) -> Result<(), String> {
     if request.len() > limit { Err("Fill worker request exceeds its bound.".into()) } else { Ok(()) }
 }
 
+/// Encode a one-shot worker request for an immutable snapshot without touching any live slot.
+/// Returns `(source_hash, json_payload)` so callers validate the matching response.
+pub(in crate::board) fn encode_snapshot_request(
+    snapshot: &Arc<crate::Project>,
+    target: BoardTarget,
+    diagnostics: Option<super::super::rules::Values>,
+) -> Result<(String, String), String> {
+    let documents = encode_documents(snapshot.clone())?
+        .into_iter()
+        .map(|(path, bytes)| String::from_utf8(bytes).map(|text| (path, text)).map_err(|e| e.to_string()))
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let source = digest(target, &documents, diagnostics)?;
+    let payload =
+        serde_json::to_string(&Request { version: 1, target, documents, source: source.clone(), diagnostics }).map_err(|e| e.to_string())?;
+    check_request_size(&payload)?;
+    Ok((source, payload))
+}
+
+/// Validate and decode a one-shot worker response against its snapshot and source digest.
+pub(in crate::board) fn decode_snapshot_response(
+    snapshot: &crate::Project,
+    target: BoardTarget,
+    expected_source: &str,
+    response: &str,
+    canceled: Option<&AtomicBool>,
+) -> Result<(Option<Arc<Fill>>, Vec<Problem>), String> {
+    if response.len() > 128 * 1024 * 1024 {
+        return Err("Fill worker response exceeds its bound.".into());
+    }
+    super::check_cancel(canceled)?;
+    let response: Response = serde_json::from_str(response).map_err(|e| e.to_string())?;
+    if response.version != 1 || response.source != expected_source {
+        return Err("Obsolete or foreign fill worker response.".into());
+    }
+    let view = snapshot.board_view(target).ok_or("Missing fill source board.")?;
+    match response.result {
+        Ok(wire) => {
+            let diagnostics = response.diagnostics.ok_or("Fill worker omitted checker diagnostics.")?;
+            let fill = Arc::new(decode_fill(wire, view)?);
+            Ok((Some(fill), diagnostics))
+        }
+        Err(message) => Ok((None, super::unavailable(view, message))),
+    }
+}
+
 impl FillJob {
     /// Capture one source bundle for an isolated browser worker. This occurs once per started
     /// committed-source job, never once per pointer sample or queued/coalesced replacement.

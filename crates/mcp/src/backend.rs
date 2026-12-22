@@ -1078,6 +1078,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::UNROUTE_CONNECTION
                 | pcbcraft_engine::ESCAPE_PADS
                 | pcbcraft_engine::FANOUT_PADS
+                | pcbcraft_engine::STITCH_ZONES
                 | pcbcraft_engine::net_classes::INSPECT
                 | pcbcraft_engine::net_classes::RESOLVE
                 | pcbcraft_engine::part_groups::INSPECT

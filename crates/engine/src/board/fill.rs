@@ -420,15 +420,51 @@ fn layer_message(view: BoardView<'_>, zone: &Zone, layer: Uuid, message: String)
     format!("{name}: {message}")
 }
 
+type ZoneRules = BTreeMap<Uuid, (i64, Vec<Uuid>)>;
+
+/// Resolve each active zone net's clearance rules once, skipping duplicate or inactive nets.
+fn pour_rules(view: BoardView<'_>) -> Result<ZoneRules, String> {
+    // Zones address persistent nets directly, even when no pad or via projects that net.
+    let project = view.project();
+    let mut zone_rules = BTreeMap::new();
+    for zone in view.zones() {
+        if zone_rules.contains_key(&zone.net) || project.zone_net_state(zone.net) != "active" {
+            continue;
+        }
+        let rules = super::class_rules::zone_clearance_rules(view, zone.net).map_err(|error| error.to_string())?;
+        zone_rules.insert(zone.net, rules);
+    }
+    Ok(zone_rules)
+}
+
+/// Collect placed footprint pour keepouts with the persistent nets each area allows through;
+/// skips persistent-net lookup when no area carries exceptions, and omits unmapped or ambiguous nets.
+fn pour_keepouts(view: BoardView<'_>) -> Result<Vec<(PourKeepout, BTreeSet<Uuid>)>, String> {
+    use super::footprint_rule_area::Restriction;
+    let areas = super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?;
+    // Zones carry persistent nets, so an area's pad nets are matched in that form. A pad whose
+    // persistent net is missing or ambiguous lets no zone through.
+    let persistent = if areas.iter().any(|placed| !placed.exception.nets().is_empty()) { persistent_memberships(view)? } else { BTreeMap::new() };
+    let footprint_keepouts: Vec<_> = areas
+        .into_iter()
+        .map(|placed| {
+            let allowed: BTreeSet<_> = placed.exception.nets().iter().filter_map(|net| persistent.get(net).copied().flatten()).collect();
+            (placed.area, allowed)
+        })
+        .collect();
+    Ok(footprint_keepouts)
+}
+
 /// The outlines of hatched fills before their openings were cut, by zone and layer.
 type Solids = BTreeMap<(Uuid, Uuid), Vec<Regions>>;
 
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
     pairs: &'a super::class_rules::PairRules,
-    zone_rules: &'a BTreeMap<Uuid, (i64, Vec<Uuid>)>,
+    zone_rules: &'a ZoneRules,
     /// Pour exclusions on placed footprints, each with the nets it lets through.
     footprint_keepouts: &'a [(PourKeepout, BTreeSet<Uuid>)],
+    build_mesh: bool,
     /// Other zones keep clear of a hatched zone as a whole and never pour into its openings.
     solids: &'a Solids,
 }
@@ -451,7 +487,7 @@ fn zone_fill(
     canceled: Option<&AtomicBool>,
 ) -> Result<(ZoneFill, Vec<Problem>, Vec<Regions>), String> {
     let mut problems = Vec::new();
-    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules, solids } = *sources;
+    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules, solids, build_mesh } = *sources;
     let rules = view.effective_rules().values;
     let (minimum, classes) = &zone_rules[&zone.net];
     let clearance = zone.options.clearance_nm.unwrap_or_default().max(*minimum) + CLEARANCE_RESERVE_NM;
@@ -639,7 +675,7 @@ fn zone_fill(
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::Unconnected, area_nm2, bounds_nm: bounds });
         } else {
-            let mesh = island.display_mesh(5_000).map_err(|e| e.to_string())?;
+            let mesh = if build_mesh { island.display_mesh(5_000).map_err(|e| e.to_string())? } else { DisplayMesh::default() };
             result.islands.push(Island { region: island, mesh, contacts });
             solid.extend(uncut);
         }
@@ -883,29 +919,9 @@ pub(in crate::board) fn compute_cancellable(
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
     }
-    use super::footprint_rule_area::Restriction;
-    let areas = super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?;
-    // Zones carry persistent nets, so an area's pad nets are matched in that form. A pad whose
-    // persistent net is missing or ambiguous lets no zone through.
-    let persistent = if areas.iter().any(|placed| !placed.exception.nets().is_empty()) { persistent_memberships(view)? } else { BTreeMap::new() };
-    let footprint_keepouts: Vec<_> = areas
-        .into_iter()
-        .map(|placed| {
-            let allowed: BTreeSet<_> = placed.exception.nets().iter().filter_map(|net| persistent.get(net).copied().flatten()).collect();
-            (placed.area, allowed)
-        })
-        .collect();
-    // Zones address persistent nets directly, even when no pad or via projects that net.
-    let project = view.project();
-    let pairs = super::class_rules::PairRules::new(project);
-    let mut zone_rules = BTreeMap::new();
-    for zone in view.zones() {
-        if zone_rules.contains_key(&zone.net) || project.zone_net_state(zone.net) != "active" {
-            continue;
-        }
-        let rules = super::class_rules::zone_clearance_rules(view, zone.net).map_err(|error| error.to_string())?;
-        zone_rules.insert(zone.net, rules);
-    }
+    let footprint_keepouts = pour_keepouts(view)?;
+    let zone_rules = pour_rules(view)?;
+    let pairs = super::class_rules::PairRules::new(view.project());
     let mut solids = Solids::new();
     let outline = view.outline_edges();
     let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
@@ -923,8 +939,14 @@ pub(in crate::board) fn compute_cancellable(
     for priority in zones.chunk_by(|a, b| a.options.priority == b.options.priority) {
         for group in batch::zone_groups(priority) {
             // A group sees the hatched outlines of the groups before it, like their fills.
-            let sources =
-                ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, pairs: &pairs, zone_rules: &zone_rules, solids: &solids };
+            let sources = ZoneSources {
+                objects: &objects,
+                footprint_keepouts: &footprint_keepouts,
+                pairs: &pairs,
+                zone_rules: &zone_rules,
+                solids: &solids,
+                build_mesh: true,
+            };
             let results = batch::ordered(group, |&zone| {
                 check_cancel(canceled)?;
                 if view.project().zone_net_state(zone.net) != "active" {
@@ -1002,6 +1024,266 @@ pub(in crate::board) fn compute_cancellable(
     }
     join_contacts(&geometry.members, root, &mut fill, canceled)?;
     Ok(Arc::new(fill))
+}
+
+/// Incremental, cancellable fill for resumable board planners. Yields before preparation,
+/// before each zone and before each island-pair intersection, sampling `canceled` throughout.
+pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled: &AtomicBool, build_mesh: bool) -> Result<Arc<Fill>, String> {
+    super::work::yield_unit().await;
+    check_cancel(Some(canceled))?;
+    view.require_pad_group_drc_support()?;
+    view.require_no_teardrops()?;
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let root = |node: usize| geometry.items[node].island;
+    let objects = obstacles(view, &geometry)?;
+    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    if view.zones().is_empty() {
+        join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
+        return Ok(Arc::new(fill));
+    }
+    let footprint_keepouts = pour_keepouts(view)?;
+    let zone_rules = pour_rules(view)?;
+    let pairs = super::class_rules::PairRules::new(view.project());
+    let mut solids = Solids::new();
+    let outline = view.outline_edges();
+    let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
+    let (board, chord_error_nm) = board_from_outline(&outline, edge_clearance_nm)?;
+    let has_open_edges = outline.has_open_edges();
+    let inset = std::cell::OnceCell::new();
+    let memo = view.project().zone_geometry_memo();
+    let mut zones: Vec<_> = view.zones().iter().collect();
+    zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
+    let names = crate::nets::NetNames::new(view.project());
+    for zone in zones {
+        super::work::yield_unit().await;
+        check_cancel(Some(canceled))?;
+        if view.project().zone_net_state(zone.net) != "active" {
+            fill.problems.push(Problem {
+                kind: ProblemKind::NetUnavailable,
+                zone: zone.id,
+                message: format!("Zone net is {}.", names.inactive_detail(zone.net)),
+                at: zone.points[0],
+                items: Vec::new(),
+                measure: None,
+            });
+        } else {
+            let inset = inset
+                .get_or_init(|| {
+                    // Flattened curved edges can lie up to the chord error outside the true
+                    // curve, so keep that much farther away to hold the clearance from it.
+                    let edge = edge_clearance_nm + CLEARANCE_RESERVE_NM + chord_error_nm;
+                    let inset = keep_away(&board, -edge)?;
+                    match outline.open_edge_exclusions(edge_clearance_nm + CLEARANCE_RESERVE_NM)? {
+                        Some(open) => clip(&inset, &open, Operation::Difference),
+                        None => Ok(inset),
+                    }
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
+            for &layer in &zone.layers {
+                super::work::yield_unit().await;
+                check_cancel(Some(canceled))?;
+                let sources = ZoneSources {
+                    objects: &objects,
+                    footprint_keepouts: &footprint_keepouts,
+                    pairs: &pairs,
+                    zone_rules: &zone_rules,
+                    solids: &solids,
+                    build_mesh,
+                };
+                let (result, problems, solid) =
+                    zone_fill(view, (zone, layer), inset, &sources, &fill.zones, &memo, Some(canceled)).map_err(|err| {
+                        if zone.layers.len() > 1 { format!("Zone {} on layer {layer}: {err}", zone.id) } else { format!("Zone {}: {err}", zone.id) }
+                    })?;
+                if chord_error_nm != 0 || has_open_edges {
+                    for island in &result.islands {
+                        check_cancel(Some(canceled))?;
+                        // At zero rule retain 1 nm of the numerical reserve, so rounding
+                        // the containment witness cannot move it across the boundary.
+                        let required = edge_clearance_nm.max(1);
+                        let clear = if chord_error_nm != 0 {
+                            outline.clears_copper(&island.region, required)?
+                        } else {
+                            outline.clears_open_edges(&island.region, required)?
+                        };
+                        if !clear {
+                            let target = if chord_error_nm != 0 { "original curved Board Outline" } else { "open Board Outline path" };
+                            return Err(format!("Zone {} cannot keep its clearance from the {target}.", zone.id));
+                        }
+                    }
+                }
+                if !solid.is_empty() {
+                    solids.insert((zone.id, layer), solid);
+                }
+                fill.zones.push(result);
+                fill.problems.extend(problems);
+            }
+        }
+    }
+    join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
+    Ok(Arc::new(fill))
+}
+
+/// Incremental, cancellable island-contact merge matching [`join_contacts`].
+async fn join_contacts_incremental(
+    members: &[Vec<usize>],
+    island_of: impl Fn(usize) -> usize,
+    fill: &mut Fill,
+    canceled: &AtomicBool,
+) -> Result<(), String> {
+    let islands: Vec<_> = fill.zones.iter().flat_map(|z| z.islands.iter().map(move |i| (z, i))).collect();
+    let base = fill.members.len();
+    let mut parent: Vec<_> = (0..base + islands.len()).collect();
+    /// Find the disjoint-set root of `i`, compressing visited links in `parent` to the root.
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        if parent[i] != i {
+            parent[i] = find(parent, parent[i]);
+        }
+        parent[i]
+    }
+    fn join(parent: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (find(parent, a), find(parent, b));
+        parent[b] = a;
+    }
+    for nodes in members {
+        if let Some(first) = nodes.first() {
+            for other in &nodes[1..] {
+                join(&mut parent, island_of(*first), island_of(*other));
+            }
+        }
+    }
+    for (index, (_, island)) in islands.iter().enumerate() {
+        for object in &island.contacts {
+            let root = island_of(*object);
+            if root >= base {
+                return Err("zone island contact has no physical copper root".into());
+            }
+            join(&mut parent, base + index, root);
+        }
+    }
+    for i in 0..islands.len() {
+        for j in i + 1..islands.len() {
+            super::work::yield_unit().await;
+            check_cancel(Some(canceled))?;
+            if islands[i].0.layer == islands[j].0.layer
+                && !clip(&islands[i].1.region, &islands[j].1.region, Operation::Intersection)
+                    .map_err(|err| format!("Join zones {} and {}: {err}", islands[i].0.id, islands[j].0.id))?
+                    .is_empty()
+            {
+                join(&mut parent, base + i, base + j);
+            }
+        }
+    }
+    let roots: Vec<_> = (0..base).map(|i| find(&mut parent, i)).collect();
+    let mut canonical = BTreeMap::new();
+    for root in &roots {
+        let next = canonical.len();
+        canonical.entry(*root).or_insert(next);
+    }
+    let mut floating = BTreeMap::new();
+    let mut next_island = base;
+    fill.island_components = fill
+        .zones
+        .iter()
+        .map(|zone| {
+            zone.islands
+                .iter()
+                .map(|_| {
+                    let root = find(&mut parent, next_island);
+                    next_island += 1;
+                    if let Some(&id) = canonical.get(&root) {
+                        IslandComponent::Copper(id)
+                    } else {
+                        let next = floating.len();
+                        IslandComponent::Floating(*floating.entry(root).or_insert(next))
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    for value in
+        fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()).chain(fill.copper.arcs.values_mut())
+    {
+        *value = canonical[&roots[*value]];
+    }
+    let mut merged = vec![Vec::new(); canonical.len()];
+    for (index, nodes) in std::mem::take(&mut fill.members).into_iter().enumerate() {
+        merged[canonical[&roots[index]]].extend(nodes);
+    }
+    for nodes in &mut merged {
+        nodes.sort_unstable();
+    }
+    fill.members = merged;
+    Ok(())
+}
+
+/// Incremental, cancellable zone diagnostics for a fill computed under the board's own
+/// effective rules (yields once per retained island without repeating kernel cuts).
+pub(in crate::board) async fn diagnostics_for_fill_incremental(
+    view: BoardView<'_>,
+    fill: &Fill,
+    canceled: &AtomicBool,
+) -> Result<Vec<Problem>, String> {
+    let mut problems = fill.problems.clone();
+    let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
+    let needs_outline = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| !d.arcs.is_empty() || !d.closed);
+    let outline = needs_outline.then(|| view.outline_edges());
+    let curved = outline.as_ref().is_some_and(super::drc::Outline::has_curved_contours);
+    let has_open = outline.as_ref().is_some_and(super::drc::Outline::has_open_edges);
+    let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
+    for zone in &fill.zones {
+        let Some(authored) = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)) else {
+            return Ok(unavailable(view, "Missing authored fill zone".into()));
+        };
+        for island in &zone.islands {
+            super::work::yield_unit().await;
+            check_cancel(Some(canceled))?;
+            let violates_edge = if let Some(outline) = outline.as_ref().filter(|_| curved) {
+                match outline.clears_copper(&island.region, edge_clearance_nm) {
+                    Ok(clear) => !clear,
+                    Err(message) => return Ok(unavailable(view, message)),
+                }
+            } else if let Some(outline) = outline.as_ref().filter(|_| has_open) {
+                match outline.clears_open_edges(&island.region, edge_clearance_nm) {
+                    Ok(clear) => !clear,
+                    Err(message) => return Ok(unavailable(view, message)),
+                }
+            } else {
+                false
+            };
+            if violates_edge {
+                problems.push(Problem {
+                    kind: ProblemKind::BoardEdge,
+                    zone: zone.id,
+                    message: layer_message(view, authored, zone.layer, "Filled copper violates the board-edge clearance.".into()),
+                    at: authored.points[0],
+                    items: Vec::new(),
+                    measure: None,
+                });
+            }
+            if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
+                problems.push(Problem {
+                    kind: ProblemKind::Fabrication,
+                    zone: zone.id,
+                    message: layer_message(
+                        view,
+                        authored,
+                        zone.layer,
+                        format!(
+                            "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the fill here changes.{}",
+                            refusal.location(),
+                            refusal.reason,
+                            super::fabrication::min_width_advice(authored.options.min_width_nm)
+                        ),
+                    ),
+                    at: refusal.at,
+                    items: Vec::new(),
+                    measure: None,
+                });
+            }
+        }
+    }
+    Ok(problems)
 }
 
 /// Reuse the displayed pour during a drag. Object indices and roots refer to the new pose,

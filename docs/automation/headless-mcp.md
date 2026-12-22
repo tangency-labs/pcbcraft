@@ -335,6 +335,32 @@ which holds about 1,600 via UUIDs; a longer `vias` list fails with
 larger selection in one undo step, use headless MCP on the saved project;
 splitting the list into several live requests makes each one its own undo step.
 
+`pcb.stitch_zones` takes `board`, `expected_revision`, `zones` (two or more zone
+UUIDs of one active net on at least two copper layers), `pitch_nm` (larger than the
+via diameter) and `group`, plus optional `via_diameter_nm` and `via_drill_nm`
+(default: the board's preferred via) and `dry_run`. It scans a grid at that pitch over
+the zones' common retained filled copper and keeps the sites whose whole via disk lies
+inside every zone's filled copper. Each via is assigned the zones' net and the group.
+Same-net stitched vias do not require copper clearance between each other; only
+`pitch_nm > via_diameter_nm` is required so their disks stay apart. The board's design
+check is run incrementally against both the baseline board and each surviving batch:
+any via named in a finding is dropped and reported in `skipped`, and any new
+board-level regression (such as disconnecting a zone or breaking a connection) is
+isolated so placed vias never add a design-check finding. The result's `stitching`
+object reports `sites`, `placed`, `occupied` (sites that already hold a via), the
+placed `vias` (`at` in preview, `at` and `id` on apply) and `skipped` (`at`, `rule`).
+Applying the preview at the same revision uses the same coordinates. One undo step; a request that
+places nothing does not change the revision. Reusing a `group` UUID already present on the board
+appends the new vias to that group while reporting only the newly placed vias, so a later
+`pcb.remove_stitch_group` deletes earlier vias carrying that UUID as well; pass a fresh group UUID
+for isolated group removal, or use Undo to revert only that placement step. When the board already has more design
+findings than the check lists, or when any design check is incomplete (such as
+unavailable zone fill, missing outline, unsupported geometry, unrouted connections,
+silkscreen clearance, solder-mask slivers, parallel-run limits, decoupling ties, or
+net-class conflicts or unsupported net classes), the request is refused as
+`unavailable` and nothing changes. When copper pours are removed, stitching returns `unavailable` until pours
+are refilled.
+
 `pcb.add_tracks` also accepts optional `remove_loops`, `remove_vias` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
 copper on the same island removes the redundant old span (and redundant

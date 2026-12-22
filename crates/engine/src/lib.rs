@@ -88,7 +88,7 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::{CHECK_OUTPUT_ORIGINS, SET_PLACEMENT_ORIGIN};
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
-pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
+pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
 pub use board::test_point_report::EXPORT_TEST_POINTS;
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
@@ -727,6 +727,9 @@ enum ParamKind {
     Locked,
     /// A non-nil stitch group UUID.
     StitchGroupId,
+    /// A stitching grid pitch in nanometers.
+    StitchPitch,
+    StitchZones,
     BoardId,
     SheetId,
     CopperLayers,
@@ -1202,6 +1205,10 @@ impl ParamKind {
             Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
+            Self::StitchZones => {
+                json!({"type":"array","minItems":2,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
+            Self::StitchPitch => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_STITCH_PITCH_NM}),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
@@ -1784,6 +1791,21 @@ impl ParamKind {
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::StitchGroupId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
             Self::StitchGroupId => Err("must be a non-nil UUID"),
+            Self::StitchPitch if value.as_i64().is_some_and(|n| (1..=board::stitch::MAX_STITCH_PITCH_NM).contains(&n)) => Ok(()),
+            Self::StitchPitch => Err("must be a pitch from 1 to 100000000 nanometers"),
+            Self::StitchZones => {
+                let valid = value.as_array().is_some_and(|ids| {
+                    (2..=board::zones::MAX_ZONES).contains(&ids.len())
+                        && ids
+                            .iter()
+                            .filter_map(|v| uuid::Uuid::parse_str(v.as_str()?).ok())
+                            .filter(|id| !id.is_nil())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            == ids.len()
+                });
+                valid.then_some(()).ok_or("must contain at least two distinct zones, up to 256 non-nil UUIDs")
+            }
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -8063,6 +8085,41 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: STITCH_ZONES,
+        title: "Stitch Zone Overlap",
+        summary: "Place stitching vias where same-net zones overlap. Places a grid of vias on the zones' net in one stitch group and one undo step. Sites whose via would add a design-check finding are skipped and reported with the rule; the placed count is returned. dry_run reports without editing.",
+        params: &[
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "zones",
+                required: true,
+                summary: "Two or more zone UUIDs of one net on at least two copper layers",
+                kind: ParamKind::StitchZones,
+            },
+            Param { name: "pitch_nm", required: true, summary: "Grid pitch, larger than the via diameter", kind: ParamKind::StitchPitch },
+            Param {
+                name: "group",
+                required: true,
+                summary: "Stitch group UUID chosen by the caller; use a fresh UUID for isolated removal with pcb.remove_stitch_group",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via diameter; defaults to the board's preferred via diameter",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill; defaults to the board's preferred via drill",
+                kind: ParamKind::ViaDrill,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the sites without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: DELETE_TRACKS,
         title: "Delete Tracks",
         summary: "Remove addressed track segments and vias, leaving footprints and other copper unchanged. One undo step.",
@@ -9992,6 +10049,7 @@ impl Session {
             | SET_VIA_STITCH_GROUP
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
+            | STITCH_ZONES
             | board::drc::waivers::WAIVE_FINDING
             | board::drc::waivers::REMOVE_WAIVER
             | DRAW_WIRE
@@ -10826,6 +10884,9 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        if id == STITCH_ZONES {
+            return self.stitch_zones(params);
+        }
         if matches!(id, ESCAPE_PADS | FANOUT_PADS) {
             return self.plan_pads(id, params);
         }
@@ -11487,7 +11548,7 @@ impl Session {
         }
         if check_copper_geometry
             && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
-            // Unroute cannot regenerate teardrops, and merge and straighten can absorb a track
+            // Unroute and zone stitching cannot regenerate teardrops, and merge and straighten can absorb a track
             // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
@@ -11499,7 +11560,7 @@ impl Session {
                     | board::statistics::STATISTICS
                     | board::mass::BOARD_MASS
             )
-            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
+            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -11626,6 +11687,7 @@ impl Session {
                 | SET_VIA_STITCH_GROUP
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
+                | STITCH_ZONES
                 | board::drc::waivers::WAIVE_FINDING
                 | board::drc::waivers::REMOVE_WAIVER
         ) {
@@ -12365,6 +12427,9 @@ impl Session {
             }
             SET_VIA_STITCH_GROUP => self.set_via_stitch_group(params)?,
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
+            STITCH_ZONES => {
+                self.stitch_zones(params)?;
+            }
             REPLACE_TRACK_PATH => {
                 self.replace_track_path(params)?;
             }

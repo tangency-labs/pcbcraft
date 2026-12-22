@@ -1429,6 +1429,125 @@ fn arc_cases(coverage: &mut Coverage) {
     assert!(coverage.0.insert("pcb.transform_arc_tracks"));
 }
 
+/// Compare zone stitching dry-run and applied edits across both dispatchers,
+/// canonicalizing only the freshly allocated via UUIDs.
+fn stitch_zones_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let board = state["project"]["boards"][0]["id"].clone();
+    let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
+    let outline = layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"].clone();
+    let copper: Vec<_> = layers.iter().filter(|l| l["purpose"] == "copper").map(|l| l["id"].clone()).collect();
+    let a = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}))["project"]["schematic"]["symbols"][0]["id"].clone();
+    let b = seed(&mut s, "schematic.place_resistor", json!({"x_nm":10_000_000,"y_nm":0}))["project"]["schematic"]["symbols"][1]["id"].clone();
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":a,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":2_000_000,"y_nm":2_000_000}),
+    );
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":b,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":12_000_000,"y_nm":2_000_000}),
+    );
+    seed(&mut s, "schematic.connect_pins", json!({"from":{"symbol":a,"terminal":"1"},"to":{"symbol":b,"terminal":"1"}}));
+    seed(&mut s, "pcb.initialize_update_baseline", json!({}));
+    let mm = |x: i64, y: i64| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000});
+    let rect = |x0: i64, y0: i64, x1: i64, y1: i64| json!([mm(x0, y0), mm(x1, y0), mm(x1, y1), mm(x0, y1)]);
+    seed(&mut s, "pcb.add_drawing", json!({"layer":outline,"points":rect(0, 0, 20, 20),"closed":true}));
+    let target = {
+        let project = s.project().unwrap();
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let fp = view.footprints().next().unwrap().id.clone();
+        view.net_class_target_for_copper(&format!("{fp}:1")).unwrap().unwrap()
+    };
+    seed(&mut s, "pcb.add_zone", json!({"layer":copper[0],"target":target,"points":rect(1, 1, 14, 14)}));
+    seed(&mut s, "pcb.add_zone", json!({"layer":copper[1],"target":target,"points":rect(8, 1, 19, 14)}));
+    let zones: Vec<_> = s.project().unwrap().boards().next().unwrap().zones().iter().map(|z| z.id).collect();
+    assert_eq!(zones.len(), 2);
+
+    let group = "22222222-2222-4222-8222-222222222222";
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let before_text = before.to_string();
+    let revision = before["revision"].as_u64().unwrap();
+
+    let normalize = |mut reply: Value, mut state: Value| {
+        let mut map = BTreeMap::new();
+        for (index, via) in reply["stitching"]["vias"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let id = via["id"].as_str().expect("stitched via UUID").to_owned();
+            assert_uuid(&id, "stitching.vias[].id");
+            assert!(!before_text.contains(&id), "reused existing UUID {id}");
+            assert!(map.insert(id, format!("<stitched-via-{index}>")).is_none(), "duplicate stitched via UUID");
+            via["id"] = json!(format!("<stitched-via-{index}>"));
+        }
+        for ptr in ["/project/boards/0/vias", "/project/board/vias"] {
+            if let Some(vias) = state.pointer_mut(ptr).and_then(Value::as_array_mut) {
+                for via in vias.iter_mut() {
+                    if let Some(id) = via["id"].as_str().and_then(|id| map.get(id)) {
+                        via["id"] = json!(id);
+                    }
+                }
+                vias.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+            }
+        }
+        (reply, state)
+    };
+
+    let dry_req = json!({
+        "command": "pcb.stitch_zones",
+        "inspect": false,
+        "params": {
+            "board": board,
+            "expected_revision": revision,
+            "zones": zones,
+            "pitch_nm": 2_000_000,
+            "group": group,
+            "dry_run": true
+        }
+    });
+    let (h_dry, l_dry) = pair.replies("engine.execute", &dry_req);
+    assert!(h_dry["stitching"]["placed"].as_u64().unwrap() > 0);
+    assert_eq!(h_dry["revision"], revision);
+    assert_eq!(h_dry, l_dry);
+    for via in h_dry["stitching"]["vias"].as_array().unwrap() {
+        assert!(via.get("id").is_none());
+        assert!(via["at"].is_object());
+    }
+    assert_eq!(pair.inspect(), before);
+
+    let apply_req = json!({
+        "command": "pcb.stitch_zones",
+        "inspect": false,
+        "params": {
+            "board": board,
+            "expected_revision": revision,
+            "zones": zones,
+            "pitch_nm": 2_000_000,
+            "group": group,
+            "dry_run": false
+        }
+    });
+    let (h_reply, l_reply) = pair.replies("engine.execute", &apply_req);
+    let (h_after, l_after) = pair.replies("project.inspect", &json!({}));
+    assert_eq!(h_reply["revision"], revision + 1);
+    assert_eq!(h_after["revision"], revision + 1);
+    assert_eq!(h_after["can_undo"], true);
+    let placed = h_reply["stitching"]["placed"].as_u64().unwrap();
+    assert!(placed > 0);
+    assert_eq!(h_after["project"]["boards"][0]["vias"].as_array().unwrap().len() as u64, placed);
+    assert_eq!(normalize(h_reply, h_after), normalize(l_reply, l_after));
+
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone, pair.inspect());
+    assert_eq!(undone["revision"], revision + 2);
+    assert_eq!(undone["project"], before["project"]);
+    assert_eq!(undone["can_undo"], false);
+    assert!(coverage.0.insert("pcb.stitch_zones"));
+}
+
 fn pin_function_case(coverage: &mut Coverage) {
     use pcbcraft_engine::library::{SYMBOL_FORMAT_V5, sources::symbol_digest};
     let mut symbol: Value = serde_json::from_str(include_str!("../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
@@ -1686,6 +1805,7 @@ fn command_parity_catalog_and_successful_cases() {
     pin_function_case(&mut coverage);
     assembly_cases(&mut coverage);
     replication_cases(&mut coverage);
+    stitch_zones_cases(&mut coverage);
     local_footprint_cases(&mut coverage);
     local_symbol_cases(&mut coverage);
     for id in coverage.0 {

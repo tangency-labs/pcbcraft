@@ -70,5 +70,8 @@ impl Session {
     }
 }
 
+pub(crate) mod region;
+pub use region::{MAX_STITCH_PITCH_NM, STITCH_ZONES};
+
 #[cfg(test)]
 mod tests;

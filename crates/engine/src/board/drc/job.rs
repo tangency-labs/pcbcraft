@@ -149,20 +149,87 @@ impl Session {
 }
 
 impl CheckJob {
+    /// Build an incremental DRC job for a private immutable snapshot whose zone fill and
+    /// diagnostics were already computed (never touching a live session or fill cache).
+    pub(in crate::board) fn for_snapshot_with_fill(
+        snapshot: std::sync::Arc<crate::Project>,
+        target: BoardTarget,
+        effective: super::super::rules::Effective,
+        fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+        zone_problems: Vec<super::super::fill::Problem>,
+    ) -> Self {
+        let found = match snapshot.board_view(target) {
+            Some(view) => Findings::with_waivers(Page::default(), view),
+            None => Findings::new(Page::default()),
+        };
+        Self {
+            source: CheckSource {
+                fill_authority: snapshot.fill_authority(),
+                fill_slot_stamp: None,
+                snapshot,
+                session: std::sync::Arc::new(()),
+                opening: 0,
+                revision: 0,
+                target,
+                effective,
+            },
+            phase: 0,
+            lands: Vec::new(),
+            builder: None,
+            arcs: Vec::new(),
+            copper: Copper::default(),
+            members: Vec::new(),
+            geometry: None,
+            outline: None,
+            keepouts: None,
+            class_rules: None,
+            clearance_walk: None,
+            cursor: (0, 1),
+            work: 0,
+            projection: Default::default(),
+            found,
+            courtyards: Vec::new(),
+            silk: None,
+            silk_check: None,
+            mask_openings: None,
+            mask_bridge_check: None,
+            completed_violations: None,
+            holes: Vec::new(),
+            hole_check: None,
+            parallel_check: None,
+            mask_check: None,
+            report: None,
+            zone_worker: None,
+            zone_problems: Some(zone_problems),
+            zone_fill: fill,
+        }
+    }
+
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
     /// phases continue incrementally after this result, without any foreground kernel call.
     pub fn browser_zone_request(&mut self) -> Option<Result<String, String>> {
+        if self.zone_problems.is_some() {
+            return None;
+        }
         self.zone_worker.as_mut().map(|job| job.worker_request_with_diagnostics(Some(self.source.effective.values)))
     }
 
     /// Retain validated same-source material and diagnostics before resuming checking. A
     /// calculation refusal becomes an unavailable-zone finding; malformed or stale input fails.
     pub fn accept_browser_zones(&mut self, response: &str) -> Result<(), String> {
-        let job = self.zone_worker.as_mut().ok_or("No isolated checker zone work was requested.")?;
-        let (fill, problems) = job.accept_worker_diagnostics(response)?;
-        self.zone_fill = fill;
-        self.zone_problems = Some(problems);
-        Ok(())
+        let mut job = self.zone_worker.take().ok_or("No isolated checker zone work was requested.")?;
+        let accepted = job.accept_worker_diagnostics(response);
+        match accepted {
+            Ok((fill, problems)) => {
+                self.zone_fill = fill;
+                self.zone_problems = Some(problems);
+                Ok(())
+            }
+            Err(error) => {
+                self.zone_worker = Some(job);
+                Err(error)
+            }
+        }
     }
 
     /// Captured source authority; a host must additionally validate its view/request generation.

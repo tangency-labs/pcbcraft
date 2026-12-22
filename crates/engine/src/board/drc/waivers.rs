@@ -190,7 +190,7 @@ impl Kind {
     }
 
     /// Whether a finding of this kind says that part of the check could not be done.
-    pub(super) fn is_incomplete(self) -> bool {
+    pub fn is_incomplete(self) -> bool {
         matches!(
             self,
             Self::ZoneFillUnavailable
