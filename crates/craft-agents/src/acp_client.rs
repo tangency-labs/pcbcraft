@@ -2,7 +2,7 @@
 //! the protocol's side of the conversation (initialize, the session, prompts, permission questions,
 //! sign-in). The panel sees only [`Event`]s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -43,6 +43,10 @@ pub struct AcpBackend {
     next_id: u64,
     pending: HashMap<u64, Pending>,
     session: Option<String>,
+    /// Sessions a sign-in demand or a new chat ended: their streamed news is not shown.
+    retired: HashSet<String>,
+    /// The tool calls shown, by session and id: a retired session may still settle these cards.
+    shown_tools: HashSet<(String, String)>,
     agent: String,
     images: bool,
     documents: bool,
@@ -74,6 +78,8 @@ impl AcpBackend {
             next_id: 0,
             pending: HashMap::new(),
             session: None,
+            retired: HashSet::new(),
+            shown_tools: HashSet::new(),
             agent: String::new(),
             images: false,
             documents: false,
@@ -112,7 +118,7 @@ impl AcpBackend {
     /// setting must not ask for sign-in again. A cancellation deadline stays: the demand does not
     /// say the stopped prompt ended, so an agent that ignores Stop is still disconnected.
     fn retire_session(&mut self) {
-        self.session = None;
+        self.retired.extend(self.session.take());
         self.modern_config = false;
         self.config_pending = None;
         self.pending.retain(|_, request| matches!(request, Pending::Initialize | Pending::SessionNew | Pending::Authenticate));
@@ -150,6 +156,7 @@ impl AcpBackend {
                             {
                                 out.push(Event::TurnEnded { reason: "cancelled".into() });
                             }
+                            self.retired.remove(s);
                             self.session = Some(s.to_string());
                             match acp::config_options(&v) {
                                 acp::ConfigParse::Snapshot(options) => {
@@ -233,12 +240,22 @@ impl AcpBackend {
                     }
                 }
             }
-            // Streamed news of a retired session (ended by sign-in or a new chat) is not shown.
-            Incoming::Text { session, thought, text } if self.session.as_deref() == Some(session.as_str()) => out.push(Event::Text { thought, text }),
-            Incoming::Tool { session, id, title, kind, status, input, output } if self.session.as_deref() == Some(session.as_str()) => {
-                out.push(Event::Tool { id, title, kind, status, input, output })
+            // Streamed news of a session that sign-in or a new chat ended is not shown, except news
+            // that settles a tool card it already showed. A session not open yet may stream before
+            // its `session/new` reply.
+            Incoming::Text { session, thought, text } => {
+                if !self.retired.contains(&session) {
+                    out.push(Event::Text { thought, text });
+                }
             }
-            Incoming::Text { .. } | Incoming::Tool { .. } => {}
+            Incoming::Tool { session, id, title, kind, status, input, output } => {
+                let card = (session, id);
+                if !self.retired.contains(&card.0) || self.shown_tools.contains(&card) {
+                    let id = card.1.clone();
+                    self.shown_tools.insert(card);
+                    out.push(Event::Tool { id, title, kind, status, input, output });
+                }
+            }
             Incoming::Plan(p) => out.push(Event::Plan(p)),
             Incoming::Permission { rpc, title, kind, options } => {
                 self.next_key += 1;
@@ -335,7 +352,9 @@ impl ChatBackend for AcpBackend {
         if self.pending.values().any(|p| *p == Pending::Prompt) {
             self.cancel();
         }
-        self.session = None;
+        self.retired.extend(self.session.take());
+        // The chat is cleared: no card of the ended session is left to settle.
+        self.shown_tools.clear();
         self.modern_config = false;
         self.config_pending = None;
         self.pending.retain(|_, request| *request != Pending::SetConfig);
@@ -614,6 +633,67 @@ mod tests {
             backend.handle(acp::parse(&raw).unwrap(), &mut events);
         }
         assert!(matches!(events.as_slice(), [Event::Text { text, .. }, Event::Tool { id, .. }] if text == "late" && id == "t1"), "{events:?}");
+        backend.shutdown(true);
+    }
+
+    /// A retired session still settles the tool cards it already showed, and a new session's
+    /// updates that arrive before its `session/new` reply are shown.
+    #[test]
+    fn a_retired_session_settles_its_shown_tools_and_a_new_session_streams_early() {
+        let tool = |session: &str, status: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session}","update":{{"sessionUpdate":"tool_call_update","toolCallId":"t0","status":"{status}"}}}}}}"#
+            )
+        };
+        let chunk = |session: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"early"}}}}}}}}"#
+            )
+        };
+        let shown = |events: &[Event]| matches!(events, [Event::Tool { id, .. }] if id == "t0");
+        let mut backend = ready_backend().unwrap();
+        backend.prompt(&[PromptPart::Text("old task".into())]);
+        let mut events = Vec::new();
+        backend.handle(acp::parse(&tool("s1", "in_progress")).unwrap(), &mut events);
+        assert!(shown(&events), "{events:?}");
+        backend.set_model("smart");
+        let setting = backend.next_id;
+        backend.handle(Incoming::Reply { id: setting, result: Err((acp::AUTH_REQUIRED, "Authentication required".into())) }, &mut events);
+        events.clear();
+        backend.handle(acp::parse(&tool("s1", "completed")).unwrap(), &mut events);
+        assert!(shown(&events), "the shown card is settled while signing in: {events:?}");
+        events.clear();
+        backend.authenticate("browser");
+        backend.handle(Incoming::Reply { id: backend.next_id, result: Ok(json!({})) }, &mut events);
+        events.clear();
+        backend.handle(acp::parse(&chunk("s2")).unwrap(), &mut events);
+        assert!(matches!(events.as_slice(), [Event::Text { text, .. }] if text == "early"), "an update before the session/new reply: {events:?}");
+        backend.handle(Incoming::Reply { id: backend.next_id, result: Ok(json!({"sessionId":"s2"})) }, &mut events);
+        assert!(matches!(events.last(), Some(Event::Ready { .. })), "{events:?}");
+        events.clear();
+        backend.handle(acp::parse(&tool("s1", "failed")).unwrap(), &mut events);
+        assert!(shown(&events), "the shown card is settled after the new session opened: {events:?}");
+        backend.shutdown(true);
+    }
+
+    /// A new chat clears the transcript, so a late update of a tool card the ended session showed
+    /// is not shown in the fresh chat.
+    #[test]
+    fn a_new_chat_drops_late_updates_of_the_ended_sessions_tools() {
+        let tool = |status: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"t0","status":"{status}"}}}}}}"#
+            )
+        };
+        let mut backend = ready_backend().unwrap();
+        backend.prompt(&[PromptPart::Text("old task".into())]);
+        let mut events = Vec::new();
+        backend.handle(acp::parse(&tool("in_progress")).unwrap(), &mut events);
+        assert!(matches!(events.as_slice(), [Event::Tool { id, .. }] if id == "t0"), "{events:?}");
+        events.clear();
+        ChatBackend::new_session(&mut backend);
+        backend.handle(acp::parse(&tool("completed")).unwrap(), &mut events);
+        assert!(events.is_empty(), "a card of the ended chat came back: {events:?}");
         backend.shutdown(true);
     }
 
