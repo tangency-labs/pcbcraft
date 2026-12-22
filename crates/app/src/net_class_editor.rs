@@ -126,6 +126,8 @@ enum Reference {
 /// Editable requirement text. The magnitude stays exact decimal text for the engine to check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VoltageFields {
+    current: String,
+    rise: String,
     declared: bool,
     value: String,
     peak_ac: bool,
@@ -321,7 +323,7 @@ impl Edit {
             nets.push(NetChoice { label, key, target: ClassTarget::Derived { anchor } });
         }
         for record in registry["records"].as_array().into_iter().flatten() {
-            if record["state"]["kind"] == "active" || record["authored_intent"]["voltage"].is_null() {
+            if record["state"]["kind"] == "active" || record["authored_intent"].is_null() {
                 continue;
             }
             let Some(id) = record["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else { continue };
@@ -412,14 +414,19 @@ impl Edit {
         let owner = self.owners.get(index).ok_or("Net or class no longer available.")?;
         let report = self.project.inspect_electrical_intent(&owner.target).map_err(|error| error.to_string())?;
         let saved = &report["intent"]["working_voltage"];
+        let quantity = |name: &str| report["intent"][name]["value"].as_str().unwrap_or_default().to_owned();
+        let current = quantity("maximum_continuous_current");
+        let rise = quantity("allowed_temperature_rise");
         let fields = if saved.is_null() {
-            VoltageFields { declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
+            VoltageFields { current, rise, declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
         } else {
             let reference = match saved["reference"]["address"]["net"].as_str() {
                 Some(net) => Reference::Net(Uuid::parse_str(net).map_err(|error| error.to_string())?),
                 None => Reference::Earth,
             };
             VoltageFields {
+                current,
+                rise,
                 declared: true,
                 value: saved["magnitude"]["value"].as_str().unwrap_or_default().to_owned(),
                 peak_ac: saved["basis"] == "peak_ac",
@@ -430,16 +437,26 @@ impl Edit {
         self.error = None;
         Ok(())
     }
-    /// Build the `electrical_intent.set` replacement. An undeclared requirement clears it.
+    /// Build the `electrical_intent.set` replacement. Setting `declared = false` clears only
+    /// `working_voltage` while retaining nonblank current and rise targets; clearing all targets
+    /// also requires blank current and temperature-rise fields.
     fn voltage_intent(&self, fields: &VoltageFields) -> Value {
+        let mut intent = json!({"working_voltage": null, "maximum_continuous_current": null, "allowed_temperature_rise": null});
+        for (key, text, unit) in [("maximum_continuous_current", &fields.current, "A"), ("allowed_temperature_rise", &fields.rise, "K")] {
+            if !text.trim().is_empty() {
+                intent[key] = json!({"value":text.trim(),"unit":unit});
+            }
+        }
         if !fields.declared {
-            return json!({"working_voltage": null});
+            return intent;
         }
         let reference = match fields.reference {
             Reference::Earth => json!({"kind":"earth"}),
             Reference::Net(net) => json!({"kind":"net","address":{"project":self.project.id(),"scope":self.scope,"net":net}}),
         };
-        json!({"working_voltage":{"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference}})
+        intent["working_voltage"] =
+            json!({"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference});
+        intent
     }
     /// Use exact class UUIDs for selection and retain all sparse source integers in the draft.
     fn load_class(&mut self, id: Option<Uuid>) {
@@ -767,14 +784,18 @@ fn review_reason(reason: &str) -> &str {
     }
 }
 
-/// Whether every review reason is a split that kept the identities: saving the unchanged
-/// declaration again then records the review and clears the flag.
-fn split_review(report: &Value) -> bool {
+/// Whether an active owner has a pending split review (`net_split` or `reference_split`): saving
+/// the unchanged declaration again records that split review while leaving any non-split
+/// voltage-reference warning active. Historical owners can only be cleared.
+fn split_review(report: &Value, historical: bool) -> bool {
+    if historical {
+        return false;
+    }
     let reasons = report["requirement"]["reasons"].as_array();
-    reasons.is_some_and(|reasons| !reasons.is_empty() && reasons.iter().all(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
+    reasons.is_some_and(|reasons| reasons.iter().any(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
 }
 
-/// Author and inspect one working-voltage requirement through `electrical_intent`. The
+/// Author and inspect voltage, current and rise through `electrical_intent`. The
 /// status rows repeat the shared inspection report: where the value came from, that nothing
 /// verifies it yet, and whether its owner or reference needs review. A retained reference
 /// that is no longer current stays selectable so editing the value does not silently drop it.
@@ -894,14 +915,34 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
                         ui.label(review_reason(reason));
                     }
                     ui.label("The original declaration and reference are kept until you change them.");
-                    if split_review(&draft.report) {
-                        ui.label("After checking it, choose Save working voltage to record the review.");
+                    if split_review(&draft.report, historical) {
+                        ui.label("After checking it, choose Save working voltage to record the split review.");
                     }
                 });
             }
         }
         if dirty {
             ui.label(shell::dim("Unsaved working voltage"));
+        }
+    });
+    form::section(ui, "Current sizing targets", |ui| {
+        for (label, field, unit, id) in
+            [("Continuous current", &mut draft.fields.current, "A", "current"), ("Allowed rise", &mut draft.fields.rise, "K", "rise")]
+        {
+            properties::field(ui, label, |ui| {
+                let value = ui.add_enabled_ui(!historical, |ui| controls::text(ui, field).accessible_name(label)).inner;
+                automation::publish(ui, &value, format!("{scope}:{id}"));
+                ui.label(unit);
+            });
+        }
+        if historical && (!draft.fields.current.is_empty() || !draft.fields.rise.is_empty()) {
+            let clear = controls::button(ui, "Clear all electrical targets");
+            automation::publish(ui, &clear, format!("{scope}:clear_targets"));
+            if clear.clicked() {
+                draft.fields.declared = false;
+                draft.fields.current.clear();
+                draft.fields.rise.clear();
+            }
         }
     });
     discard
@@ -948,7 +989,8 @@ impl Edit {
             Page::Classes => self.draft.as_ref().is_some_and(|d| d.valid(self.unit).is_ok()) && self.changed(),
             Page::Net => self.target.is_some() && self.changed(),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
-                let confirm = draft.fields.declared && split_review(&draft.report);
+                let historical = self.owners.get(draft.owner).is_some_and(|owner| owner.historical);
+                let confirm = split_review(&draft.report, historical);
                 (self.changed() || confirm) && (!draft.fields.declared || !draft.fields.value.trim().is_empty())
             }),
         }

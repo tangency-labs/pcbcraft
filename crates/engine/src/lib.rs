@@ -6666,7 +6666,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
-        summary: "List or resolve project design rules. Returns the revision and either all rules or the winner, level, contributors and conflicts without changing history.",
+        summary: "List rules or resolve the winner, level, contributors and conflicts. Supply a copper layer for current-based minimum width.",
         params: &[Param {
             name: "resolve",
             kind: ParamKind::DesignRuleQuery,
@@ -8322,7 +8322,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::intent::SET,
         title: "Set Authored Electrical Intent",
-        summary: "Replace the working-voltage requirement on one net or class in one undo step, or validate it without changing it.",
+        summary: "Set net or class electrical intent. Replace voltage and, if either sizing key is present, current and rise. Use dry_run to validate without saving.",
         params: &[
             INTENT_VERSION,
             EXPECTED_REVISION,
@@ -8331,7 +8331,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "intent",
                 kind: ParamKind::AuthoredIntent,
                 required: true,
-                summary: "Complete replacement; omitted or null fields are unset",
+                summary: "Omitted or null working_voltage clears voltage. Omit both maximum_continuous_current and allowed_temperature_rise to preserve existing sizing and its pending split review. Supplying either key, even null, replaces the pair; omitted or null members are cleared. Historical owners require a complete clear.",
             },
             Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Validate the same edit without publishing it" },
         ],
@@ -8339,7 +8339,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::intent::INSPECT,
         title: "Inspect Authored Electrical Intent",
-        summary: "Read the authored working voltage, its source, unverified status and review state on one net or class; unset is null.",
+        summary: "Read net or class electrical intent. Returns authored voltage, current, rise and unverified review status.",
         params: &[INTENT_VERSION, INTENT_TARGET],
     },
     Command {

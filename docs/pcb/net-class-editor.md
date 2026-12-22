@@ -65,13 +65,13 @@ PCB contact query `pcb.route_rules`.
 on a saved net or class. Choose the owner under **Declared on**; a selected net
 with a saved identity is chosen already. Check **Declare working voltage**, then
 enter the value in volts, a **DC** or **Peak AC** basis and an **Earth** or net
-reference, and choose **Save working voltage**. Clearing the check removes the
-requirement. **Status** reports where the value was entered and that nothing has
+reference, and choose **Save working voltage**. Clearing the check removes only the voltage. On the same page, enter maximum **Continuous current** (A) and **Allowed rise** (K) as positive decimals, or leave either blank to clear it. **Save working voltage** saves all three together, even with no voltage declared. **Status** reports where the value was entered and that nothing has
 verified it. When the net or its reference was removed, split or merged, or when
 resolving a split retired its provisional identity, a **Needs review** notice
 names the reason. The original value and reference stay selected until you change
-them. After a split that kept the identities, choose **Save working voltage** to
-record the review. An ambiguous or retired net that still carries a declaration
+them. After a split that kept the owner's identity, choose **Save working voltage** to
+record the split review even if a retained voltage reference still needs review;
+any remaining reference warning stays active until addressed. An ambiguous or retired net that still carries a declaration
 is listed under **Declared on** as **Former net**; its declaration can be reviewed
 and cleared, but not changed. If resolving a split restored the original net,
 declare the voltage on that net or select it as a reference if it still applies.

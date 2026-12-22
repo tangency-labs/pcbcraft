@@ -397,13 +397,24 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
         let expected = match owner {
             "design_rule" => json!(CREATE),
             "matching_group" => json!(crate::board::matching_groups::CREATE),
-            "electrical_intent" if kind == "working_voltage" => json!(crate::nets::intent::SET),
+            "electrical_intent" if matches!(kind, "working_voltage" | "maximum_continuous_current" | "allowed_temperature_rise") => {
+                json!(crate::nets::intent::SET)
+            }
             "electrical_intent" | "routing_policy" | "pair_class" => Value::Null,
             _ => panic!("unknown owner for {kind}"),
         };
         assert_eq!(row.get("authoring_command"), Some(&expected));
         if owner == "design_rule" {
             assert_eq!(row["targets"], json!(["project", "board", "net_class", "net"]));
+        } else if owner == "electrical_intent" && !expected.is_null() {
+            assert_eq!(row["targets"], json!(["net", "net_class"]));
+            let unit = match kind {
+                "working_voltage" => "V",
+                "maximum_continuous_current" => "A",
+                "allowed_temperature_rise" => "K",
+                _ => panic!("unexpected authored electrical_intent kind {kind}"),
+            };
+            assert_eq!(row["unit"], unit);
         }
         if let Some(command) = expected.as_str() {
             assert!(crate::command(command).is_some());
@@ -418,7 +429,8 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
     }
     for (owner, kinds) in [
         ("matching_group", &["tolerance", "max_pair_skew_nm"][..]),
-        ("electrical_intent", &["working_voltage", "impedance_target", "impedance_tolerance", "max_length_nm", "max_delay_ps"]),
+        ("electrical_intent", &["working_voltage", "maximum_continuous_current", "allowed_temperature_rise"]),
+        ("electrical_intent", &["impedance_target", "impedance_tolerance", "max_length_nm", "max_delay_ps"]),
         ("routing_policy", &["allowed_layers", "allowed_vias", "reference_net"]),
         ("pair_class", &["pair_gap_nm", "pair_width_nm", "max_uncoupled_length_nm", "max_skew_nm"]),
     ] {

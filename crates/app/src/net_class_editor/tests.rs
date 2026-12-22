@@ -529,12 +529,16 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     assert!(status_shown(&h, "Requirement source: Not declared"));
     click(&mut h, "Declare working voltage");
     replace(&mut h, "Working voltage value", "48");
+    replace(&mut h, "Continuous current", "1.25");
+    replace(&mut h, "Allowed rise", "10");
     let revision = h.state().session.revision();
     click(&mut h, "Save working voltage");
     assert_eq!(h.state().session.revision(), revision + 1);
     let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
     let earth = json!({"magnitude":{"value":"48","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
     assert_eq!(report["intent"]["working_voltage"], earth);
+    assert_eq!(report["intent"]["maximum_continuous_current"], json!({"value":"1.25","unit":"A"}));
+    assert_eq!(report["intent"]["allowed_temperature_rise"], json!({"value":"10","unit":"K"}));
     assert_eq!(report["requirement"], json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]}));
     assert!(status_shown(&h, "Requirement source: Entered on this net"));
     assert!(status_shown(&h, "Verification: Unverified: no ERC, DRC or solver checks this value yet"));
@@ -559,7 +563,13 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     app.run(intent::SET, &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":{"working_voltage":declared}}));
     app.run(net_labels::DELETE, &json!({"id":labels[1],"expected_revision":app.session.revision()}));
     assert!(app.message.is_none());
+    let reviewed = app.session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(reviewed["requirement"]["reasons"], json!(["reference_retired"]));
+    app.views.active.schematic.selection.net_labels.insert(labels[0].clone());
     app.begin_net_rules();
+    h.run();
+    // Editing the lower sizing fields can leave this scroll area below the tabs.
+    h.get_by_role_and_label(egui::Role::Button, "Working voltage").scroll_to_me();
     h.run();
     h.get_by_role_and_label(egui::Role::Button, "Working voltage").click();
     h.run();
@@ -732,4 +742,106 @@ fn working_voltage_references_offer_only_named_nets() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     assert!(edit.owners.iter().any(|owner| owner.net == Some(unnamed) && !owner.historical));
     assert_eq!(edit.references.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![named]);
+}
+
+/// An active net that kept its UUID through a split can confirm unchanged sizing targets in
+/// Rules even when its retained voltage reference is also retired. Saving clears `net_split`
+/// so derived track-width resolution recovers, while leaving `reference_retired` active until
+/// the voltage reference itself is addressed. Historical owners still cannot confirm unchanged
+/// declarations even if their reference split.
+#[test]
+fn working_voltage_page_confirms_split_sizing_while_reference_is_retired() {
+    use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_BOARD_SETUP, design_rules, net_labels, nets};
+    assert!(!split_review(&json!({"requirement":{"reasons":[]}}), false));
+    assert!(!split_review(&json!({"requirement":{"reasons":["reference_retired"]}}), false));
+    assert!(!split_review(&json!({"requirement":{"reasons":["net_retired","reference_split"]}}), true));
+    assert!(split_review(&json!({"requirement":{"reasons":["net_split"]}}), false));
+    assert!(split_review(&json!({"requirement":{"reasons":["reference_split"]}}), false));
+    assert!(split_review(&json!({"requirement":{"reasons":["net_split","reference_split"]}}), false));
+    assert!(split_review(&json!({"requirement":{"reasons":["net_split","reference_retired"]}}), false));
+
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    app.run("project.new", &json!({"create_board":true}));
+    app.run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":app.session.revision()}));
+    let board = app.session.project().unwrap().board_target().unwrap().board;
+    let mut setup = serde_json::to_value(app.session.project().unwrap().board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm":35_000});
+    app.run(SET_BOARD_SETUP, &json!({"board":board,"setup":setup,"expected_revision":app.session.revision()}));
+
+    let mut pins = Vec::new();
+    for index in 0..4 {
+        app.run(PLACE_RESISTOR, &json!({"x_nm":index * 25_400_000,"y_nm":0,"expected_revision":app.session.revision()}));
+        pins.push(json!({"symbol":app.session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
+    }
+    app.run(CONNECT_PINS, &json!({"from":pins[0],"to":pins[1],"expected_revision":app.session.revision()}));
+    let before_middle = app.session.project().unwrap().wires().len();
+    app.run(CONNECT_PINS, &json!({"from":pins[1],"to":pins[2],"expected_revision":app.session.revision()}));
+    let middle = app.session.project().unwrap().wires()[before_middle].id();
+    app.run(CONNECT_PINS, &json!({"from":pins[2],"to":pins[3],"expected_revision":app.session.revision()}));
+    app.run(nets::PROMOTE, &json!({"anchor":pins[0],"expected_revision":app.session.revision()}));
+    app.run(net_labels::ADD, &json!({"name":"TEST_RETURN","style":"local","x_nm":0,"y_nm":50_800_000,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none());
+
+    let project = app.session.project().unwrap();
+    let ref_label = project.net_labels()[0].object_id();
+    let registry = project.inspect_net_registry().unwrap();
+    let rows = registry["nets"].as_array().unwrap();
+    let ref_net = rows.iter().find(|row| row["name"] == "TEST_RETURN").unwrap()["id"].clone();
+    let owner_row = rows.iter().find(|row| row["id"].is_string() && row["id"] != ref_net).unwrap();
+    let owner_net = owner_row["id"].clone();
+    let owner_label = format!("Net · {}", owner_row["name"].as_str().unwrap());
+    let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":owner_net}});
+    let declared = json!({
+        "working_voltage": {
+            "magnitude": {"value": "48", "unit": "V"},
+            "basis": "dc",
+            "reference": {"kind": "net", "address": {"project": project.id(), "scope": registry["scope"], "net": ref_net}}
+        },
+        "maximum_continuous_current": {"value": "3", "unit": "A"},
+        "allowed_temperature_rise": {"value": "10", "unit": "K"}
+    });
+    app.run(intent::SET, &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":declared}));
+    app.run(DELETE_WIRE, &json!({"wire":middle,"expected_revision":app.session.revision()}));
+    app.run(net_labels::DELETE, &json!({"id":ref_label,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none());
+
+    let before = app.session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(before["requirement"]["reasons"], json!(["net_split", "reference_retired"]));
+    let width_query = json!({"resolve":{"board":board,"net":owner_net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let blocked_width = app.session.execute(design_rules::INSPECT, &width_query).unwrap();
+    assert!(blocked_width["value_nm"].is_null());
+    assert_eq!(blocked_width["derived"]["status"], "needs_review");
+
+    app.begin_rules();
+    h.run();
+    click(&mut h, "Working voltage");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Declared on").click();
+    h.run();
+    click(&mut h, &owner_label);
+    assert!(h.query_by_label("Needs review").is_some());
+    assert!(h.query_by_label("This net was split; another branch now has its own identity.").is_some());
+    assert!(h.query_by_label("The reference net no longer exists in the design.").is_some());
+    assert!(h.query_by_label("After checking it, choose Save working voltage to record the split review.").is_some());
+    assert!(!h.get_by_role_and_label(egui::Role::Button, "Save working voltage").accesskit_node().is_disabled());
+
+    let revision = h.state().session.revision();
+    click(&mut h, "Save working voltage");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let after = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(after["intent"], declared);
+    assert_eq!(after["requirement"]["review"], "needs_review");
+    assert_eq!(after["requirement"]["reasons"], json!(["reference_retired"]));
+
+    let resolved_width = h.state_mut().session.execute(design_rules::INSPECT, &width_query).unwrap();
+    assert!(resolved_width["value_nm"].as_i64().is_some());
+    assert_eq!(resolved_width["derived"]["status"], "unverified");
+
+    assert!(h.query_by_label("Needs review").is_some());
+    assert!(h.query_by_label("The reference net no longer exists in the design.").is_some());
+    assert!(h.query_by_label("This net was split; another branch now has its own identity.").is_none());
+    assert!(h.query_by_label("After checking it, choose Save working voltage to record the split review.").is_none());
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Save working voltage").accesskit_node().is_disabled());
 }

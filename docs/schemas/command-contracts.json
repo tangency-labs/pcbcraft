@@ -635,6 +635,54 @@
           "intent": {
             "additionalProperties": false,
             "properties": {
+              "allowed_temperature_rise": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "unit": {
+                        "const": "K"
+                      },
+                      "value": {
+                        "maxLength": 38,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "unit"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "maximum_continuous_current": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "unit": {
+                        "const": "A"
+                      },
+                      "value": {
+                        "maxLength": 38,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "unit"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "working_voltage": {
                 "oneOf": [
                   {
@@ -34511,6 +34559,10 @@
                   "preferred_via_diameter_nm",
                   "preferred_via_drill_nm"
                 ],
+                "type": "string"
+              },
+              "layer": {
+                "format": "uuid",
                 "type": "string"
               },
               "mode": {
