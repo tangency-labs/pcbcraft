@@ -25,7 +25,7 @@ use super::{
     assembly_profile::AssemblyProfile,
     assignment::Assignment,
     fabrication::{Archive, Manifest, Output, file_part, mm},
-    origin::Resolved,
+    origin::{BottomSide, Resolved},
     output_recipe::{Keyed, RECIPE_NAME_PATTERN, is_edge_whitespace},
     view::BoardView,
 };
@@ -243,6 +243,18 @@ struct ResolvedAssembly<'a> {
 }
 
 impl<'a> ResolvedAssembly<'a> {
+    /// Generate the BOM, grouped BOM and placement files alongside their manifest from the same
+    /// resolved inputs, recording the selected assembly profile's bottom-side convention or the
+    /// default convention. Refuses an origin record outside the board coordinate range.
+    fn files_with_manifest(&self) -> Result<(Vec<Output>, Manifest), String> {
+        let origin = self.origin.record()?;
+        let files = self.tables.files(&self.stem, self.origin, self.profile, &self.columns);
+        let mut manifest = Manifest::from_outputs(&files, false);
+        let bottom = self.profile.map_or_else(BottomSide::default, |profile| profile.content.bottom_side);
+        manifest.origin_record = Some(origin.with_bottom(bottom));
+        Ok((files, manifest))
+    }
+
     fn preview_json(&self) -> Value {
         let limit = Some(DEFAULT_PLACEMENT_PREVIEW_ROWS);
         let (contents, shown_rows, total_rows) = self.tables.placement_csv(self.origin, self.profile, &self.columns, limit);
@@ -298,7 +310,8 @@ impl Session {
 
     /// Capture the same files and their manifest in one deterministic ZIP without editing.
     pub fn export_assembly_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        Archive::new(&self.export_assembly(params)?).map_err(CommandError::Unavailable)
+        let (files, manifest) = self.resolve_assembly(params)?.files_with_manifest().map_err(CommandError::Unavailable)?;
+        Archive::with_manifest(&files, &manifest).map_err(CommandError::Unavailable)
     }
 
     /// Return the file text, resolved placement origin, ZIP manifest member records and
@@ -326,8 +339,7 @@ impl Session {
                 "placement_preview": placement_preview,
             }));
         }
-        let files = resolved.tables.files(&resolved.stem, resolved.origin, resolved.profile, &resolved.columns);
-        let manifest = Manifest::from_outputs(&files, false);
+        let (files, manifest) = resolved.files_with_manifest().map_err(CommandError::Unavailable)?;
         Ok(json!({
             "files": files,
             "origin": resolved.origin,

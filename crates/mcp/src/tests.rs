@@ -9,6 +9,8 @@ mod census;
 mod command_api;
 mod compact_list;
 #[cfg(not(target_arch = "wasm32"))]
+mod execute_batch;
+#[cfg(not(target_arch = "wasm32"))]
 mod impedance;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
@@ -607,6 +609,7 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 0);
     assert_eq!(ran["erc_report"]["rules"][5]["rule"], "pin_conflict");
     assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
+    assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
@@ -1485,7 +1488,8 @@ fn initialize_offers_a_version_the_client_can_speak() {
 #[test]
 fn tools_list_names_every_tool() {
     let reply = rpc(&mut server(), "tools/list", json!({}));
-    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), tool_definitions().len());
+    let expected = tool_definitions().len() + usize::from(cfg!(not(target_arch = "wasm32")));
+    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), expected);
 }
 
 /// Headless MCP discovers hierarchy commands and observes synchronized parent pins and
