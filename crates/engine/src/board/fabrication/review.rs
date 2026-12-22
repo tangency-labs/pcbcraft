@@ -145,6 +145,8 @@ pub struct Layer {
     /// The first and last copper layer numbers a blind or buried via drill file joins; `None` for
     /// every other layer, through-hole drill files included.
     pub drilled: Option<[u8; 2]>,
+    /// The board copies the file's header places; zero for a single-board export.
+    pub panel_copies: usize,
     pub marks: Vec<Mark>,
     pub tools: Vec<Tool>,
     /// The marks of each component pin the plot named with a Gerber X2 `.P` object attribute

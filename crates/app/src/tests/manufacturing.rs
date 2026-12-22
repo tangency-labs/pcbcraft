@@ -217,6 +217,27 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     assert!(matches!(h.state().dialog, Dialog::None));
 }
 
+#[test]
+fn output_setup_saves_a_panel_as_one_recipe_edit() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+    click(&mut h, "Repeat board in a panel");
+    click(&mut h, "Save recipe");
+    let recipe = &h.state().session.project().unwrap().output_recipes()[0];
+    let panel = recipe.content.panel.as_ref().unwrap();
+    assert_eq!((panel.rows, panel.columns, panel.spacing_nm), (2, 2, 2_000_000));
+    click(&mut h, "Cancel");
+    h.state_mut().session.apply("edit.undo", &json!(null)).unwrap();
+    assert!(h.state().session.project().unwrap().output_recipes().is_empty());
+}
+
 /// Two resistors joined by one net on terminal 1, with an accepted netlist, a two-layer setup and
 /// a closed outline, under live control. Returns the board's front copper layer and the pad
 /// centres of the net's unrouted connection.

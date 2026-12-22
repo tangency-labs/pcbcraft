@@ -13,6 +13,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::board::{
     fabrication::{archive_name, supports_gerber_layer},
     output_recipe::{self, Content, Recipe, Units},
+    panel::{Panel, PanelPreview},
     setup::{Layer, LayerPurpose, Side},
     view::BoardTarget,
 };
@@ -26,6 +27,7 @@ pub(super) struct Draft {
     board: BoardTarget,
     opening: u64,
     revision: u64,
+    panel_preview: PanelPreview,
     initialized: bool,
     layers: Vec<Layer>,
     defaults: Content,
@@ -197,10 +199,20 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
     ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
-    if !crate::IN_BROWSER {
-        ui.horizontal_wrapped(|ui| {
+    let mut enabled = draft.content.panel.is_some();
+    ui.horizontal_wrapped(|ui| {
+        if controls::named_checkbox(ui, &mut enabled, "Repeat board in a panel", format!("{scope}:panel")).changed() {
+            draft.content.panel = enabled.then(|| Panel { rows: 2, columns: 2, spacing_nm: 2_000_000, ..Default::default() });
+            changed = true;
+        }
+        if !crate::IN_BROWSER {
             controls::named_checkbox(ui, &mut draft.open_in_viewer, "Open in Manufacturing after an output run", format!("{scope}:open_in_viewer"));
-        });
+        }
+    });
+    if let Some(panel) = &mut draft.content.panel {
+        let before = panel.clone();
+        panel_form(ui, panel, &scope);
+        changed |= *panel != before;
     }
     if changed {
         draft.feedback = None;
@@ -232,6 +244,71 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
         clicked
     });
     if fabrication.inner { Some(Printed::Fabrication) } else { generate.inner.then_some(Printed::Assembly) }
+}
+
+/// Keep the integer nanometre model exact unless a displayed millimetre value changes.
+fn distance(ui: &mut Ui, label: &str, nm: &mut i64) {
+    let label = ui.label(label);
+    let mut mm = *nm as f64 / 1e6;
+    if ui.add(egui::DragValue::new(&mut mm).speed(0.1).max_decimals(6).suffix(" mm")).labelled_by(label.id).changed() {
+        *nm = (mm * 1e6).round() as i64;
+    }
+}
+
+/// Edit the draft in place, truncating rotations to the new grid size when it fits the copy limit.
+fn panel_form(ui: &mut Ui, panel: &mut Panel, scope: &str) {
+    ui.horizontal_wrapped(|ui| {
+        let rows = ui.label("Rows");
+        ui.add(egui::DragValue::new(&mut panel.rows).range(1..=256)).labelled_by(rows.id);
+        let columns = ui.label("Columns");
+        ui.add(egui::DragValue::new(&mut panel.columns).range(1..=256)).labelled_by(columns.id);
+        distance(ui, "Gap", &mut panel.spacing_nm);
+    });
+    ui.horizontal(|ui| {
+        distance(ui, "Required routing or scoring gap", &mut panel.min_gap_nm);
+    });
+    let count = usize::from(panel.rows) * usize::from(panel.columns);
+    if count <= 256 {
+        panel.rotations.truncate(count);
+        ui.collapsing("Copy rotations (clockwise)", |ui| {
+            for i in 0..count {
+                let mut angle = panel.rotations.get(i).copied().unwrap_or_default();
+                let choices = [(0, "0", "0°"), (90, "90", "90°"), (180, "180", "180°"), (270, "270", "270°")];
+                settings::named_choice(ui, &format!("Copy {}", i + 1), &mut angle, &choices, &format!("{scope}:rotation:{i}"));
+                if angle != panel.rotations.get(i).copied().unwrap_or_default() {
+                    panel.rotations.resize(count, 0);
+                    panel.rotations[i] = angle;
+                }
+            }
+        });
+    }
+    ui.collapsing("Rails and registration", |ui| {
+        for (label, width) in ["Top", "Right", "Bottom", "Left"].into_iter().zip(&mut panel.rails_nm) {
+            ui.horizontal(|ui| distance(ui, label, width));
+        }
+        ui.label("X right, Y down from panel top left, then diameter");
+        for (title, kind, features) in [("Fiducials", "fiducial", &mut panel.fiducials), ("Tooling holes", "tooling_hole", &mut panel.tooling_holes)]
+        {
+            ui.label(title);
+            let mut index = 0;
+            features.retain_mut(|feature| {
+                let handle = format!("{scope}:{kind}:{index}:remove");
+                index += 1;
+                ui.horizontal_wrapped(|ui| {
+                    for (label, value) in ["X", "Y", "Diameter"].into_iter().zip(feature) {
+                        distance(ui, label, value);
+                    }
+                    let remove = controls::small_button(ui, "Remove");
+                    pcbcraft_chrome::automation::publish(ui, &remove, handle);
+                    !remove.clicked()
+                })
+                .inner
+            });
+            if controls::enabled_button(ui, features.len() < 256, format!("Add to {title}")).clicked() {
+                features.push([2_000_000, 2_000_000, 1_000_000]);
+            }
+        }
+    });
 }
 
 impl PcbApp {
@@ -302,6 +379,7 @@ impl PcbApp {
             gerber_layers: layers.iter().map(|layer| layer.id).collect(),
             drill: true,
             assembly_layers: false,
+            panel: None,
             test_netlist: false,
             origin: None,
             assembly_profile: None,
@@ -312,6 +390,7 @@ impl PcbApp {
             board: target,
             opening: self.session.history_root_revision(),
             revision: self.session.revision(),
+            panel_preview: PanelPreview::default(),
             initialized: board.setup().is_some(),
             layers,
             output_name: defaults.file_stem.clone(),
@@ -354,7 +433,17 @@ impl PcbApp {
             "Output Setup",
             540.0,
             &mut draft,
-            |ui, draft| drawing = form(ui, draft, idle),
+            |ui, draft| {
+                drawing = form(ui, draft, idle);
+                if !stale
+                    && let Some(panel) = &draft.content.panel
+                    && let Some(board) = self.session.project().and_then(|p| p.board_view(draft.board))
+                {
+                    for finding in draft.panel_preview.messages(draft.revision, board, panel) {
+                        ui.label(finding);
+                    }
+                }
+            },
             |ui, draft| {
                 let validation = draft.validated_content();
                 let supported = draft.content.units == Units::Mm && draft.content.assembly_profile.is_none();

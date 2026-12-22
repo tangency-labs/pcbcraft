@@ -110,6 +110,7 @@ impl RunRecord {
 /// In-memory fabrication files and their source record, with no publication side effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedRun {
+    pub(super) panel_findings: Vec<String>,
     files: Vec<Output>,
     drill_chart: DrillChart,
     outline: Option<OutlineView>,
@@ -300,7 +301,14 @@ impl CapturedRun {
             drill_census: fabrication.drill_census,
             manifest,
         };
-        Ok(GeneratedRun { files: fabrication.files, drill_chart: fabrication.drill_chart, outline: fabrication.outline, record, archive })
+        Ok(GeneratedRun {
+            panel_findings: fabrication.panel_findings,
+            files: fabrication.files,
+            drill_chart: fabrication.drill_chart,
+            outline: fabrication.outline,
+            record,
+            archive,
+        })
     }
 }
 

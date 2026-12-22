@@ -343,7 +343,7 @@ impl Pours {
                 for area in &pour.areas {
                     gerber.keep(Some(ApertureFunction::Conductor), |_| Ink::Area(area.clone()));
                 }
-                region(&mut gerber.body, &pour.contours, ApertureFunction::Conductor);
+                region(gerber, &pour.contours, ApertureFunction::Conductor);
             });
         }
     }
@@ -359,7 +359,7 @@ pub(super) fn write_material(gerber: &mut Gerber, material: &Regions, function: 
             let area = Area::new(&boundary, gerber.frame, &mut stats)?;
             gerber.keep(Some(function), |_| Ink::Area(area));
         }
-        region(&mut gerber.body, &[segments], function);
+        region(gerber, &[segments], function);
     }
     Ok(())
 }
@@ -1315,45 +1315,58 @@ fn nearest<'a>(loops: &[Vec<Segment>], candidates: impl Iterator<Item = &'a (usi
     best.map(|(_, l, hit)| (l, hit)).ok_or("A copper zone hole could not be joined to its boundary.")
 }
 
-/// Write one island as one region: a contour per region of the island, tagged as conductor
+/// Place the island's output-frame contours as one region per copy, tagged as conductor
 /// copper (§5.6.10). `G75` precedes the region when it has arcs, because only D01, D02 and G01–G03
 /// may appear inside one (§4.10.2); linear mode is restored before it ends.
-fn region(body: &mut String, contours: &[Vec<Segment>], function: ApertureFunction) {
-    if contours.iter().flatten().any(|segment| segment.shape != Shape::Line) {
-        body.push_str("G75*\n");
-    }
-    function.set(body);
-    body.push_str("G36*\n");
-    let mut mode = "G01*";
-    for contour in contours {
-        let Some(first) = contour.first() else { continue };
-        let _ = writeln!(body, "X{}Y{}D02*", first.start.0, first.start.1);
-        for (i, segment) in contour.iter().enumerate() {
-            let (x, y) = contour[(i + 1) % contour.len()].start;
-            let wanted = match segment.shape {
-                Shape::Line => "G01*",
-                Shape::Arc { clockwise: true, .. } => "G02*",
-                Shape::Arc { clockwise: false, .. } => "G03*",
-            };
-            if wanted != mode {
-                let _ = writeln!(body, "{wanted}");
-                mode = wanted;
-            }
-            match segment.shape {
-                Shape::Line => {
-                    let _ = writeln!(body, "X{x}Y{y}D01*");
+fn region(gerber: &mut Gerber, contours: &[Vec<Segment>], function: ApertureFunction) {
+    let body = &mut gerber.body;
+    let frame = gerber.frame;
+    let zero = frame.to_output(Point { x_nm: 0, y_nm: 0 });
+    for copy in &gerber.copies {
+        // Pours are already snapped to output axes. Undo the frame exactly before placement.
+        let place = |(x, y): Vertex| {
+            let p = frame.to_output(copy.point(Point { x_nm: x - zero.x_nm, y_nm: zero.y_nm - y }));
+            (p.x_nm, p.y_nm)
+        };
+        if contours.iter().flatten().any(|segment| segment.shape != Shape::Line) {
+            body.push_str("G75*\n");
+        }
+        function.set(body);
+        body.push_str("G36*\n");
+        let mut mode = "G01*";
+        for contour in contours {
+            let Some(first) = contour.first() else { continue };
+            let (x, y) = place(first.start);
+            let _ = writeln!(body, "X{x}Y{y}D02*");
+            for (i, segment) in contour.iter().enumerate() {
+                let (x, y) = place(contour[(i + 1) % contour.len()].start);
+                let wanted = match segment.shape {
+                    Shape::Line => "G01*",
+                    Shape::Arc { clockwise: true, .. } => "G02*",
+                    Shape::Arc { clockwise: false, .. } => "G03*",
+                };
+                if wanted != mode {
+                    let _ = writeln!(body, "{wanted}");
+                    mode = wanted;
                 }
-                Shape::Arc { center, .. } => {
-                    let _ = writeln!(body, "X{x}Y{y}I{}J{}D01*", center.0 - segment.start.0, center.1 - segment.start.1);
+                match segment.shape {
+                    Shape::Line => {
+                        let _ = writeln!(body, "X{x}Y{y}D01*");
+                    }
+                    Shape::Arc { center, .. } => {
+                        let (cx, cy) = place(center);
+                        let (sx, sy) = place(segment.start);
+                        let _ = writeln!(body, "X{x}Y{y}I{}J{}D01*", cx - sx, cy - sy);
+                    }
                 }
             }
         }
+        if mode != "G01*" {
+            body.push_str("G01*\n");
+        }
+        body.push_str("G37*\n");
+        body.push_str(DELETE_APERTURE_FUNCTION);
     }
-    if mode != "G01*" {
-        body.push_str("G01*\n");
-    }
-    body.push_str("G37*\n");
-    body.push_str(DELETE_APERTURE_FUNCTION);
 }
 
 #[cfg(test)]

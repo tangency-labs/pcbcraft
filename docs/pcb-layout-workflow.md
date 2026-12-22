@@ -195,6 +195,17 @@ and save the package. Open the **Manufacturing** workspace and choose **Open ZIP
 to inspect the package you saved. Toggle layers separately to review copper,
 silkscreen, the board outline, drill hits and the assembly layers.
 
+For a bare-board panel, leave assembly layers off and choose **Repeat board in a panel**.
+Set rows, columns and gap, then expand **Copy rotations** for clockwise quarter turns
+in reading order. **Rails and registration** adds edge strips, top-side fiducials
+and non-plated tooling holes. Measure their centres right and down from the panel's
+top left. Include Board Outline, top copper, top mask and drill to see all these features.
+Check the displayed minimum gap before generating. **Save recipe** records the layout
+as one undoable project edit. Reopening the recipe and generating again uses the
+current board, not a frozen copy. The profile contains closed contours; it does not
+add breakaway tabs or scoring. **Check connectivity** in Manufacturing reports a panel
+of several copies as unsupported.
+
 [![Manufacturing preview of the LED flasher ZIP showing the verified package, preflight, layer toggles, and plated drill sizes and counts.](book/images/manufacturing-review.png)](book/images/manufacturing-review.png)
 
 ## Preview the board in 3D

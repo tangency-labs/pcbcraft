@@ -2049,7 +2049,10 @@ fn a_eco_compat_exact_base_command_contracts() {
     // Assembly is absent from the frozen base. Check both current output contracts directly.
     let assembly = &current["commands"][crate::EXPORT_ASSEMBLY]["params"]["properties"];
     let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
-    assert_eq!(assembly.get("configuration").unwrap(), fabrication.get("configuration").unwrap());
+    let mut single_board = fabrication["configuration"].clone();
+    let fields = single_board["oneOf"][1]["properties"].as_object_mut().unwrap();
+    assert_eq!(fields.remove("panel"), Some(board::panel::schema()));
+    assert_eq!(assembly["configuration"], single_board);
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         without_graphics(&mut now);
@@ -2162,6 +2165,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
                 assert_eq!(configuration.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
                 assert_eq!(configuration.remove("test_netlist"), Some(json!({"type": "boolean"})));
+                assert_eq!(configuration.remove("panel"), Some(board::panel::schema()));
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
@@ -2171,6 +2175,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
                 assert_eq!(content.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
                 assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
+                assert_eq!(content.remove("panel"), Some(board::panel::schema()));
             }
             // Optional solder mask entries added to the shared stackup schema (#907) and optional
             // silkscreen text_readability added to the shared silkscreen schema (#1274). Reference

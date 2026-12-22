@@ -14,7 +14,7 @@ fn at(x_nm: i64, y_nm: i64) -> Point {
 
 /// A plot or drill layer with no tool table.
 fn layer(role: LayerRole, copper: Option<u8>, marks: Vec<Mark>, pads: Vec<PadMarks>) -> Layer {
-    Layer { name: String::new(), role, copper, drilled: None, marks, tools: Vec::new(), pads }
+    Layer { name: String::new(), role, copper, drilled: None, panel_copies: 0, marks, tools: Vec::new(), pads }
 }
 
 /// A square board profile from the origin, drawn as four strokes.

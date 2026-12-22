@@ -116,6 +116,39 @@ assembly layers are requested. Base omits this field. Only Gerber X3 assembly
 layers omit unfitted parts. Silkscreen (including reference designators), paste
 openings, copper, solder mask, outline and drill files stay unchanged.
 
+For a panel, add this `panel` object to `configuration` or to the `content` of
+`pcb.set_output_recipe`, then export with the saved recipe ID:
+
+```json
+{
+  "rows": 2, "columns": 3, "spacing_nm": 2000000, "min_gap_nm": 1000000,
+  "rotations": [0, 90], "rails_nm": [4000000, 0, 0, 0],
+  "fiducials": [[2000000, 2000000, 1000000]],
+  "tooling_holes": [[6000000, 2000000, 2000000]]
+}
+```
+
+Only rows, columns and spacing are required. At most 256 copies of the recipe's
+board fit in a grid up to 1 m across. Rotations are clockwise degrees (0, 90,
+180 or 270), left to right then top to bottom; omitted rotations are zero. Each
+column and row fits its widest and tallest rotated profile respectively. Copies
+align at cell top left; the panel starts at the original profile's top left.
+Rails are top, right, bottom, left. Each feature is `[x, y, diameter]` in nm from
+that corner, X right and Y down, and must fit on one rail. Fiducials appear in
+top copper and mask, tooling holes in NPTH. Export keeps the selected output
+origin and requires a closed outline even for drill only. `fabrication.panel_findings`
+reports the minimum gap between profile bounding boxes for multiple copies.
+Set `min_gap_nm` to the fabricator's required routing or scoring clearance
+(default zero). The layout reserves that much space next to each rail. Export
+rejects smaller gaps and reports overlaps once per overlapping pair. Each
+Gerber and drill header identifies every copy by its one-based row-major
+number, the transformed board (0, 0) in output nanometres and clockwise
+rotation. These comments do not add artwork; the
+[connectivity check](#check-connectivity-against-the-schematic) uses them to report a
+panel of several copies as unsupported. Omit X3 assembly
+layers, custom placement columns and the IPC-D-356A test netlist for panel recipes.
+`pcb.export_assembly` accepts only single-board configurations and recipes, not panels.
+
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
 `<stem>-Assembly_Bottom.gbr`, after the drill files and in the same integrity
@@ -309,11 +342,16 @@ is `incomplete` when any reason is listed:
 | `missing_file` | A copper layer of the board setup, the board profile, or a plated or non-plated drill file the board's holes need is absent. |
 | `out_of_sync` | The schematic has changes the board has not accepted, a component on a net has no placed footprint, a terminal on a net maps to no pad, a reference names more than one footprint, a pad is expected on two nets, the board has no accepted baseline, or the package plots copper layers or names references the board does not have. |
 | `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape. |
+| `unsupported_panel` | The Gerber or drill headers place more than one copy of the board. The copies' pads share footprint references and pad numbers, so the check cannot tell them apart. |
 
-A missing or unreadable file, or unsupported geometry, stops the check before
-copper is compared, because the opens it would report come from the missing
-evidence. Two `out_of_sync` reasons also stop it with empty `opens` and
-`shorts`: a package that plots more copper layers than the board has, and a
+A missing or unreadable file, a panel of several copies, or unsupported geometry
+stops the check before copper is compared, because the opens it would report come
+from the missing evidence or the repeated names. To check the design behind a panel,
+export the board without `panel` and check that package; this does not verify the
+panel's own files. Panels are recognized by the copy comments PCBcraft writes at the
+start of each header, so keep them there in edited files;
+blank lines around them do not matter. Two `out_of_sync` reasons also
+stop it with empty `opens` and `shorts`: a package that plots more copper layers than the board has, and a
 board without a setup. When only the schematic and board are out of sync, or the
 package names references the board does not place, opens and shorts are still
 listed against the accepted nets.

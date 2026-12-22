@@ -69,6 +69,7 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod panel;
 pub mod placement_report;
 pub mod plane_zone;
 pub mod post_machining;

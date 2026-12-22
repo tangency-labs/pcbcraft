@@ -753,6 +753,41 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
     assert_recipe_edits_and_geometry_refusal(&mut session, &content, (MERGE_TRACKS, merge), crate::board::teardrop::UNSUPPORTED);
 }
 
+/// A panel selects its own envelope even beside a custom single-board recipe. Explicit
+/// standard headers reset the CSV before compatibility checks, but a custom title does not.
+#[test]
+fn panel_recipe_format_and_standard_column_reset() {
+    let (mut session, mut content) = fixture();
+    content["panel"] = json!({"rows":2,"columns":3,"spacing_nm":1_000_000,"rotations":[0,90]});
+    set(&mut session, ID, &content).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let downgraded = replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/68"));
+    let missing = replace_entry(&saved, |entry| {
+        entry["output_recipes"][0]["content"].as_object_mut().unwrap().remove("panel");
+    });
+    for invalid in [downgraded, missing] {
+        assert!(decode_documents(&invalid).unwrap_err().contains("panel recipes require pcbcraft-project/86"));
+    }
+    content["placement_columns"] = json!(PlacementColumn::defaults());
+    set(&mut session, ID, &content).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    content["placement_columns"][0]["title"] = json!("Custom");
+    assert!(matches!(set(&mut session, ID, &content), Err(CommandError::InvalidParams(_))));
+    assert!(parse(&content).is_err_and(|message| message.contains("custom placement columns")));
+    content.as_object_mut().unwrap().remove("panel");
+    content["name"] = json!("Single");
+    set(&mut session, Uuid::from_u128(1), &content).unwrap();
+    let mixed = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&mixed).unwrap()).unwrap(), mixed);
+    set(&mut session, ID, &Value::Null).unwrap();
+    let single = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&single[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/83");
+}
+
 /// Optional `placement_columns` round-trip through documents, packed archives and Undo, stay
 /// omitted when absent so existing recipe bytes are unchanged, and refuse invalid layouts.
 #[test]

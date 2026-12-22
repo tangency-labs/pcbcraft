@@ -14,7 +14,7 @@ pub(super) const SUFFIX: &str = "-Via-Protection.csv";
 /// The first line of every schedule; rows follow in the same column order.
 pub(super) const HEADER: &str = "x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type";
 
-/// Write one row per via whose effective protection is stated, sorted by protection and then
+/// Write one row per protected via per copy, sorted by protection and then
 /// by board position and ID so repeated exports are identical. Returns `Ok(None)` when no via
 /// has a stated protection.
 ///
@@ -24,7 +24,7 @@ pub(super) const HEADER: &str = "x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4
 /// row, so no row is dropped silently. Positions are written like the plated drill file's
 /// coordinates, in exact nanometres, so the review matches every row to a plated hit in any
 /// output frame.
-pub(super) fn schedule(view: BoardView<'_>, frame: Frame) -> Result<Option<String>, String> {
+pub(super) fn schedule(view: BoardView<'_>, frame: Frame, copies: &[crate::board::panel::Placement]) -> Result<Option<String>, String> {
     let mut rows: Vec<_> =
         view.vias().iter().filter_map(|via| view.via_protection(via).map(|protection| (protection, via.at.x_nm, via.at.y_nm, via.id, via))).collect();
     if rows.is_empty() {
@@ -34,26 +34,28 @@ pub(super) fn schedule(view: BoardView<'_>, frame: Frame) -> Result<Option<Strin
     let mut written = BTreeMap::new();
     let mut csv = format!("{HEADER}\n");
     for (protection, .., via) in rows {
-        let at = frame.to_output(via.at);
-        let (x, y) = (mm(at.x_nm, DRILL_COORDINATE_DECIMALS), mm(at.y_nm, DRILL_COORDINATE_DECIMALS));
-        // Exact nanometres and an integer output frame keep distinct board positions distinct,
-        // and pcb.add_via refuses a second via at an occupied point. Keep the refusal for any
-        // other path that leaves two protected vias coincident, rather than writing two rows the
-        // review would reject.
-        if let Some(other) = written.insert((x.clone(), y.clone()), via.id) {
-            return Err(format!(
-                "Vias {other} and {} both write position {x},{y} mm in the via protection schedule; move one of them apart.",
-                via.id
-            ));
+        for copy in copies {
+            let at = frame.to_output(copy.point(via.at));
+            let (x, y) = (mm(at.x_nm, DRILL_COORDINATE_DECIMALS), mm(at.y_nm, DRILL_COORDINATE_DECIMALS));
+            // Exact nanometres and an integer output frame keep distinct board positions distinct,
+            // and pcb.add_via refuses a second via at an occupied point. Keep the refusal for any
+            // other path that leaves two protected vias coincident, rather than writing two rows the
+            // review would reject.
+            if let Some(other) = written.insert((x.clone(), y.clone()), via.id) {
+                return Err(format!(
+                    "Vias {other} and {} both write position {x},{y} mm in the via protection schedule; move one of them apart.",
+                    via.id
+                ));
+            }
+            let _ = writeln!(
+                csv,
+                "{x},{y},{},{},{},{}",
+                mm(via.drill_nm, DRILL_DECIMALS),
+                mm(via.diameter_nm, DRILL_DECIMALS),
+                protection.as_str(),
+                protection.ipc_4761()
+            );
         }
-        let _ = writeln!(
-            csv,
-            "{x},{y},{},{},{},{}",
-            mm(via.drill_nm, DRILL_DECIMALS),
-            mm(via.diameter_nm, DRILL_DECIMALS),
-            protection.as_str(),
-            protection.ipc_4761()
-        );
     }
     Ok(Some(csv))
 }
