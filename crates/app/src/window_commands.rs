@@ -2213,7 +2213,7 @@ mod live {
         WindowCommand {
             id: "file.restore_local_version",
             title: "Restore Local Version as Copy",
-            summary: "Write a version from Local History as a separate project at an unused destination, as Restore as Copy does. The open project and its files are not changed. Version History shows its Local History tab while the copy is written; poll inspect_editor's `versions.local` until `busy` is false, then read `copied` or `error`. Each listed version's `copy_to` is the destination Restore as Copy would use.",
+            summary: "Write a version from Local History as a separate project at an unused destination, as Restore as Copy does, or as a portable project folder with `as_folder`. The open project and its files are not changed. Version History shows its Local History tab while the copy is written; poll inspect_editor's `versions.local` until `busy` is false, then read `copied` or `error`. Each listed version's `copy_to` is the destination Restore as Copy would use.",
             params: &[
                 Param {
                     name: "id",
@@ -2226,6 +2226,12 @@ mod live {
                     summary: "Absolute path of the new project folder or .pc archive; it must not exist yet",
                     required: true,
                     kind: Kind::Path,
+                },
+                Param {
+                    name: "as_folder",
+                    summary: "Write a portable project folder even when the version is stored as an archive; defaults to false, which keeps the stored format",
+                    required: false,
+                    kind: Kind::Bool,
                 },
             ],
         },
@@ -3458,7 +3464,8 @@ mod live {
                 ("file.restore_version", _, _) => self.restore_version(params["commit"].as_str().unwrap_or_default(), ctx)?,
                 ("file.restore_local_version", _, _) => {
                     let destination = std::path::PathBuf::from(params["destination"].as_str().unwrap_or_default());
-                    self.restore_local_version(params["id"].as_str().unwrap_or_default(), destination, ctx)?
+                    let as_folder = params["as_folder"].as_bool().unwrap_or(false);
+                    self.restore_local_version(params["id"].as_str().unwrap_or_default(), destination, as_folder, ctx)?
                 }
                 ("file.save", _, _) => {
                     if self.session.project().is_none() {

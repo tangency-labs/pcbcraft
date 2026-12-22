@@ -2716,6 +2716,67 @@ fn headless_save_as_reaches_only_the_host_writer() {
     assert_eq!(plain["structuredContent"]["error"]["code"], "needs_live_editor", "{plain}");
 }
 
+/// A host-supplied store gives headless sessions `file.local_versions` and
+/// `file.restore_local_version`. Invalid params, a read-only session and a session without a
+/// project never reach it, the session's revision stays, and without it both stay refused.
+#[test]
+fn headless_local_versions_reach_only_the_host_store() {
+    use pcbcraft_engine::{Project, SessionScope, persistence::Encoding};
+    use std::sync::{Arc, Mutex};
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let store = |scope: SessionScope, project: Option<Arc<Project>>| {
+        let (listed, written) = (Arc::clone(&calls), Arc::clone(&calls));
+        let versions = crate::LocalVersions::new(
+            move |project: &Project| {
+                listed.lock().unwrap().push(format!("list {}", project.name));
+                Ok(json!([{"id": "a", "saved_until": 1, "format": "archive"}]))
+            },
+            move |project: &Project, id: &str, destination: &std::path::Path, as_folder: bool| {
+                written.lock().unwrap().push(format!("write {} {} {} {as_folder}", project.name, &id[..1], destination.display()));
+                Ok(if as_folder { Encoding::Json } else { Encoding::Zip })
+            },
+        );
+        Server::new(Box::new(Headless::with_scope(scope, project).with_local_versions(versions)))
+    };
+    let mut editor = Session::default();
+    editor.execute("project.new", &json!({"name": "Local"})).unwrap();
+    let base = std::env::temp_dir().join("local-version-copy");
+    let id = "a".repeat(64);
+    let run = |server: &mut Server, command: &str, params: Value| call(server, "execute", json!({"command": command, "params": params}));
+    let restore = "file.restore_local_version";
+
+    let mut edit = store(SessionScope::Edit, editor.snapshot());
+    let listed = body(&run(&mut edit, "file.local_versions", json!({})));
+    assert_eq!(listed, json!({"versions": [{"id": "a", "saved_until": 1, "format": "archive"}]}));
+    let kept = body(&run(&mut edit, restore, json!({"id": id, "destination": base})));
+    assert_eq!((&kept["path"], &kept["format"]), (&json!(base.display().to_string()), &json!("archive")));
+    let folder = body(&run(&mut edit, restore, json!({"id": id, "destination": base, "as_folder": true})));
+    assert_eq!((&folder["format"], &folder["revision"]), (&json!("folder"), &kept["revision"]));
+    for bad in [
+        json!({"id": id.to_uppercase(), "destination": base}),
+        json!({"id": id, "destination": "relative"}),
+        json!({"id": id, "destination": base, "as_folder": 1}),
+        json!({"id": id, "destination": base, "x": 1}),
+    ] {
+        assert_eq!(run(&mut edit, restore, bad.clone())["structuredContent"]["error"]["code"], "invalid_params", "{bad}");
+    }
+    let version = pcbcraft_engine::command_api::COMMAND_API_VERSION + 1;
+    let pinned = call(&mut edit, "execute", json!({"command": "file.local_versions", "version": version}));
+    assert_eq!(pinned["structuredContent"]["error"]["code"], "version_mismatch", "{pinned}");
+    for (mut server, code) in [
+        (store(SessionScope::ReadOnly, editor.snapshot()), "out_of_scope"),
+        (store(SessionScope::Edit, None), "unavailable"),
+        (server(), "needs_live_editor"),
+    ] {
+        for (command, params) in [("file.local_versions", json!({})), (restore, json!({"id": id, "destination": base}))] {
+            let refused = run(&mut server, command, params);
+            assert_eq!(refused["structuredContent"]["error"]["code"], code, "{refused}");
+        }
+    }
+    let base = base.display();
+    assert_eq!(*calls.lock().unwrap(), ["list Local".to_owned(), format!("write Local a {base} false"), format!("write Local a {base} true")]);
+}
+
 /// A host-supplied in-place writer gives headless sessions `file.save`: it receives the current
 /// snapshot, and the session adopts what was written without a new revision. Parameters, a
 /// read-only session and a session without a project are refused before the writer; a writer's

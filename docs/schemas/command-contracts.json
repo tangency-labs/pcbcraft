@@ -43175,6 +43175,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "as_folder": {
+            "type": "boolean"
+          },
           "destination": {
             "maxLength": 4096,
             "minLength": 1,

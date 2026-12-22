@@ -39,6 +39,8 @@
   and restores one as a separate copy, and a Git History tab, which lists the Git commits and tags
   that changed the project and restores one as an undoable edit, also [without a
   window](../automation/headless-mcp.md#restore-a-version-from-git).
+- Live and [headless MCP](../automation/headless-mcp.md#restore-a-version-from-local-history) list the
+  local saved versions and write one as a separate copy, in its stored format or as a project folder.
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project
@@ -48,10 +50,6 @@
   changing the source.
 - [stable single-use sheet occurrences](../formats/sheet-occurrence-storage.md) survive hierarchy edits,
   first-board creation, undo and save/reopen.
-
-### Remaining scope
-
-- Browsing saved versions in the desktop and over MCP.
 
 ## Navigation
 

@@ -739,6 +739,37 @@ a disk read that the system cannot interrupt ends only when that read returns, s
 can wait longer in that case. A commit that holds a different
 project in the same place returns `invalid_params`.
 
+#### Restore a version from local history
+
+Each desktop Save keeps the version it replaced on this computer, with or without Git
+([what is kept and for how long](../formats/native-project-storage.md#local-history-of-saved-versions)).
+An editable headless session started with `--project P` can list those versions of `P` and write
+one of them as a separate project:
+
+```json
+{"command":"file.local_versions","params":{}}
+{"command":"file.restore_local_version","params":{"id":"<id>","destination":"/absolute/path/earlier-board"}}
+```
+
+`file.local_versions` returns `versions`, newest first. Each has its `id`, `saved_until` (Unix
+milliseconds when a later save replaced it) and stored `format`, `folder` or `archive`. These are
+the versions and IDs that `pcbcraft-cli project.list_history` lists; the list is empty when none
+are kept. `file.versions` lists Git commits instead. Only desktop saves add versions: `file.save`
+in a headless session does not.
+
+`file.restore_local_version` works like the [live command](../mcp.md) and returns when the copy is
+written. `destination` must be absolute and unused. An archive version is written as the original
+`.pc` bytes and a folder version as a project folder. Set `as_folder` to `true` to export an archive
+version as a portable project folder instead; it is `false` by default. The reply gives the `id`,
+the written `path` and `format`, and the session `revision`. The session's project, its revision,
+its Undo history and its saved files do not change; open the copy in another session to use it.
+
+A destination that exists, is relative, or is inside a project folder or the history store returns
+`invalid_params`, as does an `id` that is not 64 lowercase hexadecimal digits. An unknown or expired
+version, a store that is busy with another save or restore (try again), a missing parent folder, a
+session started without a project file and a session whose project was replaced by `project.new`
+return `unavailable`. These refusals write nothing.
+
 #### Compare with an earlier copy
 
 To see what changed on the board since an earlier version, compare it with
@@ -756,8 +787,9 @@ default, and `counts` is complete either way. A copy that cannot be opened retur
 
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
 `describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
-`file.restore_version` and `file.compare_board` with the session's scope; a `--read-only`
-session refuses them with `out_of_scope`.
+`file.restore_version`, `file.local_versions`, `file.restore_local_version` and
+`file.compare_board` with the session's scope; a `--read-only` session refuses them with
+`out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 

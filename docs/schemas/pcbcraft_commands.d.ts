@@ -656,6 +656,7 @@ export interface CommandSignatures {
   }): unknown;
   /** Window command. */
   "file.restore_local_version"(options: {
+    "as_folder"?: boolean;
     "destination": string;
     "id": string;
   }): unknown;
