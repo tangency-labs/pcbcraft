@@ -27,7 +27,7 @@ leaves only the stale waiver, with the status `resolved` or `object_missing`:
 | `nets_changed` | The jumper's reported nets, terminals or pad assignments changed, or the old waiver lacks this information. |
 | `object_missing` | An object it names is no longer on the board. |
 | `resolved` | The board no longer has the finding. |
-| `not_checked` | Part of the check could not be done, so the finding may be missing for that reason. |
+| `not_checked` | Part of the check could not be done, so the finding may be missing for that reason. An unmeasured matching group member leaves only matching group checks open, so it does not change other waivers from `resolved`. |
 
 Differences up to 0.0001 mm are rounding. A result closer to the limit stays waived. Waiving a
 finding that has a stale waiver for the same objects replaces that waiver and offers its reason
@@ -55,6 +55,8 @@ and save again. The board then uses the format required by its remaining feature
 
 - Findings that say part of the check could not be done, such as `zone_fill_unavailable` or
   `decoupling_unavailable`.
+- [Matching group](../formats/matching-groups.md#design-check-findings) findings. Tune the route
+  or change the group's tolerance instead.
 - A missing or ambiguous board outline, conflicting net-class rules and unresolved zone or via nets.
 - Zone fill that cannot be written to Gerber.
 - Spacing of zone copper under stricter rules than it was filled with. It has no measured value;

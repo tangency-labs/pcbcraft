@@ -105,7 +105,10 @@
         "silkscreen_clearance",
         "parallel_run",
         "parallel_run_unavailable",
-        "decoupling_distance"
+        "decoupling_distance",
+        "matching_group_length",
+        "matching_group_pair_skew",
+        "matching_group_unchecked"
       ]
     },
     "finding": {
@@ -510,6 +513,35 @@
             "rule_index": false
           },
           "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "matching_group_length"},
+            "rule_id": {"const": "tolerance"},
+            "rule_source": {"const": "matching_groups"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "matching_group_pair_skew"},
+            "rule_id": {"const": "max_pair_skew_nm"},
+            "rule_source": {"const": "matching_groups"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "matching_group_unchecked"},
+            "rule_id": {"const": "matching_group_measurement"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
         }
       ]
     },
@@ -724,7 +756,10 @@
             "silkscreen_clearance": {"type": "integer", "minimum": 0},
             "parallel_run": {"type": "integer", "minimum": 0},
             "parallel_run_unavailable": {"type": "integer", "minimum": 0},
-            "decoupling_distance": {"type": "integer", "minimum": 0}
+            "decoupling_distance": {"type": "integer", "minimum": 0},
+            "matching_group_length": {"type": "integer", "minimum": 0},
+            "matching_group_pair_skew": {"type": "integer", "minimum": 0},
+            "matching_group_unchecked": {"type": "integer", "minimum": 0}
           },
           "additionalProperties": false
         },

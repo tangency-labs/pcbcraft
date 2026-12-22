@@ -854,6 +854,48 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
 /// One authored zone with its outline material, or the kernel's refusal of that outline.
 type ZoneOutline<'a> = (&'a Zone, Result<Regions, String>);
 
+/// The owned part of a [`BoardCopper`]: the board geometry, the zone fill, the positions of the
+/// authored tracks, arcs and vias by identity, each net membership's items and the zone outlines
+/// built so far, in [`crate::board::view::BoardView::zones`] order. It borrows nothing, so a
+/// resumable check can keep it between steps.
+pub(crate) struct PreparedCopper {
+    geometry: BoardGeometry,
+    fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+    tracks: BTreeMap<Uuid, usize>,
+    arcs: BTreeMap<Uuid, usize>,
+    vias: BTreeMap<Uuid, usize>,
+    by_membership: BTreeMap<usize, Vec<usize>>,
+    outlines: Option<Vec<Result<Regions, String>>>,
+}
+
+/// Authored copper of one kind by identity: an owned index of positions in the board's slice
+/// of that kind, so [`BoardCopper::detach`] keeps it and [`BoardCopper::attach`] reuses it
+/// without another pass over the board.
+struct ById<'a, T> {
+    items: &'a [T],
+    index: BTreeMap<Uuid, usize>,
+    id: fn(&T) -> Uuid,
+}
+
+impl<'a, T> ById<'a, T> {
+    /// The position of each item of `items` by its `id`; of two items with one identity, the
+    /// later one is kept.
+    fn positions(items: &[T], id: fn(&T) -> Uuid) -> BTreeMap<Uuid, usize> {
+        items.iter().enumerate().map(|(position, item)| (id(item), position)).collect()
+    }
+
+    /// The item with identity `key`, or `None` when there is none. An index applied to a
+    /// slice it was not built from finds nothing rather than another item.
+    fn get(&self, key: &Uuid) -> Option<&'a T> {
+        self.index.get(key).and_then(|&position| self.items.get(position)).filter(|item| (self.id)(*item) == *key)
+    }
+
+    /// Whether an item has identity `key`.
+    fn contains_key(&self, key: &Uuid) -> bool {
+        self.get(key).is_some()
+    }
+}
+
 /// Board-wide inputs of [`topology`], prepared once and shared by every net a request
 /// examines: the board geometry with its routed items, the zone fill, the authored copper by
 /// identity and each net membership's items. Building a net's topology from them costs that
@@ -863,9 +905,9 @@ pub(crate) struct BoardCopper<'a> {
     view: BoardView<'a>,
     geometry: BoardGeometry,
     fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
-    tracks: BTreeMap<Uuid, &'a Track>,
-    arcs: BTreeMap<Uuid, &'a ArcTrack>,
-    vias: BTreeMap<Uuid, &'a Via>,
+    tracks: ById<'a, Track>,
+    arcs: ById<'a, ArcTrack>,
+    vias: ById<'a, Via>,
     /// Indices of the non-mechanical geometry items of each intended net membership, ascending.
     by_membership: BTreeMap<usize, Vec<usize>>,
     /// Every authored zone's outline, built by [`BoardCopper::outlines`] when a net without a
@@ -874,8 +916,17 @@ pub(crate) struct BoardCopper<'a> {
 }
 
 impl<'a> BoardCopper<'a> {
-    /// Build the board geometry and indexes once; refuses a board whose geometry is invalid.
+    /// Build the board geometry and indexes once, with the board's current zone fill; refuses
+    /// a board whose geometry is invalid.
     pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
+        Self::prepare_with_fill(view, view.filled_zones().and_then(Result::ok))
+    }
+
+    /// Build the board geometry and indexes once with the given zone `fill` in place of the
+    /// board's current one, so a caller holding a captured fill (the design check) measures
+    /// against the same copper as its other checks. `None` means no completed fill: zones then
+    /// take part by their authored outlines. Refuses a board whose geometry is invalid.
+    pub(crate) fn prepare_with_fill(view: BoardView<'a>, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Result<Self, CommandError> {
         #[cfg(test)]
         PREPARED.with(|count| count.set(count.get() + 1));
         let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
@@ -885,16 +936,44 @@ impl<'a> BoardCopper<'a> {
                 by_membership.entry(net).or_default().push(index);
             }
         }
-        Ok(Self {
+        let tracks = ById::positions(view.tracks(), |track: &Track| track.id);
+        let arcs = ById::positions(view.arc_tracks(), |arc: &ArcTrack| arc.id);
+        let vias = ById::positions(view.vias(), |via: &Via| via.id);
+        Ok(Self::attach(view, PreparedCopper { geometry, fill, tracks, arcs, vias, by_membership, outlines: None }))
+    }
+
+    /// Keep the owned part of this preparation, without its borrows of the board, so a
+    /// resumable caller can hold it between steps and [`Self::attach`] it again. Zone outlines
+    /// already built are kept with it.
+    pub(crate) fn detach(self) -> PreparedCopper {
+        PreparedCopper {
+            geometry: self.geometry,
+            fill: self.fill,
+            tracks: self.tracks.index,
+            arcs: self.arcs.index,
+            vias: self.vias.index,
+            by_membership: self.by_membership,
+            outlines: self.outlines.into_inner().map(|outlines| outlines.into_iter().map(|(_, outline)| outline).collect()),
+        }
+    }
+
+    /// Rebuild the preparation from its owned part on `view`, which must show the same board
+    /// snapshot it was prepared from. Nothing is built again: the board geometry, the indexes
+    /// of authored copper by identity and the kept zone outlines are reused, so attaching costs
+    /// the board's zone count, not its tracks, arcs and vias.
+    pub(crate) fn attach(view: BoardView<'a>, prepared: PreparedCopper) -> Self {
+        let PreparedCopper { geometry, fill, tracks, arcs, vias, by_membership, outlines: material } = prepared;
+        let outlines = material.map_or_else(OnceCell::new, |material| OnceCell::from(view.zones().iter().zip(material).collect::<Vec<_>>()));
+        Self {
             view,
-            fill: view.filled_zones().and_then(|result| result.ok()),
-            tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
-            arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
-            vias: view.vias().iter().map(|via| (via.id, via)).collect(),
+            fill,
+            tracks: ById { items: view.tracks(), index: tracks, id: |track: &Track| track.id },
+            arcs: ById { items: view.arc_tracks(), index: arcs, id: |arc: &ArcTrack| arc.id },
+            vias: ById { items: view.vias(), index: vias, id: |via: &Via| via.id },
             geometry,
             by_membership,
-            outlines: OnceCell::new(),
-        })
+            outlines,
+        }
     }
 
     /// Every authored zone with its outline material, built on the first call. A refused
@@ -1280,8 +1359,8 @@ pub(crate) fn topology_in(
 fn join_width_contacts(
     builder: &mut Builder,
     geometry: &BoardGeometry,
-    tracks: &BTreeMap<Uuid, &Track>,
-    arcs: &BTreeMap<Uuid, &ArcTrack>,
+    tracks: &ById<'_, Track>,
+    arcs: &ById<'_, ArcTrack>,
 ) -> Result<(), CommandError> {
     let pending = std::mem::take(&mut builder.width_contacts);
     if pending.is_empty() {
@@ -1416,8 +1495,8 @@ fn core_pair(a: (Point, Point), b: (Point, Point)) -> ((f64, f64), (f64, f64), f
 fn junction(
     left: &crate::board::clearance::Object,
     right: &crate::board::clearance::Object,
-    tracks: &BTreeMap<Uuid, &Track>,
-    arcs: &BTreeMap<Uuid, &ArcTrack>,
+    tracks: &ById<'_, Track>,
+    arcs: &ById<'_, ArcTrack>,
 ) -> ((Point, Point), f64, bool) {
     let (left_arc, right_arc) = (left.contour.arc_geometry(), right.contour.arc_geometry());
     if left_arc.is_none() && right_arc.is_none() {
@@ -1574,9 +1653,9 @@ fn arcs_overlap_on_one_circle(first: &ArcGeometry, second: &ArcGeometry) -> bool
 fn collinear_overlap(
     left: &crate::board::clearance::Object,
     right: &crate::board::clearance::Object,
-    tracks: &BTreeMap<Uuid, &Track>,
+    tracks: &ById<'_, Track>,
 ) -> Option<[Point; 2]> {
-    let straight = |item: &crate::board::clearance::Object| item.name.parse::<Uuid>().ok().and_then(|id| tracks.get(&id).copied());
+    let straight = |item: &crate::board::clearance::Object| item.name.parse::<Uuid>().ok().and_then(|id| tracks.get(&id));
     let (first, second) = (straight(left)?, straight(right)?);
     let (dx, dy) = ((first.end.x_nm - first.start.x_nm) as f64, (first.end.y_nm - first.start.y_nm) as f64);
     let length = dx.hypot(dy);
@@ -1605,7 +1684,7 @@ fn straight_node(
     builder: &mut Builder,
     item_index: usize,
     item: &crate::board::clearance::Object,
-    tracks: &BTreeMap<Uuid, &Track>,
+    tracks: &ById<'_, Track>,
     point: Point,
 ) -> Result<usize, CommandError> {
     let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
@@ -1638,8 +1717,8 @@ fn join_pair(
     geometry: &BoardGeometry,
     a: usize,
     b: usize,
-    tracks: &BTreeMap<Uuid, &Track>,
-    arcs: &BTreeMap<Uuid, &ArcTrack>,
+    tracks: &ById<'_, Track>,
+    arcs: &ById<'_, ArcTrack>,
 ) -> Result<(), CommandError> {
     let (left, right) = (&geometry.items[a], &geometry.items[b]);
     // Two arcs overlapping along one circle share a positive span: one contact would
@@ -1789,8 +1868,8 @@ fn land_contact(
     geometry: &BoardGeometry,
     track: usize,
     land: usize,
-    tracks: &BTreeMap<Uuid, &Track>,
-    arcs: &BTreeMap<Uuid, &ArcTrack>,
+    tracks: &ById<'_, Track>,
+    arcs: &ById<'_, ArcTrack>,
 ) -> Result<Option<LandContact>, CommandError> {
     let (item, other) = (&geometry.items[track], &geometry.items[land]);
     if item.kind != ObjectKind::Track || !matches!(other.kind, ObjectKind::Pad | ObjectKind::Via) {

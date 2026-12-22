@@ -77,6 +77,8 @@ pub struct CheckJob {
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
     zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+    /// The matching group measurement of the last phase, kept between its steps.
+    matching_check: Option<crate::board::matching_groups::findings::GroupCheck>,
 }
 
 impl Session {
@@ -144,6 +146,7 @@ impl Session {
             zone_worker: fill.worker,
             zone_problems: None,
             zone_fill: fill.ready,
+            matching_check: None,
         }
     }
 }
@@ -218,6 +221,7 @@ impl CheckJob {
             11 => self.mask_check.as_ref().map_or(1, super::mask::SliverCheck::len),
             12 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
             13 => self.parallel_check.as_ref().map_or(1, super::parallel::ParallelCheck::len),
+            14 => self.matching_check.as_ref().map_or(1, crate::board::matching_groups::findings::GroupCheck::len),
             _ => 1,
         };
         let completed = match self.phase {
@@ -225,15 +229,24 @@ impl CheckJob {
             11 => self.mask_check.as_ref().map_or(0, super::mask::SliverCheck::done),
             12 => self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done),
             13 => self.parallel_check.as_ref().map_or(0, super::parallel::ParallelCheck::done),
+            14 => self.matching_check.as_ref().map_or(0, crate::board::matching_groups::findings::GroupCheck::done),
             _ => self.work,
         };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
+    /// The checker phase the next step runs, so a test can act between two phases.
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> u8 {
+        self.phase
+    }
+
     /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
     /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
     /// finalization stages yield at phase boundaries and retain supported model/report bounds.
     /// Zone diagnostics consume material from this check's captured slot, or the isolated
-    /// worker on web. A zero budget does no work; take only a complete report, once.
+    /// worker on web. Matching group copper is prepared in its own step, and then each step
+    /// measures a bounded batch of members. A zero budget does no work; take only a complete
+    /// report, once.
     pub fn step(&mut self, budget: usize) -> bool {
         if self.phase == 15 {
             return true;
@@ -487,7 +500,20 @@ impl CheckJob {
                 self.parallel_check = None;
             }
             14 => {
-                view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
+                if self.matching_check.is_none() {
+                    view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
+                    // The captured fill, or its absence, as every earlier phase read it.
+                    self.matching_check = view.matching_group_check(self.zone_fill.clone());
+                }
+                // Members are measured a bounded batch per step; see GroupCheck::step.
+                if let Some(check) = &mut self.matching_check
+                    && !check.step(view, budget)
+                {
+                    return false;
+                }
+                if let Some(check) = self.matching_check.take() {
+                    BoardView::push_matching_group_findings(&check.finish(view), &mut self.found);
+                }
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);
