@@ -7852,7 +7852,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_TEST_POINT_PLOT,
         title: "Plot Test Points",
-        summary: "Export marked test points as a vector PDF, one page per populated side, top first and bottom mirrored. Returns a base64 file, sides and point counts; edits nothing.",
+        summary: "Export marked test points as a vector PDF. One page per populated side, top first and bottom mirrored. Returns a base64 file, sides and point counts; edits nothing.",
         params: &[
             Param { required: true, ..BOARD },
             Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },
