@@ -81,6 +81,7 @@ fn native_part_library() -> Documents {
             ),
         ]),
         terminal_ratings: BTreeMap::new(),
+        capacitor_polarity: None,
         description: None,
         keywords: Vec::new(),
         links: Vec::new(),
