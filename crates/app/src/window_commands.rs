@@ -1324,9 +1324,18 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_apply_local_symbol",
+            title: "Apply Local Symbol Variant",
+            summary: "Apply a forked symbol draft to its part instances. Runs in one project undo step and returns to the schematic.",
+            params: &[
+                Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Current authoring document revision", required: true, kind: Kind::LibraryRevision },
+            ],
+        },
+        WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
-            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged. A symbol copy can apply to the selected part instances.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {

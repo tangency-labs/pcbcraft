@@ -87,6 +87,8 @@ pub enum Finding {
     MultiplyDriven(super::multiply_driven::Finding),
     PinConflict(super::pin_conflict::Finding),
     VoltageRating(super::voltage_rating::Finding),
+    /// A reversed polarized capacitor finding.
+    CapacitorPolarity(super::capacitor_polarity::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {

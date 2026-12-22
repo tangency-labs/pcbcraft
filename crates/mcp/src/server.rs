@@ -14,12 +14,12 @@ use crate::backend::Backend;
 use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, board::drawing::DrawingArc, error_codes::ErrorCode};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns};
+use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, StepTiming, duration_ns, elapsed_ns};
 use crate::{
     Failure,
     guide::{WORKFLOW_GUIDE_URI, workflow_guide},
     timing::TimingSink,
-    tools::{call_tool, check_arguments, failure, tool_definitions},
+    tools::{batch_tool_definition, call_tool_with_cancel, check_arguments, failure, tool_definitions},
 };
 use serde::{
     Deserializer,
@@ -55,7 +55,14 @@ in the appropriate editor pane. Inspect views with `inspect_editor` before start
 after meaningful batches as needed. Use `view.fit` for a whole-document overview. Respect requests to keep the camera fixed or work without changing \
 the view, and leave unrelated panes alone.";
 
+#[cfg(not(target_arch = "wasm32"))]
+mod cancellation;
+
+type CancelFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
 pub struct Server {
+    batch_flags: Vec<(Value, CancelFlag)>,
+    current_flag: Option<CancelFlag>,
     backend: Box<dyn Backend>,
     initialized: bool,
     timing: Option<TimingSink>,
@@ -291,7 +298,7 @@ fn raw_drawing_arc_error(mut text: &str, path: &[&str]) -> Option<String> {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend, initialized: false, timing: None }
+        Self { backend, initialized: false, timing: None, batch_flags: Vec::new(), current_flag: None }
     }
 
     /// Enable opt-in per-phase call timing on this server and its backend.
@@ -331,16 +338,22 @@ impl Server {
     /// also the baseline the off-cost test compares [`Self::serve`] against.
     pub(crate) fn serve_untimed(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
         while let Some(frame) = read_frame(&mut input, MAX_LINE)? {
-            let reply = match frame {
-                Frame::Oversized => Some(error(Value::Null, INVALID_REQUEST, "request too large").to_string()),
-                Frame::Message(line) => match String::from_utf8(line) {
-                    Ok(line) => self.handle_line_untimed(&line),
-                    Err(_) => Some(error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string()),
-                },
-            };
-            if let Some(reply) = reply {
-                write_frame(&mut output, reply.as_bytes())?;
-            }
+            self.dispatch_frame(frame, &mut output)?;
+        }
+        Ok(())
+    }
+
+    /// Decode and dispatch one framed request without timing, writing any JSON-RPC reply to `output`.
+    fn dispatch_frame(&mut self, frame: Frame, mut output: impl Write) -> std::io::Result<()> {
+        let reply = match frame {
+            Frame::Oversized => Some(error(Value::Null, INVALID_REQUEST, "request too large").to_string()),
+            Frame::Message(line) => match String::from_utf8(line) {
+                Ok(line) => self.handle_line_untimed(&line),
+                Err(_) => Some(error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string()),
+            },
+        };
+        if let Some(reply) = reply {
+            write_frame(&mut output, reply.as_bytes())?;
         }
         Ok(())
     }
@@ -349,7 +362,7 @@ impl Server {
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.timing.is_some() {
-            return self.handle_line_timed(line, CallStart::now(), 0, None).ok().flatten();
+            return self.handle_line_timed(line, CallStart::now(), 0, 0, None).ok().flatten();
         }
         self.handle_line_untimed(line)
     }
@@ -406,10 +419,11 @@ impl Server {
             let (method, tool, command) = call_labels(&msg);
             let mut details = PhaseDetails::default();
             let outcome = self.handle_message_timed(msg, None, &mut details);
+            let steps = self.backend.take_step_timings();
             if let Some((reply, ok)) = outcome {
                 let total_ns = elapsed_ns(started.instant);
                 let session = self.session_kind();
-                sink.record(&CallRecord::new(method, tool, command, session, ok, started, total_ns, details, 0, 0));
+                sink.record(&CallRecord::new(method, tool, command, session, ok, started, total_ns, details, 0, 0).with_steps(steps));
                 return Some(reply);
             }
             return None;
@@ -435,10 +449,16 @@ impl Server {
             }
             return None;
         };
+        self.select_flag(&id);
         Some(match self.request(method, &params, raw_error) {
             Ok(r) => response(id, r),
             Err((code, m)) => error(id, code, m),
         })
+    }
+
+    /// Bind the request-scoped cancellation flag registered for `id`, if this frame tracked one.
+    fn select_flag(&mut self, id: &Value) {
+        self.current_flag = self.batch_flags.iter().find(|(request, _)| request == id).map(|(_, flag)| flag.clone());
     }
 
     /// Answer one JSON-RPC method. A command failure, including malformed raw command input,
@@ -457,7 +477,7 @@ impl Server {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tool_definitions()})),
+            "tools/list" => Ok(json!({"tools": self.listed_tools()})),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing tool `name`".to_string()))?;
                 let args = match params.get("arguments") {
@@ -468,7 +488,7 @@ impl Server {
                 if let Some(message) = raw_error {
                     return Ok(failure(&Failure::new(ErrorCode::InvalidParams, message)));
                 }
-                Ok(call_tool(self.backend.as_mut(), name, &args, None))
+                Ok(call_tool_with_cancel(self.backend.as_mut(), name, &args, None, self.current_flag.take()))
             }
             "resources/list" => Ok(resource_list()),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
@@ -501,20 +521,65 @@ impl Server {
     fn serve_timed(&mut self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
         while let Some(timed) = read_frame_timed(&mut input, MAX_LINE)? {
             let started = CallStart { instant: timed.started_at, wall: timed.started_wall };
-            let stdio_read_ns = duration_ns(Instant::now().saturating_duration_since(timed.started_at));
-            match timed.frame {
-                Frame::Oversized => {
+            let stdio_read_ns = duration_ns(Instant::now().saturating_duration_since(started.instant));
+            self.dispatch_timed_frame(timed.frame, started, stdio_read_ns, 0, timed.payload_bytes, &mut output)?;
+        }
+        Ok(())
+    }
+
+    /// Dispatch one timed stdio frame using the read duration captured when the frame finished
+    /// reading and any separate reader-to-dispatch queue wait, keeping `started` for end-to-end timing.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dispatch_timed_frame(
+        &mut self,
+        frame: Frame,
+        started: CallStart,
+        stdio_read_ns: u64,
+        stdio_queue_wait_ns: u64,
+        payload_bytes: usize,
+        mut output: impl Write,
+    ) -> std::io::Result<()> {
+        match frame {
+            Frame::Oversized => {
+                let serialize_start = Instant::now();
+                let reply = error(Value::Null, INVALID_REQUEST, "request too large").to_string();
+                let serialize_ns = elapsed_ns(serialize_start);
+                let write_start = Instant::now();
+                write_frame(&mut output, reply.as_bytes())?;
+                let stdio_write_ns = elapsed_ns(write_start);
+                let total_ns = elapsed_ns(started.instant);
+                if let Some(sink) = &self.timing {
+                    let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
+                    sink.record(&CallRecord::new(
+                        "<oversized>".to_owned(),
+                        None,
+                        None,
+                        self.session_kind(),
+                        false,
+                        started,
+                        total_ns,
+                        details,
+                        payload_bytes,
+                        reply.len(),
+                    ));
+                }
+            }
+            Frame::Message(line) => match String::from_utf8(line) {
+                Ok(line) => {
+                    let _ = self.handle_line_timed(&line, started, stdio_read_ns, stdio_queue_wait_ns, Some(&mut output))?;
+                }
+                Err(_) => {
                     let serialize_start = Instant::now();
-                    let reply = error(Value::Null, INVALID_REQUEST, "request too large").to_string();
+                    let reply = error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string();
                     let serialize_ns = elapsed_ns(serialize_start);
                     let write_start = Instant::now();
                     write_frame(&mut output, reply.as_bytes())?;
                     let stdio_write_ns = elapsed_ns(write_start);
-                    let total_ns = elapsed_ns(timed.started_at);
+                    let total_ns = elapsed_ns(started.instant);
                     if let Some(sink) = &self.timing {
-                        let details = PhaseDetails { stdio_read_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
+                        let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
                         sink.record(&CallRecord::new(
-                            "<oversized>".to_owned(),
+                            "<invalid_utf8>".to_owned(),
                             None,
                             None,
                             self.session_kind(),
@@ -522,41 +587,12 @@ impl Server {
                             started,
                             total_ns,
                             details,
-                            timed.payload_bytes,
+                            payload_bytes,
                             reply.len(),
                         ));
                     }
                 }
-                Frame::Message(line) => match String::from_utf8(line) {
-                    Ok(line) => {
-                        let _ = self.handle_line_timed(&line, started, stdio_read_ns, Some(&mut output))?;
-                    }
-                    Err(_) => {
-                        let serialize_start = Instant::now();
-                        let reply = error(Value::Null, PARSE_ERROR, "parse error: input is not UTF-8").to_string();
-                        let serialize_ns = elapsed_ns(serialize_start);
-                        let write_start = Instant::now();
-                        write_frame(&mut output, reply.as_bytes())?;
-                        let stdio_write_ns = elapsed_ns(write_start);
-                        let total_ns = elapsed_ns(timed.started_at);
-                        if let Some(sink) = &self.timing {
-                            let details = PhaseDetails { stdio_read_ns, stdio_write_ns, serialize_ns, ..PhaseDetails::default() };
-                            sink.record(&CallRecord::new(
-                                "<invalid_utf8>".to_owned(),
-                                None,
-                                None,
-                                self.session_kind(),
-                                false,
-                                started,
-                                total_ns,
-                                details,
-                                timed.payload_bytes,
-                                reply.len(),
-                            ));
-                        }
-                    }
-                },
-            }
+            },
         }
         Ok(())
     }
@@ -569,6 +605,7 @@ impl Server {
         line: &str,
         started_at: CallStart,
         stdio_read_ns: u64,
+        stdio_queue_wait_ns: u64,
         output: Option<&mut dyn Write>,
     ) -> std::io::Result<Option<String>> {
         let request_bytes = line.len();
@@ -580,6 +617,7 @@ impl Server {
                              command: Option<String>,
                              ok: bool,
                              mut details: PhaseDetails,
+                             steps: Vec<StepTiming>,
                              output: Option<&mut dyn Write>|
          -> std::io::Result<Option<String>> {
             let serialize_start = Instant::now();
@@ -592,13 +630,16 @@ impl Server {
             }
             let total_ns = elapsed_ns(started_at.instant);
             if let Some(sink) = &sink {
-                sink.record(&CallRecord::new(method, tool, command, session, ok, started_at, total_ns, details, request_bytes, encoded.len()));
+                sink.record(
+                    &CallRecord::new(method, tool, command, session, ok, started_at, total_ns, details, request_bytes, encoded.len())
+                        .with_steps(steps),
+                );
             }
             Ok(Some(encoded))
         };
 
         if line.len() > MAX_LINE {
-            let details = PhaseDetails { stdio_read_ns, ..PhaseDetails::default() };
+            let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, ..PhaseDetails::default() };
             return finish_single(
                 error(Value::Null, INVALID_REQUEST, "request too large"),
                 "<oversized>".to_owned(),
@@ -606,6 +647,7 @@ impl Server {
                 None,
                 false,
                 details,
+                Vec::new(),
                 output,
             );
         }
@@ -619,12 +661,30 @@ impl Server {
         let parse_ns = elapsed_ns(parse_start);
         match parsed {
             Ok(Value::Array(batch)) if batch.is_empty() => {
-                let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
-                finish_single(error(Value::Null, INVALID_REQUEST, "empty batch"), "<batch>".to_owned(), None, None, false, details, output)
+                let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, parse_ns, ..PhaseDetails::default() };
+                finish_single(
+                    error(Value::Null, INVALID_REQUEST, "empty batch"),
+                    "<batch>".to_owned(),
+                    None,
+                    None,
+                    false,
+                    details,
+                    Vec::new(),
+                    output,
+                )
             }
             Ok(Value::Array(batch)) if batch.len() > MAX_BATCH => {
-                let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
-                finish_single(error(Value::Null, INVALID_REQUEST, "batch too large"), "<batch>".to_owned(), None, None, false, details, output)
+                let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, parse_ns, ..PhaseDetails::default() };
+                finish_single(
+                    error(Value::Null, INVALID_REQUEST, "batch too large"),
+                    "<batch>".to_owned(),
+                    None,
+                    None,
+                    false,
+                    details,
+                    Vec::new(),
+                    output,
+                )
             }
             Ok(Value::Array(batch)) => {
                 // The frame's parse time: the decode above, plus the raw reparse when it runs.
@@ -639,6 +699,7 @@ impl Server {
                         Err(e) => {
                             let details = PhaseDetails {
                                 stdio_read_ns,
+                                stdio_queue_wait_ns,
                                 parse_ns: parse_ns.saturating_add(elapsed_ns(raw_parse_start)),
                                 ..PhaseDetails::default()
                             };
@@ -649,6 +710,7 @@ impl Server {
                                 None,
                                 false,
                                 details,
+                                Vec::new(),
                                 output,
                             );
                         }
@@ -665,6 +727,7 @@ impl Server {
                     started: CallStart,
                     total_ns: u64,
                     details: PhaseDetails,
+                    steps: Vec<StepTiming>,
                 }
 
                 let mut replies = Vec::new();
@@ -682,7 +745,9 @@ impl Server {
                     } else {
                         None
                     };
-                    if let Some((reply, ok)) = self.handle_message_timed(msg, raw_error, &mut details) {
+                    let outcome = self.handle_message_timed(msg, raw_error, &mut details);
+                    let steps = self.backend.take_step_timings();
+                    if let Some((reply, ok)) = outcome {
                         replies.push(reply);
                         entries.push(BatchEntry {
                             method,
@@ -692,6 +757,7 @@ impl Server {
                             started: item_start,
                             total_ns: elapsed_ns(item_start.instant),
                             details,
+                            steps,
                         });
                     }
                 }
@@ -717,12 +783,14 @@ impl Server {
                             // starts with the frame.
                             entry.started = started_at;
                             entry.details.stdio_read_ns = entry.details.stdio_read_ns.saturating_add(stdio_read_ns);
+                            entry.details.stdio_queue_wait_ns = entry.details.stdio_queue_wait_ns.saturating_add(stdio_queue_wait_ns);
                             entry.details.parse_ns = entry.details.parse_ns.saturating_add(frame_parse_ns);
                             entry.details.serialize_ns = entry.details.serialize_ns.saturating_add(serialize_ns);
                             entry.details.stdio_write_ns = entry.details.stdio_write_ns.saturating_add(stdio_write_ns);
                             entry.total_ns = entry
                                 .total_ns
                                 .saturating_add(stdio_read_ns)
+                                .saturating_add(stdio_queue_wait_ns)
                                 .saturating_add(frame_parse_ns)
                                 .saturating_add(serialize_ns)
                                 .saturating_add(stdio_write_ns);
@@ -731,35 +799,40 @@ impl Server {
                         // whitespace included) once, whether or not the raw-entry check ran.
                         let req_b = if idx == 0 { request_bytes } else { 0 };
                         let rep_b = if count == 1 || idx == 0 { encoded.len() } else { 0 };
-                        sink.record(&CallRecord::new(
-                            entry.method,
-                            entry.tool,
-                            entry.command,
-                            session,
-                            entry.ok,
-                            entry.started,
-                            entry.total_ns,
-                            entry.details,
-                            req_b,
-                            rep_b,
-                        ));
+                        sink.record(
+                            &CallRecord::new(
+                                entry.method,
+                                entry.tool,
+                                entry.command,
+                                session,
+                                entry.ok,
+                                entry.started,
+                                entry.total_ns,
+                                entry.details,
+                                req_b,
+                                rep_b,
+                            )
+                            .with_steps(entry.steps),
+                        );
                     }
                 }
                 Ok(Some(encoded))
             }
             Ok(msg) => {
                 let (method, tool, command) = call_labels(&msg);
-                let mut details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                let mut details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, parse_ns, ..PhaseDetails::default() };
                 let raw_start = Instant::now();
                 let raw_error = raw_duplicate_error(&msg, trimmed);
                 details.parse_ns = details.parse_ns.saturating_add(elapsed_ns(raw_start));
-                match self.handle_message_timed(msg, raw_error, &mut details) {
-                    Some((reply, ok)) => finish_single(reply, method, tool, command, ok, details, output),
+                let outcome = self.handle_message_timed(msg, raw_error, &mut details);
+                let steps = self.backend.take_step_timings();
+                match outcome {
+                    Some((reply, ok)) => finish_single(reply, method, tool, command, ok, details, steps, output),
                     None => Ok(None),
                 }
             }
             Err(e) => {
-                let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
+                let details = PhaseDetails { stdio_read_ns, stdio_queue_wait_ns, parse_ns, ..PhaseDetails::default() };
                 finish_single(
                     error(Value::Null, PARSE_ERROR, format!("parse error: {e}")),
                     "<parse_error>".to_owned(),
@@ -767,6 +840,7 @@ impl Server {
                     None,
                     false,
                     details,
+                    Vec::new(),
                     output,
                 )
             }
@@ -797,6 +871,7 @@ impl Server {
             return None;
         };
         details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
+        self.select_flag(&id);
         Some(match self.request_timed(method, &params, remap_error, details) {
             Ok((r, ok)) => {
                 let wrap_start = Instant::now();
@@ -845,7 +920,7 @@ impl Server {
             }
             "tools/list" => {
                 let started = Instant::now();
-                let value = json!({"tools": tool_definitions()});
+                let value = json!({"tools": self.listed_tools()});
                 details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
                 Ok((value, true))
             }
@@ -870,7 +945,7 @@ impl Server {
                     details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
                     return Ok((value, false));
                 }
-                let result = call_tool(self.backend.as_mut(), name, &args, Some(&mut *details));
+                let result = call_tool_with_cancel(self.backend.as_mut(), name, &args, Some(&mut *details), self.current_flag.take());
                 let ok = result.get("isError").and_then(Value::as_bool) != Some(true);
                 Ok((result, ok))
             }
@@ -927,6 +1002,16 @@ impl Server {
             }
             _ => Err((METHOD_NOT_FOUND, format!("method `{method}` not found"))),
         }
+    }
+
+    /// Tools advertised by `tools/list`: the shared base tools plus `engine.execute_batch`
+    /// when the serving backend supports ordered batches.
+    fn listed_tools(&self) -> Vec<Value> {
+        let mut tools = tool_definitions();
+        if self.backend.supports_execute_batch() {
+            tools.push(batch_tool_definition());
+        }
+        tools
     }
 }
 

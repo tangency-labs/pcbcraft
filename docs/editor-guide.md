@@ -870,10 +870,15 @@ the library, results and preview stack in the scrolling body while **Assign** an
 terminal-to-pad connection or use **Match numbers** when their identifiers agree,
 then **Assign**. Source/license details remain available beneath the preview.
 The **Library** tab shows the pinned source/revision and opens **Manage libraries**
-or **Edit symbol copy**. Copy editing opens an independent definition document;
-it does not update the placed symbol. Updating a placed symbol from a library
-revision or replacing it with another symbol is not implemented. Apply or cancel
-pending field changes before using these actions.
+or **Edit symbol in this project**. That opens a copy of the pinned symbol in the
+Symbol Editor; the placed symbol changes only when you choose **Apply to part
+instance** there, which pins a
+[Project-only symbol variant](libraries/native-library-sources.md#project-only-symbol-variants)
+for this part. Saving a project with a Project-only symbol variant writes
+`pcbcraft-symbol/13` and requires a build that supports format 13 to reopen;
+keep a pre-edit project copy if an older build must open the project later.
+Replacing a placed symbol with another symbol is not implemented.
+Apply or cancel pending field changes before using these actions.
 
 Power symbols use these same properties and independent fields. Value supplies
 the global net name, while drawing and terminal behavior belong to the pinned
