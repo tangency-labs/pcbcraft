@@ -722,12 +722,22 @@ type TerminalEntries = std::collections::btree_map::IntoIter<(u64, String), Uuid
 
 enum PairMembershipsPhase {
     Init,
-    ResolveTerminals { lookup: Box<TerminalLookup> },
-    Terminals { lookup: Box<TerminalLookup>, entries: TerminalEntries },
+    ResolveTerminals {
+        lookup: Box<TerminalLookup>,
+    },
+    Terminals {
+        lookup: Box<TerminalLookup>,
+        entries: TerminalEntries,
+    },
     ResolveIntent,
-    Intent { entries: std::collections::btree_map::IntoIter<Uuid, usize> },
+    Intent {
+        entries: std::collections::btree_map::IntoIter<Uuid, usize>,
+    },
     /// `last` is the member pair recorded last for the differential pair at `pair_idx`.
-    Expand { pair_idx: usize, last: Option<(usize, usize)> },
+    Expand {
+        pair_idx: usize,
+        last: Option<(usize, usize)>,
+    },
 }
 
 /// The member pair after `last` in ascending order, or the first one when `last` is `None`.
