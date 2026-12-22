@@ -715,7 +715,8 @@ fn fast_forward_refresh(split: bool) {
     // Fast-forward adding an unrelated record must succeed as a Git refresh while invalidating
     // stale placement until explicit re-review, without altering existing project pins.
     let (target_id, target_idx, old_commit, old_pin) = if let Some((sym_commit, sym_pin)) = &symbols_init {
-        let extra = include_str!("../../../../../examples/native-parts/symbols/resistor.json").replacen("\"id\": \"resistor\"", "\"id\": \"extra\"", 1);
+        let extra =
+            include_str!("../../../../../examples/native-parts/symbols/resistor.json").replacen("\"id\": \"resistor\"", "\"id\": \"extra\"", 1);
         fs::write(root.join("symbols/native/symbols/extra.json"), extra).unwrap();
         ("symbols", 1usize, sym_commit.clone(), sym_pin.clone())
     } else {
@@ -950,9 +951,8 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     manager.fetch.part = 1;
     manager.accept_part(&mut session).unwrap();
 
-    let base_resolved = session
-        .execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1}))
-        .unwrap();
+    let base_resolved =
+        session.execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor", "definition_revision": 1})).unwrap();
     session
         .apply(
             "schematic.place_part",
@@ -967,9 +967,8 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     let lite = "11111111-1111-4111-8111-111111111111";
     session.apply("project.create_variant", &json!({"variant": lite, "name": "Lite", "expected_revision": session.revision()})).unwrap();
 
-    let alt_resolved = session
-        .execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1}))
-        .unwrap();
+    let alt_resolved =
+        session.execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1})).unwrap();
     let sub_params =
         json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1, "definition_digest": alt_resolved["digest"]});
     let before_sub_rev = session.revision();
@@ -989,9 +988,8 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     run_fetch(&mut manager, &reopened, false);
     manager.fetch.part = 1;
     manager.accept_part(&mut reopened).unwrap();
-    let reopened_alt = reopened
-        .execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1}))
-        .unwrap();
+    let reopened_alt =
+        reopened.execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1})).unwrap();
     let reopened_sub =
         json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1, "definition_digest": reopened_alt["digest"]});
     let rev_before = reopened.revision();
