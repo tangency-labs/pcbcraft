@@ -806,6 +806,7 @@ mod tests {
                 authored_intent: Default::default(),
                 clearance_to: Default::default(),
                 thermal: Default::default(),
+                max_via_count: None,
             })
             .collect();
 

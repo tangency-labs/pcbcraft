@@ -2285,6 +2285,8 @@ fn a_eco_compat_exact_base_command_contracts() {
                     },
                 });
                 assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
+                let max_via_count = json!({"type": ["integer", "null"], "minimum": 0, "maximum": 1000});
+                assert_eq!(props.remove("max_via_count"), Some(max_via_count), "{name}");
                 let rules = props["rules"]["properties"].as_object_mut().unwrap();
                 for field in ["min_plated_drill_nm", "max_plated_drill_nm", "min_plated_slot_width_nm", "max_plated_slot_width_nm"] {
                     assert!(rules.remove(field).is_some(), "{name}:{field}");

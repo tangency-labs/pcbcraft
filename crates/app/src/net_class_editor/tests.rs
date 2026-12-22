@@ -150,6 +150,35 @@ fn class_thermal_rows_author_sparse_zone_connection_settings() {
     assert_eq!(class.revision, 2);
 }
 
+/// The Topology maximum via count row authors and clears through the shared command path:
+/// out-of-range or non-integer text disables Save class, and clearing returns to format 1.
+#[test]
+fn class_max_via_count_authors_and_clears_through_command_path() {
+    let mut h = harness(1200.);
+    h.state_mut().begin_rules();
+    h.run();
+    click(&mut h, "New class");
+    replace(&mut h, "Class name", "Clock");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Maximum via count value").value().as_deref(), Some("Not specified"));
+    click(&mut h, "Maximum via count");
+    replace(&mut h, "Maximum via count value", "2");
+    click(&mut h, "Save class");
+    let class = h.state().session.project().unwrap().net_classes().definitions.first().unwrap().clone();
+    assert_eq!(class.max_via_count, Some(2));
+    assert_eq!(h.state().session.project().unwrap().net_classes().format, net_classes::VIA_COUNT_FORMAT);
+    replace(&mut h, "Maximum via count value", "1001");
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Save class").accesskit_node().is_disabled());
+    replace(&mut h, "Maximum via count value", "-1");
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Save class").accesskit_node().is_disabled());
+    replace(&mut h, "Maximum via count value", "2");
+    click(&mut h, "Maximum via count");
+    click(&mut h, "Save class");
+    let class = h.state().session.project().unwrap().net_classes().get(class.id).unwrap();
+    assert_eq!(class.max_via_count, None);
+    assert_eq!(h.state().session.project().unwrap().net_classes().format, net_classes::FORMAT);
+    assert_eq!(class.revision, 2);
+}
+
 /// A selected wire enters the same page as the global chooser. Assignment is one undoable
 /// transaction, and Apply retains a manually chosen target after the source selection clears.
 #[test]

@@ -133,7 +133,8 @@ project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 representative `at` point and `items`), `counts` per kind and the `total`.
 [Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted. `counts` and
 `total` always cover every finding, while `violations` lists one page of them in a
-deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
+deterministic order (kind, then position, then items; via count findings, which list every
+via of a net, order by a digest of the finding in place of their items, which keeps `next` short). `limit` (1–1000, default 1000)
 sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
 or `null` once the page reaches the last finding. Repeat the request with `after` set to
 `next` to read every finding; each such request keeps at most `limit` findings in memory

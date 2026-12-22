@@ -1494,3 +1494,48 @@ fn schematic_groups_are_saved_one_per_step() {
         assert!(names.iter().any(|saved| saved == name), "{names:?}");
     }
 }
+
+/// A class via limit saves beside the groups of a project without a board, in a folder and in a
+/// `.pc` archive. Clearing the limit keeps the groups, and removing the groups keeps the limit.
+#[test]
+fn schematic_groups_keep_a_class_via_limit() {
+    use crate::persistence::{decode_packed, encode_packed};
+    let (mut session, nets) = schematic_with_nets(2);
+    let created = session.execute(CREATE, &group(&session, &nets)).unwrap()["matching_group"].clone();
+    let grouped = save(&session);
+    let class = json!({"expected_revision":session.revision(),"name":"Clock","rules":{},"max_via_count":2});
+    session.execute(crate::net_classes::CREATE, &class).unwrap();
+    let saved = save(&session);
+    let entry = String::from_utf8(saved[ENTRY_POINT].clone()).unwrap();
+    assert!(entry.contains("\"format\": \"pcbcraft-project/86\""), "{entry}");
+    assert_eq!(entry.lines().filter(|line| line.contains("RGMII RX")).count(), 1);
+    let archive = decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(archive.documents, saved);
+    for documents in [&saved, &archive.documents] {
+        let reopened = decode_documents(documents).unwrap();
+        assert_eq!(reopened.matching_groups(), session.project().unwrap().matching_groups());
+        assert!(reopened.net_classes.has_max_via_count());
+        assert_eq!(save_project(reopened), saved);
+    }
+
+    let remove = json!({"group":created["id"],"expected_revision":session.revision()});
+    session.execute(REMOVE, &remove).unwrap();
+    let limited = save(&session);
+    let entry = String::from_utf8(limited[ENTRY_POINT].clone()).unwrap();
+    assert!(entry.contains("\"format\": \"pcbcraft-project/86\"") && !entry.contains("matching_groups"), "{entry}");
+    assert_eq!(save_project(decode_documents(&limited).unwrap()), limited);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(save(&session), saved);
+
+    let id = session.project().unwrap().net_classes().definitions[0].id;
+    apply(&mut session, crate::net_classes::UPDATE, json!({"class":id,"name":"Clock","rules":{},"max_via_count":null}));
+    let cleared = save(&session);
+    let entry = String::from_utf8(cleared[ENTRY_POINT].clone()).unwrap();
+    assert!(entry.contains("\"format\": \"pcbcraft-project/85\""), "{entry}");
+    let reopened = decode_documents(&cleared).unwrap();
+    assert_eq!(reopened.matching_groups(), session.project().unwrap().matching_groups());
+    assert_eq!(save_project(reopened), cleared);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(save(&session), grouped);
+}

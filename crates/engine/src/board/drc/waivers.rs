@@ -121,6 +121,7 @@ pub struct StaleWaiver {
 impl Kind {
     /// Whether a finding of this kind can be accepted. Findings that say a check could not be
     /// done, or that the board has no usable outline, hide other findings and cannot.
+    /// A via count finding names every via of its net, so it changes with each via and cannot.
     pub fn can_be_waived(self) -> bool {
         match self {
             Self::ZoneDisconnected
@@ -161,6 +162,8 @@ impl Kind {
             | Self::SilkscreenUnavailable
             | Self::MaskSliverUnavailable
             | Self::ParallelRunUnavailable
+            | Self::ViaCount
+            | Self::ViaCountUnavailable
             | Self::DecouplingUnavailable => false,
         }
     }
@@ -202,6 +205,7 @@ impl Kind {
                 | Self::SilkscreenUnavailable
                 | Self::MaskSliverUnavailable
                 | Self::ParallelRunUnavailable
+                | Self::ViaCountUnavailable
                 | Self::DecouplingUnavailable
         )
     }

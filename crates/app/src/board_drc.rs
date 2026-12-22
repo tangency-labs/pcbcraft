@@ -126,7 +126,10 @@ pub(super) enum Action {
     },
 }
 
-/// A short human label for each finding kind.
+/// A short human label for each finding kind, shown in the DRC counts and on each finding row.
+/// A rule that was measured and violated (`Via count`) and a measurement that could not run
+/// (`Via count not measured`) keep distinct labels, so an unmeasured net never reads as a pass
+/// or as a violation.
 pub(super) fn label(kind: Kind) -> &'static str {
     match kind {
         Kind::ZoneNetUnavailable => "Zone net unavailable",
@@ -164,6 +167,8 @@ pub(super) fn label(kind: Kind) -> &'static str {
         Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
         Kind::ParallelRun => "Parallel run",
         Kind::ParallelRunUnavailable => "Parallel run check unavailable",
+        Kind::ViaCount => "Via count",
+        Kind::ViaCountUnavailable => "Via count not measured",
         Kind::DecouplingDistance => "Decoupling distance",
         Kind::DecouplingUnavailable => "Decoupling tie not checked",
         Kind::RuleArea => "Rule area",

@@ -102,6 +102,11 @@ pub(crate) const CLASS_HOLE_PROJECT_FORMAT: &str = "pcbcraft-project/84";
 /// required `matching_groups` list. Written only while a project without a board has matching
 /// groups; a registered board saves them in its own document.
 pub const MATCHING_PROJECT_FORMAT: &str = "pcbcraft-project/85";
+/// Project/85 with every one of its records optional, matching groups and class drill and slot
+/// limits included, plus net classes with a maximum via count, which it requires. Written only
+/// while a class sets one, so earlier readers report a newer file instead of an unknown class
+/// field, and other projects keep their header.
+pub(crate) const CLASS_VIA_COUNT_PROJECT_FORMAT: &str = "pcbcraft-project/86";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -110,6 +115,7 @@ pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     PLACEMENT_COLUMNS_PROJECT_FORMAT,
     CLASS_HOLE_PROJECT_FORMAT,
     MATCHING_PROJECT_FORMAT,
+    CLASS_VIA_COUNT_PROJECT_FORMAT,
 ];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
@@ -487,12 +493,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | PLACEMENT_COLUMNS_PROJECT_FORMAT
                     | CLASS_HOLE_PROJECT_FORMAT
                     | MATCHING_PROJECT_FORMAT
+                    | CLASS_VIA_COUNT_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/85`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/86`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -507,11 +514,12 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
+            | CLASS_VIA_COUNT_PROJECT_FORMAT
     )
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/85` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/86` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -526,7 +534,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` to `/85` do when their `comments` field is true. In other projects that folder
+/// does, and `/80` to `/86` do when their `comments` field is true. In other projects that folder
 /// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -562,6 +570,7 @@ struct EnvelopeNeeds {
     class_thermal: bool,
     alternates: bool,
     page_references: bool,
+    class_via_count: bool,
     comments: bool,
     class_hole_limits: bool,
     decoupling: bool,
@@ -574,7 +583,9 @@ struct EnvelopeNeeds {
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.matching_groups {
+    if needs.class_via_count {
+        CLASS_VIA_COUNT_PROJECT_FORMAT
+    } else if needs.matching_groups {
         MATCHING_PROJECT_FORMAT
     } else if needs.class_hole_limits {
         CLASS_HOLE_PROJECT_FORMAT
@@ -638,6 +649,7 @@ fn project_write_format(project: &Project) -> &'static str {
         class_hole_limits: project.net_classes.has_hole_limits(),
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
+        class_via_count: project.net_classes.has_max_via_count(),
         comments: project.owns_comments,
         decoupling: !project.decoupling.is_empty(),
         rating_rules: !project.rating_rules.is_empty(),
@@ -873,7 +885,8 @@ impl ProjectDocument {
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
-            | MATCHING_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | MATCHING_PROJECT_FORMAT
+            | CLASS_VIA_COUNT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1211,6 +1224,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// requires `erc_waivers`. Project/83 makes waivers optional and requires custom placement columns.
 /// Project/84 makes the columns optional and requires class hole limits.
 /// Project/85 makes class hole limits optional as well and requires `matching_groups` and no registered board.
+/// Project/86 makes the groups optional too and requires a class with a maximum via count.
 /// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
@@ -1274,13 +1288,16 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // Project/84 requires class hole limits and makes the layout optional.
     // Project/85 makes both optional, and requires `matching_groups` in a project without a board. The
     // groups are checked below, once the net registry is loaded.
+    // Project/86 makes the groups and every earlier record optional, and requires a class maximum
+    // via count, which is checked below with the net-class catalog.
+    let class_via_count_format = project.format == CLASS_VIA_COUNT_PROJECT_FORMAT;
     let matching_format = project.format == MATCHING_PROJECT_FORMAT;
     let schematic_groups = project.matching_groups.take();
-    if matching_format != schematic_groups.is_some() {
+    if !class_via_count_format && matching_format != schematic_groups.is_some() {
         check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
     }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
-    let placement_format = matching_format || class_hole_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let placement_format = class_via_count_format || matching_format || class_hole_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1348,7 +1365,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
-            | MATCHING_PROJECT_FORMAT,
+            | MATCHING_PROJECT_FORMAT
+            | CLASS_VIA_COUNT_PROJECT_FORMAT,
             Some(true),
         ) => true,
         (
@@ -1361,7 +1379,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | WAIVER_PROJECT_FORMAT
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
-            | MATCHING_PROJECT_FORMAT,
+            | MATCHING_PROJECT_FORMAT
+            | CLASS_VIA_COUNT_PROJECT_FORMAT,
             Some(false),
         ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
@@ -1390,7 +1409,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT} or {MATCHING_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {CLASS_VIA_COUNT_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1487,7 +1506,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         has_columns = true;
     }
-    if placement_format && !class_hole_format && !matching_format && !has_columns {
+    if placement_format && !class_hole_format && !matching_format && !class_via_count_format && !has_columns {
         return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
     }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
@@ -1844,10 +1863,14 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
+    let has_via_count = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_max_via_count);
+    if class_via_count_format != has_via_count {
+        return Err(format!("Class maximum via count requires {CLASS_VIA_COUNT_PROJECT_FORMAT}, and that format requires it."));
+    }
     let class_holes = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits);
-    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format) {
+    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format && !class_via_count_format) {
         return Err(format!(
-            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT} or {MATCHING_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
+            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {CLASS_VIA_COUNT_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
         ));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
@@ -3748,7 +3771,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = MATCHING_PROJECT_FORMAT;
+    const NEWEST: &'static str = CLASS_VIA_COUNT_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4301,7 +4324,7 @@ impl DocumentsEncoder {
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
         let groups = p.schematic_matching_groups();
-        // /75, /76 and /78 to /85 own the setup document only through this flag; /74 owns it implicitly.
+        // /75, /76 and /78 to /86 own the setup document only through this flag; /74 owns it implicitly.
         if (p.net_classes.has_thermal()
             || self.header.has_alternates
             || p.page_reference_settings.is_some()
@@ -4311,7 +4334,8 @@ impl DocumentsEncoder {
             || !p.erc_waivers.is_empty()
             || has_placement_columns(p)
             || p.net_classes.has_hole_limits()
-            || !groups.is_empty())
+            || !groups.is_empty()
+            || p.net_classes.has_max_via_count())
             && !p.simulation_setups.is_empty()
         {
             self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
@@ -4521,6 +4545,7 @@ impl DocumentsEncoder {
                         class_hole_limits: p.net_classes.has_hole_limits(),
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
+                        class_via_count: p.net_classes.has_max_via_count(),
                         comments: p.owns_comments,
                         decoupling: !p.decoupling.is_empty(),
                         rating_rules: !p.rating_rules.is_empty(),
@@ -4597,14 +4622,15 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /85 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    // /80 to /86 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if p.owns_comments
                         && (!p.decoupling.is_empty()
                             || !p.rating_rules.is_empty()
                             || !p.erc_waivers.is_empty()
                             || has_placement_columns(p)
                             || p.net_classes.has_hole_limits()
-                            || !p.schematic_matching_groups().is_empty())
+                            || !p.schematic_matching_groups().is_empty()
+                            || p.net_classes.has_max_via_count())
                     {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }

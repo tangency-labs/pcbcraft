@@ -52,6 +52,15 @@ struct ClassDraft {
     fields: Vec<Field>,
     original_thermal: Thermal,
     thermal: Vec<ThermalField>,
+    original_max_via_count: Option<u32>,
+    max_via_count: ViaCountField,
+}
+
+/// Optional per-net maximum via count row. Disabled means no class limit.
+#[derive(Debug)]
+struct ViaCountField {
+    enabled: bool,
+    text: String,
 }
 
 /// Designer-facing names for class thermal settings, matching the zone Properties fields.
@@ -180,7 +189,33 @@ impl ClassDraft {
             .collect();
         let original_thermal = class.map(|class| class.thermal).unwrap_or_default();
         let thermal = ThermalSetting::ALL.into_iter().map(|setting| ThermalField::new(setting, &original_thermal, unit)).collect();
-        Self { id: class.map(|class| class.id), name: name.clone(), original_name: name, original_rules: rules, fields, original_thermal, thermal }
+        let original_max_via_count = class.and_then(|class| class.max_via_count);
+        let max_via_count = ViaCountField { enabled: original_max_via_count.is_some(), text: original_max_via_count.unwrap_or(0).to_string() };
+        Self {
+            id: class.map(|class| class.id),
+            name: name.clone(),
+            original_name: name,
+            original_rules: rules,
+            fields,
+            original_thermal,
+            thermal,
+            original_max_via_count,
+            max_via_count,
+        }
+    }
+    /// Parse and validate the optional maximum via count row; disabled means no class limit.
+    fn max_via_count(&self) -> Result<Option<u32>, String> {
+        if !self.max_via_count.enabled {
+            return Ok(None);
+        }
+        let count = self
+            .max_via_count
+            .text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("Maximum via count: enter a whole number from 0 to {}.", net_classes::MAX_VIA_COUNT))?;
+        net_classes::validate_max_via_count(Some(count)).map_err(|error| format!("Maximum via count: {error}"))?;
+        Ok(Some(count))
     }
     /// Parse enabled thermal rows, keeping untouched lengths exact, and check them with the
     /// engine's validator. Disabled rows have no class opinion.
@@ -227,10 +262,11 @@ impl ClassDraft {
             || self.name != self.original_name
             || self.rules(unit).as_ref() != Ok(&self.original_rules)
             || self.thermal(unit).as_ref() != Ok(&self.original_thermal)
+            || self.max_via_count().as_ref() != Ok(&self.original_max_via_count)
     }
-    /// Both the dimensional rules and the thermal settings parse and validate.
-    fn valid(&self, unit: units::Unit) -> Result<(Rules, Thermal), String> {
-        Ok((self.rules(unit)?, self.thermal(unit)?))
+    /// Dimensional rules, thermal settings and maximum via count all parse and validate.
+    fn valid(&self, unit: units::Unit) -> Result<(Rules, Thermal, Option<u32>), String> {
+        Ok((self.rules(unit)?, self.thermal(unit)?, self.max_via_count()?))
     }
 }
 
@@ -509,6 +545,32 @@ fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft, scope: &str) {
         }
     }
     thermal_fields(ui, &mut draft.thermal, scope);
+    via_count_field(ui, &mut draft.max_via_count, scope);
+}
+
+/// Optional per-net maximum via count row, published as `{scope}:max_via_count:enabled` and
+/// `{scope}:max_via_count:value`.
+fn via_count_field(ui: &mut egui::Ui, field: &mut ViaCountField, scope: &str) {
+    let mut rows = [field];
+    form::rows(ui, "class_topology", "Topology", ["Class value", "Contribution"], &mut rows, |ui, field, cell| {
+        let handle = format!("{scope}:max_via_count");
+        match cell {
+            form::Cell::Diagram => {}
+            form::Cell::Rule => {
+                let enabled = controls::checkbox(ui, &mut field.enabled, "Maximum via count");
+                automation::publish(ui, &enabled, format!("{handle}:enabled"));
+            }
+            form::Cell::Value => {
+                let mut inherited = "Not specified".to_owned();
+                let text = if field.enabled { &mut field.text } else { &mut inherited };
+                let value = ui.add_enabled_ui(field.enabled, |ui| controls::text(ui, text).accessible_name("Maximum via count value")).inner;
+                automation::publish(ui, &value, format!("{handle}:value"));
+            }
+            form::Cell::Source => {
+                ui.label(shell::dim(if field.enabled { "Maximum" } else { "None" }));
+            }
+        }
+    });
 }
 
 /// Sparse zone connection rows. Each is published as `{scope}:thermal:{setting}:enabled` and
@@ -602,6 +664,45 @@ fn thermal_resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution,
                     if preview { "Preview source" } else { "Active source" },
                     thermal_label(*setting)
                 ));
+            }
+        },
+    );
+}
+
+/// Effective per-net maximum via count for the selected net, when any assigned class sets one.
+fn via_count_resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, preview: bool) {
+    let Some(via_count) = &result.max_via_count else {
+        return;
+    };
+    let mut rows = [via_count.max_via_count];
+    form::rows(
+        ui,
+        "effective_topology",
+        "Topology",
+        if preview { ["Preview value", "Preview source"] } else { ["Effective value", "Active source"] },
+        &mut rows,
+        |ui, limit, cell| match cell {
+            form::Cell::Diagram => {}
+            form::Cell::Rule => {
+                ui.label("Maximum via count");
+            }
+            form::Cell::Value => {
+                ui.label(limit.to_string());
+            }
+            form::Cell::Source => {
+                let active: Vec<_> = via_count
+                    .contributions
+                    .iter()
+                    .filter(|contribution| contribution.max_via_count == *limit)
+                    .map(|contribution| {
+                        project.net_classes().get(contribution.rule).map_or_else(|| "Class".into(), |class| class_label(project, class))
+                    })
+                    .collect();
+                let names = active.join(", ");
+                let summary = if active.len() == 1 { names.clone() } else { "Shared class maximum".into() };
+                ui.add(egui::Label::new(&summary).truncate())
+                    .accessible_name(format!("{} Maximum via count: {summary}", if preview { "Preview source" } else { "Active source" }))
+                    .on_hover_text(names);
             }
         },
     );
@@ -712,6 +813,7 @@ fn resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, unit: u
         }
     }
     thermal_resolution(ui, project, result, unit, preview);
+    via_count_resolution(ui, project, result, preview);
     form::section(ui, "Details", |ui| {
         controls::collapsing(ui, "rule_sources", "Contributions and identities", false, None, |ui| {
             for property in Property::ALL {
@@ -739,6 +841,23 @@ fn resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, unit: u
                         })
                         .wrap(),
                     );
+                }
+            }
+            if let Some(via_count) = &result.max_via_count {
+                ui.strong("Maximum via count");
+                for contribution in &via_count.contributions {
+                    let active = contribution.max_via_count == via_count.max_via_count;
+                    let status = if active { ContributionStatus::Active } else { ContributionStatus::LessRestrictive };
+                    let class_name = project.net_classes().get(contribution.rule).map_or_else(|| "Class".into(), |class| class_label(project, class));
+                    let text = format!(
+                        "{} · {}: {} · {} · r{}",
+                        status_label(status),
+                        class_name,
+                        contribution.max_via_count,
+                        contribution.rule,
+                        contribution.revision
+                    );
+                    ui.add(egui::Label::new(if active { egui::RichText::new(text) } else { shell::dim(text) }).wrap());
                 }
             }
         });
@@ -1270,8 +1389,14 @@ impl PcbApp {
                 Page::Classes => {
                     if let Some(draft) = &edit.draft {
                         match draft.valid(edit.unit) {
-                            Ok((rules, thermal)) => {
-                                let mut params = json!({"name":draft.name,"rules":rules,"thermal":thermal,"expected_revision":edit.source.revision});
+                            Ok((rules, thermal, max_via_count)) => {
+                                let mut params = json!({
+                                    "name": draft.name,
+                                    "rules": rules,
+                                    "thermal": thermal,
+                                    "max_via_count": max_via_count,
+                                    "expected_revision": edit.source.revision,
+                                });
                                 if let Some(id) = draft.id {
                                     params["class"] = json!(id);
                                 }

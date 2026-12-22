@@ -62,6 +62,10 @@ pub struct Resolution {
     /// no class in the set has thermal settings, so dimensional results keep their shape.
     #[serde(skip_serializing_if = "ThermalResolution::is_empty")]
     pub thermal: ThermalResolution,
+    /// Effective per-net maximum via count across these classes. Omitted when no class in the
+    /// set authors a limit, so existing resolution payloads keep their shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_via_count: Option<ViaCountResolution>,
 }
 
 /// One zone-connection setting a class can author.
@@ -156,6 +160,37 @@ impl ThermalResolution {
             spoke_width_nm: agree(contributions.iter().filter_map(|c| c.thermal.spoke_width_nm), ThermalSetting::SpokeWidthNm, &mut conflicts),
         };
         Self { values, contributions, conflicts }
+    }
+}
+
+/// One class's authored maximum via count, qualified by its definition revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ViaCountContribution {
+    pub rule: Uuid,
+    pub revision: u32,
+    pub max_via_count: u32,
+}
+
+/// Resolved per-net maximum via count across a class set. Hard maximums intersect by taking
+/// the smallest applicable limit, retaining every contributing class in UUID order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ViaCountResolution {
+    pub max_via_count: u32,
+    pub contributions: Vec<ViaCountContribution>,
+}
+
+impl ViaCountResolution {
+    /// Resolve definitions already sorted and deduplicated by UUID. Returns `None` when no
+    /// class in the set sets a maximum via count.
+    pub(crate) fn resolve<'a>(definitions: impl IntoIterator<Item = &'a Definition>) -> Option<Self> {
+        let contributions: Vec<_> = definitions
+            .into_iter()
+            .filter_map(|class| {
+                class.max_via_count.map(|max_via_count| ViaCountContribution { rule: class.id, revision: class.revision, max_via_count })
+            })
+            .collect();
+        let max_via_count = contributions.iter().map(|contribution| contribution.max_via_count).min()?;
+        Some(Self { max_via_count, contributions })
     }
 }
 
@@ -307,6 +342,21 @@ impl Project {
         Ok(ThermalResolution::resolve(definitions))
     }
 
+    /// Resolve only the maximum via count of explicit class IDs, without board defaults or
+    /// dimensional work. Multiple classes take the strictest (smallest) limit. Unknown IDs are
+    /// errors and repeated IDs count once.
+    pub fn resolve_class_via_count(&self, classes: &[Uuid]) -> Result<Option<ViaCountResolution>, CommandError> {
+        if classes.len() > MAX_CLASSES {
+            return Err(CommandError::InvalidParams("Too many explicit class IDs.".into()));
+        }
+        let classes: BTreeSet<_> = classes.iter().copied().collect();
+        let definitions = classes
+            .iter()
+            .map(|id| self.net_classes.get(*id).ok_or_else(|| CommandError::NotFound(format!("Unknown net class {id}."))))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ViaCountResolution::resolve(definitions))
+    }
+
     /// Resolve explicit class IDs with built-ins or an explicitly addressed board's defaults.
     /// Classes tighten hard bounds; equally specific differing preferences are conflicts. Board
     /// defaults replace built-ins as in #242, but cannot weaken class limits. Unknown/foreign IDs
@@ -347,6 +397,7 @@ impl Project {
             contributions: BTreeMap::new(),
             conflicts: Vec::new(),
             thermal: ThermalResolution::resolve(definitions.iter().copied()),
+            max_via_count: ViaCountResolution::resolve(definitions.iter().copied()),
         };
         for property in Property::ALL {
             let base = property.value(&defaults);

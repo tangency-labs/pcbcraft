@@ -8,10 +8,13 @@ mod resolve;
 mod tests;
 
 use crate::{Project, board::track};
-pub(crate) use commands::{clearances_schema, parse_clearances, parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
+pub(crate) use commands::{
+    clearances_schema, max_via_count_schema, parse_clearances, parse_max_via_count, parse_set, parse_thermal, rules_schema, set_schema,
+    thermal_schema,
+};
 pub use resolve::{
     ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution,
-    ThermalSetting,
+    ThermalSetting, ViaCountContribution, ViaCountResolution,
 };
 pub(crate) use resolve::{pair_clearance, relationships};
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,8 @@ use uuid::Uuid;
 
 /// Bound authored catalog and request work independently of schematic or board size.
 pub const MAX_CLASSES: usize = 256;
+/// Largest per-net maximum via count a class may author; 0 forbids vias on the net.
+pub const MAX_VIA_COUNT: u32 = 1000;
 /// Catalog record carrying at least one class-to-class clearance. Written only when some class
 /// has a `clearance_to` entry, so other catalogs keep their existing bytes.
 pub const PAIR_FORMAT: &str = "pcbcraft-net-classes/6";
@@ -207,6 +212,10 @@ pub const FORMAT: &str = "pcbcraft-net-classes/1";
 pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
 /// Plated drill and slot overrides, optionally alongside thermal settings.
 pub const HOLE_FORMAT: &str = "pcbcraft-net-classes/7";
+/// Catalog format written only when at least one class sets a maximum via count. It is
+/// [`HOLE_FORMAT`] with its drill and slot overrides optional, plus the optional `max_via_count`
+/// field on a definition, so earlier builds refuse the limit by version instead of dropping it.
+pub const VIA_COUNT_FORMAT: &str = "pcbcraft-net-classes/8";
 
 /// Sparse class thermal intent for pads that join a zone of a net in the class. It mirrors the
 /// zone's own `connection`, `thermal_gap_nm` and `spoke_width_nm` settings, which it replaces for
@@ -242,6 +251,14 @@ pub fn validate_thermal(thermal: &Thermal) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse maximum via counts outside the supported range. `None` means no class opinion.
+pub fn validate_max_via_count(max_via_count: Option<u32>) -> Result<(), String> {
+    if max_via_count.is_some_and(|count| count > MAX_VIA_COUNT) {
+        return Err(format!("max_via_count must be an integer from 0 to {MAX_VIA_COUNT}."));
+    }
+    Ok(())
+}
+
 /// One independently revisioned rule set, addressed by UUID rather than display name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +278,9 @@ pub struct Definition {
     /// Zone connection intent for pads of this class's nets; stored from [`THERMAL_FORMAT`] onward.
     #[serde(default, skip_serializing_if = "Thermal::is_empty")]
     pub thermal: Thermal,
+    /// Optional maximum number of vias allowed on each net in this class; stored only in [`VIA_COUNT_FORMAT`].
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub max_via_count: Option<u32>,
 }
 
 /// Class-to-class minimum clearances in integer nanometres, keyed by the other class's UUID.
@@ -380,13 +400,23 @@ impl Catalog {
         self.definitions.iter().any(|class| !class.thermal.is_empty())
     }
 
+    /// Whether any class carries a maximum via count, which selects [`VIA_COUNT_FORMAT`].
+    pub fn has_max_via_count(&self) -> bool {
+        self.definitions.iter().any(|class| class.max_via_count.is_some())
+    }
+
+    /// Whether any class overrides a plated drill or slot width limit.
     pub(crate) fn has_hole_limits(&self) -> bool {
         self.definitions.iter().any(|class| has_hole_limits(&class.rules))
     }
 
-    /// Select the oldest format supporting all saved properties, including mixed catalogs.
+    /// Select the oldest format supporting all saved properties, including mixed catalogs:
+    /// [`VIA_COUNT_FORMAT`] when any class carries a maximum via count, else [`HOLE_FORMAT`] for a
+    /// drill or slot override, else [`PAIR_FORMAT`], [`THERMAL_FORMAT`] or [`FORMAT`].
     pub fn content_format(&self) -> &'static str {
-        if self.has_hole_limits() {
+        if self.has_max_via_count() {
+            VIA_COUNT_FORMAT
+        } else if self.has_hole_limits() {
             HOLE_FORMAT
         } else if self.definitions.iter().any(|class| !class.clearance_to.is_empty()) {
             PAIR_FORMAT
@@ -405,7 +435,10 @@ impl Catalog {
     /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite records.
     /// Class-to-class entries must name another existing class with a supported clearance.
     pub fn validate(&self) -> Result<(), String> {
-        if self.format != HOLE_FORMAT && self.has_hole_limits() {
+        if self.format != VIA_COUNT_FORMAT && self.has_max_via_count() {
+            return Err(format!("Class maximum via count requires {VIA_COUNT_FORMAT}."));
+        }
+        if !matches!(self.format.as_str(), HOLE_FORMAT | VIA_COUNT_FORMAT) && self.has_hole_limits() {
             return Err(format!("Class drill and slot limits require {HOLE_FORMAT}."));
         }
         if self.format == FORMAT && self.has_thermal() {
@@ -414,11 +447,15 @@ impl Catalog {
         if self.format == THERMAL_FORMAT && !self.has_thermal() {
             return Err(format!("Unsupported net-class format: {THERMAL_FORMAT} requires class thermal settings."));
         }
+        if self.format == VIA_COUNT_FORMAT && !self.has_max_via_count() {
+            return Err(format!("Unsupported net-class format: {VIA_COUNT_FORMAT} requires a class maximum via count."));
+        }
         crate::named_catalog::validate(&self.format, self.required_format(), "net-class", "class", &self.definitions)?;
         let ids: BTreeSet<Uuid> = self.definitions.iter().map(|class| class.id).collect();
         for class in &self.definitions {
             validate_rules(&class.rules)?;
             validate_thermal(&class.thermal)?;
+            validate_max_via_count(class.max_via_count)?;
             if class.clearance_to.keys().any(|other| *other == class.id || !ids.contains(other)) {
                 return Err("Class-to-class clearances must name a different existing class.".into());
             }

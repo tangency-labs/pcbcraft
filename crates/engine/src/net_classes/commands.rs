@@ -81,6 +81,25 @@ pub(crate) fn parse_thermal(value: &Value) -> Result<Thermal, CommandError> {
     Ok(thermal)
 }
 
+/// Optional per-net maximum via count schema; `null` clears an existing limit on update.
+pub(crate) fn max_via_count_schema() -> Value {
+    json!({"type":["integer","null"],"minimum":0,"maximum":MAX_VIA_COUNT})
+}
+
+/// Parse and range-check an optional maximum via count; `null` clears any class opinion.
+pub(crate) fn parse_max_via_count(value: &Value) -> Result<Option<u32>, CommandError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(count) = value.as_u64() else {
+        return Err(CommandError::InvalidParams(format!("max_via_count must be null or an integer from 0 to {MAX_VIA_COUNT}.")));
+    };
+    let count =
+        u32::try_from(count).map_err(|_| CommandError::InvalidParams(format!("max_via_count must be an integer from 0 to {MAX_VIA_COUNT}.")))?;
+    validate_max_via_count(Some(count)).map_err(CommandError::InvalidParams)?;
+    Ok(Some(count))
+}
+
 /// Explicit sets may be empty; repetitions are rejected at the command boundary.
 pub(crate) fn set_schema() -> Value {
     json!({"type":"array","maxItems":MAX_CLASSES,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
@@ -172,6 +191,11 @@ impl Session {
                 Some(value) => parse_thermal(value)?,
                 None => catalog.get(id).map(|class| class.thermal).unwrap_or_default(),
             };
+            // Omitted `max_via_count` keeps the current limit; `null` clears it.
+            let max_via_count = match params.get("max_via_count") {
+                Some(value) => parse_max_via_count(value)?,
+                None => catalog.get(id).and_then(|class| class.max_via_count),
+            };
             // Omitted on update keeps the existing entries; an explicit {} clears them.
             let supplied = params.get("clearance_to").map(parse_clearances).transpose()?;
             let (revision, clearance_to) = if command == CREATE {
@@ -179,17 +203,22 @@ impl Session {
             } else {
                 let previous = catalog.get(id).ok_or_else(|| CommandError::NotFound("Unknown net class.".into()))?;
                 let clearance_to = supplied.unwrap_or_else(|| previous.clearance_to.clone());
-                if previous.name == name && previous.rules == rules && previous.clearance_to == clearance_to && previous.thermal == thermal {
+                if previous.name == name
+                    && previous.rules == rules
+                    && previous.clearance_to == clearance_to
+                    && previous.thermal == thermal
+                    && previous.max_via_count == max_via_count
+                {
                     return Ok(());
                 }
                 (previous.revision.checked_add(1).ok_or_else(|| CommandError::CapExceeded("Class revision exhausted.".into()))?, clearance_to)
             };
             let authored_intent = catalog.get(id).map(|class| class.authored_intent.clone()).unwrap_or_default();
             catalog.definitions.retain(|class| class.id != id);
-            catalog.definitions.push(Definition { id, revision, name, rules, authored_intent, clearance_to, thermal });
+            catalog.definitions.push(Definition { id, revision, name, rules, authored_intent, clearance_to, thermal, max_via_count });
         }
         catalog.definitions.sort_by_key(|class| class.id);
-        // Both class-to-class clearances and thermal settings select the catalog format.
+        // Via limits, class-to-class clearances and thermal settings select the catalog format.
         catalog.format = catalog.content_format().into();
         catalog.validate().map_err(CommandError::InvalidParams)?;
         let mut candidate =

@@ -311,6 +311,11 @@ pub enum Kind {
     ParallelRun,
     /// A saved parallel run limit names a net class that no longer exists, so it was not checked.
     ParallelRunUnavailable,
+    /// A routed net carries more vias than its net-class maximum via count allows.
+    ViaCount,
+    /// A net with a maximum via count could not be measured (incomplete, shorted, looped,
+    /// connected through a copper pour, or unresolved topology).
+    ViaCountUnavailable,
     /// A decoupling capacitor is farther from its supply pin than its tie or the project allows.
     DecouplingDistance,
     /// A decoupling tie names a part or pin that is gone, or no pads that share a net, or pads
@@ -324,7 +329,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 41] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -360,6 +365,8 @@ impl Kind {
         Self::MaskSliverUnavailable,
         Self::ParallelRun,
         Self::ParallelRunUnavailable,
+        Self::ViaCount,
+        Self::ViaCountUnavailable,
         Self::DecouplingDistance,
         Self::DecouplingUnavailable,
         Self::RuleArea,
@@ -525,7 +532,13 @@ impl Findings {
     /// of that kind. Findings covered by board waivers are set aside here for all kinds.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
         let Some(violation) = self.waivers.take(violation) else { return };
-        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
+        // A via count finding lists every via of its net; its digest keeps the cursor bounded.
+        let items = if matches!(violation.kind, Kind::ViaCount | Kind::ViaCountUnavailable) {
+            Cursor::compact_tag(&violation)
+        } else {
+            violation.items.clone()
+        };
+        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, items, ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
@@ -602,9 +615,9 @@ pub(super) struct ConnectivityCounts {
 /// connectivity, say), report one `UnconnectedUnavailable` finding with the reason instead,
 /// so a board whose connections were not checked never looks fully routed. A board without
 /// footprints has nothing to connect.
-fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest, String>, found: &mut Findings) {
+fn push_unrouted(view: BoardView<'_>, ratsnest: &Result<super::ratsnest::Ratsnest, String>, found: &mut Findings) {
     let lines = match ratsnest {
-        Ok(ratsnest) => ratsnest.lines,
+        Ok(ratsnest) => &ratsnest.lines,
         Err(reason) => {
             if view.footprints().next().is_some() {
                 found.push(Violation {
@@ -623,7 +636,7 @@ fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest
     };
     let baseline = view.project().board.baseline.as_deref();
     let mut names: BTreeMap<usize, Option<String>> = BTreeMap::new();
-    for line in &lines {
+    for line in lines {
         let name = names.entry(line.net).or_insert_with(|| baseline.and_then(|baseline| baseline.net_name(line.net))).clone();
         found.push(unrouted(name, line));
     }
@@ -1077,9 +1090,19 @@ impl BoardView<'_> {
             }
         }
 
-        let ratsnest = self.ratsnest();
+        // The captured fill's copper, as the resumable job uses: a peer replacing the live fill
+        // slot during this check cannot change which nets this report calls complete.
+        let ratsnest = match &fill {
+            Some(fill) => self.ratsnest_with_copper(&fill.copper),
+            None => self.ratsnest(),
+        };
         let connectivity = ratsnest.as_ref().ok().map(|result| ConnectivityCounts { airwires: result.lines.len(), missing: result.missing.len() });
-        push_unrouted(self, ratsnest, &mut found);
+        push_unrouted(self, &ratsnest, &mut found);
+        let ratsnest_summary = if self.project().net_classes().has_max_via_count() {
+            via_count::RatsnestSummary::from_ratsnest(self, &ratsnest)
+        } else {
+            via_count::RatsnestSummary::Ready(Default::default())
+        };
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
@@ -1102,6 +1125,8 @@ impl BoardView<'_> {
         while !drills.step(&geometry, 4096, &mut found) {}
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
+        let mut via_counts = via_count::ViaCountCheck::new(self, &geometry, members, ratsnest_summary);
+        while !via_counts.step(self, &geometry, fill.as_ref(), usize::MAX, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
 
         (found.finish(self, effective, class_rules), connectivity)
@@ -2703,6 +2728,10 @@ mod mask_bridge_tests;
 mod mask_tests;
 #[cfg(test)]
 mod parallel_tests;
+
+mod via_count;
+#[cfg(test)]
+mod via_count_tests;
 
 mod courtyard;
 pub(super) mod curved_outline;

@@ -95,7 +95,7 @@ impl BoardRules {
     }
 }
 
-/// One net class, without its revision, its nets and its electrical intent.
+/// One net class, without its revision, its nets, its electrical intent and its maximum via count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassRules {
@@ -117,11 +117,11 @@ pub struct ClassRules {
 impl ClassRules {
     /// The portable part of a saved class.
     fn of(class: &Definition) -> Self {
-        let Definition { id, revision: _, name, rules, authored_intent: _, clearance_to, thermal } = class;
+        let Definition { id, revision: _, name, rules, authored_intent: _, clearance_to, thermal, max_via_count: _ } = class;
         Self { id: *id, name: name.clone(), rules: rules.clone(), clearance_to: clearance_to.clone(), thermal: *thermal }
     }
 
-    /// A new class record with these rules and no electrical intent.
+    /// A new class record with these rules, no electrical intent and no maximum via count.
     fn definition(&self) -> Definition {
         Definition {
             id: self.id,
@@ -131,6 +131,7 @@ impl ClassRules {
             authored_intent: Default::default(),
             clearance_to: self.clearance_to.clone(),
             thermal: self.thermal,
+            max_via_count: None,
         }
     }
 }

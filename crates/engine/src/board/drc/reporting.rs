@@ -53,6 +53,11 @@ impl Violation {
         }
     }
 
+    /// The rule this finding was checked against, as `(rule_id, rule_source)`. An authored
+    /// limit names its field and where its value came from, such as `sources`, `class_rules`,
+    /// `pad`, `net_classes` (a class maximum via count), `parallel_runs`, `tie` or `project`.
+    /// A built-in predicate with no authored value, such as a via count that could not be
+    /// measured, is `implicit`. `None` only when a dimension kind has no rule property.
     fn rule(&self) -> Option<(&'static str, &'static str)> {
         use crate::board::rules::Field;
         use Kind::*;
@@ -77,6 +82,8 @@ impl Violation {
             SilkscreenClearance => ("pad_clearance_nm", "silkscreen"),
             ParallelRun => ("length_nm", "parallel_runs"),
             ParallelRunUnavailable => ("parallel_class_resolution", "parallel_runs"),
+            ViaCount => ("max_via_count", "net_classes"),
+            ViaCountUnavailable => implicit("via_count_availability"),
             DecouplingDistance => ("max_distance_nm", if self.origin == Origin::Project { "project" } else { "tie" }),
             ThermalSpokes => implicit("min_thermal_spokes"),
             ZoneNetUnavailable => implicit("zone_net_resolution"),

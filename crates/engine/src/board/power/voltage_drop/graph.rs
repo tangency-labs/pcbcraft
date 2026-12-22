@@ -847,6 +847,22 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
 /// One authored zone with its outline material, or the kernel's refusal of that outline.
 type ZoneOutline<'a> = (&'a Zone, Result<Regions, String>);
 
+/// Owned or borrowed board geometry so callers like DRC can reuse geometry already built.
+enum CopperGeometry<'a> {
+    Owned(BoardGeometry),
+    Borrowed(&'a BoardGeometry),
+}
+
+impl CopperGeometry<'_> {
+    /// Read the underlying board geometry regardless of ownership.
+    fn as_ref(&self) -> &BoardGeometry {
+        match self {
+            Self::Owned(geometry) => geometry,
+            Self::Borrowed(geometry) => geometry,
+        }
+    }
+}
+
 /// Board-wide inputs of [`topology`], prepared once and shared by every net a request
 /// examines: the board geometry with its routed items, the zone fill, the authored copper by
 /// identity and each net membership's items. Building a net's topology from them costs that
@@ -854,13 +870,13 @@ type ZoneOutline<'a> = (&'a Zone, Result<Regions, String>);
 /// per preparation; the cache makes this type single-threaded.
 pub(crate) struct BoardCopper<'a> {
     view: BoardView<'a>,
-    geometry: BoardGeometry,
+    geometry: CopperGeometry<'a>,
     fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
     tracks: BTreeMap<Uuid, &'a Track>,
     arcs: BTreeMap<Uuid, &'a ArcTrack>,
     vias: BTreeMap<Uuid, &'a Via>,
     /// Indices of the non-mechanical geometry items of each intended net membership, ascending.
-    by_membership: BTreeMap<usize, Vec<usize>>,
+    by_membership: std::borrow::Cow<'a, BTreeMap<usize, Vec<usize>>>,
     /// Every authored zone's outline, built by [`BoardCopper::outlines`] when a net without a
     /// current fill first needs [`ZoneCopper::TouchedFillOrOutline`] contacts.
     outlines: OnceCell<Vec<ZoneOutline<'a>>>,
@@ -884,10 +900,59 @@ impl<'a> BoardCopper<'a> {
             tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
             arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
             vias: view.vias().iter().map(|via| (via.id, via)).collect(),
-            geometry,
-            by_membership,
+            geometry: CopperGeometry::Owned(geometry),
+            by_membership: std::borrow::Cow::Owned(by_membership),
             outlines: OnceCell::new(),
         })
+    }
+
+    /// Reuse board geometry, optional zone fill and the caller's index of non-mechanical item
+    /// indices per membership (ascending, as [`Self::prepare`] builds it) already prepared by
+    /// the caller (such as DRC). Only memberships in that index can be examined, and only after
+    /// [`Self::admit`] resolved their copper: the identity maps start empty, so building this
+    /// costs no pass over the board's tracks, arcs and vias.
+    pub(in crate::board) fn from_geometry(
+        view: BoardView<'a>,
+        geometry: &'a BoardGeometry,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        by_membership: &'a BTreeMap<usize, Vec<usize>>,
+    ) -> Self {
+        #[cfg(test)]
+        PREPARED.with(|count| count.set(count.get() + 1));
+        Self {
+            view,
+            fill,
+            tracks: BTreeMap::new(),
+            arcs: BTreeMap::new(),
+            vias: BTreeMap::new(),
+            geometry: CopperGeometry::Borrowed(geometry),
+            by_membership: std::borrow::Cow::Borrowed(by_membership),
+            outlines: OnceCell::new(),
+        }
+    }
+
+    /// Resolve the routed copper of `membership` from `slots` into the identity maps, so its
+    /// topology finds every track, arc and via. Costs that net's copper, not a board pass; a
+    /// slot that no longer names an object is skipped and the topology reports it unknown.
+    pub(in crate::board) fn admit(&mut self, membership: usize, slots: &BTreeMap<Uuid, CopperSlot>) {
+        let Self { view, geometry, tracks, arcs, vias, by_membership, .. } = self;
+        let view = *view;
+        let geometry = geometry.as_ref();
+        for &index in by_membership.get(&membership).map(Vec::as_slice).unwrap_or_default() {
+            let Some(id) = geometry.items.get(index).and_then(|item| item.name.parse::<Uuid>().ok()) else {
+                continue;
+            };
+            let resolved = match slots.get(&id) {
+                Some(&CopperSlot::Track(at)) => view.tracks().get(at).map(|track| tracks.insert(id, track)).is_some(),
+                Some(&CopperSlot::Arc(at)) => view.arc_tracks().get(at).map(|arc| arcs.insert(id, arc)).is_some(),
+                Some(&CopperSlot::Via(at)) => view.vias().get(at).map(|via| vias.insert(id, via)).is_some(),
+                None => false,
+            };
+            #[cfg(test)]
+            IDENTITIES.with(|count| count.set(count.get() + usize::from(resolved)));
+            #[cfg(not(test))]
+            let _ = resolved;
+        }
     }
 
     /// Every authored zone with its outline material, built on the first call. A refused
@@ -901,13 +966,14 @@ impl<'a> BoardCopper<'a> {
     /// of fill contacts while no completed fill is current. Candidates come from the
     /// membership's prepared items, so this costs the net's copper times its zones. A refused
     /// outline or contact test of a `net` zone is an `Unavailable` error.
-    fn outline_contacts(&self, membership: usize, net: Uuid) -> Result<BTreeSet<usize>, CommandError> {
+    pub(crate) fn outline_contacts(&self, membership: usize, net: Uuid) -> Result<BTreeSet<usize>, CommandError> {
+        let geometry = self.geometry.as_ref();
         let mut touched = BTreeSet::new();
         let items = self.by_membership.get(&membership).map(Vec::as_slice).unwrap_or_default();
         for (zone, outline) in self.outlines().iter().filter(|(zone, _)| zone.net == net) {
             let outline = outline.as_ref().map_err(|error| CommandError::Unavailable(error.clone()))?;
             for &index in items {
-                let item = &self.geometry.items[index];
+                let item = &geometry.items[index];
                 if touched.contains(&index) || !item.layers.iter().any(|layer| zone.layers.contains(layer)) {
                     continue;
                 }
@@ -924,6 +990,91 @@ impl<'a> BoardCopper<'a> {
 thread_local! {
     /// Board-wide preparations on this thread, so tests can show a request prepares once.
     pub(crate) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Track, arc and via identity entries resolved on this thread, so tests can show a check
+    /// resolves each copper object once however many steps it takes.
+    pub(crate) static IDENTITIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where one routed copper object sits in its board list. A caller that checks nets over
+/// several steps keeps these slots, so each step resolves only the copper it examines.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::board) enum CopperSlot {
+    Track(usize),
+    Arc(usize),
+    Via(usize),
+}
+
+/// Slots of the routed copper among the geometry `items`, by identity, from one pass over the
+/// board's tracks, arcs and vias.
+pub(in crate::board) fn copper_slots(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    items: impl IntoIterator<Item = usize>,
+) -> BTreeMap<Uuid, CopperSlot> {
+    let wanted: BTreeSet<Uuid> = items.into_iter().filter_map(|index| geometry.items.get(index)).filter_map(|item| item.name.parse().ok()).collect();
+    let tracks = view.tracks().iter().enumerate().map(|(at, track)| (track.id, CopperSlot::Track(at)));
+    let arcs = view.arc_tracks().iter().enumerate().map(|(at, arc)| (arc.id, CopperSlot::Arc(at)));
+    let vias = view.vias().iter().enumerate().map(|(at, via)| (via.id, CopperSlot::Via(at)));
+    tracks.chain(arcs).chain(vias).filter(|(id, _)| wanted.contains(id)).collect()
+}
+
+/// Same-net copper pairs whose contours overlap on a shared layer, in walk order. The
+/// quadratic walk runs in slices so a resumable caller can yield inside one large net.
+pub(in crate::board) struct ContactScan {
+    members: Vec<usize>,
+    bounds: Vec<[f64; 4]>,
+    outer: usize,
+    inner: usize,
+    contacts: Vec<(usize, usize)>,
+}
+
+impl ContactScan {
+    /// A scan of `members` (ascending geometry item indices). A net above
+    /// [`MAX_NET_COPPER`] builds no contacts, so its scan starts done.
+    pub(in crate::board) fn new(geometry: &BoardGeometry, members: Vec<usize>) -> Self {
+        let bounds =
+            if members.len() > MAX_NET_COPPER { Vec::new() } else { members.iter().map(|&index| geometry.items[index].contour.bounds()).collect() };
+        Self { members, bounds, outer: 0, inner: 1, contacts: Vec::new() }
+    }
+
+    /// Whether every pair has been examined.
+    pub(in crate::board) fn is_done(&self) -> bool {
+        self.outer >= self.bounds.len()
+    }
+
+    /// Examine up to `budget` pairs (at least one while any remain) and return how many.
+    /// The axis-aligned bounds prefilter keeps far-apart pairs cheap; the capsule test
+    /// decides the rest.
+    pub(in crate::board) fn advance(&mut self, geometry: &BoardGeometry, budget: usize) -> usize {
+        let mut examined = 0usize;
+        while examined < budget.max(1) && !self.is_done() {
+            if self.inner >= self.bounds.len() {
+                self.outer += 1;
+                self.inner = self.outer + 1;
+                continue;
+            }
+            let (outer, inner) = (self.outer, self.inner);
+            self.inner += 1;
+            examined += 1;
+            let (a, b) = (self.members[outer], self.members[inner]);
+            let (left, right) = (&geometry.items[a], &geometry.items[b]);
+            if !left.layers.iter().any(|layer| right.layers.contains(layer)) {
+                continue;
+            }
+            let (outer_bounds, inner_bounds) = (self.bounds[outer], self.bounds[inner]);
+            if outer_bounds[2] < inner_bounds[0]
+                || inner_bounds[2] < outer_bounds[0]
+                || outer_bounds[3] < inner_bounds[1]
+                || inner_bounds[3] < outer_bounds[1]
+            {
+                continue;
+            }
+            if left.contour.overlaps(&right.contour) {
+                self.contacts.push((a, b));
+            }
+        }
+        examined
+    }
 }
 
 /// [`topology`] of one net membership from inputs prepared by [`BoardCopper::prepare`].
@@ -934,7 +1085,20 @@ pub(crate) fn topology_in(
     persistent_net: Option<Uuid>,
     zones: ZoneCopper,
 ) -> Result<Topology, CommandError> {
+    topology_scanned(copper, membership, persistent_net, zones, None)
+}
+
+/// [`topology_in`] that reuses `scan` when it is finished and covers exactly this net's
+/// copper; any other scan is ignored and the contacts are scanned whole.
+pub(in crate::board) fn topology_scanned(
+    copper: &BoardCopper<'_>,
+    membership: usize,
+    persistent_net: Option<Uuid>,
+    zones: ZoneCopper,
+    scan: Option<&ContactScan>,
+) -> Result<Topology, CommandError> {
     let BoardCopper { view, geometry, fill, tracks, arcs, vias, by_membership, outlines: _ } = copper;
+    let geometry = geometry.as_ref();
     let fill = match zones {
         ZoneCopper::Ignore => None,
         _ => fill.as_ref(),
@@ -1057,31 +1221,19 @@ pub(crate) fn topology_in(
         }
     }
 
-    // Contacts: every same-net item pair whose contours overlap on a shared layer.
-    // The axis-aligned bounds prefilter keeps the quadratic walk cheap for the
-    // far-apart pairs; the capsule test decides the rest.
-    let bounds: Vec<[f64; 4]> = member_items.iter().map(|&index| geometry.items[index].contour.bounds()).collect();
-    for outer in 0..member_items.len() {
-        for inner in outer + 1..member_items.len() {
-            let (a, b) = (member_items[outer], member_items[inner]);
-            let (left, right) = (&geometry.items[a], &geometry.items[b]);
-            let shared = left.layers.iter().filter(|layer| right.layers.contains(layer)).count();
-            if shared == 0 {
-                continue;
-            }
-            let (outer_bounds, inner_bounds) = (bounds[outer], bounds[inner]);
-            if outer_bounds[2] < inner_bounds[0]
-                || inner_bounds[2] < outer_bounds[0]
-                || outer_bounds[3] < inner_bounds[1]
-                || inner_bounds[3] < outer_bounds[1]
-            {
-                continue;
-            }
-            if !left.contour.overlaps(&right.contour) {
-                continue;
-            }
-            join_pair(&mut builder, geometry, a, b, tracks, arcs)?;
+    // Contacts: a finished scan of these same members, else a whole scan now.
+    let fresh;
+    let scan = match scan {
+        Some(scan) if scan.is_done() && scan.members == member_items => scan,
+        _ => {
+            let mut whole = ContactScan::new(geometry, member_items.clone());
+            whole.advance(geometry, usize::MAX);
+            fresh = whole;
+            &fresh
         }
+    };
+    for &(a, b) in &scan.contacts {
+        join_pair(&mut builder, geometry, a, b, tracks, arcs)?;
     }
     // The drop model treats a land as an ideal conductor that shorts copper drawn inside
     // it; the route measurements count that copper as drawn track length.

@@ -98,6 +98,26 @@ the least, and remove a narrower dam, which joins the openings and invites solde
 The rule does not change mask expansion or gang openings; that stays a design decision.
 Copper slivers in zone fill are covered by the zone's minimum width.
 
+## Maximum via count
+
+A net class may specify a [maximum via count](../formats/net-classes.md#maximum-via-count)
+(`max_via_count`, `0` to `1000`). When a net belongs to one or more classes that set
+a limit, DRC checks the net against the strictest (smallest) limit:
+
+- A fully routed net without loops, shorts or copper pours whose via count exceeds
+  the limit produces a `via_count` finding naming the net, the measured via count
+  and the limit, and listing the net's vias. Equality passes.
+- An incomplete net (unrouted airwires, unplaced or unmapped terminals, or
+  disconnected copper/via islands), a shorted net, a net with a copper loop, a net
+  touching a same-net copper pour (filled island or unfilled zone outline), or a net
+  whose topology cannot be resolved produces a `via_count_unavailable` finding with
+  the reason instead of passing. So does a net whose terminals are not all in the
+  board's accepted connectivity, that joins nets the board accepted separately, or
+  that the schematic split from a net the board accepted as one, until the board
+  update is accepted.
+- Limits follow each net's own class bindings and never leak onto neighboring nets
+  across a short.
+
 ## Parallel runs
 
 Clearance says how close two nets may get, not for how long. A parallel run limit says that
