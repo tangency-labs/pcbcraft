@@ -1867,11 +1867,11 @@ fn a_continued_route_keeps_its_class_width() {
     add(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
     let bend = p(b.x_nm, 6_000_000);
     let segment = json!({"kind":"segment","start":b,"end":bend,"layer":layer,"width_nm":500_000});
-    let width = |s: &Session, fixed: Value| {
+    let width = |s: &mut Session, fixed: Value| {
         let params = json!({"from":bend,"to":p(-2_000_000, 6_000_000),"layer":layer,"fixed":fixed});
         s.execute(PLAN_ROUTE, &params).unwrap()["route_plan"]["width_nm"].as_i64().unwrap()
     };
-    assert_eq!(width(&s, json!([segment])), 500_000);
-    assert_eq!(width(&s, json!([segment, {"kind":"via","at":bend,"diameter_nm":600_000}])), 500_000);
-    assert_ne!(width(&s, json!([])), 500_000, "free space without a pickup uses board defaults");
+    assert_eq!(width(&mut s, json!([segment])), 500_000);
+    assert_eq!(width(&mut s, json!([segment, {"kind":"via","at":bend,"diameter_nm":600_000}])), 500_000);
+    assert_ne!(width(&mut s, json!([])), 500_000, "free space without a pickup uses board defaults");
 }
