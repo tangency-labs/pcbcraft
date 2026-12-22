@@ -6,7 +6,8 @@ thermal and enclosure tools read: a board file (`.emn`) and a library file
 reviewing returned placement changes are later slices. Where both tools support
 STEP, STEP carries real geometry and is the better choice.
 The command edits nothing and works headless and live, with `inspect: false`
-keeping its reply.
+keeping its reply. The live editor refuses a reply over 16 MiB with
+`cap_exceeded`; save the project and run the command headless for such a board.
 
 The files are written from the public IDF 3.0 specification (revision 1). They
 were not derived from any other EDA tool's exporter.
@@ -97,6 +98,7 @@ still written, because they belong to the board.
 | `partial_via` | Blind or buried vias, which IDF drilled holes cannot describe |
 | `hole_machining` | Counterbores or countersinks; their pilot holes are written |
 | `keepout_net_exception` | Route or via keepouts written for every net although their rule area lets the net of a named pad through; a named pad without a net lets nothing through and is not counted |
+| `via_keepout_layers` | Via keepouts written for a via on any layer although their rule area covers only some copper layers; an IDF via keepout names no layers |
 | `keepout_opening` | Footprint rule areas with openings, left out |
 | `keepout_layers` | Keepouts on a copper layer set IDF cannot name |
 | `keepout_restriction` | Pour and pad restrictions of footprint rule areas, which have no IDF keepout; the area's other restrictions are still written |

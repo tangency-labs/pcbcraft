@@ -313,7 +313,7 @@ impl BoardView<'_> {
         let (top, bottom) = (order.first().copied(), order.last().copied());
         let wanted = [Restriction::Tracks, Restriction::Vias, Restriction::Footprints];
         let areas = super::footprint_rule_area::placed(self, |area| area.disallow.iter().any(|rule| wanted.contains(rule)))?;
-        let (mut keepouts, mut with_openings, mut unsided, mut net_exceptions) = (0, 0, 0, 0);
+        let (mut keepouts, mut with_openings, mut unsided, mut net_exceptions, mut scoped_vias) = (0, 0, 0, 0, 0);
         for placed in &areas {
             let area = &placed.area;
             if !area.holes.is_empty() {
@@ -366,6 +366,8 @@ impl BoardView<'_> {
                 keepouts += 1;
                 // A footprint restriction has no net, and named pads without a net let nothing through.
                 net_exceptions += usize::from(*rule != Restriction::Footprints && !placed.exception.nets().is_empty());
+                // A via keepout record names no layers, so one on some copper layers widens to all.
+                scoped_vias += usize::from(*rule == Restriction::Vias && !order.iter().all(|layer| area.layers.contains(layer)));
             }
         }
         left_out(&mut findings, "keepout_opening", with_openings, "footprint rule areas with openings");
@@ -375,6 +377,12 @@ impl BoardView<'_> {
             "keepout_net_exception",
             net_exceptions,
             "route or via keepouts whose pad-net exception IDF cannot carry; they are written for every net",
+        );
+        left_out(
+            &mut findings,
+            "via_keepout_layers",
+            scoped_vias,
+            "copper layer limits of via keepouts, which IDF cannot name; they are written for a via on any layer",
         );
         let unsupported = footprints
             .iter()

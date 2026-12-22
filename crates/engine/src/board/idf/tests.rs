@@ -358,9 +358,9 @@ fn content_idf_cannot_carry_is_reported() {
 
     let report = export(&mut s);
     let kinds: Vec<_> = report["findings"].as_array().unwrap().iter().map(|finding| finding["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["outline_piece", "no_height", "courtyard_bounds", "no_courtyard"], "{report:#}");
+    assert_eq!(kinds, ["outline_piece", "via_keepout_layers", "no_height", "courtyard_bounds", "no_courtyard"], "{report:#}");
     let references: Vec<String> = view(&s).footprints().map(|footprint| footprint.reference.to_string()).collect();
-    assert_eq!(report["findings"][3]["reference"], json!(references[8]));
+    assert_eq!(report["findings"][4]["reference"], json!(references[8]));
     let emp = file(&report, ".emp");
     let boxed = sections(&emp, ".ELECTRICAL").into_iter().find(|part| part[1].starts_with("\"boxed body\"")).unwrap();
     // The 6 x 2 mm rectangle turned 90 degrees spans 2 x 6 mm; with the polyline (-1..2, -0.5..1
@@ -575,4 +575,25 @@ fn a_pad_net_exception_of_a_keepout_is_reported() {
     assert_eq!(listed.len(), 1, "{report:#}");
     // The two route keepouts whose pad 1 has a net; the placement keepouts have no net.
     assert_eq!(listed[0]["count"], json!(2), "{report:#}");
+}
+
+/// An IDF via keepout names no layers, so one that covers only some copper layers is still
+/// written, as a keepout for every via, and counted in a finding. One on every copper layer
+/// loses nothing and is not counted.
+#[test]
+fn a_via_keepout_on_some_copper_layers_is_reported() {
+    // The fixture's "flat" part forbids vias on its mounting layer only.
+    let mut s = board();
+    let listed = export(&mut s);
+    let listed = findings_of(&listed, "via_keepout_layers");
+    assert_eq!(listed.len(), 1, "{listed:#?}");
+    assert_eq!(listed[0]["count"], json!(1));
+    let mut through = definition("through", None, true);
+    through.rule_areas[0].layers = vec![CopperSelector::Mounting, CopperSelector::Opposite];
+    through.rule_areas[0].disallow = vec![Restriction::Vias];
+    through.validate().unwrap();
+    add_part(&mut s, &through, (30, 35, 0, false));
+    let report = export(&mut s);
+    assert_eq!(sections(&file(&report, ".emn"), ".VIA_KEEPOUT").len(), 2, "{report:#}");
+    assert_eq!(findings_of(&report, "via_keepout_layers")[0]["count"], json!(1), "{report:#}");
 }
