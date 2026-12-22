@@ -19,7 +19,17 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
     assert_eq!(
         ids,
-        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating", "capacitor_polarity"]
+        [
+            "no_connect",
+            "bus",
+            "hierarchy_pairing",
+            "undriven_input",
+            "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "capacitor_polarity",
+            "multiple_net_names"
+        ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");

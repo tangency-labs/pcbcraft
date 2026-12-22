@@ -415,6 +415,14 @@ The rules, in this order, are:
   net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
   `not_checked` gives reasons separately. Each list holds up to 256 entries
   before the shared reply budget; totals count beyond the lists.
+- `multiple_net_names`: `result.multiple_net_names_check` reports once per net
+  that carries [more than one name](../schematic/net-labels.md#several-names-on-one-net).
+  Each finding has `severity` (`error` when two power symbol names meet,
+  otherwise `warning`), `net_id`, `net_name`, the sorted `names` and
+  `power_names`, and up to 64 `anchors`, each with `kind` (`power`,
+  `global_label` or `local_label`), `name`, `sheet`, `object` and `at`, plus
+  `total_anchors` and `anchors_truncated`. The report keeps up to 256 findings
+  with exact `total_findings` and `total_errors`.
 
 Two runs on one revision return identical bytes.
 

@@ -14,6 +14,7 @@
 //! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
 //! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth compares
 //! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]).
+//! The ninth reports nets that carry more than one authored name ([`multiple_net_names::check`]).
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -27,6 +28,7 @@ mod budget;
 pub mod capacitor_polarity;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
+pub mod multiple_net_names;
 pub mod multiply_driven;
 mod net_pins;
 pub mod pin_conflict;
@@ -87,8 +89,12 @@ pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ra
 /// Polarized capacitors with their positive terminal at the lower DC potential.
 pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, title: "Capacitor polarity", evaluate: capacitor_polarity::evaluate };
 
+/// Report nets that carry more than one authored name, once per resolved net.
+pub const MULTIPLE_NET_NAMES: Rule = Rule { id: multiple_net_names::RULE_ID, title: "Nets with several names", evaluate: multiple_net_names_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, CAPACITOR_POLARITY];
+static RULES: &[Rule] =
+    &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, CAPACITOR_POLARITY, MULTIPLE_NET_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -130,6 +136,11 @@ fn voltage_rating_rule(project: &Project, revision: u64, screen: &mut Screen) ->
     RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen))
 }
 
+/// Report nets with more than one authored name.
+fn multiple_net_names_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::MultipleNetNamesCheck(multiple_net_names::screen(project, revision, screen))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +161,8 @@ pub enum RuleResult {
     VoltageRating(voltage_rating::Report),
     /// Reversed polarized capacitors, and polarized parts that could not be checked.
     CapacitorPolarity(capacitor_polarity::Report),
+    /// Nets that carry more than one authored name.
+    MultipleNetNamesCheck(multiple_net_names::Report),
 }
 
 impl RuleResult {
@@ -164,6 +177,7 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.total_findings,
             Self::VoltageRating(report) => report.total_findings,
             Self::CapacitorPolarity(report) => report.total_findings,
+            Self::MultipleNetNamesCheck(report) => report.total_findings,
         }
     }
 
@@ -179,6 +193,7 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.error_count,
             Self::VoltageRating(report) => report.total_errors,
             Self::CapacitorPolarity(report) => report.total_findings,
+            Self::MultipleNetNamesCheck(report) => report.total_errors,
         }
     }
 
@@ -193,6 +208,7 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.truncated,
             Self::VoltageRating(report) => report.truncated,
             Self::CapacitorPolarity(report) => report.truncated,
+            Self::MultipleNetNamesCheck(report) => report.truncated,
         }
     }
 
@@ -248,6 +264,14 @@ impl RuleResult {
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         match self {
             Self::VoltageRating(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the multiple-net-names report, when it is that rule's result.
+    pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
+        match self {
+            Self::MultipleNetNamesCheck(report) => Some(report),
             _ => None,
         }
     }
@@ -346,6 +370,11 @@ impl Report {
     /// The voltage rating rule's report, which the schematic findings list navigates.
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         self.rules.iter().find_map(|run| run.result.voltage_rating())
+    }
+
+    /// The multiple-net-names rule's report, which the schematic findings list navigates.
+    pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
+        self.rules.iter().find_map(|run| run.result.multiple_net_names())
     }
 }
 
