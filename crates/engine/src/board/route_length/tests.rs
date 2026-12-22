@@ -971,6 +971,99 @@ fn outline_flags_a_path_the_completed_fill_leaves_clear() {
     assert_eq!(removed, pending, "without a current fill the outline flags the path again");
 }
 
+/// Turn the fixture into four copper layers with distinct thicknesses: Top 35 µm,
+/// 200 µm, In1 17.5 µm, 1 mm, In2 17.5 µm, 200 µm, Bottom 35 µm. Returns the
+/// inner layers.
+fn four_layer_stackup(session: &mut Session, board: uuid::Uuid) -> (uuid::Uuid, uuid::Uuid) {
+    let (in1, in2) = (uuid::Uuid::from_u128(0x1949_0001), uuid::Uuid::from_u128(0x1949_0002));
+    let mut setup = serde_json::to_value(session.project().unwrap().board.setup.as_ref().unwrap()).unwrap();
+    for (id, name) in [(in1, "In1"), (in2, "In2")] {
+        setup["layers"].as_array_mut().unwrap().push(json!({"id":id,"name":name,"purpose":"copper"}));
+    }
+    let strata = setup["stackup"]["strata"].as_array().unwrap().clone();
+    let (top, dielectric, bottom) = (&strata[0], &strata[1], &strata[2]);
+    let with = |stratum: &Value, thickness: i64, id: Option<u128>| {
+        let mut stratum = stratum.clone();
+        stratum["thickness_nm"] = json!(thickness);
+        if let Some(id) = id {
+            stratum["id"] = json!(uuid::Uuid::from_u128(id));
+        }
+        stratum
+    };
+    setup["stackup"]["strata"] = json!([
+        with(top, 35_000, None),
+        with(dielectric, 200_000, None),
+        {"kind":"copper","layer":in1,"thickness_nm":17_500},
+        with(dielectric, 1_000_000, Some(0x1949_0003)),
+        {"kind":"copper","layer":in2,"thickness_nm":17_500},
+        with(dielectric, 200_000, Some(0x1949_0004)),
+        with(bottom, 35_000, None),
+    ]);
+    if setup["stackup"].get("layer_groups").is_none() {
+        setup["stackup"]["layer_groups"] = json!([]);
+    }
+    session
+        .apply(
+            crate::SET_BOARD_SETUP,
+            &json!({"board":board,"setup":setup,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    (in1, in2)
+}
+
+/// A via's barrel on the path spans the layers the path enters and leaves it on,
+/// inner copper included, however much other copper touches the via on inner
+/// layers; stub offsets and a stub's own barrel use the same spans (#1949).
+#[test]
+fn inner_layer_copper_on_a_via_keeps_its_path_barrel() {
+    const THROUGH: i64 = 200_000 + 17_500 + 1_000_000 + 17_500 + 200_000;
+    let mut session = routed_fixture();
+    let board = view(&session).target.board;
+    let layers = copper_layers(&session);
+    let (in1, in2) = four_layer_stackup(&mut session, board);
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let row = a.y_nm - 3_000_000;
+    let (mid_a, mid_b) = (Point { x_nm: a.x_nm, y_nm: row }, Point { x_nm: b.x_nm, y_nm: row });
+    let middle = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: row };
+    for at in [mid_a, mid_b, middle] {
+        session
+            .apply(ADD_VIA, &json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    route(&mut session, layers[0], &[a, mid_a]);
+    route(&mut session, layers[1], &[mid_a, middle]);
+    route(&mut session, layers[1], &[middle, mid_b]);
+    route(&mut session, layers[0], &[mid_b, b]);
+    let path = |session: &mut Session| measure(session, &target, Some((&from, &to))).unwrap()["route_length"]["path"].clone();
+    let before = path(&mut session);
+    assert_eq!(before["status"], "measured", "reasons: {}", before["reasons"]);
+    assert_eq!(nm(&before["barrel_length_nm"]), 2 * THROUGH);
+
+    // Stubs on both inner layers at the first via, and copper on In1 and Top at
+    // the middle via, which the path only touches on Bottom.
+    route(&mut session, in1, &[mid_a, Point { x_nm: mid_a.x_nm, y_nm: row - 1_000_000 }]);
+    route(&mut session, in2, &[mid_a, Point { x_nm: mid_a.x_nm + 1_000_000, y_nm: row - 1_000_000 }]);
+    route(&mut session, in1, &[middle, Point { x_nm: middle.x_nm, y_nm: row - 1_000_000 }]);
+    route(&mut session, layers[0], &[middle, Point { x_nm: middle.x_nm, y_nm: row + 1_000_000 }]);
+    let after = path(&mut session);
+    assert_eq!(after["status"], "measured", "reasons: {}", after["reasons"]);
+    let vias = after["vias"].as_array().unwrap();
+    assert_eq!(vias.len(), 2, "{vias:?}");
+    assert!(vias.iter().all(|via| nm(&via["length_nm"]) == THROUGH), "{vias:?}");
+    assert_eq!(nm(&after["barrel_length_nm"]), 2 * THROUGH);
+    assert_eq!(nm(&after["with_vias_nm"]), nm(&before["with_vias_nm"]));
+
+    let stubs = after["stubs"].as_array().unwrap();
+    let offsets: Vec<i64> = stubs.iter().map(|stub| nm(&stub["offset_nm"])).collect();
+    assert!(offsets.contains(&(3_000_000 + 200_000)), "In1 stub after the Top..In1 barrel: {offsets:?}");
+    assert!(offsets.contains(&(3_000_000 + 200_000 + 17_500 + 1_000_000)), "In2 stub after the Top..In2 barrel: {offsets:?}");
+    let through_stub = stubs.iter().find(|stub| stub["barrel_length_nm"].as_i64().is_some_and(|barrel| barrel > 0)).expect("the middle via's stub");
+    assert_eq!(nm(&through_stub["barrel_length_nm"]), THROUGH, "Bottom..Top through In1: {through_stub}");
+    assert_eq!(nm(&through_stub["offset_nm"]), 3_000_000 + THROUGH + (middle.x_nm - mid_a.x_nm));
+}
+
 /// A narrow bump whose two legs overlap through their width is still measured along its
 /// drawn centreline: the legs are already joined through the bump's top, so the overlap
 /// isn't a shortcut, and the path agrees with the net totals (#1925).
