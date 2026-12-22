@@ -715,7 +715,7 @@ fn fast_forward_refresh(split: bool) {
     // Fast-forward adding an unrelated record must succeed as a Git refresh while invalidating
     // stale placement until explicit re-review, without altering existing project pins.
     let (target_id, target_idx, old_commit, old_pin) = if let Some((sym_commit, sym_pin)) = &symbols_init {
-        let extra = include_str!("../../../../../examples/native-parts/symbols/resistor.json").replace("\"id\": \"resistor\"", "\"id\": \"extra\"");
+        let extra = include_str!("../../../../../examples/native-parts/symbols/resistor.json").replacen("\"id\": \"resistor\"", "\"id\": \"extra\"", 1);
         fs::write(root.join("symbols/native/symbols/extra.json"), extra).unwrap();
         ("symbols", 1usize, sym_commit.clone(), sym_pin.clone())
     } else {
@@ -978,8 +978,9 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     session
         .apply("pcb.place_assigned_footprint", &json!({"component": component, "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}))
         .unwrap();
+    let lite = "11111111-1111-4111-8111-111111111111";
     session
-        .apply("project.create_variant", &json!({"variant": "lite", "name": "Lite", "expected_revision": session.revision()}))
+        .apply("project.create_variant", &json!({"variant": lite, "name": "Lite", "expected_revision": session.revision()}))
         .unwrap();
 
     let alt_resolved = session
@@ -990,7 +991,7 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     session
         .apply(
             "project.set_variant_substitution",
-            &json!({"variant": "lite", "component": component, "substitute": sub_params, "expected_revision": before_sub_rev}),
+            &json!({"variant": lite, "component": component, "substitute": sub_params, "expected_revision": before_sub_rev}),
         )
         .unwrap();
     assert_eq!(session.revision(), before_sub_rev + 1);
@@ -1013,7 +1014,7 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     reopened
         .apply(
             "project.set_variant_substitution",
-            &json!({"variant": "lite", "component": component, "substitute": reopened_sub, "expected_revision": rev_before}),
+            &json!({"variant": lite, "component": component, "substitute": reopened_sub, "expected_revision": rev_before}),
         )
         .unwrap();
     assert_eq!(reopened.revision(), rev_before);

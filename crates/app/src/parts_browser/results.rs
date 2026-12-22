@@ -109,6 +109,12 @@ impl PartsBrowser {
             .collect();
         let names = loaded_names(catalog);
         let rows = Arc::new(Results { sources: catalog.inspect(), search, duplicates, library_counts, category_counts, categories, names, all });
+        if let Some(key) = &self.selected
+            && let Some(part) = &mut self.part
+            && let Some(resolved) = rows.all.iter().find(|e| e.key() == *key).and_then(|e| e.1.as_ref())
+        {
+            part.resolved = resolved.clone();
+        }
         self.results = Some((catalog.cache_identity(), rows.clone()));
         self.query_results = None;
         rows
