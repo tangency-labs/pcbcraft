@@ -2049,6 +2049,13 @@ fn adoption_and_stale_preview_catch_capacitor_polarity_swap() {
         }
     };
 
+    // Changed content at an address a registration has already seen is quarantined as a conflict.
+    // Start a new registration each time so these checks compare the parts themselves.
+    let replace_source = |session: &mut Session, documents: &Documents| {
+        session.execute(REMOVE, &json!({"source": "native-parts"})).unwrap();
+        session.install_library_source("native-parts", Arc::new(NativeSource::load(documents).unwrap())).unwrap();
+    };
+
     let base_documents: Documents = [
         ("library.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/library.json"))),
         ("symbols/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/symbols/resistor.json"))),
@@ -2121,7 +2128,7 @@ fn adoption_and_stale_preview_catch_capacitor_polarity_swap() {
     // 1. Strict/inventory mode (adoption = false): a same-revision polarity swap is a Conflict.
     let mut docs_r1_conflict = base_documents.clone();
     docs_r1_conflict.insert("parts/resistor.json".into(), part_r1_swapped.to_string());
-    session.install_library_source("native-parts", Arc::new(NativeSource::load(&docs_r1_conflict).unwrap())).unwrap();
+    replace_source(&mut session, &docs_r1_conflict);
     let conflict_report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     assert_eq!(conflict_report["outdated_instances"], json!([]));
     let part_row = conflict_report["instances"][0]["items"].as_array().unwrap().iter().find(|item| item["pinned"]["kind"] == "part").unwrap();
@@ -2131,7 +2138,7 @@ fn adoption_and_stale_preview_catch_capacitor_polarity_swap() {
     // both synchronously and through cooperative preparation.
     let mut docs_r2_swapped = docs_r1.clone();
     docs_r2_swapped.insert("parts/resistor-r2.json".into(), part_r2_swapped.to_string());
-    session.install_library_source("native-parts", Arc::new(NativeSource::load(&docs_r2_swapped).unwrap())).unwrap();
+    replace_source(&mut session, &docs_r2_swapped);
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     assert_eq!(report["outdated_instances"], json!([instance]));
 
@@ -2157,13 +2164,13 @@ fn adoption_and_stale_preview_catch_capacitor_polarity_swap() {
     // Applying the earlier preview is refused as stale, and re-previewing refuses the polarity swap.
     let mut docs_r2_renamed = docs_r1.clone();
     docs_r2_renamed.insert("parts/resistor-r2.json".into(), part_r2_renamed.to_string());
-    session.install_library_source("native-parts", Arc::new(NativeSource::load(&docs_r2_renamed).unwrap())).unwrap();
+    replace_source(&mut session, &docs_r2_renamed);
     let preview = session.execute(PREVIEW_ADOPTION, &preview_params).unwrap();
     assert_eq!(preview["changes"][0]["to"]["revision"], 2);
 
     let mut docs_r2_renamed_swapped = docs_r1;
     docs_r2_renamed_swapped.insert("parts/resistor-r2.json".into(), part_r2_renamed_swapped.to_string());
-    session.install_library_source("native-parts", Arc::new(NativeSource::load(&docs_r2_renamed_swapped).unwrap())).unwrap();
+    replace_source(&mut session, &docs_r2_renamed_swapped);
 
     let before_apply = AdoptionState::capture(&session);
     let stale_err = session
