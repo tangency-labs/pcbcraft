@@ -233,7 +233,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
 }
 
 /// Record the origin address and revision inside the bounded 2048-byte single-line reference.
-fn fork_reference(origin_library: &str, origin_id: &str, origin_revision: u32, existing: &str) -> String {
+pub(super) fn fork_reference(origin_library: &str, origin_id: &str, origin_revision: u32, existing: &str) -> String {
     let prefix = format!("Fork of {origin_library}/{origin_id} r{origin_revision}");
     let trimmed = existing.trim();
     let already_prefixed = trimmed == prefix || trimmed.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with(';'));

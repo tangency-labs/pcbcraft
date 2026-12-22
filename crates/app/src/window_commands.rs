@@ -687,9 +687,16 @@ mod live {
                     serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= pcbcraft_engine::library::sources::MAX_FILE_BYTES)
                         && serde_json::from_value::<pcbcraft_engine::part_authoring::Record>(value.clone()).is_ok()
                 }
+                // Name the bad or missing field, as the deserializer reports it, rather than only
+                // saying that the action is invalid.
                 Self::LibraryAction => {
-                    serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= pcbcraft_engine::authoring::MAX_BYTES)
-                        && serde_json::from_value::<pcbcraft_engine::authoring::Action>(value.clone()).is_ok()
+                    let max = pcbcraft_engine::authoring::MAX_BYTES;
+                    if !serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= max) {
+                        return Err(format!("must be a native authoring Action of at most {max} bytes of JSON"));
+                    }
+                    return serde_json::from_value::<pcbcraft_engine::authoring::Action>(value.clone())
+                        .map(|_| ())
+                        .map_err(|error| format!("must be a valid native authoring Action: {error}"));
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
                     value.as_u64().is_some()
@@ -735,7 +742,7 @@ mod live {
                 Self::PlacementFilter => "must contain valid bounded placement criteria".into(),
                 Self::ModelMetadata => "must contain valid model record metadata".into(),
                 Self::KicadSymbols => "must list 1 to 500 distinct KiCad symbol names, each with an optional copy_as ID".into(),
-                Self::LibraryAction => "must be a bounded native authoring Action".into(),
+                Self::LibraryAction => "must be a valid native authoring Action".into(),
                 Self::LibraryDocument => "must be a library document ID from inspect_editor.library_editors".into(),
                 Self::LibraryRevision => "must be the library document revision from inspect_editor.library_editors".into(),
                 Self::LibraryPrimitive => "must be a primitive ID from library inspection".into(),
@@ -1321,9 +1328,18 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_apply_local_symbol",
+            title: "Apply Local Symbol Variant",
+            summary: "Apply a forked symbol draft to its part instances. Runs in one project undo step and returns to the schematic.",
+            params: &[
+                Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Current authoring document revision", required: true, kind: Kind::LibraryRevision },
+            ],
+        },
+        WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
-            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged. A symbol copy can apply to the selected part instances.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
@@ -3611,6 +3627,24 @@ mod live {
                 let kind = command.params.iter().find(|p| p.name == param).unwrap().kind;
                 assert!(kind.validate(&json!("x".repeat(limit))).is_ok(), "{param}");
                 assert!(kind.validate(&json!("x".repeat(limit + 1))).is_err(), "{param}");
+            }
+        }
+
+        /// A malformed `app.library_edit` action names the missing, unknown or mistyped field
+        /// rather than only saying that the action is invalid.
+        #[test]
+        fn library_edit_action_refusals_name_the_field() {
+            let command = CATALOG.iter().find(|command| command.id == "app.library_edit").unwrap();
+            let refusal = |action: Value| command.check(&json!({"document":1,"expected_revision":1,"action":action})).unwrap_err();
+            let assets = |models: Value| json!({"operation":"set_footprint_assets","assets":[],"imported_body_models":models,"reference_images":[]});
+            for (action, field) in [
+                (json!({"operation":"set_footprint_assets","assets":[],"reference_images":[]}), "missing field `imported_body_models`"),
+                (assets(json!([{"asset":"a","rotation_x_mdeg":90000}])), "unknown field `rotation_x_mdeg`"),
+                (assets(json!([{"asset":"a","rotation_mdeg":90000}])), "expected struct Axes"),
+                (json!({"operation":"set_footprint_asset"}), "unknown variant `set_footprint_asset`"),
+            ] {
+                let error = refusal(action.clone());
+                assert!(error.starts_with("`action` must be a valid native authoring Action: ") && error.contains(field), "{action}: {error}");
             }
         }
 

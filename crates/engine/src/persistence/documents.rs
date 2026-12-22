@@ -3670,10 +3670,10 @@ fn check_project_field(format: &str, field: &str, required: bool, present: bool)
 fn parse_pinned_symbol(documents: &Documents, path: &str) -> Result<serde_json::Value, String> {
     let bytes = documents.get(path).ok_or_else(|| format!("{path}: missing project document"))?;
     let value = crate::library::parse_symbol_json(bytes).or_else(|error| {
-        refuse_newer_tag(path, bytes, crate::library::SWAP_GROUP_FORMAT)?;
+        refuse_newer_tag(path, bytes, crate::library::SYMBOL_FORMAT_V13)?;
         Err(format!("{path}: {error}"))
     })?;
-    refuse_newer_format(path, value["format"].as_str().unwrap_or_default(), crate::library::SWAP_GROUP_FORMAT)?;
+    refuse_newer_format(path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V13)?;
     Ok(value)
 }
 
