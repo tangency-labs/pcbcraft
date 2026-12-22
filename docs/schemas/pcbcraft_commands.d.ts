@@ -3013,6 +3013,10 @@ export interface CommandSignatures {
   "pcb.export_specctra_dsn"(options: {
     "board"?: string;
   }): unknown;
+  "pcb.export_test_point_plot"(options: {
+    "board": string;
+    "purpose": ("assembly" | "fabrication");
+  }): unknown;
   "pcb.export_test_points"(options: {
     "allow_under_part"?: boolean;
     "board": string;

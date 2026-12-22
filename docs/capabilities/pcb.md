@@ -493,6 +493,8 @@
   list marked test points for each test purpose with board revision, coordinate origin, units,
   same-side probe clearance and spacing findings, optional density findings, and digest
   metadata for checking staleness.
+- [Plot Test Points](../automation/board-commands.md#test-point-plot) exports a vector PDF
+  with one page per marked side, viewed from above or below.
 - [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias
   (Manufacture › **Test Points** or `pcb.choose_test_points`),
   with limits for probe spacing, land size, parts and the board edge, and the kept and new points

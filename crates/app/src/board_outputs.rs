@@ -71,6 +71,8 @@ pub(super) enum Kind {
     Matrix,
     /// One assembly drawing PDF from Output Setup.
     Drawing,
+    /// One vector PDF from Plot Test Points.
+    TestPointPlot,
     /// One DXF drawing, or a ZIP of one drawing per layer.
     Dxf,
     /// One fabrication drawing PDF from Output Setup.
@@ -92,6 +94,7 @@ impl Kind {
             Self::Bom => "BOM file",
             Self::Matrix => "variant matrix CSV",
             Self::Drawing => "assembly drawing",
+            Self::TestPointPlot => "test-point plot",
             Self::Dxf => "DXF",
             Self::FabricationDrawing => "fabrication drawing",
             Self::Statistics => "board statistics",
@@ -109,6 +112,7 @@ impl Kind {
             Self::Bom => "BOM export",
             Self::Matrix => "variant matrix export",
             Self::Drawing => "assembly drawing export",
+            Self::TestPointPlot => "test-point plot export",
             Self::Dxf => "DXF export",
             Self::FabricationDrawing => "fabrication drawing export",
             Self::Statistics => "board statistics export",
@@ -554,6 +558,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Bom => ("Save BOM", "BOM file"),
         Kind::Matrix => ("Save variant matrix", "CSV file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
+        Kind::TestPointPlot => ("Save test-point plot", "PDF document"),
         Kind::Dxf => ("Save DXF", if extension == "dxf" { "DXF drawing" } else { "Zip archive" }),
         Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),
         Kind::Statistics => ("Save board statistics", "Report file"),

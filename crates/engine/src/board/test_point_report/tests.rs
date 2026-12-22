@@ -61,6 +61,230 @@ fn mark(session: &mut Session, target: Value, purpose: &str, sides: &str) {
     apply(session, SET_TEST_POINT, json!({"board":board,"target":target,"purpose":purpose,"sides":sides}));
 }
 
+/// Compare the actual PDF paint operations with the exported CSV, not the plotting transform.
+#[test]
+fn test_point_plot_matches_report_positions_on_both_pages() {
+    use crate::schematic_pdf::tests::{kids, objects, text_runs, vector_ink};
+    use base64::Engine as _;
+
+    let mut session = five_nets(NET_NAMES);
+    let board = view(&session).target.board;
+    let ids: Vec<_> = view(&session).footprint_ids().collect();
+    for (id, sides) in ids.iter().zip(["both", "top", "top", "top", "bottom"]) {
+        mark(&mut session, json!({"kind":"pad","footprint":id,"pad":"2"}), "assembly", sides);
+    }
+    // The report's origin is the centre of this 50 mm square. The square fills the
+    // available page height below the 33 pt heading and between two 36 pt margins.
+    outline_square(&mut session, -5, -5, 50);
+    apply(&mut session, SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"point","x_nm":20_000_000,"y_nm":20_000_000}}));
+    let request = json!({"board":board,"purpose":"assembly"});
+    let csv = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    let rows = csv["test_points"]["files"][0]["contents"].as_str().unwrap();
+    let reply = session.execute(EXPORT_TEST_POINT_PLOT, &request).unwrap();
+    assert_eq!(session.execute(EXPORT_TEST_POINT_PLOT, &request).unwrap(), reply);
+    assert_eq!(reply["points"], json!([4, 2]));
+    assert_eq!(reply["sides"], json!(["front", "back"]));
+    assert_eq!(reply["file"]["encoding"], "base64");
+    assert_eq!(reply["file"]["name"], csv["test_points"]["files"][0]["name"].as_str().unwrap().replace(".csv", ".pdf"));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    let pdf = objects(&bytes);
+    let pages = kids(&pdf);
+    assert_eq!(pages.len(), 2);
+    for (i, page) in pages.into_iter().enumerate() {
+        let (side, direction, count) = if i == 0 { ("top", 1., 4) } else { ("bottom", -1., 2) };
+        let text: String = text_runs(&pdf, page).into_iter().map(|(text, _)| text).collect();
+        assert!(text.contains(if i == 0 { "Top side" } else { "viewed from below (mirrored)" }));
+        let ink = vector_ink(&pdf, page).concat();
+        assert_eq!(ink.lines().filter(|&line| line == "S").count(), 1);
+        let mut path = Vec::new();
+        let mut centers = Vec::new();
+        for line in ink.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            match fields.as_slice() {
+                [x, y, "m" | "l"] => path.push([x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap()]),
+                ["S"] => path.clear(),
+                ["B"] => {
+                    assert_eq!(path.len(), 16);
+                    centers.push([0, 1].map(|axis| path.iter().map(|p| p[axis]).sum::<f64>() / 16.));
+                    path.clear();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(centers.len(), count);
+        let scale = (595.28 - 72. - 33.) / 50.;
+        let expected: Vec<_> = rows
+            .lines()
+            .skip(1)
+            .filter_map(|row| {
+                let cols: Vec<_> = row.split(',').collect();
+                (cols[6] == side || cols[6] == "both").then(|| {
+                    let x = cols[7].parse::<f64>().unwrap();
+                    let y = cols[8].parse::<f64>().unwrap();
+                    [841.89 / 2. + direction * x * scale, (595.28 - 33.) / 2. + y * scale]
+                })
+            })
+            .collect();
+        assert_eq!(expected.len(), count);
+        for ([x, y], [cx, cy]) in expected.into_iter().zip(centers) {
+            assert!((x - cx).abs() < 0.00001 && (y - cy).abs() < 0.00001);
+        }
+    }
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap());
+    let before = reader.snapshot().unwrap();
+    let revision = reader.revision();
+    assert_eq!(reader.execute(EXPORT_TEST_POINT_PLOT, &request).unwrap()["file"], reply["file"]);
+    assert_eq!(reader.apply(EXPORT_TEST_POINT_PLOT, &request).unwrap(), revision);
+    assert!(Arc::ptr_eq(&before, &reader.snapshot().unwrap()));
+}
+
+/// Filter plots by test purpose, omit sides with no marks when no outline exists, and reject invalid requests.
+#[test]
+fn test_point_plot_filters_purpose_and_omits_empty_sides_without_an_outline() {
+    let mut session = five_nets(NET_NAMES);
+    let board = view(&session).target.board;
+    let id = view(&session).footprint_ids().next().unwrap();
+    mark(&mut session, json!({"kind":"pad","footprint":id,"pad":"2"}), "fabrication", "bottom");
+    let plot = session.execute(EXPORT_TEST_POINT_PLOT, &json!({"board":board,"purpose":"fabrication"})).unwrap();
+    assert_eq!(plot["sides"], json!(["back"]));
+    assert_eq!(plot["points"], json!([1]));
+    let error = session.execute(EXPORT_TEST_POINT_PLOT, &json!({"board":board,"purpose":"assembly"})).unwrap_err();
+    assert!(error.to_string().contains("Mark a test point for assembly"));
+    for invalid in [json!({"board":board}), json!({"board":board,"purpose":"unknown"}), json!({"purpose":"assembly"})] {
+        assert!(session.execute(EXPORT_TEST_POINT_PLOT, &invalid).is_err());
+    }
+}
+
+/// Circular-arc outline edges drive both page fitting and outline rendering on top and mirrored
+/// bottom pages, while straight edges keep their authored vertices unchanged.
+#[test]
+fn test_point_plot_preserves_circular_arc_outlines_and_straight_edges() {
+    use crate::schematic_pdf::tests::{kids, objects, vector_ink};
+    use base64::Engine as _;
+
+    let extract = |bytes: &[u8]| {
+        let pdf = objects(bytes);
+        kids(&pdf)
+            .into_iter()
+            .map(|page| {
+                let ink = vector_ink(&pdf, page).concat();
+                let mut current = Vec::new();
+                let mut outline = Vec::new();
+                let mut dots = Vec::new();
+                for line in ink.lines() {
+                    let fields: Vec<_> = line.split_whitespace().collect();
+                    match fields.as_slice() {
+                        [x, y, "m" | "l"] => current.push([x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap()]),
+                        ["S"] => {
+                            assert!(outline.is_empty());
+                            outline = std::mem::take(&mut current);
+                        }
+                        ["B"] => {
+                            assert_eq!(current.len(), 16);
+                            dots.push([0, 1].map(|axis| current.iter().map(|p| p[axis]).sum::<f64>() / 16.));
+                            current.clear();
+                        }
+                        _ => {}
+                    }
+                }
+                (outline, dots)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut session = five_nets(NET_NAMES);
+    let board = view(&session).target.board;
+    let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let r3 = view(&session).footprints().nth(2).unwrap();
+    let pad_center = r3.pads.iter().find(|pad| pad.number == "2").unwrap().center;
+    let r3_id = r3.id;
+    mark(&mut session, json!({"kind":"pad","footprint":r3_id,"pad":"2"}), "assembly", "both");
+
+    let pt = |x_nm: i64, y_nm: i64| json!({"x_nm": x_nm, "y_nm": y_nm});
+    // Two-semicircle circle centered at (20, 2) mm with radius 10 mm; endpoints share y = 2 mm.
+    apply(
+        &mut session,
+        crate::ADD_DRAWING,
+        json!({
+            "layer": outline_layer,
+            "points": [pt(10_000_000, 2_000_000), pt(30_000_000, 2_000_000)],
+            "arcs": [
+                {"edge": 0, "center": pt(20_000_000, 2_000_000), "direction": "clockwise"},
+                {"edge": 1, "center": pt(20_000_000, 2_000_000), "direction": "clockwise"},
+            ],
+            "closed": true,
+        }),
+    );
+    let request = json!({"board": board, "purpose": "assembly"});
+    let reply = session.execute(EXPORT_TEST_POINT_PLOT, &request).unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    let pages = extract(&bytes);
+    assert_eq!(pages.len(), 2);
+    let area = [841.89 - 72., 595.28 - 72. - 33.];
+    let circle_scale = area[1] / 20_000_000.;
+    let [cx, cy] = [841.89 / 2., (595.28 - 33.) / 2.];
+    let r_pt = 10_000_000. * circle_scale;
+    for (i, (outline, dots)) in pages.into_iter().enumerate() {
+        let direction = if i == 0 { 1. } else { -1. };
+        assert!(outline.len() > 100, "circle outline should tessellate both semicircles, got {} vertices", outline.len());
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for [vx, vy] in outline {
+            assert!(((vx - cx).hypot(vy - cy) - r_pt).abs() < 0.01, "vertex [{vx}, {vy}] off circle");
+            min_x = min_x.min(vx);
+            max_x = max_x.max(vx);
+            min_y = min_y.min(vy);
+            max_y = max_y.max(vy);
+        }
+        assert!((min_x - (cx - r_pt)).abs() < 0.1 && (max_x - (cx + r_pt)).abs() < 0.1);
+        assert!((min_y - (cy - r_pt)).abs() < 0.1 && (max_y - (cy + r_pt)).abs() < 0.1);
+        assert_eq!(dots.len(), 1);
+        let expected_x = cx + direction * (pad_center.x_nm - 20_000_000) as f64 * circle_scale;
+        let expected_y = cy + (2_000_000 - pad_center.y_nm) as f64 * circle_scale;
+        assert!((dots[0][0] - expected_x).abs() < 0.001 && (dots[0][1] - expected_y).abs() < 0.001);
+    }
+
+    // Replace with a 30x20 mm rectangle whose right edge bulges outward by 10 mm to x = 30 mm
+    // (total width 40 mm, width-limited on A4 landscape), keeping the three straight edges intact.
+    let drawing_id = view(&session).drawings()[0].id;
+    apply(
+        &mut session,
+        crate::SET_DRAWING,
+        json!({
+            "drawing": drawing_id,
+            "points": [pt(-10_000_000, -8_000_000), pt(20_000_000, -8_000_000), pt(20_000_000, 12_000_000), pt(-10_000_000, 12_000_000)],
+            "arcs": [{"edge": 1, "center": pt(20_000_000, 2_000_000), "direction": "clockwise"}],
+            "closed": true,
+        }),
+    );
+    let reply = session.execute(EXPORT_TEST_POINT_PLOT, &request).unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    let pages = extract(&bytes);
+    assert_eq!(pages.len(), 2);
+    let mixed_scale = area[0] / 40_000_000.;
+    let offset_y = 36. + (area[1] - 20_000_000. * mixed_scale) / 2.;
+    let map = |x_nm: i64, y_nm: i64, mirrored: bool| {
+        let x = if mirrored { 30_000_000. - x_nm as f64 } else { x_nm as f64 + 10_000_000. };
+        [36. + x * mixed_scale, offset_y + (12_000_000. - y_nm as f64) * mixed_scale]
+    };
+    let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 0.001 && (a[1] - b[1]).abs() < 0.001;
+    for (i, (outline, dots)) in pages.into_iter().enumerate() {
+        let mirrored = i == 1;
+        let n = outline.len();
+        assert!(n > 50, "single semicircle edge should be tessellated, got {n} vertices");
+        // Straight edges 0 (v0->v1), 2 (v_{n-2}->v_{n-1}), and 3 (closed v_{n-1}->v0) have no extra vertices.
+        assert!(close(outline[0], map(-10_000_000, -8_000_000, mirrored)));
+        assert!(close(outline[1], map(20_000_000, -8_000_000, mirrored)));
+        assert!(close(outline[n - 2], map(20_000_000, 12_000_000, mirrored)));
+        assert!(close(outline[n - 1], map(-10_000_000, 12_000_000, mirrored)));
+        let peak_x =
+            if mirrored { outline.iter().map(|p| p[0]).fold(f64::MAX, f64::min) } else { outline.iter().map(|p| p[0]).fold(f64::MIN, f64::max) };
+        assert!((peak_x - map(30_000_000, 2_000_000, mirrored)[0]).abs() < 0.1);
+        assert_eq!(dots.len(), 1);
+        assert!(close(dots[0], map(pad_center.x_nm, pad_center.y_nm, mirrored)));
+    }
+}
+
 /// Three assembly points export cleanly as CSV and JSON, including a routed via and a
 /// two-sided pad counted once, with no uncovered-net list. Fabrication marks do not appear in assembly output.
 #[test]

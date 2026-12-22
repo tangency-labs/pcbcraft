@@ -30,6 +30,9 @@ use uuid::Uuid;
 /// Export marked test points as CSV and JSON with same-side probe-access checks.
 pub const EXPORT_TEST_POINTS: &str = "pcb.export_test_points";
 
+mod plot;
+pub use plot::EXPORT_TEST_POINT_PLOT;
+
 // The copper walk runs on the command caller, including the live editor. Limit its
 // distinct candidate pairs to at most 256 * 255 / 2 before the island sweep.
 const MAX_VIA_REPORT_OBJECTS: usize = 256;
@@ -1667,9 +1670,8 @@ impl Session {
         format!("{:x}", digest.finalize())
     }
 
-    /// Produce the board-scoped command result; a dry run computes the same findings, header
-    /// and file names without encoding file contents. Neither mode writes to disk.
-    pub(crate) fn test_point_report(&self, params: &Value, include_contents: bool) -> Result<Value, CommandError> {
+    /// Resolve the same board, report rows and file prefix for the text and PDF exports.
+    fn collect_test_points(&self, params: &Value) -> Result<(BoardView<'_>, TestPointReport, String), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
@@ -1686,6 +1688,13 @@ impl Session {
         let opening = self.test_point_report_opening(salt);
         let report = TestPointReport::collect(view, purpose, opening, self.revision, options).map_err(CommandError::Unavailable)?;
         let prefix = file_prefix(&project.name, view.name(), purpose_name(purpose));
+        Ok((view, report, prefix))
+    }
+
+    /// Produce the board-scoped command result; a dry run computes the same findings, header
+    /// and file names without encoding file contents. Neither mode writes to disk.
+    pub(crate) fn test_point_report(&self, params: &Value, include_contents: bool) -> Result<Value, CommandError> {
+        let (_, report, prefix) = self.collect_test_points(params)?;
         let raw_csv = params.get("raw_csv").and_then(Value::as_bool) == Some(true);
         let suffix = if raw_csv { "-raw.csv" } else { ".csv" };
         let points = format!("{prefix}-test-points{suffix}");
@@ -1696,7 +1705,7 @@ impl Session {
             json!([{"name":points},{"name":json_name}])
         };
         Ok(json!({
-            "board": target.board,
+            "board": report.board,
             "origin": report.origin,
             "units": "mm",
             "header": report.header(false),

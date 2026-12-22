@@ -361,10 +361,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
             }
             board::fabrication::drawing::EXPORT_FABRICATION_DRAWING => json!({"board":board}),
-            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
-                // A read refused the same way on both hosts: the fixture board has no placed
-                // part and no outline. The successful runs are in the tests of each drawing.
-                let params = json!({"board":board});
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING | crate::EXPORT_TEST_POINT_PLOT => {
+                // Both reads refuse this fixture identically on both hosts: it has no placed
+                // part, outline or test marks. The exporters' own tests cover successful reads.
+                let params = if id == crate::EXPORT_TEST_POINT_PLOT { json!({"board":board,"purpose":"assembly"}) } else { json!({"board":board}) };
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {

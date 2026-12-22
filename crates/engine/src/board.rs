@@ -71,6 +71,7 @@ pub mod padstack;
 mod pair_index;
 pub mod placement_report;
 pub mod plane_zone;
+pub(crate) mod plot;
 pub mod post_machining;
 pub mod power;
 pub mod preroute;

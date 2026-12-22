@@ -1,7 +1,8 @@
 //! Command search: one box that finds every command the live MCP connection offers using the
 //! shared ranked keyword and EDA-synonym search core, moves through the matches with the arrow
 //! keys and runs the highlighted one with Enter. Search shares the live command list and refusals.
-//! Board ZIPs use the interactive archive capture so the save gets the reviewed bytes.
+//! Board ZIPs use the interactive archive capture so the save gets the reviewed bytes, and the
+//! test-point plot is saved straight from the session, without the live reply size limit.
 
 use crate::board_outputs::{Kind, Source};
 use egui::{Context, Key, Modifiers};
@@ -120,6 +121,12 @@ impl Search {
     #[cfg(test)]
     pub(super) fn query(&self) -> &str {
         &self.query
+    }
+
+    /// Replace the text in the field, as typing does.
+    #[cfg(test)]
+    pub(super) fn set_query(&mut self, query: String) {
+        self.query = query;
     }
 
     /// The refusal or failure shown under the list.
@@ -251,7 +258,7 @@ impl PcbApp {
     /// or put the id of one that does in the field, followed by `{` for its values. A refusal, a
     /// failure, an unknown id or invalid JSON keeps the box open with the reason, unless the
     /// command opened a dialog of its own; then the reason goes to the status bar.
-    fn pick_command(&mut self, ctx: &Context, mut search: Box<Search>, row: usize, keep_open: bool) {
+    pub(super) fn pick_command(&mut self, ctx: &Context, mut search: Box<Search>, row: usize, keep_open: bool) {
         let entry = search.entry(row).cloned();
         let outcome = match (typed(&search.query), entry) {
             (Some((id, _)), None) => Err(format!("`{id}` is not a command")),
@@ -285,9 +292,10 @@ impl PcbApp {
         }
     }
 
-    /// Run `entry` through live dispatch (or direct ZIP capture for board packages) after
-    /// filling in what the window's own controls give it: the current revision, the focused
-    /// view, the auto-heal and keep-wires preferences and the focused sheet (see [`Self::window_defaults`]).
+    /// Run `entry` through live dispatch (or direct capture for board packages and the test-point
+    /// plot, whose files are not live replies) after filling in what the window's own controls give
+    /// it: the current revision, the focused view, the auto-heal and keep-wires preferences and the
+    /// focused sheet (see [`Self::window_defaults`]).
     /// Values already given are kept. Returns the dispatcher's refusal or failure message.
     fn run_searched_command(&mut self, ctx: &Context, entry: &Entry, mut params: Value) -> Result<(), String> {
         if let Some(object) = params.as_object_mut() {
@@ -301,6 +309,9 @@ impl PcbApp {
         self.window_defaults(&entry.id, &mut params);
         if matches!(entry.id.as_str(), EXPORT_FABRICATION | EXPORT_ASSEMBLY) {
             return self.save_searched_archive(ctx, &entry.id, &params);
+        }
+        if entry.id == pcbcraft_engine::EXPORT_TEST_POINT_PLOT {
+            return self.save_searched_plot(ctx, &entry.id, &params);
         }
         let request = json!({"method": "engine.execute", "params": {"command": entry.id, "params": params}});
         let revision = self.session.revision();
@@ -319,6 +330,7 @@ impl PcbApp {
         let kind = match id {
             pcbcraft_engine::schematic_pdf::EXPORT_PDF => Kind::Schematic,
             assembly::drawing::EXPORT_ASSEMBLY_DRAWING => Kind::Drawing,
+            pcbcraft_engine::EXPORT_TEST_POINT_PLOT => Kind::TestPointPlot,
             pcbcraft_engine::EXPORT_BOM => Kind::Bom,
             pcbcraft_engine::EXPORT_VARIANT_MATRIX => Kind::Matrix,
             pcbcraft_engine::COMPARE_BOM if reply.get("file").is_some() => Kind::Bom,
@@ -336,6 +348,17 @@ impl PcbApp {
         self.fabrication_exports.start_file(ctx, kind, name.to_owned(), bytes, directory)?;
         self.file_notice = None;
         Ok(())
+    }
+
+    /// Save the test-point plot from this session. The file never crosses the live connection, so
+    /// its reply size limit does not apply; the editor's refusals and the export slot still do.
+    fn save_searched_plot(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
+        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(id) {
+            return Err(reason);
+        }
+        self.fabrication_exports.idle()?;
+        let reply = self.session.execute(id, params).map_err(|error| error.to_string())?;
+        self.save_searched_file(ctx, id, &reply)
     }
 
     /// Capture the selected outputs once, preserving the board identity for Manufacturing review.
