@@ -574,7 +574,7 @@ fn mechanical_curves_change_no_edge_check_fill_or_fabrication_file() {
     let layer = uuid::Uuid::from_u128(0x6d65_6368);
     let mut setup = json!(s.project().unwrap().board_setup().unwrap());
     setup["layers"].as_array_mut().unwrap().push(json!({"id":layer,"name":"Mechanical 1","purpose":"mechanical"}));
-    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
     let results = |s: &mut Session| {
         let islands = assert_curved_outline_fills(s);
         let v = view(s);
