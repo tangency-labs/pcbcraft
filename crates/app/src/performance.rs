@@ -1040,7 +1040,10 @@ mod tests {
         let artifacts = [0, 1].map(|_| generate(curved_outline::RECIPE, "test").unwrap());
         assert_ne!(artifacts[0], artifacts[1]);
         let reports = [0, 1].map(|index| curved_outline::run(&artifacts[index], environment(), 2).unwrap());
-        assert_eq!(reports[0]["geometry_sha256"], reports[1]["geometry_sha256"]);
+        for report in &reports {
+            // A new digest means different geometry, which needs a new recipe version.
+            assert_eq!(report["geometry_sha256"], "5942bce34609f6376d329de54ab41c5e3302afa77a8da6dc612cda91197195c7");
+        }
         assert_eq!(reports[0]["geometry"], reports[1]["geometry"]);
         let report = &reports[0];
         assert_eq!(report["schema"], "pcbcraft-curved-outline-performance/1");
@@ -1059,22 +1062,6 @@ mod tests {
         let mut altered = load_artifact(&reference).unwrap();
         altered.recipe = curved_outline::RECIPE.into();
         assert!(curved_outline::run(&serde_json::to_string(&altered).unwrap(), environment(), 1).unwrap_err().contains("differs"));
-    }
-
-    /// Temporary: print one timing report with its machine and build, then fail so the log keeps it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn timing_sample() {
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-        let cpu = read("/proc/cpuinfo").lines().find(|line| line.starts_with("model name")).unwrap_or("unknown").to_owned();
-        let rustc = std::process::Command::new("rustc").arg("-V").output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-        let artifact = generate(curved_outline::RECIPE, "timing").unwrap();
-        let mut report = curved_outline::run(&artifact, environment(), 100).unwrap();
-        for metric in report["metrics"].as_array_mut().unwrap() {
-            metric.as_object_mut().unwrap().remove("samples_ms");
-        }
-        let cores = std::thread::available_parallelism();
-        panic!("TIMING {cpu} cores={cores:?} kernel={} rustc={rustc:?} {report}", read("/proc/version"));
     }
 
     /// Deferred live `pcb.merge_tracks` on `envelope-v1` (65,536 tracks, 32,768 selected)
