@@ -635,7 +635,13 @@ export interface CommandSignatures {
   /** Window command. */
   "file.close"(options: Record<string, never>): unknown;
   /** Window command. */
+  "file.close_easyeda_import_report"(options: Record<string, never>): unknown;
+  /** Window command. */
   "file.close_import_report"(options: Record<string, never>): unknown;
+  /** Window command. */
+  "file.import_easyeda"(options: {
+    "path": string;
+  }): unknown;
   /** Window command. */
   "file.import_kicad"(options: {
     "board"?: string;
@@ -2958,6 +2964,9 @@ export interface CommandSignatures {
     });
     "separate_files"?: boolean;
     "units"?: ("mm" | "inch");
+  }): unknown;
+  "pcb.export_easyeda_pro"(options: {
+    "board"?: string;
   }): unknown;
   "pcb.export_fabrication"(options: {
     "board"?: string;
@@ -5686,6 +5695,10 @@ export interface CommandSignatures {
   }): unknown;
   "project.export_variant_matrix"(options: Record<string, never>): unknown;
   "project.import_altium_schematic"(options: {
+    "name"?: string;
+    "text": string;
+  }): unknown;
+  "project.import_easyeda_board"(options: {
     "name"?: string;
     "text": string;
   }): unknown;
