@@ -30,6 +30,8 @@ fn session() -> Session {
     with_parts(&[("unrated", None), ("rated", Some("6.3"))])
 }
 
+mod chain_timing;
+mod links;
 mod polarity;
 
 /// Build a test session with capacitor definitions in `LIBRARY`, using bundled
@@ -86,9 +88,14 @@ fn with_parts(parts: &[(&str, Option<&str>)]) -> Session {
 
 /// Place a capacitor with its pins on two named nets, and return its component ID.
 fn place(session: &mut Session, definition: &str, x_nm: i64, nets: [&str; 2]) -> String {
+    place_at(session, definition, [x_nm, 0], nets)
+}
+
+/// [`place`] at any point of the sheet.
+fn place_at(session: &mut Session, definition: &str, [x_nm, y_nm]: [i64; 2], nets: [&str; 2]) -> String {
     let resolved = session.execute(sources::RESOLVE_PART, &json!({"library":LIBRARY,"definition":definition,"definition_revision":1})).unwrap();
     let params =
-        json!({"library":LIBRARY,"definition":definition,"definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x_nm,"y_nm":0});
+        json!({"library":LIBRARY,"definition":definition,"definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x_nm,"y_nm":y_nm});
     apply(session, PLACE_PART, params).unwrap();
     let symbol = session.project().unwrap().symbols().last().unwrap();
     let (component, pins): (_, Vec<Point>) = (format!("component-{}", symbol.component), symbol.pins().to_vec());
@@ -421,13 +428,14 @@ fn a_part_over_its_limit_keeps_its_unknown_pair() {
         circular: false,
     };
     let (high, ground, floating) = (net(1, Some("10")), net(2, Some("0")), net(3, None));
-    let over = compare(volts("6.3"), 100, &[(0, &high), (1, &ground), (2, &floating)]).unwrap();
+    let highest = |chain: &&Chain, other: &&Chain| chain.highest_to(other);
+    let over = compare(volts("6.3"), 100, &[(0, &high), (1, &ground), (2, &floating)], highest).unwrap();
     assert!(over.over);
     assert_eq!((over.nets, over.applied), ([0, 1], volts("10")));
     assert_eq!(over.unknown, Some((Reason::VoltageUnknown, vec![0, 2])));
-    let within = compare(volts("63"), 100, &[(0, &high), (1, &ground), (2, &floating)]).unwrap_err();
+    let within = compare(volts("63"), 100, &[(0, &high), (1, &ground), (2, &floating)], highest).unwrap_err();
     assert_eq!(within, (Reason::VoltageUnknown, vec![0, 2]));
-    assert!(compare(volts("6.3"), 100, &[(0, &high), (1, &ground)]).unwrap().unknown.is_none());
+    assert!(compare(volts("6.3"), 100, &[(0, &high), (1, &ground)], highest).unwrap().unknown.is_none());
 }
 
 /// A derated limit keeps the fraction of a quantum that the percentage leaves, and a whole limit
