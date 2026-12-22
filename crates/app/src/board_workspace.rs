@@ -1607,13 +1607,15 @@ impl PcbApp {
             read_only: false,
         };
         let fixed = view.board.tracks.pair.fixed_count();
+        let root = self.session.history_root_revision();
         let pick = ui
             .push_id(view.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
                     if let Some(point) = super::pointer_on_canvas(ui, &view.camera) {
                         self.pointer_next = Some(point);
                     }
-                    crate::board_canvas::show(
+                    let rect = ui.available_rect_before_wrap();
+                    let interaction = crate::board_canvas::show(
                         ui,
                         project,
                         &mut view.camera,
@@ -1636,7 +1638,19 @@ impl PcbApp {
                         Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
                         outline_preview.as_ref(),
                         self.preferences.hatch_unconfirmed_previews,
-                    )
+                    );
+                    if let Some(input) = source {
+                        view.board.voltage_drop.paint_islands(
+                            &ui.painter_at(rect),
+                            rect,
+                            &view.camera,
+                            project,
+                            &view.board.hidden_layers,
+                            root,
+                            input.revision,
+                        );
+                    }
+                    interaction
                 })
             })
             .inner;

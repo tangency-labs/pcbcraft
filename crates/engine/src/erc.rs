@@ -12,9 +12,10 @@
 //! The fourth reports nets with input pins but no driver ([`undriven_input::check`]), and the fifth
 //! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
 //! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
-//! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth checks
-//! open-collector or open-emitter nets without a pull resistor ([`missing_pull::check`]). Finally,
-//! [`net_population`] checks single-pin and optionally passive-only nets.
+//! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth compares
+//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]). The ninth
+//! checks open-collector or open-emitter nets without a pull resistor ([`missing_pull::check`]).
+//! Finally, [`net_population`] checks single-pin and optionally passive-only nets.
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -25,6 +26,7 @@ use std::sync::Arc;
 use waivers::{Screen, StaleWaiver, Waived};
 
 mod budget;
+pub mod capacitor_polarity;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
 pub mod missing_pull;
@@ -86,6 +88,9 @@ pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "C
 /// The voltage rating rule: parts whose declared voltage is over the usable share of their rating.
 pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ratings", evaluate: voltage_rating_rule };
 
+/// Polarized capacitors with their positive terminal at the lower DC potential.
+pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, title: "Capacitor polarity", evaluate: capacitor_polarity_rule };
+
 /// Warn once per resolved net with open-collector or open-emitter pins and no pull resistor.
 pub const MISSING_PULL: Rule = Rule { id: missing_pull::RULE_ID, title: "Missing pull resistors", evaluate: missing_pull_rule };
 
@@ -114,6 +119,7 @@ static RULES: &[Rule] = &[
     MULTIPLY_DRIVEN,
     PIN_CONFLICT,
     VOLTAGE_RATING,
+    CAPACITOR_POLARITY,
     MISSING_PULL,
     SINGLE_PIN_NET,
     PASSIVE_ONLY_NET,
@@ -159,6 +165,10 @@ fn voltage_rating_rule(project: &Project, revision: u64, _: bool, screen: &mut S
     RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen))
 }
 
+fn capacitor_polarity_rule(project: &Project, revision: u64, _: bool, screen: &mut Screen) -> RuleResult {
+    capacitor_polarity::evaluate(project, revision, screen)
+}
+
 fn missing_pull_rule(project: &Project, revision: u64, _: bool, screen: &mut Screen) -> RuleResult {
     RuleResult::MissingPullCheck(missing_pull::screen(project, revision, screen))
 }
@@ -181,6 +191,8 @@ pub enum RuleResult {
     PinConflictCheck(pin_conflict::Report),
     /// Parts over their voltage limit, and parts that could not be compared.
     VoltageRating(voltage_rating::Report),
+    /// Reversed polarized capacitors, and polarized parts that could not be checked.
+    CapacitorPolarity(capacitor_polarity::Report),
     /// Open-collector and open-emitter nets without a pull resistor.
     MissingPullCheck(missing_pull::Report),
     /// Wired or named nets with one physical pin.
@@ -200,6 +212,7 @@ impl RuleResult {
             Self::MultiplyDrivenCheck(report) => report.total_findings,
             Self::PinConflictCheck(report) => report.total_findings,
             Self::VoltageRating(report) => report.total_findings,
+            Self::CapacitorPolarity(report) => report.total_findings,
             Self::MissingPullCheck(report) => report.total_findings,
             Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.total_findings,
         }
@@ -216,6 +229,7 @@ impl RuleResult {
             Self::MultiplyDrivenCheck(report) => report.total_errors,
             Self::PinConflictCheck(report) => report.error_count,
             Self::VoltageRating(report) => report.total_errors,
+            Self::CapacitorPolarity(report) => report.total_findings,
             Self::MissingPullCheck(_) | Self::SinglePinNetCheck(_) | Self::PassiveOnlyNetCheck(_) => 0,
         }
     }
@@ -230,6 +244,7 @@ impl RuleResult {
             Self::MultiplyDrivenCheck(report) => report.truncated,
             Self::PinConflictCheck(report) => report.truncated,
             Self::VoltageRating(report) => report.truncated,
+            Self::CapacitorPolarity(report) => report.truncated,
             Self::MissingPullCheck(report) => report.truncated,
             Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.truncated,
         }
@@ -386,6 +401,14 @@ impl Report {
     /// The pin-conflict rule's report.
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         self.rules.iter().find_map(|run| run.result.pin_conflict())
+    }
+
+    /// Reversed capacitors and those whose orientation could not be checked.
+    pub fn capacitor_polarity(&self) -> Option<&capacitor_polarity::Report> {
+        self.rules.iter().find_map(|run| match &run.result {
+            RuleResult::CapacitorPolarity(report) => Some(report),
+            _ => None,
+        })
     }
 
     /// The voltage rating rule's report, which the schematic findings list navigates.

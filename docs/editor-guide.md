@@ -527,9 +527,16 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
-undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
+undriven inputs, conflicting drivers, open-collector or open-emitter nets without a pull resistor,
+[pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
+For open-collector and open-emitter nets, a pull must be a bundled resistor or a two-pin passive
+symbol with a resistor simulation model connecting the net to a power symbol or a net with a
+`power_out` pin (see the [ERC rule reference](automation/board-commands.md#electrical-rules-check)).
+Resistor arrays and other custom symbols without a resistor simulation model still warn, and rail
+polarity and do-not-populate are not checked; use **Show** to navigate to an open pin and
+**Waive…** to accept the finding.
 **Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
@@ -870,10 +877,15 @@ the library, results and preview stack in the scrolling body while **Assign** an
 terminal-to-pad connection or use **Match numbers** when their identifiers agree,
 then **Assign**. Source/license details remain available beneath the preview.
 The **Library** tab shows the pinned source/revision and opens **Manage libraries**
-or **Edit symbol copy**. Copy editing opens an independent definition document;
-it does not update the placed symbol. Updating a placed symbol from a library
-revision or replacing it with another symbol is not implemented. Apply or cancel
-pending field changes before using these actions.
+or **Edit symbol in this project**. That opens a copy of the pinned symbol in the
+Symbol Editor; the placed symbol changes only when you choose **Apply to part
+instance** there, which pins a
+[Project-only symbol variant](libraries/native-library-sources.md#project-only-symbol-variants)
+for this part. Saving a project with a Project-only symbol variant writes
+`pcbcraft-symbol/13` and requires a build that supports format 13 to reopen;
+keep a pre-edit project copy if an older build must open the project later.
+Replacing a placed symbol with another symbol is not implemented.
+Apply or cancel pending field changes before using these actions.
 
 Power symbols use these same properties and independent fields. Value supplies
 the global net name, while drawing and terminal behavior belong to the pinned
@@ -1328,8 +1340,9 @@ With an open footprint outline segment, all open outline paths must join
 into closed loops. Gerber plots those loops, but export fails if even an
 unrelated outline path has an unmatched endpoint.
 Manufacturing ZIP review displays arcs as short strokes.
-Copper zone fill is unavailable with a curved closed **Board Outline**, including
-curved cut-outs; curved artwork on other layers does not block pouring.
+Copper zones fill boards with a curved closed **Board Outline** and curved cut-outs:
+arcs are followed within 1 µm and the board-edge clearance is kept from the true curve.
+Curved artwork on other layers does not affect pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
 and one drawn inside a cut-out is board again: closed outlines whose boundaries cross,
 touch or share an edge (such as an L-shaped board drawn as two overlapping rectangles or
@@ -1368,7 +1381,8 @@ one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
 points along the adjoining edges. The board stores the resulting arc. Curved
-outlines currently prevent whole-board pours, but export as Gerber arcs.
+outlines fill copper zones and export as Gerber arcs, but currently prevent
+generating a whole-board zone.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1377,7 +1391,10 @@ click will land in free space or a ring marks a nearby copper connection. Free
 points snap when the grid point is close to the cursor. Hold **Ctrl** to bypass
 the grid while pads, track ends and vias still snap to their exact positions; with
 **Snap to grid** off in the Grid menu, free points are exact without Ctrl.
-Click to start a route or fix the current target. The preview uses clearance-aware
+Click to start a route or fix the current target. A route started on a pad with no copper
+on the active layer starts on the pad's only visible copper layer and makes that layer
+active; when the pad has copper on several other layers, the start is refused and the
+notice names the active layer. The preview uses clearance-aware
 45° walkaround around fixed copper, with a wider release radius for magnetic contacts.
 Clicked targets wait for full-path validation; blocked or incomplete searches fix no
 new vertex. When the preview shows multiple sections, **Shift+Left Click**, or click
@@ -1403,6 +1420,13 @@ Near the horizontal or vertical line through the centre of the nearest visible p
 on, the pointer moves onto that line and the line is shown dashed, so the last run enters the pad straight.
 This works for a route started on a pad. Hold **Ctrl**, or turn **Snap to grid**
 off, to place a point freely.
+
+When the next leg would end with a sideways step shorter than the track width, for example a
+point clicked or a pad centre a little off the run, the last corner slides along its own leg so
+the run goes straight (or at exactly 45°) into the point instead. Vertices on that run move with
+the corner, and the earlier legs keep their directions. The preview shows the moved corner, and a
+click places what the preview shows. A corner with a via, a corner whose leg would reverse and
+the route's start never move.
 
 **Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
 **.** and **,** make it larger and smaller, and so does the wheel over the canvas with

@@ -17,5 +17,10 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "=0.10.9"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Native headless MCP serves `engine.execute_batch` through the shared plugin-host transaction
+# adapter (no Wasmtime); the browser build omits it.
+pcbcraft-engine = { workspace = true, features = ["plugin-host"] }
+
 [dev-dependencies]
 base64 = "=0.22.1"

@@ -878,3 +878,101 @@ three decimals. First and repeat refer to ERC calls on the same decoded snapshot
 
 Interactive ERC navigator rendering, compositor presentation and per-operation
 allocator counts remain unmeasured by this CPU diagnostic.
+
+## 3D board view diagnostics
+
+`board_perf render3d ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures the CPU
+work behind the desktop 3D view on a saved, populated board, and emits a
+`pcbcraft-performance-3d/1` report with raw samples and nearest-rank quantiles.
+It runs the view's own substrate, scene, component, cache and ray-trace code on the
+decoded project, without a window or GPU device. The run accepts 1–200 iterations.
+It refuses an artifact without placed component models embedded in the project,
+because it draws with an empty library catalog, as a project opened offline would.
+
+Generate the board once and keep its bytes. `populated-3d-v1` creates an eight-layer
+300 × 250 mm board with a 1.6 mm declared finished thickness, an outline slot,
+four plated 3 mm holes, 1,530 inner-layer tracks and 1,500 parts. The parts
+are placed in pairs on alternate sides. The first 16 alternate between a STEP
+box and cylinder. The remaining 1,484 use the box to keep the entire scene
+within the viewer's triangle budget. The bodies are larger than the
+footprint pitch, so neighboring solids overlap. The recipe embeds both models and
+removes the library before saving. `populated-3d-small-v1` builds the same board
+with 16 parts for tests.
+
+```sh
+cargo build --locked --release -p pcbcraft-app --features performance-harness --example board_perf
+target/release/examples/board_perf generate populated-3d-v1 "$(git rev-parse HEAD)" populated-3d-v1.json
+target/release/examples/board_perf render3d populated-3d-v1.json native-env.json 20 render3d-populated.json
+```
+
+Each iteration times these boundaries in order:
+
+| Metric | Boundary |
+| --- | --- |
+| `render3d.substrate` | The display substrate, with holes and slots, at the desktop chord tolerance |
+| `render3d.first_frame.cold_tessellation` | A new preview cache with an empty tessellation directory: substrate, board passes, STEP import of every model, placement and the packed scene |
+| `render3d.first_frame.cached_tessellation` | The same on a new preview cache whose directory an earlier build filled, as when a project is reopened |
+| `render3d.scene.cached` | A rebuild on the warm preview cache after a color change; board passes and bodies are reused |
+| `render3d.bodies.reuse` | Component bodies rebuilt from the previous build's model triangles, as after a move and undo |
+| `render3d.trace_scene` | The ray tracer's product scene, with the bodies of the first frame |
+| `render3d.snapshot.iso` | A headless isometric snapshot at the default 800 × 600 size; snapshots draw the bare board |
+| `render3d.measure.drills` | Exact drill centers for indexed measurements |
+| `render3d.section.z_mid` | A section at mid-thickness through the substrate and each placed body |
+
+Outside the timers, the harness checks that the cold, cached and rebuilt scenes pack
+identical vertex bytes. It also checks that every build and the reused bodies have
+the same component triangle counts above and below the board, that the ray-traced
+scene contains components, that the snapshot has board pixels and that the section
+cuts the substrate. `geometry.observed` records the packed scene size, component
+triangles by side, placements skipped at the viewer's triangle cap, ray-traced and
+substrate triangle counts, drills, section segments and cut bodies, and the number
+of stored tessellations.
+
+Tessellated models go to a temporary directory, and neither `render3d` nor
+`render3d_probe` opens or prunes the user's `step-meshes` cache.
+
+The `render3d` report stops before GPU upload. It does not measure orbit frame rate,
+intermediate progressive frames, ray-trace convergence or process memory.
+
+### First rendered frame and camera orbit
+
+Run the release example on the machine you want to measure. Supply a machine
+label including the OS and CPU; the probe reads adapter and driver details from
+wgpu and writes a single JSON line to stdout.
+
+```sh
+target/release/examples/board_perf render3d_probe 'machine, OS, CPU'
+```
+
+The probe generates `populated-3d-v1`, warms both STEP tessellations and creates
+the device and a 1280 × 720 offscreen target before starting the clock. The first
+frame includes a new preview cache, the complete populated scene, viewport
+renderer creation, isometric camera fit, upload, drawing and compositing into
+that target. The timer stops when wgpu confirms the submission has completed.
+This measures opening a pane in a running editor, not application startup or
+presentation by the window system.
+
+The orbit reuses the uploaded scene, moving the camera eight horizontal drag
+units per frame. It waits for each submission and divides 60 completed frames
+by the elapsed seconds. This is serialized offscreen throughput without vsync,
+not the refresh rate of a display. Compare runs only on matching configurations.
+
+#### Software Vulkan reference
+
+One optimized release run on `windows-wsl WSL2 Intel Core i9-11900F` used
+Vulkan with **CPU rendering**, not a hardware GPU: `llvmpipe (LLVM 20.1.2, 256 bits)`,
+Mesa `25.2.8-0ubuntu0.24.04.5`. It drew 30,896 component triangles. To reproduce
+on that machine, set `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` and
+use the machine label above with `render3d_probe` (the run used `nice -n 10`).
+
+| Cached tessellation, 1280 × 720 | Measured | Reference pass |
+| --- | ---: | ---: |
+| First completed frame | 46,339.431736 ms | ≤ 58,000 ms |
+| Orbit, 60 frames in 105.757368959 s | 0.567336 FPS | ≥ 0.45 FPS |
+
+The limits allow 25% more elapsed time than this single sample, rounding the
+first-frame ceiling up to whole seconds and the FPS floor down to hundredths.
+They are initial regression checks, not estimates of hardware GPU performance
+or portable CI requirements. `reference_check.pass` requires both limits. The
+field `reference_check` is null when the machine label, adapter, device type,
+backend or driver information differs, or when debug assertions are enabled.

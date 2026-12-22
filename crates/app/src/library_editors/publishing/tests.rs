@@ -848,10 +848,11 @@ fn model_import_by_path_publishes_the_asset_and_record_and_lists_the_model() {
     let found = live_command(&mut app, &ctx, sources::SEARCH, json!({"query":"Box","kind":"model"})).unwrap();
     assert_eq!(found[0]["source"], "workshop-source", "{found}");
     assert_eq!(found[0]["key"], json!({"library":"workshop","kind":"model","id":"box-body","revision":1}), "{found}");
-    // The same file and metadata again is refused by the shared engine rule and writes nothing.
-    live_command(&mut app, &ctx, "app.library_import_model", params).unwrap();
-    finish(&mut app, &ctx);
-    assert!(app.library_editors.notice.as_deref().unwrap_or_default().contains("already exists"), "{:?}", app.library_editors.notice);
+    // The same file and metadata again is refused by the shared engine rule before any worker
+    // starts, and writes nothing.
+    let error = live_command(&mut app, &ctx, "app.library_import_model", params).unwrap_err().to_string();
+    assert!(error.contains("already exists"), "{error}");
+    assert!(!app.library_editors.publisher.busy());
     assert_eq!(std::fs::read_dir(root.join("models")).unwrap().count(), 2);
 }
 
@@ -1570,4 +1571,31 @@ fn a_reload_is_refused_when_the_folder_holds_another_library() {
     assert!(refused.contains("now holds another library"), "{refused}");
     let Completion::Published(_, refresh) = refresh_publication(request) else { panic!("not a publication") };
     assert!(refresh.is_err());
+}
+
+/// A new revision of an existing model without `base_revision` is refused by the call itself,
+/// naming `base_revision` and the revision it would become, and writes nothing; with
+/// `base_revision` it imports r2.
+#[test]
+fn a_new_model_revision_without_base_revision_is_a_clear_error() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let mut metadata = box_metadata();
+    metadata["id"] = json!("box-body");
+    live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":metadata})).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(model_files(&temp, "workshop"), 2);
+    metadata["license"] = json!("MIT");
+    let request = json!({"source":"workshop-source","path":step,"metadata":metadata});
+    let error = live_command(&mut app, &ctx, "app.library_import_model", request.clone()).unwrap_err().to_string();
+    assert!(error.contains("already has revision 1") && error.contains("`base_revision: 1`") && error.contains("revision 2"), "{error}");
+    assert!(!app.library_editors.publisher.busy());
+    assert_eq!(model_files(&temp, "workshop"), 2);
+    let mut based = request;
+    based["base_revision"] = json!(1);
+    live_command(&mut app, &ctx, "app.library_import_model", based).unwrap();
+    finish(&mut app, &ctx);
+    assert!(temp.path().join("workshop/models/box-body-r2.json").is_file(), "{:?}", app.library_editors.notice);
 }
