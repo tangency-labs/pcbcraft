@@ -225,14 +225,16 @@ type Locations = BTreeMap<Order, Vec<(SheetTarget, u64, Appearance)>>;
 
 /// Evaluate pull resistor presence and range on `project` without modifying project state.
 pub fn check(project: &Project, revision: u64) -> Report {
-    let RuleResult::PullResistor(report) = evaluate(project, revision, &mut Screen::default()) else {
-        unreachable!("pull_resistor::evaluate always returns RuleResult::PullResistor");
-    };
-    report
+    screen(project, revision, &mut Screen::default())
+}
+
+/// Evaluate pull resistor presence and range as a registry rule result.
+pub(super) fn evaluate(project: &Project, revision: u64, screen_state: &mut Screen) -> RuleResult {
+    RuleResult::PullResistor(screen(project, revision, screen_state))
 }
 
 /// Evaluate pull resistor presence and range, screening findings through `screen`.
-pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
     let mut report =
         Report { project: project.id(), revision, total_findings: 0, findings: Vec::new(), total_not_checked: 0, not_checked: Vec::new(), truncated: false };
 
@@ -240,7 +242,7 @@ pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) ->
         .components()
         .any(|part| part.definition.pins().iter().any(|pin| needs_pull(project.effective_pin(part, pin).1)));
     if !has_open_driver {
-        return RuleResult::PullResistor(report);
+        return report;
     }
 
     let electrical = project.borrowed_electrical_connectivity();
@@ -375,7 +377,7 @@ pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) ->
 
         let pulls = pulls_on_net.get(&index);
         if pulls.is_none_or(Vec::is_empty) {
-            let Some((&_first_order, first_pin)) = logical_pins.iter().find(|(_, pin)| needs_pull(pin.electrical_type)) else {
+            let Some((_, first_pin)) = logical_pins.iter().find(|(_, pin)| needs_pull(pin.electrical_type)) else {
                 continue;
             };
             let key = match net_id {
@@ -528,7 +530,7 @@ pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) ->
     }
 
     report.truncated = report.findings.len() < report.total_findings || report.not_checked.len() < report.total_not_checked;
-    RuleResult::PullResistor(report)
+    report
 }
 
 #[cfg(test)]

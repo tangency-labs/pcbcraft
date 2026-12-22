@@ -6,7 +6,7 @@ use crate::{
     hierarchy::{ADD_LABEL, CREATE_CHILD},
     library, net_labels, no_connect,
     persistence::{decode_documents, encode_documents},
-    schematic::ElectricalType,
+    schematic::{ElectricalType, Point, WireEndpoint},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -282,28 +282,48 @@ fn no_connect_marker_does_not_suppress_wired_pull_finding() {
 fn hierarchy_resolves_pull_resistor_across_sheets() {
     let mut s = session_with_pin_library();
     let root = s.project().unwrap().sheet_target();
-    apply(&mut s, CREATE_CHILD, json!({"sheet": root.id(), "name": "Sensor", "x_nm": 25_400_000, "y_nm": 0}));
+    apply(&mut s, CREATE_CHILD, json!({"sheet": root.id(), "name": "Sensor", "x_nm": 38_100_000, "y_nm": 0}));
     let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Sensor").unwrap().target;
 
-    // Place open-collector pin on child sheet and expose via hierarchical label.
-    apply(&mut s, "schematic.switch_sheet", json!({"sheet": child.id()}));
-    let oc = place_pin(&mut s, ElectricalType::OpenCollector, 0, 0);
+    // Place open-collector pin on child sheet and wire it to a hierarchical output label.
     apply(&mut s, ADD_LABEL, json!({"sheet": child.id(), "name": "IRQ", "direction": "output", "x_nm": 0, "y_nm": 0}));
-    let _ = oc;
+    let oc_def = s.libraries().latest_symbol(TEST_LIBRARY, "pin-open-collector").unwrap();
+    let oc_digest = library::sources::symbol_digest(&oc_def).unwrap();
+    apply(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({
+            "sheet": child.id(),
+            "library": TEST_LIBRARY,
+            "definition": "pin-open-collector",
+            "definition_revision": oc_def.revision(),
+            "definition_digest": oc_digest,
+            "x_nm": 25_400_000,
+            "y_nm": 0,
+        }),
+    );
+    let child_view = s.project().unwrap().for_sheet(child).unwrap();
+    let label_id = child_view.labels[0].id;
+    let oc_pin = child_view.symbols()[0].terminals()[0];
+    let hlabel = WireEndpoint::HierarchicalLabel(label_id);
+    apply(&mut s, crate::DRAW_WIRE, json!({"sheet": child.id(), "from": oc_pin.inspect(), "to": hlabel.inspect(), "bends": [], "auto_heal": false}));
     assert_eq!(run_pull(&s).total_findings, 1, "unpulled hierarchical open-collector net");
 
     // On root sheet, connect the sheet pin to a 10 kΩ pull resistor to a power_out rail.
-    apply(&mut s, "schematic.switch_sheet", json!({"sheet": root.id()}));
-    let pin_pos = s.project().unwrap().sheet_symbols()[0].pins[0].at;
-    let (r_sym, _) = place_resistor(&mut s, "10k", pin_pos.x_nm + 25_400_000, pin_pos.y_nm);
-    let pwr = place_pin(&mut s, ElectricalType::PowerOut, pin_pos.x_nm + 50_800_000, pin_pos.y_nm);
-    let r_pin1 = s.project().unwrap().symbols().iter().find(|sym| sym.id() == r_sym).unwrap().pins()[0];
+    let sheet_pin = WireEndpoint::SheetPin(label_id);
+    let pin_pos = s.project().unwrap().for_sheet(root).unwrap().endpoint_position(sheet_pin).unwrap();
+    let (r_sym, _) = place_resistor(&mut s, "10k", pin_pos.x_nm - 25_400_000, pin_pos.y_nm);
+    let pwr = place_pin(&mut s, ElectricalType::PowerOut, pin_pos.x_nm - 50_800_000, pin_pos.y_nm);
+    let root_view = s.project().unwrap().for_sheet(root).unwrap();
+    let r_pin2 = root_view.symbols().iter().find(|sym| sym.id() == r_sym).unwrap().terminals()[1];
+    let from = root_view.terminal_position(r_pin2).unwrap();
+    let bends = if from.x_nm != pin_pos.x_nm && from.y_nm != pin_pos.y_nm { vec![Point { x_nm: from.x_nm, y_nm: pin_pos.y_nm }] } else { vec![] };
     apply(
         &mut s,
         crate::DRAW_WIRE,
-        json!({"from": {"x_nm": pin_pos.x_nm, "y_nm": pin_pos.y_nm}, "to": {"x_nm": r_pin1.x_nm, "y_nm": r_pin1.y_nm}, "bends": []}),
+        json!({"sheet": root.id(), "from": r_pin2.inspect(), "to": sheet_pin.inspect(), "bends": bends, "auto_heal": false}),
     );
-    connect(&mut s, &r_sym, "2", &pwr, "1");
+    connect(&mut s, &r_sym, "1", &pwr, "1");
     assert_eq!(run_pull(&s).total_findings, 0, "parent-sheet pull resistor satisfies child open-collector pin");
 }
 
