@@ -2782,6 +2782,13 @@ impl Command {
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
         }
+        if self.id == easyeda_import::IMPORT {
+            // Exactly one input form; the handler refuses both or neither.
+            schema["oneOf"] = json!([
+                {"required":["text"], "not":{"required":["archive"]}},
+                {"required":["archive"], "not":{"required":["text"]}}
+            ]);
+        }
         if self.id == library::sources::REVIEW_PACKAGE_MAP {
             // A draft `record` alone, or the full catalog reference alone; `package` is optional in both.
             schema["oneOf"] = json!([

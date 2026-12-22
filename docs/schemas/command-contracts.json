@@ -33689,6 +33689,28 @@
     "project.import_easyeda_board": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "required": [
+                "archive"
+              ]
+            },
+            "required": [
+              "text"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "text"
+              ]
+            },
+            "required": [
+              "archive"
+            ]
+          }
+        ],
         "properties": {
           "archive": {
             "maxLength": 11184812,

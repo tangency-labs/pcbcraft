@@ -466,6 +466,10 @@ fn footprint_pad(pad: &super::definition::RectPad) -> Result<Value, String> {
     let (layer, hole) = match (pad.drill_nm, &pad.copper) {
         (Some(drill), CopperBinding::AllCopper) => {
             let drill = mil(drill);
+            // Rounding to mil can close a very thin annular ring, which no reader accepts.
+            if drill >= width.min(height) {
+                return Err("the annular ring is too thin to survive rounding to EasyEDA units".into());
+            }
             (MULTI_LAYER, json!({"holeType": "ROUND", "width": drill, "height": drill}))
         }
         (None, CopperBinding::ComponentSide) => (TOP_COPPER, Value::Null),

@@ -14,7 +14,8 @@ The CLI accepts only an `.epru` destination, reads the project without a lock, r
 staged beside the destination and published only when complete, so a failed write of a
 single-file project leaves nothing behind; for a split project, whose output goes through the
 bound-output writer, a failed write can leave the partial destination in place and a retry then
-finds an existing file), and prints the findings below. There is no menu entry yet.
+finds an existing file), and prints the findings below. The desktop export also refuses a destination
+inside the open folder project.
 
 The file is written from the public EasyEDA Pro format reference and the record shapes the
 importer accepts. No EasyEDA or other EDA source was read.
@@ -48,7 +49,7 @@ counter-clockwise convention.
 | `COMPONENT`, `ATTR` | One top-side placement per footprint with its `Designator` and `Footprint` attributes |
 | `PAD_NET` | The net of each placed pad that has one |
 | `LINE`, `VIA` | Tracks and vias with their net names |
-| `FOOTPRINT` documents | One per distinct footprint definition, with round, oval, rectangular and rounded-rectangular pads; surface pads and round plated through-hole pads |
+| `FOOTPRINT` documents | One per distinct footprint definition, with round, oval, rectangular and rounded-rectangular pads (surface pads and round plated through-hole pads), non-plated round holes and mechanical slots |
 
 Copper layers are numbered as EasyEDA does: top 1, bottom 2, inner layer *n* as 14 + *n*.
 
@@ -56,7 +57,9 @@ Copper layers are numbered as EasyEDA does: top 1, bottom 2, inner layer *n* as 
 
 The export fails, and writes nothing, for a board without setup or a closed Board Outline,
 a curved Board Outline, further closed Board Outline contours (cut-outs or separate pieces),
-a footprint placed on the bottom side, a footprint with non-plated holes or mechanical slots,
+a footprint placed on the bottom side, a non-plated hole with machining or a finished-hole
+tolerance, a mechanical slot without both solder-mask openings, a plated pad whose annular ring
+is too thin to survive rounding to mil,
 routed circular arcs, a blind or buried via (every via is written as `NORMAL`, which spans all
 layers, so the refusal names the first such via; layer-span interchange is not written), more
 than 34 copper layers (EasyEDA's copper layer codes stop there), a

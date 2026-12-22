@@ -237,11 +237,17 @@ impl Progress {
         self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Count one finished step, or fail if [`Progress::cancel`] was called.
-    pub(crate) fn advance(&self) -> Result<(), CommandError> {
+    /// Fail if [`Progress::cancel`] was called, without counting a step.
+    pub(crate) fn check(&self) -> Result<(), CommandError> {
         if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(CommandError::Unavailable("The EasyEDA import was canceled.".into()));
         }
+        Ok(())
+    }
+
+    /// Count one finished step, or fail if [`Progress::cancel`] was called.
+    pub(crate) fn advance(&self) -> Result<(), CommandError> {
+        self.check()?;
         self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -291,16 +297,21 @@ fn clip_name(name: &str) -> String {
     if text.is_empty() { "Imported".into() } else { text }
 }
 
-/// Create the empty native project then convert the decoded EasyEDA project into it.
+/// Create the empty native project then convert the decoded EasyEDA project into it. A
+/// cancellation that arrives at any point before the result is returned is an error.
 fn import_loaded(name: &str, source: &EasyedaProject, progress: &Progress) -> Result<Imported, CommandError> {
     let has = |kind: &str| source.documents.iter().any(|document| document.doc_type == kind);
     if !has("PCB") && has("SCH_PAGE") {
-        return schematic::import(name, source, progress);
+        let imported = schematic::import(name, source, progress)?;
+        progress.check()?;
+        return Ok(imported);
     }
     let mut session = Session::default();
     session.apply("project.new", &serde_json::json!({"name": clip_name(name)}))?;
     let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-    convert(Imported { project, report: Report::default() }, source, progress)
+    let imported = convert(Imported { project, report: Report::default() }, source, progress)?;
+    progress.check()?;
+    Ok(imported)
 }
 
 /// Clamp a user-facing label to a bounded single-line name.
@@ -824,6 +835,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     // Standalone board pads become board-only single-pad footprints.
     let rules = board_doc.rules.clone();
     for (index, pad) in board_doc.primitives.pads.iter().enumerate() {
+        progress.check()?;
         // A referenced footprint can sanitize to the same native id; skip past any taken key so
         // a standalone pad never replaces a placed footprint's definition.
         let mut definition_id = format!("board-pad-{:04}", index + 1);
@@ -961,6 +973,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
 
     // Board lines: copper becomes tracks, other layers become board drawings.
     for line in &board_doc.primitives.lines {
+        progress.check()?;
         if line.layer == 12 {
             refusals.skip(format!("board slot/cutout line {} is unsupported", line.id));
             continue;
@@ -999,6 +1012,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     }
     // Standalone arcs: support two-point circular arcs on copper or supported drawing layers.
     for arc in &board_doc.primitives.arcs {
+        progress.check()?;
         if arc.layer == 12 {
             refusals.skip(format!("board slot/cutout arc {} is unsupported", arc.id));
             continue;
@@ -1017,6 +1031,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
     }
     // Board polylines: outline, technical artwork or copper refusal.
     for poly in &board_doc.primitives.polys {
+        progress.check()?;
         if poly.layer == 12 {
             refusals.skip(format!("board slot/cutout polyline {} is unsupported", poly.id));
             continue;
@@ -1147,6 +1162,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
 
     // Vias.
     for via in &board_doc.vias {
+        progress.check()?;
         let converted = (|| -> Result<(), String> {
             if via.via_type != "NORMAL" && via.via_type != "SUTURE" {
                 return Err(format!("unsupported via type {}", via.via_type));
@@ -3333,6 +3349,9 @@ mod tests {
         let progress = Progress::default();
         progress.cancel();
         assert!(matches!(progress.advance(), Err(CommandError::Unavailable(_))));
+        // A board with nothing to count still ends canceled rather than succeeding.
+        let empty = "{\"type\":\"DOCHEAD\",\"ticket\":1}||{\"docType\":\"PCB\",\"uuid\":\"pcb\"}|\n";
+        assert!(import_standalone_with_progress("empty", empty, &progress).is_err_and(|error| error.to_string().contains("canceled")));
     }
 
     #[test]

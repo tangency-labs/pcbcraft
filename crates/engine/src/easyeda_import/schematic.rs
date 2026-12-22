@@ -782,7 +782,7 @@ fn find_root(parent: &mut [usize], mut x: usize) -> usize {
 /// A wire name no port carries: the wire, the name and a point on each run that lacks a port.
 ///
 /// The points are source positions before any shift. A wire with no connected run (a name
-/// EasyEDA wrote as a zero-length stub) has none.
+/// EasyEDA wrote as a zero-length stub) has its stub point, or none when it has no usable one.
 type LostName = (String, String, Vec<Point>);
 
 /// The named wire groups whose name no port connected to them would carry.
@@ -861,7 +861,11 @@ fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>, remov
             let Some((node, point)) = found else { continue };
             runs.entry(find_root(&mut parent, node)).or_insert(point);
         }
-        let uncovered: Vec<Point> = runs.iter().filter(|(root, _)| !carried.contains(&(net, **root))).map(|(_, point)| *point).collect();
+        let mut uncovered: Vec<Point> = runs.iter().filter(|(root, _)| !carried.contains(&(net, **root))).map(|(_, point)| *point).collect();
+        // Resolve a stub's point here, so placing its label needn't search the page again.
+        if runs.is_empty() {
+            uncovered.extend(wire.pieces.iter().filter(|(a, b)| a == b).find_map(|(a, _)| point_of(a.0, a.1, (0, 0)).ok()));
+        }
         if runs.is_empty() || !uncovered.is_empty() {
             lost.push((wire.id.clone(), net.to_owned(), uncovered));
         }
@@ -1076,6 +1080,12 @@ fn page_layout(
         // A component placement won't keep (odd turn, mirrored quarter turn) doesn't size the paper.
         let rotation = component.rotation.rem_euclid(360.0);
         if rotation.fract() != 0.0 || ![0.0, 90.0, 180.0, 270.0].contains(&rotation) || (component.mirror && (rotation as i64) % 180 != 0) {
+            continue;
+        }
+        // Nor does a power port whose net name placement refuses.
+        if symbol.power
+            && !net_name(component, part_of(symbols, &symbol_uuid, component)).is_some_and(|net| crate::schematic::check_value(&net).is_ok())
+        {
             continue;
         }
         let (x, y) = (checked_nm(component.x).ok_or_else(out_of_range)?, checked_nm(component.y).ok_or_else(out_of_range)?);
@@ -1471,9 +1481,9 @@ fn wire_page(
 /// Place a local net label for each wire run whose name no port carries.
 ///
 /// Each of `names` is `(wire id, net name, anchors)`: `anchors` holds one source-space point per
-/// run of the wire that no port reaches, which `shift` moves onto the sheet. A wire with no run
-/// is a name EasyEDA wrote as a zero-length stub on a pin, and its stub point is labeled
-/// instead. A name that can't be placed (no usable point, the 256-label sheet limit, or a name
+/// run of the wire that no port reaches, or the stub point of a name EasyEDA wrote as a
+/// zero-length stub on a pin, which `shift` moves onto the sheet. Stops early when the import is
+/// canceled. A name that can't be placed (no usable point, the 256-label sheet limit, or a name
 /// the label command refuses) is left out and reported with its wire, so the net is unnamed
 /// but still connected.
 fn place_wire_name_labels(
@@ -1493,12 +1503,10 @@ fn place_wire_name_labels(
         let shifted = |point: &Point| Some(Point { x_nm: point.x_nm.checked_add(shift.0)?, y_nm: point.y_nm.checked_add(shift.1)? });
         let mut targets: Vec<Option<Point>> = anchors.iter().map(shifted).collect();
         if targets.is_empty() {
-            let stub = page
-                .wires
-                .iter()
-                .find(|wire| &wire.id == wire_id)
-                .and_then(|wire| wire.pieces.iter().filter(|(a, b)| a == b).find_map(|(a, _)| point_of(a.0, a.1, shift).ok()));
-            targets.push(stub);
+            targets.push(None);
+        }
+        if builder.progress.check().is_err() {
+            return;
         }
         for at in targets {
             let outcome = match at {

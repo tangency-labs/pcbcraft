@@ -38,13 +38,19 @@ impl PcbApp {
     }
 
     /// Hand one built file (name, text and what was left out) to the export slot. A refusal or
-    /// a busy slot becomes the status message, and nothing is written.
+    /// a busy slot becomes the status message, and nothing is written. A destination inside the
+    /// open folder project is refused, since a stray file there would make it unreadable.
     fn save_easyeda(&mut self, ctx: &egui::Context, kind: board_outputs::Kind, result: Result<(String, String, Vec<String>), String>) {
-        let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+        let excluded = self.files.package_excluded_folder().map(std::path::Path::to_owned);
+        // Start the dialog beside a folder project rather than inside it.
+        let directory = match &excluded {
+            Some(folder) => folder.parent().map(std::path::Path::to_owned),
+            None => self.files.project_directory(&self.session).map(std::path::Path::to_owned),
+        };
         self.file_notice = None;
         self.message = result
             .and_then(|(name, contents, left_out)| {
-                self.fabrication_exports.start_file(ctx, kind, name, contents.into_bytes(), directory)?;
+                self.fabrication_exports.start_file_outside(ctx, kind, name, contents.into_bytes(), directory, excluded)?;
                 Ok((!left_out.is_empty()).then(|| format!("EasyEDA Pro export: {}", left_out.join(" "))))
             })
             .unwrap_or_else(Some);

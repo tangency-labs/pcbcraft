@@ -132,6 +132,22 @@ fn unwritable_openings_are_refused() {
     assert!(!margins.contains("override"), "{margins}");
 }
 
+/// A drill and land that differ natively but round to one mil value would reimport without
+/// copper, so the pad is refused and no file is produced.
+#[test]
+fn a_ring_lost_to_rounding_is_refused() {
+    let error = refused_after(|board| {
+        let key = board.footprints[0].key().unwrap();
+        let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        let pad = &mut definition.pads[0];
+        (pad.width_nm, pad.height_nm, pad.drill_nm) = (100_001, 100_001, Some(100_000));
+        pad.shape = crate::board::definition::PadShape::Circle;
+        pad.corner_radius_nm = 0;
+        pad.copper = crate::board::definition::CopperBinding::AllCopper;
+    });
+    assert!(error.contains("annular ring"), "{error}");
+}
+
 /// The file name part of a board name, as the export writes it.
 fn file_part_of(name: &str) -> String {
     crate::board::fabrication::file_part(name)

@@ -80,8 +80,10 @@ pub(super) enum Kind {
     /// The schematic PDF from the File menu.
     Schematic,
     /// The EasyEDA Pro schematic file from the File menu.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     EasyedaSchematic,
     /// The EasyEDA Pro board file from the File menu.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     EasyedaBoard,
 }
 
@@ -353,7 +355,8 @@ impl Exports {
         {
             self.captured = Some((name.clone(), archive.clone()));
         }
-        self.spawn(ctx, source.kind, Some(source), open_in_viewer && source.kind == Kind::Fabrication, name, archive.bytes().to_vec(), directory)
+        let review = open_in_viewer && source.kind == Kind::Fabrication;
+        self.spawn(ctx, source.kind, Some(source), review, name, archive.bytes().to_vec(), directory, None)
     }
 
     /// Save one BOM file, assembly drawing or DXF export (`kind`) under its suggested `name`, or request its
@@ -366,12 +369,26 @@ impl Exports {
         bytes: Vec<u8>,
         directory: Option<PathBuf>,
     ) -> Result<(), String> {
+        self.start_file_outside(ctx, kind, name, bytes, directory, None)
+    }
+
+    /// Like [`Exports::start_file`], but the save worker refuses a chosen destination inside
+    /// `excluded`, before writing anything.
+    pub(super) fn start_file_outside(
+        &mut self,
+        ctx: &egui::Context,
+        kind: Kind,
+        name: String,
+        bytes: Vec<u8>,
+        directory: Option<PathBuf>,
+        excluded: Option<PathBuf>,
+    ) -> Result<(), String> {
         self.idle()?;
         #[cfg(test)]
         {
             self.captured_file = Some((name.clone(), bytes.clone()));
         }
-        self.spawn(ctx, kind, None, false, name, bytes, directory)
+        self.spawn(ctx, kind, None, false, name, bytes, directory, excluded)
     }
 
     /// Publish one captured recipe run as an atomic folder on the native export worker,
@@ -480,13 +497,14 @@ impl Exports {
         name: String,
         bytes: Vec<u8>,
         directory: Option<PathBuf>,
+        excluded: Option<PathBuf>,
     ) -> Result<(), String> {
         let (send, receive) = mpsc::sync_channel(1);
         let bytes = std::sync::Arc::new(bytes);
         let review = open_in_viewer.then(|| bytes.clone());
         #[cfg(test)]
         {
-            let _ = (ctx, name, bytes, directory);
+            let _ = (ctx, name, bytes, directory, excluded);
             self.completion = Some(send);
         }
         #[cfg(not(test))]
@@ -498,7 +516,7 @@ impl Exports {
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
-                    let mut result = native(kind, &name, &bytes, directory.as_deref());
+                    let mut result = native(kind, &name, &bytes, directory.as_deref(), excluded.as_deref());
                     if let Some(latest) = latest {
                         match &mut result {
                             Ok(Outcome::Saved(path)) if kind != Kind::Fabrication => match_destination(path, latest),
@@ -512,7 +530,7 @@ impl Exports {
                 .map_err(|e| e.to_string())?;
             #[cfg(target_arch = "wasm32")]
             {
-                let _ = directory;
+                let _ = (directory, excluded);
                 let _ = send.send(request_file_download(&name, &bytes, request_download).map_err(SaveError::from));
                 ctx.request_repaint();
             }
@@ -553,7 +571,7 @@ fn match_destination(path: &mut PathBuf, latest: PathBuf) {
 /// drawing is filtered by its own extension. Cancellation writes nothing; publication errors are reported
 /// rather than success.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Result<Outcome, SaveError> {
+fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>, excluded: Option<&Path>) -> Result<Outcome, SaveError> {
     let extension = name.rsplit_once('.').map_or("zip", |(_, extension)| extension);
     let (title, filter) = match kind {
         Kind::Fabrication => ("Save fabrication outputs", "Zip archive"),
@@ -576,7 +594,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
     let Some(path) = dialog.save_file() else {
         return Ok(Outcome::Cancelled);
     };
-    publish_archive_with_sync(&path, bytes, sync_directory)?;
+    publish_outside(&path, bytes, excluded)?;
     Ok(Outcome::Saved(path))
 }
 
@@ -660,6 +678,13 @@ fn publish_package_at(
         }
         Err(package::PublishError::Failed(error)) => Err(error),
     }
+}
+
+/// Publish `bytes` at `path`, refusing a destination inside `excluded` before anything is staged.
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_outside(path: &Path, bytes: &[u8], excluded: Option<&Path>) -> Result<(), SaveError> {
+    check_package_destination(path, excluded).map_err(|_| "Nothing was saved: choose a destination outside the open project folder.".to_owned())?;
+    publish_archive_with_sync(path, bytes, sync_directory)
 }
 
 /// Stage, flush and rename before invoking the directory-sync boundary. Any earlier failure

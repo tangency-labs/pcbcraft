@@ -26,7 +26,7 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     io::{Cursor, Write as _},
 };
@@ -158,6 +158,218 @@ fn contact_refusals(sheet: &Project, name: &str) -> Vec<String> {
                     pin.number, symbol.definition.name
                 ));
             }
+        }
+    }
+    out
+}
+
+/// Refuse a sheet where rounding would put a net label or power port on a wire point it is not
+/// on natively.
+///
+/// Both are written as net ports at their own rounded position, and the file carries geometry
+/// alone, so a port that rounds onto a nearby wire endpoint or bend would read back as connected.
+/// A port that sits exactly on a wire point natively is unaffected.
+fn port_refusals(sheet: &Project, name: &str) -> Vec<String> {
+    let Some([top_left, bottom_right]) = sheet.page().map(|page| page.corners()) else { return Vec::new() };
+    let origin = [top_left.x_nm, bottom_right.y_nm];
+    let key = |at: Point| (unit_steps(at.x_nm - origin[0]), unit_steps(at.y_nm - origin[1]));
+    let mut wires: BTreeMap<(i64, i64), Vec<Point>> = BTreeMap::new();
+    for wire in sheet.wires() {
+        for at in sheet.wire_path(wire) {
+            wires.entry(key(at)).or_default().push(at);
+        }
+    }
+    let labels = sheet.net_labels().iter().map(|label| label.at);
+    let power = sheet.symbols().iter().filter_map(|symbol| {
+        let index = symbol.unit_definition().pin_index(symbol.definition.power_terminal()?)?;
+        symbol.pins().get(index).copied()
+    });
+    labels
+        .chain(power)
+        .filter(|&port| wires.get(&key(port)).is_some_and(|points| points.iter().any(|&at| at != port)))
+        .map(|port| {
+            let (x, y) = key(port);
+            format!("sheet `{name}`: a net label or power port at ({x}, {y}) in 0.01 EasyEDA units would touch a wire it is not on after rounding")
+        })
+        .collect()
+}
+
+/// The exported positions of a sheet's wires, symbol pins and net ports, in 0.01 EasyEDA units,
+/// rounded exactly as the writer rounds each.
+struct Placed<'a> {
+    /// Straight wire segments.
+    segments: Vec<[(i64, i64); 2]>,
+    /// Every pin with its placement, pin number and position.
+    pins: Vec<(&'a SymbolPlacement, &'a str, (i64, i64))>,
+    /// Net labels and power ports with the net name each carries.
+    ports: Vec<(String, (i64, i64))>,
+}
+
+/// Where the writer puts the wires, pins and net ports of `sheet`; `None` without paper.
+fn placed(sheet: &Project) -> Option<Placed<'_>> {
+    let [top_left, bottom_right] = sheet.page().map(|page| page.corners())?;
+    let origin = [top_left.x_nm, bottom_right.y_nm];
+    let key = |at: Point| (unit_steps(at.x_nm - origin[0]), unit_steps(at.y_nm - origin[1]));
+    let mut segments = Vec::new();
+    for wire in sheet.wires() {
+        segments.extend(sheet.wire_path(wire).windows(2).map(|pair| [key(pair[0]), key(pair[1])]));
+    }
+    let mut pins = Vec::new();
+    let mut ports: Vec<(String, (i64, i64))> =
+        sheet.net_labels().iter().map(|label| (sheet.resolved_net_name(&label.name).into_owned(), key(label.at))).collect();
+    for symbol in sheet.symbols() {
+        for pin in symbol.unit_definition().pins() {
+            let offset = posed(symbol, pin.offset);
+            let at = (
+                unit_steps(symbol.position.x_nm - origin[0]) + unit_steps(offset.x_nm),
+                unit_steps(symbol.position.y_nm - origin[1]) + unit_steps(offset.y_nm),
+            );
+            pins.push((symbol, pin.number.as_str(), at));
+        }
+        let Some(terminal) = symbol.definition.power_terminal() else { continue };
+        let (Some(part), Some(index)) = (sheet.component(symbol), symbol.unit_definition().pin_index(terminal)) else { continue };
+        if let Some(&at) = symbol.pins().get(index) {
+            ports.push((sheet.resolved_net_name(&part.display_value()).into_owned(), key(at)));
+        }
+    }
+    Some(Placed { segments, pins, ports })
+}
+
+/// Whether `at` lies on the straight segment from `a` to `b`, ends excluded.
+fn inside([a, b]: [(i64, i64); 2], at: (i64, i64)) -> bool {
+    let between = |v: i64, p: i64, q: i64| v > p.min(q) && v < p.max(q);
+    (a.0 == b.0 && at.0 == a.0 && between(at.1, a.1, b.1)) || (a.1 == b.1 && at.1 == a.1 && between(at.0, a.0, b.0))
+}
+
+/// Refuse a sheet with a pin, net label or power port in the middle of a wire segment.
+///
+/// The importer joins a wire only at a segment end and leaves out a wire that runs through a pin
+/// or port, so such a contact would not survive the round trip. A position that is also the end of
+/// some segment is exempt, as the importer splits the other wires there.
+fn interior_refusals(sheet: &Project, name: &str) -> Vec<String> {
+    let Some(Placed { segments, pins, ports }) = placed(sheet) else { return Vec::new() };
+    let ends: BTreeSet<(i64, i64)> = segments.iter().flatten().copied().collect();
+    let contacts: BTreeSet<(i64, i64)> = pins.iter().map(|pin| pin.2).chain(ports.iter().map(|port| port.1)).collect();
+    contacts
+        .into_iter()
+        .filter(|at| !ends.contains(at) && segments.iter().any(|&segment| inside(segment, *at)))
+        .map(|(x, y)| {
+            format!(
+                "sheet `{name}`: a pin, net label or power port at ({x}, {y}) in 0.01 EasyEDA units sits inside a wire segment, which the export cannot keep connected; end the wire there"
+            )
+        })
+        .collect()
+}
+
+/// Refuse a sheet where a wire ends or bends in the middle of a wire on another net.
+///
+/// Such a wire is not joined natively, but the importer splits the wire it touches there, which
+/// would connect the two. Wires already on one net are unaffected.
+fn tee_refusals(sheet: &Project, name: &str) -> Vec<String> {
+    let Some([top_left, bottom_right]) = sheet.page().map(|page| page.corners()) else { return Vec::new() };
+    let origin = [top_left.x_nm, bottom_right.y_nm];
+    let connectivity = sheet.connectivity();
+    let mut segments = Vec::new();
+    let mut vertices = Vec::new();
+    for wire in sheet.wires() {
+        let net = connectivity.net_index_of(wire.endpoints[0]);
+        let path: Vec<(i64, i64)> =
+            sheet.wire_path(wire).iter().map(|at| (unit_steps(at.x_nm - origin[0]), unit_steps(at.y_nm - origin[1]))).collect();
+        segments.extend(path.windows(2).map(|pair| ([pair[0], pair[1]], net)));
+        vertices.extend(path.into_iter().map(|at| (at, net)));
+    }
+    let tees: BTreeSet<(i64, i64)> = vertices
+        .into_iter()
+        .filter(|&(at, net)| segments.iter().any(|&(segment, other)| (net.is_none() || net != other) && inside(segment, at)))
+        .map(|(at, _)| at)
+        .collect();
+    tees.into_iter()
+        .map(|(x, y)| {
+            format!(
+                "sheet `{name}`: a wire ends or bends at ({x}, {y}) in 0.01 EasyEDA units in the middle of a wire it is not connected to, and the import would join them"
+            )
+        })
+        .collect()
+}
+
+/// A point of the exported drawing, or a net name that joins every port carrying it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Node {
+    At(usize, (i64, i64)),
+    Name(String),
+}
+
+/// Disjoint sets of [`Node`]s.
+#[derive(Default)]
+struct Joined {
+    index: BTreeMap<Node, usize>,
+    parent: Vec<usize>,
+}
+
+impl Joined {
+    /// The representative of the set holding `node`, adding it as its own set when new.
+    fn root(&mut self, node: Node) -> usize {
+        let next = self.parent.len();
+        let mut at = *self.index.entry(node).or_insert(next);
+        if at == next {
+            self.parent.push(next);
+        }
+        while self.parent[at] != at {
+            self.parent[at] = self.parent[self.parent[at]];
+            at = self.parent[at];
+        }
+        at
+    }
+
+    /// Merge the sets holding `a` and `b`.
+    fn join(&mut self, a: Node, b: Node) {
+        let (a, b) = (self.root(a), self.root(b));
+        self.parent[a] = b;
+    }
+}
+
+/// The sheet and position of every appearance of each part terminal, by component and pin number.
+type Appearances<'a> = BTreeMap<(u64, &'a str), Vec<(usize, (i64, i64))>>;
+
+/// Refuse a multi-unit part whose shared terminal the export would split.
+///
+/// Each placed unit is written as its own component, so the same pin number on two units is one
+/// net natively but joined in the file only by wires and net ports. When any of those appearances
+/// touches something and they are not all connected that way, the export is refused.
+fn shared_terminal_refusals(sheets: &[(Project, String)]) -> Vec<String> {
+    let mut joined = Joined::default();
+    // Every appearance of each part terminal, and how many things sit at each position.
+    let mut appearances: Appearances<'_> = BTreeMap::new();
+    let mut touching: BTreeMap<(usize, (i64, i64)), usize> = BTreeMap::new();
+    for (index, (sheet, _)) in sheets.iter().enumerate() {
+        let Some(Placed { segments, pins, ports }) = placed(sheet) else { continue };
+        for [a, b] in segments {
+            joined.join(Node::At(index, a), Node::At(index, b));
+            for at in [a, b] {
+                *touching.entry((index, at)).or_default() += 1;
+            }
+        }
+        for (port, at) in ports {
+            joined.join(Node::At(index, at), Node::Name(port));
+            *touching.entry((index, at)).or_default() += 1;
+        }
+        for (symbol, number, at) in pins {
+            appearances.entry((symbol.component, number)).or_default().push((index, at));
+            *touching.entry((index, at)).or_default() += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for ((_, number), places) in appearances {
+        // More than the pin itself at its position means something is connected to it.
+        if places.len() < 2 || !places.iter().any(|place| touching.get(place).is_some_and(|&count| count > 1)) {
+            continue;
+        }
+        let roots: BTreeSet<usize> = places.iter().map(|&(sheet, at)| joined.root(Node::At(sheet, at))).collect();
+        if roots.len() > 1 {
+            out.push(format!(
+                "sheet `{}`: pin {number} is shared between units of one part, and the export would split its net; connect every unit's pin {number} by wires or net labels",
+                sheets[places[0].0].1
+            ));
         }
     }
     out
@@ -296,7 +508,11 @@ struct SymbolDoc<'a> {
 ///
 /// Refuses the whole export, listing each reason, when a sheet has no paper or contains buses,
 /// bus entries, bus-style net labels or hierarchy, when a touched pin's contact would move by
-/// rounding to EasyEDA units, when a wire has coincident but unjoined endpoints, or when a local
+/// rounding to EasyEDA units, when rounding would put a net label or power port onto a wire, when
+/// a pin or port sits inside a wire segment, when a wire ends in the middle of a wire on another
+/// net, when a shared terminal of a multi-unit part would be
+/// split, when
+/// a wire has coincident but unjoined endpoints, or when a local
 /// label shares its name with a label or power symbol on another sheet. The active sheet has no effect.
 pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, ExportError> {
     let targets: Vec<(SheetTarget, String)> = project.sheets().map(|sheet| (sheet.target, sheet.name.to_owned())).collect();
@@ -308,6 +524,9 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
         }
         refusals.extend(contact_refusals(sheet, name));
         refusals.extend(endpoint_refusals(sheet, name));
+        refusals.extend(port_refusals(sheet, name));
+        refusals.extend(interior_refusals(sheet, name));
+        refusals.extend(tee_refusals(sheet, name));
         refusals.extend(coincident_pin_refusals(sheet, name));
         if !sheet.buses().is_empty() || !sheet.bus_entries().is_empty() {
             refusals.push(format!("sheet `{name}` has buses"));
@@ -320,6 +539,7 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
         }
     }
     refusals.extend(label_scope_refusals(&sheets));
+    refusals.extend(shared_terminal_refusals(&sheets));
     if !refusals.is_empty() {
         return Err(ExportError::Refused(refusals));
     }

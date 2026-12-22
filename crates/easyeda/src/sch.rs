@@ -193,6 +193,13 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
         if row.kind.ends_with("_PLACEHOLDER") || matches!(row.kind.as_str(), "META" | "CANVAS" | "PART" | "GROUP" | "OBJ") {
             continue;
         }
+        // Only a supported kind needs an object body; any other is just counted.
+        if !matches!(row.kind.as_str(), "PIN" | "RECT" | "CIRCLE" | "ARC" | "POLY" | "TEXT") {
+            let part_id = row.body.get("partId").and_then(Value::as_str).unwrap_or_default();
+            let index = part_index(&mut parts, part_id);
+            *parts[index].unsupported.entry(row.kind.clone()).or_default() += 1;
+            continue;
+        }
         let map = object(&row.body)?;
         let part_id = map.get("partId").and_then(Value::as_str).unwrap_or_default();
         let index = part_index(&mut parts, part_id);
@@ -250,7 +257,7 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
                 value: optional_string(map, "value")?.unwrap_or_default(),
                 size: optional_number(map, "fontSize")?,
             }),
-            other => *part.unsupported.entry(other.to_owned()).or_default() += 1,
+            _ => {}
         }
     }
     Ok(SymbolDocument { uuid: document.uuid.clone(), title, parts })
@@ -305,6 +312,11 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
         if kind.ends_with("_PLACEHOLDER") || matches!(kind, "META" | "CANVAS" | "ATTR" | "LINE") {
             continue;
         }
+        // Only a supported kind needs an object body; any other is just counted.
+        if !matches!(kind, "COMPONENT" | "WIRE" | "TEXT") {
+            *page.unsupported.entry(kind.to_owned()).or_default() += 1;
+            continue;
+        }
         let map = object(&row.body)?;
         match kind {
             "COMPONENT" => page.components.push(PageComponent {
@@ -331,7 +343,7 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
                 value: optional_string(map, "value")?.unwrap_or_default(),
                 size: optional_number(map, "fontSize")?,
             }),
-            other => *page.unsupported.entry(other.to_owned()).or_default() += 1,
+            _ => {}
         }
     }
     // A `LINE` whose `WIRE` row is gone has no owner: EasyEDA Pro keeps such leftovers in saved
@@ -373,6 +385,8 @@ mod tests {
         "\n",
         r#"{"type":"IMAGE","ticket":11,"id":"i"}||{"partId":"R.1"}|"#,
         "\n",
+        r#"{"type":"OBJ_LIST","ticket":12,"id":"o"}||[]|"#,
+        "\n",
     );
 
     #[test]
@@ -387,6 +401,8 @@ mod tests {
         assert!(matches!(part.graphics[0], SymbolGraphic::Rect { filled: false, .. }));
         assert!(matches!(part.graphics[1], SymbolGraphic::Poly { closed: false, .. }));
         assert_eq!(part.unsupported.get("IMAGE"), Some(&1));
+        // An unsupported record whose body is not an object is counted, not refused.
+        assert_eq!(symbol.parts.iter().filter_map(|part| part.unsupported.get("OBJ_LIST")).sum::<usize>(), 1);
     }
 
     /// Wire segments whose `WIRE` row is gone (left behind by EasyEDA Pro after a deletion) are
@@ -483,7 +499,7 @@ mod tests {
             "\n",
             r#"{"type":"META_PLACEHOLDER","ticket":9,"id":"m"}||[]|"#,
             "\n",
-            r#"{"type":"RECT","ticket":10,"id":"r1"}||{}|"#,
+            r#"{"type":"RECT","ticket":10,"id":"r1"}||[]|"#,
             "\n",
             r#"{"type":"LINE","ticket":11,"id":"l2"}||{"startX":0,"startY":0,"endX":1,"endY":1}|"#,
             "\n",

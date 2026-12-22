@@ -298,6 +298,99 @@ fn lossy_pin_types_are_reported() {
     assert!(note(&export_schematic(session.project().unwrap(), "Demo").unwrap()), "passive pins write as Undefined");
 }
 
+/// The refusal reasons of exporting `session`.
+fn reasons(session: &Session) -> Vec<String> {
+    let ExportError::Refused(reasons) = export_schematic(session.project().unwrap(), "Demo").unwrap_err() else { panic!("refused") };
+    reasons
+}
+
+/// A net label in the middle of a wire would be lost on import, so the export produces nothing.
+#[test]
+fn a_label_inside_a_wire_segment_is_refused() {
+    let mut session = two_free_wires(true);
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":id,"name":"MID","style":"global","x_nm":15*GRID_NM,"y_nm":10*GRID_NM}));
+    assert!(reasons(&session).iter().any(|reason| reason.contains("inside a wire segment")), "{:?}", reasons(&session));
+}
+
+/// A label just off a wire's end that rounds onto it would gain a connection, so it is refused.
+#[test]
+fn a_label_that_rounds_onto_a_wire_is_refused() {
+    let mut session = two_free_wires(true);
+    let project = session.project().unwrap();
+    let (id, left) = (project.sheet_target().id(), project.page().unwrap().corners()[0].x_nm);
+    let end = 10 * GRID_NM;
+    let near = (1..2540).map(|step| end - step).find(|x| unit_steps(*x - left) == unit_steps(end - left)).unwrap();
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":id,"name":"NEAR","style":"global","x_nm":near,"y_nm":end}));
+    assert!(reasons(&session).iter().any(|reason| reason.contains("touch a wire it is not on")), "{:?}", reasons(&session));
+}
+
+/// A wire ending in the middle of another is a separate net natively, but the import would join
+/// them, so it is refused.
+#[test]
+fn a_wire_ending_inside_another_net_is_refused() {
+    let mut session = two_free_wires(true);
+    let id = session.project().unwrap().sheet_target().id();
+    let point = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y * GRID_NM});
+    apply(&mut session, crate::DRAW_WIRE, json!({"sheet":id,"from":point(15, 10),"to":point(15, 30),"bends":[]}));
+    assert!(reasons(&session).iter().any(|reason| reason.contains("import would join them")), "{:?}", reasons(&session));
+}
+
+/// The two-unit amplifier, whose supply pins 3 and 4 are on both units, with a global label of the
+/// same name on pin 3 of the first `labeled` units.
+fn amplifier_with_supply_labels(labeled: usize) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session
+        .execute(
+            crate::library::sources::LOAD,
+            &json!({"source":"native-units","documents":{
+                "library.json":include_str!("../../../../examples/native-parts/library.json"),
+                "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+                "parts/dual-amplifier.json":include_str!("../../../../examples/native-parts/parts/dual-amplifier.json"),
+                "footprints/illustrative-six-pad.json":include_str!("../../../../examples/native-parts/footprints/illustrative-six-pad.json")
+            }}),
+        )
+        .unwrap();
+    let reference = crate::library::parts::Reference { library: "parts-demo".into(), id: "dual-amplifier".into(), revision: 1 };
+    let digest = crate::library::sources::part_digest(session.libraries().resolve_part(&reference).unwrap());
+    let id = session.project().unwrap().sheet_target().id();
+    apply(
+        &mut session,
+        crate::part_instances::PLACE_PART,
+        json!({"sheet":id,"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"units":"all","x_nm":0,"y_nm":0}),
+    );
+    let supply: Vec<Point> =
+        session.project().unwrap().symbols().iter().map(|symbol| symbol.pins()[symbol.unit_definition().pin_index("3").unwrap()]).collect();
+    for at in supply.into_iter().take(labeled) {
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":id,"name":"VPLUS","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    session
+}
+
+/// A supply net on one unit only would not reach the other unit's pin after import, so it is
+/// refused; labeled on both units, or on neither, it exports.
+#[test]
+fn a_shared_terminal_that_would_split_is_refused() {
+    let split = reasons(&amplifier_with_supply_labels(1));
+    assert!(split.iter().any(|reason| reason.contains("pin 3 is shared")), "{split:?}");
+    for labeled in [0, 2] {
+        export_schematic(amplifier_with_supply_labels(labeled).project().unwrap(), "Demo").unwrap();
+    }
+    // Reimported, both units' supply pins are still on the one named net.
+    let exported = export_schematic(amplifier_with_supply_labels(2).project().unwrap(), "Demo").unwrap();
+    let imported = crate::easyeda_import::import_standalone("Demo", &exported.epru).unwrap().project;
+    let connectivity = imported.connectivity();
+    let nets: Vec<_> = imported
+        .symbols()
+        .iter()
+        .filter_map(|symbol| crate::schematic::Terminal::from_number(symbol.ordinal, symbol.unit_definition(), "3"))
+        .map(|terminal| connectivity.net_index_for(terminal))
+        .collect();
+    assert_eq!(nets.len(), 2);
+    assert!(nets[0].is_some() && nets[0] == nets[1], "{nets:?}");
+}
+
 /// The command returns the exported database without editing the project, and its file imports
 /// again through `project.import_easyeda_board`, both as `text` and as a base64 `.epro2`.
 #[test]

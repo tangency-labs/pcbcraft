@@ -5698,11 +5698,17 @@ export interface CommandSignatures {
     "name"?: string;
     "text": string;
   }): unknown;
-  "project.import_easyeda_board"(options: {
+  "project.import_easyeda_board"(options: ({
     "archive"?: string;
     "name"?: string;
     "text"?: string;
-  }): unknown;
+  } & ({
+    "archive"?: never;
+    "text": unknown;
+  } | {
+    "archive": unknown;
+    "text"?: never;
+  }))): unknown;
   "project.import_kicad_schematic"(options: {
     "name"?: string;
     "text": string;

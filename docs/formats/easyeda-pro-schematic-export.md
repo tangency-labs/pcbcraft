@@ -3,9 +3,9 @@
 **Status: first slice implemented; EasyEDA Pro opening the output is not yet verified.**
 This page records what the public EasyEDA
 Pro format reference (<https://prodocs.easyeda.com/en/format/>) states about schematic
-documents, and the questions that must be answered before an exporter is written. It
+documents, and the compatibility questions that are still open. It
 extends the [board reader](easyeda-pro-reader.md), whose `.epru` row framing
-(`{header}||{body}|`, tickets, `DOCHEAD`) the exporter would write.
+(`{header}||{body}|`, tickets, `DOCHEAD`) the exporter writes.
 
 No EasyEDA or other EDA source was read. Anything not in the public reference must come
 from black-box inspection of a file EasyEDA Pro itself saved, not from guessing.
@@ -83,7 +83,10 @@ ten `SCH_PAGE` documents, 65 `SYMBOL` documents, their `DEVICE`/`FOOTPRINT` docu
 - `ATTR` rows carry `x`, `y`, `rotation`, `align` (for example `LEFT_BOTTOM`), nullable
   font fields, `key`, `value`, `keyVisible`, `valueVisible`, `parentId`, `zIndex`.
 
-## Open questions (block implementation)
+## Open compatibility questions
+
+The exporter writes schematic documents and assigns tickets already. These questions are about
+whether EasyEDA Pro accepts the result, and need checking in EasyEDA Pro itself.
 
 1. A project with no board: does EasyEDA open a `.epro2` with only `SCH`, `SCH_PAGE`,
    `SYMBOL` and `DEVICE` documents, and which `project2.json` fields does it need?
@@ -126,7 +129,11 @@ destination, and a retry then reports that it already exists.
   power symbol (net ports join by name across the project).
 - Also refused, because the exported geometry would change the circuit: a pin touched by a
   wire end, net label or power terminal whose rounded position plus rounded pin offset differs
-  from the rounded absolute point (the wire end would land 0.01 unit away from its pin), and
+  from the rounded absolute point (the wire end would land 0.01 unit away from its pin), a net
+  label or power port that rounding would put on a wire point it is not on, a pin, net label or
+  power port in the middle of a wire segment (the importer joins wires only at their ends), a wire
+  that ends or bends in the middle of a wire on another net (the import would join them), a pin
+  shared by units of one multi-unit part that the file would split, and
   separate wire endpoints, at least one a free point, that coincide in 0.01 unit coordinates
   without being joined. Native wires join only by sharing an endpoint, while the file carries
   geometry alone, so a merely coincident endpoint could not be told from a connection. Branches
