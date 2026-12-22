@@ -8,8 +8,8 @@ use pcbcraft_engine::{
     CANCEL_UPDATE, CommandError, PREVIEW_UPDATE, Project,
     board::{
         update::{
-            Baseline, Blocker, BoardUpdateDifferences, BoardUpdateResidual, ChangeChoice, ComponentChange, NetOrigin, NetPromotion, NetState, Package,
-            TerminalKey,
+            Baseline, Blocker, BoardUpdateDifferences, BoardUpdateResidual, ChangeChoice, ComponentChange, NetOrigin, NetPromotion, NetState,
+            Package, TerminalKey,
         },
         view::BoardTarget,
     },

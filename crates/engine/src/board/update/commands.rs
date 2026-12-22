@@ -110,10 +110,7 @@ pub struct BoardUpdateDifferences<'a> {
 
 impl<'a> BoardUpdateDifferences<'a> {
     fn new(accepted: &'a Baseline, proposed: &'a Baseline, changes: &'a Preview) -> Self {
-        Self {
-            changes,
-            details: ComponentDetails { proposed: &proposed.components, accepted: &accepted.components, changes: &changes.components },
-        }
+        Self { changes, details: ComponentDetails { proposed: &proposed.components, accepted: &accepted.components, changes: &changes.components } }
     }
 
     /// Count component and net rows. Blockers explain rows and are not counted again.
@@ -688,15 +685,14 @@ impl Session {
     ) -> Result<Result<BoardUpdateResidual, CommandError>, CommandError> {
         let input = self.eco_plan().map(|plan| (plan.proposed.source.clone(), plan.relink_by_designator));
         self.apply(APPLY_UPDATE, params)?;
-        Ok(input
-            .zip(self.project())
-            .ok_or_else(|| CommandError::Unavailable("board update comparison inputs are unavailable".into()))
-            .and_then(|((source, relink_by_designator), project)| {
+        Ok(input.zip(self.project()).ok_or_else(|| CommandError::Unavailable("board update comparison inputs are unavailable".into())).and_then(
+            |((source, relink_by_designator), project)| {
                 let compared = BoardUpdateResidual(ComparedUpdate::new(project, source, relink_by_designator)?);
                 serde_json::to_writer(ReportSize { bytes: 0, limit: report_limit }, &compared.differences())
                     .map_err(|_| CommandError::Unavailable(format!("remaining board changes exceed the {report_limit}-byte report budget")))?;
                 Ok(compared)
-            }))
+            },
+        ))
     }
 
     /// Apply, then add `board_update_result` and `board_update_residual` to the reply built by `reply`.
