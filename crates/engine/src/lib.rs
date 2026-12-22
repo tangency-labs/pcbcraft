@@ -7395,6 +7395,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::FindingOffset,
             },
             Param {
+                name: "fabrication_profile",
+                required: false,
+                summary: "A complete pcbcraft-fabrication-profile/1 document that can raise design minimums for this check only",
+                kind: ParamKind::FabricationProfile,
+            },
+            Param {
                 name: "after",
                 required: false,
                 summary: "The report's next cursor; lists the findings after the last one that report listed. Reads any page with bounded memory; not combined with offset",

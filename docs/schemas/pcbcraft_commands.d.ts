@@ -2280,6 +2280,16 @@ export interface CommandSignatures {
     "board"?: string;
     "clearance_nm"?: number;
     "edge_clearance_nm"?: number;
+    "fabrication_profile"?: OpenRecord<{
+      "constraints": unknown;
+      "format": unknown;
+      "id": unknown;
+      "name": unknown;
+      "provenance": unknown;
+      "revision": unknown;
+      "units": unknown;
+      "version_date": unknown;
+    }>;
     "fingerprint"?: string;
     "hole_to_copper_nm"?: number;
     "hole_to_hole_nm"?: number;

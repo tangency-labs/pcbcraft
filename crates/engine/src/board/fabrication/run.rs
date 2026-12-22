@@ -53,7 +53,10 @@ impl DrcFreshness {
         let source = check.source();
         let checked_revision = source.revision();
         let violation_count = check.violation_count();
-        let uses_rule_overrides = source.effective.sources.values().any(|source| matches!(source, rules::Source::Request));
+        let uses_rule_overrides = source.effective.sources.values().any(|source| match source {
+            rules::Source::Builtin | rules::Source::Board { .. } => false,
+            rules::Source::Request | rules::Source::FabricationProfile { .. } => true,
+        });
         if !source.is_current(session) {
             Self::Stale { checked_revision, violation_count, uses_rule_overrides }
         } else if violation_count == 0 {

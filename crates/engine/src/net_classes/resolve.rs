@@ -355,7 +355,7 @@ impl Project {
                 |source| match source {
                     crate::board::rules::Source::Builtin => Source::Builtin,
                     crate::board::rules::Source::Board { rule } => Source::Board { rule: *rule },
-                    crate::board::rules::Source::Request => Source::Request,
+                    crate::board::rules::Source::Request | crate::board::rules::Source::FabricationProfile { .. } => Source::Request,
                 },
             );
             let mut candidates = vec![Contribution { source: base_source, value_nm: base }];

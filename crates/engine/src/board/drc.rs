@@ -2673,12 +2673,20 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "after", "limit", "fingerprint"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint", "fabrication_profile"] {
                 fields.remove(name);
             }
         }
         let page = Page::from_params(params)?;
-        Ok((view, view.resolve_rules(&overrides)?, page))
+        let mut effective = view.resolve_rules(&overrides)?;
+        if let Some(document) = params.get("fabrication_profile") {
+            let profile = capability::profile(document).map_err(|error| CommandError::InvalidParams(format!("fabrication_profile: {error}")))?;
+            tighten_minimums(&mut effective, &profile);
+            if view.authored_rules().is_some() {
+                effective.values.validate_via_bounds().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        Ok((view, effective, page))
     }
 }
 
@@ -2732,6 +2740,28 @@ mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
 pub mod capability;
+
+/// Apply only the profile entries that correspond to hard design-rule minimums.
+fn tighten_minimums(effective: &mut super::rules::Effective, profile: &super::fabrication_profile::FabricationProfile) {
+    use capability::{Limit, Wanted};
+    let rules = &mut effective.values;
+    for (field, minimum, entry) in [
+        ("clearance_nm", &mut rules.clearance_nm, Limit::CopperSpacing),
+        ("min_track_width_nm", &mut rules.min_track_width_nm, Limit::TraceWidth),
+        ("edge_clearance_nm", &mut rules.edge_clearance_nm, Limit::CopperToEdge),
+        ("min_via_diameter_nm", &mut rules.min_via_diameter_nm, Limit::ViaLand),
+        ("min_annular_ring_nm", &mut rules.min_annular_ring_nm, Limit::AnnularRing),
+    ] {
+        if let Some(Wanted::Length(limit)) = entry.of(profile)
+            && limit > *minimum
+        {
+            *minimum = limit;
+            effective
+                .sources
+                .insert(field.into(), super::rules::Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry });
+        }
+    }
+}
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

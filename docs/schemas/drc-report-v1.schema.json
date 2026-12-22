@@ -550,6 +550,25 @@
           "properties": {"kind": {"const": "board"}, "rule": {"type": "string", "format": "uuid"}},
           "additionalProperties": false,
           "required": ["kind", "rule"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "fabrication_profile"},
+            "profile": {"type": "string", "format": "uuid"},
+            "revision": {"type": "integer", "minimum": 1},
+            "entry": {
+              "enum": [
+                "copper.min_copper_spacing_nm",
+                "copper.min_trace_width_nm",
+                "copper.copper_to_edge_clearance_nm",
+                "holes.min_via_land_diameter_nm",
+                "holes.min_annular_ring_nm"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": ["kind", "profile", "revision", "entry"]
         }
       ]
     },
