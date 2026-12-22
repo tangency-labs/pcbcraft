@@ -25,8 +25,9 @@ const OUTER_ARCS: usize = 256;
 /// The smooth joint moved by the local edit, away from the corners and the sides.
 const EDITED_JOINT: usize = 48;
 const EDIT_NM: i64 = 200_000;
-/// Close enough that the five-pixel pick tolerance stays well inside the smallest arc.
-const PICK_ZOOM: f32 = 4.0;
+/// Close enough that the pick tolerance is under the 0.207 mm between a cut-out arc's center and
+/// its nearest neighbouring arc: five pixels are 0.078 mm here, plus half the 0.15 mm stroke.
+const PICK_ZOOM: f32 = 8.0;
 
 /// One closed path whose every edge is an arc.
 #[derive(Clone, Debug, PartialEq)]

@@ -47,11 +47,11 @@ fn board<'a>() -> Harness<'a, PcbApp> {
     h
 }
 
-/// Make the first layer with this purpose active, as a click in the Layers panel does.
+/// Show the first layer with this purpose and make it active. Some layers start hidden.
 fn activate(h: &mut Harness<'_, PcbApp>, purpose: LayerPurpose) -> uuid::Uuid {
     let layers = h.state().session.project().unwrap().boards().next().unwrap().layers();
     let layer = layers.into_iter().find(|layer| layer.purpose == purpose).unwrap().id;
-    h.state_mut().views.active.board.set_layer(&layer.to_string(), true, None);
+    h.state_mut().views.active.board.set_layer(&layer.to_string(), true, Some(true));
     h.run();
     layer
 }
