@@ -27,7 +27,9 @@ published changes nothing. There is no PCB Layout tool for it yet.
 ```
 
 - `track` is one straight segment, not locked. Arc tracks elsewhere on the board are checked as
-  other copper.
+  other copper. It is required, except when tuning a signal path member of a matching group,
+  where it may be left out to tune the path's default segment (see
+  [Tuning to a matching group](#tuning-to-a-matching-group)).
 - Give exactly one of:
   - `add_length_nm`: the centerline length to add;
   - `target_length_nm` with a net `target`: the routed length to reach, measured as
@@ -87,6 +89,28 @@ for a net, its routed path between its two pads; for a path, the whole path thro
 parts. The track must lie on that measured path, on any of a path's segments. Afterwards the
 report measures the member at the target, within the tuner's error.
 
+For a `path` member, `track` may be left out. The tuner then meanders the path's default
+segment, the one the [group report](../formats/matching-groups.md#evaluating-groups) names in
+the member's `tuning.track`: the longest straight track on the path that is not locked, that no
+other member of the group uses, and that other copper joins only at its two ends. A member that
+is not measured lists no route on a net it could not measure, so every track on that net counts
+as used by it and is skipped; for a path whose series parts are ambiguous, such as two resistors
+in parallel, that is every net on any of its possible chains. Equal lengths go to the track nearest the `from` pad. The whole
+path, series parts included, is brought to the target, so the bumps go on one net while the
+length counted is the path's. The reply's `track_source` is `longest_path_segment`; it is
+`request` when `track` is given. Name a track to tune another segment, for example when the
+default one has no room for the bumps.
+
+```json
+{"command": "pcb.tune_track_length", "params": {
+  "expected_revision": 43,
+  "group": "<matching group uuid>",
+  "member": {"kind": "path", "from": {"footprint": "footprint-2", "pad": "1"}, "to": {"footprint": "footprint-7", "pad": "3"}},
+  "amplitude_max_nm": 850000}}
+```
+
+Delay targets and package pin delays are not part of the target yet.
+
 It is refused, with the board unchanged, when one of these holds. After the command's
 parameter checks (so `amplitude_max_nm` is still required), they are checked in this order and
 before the meander is planned, so the first refusal names the most basic problem:
@@ -98,6 +122,8 @@ before the meander is planned, so the first refusal names the most basic problem
   to the pair's mean, so tune both tracks together with
   [`pcb.tune_pair_length`](#differential-pairs);
 - the member is not `measured`; the refusal gives its status and reasons;
+- `track` is left out and the member is a net, or a path with no track that qualifies as its
+  default segment;
 - the track is not on the member's measured path, or other copper meets it partway along,
   so that the path may use only part of it;
 - the group has no target: its reference is not measured, or an `absolute` group has an
@@ -174,7 +200,8 @@ segment, so a clearance problem the board already had there is left to the desig
 
 The reply carries `revision` and `tune_track_length`:
 
-- `track`, `side`, `dry_run`, and `segment` with the tuned segment's `start` and `end`;
+- `track`, `track_source` (`request`, or `longest_path_segment` for a path member's default
+  segment), `side`, `dry_run`, and `segment` with the tuned segment's `start` and `end`;
 - `layout`, `bumps`, `amplitude_nm` (`min`, `max`), `pitch_nm` (leg to leg within a bump),
   `chamfer_nm`, `spacing_nm` and `spacing_from` (`clearance_rule`, `three_widths` or
   `spacing_nm`);
@@ -263,4 +290,5 @@ per track under `runs`.
 
 Rounded (arc) corners in the meander wait for curved copper in replacements. Tuning several segments at once, skew tuning within a pair,
 crosstalk rules between a meander and other signals, and an interactive tool are later
-slices.
+slices. Matching a signal path by delay, including package pin delays, rather than by length is
+also later work.
