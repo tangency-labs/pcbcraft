@@ -349,7 +349,8 @@ stops the check before copper is compared, because the opens it would report com
 from the missing evidence or the repeated names. To check the design behind a panel,
 export the board without `panel` and check that package; this does not verify the
 panel's own files. Panels are recognized by the copy comments PCBcraft writes at the
-start of each header, so keep them in edited files. Two `out_of_sync` reasons also
+start of each header, so keep them there in edited files;
+blank lines around them do not matter. Two `out_of_sync` reasons also
 stop it with empty `opens` and `shorts`: a package that plots more copper layers than the board has, and a
 board without a setup. When only the schematic and board are out of sync, or the
 package names references the board does not place, opens and shorts are still

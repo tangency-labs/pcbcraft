@@ -1711,8 +1711,11 @@ const PANEL_COPY: &str = "Panel copy ";
 
 /// The number of panel copies a Gerber or drill file places, read from the comments that
 /// [`mark_panel_copies`] puts at the start of its header. A single-board file has none.
+/// Blank lines and indentation, which an edited file may have gained, do not end the search.
 fn panel_copies(text: &str) -> usize {
     text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .skip_while(|line| *line == "M48")
         .map_while(|line| line.strip_prefix("G04 ").or_else(|| line.strip_prefix("; ")))
         .filter(|comment| comment.starts_with(PANEL_COPY))

@@ -433,6 +433,16 @@ fn a_panel_of_several_copies_is_unsupported_rather_than_open() {
     let reply = s.execute(CHECK_CONNECTIVITY, &json!({"files":files})).unwrap();
     assert_eq!(reply["connectivity"]["incomplete"][0]["kind"], "unsupported_panel", "{reply:#}");
 
+    // Blank lines before and between the copy comments of every file leave the panel recognized.
+    let mut spaced = files.clone();
+    for file in spaced.iter_mut().filter(|file| file.name.ends_with(".gbr") || file.name.ends_with(".drl")) {
+        let contents = file.contents.replace("G04 Panel copy ", "\n  G04 Panel copy ").replace("; Panel copy ", "\n; Panel copy ");
+        assert_eq!(contents.matches("\n\n").count() + usize::from(contents.starts_with('\n')), 2, "{}", file.name);
+        file.contents = contents;
+    }
+    assert_eq!(check(&s, &spaced), report);
+    assert_eq!(s.execute(CHECK_CONNECTIVITY, &json!({"files":spaced})).unwrap(), reply);
+
     configuration["panel"] = json!({"rows":1,"columns":1,"spacing_nm":0,"rotations":[90]});
     let report = check(&s, &s.export_fabrication(&json!({"configuration":configuration})).unwrap());
     assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
