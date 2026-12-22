@@ -305,7 +305,7 @@ fn hierarchy_resolves_pull_resistor_across_sheets() {
     let child_view = s.project().unwrap().for_sheet(child).unwrap();
     let label_id = child_view.labels[0].id;
     let oc_pin = child_view.symbols()[0].terminals()[0];
-    let hlabel = WireEndpoint::HierarchicalLabel(label_id);
+    let hlabel = WireEndpoint::Label(label_id);
     apply(&mut s, crate::DRAW_WIRE, json!({"sheet": child.id(), "from": oc_pin.inspect(), "to": hlabel.inspect(), "bends": [], "auto_heal": false}));
     assert_eq!(run_pull(&s).total_findings, 1, "unpulled hierarchical open-collector net");
 
