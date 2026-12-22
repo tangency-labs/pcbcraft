@@ -209,7 +209,7 @@ pub(super) fn ball_grid_array(item: &mut Item, objects: &[u64], spec: BallGridSp
 
 /// An explicit fork can integrate an unambiguous legacy lead/label into its pin. The source
 /// definition and old files stay untouched; ambiguous drawing strokes remain independent.
-pub(super) fn legacy_pin(
+pub(crate) fn legacy_pin(
     definition: &crate::schematic::SymbolUnit,
     pin: &crate::schematic::PinDefinition,
     consumed: &mut std::collections::BTreeSet<usize>,

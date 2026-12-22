@@ -34,6 +34,7 @@ impl Record {
             fixed_parameters: BTreeMap::new(),
             packages: BTreeMap::new(),
             terminal_ratings: BTreeMap::new(),
+            capacitor_polarity: None,
             description: None,
             keywords: Vec::new(),
             links: Vec::new(),
@@ -113,7 +114,7 @@ impl Record {
         }
         Ok(())
     }
-    /// Give a generic draft the format its writer uses: format 7 with a model binding, otherwise format 6.
+    /// Give a generic draft the format required by its current features.
     fn use_current_format(&mut self) {
         if let Self::Part(part) = self {
             part.use_authored_format();
@@ -449,6 +450,9 @@ fn same_symbol_lineage(old: Option<&Reference>, new: Option<&Reference>) -> bool
 /// A terminal number can be reassigned in the next revision, even between two power inputs.
 /// Refuse the switch until the user explicitly removes the old ranges for re-entry.
 fn require_supply_range_reentry(part: &PartDefinition) -> Result<(), String> {
+    if part.capacitor_polarity.is_some() {
+        return Err("Clear capacitor polarity before changing symbol revisions, then re-enter the terminal roles.".into());
+    }
     if part.terminal_ratings.is_empty() {
         Ok(())
     } else {
@@ -547,6 +551,7 @@ impl Record {
                     require_supply_range_reentry(p)?;
                 } else {
                     p.terminal_ratings.clear();
+                    p.capacitor_polarity = None;
                 }
                 p.symbol = reference;
                 if p.symbol.is_none() {

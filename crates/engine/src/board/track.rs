@@ -106,6 +106,7 @@ mod straighten;
 mod tune;
 pub use straighten::STRAIGHTEN_TRACKS;
 pub use tune::TUNE_TRACK_LENGTH;
+pub(crate) use tune::default_tune_track;
 mod tune_pair;
 pub use tune_pair::TUNE_PAIR_LENGTH;
 mod pair_route;

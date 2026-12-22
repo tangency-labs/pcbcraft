@@ -407,6 +407,12 @@ The rules, in this order, are:
   `reason`. Unchecked parts do not count as findings or as passes. A part over its
   limit with a pair of nets that could not be compared is in both lists (or in
   `waived` and `not_checked`).
+- `capacitor_polarity`: `result.capacitor_polarity` independently checks
+  [polarized capacitors](../schematic/voltage-ratings.md#capacitor-polarity).
+  A reversed part has one error with `positive` and `negative` terminal IDs,
+  net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
+  `not_checked` gives reasons separately. Each list holds up to 256 entries
+  before the shared reply budget; totals count beyond the lists.
 
 Two runs on one revision return identical bytes.
 
@@ -515,10 +521,36 @@ for applying reviewed choices with `nets.set_properties`.
 part field matches a value pattern, with their complete group sets, and does not edit
 the project. See [field candidates](../formats/part-groups.md#field-candidates) for
 applying reviewed choices with `part_instances.set_groups`.
-`nets.set_classes` replaces the full class set with revision checking and promotes
-an eligible derived target in the same history step. The assignment query retains
-its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
-for target shapes and protected removal/rebind. Removal commands for net classes
+`nets.set_classes` takes `target` and `classes`; only a real single edit can
+promote an eligible derived target. `nets.set_classes_bulk` takes
+`targets: [{target, classes}, …]` for distinct registered nets. For relative
+add/remove edits, use `nets.set_properties`, which accepts up to 64 targets and
+can promote eligible derived nets. `part_instances.set_groups` takes
+`part_instance` and `groups`; `part_instances.set_groups_bulk` takes
+`part_instances: [{part_instance, groups}, …]`. The bulk commands are additive
+to command API 4. The engine accepts arrays of 1–4096 rows; transport byte limits may
+require fewer rows. An authenticated live request must fit in 64 KiB including
+the authentication envelope, and a stdio request must fit in 16 MiB. Both limits
+exclude the line terminator. The 1,000 persistent-net engine fixture is not a
+single live request. A valid-size bulk array reports one reason and zero-based
+index per refused row, including malformed rows. A malformed envelope, stale
+revision or failure of final candidate validation is a request-level error. A
+changed, accepted request adds one Undo step; an all-unchanged request adds none.
+`dry_run: true` returns per-target `assignments` with `before` and `after` sets
+and the unchanged `revision`; net entries contain full bindings with origins.
+Assignment previews and queries retain their payload with `inspect: false`.
+Live assignment previews must fit in the editor's 16 MiB JSON reply, including
+its result envelope but excluding the line terminator. If the reply would exceed
+that limit, MCP returns a readable tool error with
+`structuredContent.error.code` set to `cap_exceeded` and the limit in
+`structuredContent.error.details.max_reply_bytes`.
+The project is unchanged; preview fewer targets per request. This reply limit
+also applies to single-target previews, but does not change engine limits,
+headless previews or how edits are applied. In the live desktop app, both bulk
+assignment commands prepare off the editor thread with cancellation points and
+recheck snapshot currency, modal guards and the final commit grant before
+publishing an effectful edit. See the [assignment contract](../formats/net-class-assignments.md) for target shapes
+and protected removal/rebind. Removal commands for net classes
 and [part groups](../formats/part-groups.md) accept `dry_run: true` to return references
 without editing, including with `inspect: false`; the current `expected_revision`
 is still required, and a supplied `rebind` must name a different existing destination.
@@ -881,7 +913,7 @@ Both preview and commit return `revision` and `outline_corners` with `drawing`,
 `arcs`, even with `inspect: false`. Arc indices address the `after` vertices.
 All corners commit in one Undo step. Overlapping trims, invalid joins and
 stale revisions leave the drawing unchanged. Rounded outlines use the existing
-arc format and export as native Gerber arcs. They still block whole-board pours.
+arc format and export as native Gerber arcs. They still block whole-board zone generation.
 
 ## Artwork import
 

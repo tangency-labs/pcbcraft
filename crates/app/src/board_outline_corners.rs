@@ -504,7 +504,7 @@ impl PcbApp {
                 let word = if count == 1 { "corner" } else { "corners" };
                 if round {
                     ui.label(shell::dim(format!("{count} {word} · R {}", units::label(plan.size_nm, edit.unit))));
-                    ui.label(shell::dim("Curved edges export as Gerber arcs but still prevent whole-board pours."));
+                    ui.label(shell::dim("Curved edges export as Gerber arcs but still prevent whole-board zone generation."));
                 } else {
                     ui.label(shell::dim(format!(
                         "Preview: chamfering {count} {word} by {} ({} → {} vertices).",

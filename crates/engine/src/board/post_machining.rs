@@ -479,6 +479,13 @@ mod tests {
             assert_eq!(&columns[2..], ["top", "counterbore", "0.200", "0.300000", "0.020000", ""]);
         }
         assert!(schedule.contents.lines().count() > 1);
+        // A blind via file under the pilot file's name cannot hold the through pilots.
+        let mut files = fabrication.files.clone();
+        let pilot = files.iter_mut().find(|out| out.name.ends_with("-PTH.drl")).unwrap();
+        let header = pilot.contents.lines().find(|line| line.contains("FileFunction,Plated,1,")).unwrap().to_owned();
+        pilot.contents = pilot.contents.replace(&header, &header.replace(",PTH", ",Blind"));
+        let error = super::super::fabrication::review::Package::read(&super::super::fabrication::zip(&files).unwrap()).unwrap_err();
+        assert!(error.contains("no matching drill file"), "{error}");
 
         edit(&mut project, 35_000);
         let view = project.boards().next().unwrap();
