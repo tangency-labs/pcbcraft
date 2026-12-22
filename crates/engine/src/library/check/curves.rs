@@ -297,7 +297,8 @@ impl CircularPath {
         Ok(cuts)
     }
 
-    pub(super) fn silk(self, pad: &MeasuredLand, work: &mut Budget) -> Result<f64, CheckError> {
+    /// Least signed distance from this path to copper, before the half stroke is taken off.
+    pub(super) fn silk(self, pad: &MeasuredLand, half_stroke: f64, work: &mut Budget) -> Result<f64, CheckError> {
         // A circular land has a single radial minimum. Avoid a trig round trip at tangency.
         if let MeasuredLand::RoundedRect { center, radius_nm, width_nm, height_nm, .. } = pad
             && *width_nm as f64 == 2. * radius_nm
@@ -352,9 +353,97 @@ impl CircularPath {
             let dist = exact.unwrap_or_else(|| signed_dist_point_to_pad(self.at(angle), pad));
             best = best.min(dist);
             if i > 0 {
-                // Also sample inside spans, where the nearest boundary can change.
+                // The sign is constant between cuts, so a midpoint finds any overlap.
                 best = best.min(signed_dist_point_to_pad(self.at((merged[i - 1].0 + angle) / 2.), pad));
             }
+        }
+        if best < 0. { self.deepest_in_copper(pad, half_stroke, best, work) } else { Ok(best) }
+    }
+
+    /// Lower `best` to the deepest point of this path inside `pad`.
+    ///
+    /// Inside copper the depth is the distance to the nearest edge, so it can peak where the
+    /// nearest edge changes, which is not a cut. Between cuts the distance to each edge is
+    /// monotone, so the larger of its two end values bounds the depth on the whole span. Spans
+    /// are split until that bound cannot change the reported nanometres. A path outside the
+    /// core of a dilated land is deepest at a cut that `silk` has already measured.
+    fn deepest_in_copper(self, pad: &MeasuredLand, half_stroke: f64, mut best: f64, work: &mut Budget) -> Result<f64, CheckError> {
+        let (core, edges) = match pad {
+            MeasuredLand::Analytic { all_edges, .. } => {
+                work.charge(all_edges.len())?;
+                (None, all_edges.clone())
+            }
+            _ => {
+                work.charge(4 * pad.work_units())?;
+                let core = dilated_core(pad);
+                let edges = core.iter().flat_map(|(vertices, _)| polygon_edges(vertices)).map(|(a, b)| LandBoundaryEdge::Line(a, b)).collect();
+                (core, edges)
+            }
+        };
+        let radius = core.as_ref().map_or(0., |&(_, radius)| radius);
+        work.charge(edges.len().saturating_mul(16))?;
+        let mut angles = Vec::new();
+        for &edge in &edges {
+            self.cuts(edge, &mut angles);
+            match edge {
+                LandBoundaryEdge::Line(a, b) if radius > 0. => {
+                    // The core of an oval has no interior, but its line is the deepest copper.
+                    let mut ts = Vec::new();
+                    segment_circle_crossings(a, b, self.center, self.radius, &mut ts);
+                    let on_path = |t: f64| arc_contains_angle(self.start, self.sweep, self.direction((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1))));
+                    if ts.into_iter().any(on_path) {
+                        best = best.min(-radius);
+                    }
+                }
+                LandBoundaryEdge::Arc { center: c, radius: r, sweep, .. } if sweep.abs() < TAU && r > 0. => {
+                    // Cut where the path enters or leaves the sector that the arc spans.
+                    let reach = 2. * ((c.0 - self.center.0).hypot(c.1 - self.center.1) + self.radius) / r;
+                    for p in edge.endpoints() {
+                        let (dx, dy) = (reach * (p.0 - c.0), reach * (p.1 - c.1));
+                        let (a, b) = ((c.0 - dx, c.1 - dy), (c.0 + dx, c.1 + dy));
+                        let mut ts = Vec::new();
+                        segment_circle_crossings(a, b, self.center, self.radius, &mut ts);
+                        angles.extend(ts.into_iter().map(|t| self.direction((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)))));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (lo, hi) = self.bounds();
+        work.charge(sort_units(angles.len() + 2))?;
+        for angle in &mut angles {
+            *angle = lo + (*angle - lo).rem_euclid(TAU);
+        }
+        angles.retain(|&angle| angle > lo && angle < hi);
+        angles.extend([lo, hi]);
+        angles.sort_by(f64::total_cmp);
+        angles.dedup();
+        let inside = |p: Pt| match &core {
+            Some((vertices, _)) => polygon_signed_margin(vertices, p) > 0.,
+            None => signed_dist_point_to_pad(p, pad) < 0.,
+        };
+        let mut spans = Vec::new();
+        for pair in angles.windows(2) {
+            work.charge(edges.len())?;
+            if let &[lo, hi] = pair
+                && inside(self.at((lo + hi) / 2.))
+            {
+                spans.push((lo, hi));
+            }
+        }
+        while let Some((lo, hi)) = spans.pop() {
+            work.charge(edges.len().saturating_mul(8))?;
+            let mid = (lo + hi) / 2.;
+            let p = self.at(mid);
+            best = best.min(signed_dist_point_to_pad(p, pad));
+            let ends = [self.at(lo), self.at(hi)];
+            let lower = -edges.iter().map(|&edge| farthest_from_edge(edge, ends, p)).fold(f64::INFINITY, f64::min) - radius;
+            let settled = lower >= (best - half_stroke).floor() + half_stroke;
+            // The overlap itself is certain here. Stop once its depth is resolved to rounding.
+            if settled || best - lower <= SEAM_ROUNDING_NM || !(mid > lo && mid < hi) {
+                continue;
+            }
+            spans.extend([(lo, mid), (mid, hi)]);
         }
         Ok(best)
     }
@@ -453,6 +542,7 @@ impl CircularPath {
         // margins, a circle's radial margin, and each negative polygon edge distance attain
         // their minima at endpoints. A cut between inside spans is inside too, so skip it.
         let mut best = f64::INFINITY;
+        let mut terms: Option<Vec<OutsideMarginTerm>> = None;
         let mut spans = Vec::new();
         let mut previous_outside = false;
         for (i, &lo) in cuts.iter().enumerate() {
@@ -493,6 +583,17 @@ impl CircularPath {
             if lower >= best.floor().min(0.) {
                 continue;
             }
+            // Splitting cannot settle a handoff at a whole number of nanometres, because the
+            // two sides round to either side of it. Prove those spans with exact integers.
+            if best < 0. && hi.angle - lo.angle <= HANDOFF_SPAN_RAD {
+                if terms.is_none() {
+                    work.charge(units)?;
+                }
+                let terms = terms.get_or_insert_with(|| outside_margin_terms(shapes));
+                if handoff::arc_stays_within(terms, self.center, self.radius, (lo.angle, hi.angle), -best.floor(), work)? {
+                    continue;
+                }
+            }
             if mid.angle == lo.angle || mid.angle == hi.angle {
                 return Err(CheckError::TooLarge { what: "Courtyard arc precision (bits)".into(), limit: f64::MANTISSA_DIGITS as usize });
             }
@@ -502,13 +603,32 @@ impl CircularPath {
     }
 }
 
-// A disk-dilated polygon is covered by the core, parallel offsets and vertex
-// disks. Including internal portions of their outlines is safe: they are land too.
-fn land_edges(pad: &MeasuredLand, work: &mut Budget) -> Result<Vec<LandBoundaryEdge>, CheckError> {
-    work.charge(16 * pad.work_units())?;
-    let (vertices, radius) = match pad {
-        MeasuredLand::Analytic { all_edges, .. } => return Ok(all_edges.clone()),
-        MeasuredLand::Polygon { vertices, radius_nm } => (vertices.clone(), *radius_nm),
+/// Span below which `CircularPath::courtyard` tries an exact proof before splitting again.
+const HANDOFF_SPAN_RAD: f64 = 1e-9;
+
+/// Upper bound on the distance to `edge` along a path between `ends`, on which the distance to
+/// the edge's line, circle and endpoints is monotone and `mid` lies.
+fn farthest_from_edge(edge: LandBoundaryEdge, ends: [Pt; 2], mid: Pt) -> f64 {
+    let farthest = |distance: &dyn Fn(Pt) -> f64| distance(ends[0]).max(distance(ends[1]));
+    match edge {
+        LandBoundaryEdge::Line(a, b) => farthest(&|p| point_to_segment_dist(p, a, b)),
+        LandBoundaryEdge::Arc { center, radius, start_angle, sweep } => {
+            let [a, b] = edge.endpoints().map(|end| farthest(&|p| (p.0 - end.0).hypot(p.1 - end.1)));
+            let direction = (mid.1 - center.1).atan2(mid.0 - center.0);
+            if arc_contains_angle(start_angle, sweep, direction) {
+                a.min(b).min(farthest(&|p| ((p.0 - center.0).hypot(p.1 - center.1) - radius).abs()))
+            } else {
+                a.min(b)
+            }
+        }
+    }
+}
+
+/// The polygon that a rounded rectangle or stroked polygon land dilates, and the radius.
+fn dilated_core(pad: &MeasuredLand) -> Option<(Vec<Pt>, f64)> {
+    match pad {
+        MeasuredLand::Analytic { .. } => None,
+        MeasuredLand::Polygon { vertices, radius_nm } => Some((vertices.clone(), *radius_nm)),
         MeasuredLand::RoundedRect { center, width_nm, height_nm, rotation, radius_nm } => {
             let w = *width_nm as f64 / 2. - radius_nm;
             let h = *height_nm as f64 / 2. - radius_nm;
@@ -516,8 +636,20 @@ fn land_edges(pad: &MeasuredLand, work: &mut Budget) -> Result<Vec<LandBoundaryE
                 let (x, y) = rotate_f64(x, y, *rotation);
                 (x + center.x_nm as f64, y + center.y_nm as f64)
             });
-            (corners.to_vec(), *radius_nm)
+            Some((corners.to_vec(), *radius_nm))
         }
+    }
+}
+
+// A disk-dilated polygon is covered by the core, parallel offsets and vertex
+// disks. Including internal portions of their outlines is safe: they are land too.
+fn land_edges(pad: &MeasuredLand, work: &mut Budget) -> Result<Vec<LandBoundaryEdge>, CheckError> {
+    work.charge(16 * pad.work_units())?;
+    if let MeasuredLand::Analytic { all_edges, .. } = pad {
+        return Ok(all_edges.clone());
+    }
+    let Some((vertices, radius)) = dilated_core(pad) else {
+        return Ok(Vec::new());
     };
     let mut edges = Vec::new();
     for (a, b) in polygon_edges(&vertices) {

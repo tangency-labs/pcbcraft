@@ -4037,6 +4037,147 @@ fn multi_shape_seam_and_circular_contact_keep_exact_zero_margin() {
     assert_eq!(report.findings()[0].measured.value, -1);
 }
 
+/// The worst margin is a whole number of nanometres midway between two courtyard edges, where
+/// the two edge distances round to either side of it.
+#[test]
+fn curved_outlines_report_whole_nanometre_courtyard_handoffs() {
+    let artwork = |purpose, geometry, stroke_nm| Primitive::Artwork {
+        artwork: Artwork { height_min_nm: None, height_max_nm: None, purpose, graphic: Graphic { geometry, stroke_nm, fill: Fill::None } },
+    };
+    let polygon = |points: &[(i64, i64)]| {
+        let points = points.iter().map(|&(x_nm, y_nm)| Point { x_nm, y_nm }).collect();
+        artwork(GraphicPurpose::Courtyard, Geometry::Polyline { points, closed: true }, 10_000)
+    };
+    let rect = |cx| Primitive::Outline {
+        graphic: GraphicRect {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Courtyard,
+            center: Point { x_nm: cx, y_nm: 0 },
+            width_nm: 2_000_000,
+            height_nm: 4_000_000,
+            rotation: 0,
+        },
+    };
+    let slot = |gap: i64| {
+        let right = 2_000_000 + gap;
+        vec![polygon(&[
+            (-2_000_000, -2_000_000),
+            (right, -2_000_000),
+            (right, 2_000_000),
+            (gap, 2_000_000),
+            (gap, -1_000_000),
+            (0, -1_000_000),
+            (0, 2_000_000),
+            (-2_000_000, 2_000_000),
+        ])]
+    };
+    let gap = |gap: i64| vec![rect(-1_000_000), rect(1_000_000 + gap)];
+    // This circle passes through (50000, 50000), equally far from both edges of the notch.
+    let notch =
+        || vec![polygon(&[(-2_000_000, -2_000_000), (2_000_000, -2_000_000), (2_000_000, 0), (0, 0), (0, 2_000_000), (-2_000_000, 2_000_000)])];
+    let cases = [
+        (slot(100_000), (0, 0), -50_000),
+        (slot(100_000), (200_000, 0), -50_000),
+        (slot(100_002), (0, 0), -50_001),
+        (gap(100_000), (0, 0), -50_000),
+        (gap(100_000), (200_000, 0), -50_000),
+        (gap(100_002), (200_000, 0), -50_001),
+        (notch(), (-250_000, -350_000), -50_000),
+    ];
+    for (courtyard, (x_nm, y_nm), expected) in cases {
+        let center = Point { x_nm, y_nm };
+        let radius_nm = 500_000;
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.objects.clear();
+        for (index, shape) in courtyard.into_iter().enumerate() {
+            item.objects.insert(10 + index as u64, shape);
+        }
+        let inside = land("1", -1_000_000, (400_000, 400_000), PadShape::Rectangle, None);
+        item.objects.insert(1, Primitive::Pad { pad: inside });
+        for geometry in [Geometry::Circle { center, radius_nm }, Geometry::Arc { center, radius_nm, start_degrees: -45, sweep_degrees: 270 }] {
+            item.objects.insert(2, artwork(GraphicPurpose::Fabrication, geometry, 100_000));
+            let report = check(&Capture::from_item(&item).unwrap());
+            assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+            assert_eq!(report.findings()[0].measured, Quantity { value: expected, unit: Unit::Nm });
+            assert_eq!(report.findings()[0].fabrication, [FabricationRef::Artwork { index: 0 }]);
+        }
+
+        item.objects.remove(&2);
+        let mut pad = land("1", x_nm, (1_000_000, 1_000_000), PadShape::Circle, None);
+        pad.center = center;
+        let mut pads = vec![pad.clone()];
+        if y_nm == 0 {
+            for rotation in [0, 45] {
+                let size_nm = 600_000;
+                pads.push(RectPad {
+                    width_nm: size_nm,
+                    height_nm: size_nm,
+                    rotation,
+                    shape: PadShape::RoundedRectangle,
+                    corner_radius_nm: 150_000,
+                    ..pad.clone()
+                });
+            }
+        }
+        for pad in pads {
+            item.objects.insert(1, Primitive::Pad { pad });
+            let report = check(&Capture::from_item(&item).unwrap());
+            assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+            assert_eq!(report.findings()[0].measured, Quantity { value: expected, unit: Unit::Nm });
+            assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 0, ordinal: 1 }]);
+        }
+    }
+}
+
+/// Inside copper the deepest ink can lie where the nearest pad edge changes: here on the pad's
+/// long center line, which the circle crosses at x = -53939.
+#[test]
+fn curved_silkscreen_reports_its_deepest_point_inside_a_pad() {
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.objects.clear();
+    item.objects.insert(
+        2,
+        Primitive::Outline {
+            graphic: GraphicRect {
+                height_min_nm: None,
+                height_max_nm: None,
+                purpose: GraphicPurpose::Courtyard,
+                center: Point { x_nm: 0, y_nm: 0 },
+                width_nm: 8_000_000,
+                height_nm: 8_000_000,
+                rotation: 0,
+            },
+        },
+    );
+    let center = Point { x_nm: 900_000, y_nm: 300_000 };
+    let chamfered = PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true; 4], offset_nm: 0 };
+    let cases = [
+        (PadShape::Rectangle, 600_000, 0, -350_000),
+        (PadShape::RoundedRectangle, 600_000, 150_000, -350_000),
+        (PadShape::Oval, 600_000, 0, -350_000),
+        // An odd height is measured from the native polygon, half a nanometre deeper.
+        (PadShape::Rectangle, 600_001, 0, -350_001),
+        (chamfered, 600_001, 0, -350_001),
+    ];
+    for (shape, height_nm, corner_radius_nm, expected) in cases {
+        let pad = RectPad { corner_radius_nm, ..land("1", 0, (1_000_000, height_nm), shape, None) };
+        item.objects.insert(1, Primitive::Pad { pad });
+        for geometry in [
+            Geometry::Circle { center, radius_nm: 1_000_000 },
+            Geometry::Arc { center, radius_nm: 1_000_000, start_degrees: 90, sweep_degrees: 180 },
+            Geometry::Arc { center, radius_nm: 1_000_000, start_degrees: 270, sweep_degrees: -180 },
+        ] {
+            let graphic = Graphic { geometry, stroke_nm: 100_000, fill: Fill::None };
+            let artwork = Artwork { height_min_nm: None, height_max_nm: None, purpose: GraphicPurpose::Silkscreen, graphic };
+            item.objects.insert(3, Primitive::Artwork { artwork });
+            let report = check(&Capture::from_item(&item).unwrap());
+            assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+            assert_eq!(report.findings()[0].measured, Quantity { value: expected, unit: Unit::Nm });
+        }
+    }
+}
+
 /// Only a rounding-sized margin away from every exposed boundary counts as seam contact.
 #[test]
 fn seam_rounding_never_hides_a_protrusion_at_an_exposed_boundary() {

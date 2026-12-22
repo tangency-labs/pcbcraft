@@ -11,6 +11,7 @@ mod assignments;
 mod budget;
 mod curves;
 use curves::CircularPath;
+mod handoff;
 mod listing;
 
 use super::{
@@ -3222,7 +3223,7 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
         let pad_units = land.work_units();
         let mut worst: Option<f64> = None;
         for &(curve, half) in &arcs {
-            let clearance = curve.silk(&land, work)? - half;
+            let clearance = curve.silk(&land, half, work)? - half;
             worst = Some(worst.map_or(clearance, |current| current.min(clearance)));
         }
         for segment in &segments {
