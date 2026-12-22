@@ -515,6 +515,39 @@ fn a_part_is_found_on_the_schematic_without_losing_the_tree() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// A part on another sheet opens that sheet, clear of the card, which stays open with its folds.
+#[test]
+fn a_part_on_another_sheet_is_brought_into_view() {
+    let mut h = fixture_editor();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name": "Notes", "expected_revision": revision}));
+    h.run();
+    let sheets: Vec<_> = h.state().session.project().unwrap().sheets().map(|sheet| crate::editor_view::DocumentTarget::Sheet(sheet.target)).collect();
+    let app = h.state_mut();
+    let shown = app.views.active.id();
+    app.views.open_document(shown, sheets[1], &app.session).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(sheets[1]));
+    let before = h.state().session.snapshot().unwrap();
+
+    open_power_tree(&mut h);
+    click(&mut h, "Collapse +3V3");
+    click(&mut h, LOAD_5V);
+    assert_eq!(h.state().views.active.target(), Some(sheets[0]));
+    assert_eq!(selected_references(&h), ["U3"]);
+    let pin = {
+        let project = h.state().session.project().unwrap();
+        let load = project.components().find(|part| part.reference() == "U3").unwrap().id();
+        project.all_symbols().find(|unit| unit.component_id() == load).unwrap().pins()[0]
+    };
+    let at = super::hierarchy::screen(&h, pin);
+    let card = h.state().power_tree.rect;
+    assert!(h.get_by_label("Schematic canvas").rect().contains(at) && !card.contains(at), "{at:?} {card:?}");
+    h.get_by_label("Expand +3V3");
+    h.get_by_label(LDO_3V3);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
 /// The card moves and resizes, and a taller card shows more of the tree.
 #[test]
 fn the_card_moves_and_gives_the_tree_its_extra_height() {
