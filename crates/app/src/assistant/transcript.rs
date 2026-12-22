@@ -1,6 +1,9 @@
 //! Presentation only. Keep the original agent events and local edit receipts in order.
-use super::chat::ToolTitle;
+use std::time::{Duration, SystemTime};
+
+use super::chat::{Outcome, ToolTitle};
 use super::{Item, MAX_TOOL_DETAIL, chrome, conversation_item};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use craft_agents::acp::ToolStatus;
 use egui::Ui;
 use serde_json::Value;
@@ -13,7 +16,7 @@ fn completed(item: &Item) -> bool {
 /// Render consecutive successes together, keeping failures and unfinished calls visible.
 pub(super) fn show(ui: &mut Ui, items: &[Item], agent: &str, turn_open: bool) {
     // Agents can stop without sending a final status. Only animate calls in the current turn.
-    let current = if turn_open { items.iter().rposition(|item| matches!(item, Item::User(_))).unwrap_or(0) } else { items.len() };
+    let current = if turn_open { items.iter().rposition(|item| matches!(item, Item::User(..))).unwrap_or(0) } else { items.len() };
     let mut offset = 0;
     let spacing = pcbcraft_chrome::Tokens::get().space_6;
     for run in items.chunk_by(|a, b| completed(a) && completed(b)) {
@@ -31,6 +34,26 @@ pub(super) fn show(ui: &mut Ui, items: &[Item], agent: &str, turn_open: bool) {
         }
         offset += run.len();
         ui.add_space(spacing);
+    }
+}
+
+/// A message's time on the local clock.
+pub(super) fn clock(at: SystemTime) -> String {
+    stamp(DateTime::<Local>::from(at).naive_local(), Local::now().date_naive())
+}
+
+/// Hours and minutes; a message from another day names its day too.
+fn stamp(at: NaiveDateTime, today: NaiveDate) -> String {
+    at.format(if at.date() == today { "%H:%M" } else { "%b %-d %H:%M" }).to_string()
+}
+
+/// What stays on a task once it ends: how it ended and how long it ran.
+pub(super) fn task_label(outcome: Outcome, elapsed: Duration) -> String {
+    let elapsed = chrome::elapsed_label(elapsed);
+    match outcome {
+        Outcome::Completed => format!("Completed in {elapsed}"),
+        Outcome::Stopped => format!("Stopped after {elapsed}"),
+        Outcome::Failed => format!("Failed after {elapsed}"),
     }
 }
 
@@ -141,6 +164,19 @@ mod tests {
         }
     }
 
+    /// Today's messages show the time alone; older ones say which day.
+    #[test]
+    fn message_times_are_compact_and_name_another_day() -> Result<(), &'static str> {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 3, d).and_then(|date| date.and_hms_opt(9, 7, 30)).ok_or("not a date");
+        let (at, later) = (day(5)?, day(6)?);
+        assert_eq!(stamp(at, at.date()), "09:07");
+        assert_eq!(stamp(at, later.date()), "Mar 5 09:07");
+        assert_eq!(task_label(Outcome::Completed, Duration::from_secs(187)), "Completed in 3m 07s");
+        assert_eq!(task_label(Outcome::Stopped, Duration::from_secs(4)), "Stopped after 4s");
+        assert_eq!(task_label(Outcome::Failed, Duration::from_secs(3900)), "Failed after 1h 05m");
+        Ok(())
+    }
+
     #[test]
     fn successful_runs_expand_and_leave_failures_visible() {
         let tool = |id: &str, status| Item::Tool {
@@ -152,7 +188,7 @@ mod tests {
         };
         let items = [
             tool("old", ToolStatus::InProgress),
-            Item::User("Wire the circuit".into()),
+            Item::User("Wire the circuit".into(), SystemTime::now()),
             tool("a", ToolStatus::Completed),
             Item::Edit("First edit".into()),
             tool("b", ToolStatus::Completed),

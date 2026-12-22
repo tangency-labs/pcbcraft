@@ -81,11 +81,18 @@ Open **Assistant** from the chat icon next to Preferences or press
 drag the inside edge to resize, or use **Pop out Assistant** to move the chat
 into its own window. **Dock Assistant** returns it to the workspace. The minimized strip shows
 when the agent is working or waiting for your approval.
+While a task runs, the status counts its time in the panel and on the minimized strip, also while
+it waits for your approval. When the
+task completes, is stopped or fails, the conversation keeps how long it ran.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
 
 Right-click the draft to cut or copy selected text, or paste at the cursor.
 Right-click a message or reply to copy its full text, including Markdown formatting.
+Each message and reply shows the local time it was sent or began and has a **Copy** button,
+which Tab reaches and Enter or Space presses. **Copy** takes the same full text as the
+right-click action, without times, status labels or controls. Drag across text to copy only
+that part.
 
 [![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
 
