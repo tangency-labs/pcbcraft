@@ -435,7 +435,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::statistics::STATISTICS => json!({"board":board}),
             // The same, checked in board::mass::tests.
             board::mass::BOARD_MASS => json!({"board":board}),
-            board::placement_report::PLACEMENT_REPORT => {
+            board::placement_report::PLACEMENT_REPORT | board::placement_forces::PLACEMENT_FORCES => {
                 // A read: both hosts give the same report or the same refusal, never a scope
                 // refusal. The reported figures are checked in board::placement_report::tests.
                 let params = json!({"board":board,"limit":5});
