@@ -185,10 +185,11 @@ headless MCP (`inspect: false`) and the live editor.
   `pcb.measure_routes`). `solved_groups`, `unsolved_groups` and `not_solved`
   describe the returned page. In the live editor, board-net resolution,
   geometry preparation, grouping, hatched-reference checks, solving and
-  proximity scans run on the deferred snapshot worker off the UI thread and
-  reuse the session's clearance geometry cache across repeated reads and pages
-  on the same snapshot. Compare `revision` between pages: if it changed, start
-  again from `offset: 0`.
+  proximity scans run on the deferred snapshot worker off the UI thread.
+  Repeated reads and pages on the same snapshot reuse the session's clearance
+  geometry cache. If clearance queries don't support the board, each page
+  rebuilds the geometry on the worker instead. Compare `revision` between
+  pages: if it changed, start again from `offset: 0`.
 - **Per-group model dispatch:**
   - Outer copper layers with an adjacent reference plane (from an explicit
     board-local `profile` or an inward non-`signal` stackup copper stratum,
