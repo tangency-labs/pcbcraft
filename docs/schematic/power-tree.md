@@ -18,17 +18,7 @@ Read from the top down. Each row is connected by a line to the row that feeds it
 
 This board has a 24 V input, a buck converter to 5 V and a regulator to 3.3 V:
 
-```text
-+24V  (24 V DC vs GND)
-├─ J1  source, the 24 V input
-└─ U1  converter, 24 V to 5 V
-   └─ +5V  (5 V DC vs GND)
-      ├─ U3  load on 5 V
-      └─ U2  converter, 5 V to 3.3 V
-         └─ +3V3  (3.3 V DC vs GND)
-            ├─ U4  load on 3.3 V
-            └─ U5  load on 3.3 V
-```
+[![Power Tree card: +24V has the source J1 and the converter U1, which makes +5V. +5V feeds the load U3, marked over its voltage rating, and the converter U2, which makes +3V3 for the loads U4 and U5.](../book/images/power-tree.png)](../book/images/power-tree.png)
 
 - **What does 5 V feed?** The rows joined to `+5V`: the load U3 and the converter U2.
 - **Where does U4 get its power?** Follow its line up: `+3V3`, made by U2 from `+5V`,
@@ -59,9 +49,10 @@ title bar also has **Expand Power Tree** and **Reset Power Tree size**.
 
 ## Voltage warnings
 
-A part over its voltage rating shows a red warning sign beside its reference, for example
-**Over 4.8 V rating: 5 V applied**. Hover over the row for the full message. Parts over
-their rating that are not in the tree, such as capacitors, are listed below it.
+A part over its voltage rating shows a red warning sign beside its reference, like U3 in
+the picture above: **Over 4.8 V rating: 5 V applied**. Hover over the row for the full
+message. Parts over their rating that are not in the tree, such as capacitors, are listed
+below it.
 
 These are the findings of the existing [voltage rating check](voltage-ratings.md). They
 appear without running ERC, but only for part categories with a rating rule, and not for
