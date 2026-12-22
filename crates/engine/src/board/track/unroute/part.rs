@@ -576,7 +576,8 @@ async fn exclusive_arms(
                 candidates.remove(&neighbor)
             })
             .await;
-        let needs_junction = boundary.len() > 1 || boundary.first_key_value().is_some_and(|(&node, _)| track(node).is_some());
+        let edges: usize = boundary.values().map(Vec::len).sum();
+        let needs_junction = edges > 1 && (boundary.len() > 1 || boundary.first_key_value().is_some_and(|(&node, _)| track(node).is_some()));
         if needs_junction && !one_junction(contacts, lands, tracks, vias, &boundary).await {
             continue;
         }
