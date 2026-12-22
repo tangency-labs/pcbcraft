@@ -92,6 +92,7 @@ jobs:
             # its packager strips the copies.
             for program in pcbcraft pcbcraft-cli pcbcraft-cli-bundle; do
               id="$(readelf --notes "target/release/$program" | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p')"
+              [[ -n "$id" ]] || { echo "::error::$program has no GNU build ID"; exit 1; }
               mkdir -p "dist/symbols/.build-id/${id:0:2}"
               objcopy --only-keep-debug "target/release/$program" "dist/symbols/.build-id/${id:0:2}/${id:2}.debug"
             done
