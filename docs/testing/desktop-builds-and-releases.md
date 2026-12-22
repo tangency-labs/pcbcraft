@@ -141,7 +141,11 @@ as the runtime. It does not need line tables.
 Linux packaging also needs `objcopy`, `nm` and `addr2line` from binutils. It
 refuses binaries without line tables, writes the debug files to the new
 `--symbols` directory and checks that each stripped binary resolves its `main`
-function to its source line. Use `windows-x64` or `macos-aarch64` for those
+function to its source line. Without `--symbols`, Linux packaging only strips
+the packaged binaries. Keep the `--symbols` directory apart from the output
+directory. The desktop workflow passes `--symbols` only when the checked-out
+packager offers it, so a release commit from before this option still packages
+with its own packager. Use `windows-x64` or `macos-aarch64` for those
 native platforms, without `--symbols` or the line-table setting. On Windows,
 use `python` if the interpreter is installed under that name. If Cargo uses a
 different target directory, point `--bin-dir` at its release directory. Choose

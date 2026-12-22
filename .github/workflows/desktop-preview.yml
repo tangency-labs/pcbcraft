@@ -80,7 +80,21 @@ jobs:
           mkdir nfpm-bin
           tar -xzf "$archive" -C nfpm-bin nfpm
           echo "$PWD/nfpm-bin" >> "$GITHUB_PATH"
-      - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview ${{ matrix.platform == 'linux-x86_64' && '--symbols dist/symbols' || '' }}
+      - name: Choose how the checked-out packager keeps Linux symbols
+        if: matrix.platform == 'linux-x86_64'
+        id: symbols
+        shell: bash
+        run: |
+          if python -B scripts/package-desktop.py --help | grep -q -- --symbols; then
+            echo "option=--symbols dist/symbols" >> "$GITHUB_OUTPUT"
+          else
+            # A release commit from before --symbols: save the symbols before its packager strips the copies.
+            mkdir -p dist/symbols
+            for program in pcbcraft pcbcraft-cli pcbcraft-cli-bundle; do
+              objcopy --only-keep-debug "target/release/$program" "dist/symbols/$program.debug"
+            done
+          fi
+      - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview ${{ steps.symbols.outputs.option }}
         env:
           PCBCRAFT_PACKAGE_RELEASE: ${{ inputs.nightly && format('0.{0}.{1}', github.run_id, github.run_attempt) || '1' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

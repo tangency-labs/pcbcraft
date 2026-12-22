@@ -221,7 +221,11 @@ def strip_linux(symbols, *pairs):
     """Strip packaged copies after keeping their originals' symbols, then resolve a known frame of each.
 
     Each pair is an unstripped original and its packaged copy. Return one build ID line per copy.
+    Without a symbols directory, only strip the copies and return no lines.
     """
+    if symbols is None:
+        command("strip", "--strip-all", *(copy for _, copy in pairs))
+        return []
     for original, copy in pairs:
         keep_linux_symbols(original, symbols)
     command("strip", "--strip-all", *(copy for _, copy in pairs))
@@ -319,8 +323,11 @@ def package_appimage(work, artifacts, resources, portable, packager, version):
 def package(platform, bin_dir, output, symbols=None):
     """Publish complete artifacts and checksums only after packaging and CLI smoke checks.
 
-    Linux also needs a new symbols directory for the debug files of the stripped binaries.
+    On Linux, a new symbols directory apart from the output keeps the debug files of the stripped
+    binaries; without one, the packaged binaries are only stripped.
     """
+    if symbols is not None and (symbols == output or output in symbols.parents or symbols in output.parents):
+        raise ValueError(f"Keep the symbols directory apart from the output directory: {symbols}")
     target = TARGETS[platform]
     host = next(line.removeprefix("host: ") for line in command("rustc", "-vV", capture=True).splitlines() if line.startswith("host: "))
     if host != target:
@@ -333,8 +340,8 @@ def package(platform, bin_dir, output, symbols=None):
     if output.exists():
         raise ValueError(f"Choose a new output directory: {output}")
     linux = platform.startswith("linux-")
-    if linux and (symbols is None or symbols.exists()):
-        raise ValueError(f"Choose a new directory for the Linux symbols with --symbols: {symbols}")
+    if linux and symbols is not None and symbols.exists():
+        raise ValueError(f"Choose a new directory for the Linux symbols: {symbols}")
 
     with tempfile.TemporaryDirectory(prefix=".pcbcraft-package-", dir=output.parent) as scratch:
         work = Path(scratch)
@@ -353,7 +360,7 @@ def package(platform, bin_dir, output, symbols=None):
             shutil.copytree(resources, standalone)
             shutil.copy2(cli, standalone / cli.name)
             if linux:
-                debug = work / "symbols"
+                debug = work / "symbols" if symbols is not None else None
                 identifiers = strip_linux(debug, (cli, standalone / cli.name))
             smoke_cli(standalone / cli.name, version, work)
             shutil.make_archive(str(artifacts / standalone.name), archive_format, work, standalone.name)
@@ -376,7 +383,7 @@ def package(platform, bin_dir, output, symbols=None):
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             checksums.append(f"{digest}  {path.name}")
         (artifacts / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="utf-8", newline="\n")
-        if linux:
+        if linux and symbols is not None:
             build = (resources / "BUILD.txt").read_text(encoding="utf-8")
             (debug / "BUILD.txt").write_text(build + "".join(f"Build ID {line}\n" for line in identifiers), encoding="utf-8")
             shutil.move(debug, symbols)

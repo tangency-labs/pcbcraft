@@ -4,6 +4,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -11,7 +12,22 @@ TOOLS = ("cc", "readelf", "objcopy", "strip", "nm", "addr2line")
 PROGRAM = "#include <stdio.h>\n\nint main(void) {\n    puts(\"%s\");\n    return 0;\n}\n"
 
 
-@unittest.skipUnless(all(shutil.which(tool) for tool in TOOLS), "requires a C compiler and GNU binutils")
+class SymbolsDirectoryTests(unittest.TestCase):
+    def test_symbols_directory_overlapping_the_output_is_refused_before_packaging(self):
+        package = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))["package"]
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "dist" / "preview"
+            for symbols in (output, output / "symbols", output.parent):
+                with self.subTest(symbols=symbols):
+                    with self.assertRaisesRegex(ValueError, "Keep the symbols directory apart from the output"):
+                        package("linux-x86_64", Path(scratch) / "bin", output, symbols)
+            self.assertFalse(output.parent.exists())
+
+
+@unittest.skipUnless(
+    sys.platform.startswith("linux") and all(shutil.which(tool) for tool in TOOLS),
+    "requires Linux, a C compiler and GNU binutils",
+)
 class LinuxSymbolTests(unittest.TestCase):
     def setUp(self):
         self.package = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))
@@ -35,6 +51,15 @@ class LinuxSymbolTests(unittest.TestCase):
         self.assertTrue((self.symbols / ".build-id" / identifier[:2] / f"{identifier[2:]}.debug").is_file())
         function, source, line = self.package["verify_known_frame"](binary, self.symbols, "main", self.work / "editor.c")
         self.assertEqual((function, source, line), ("main", self.work / "editor.c", 3))
+
+    def test_without_a_symbols_directory_packaged_copies_are_only_stripped(self):
+        original = self.compile("editor", "packaged", "-g")
+        copy = self.work / "copy" / "editor"
+        copy.parent.mkdir()
+        shutil.copy2(original, copy)
+        self.assertEqual(self.package["strip_linux"](None, (original, copy)), [])
+        self.assertNotRegex(subprocess.run(["readelf", "--section-headers", "--wide", copy], check=True, capture_output=True, text=True).stdout, r"\s\.(symtab|debug_line)\s")
+        self.assertFalse(self.symbols.exists())
 
     def test_binary_without_line_tables_is_refused(self):
         binary = self.compile("editor")
