@@ -1061,6 +1061,22 @@ mod tests {
         assert!(curved_outline::run(&serde_json::to_string(&altered).unwrap(), environment(), 1).unwrap_err().contains("differs"));
     }
 
+    /// Temporary: print one timing report with its machine and build, then fail so the log keeps it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timing_sample() {
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        let cpu = read("/proc/cpuinfo").lines().find(|line| line.starts_with("model name")).unwrap_or("unknown").to_owned();
+        let rustc = std::process::Command::new("rustc").arg("-V").output().map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+        let artifact = generate(curved_outline::RECIPE, "timing").unwrap();
+        let mut report = curved_outline::run(&artifact, environment(), 100).unwrap();
+        for metric in report["metrics"].as_array_mut().unwrap() {
+            metric.as_object_mut().unwrap().remove("samples_ms");
+        }
+        let cores = std::thread::available_parallelism();
+        panic!("TIMING {cpu} cores={cores:?} kernel={} rustc={rustc:?} {report}", read("/proc/version"));
+    }
+
     /// Deferred live `pcb.merge_tracks` on `envelope-v1` (65,536 tracks, 32,768 selected)
     /// runs under `performance::` in CI, cancels and rejects stale revisions mid-flight,
     /// and completes preview and full apply in one undo step.
