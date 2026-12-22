@@ -2084,7 +2084,10 @@ fn polygon_signed_margin(vertices: &[(f64, f64)], point: (f64, f64)) -> f64 {
     for &curr in vertices {
         best_dist = best_dist.min(point_to_segment_dist(point, prev, curr));
         let crosses = (curr.1 > point.1) != (prev.1 > point.1);
-        if crosses && point.0 < prev.0 + (point.1 - prev.1) * (curr.0 - prev.0) / (curr.1 - prev.1) {
+        // Interpolate from the lower end in either direction, so polygons sharing an edge
+        // agree on which side of it the point lies.
+        let (low, high) = if prev.1 < curr.1 { (prev, curr) } else { (curr, prev) };
+        if crosses && point.0 < low.0 + (point.1 - low.1) * (high.0 - low.0) / (high.1 - low.1) {
             inside = !inside;
         }
         prev = curr;
@@ -2244,6 +2247,28 @@ fn union_courtyard_margin(shapes: &[ClosedRegion], point: (f64, f64)) -> f64 {
     shapes.iter().map(|shape| shape.signed_margin(point)).fold(f64::NEG_INFINITY, f64::max)
 }
 
+/// Coordinate rounding allowed when deciding whether a point lies on an interior courtyard seam.
+const SEAM_ROUNDING_NM: f64 = 1e-6;
+
+/// Replace a rounding-sized negative union margin with contact when the point is on an interior seam.
+///
+/// A point outside the union is no farther from an exposed boundary than `sqrt(2)` times its margin
+/// (rectangles measure the larger axis excess). Without an exposed boundary that close, the point
+/// lies where shapes meet and each shape's own margin merely rounded below zero.
+fn settle_seam_margin(margin: f64, point: (f64, f64), exposed: &[ExposedBoundary], work: &mut Budget) -> Result<f64, CheckError> {
+    if margin >= 0. || margin < -SEAM_ROUNDING_NM {
+        return Ok(margin);
+    }
+    work.charge(exposed.len())?;
+    let on_seam = exposed.iter().all(|boundary| boundary.distance(point) > 2. * SEAM_ROUNDING_NM);
+    Ok(if on_seam { 0. } else { margin })
+}
+
+/// `union_courtyard_margin` with rounding at interior seams settled to contact.
+fn settled_courtyard_margin(shapes: &[ClosedRegion], exposed: &[ExposedBoundary], point: (f64, f64), work: &mut Budget) -> Result<f64, CheckError> {
+    settle_seam_margin(union_courtyard_margin(shapes, point), point, exposed, work)
+}
+
 /// Base angular subdivision count for circular courtyard boundaries (`2*pi/96` = 3.75 deg).
 const CIRCLE_SAMPLES: usize = 96;
 
@@ -2252,6 +2277,23 @@ const CIRCLE_SAMPLES: usize = 96;
 enum ExposedBoundary {
     Segment(Edge),
     Arc { center: (f64, f64), radius: f64, theta0: f64, theta1: f64 },
+}
+
+impl ExposedBoundary {
+    /// Unsigned distance from `point` to this finite boundary piece.
+    fn distance(self, point: (f64, f64)) -> f64 {
+        match self {
+            Self::Segment((a, b)) => point_to_segment_dist(point, a, b),
+            Self::Arc { center, radius, theta0, theta1 } => {
+                let (dx, dy) = (point.0 - center.0, point.1 - center.1);
+                if arc_contains_angle(theta0, theta1 - theta0, dy.atan2(dx)) {
+                    return (dx.hypot(dy) - radius).abs();
+                }
+                let end = |theta: f64| (dx - radius * theta.cos()).hypot(dy - radius * theta.sin());
+                end(theta0).min(end(theta1))
+            }
+        }
+    }
 }
 
 /// Exact intersection parameters `t` in `(0, 1)` where segment `(a, b)` crosses circle
@@ -2471,13 +2513,19 @@ fn union_pad_margin(shapes: &[ClosedRegion], exposed: &[ExposedBoundary], pad: &
     let union_units: usize = shapes.iter().map(ClosedRegion::scan_units).sum();
     let anchors = pad.anchor_points();
     work.charge(union_units.saturating_mul(anchors.len().max(17)))?;
-    let anchor_min = anchors.into_iter().map(|pt| union_courtyard_margin(shapes, pt)).fold(f64::INFINITY, f64::min);
+    let mut anchor_min = f64::INFINITY;
+    for pt in anchors {
+        anchor_min = anchor_min.min(settled_courtyard_margin(shapes, exposed, pt, work)?);
+    }
     if anchor_min > 0. && edge_min >= 0. {
         Ok(edge_min)
     } else {
         let samples = pad_boundary_points(pad);
         work.charge(union_units.saturating_mul(samples.len()))?;
-        let sample_min = samples.into_iter().map(|pt| union_courtyard_margin(shapes, pt)).fold(f64::INFINITY, f64::min);
+        let mut sample_min = f64::INFINITY;
+        for pt in samples {
+            sample_min = sample_min.min(settled_courtyard_margin(shapes, exposed, pt, work)?);
+        }
         // A courtyard edge may cut deeply into a pad even across a narrow gap.
         // Use its depth only as fallback evidence of a hidden interior slit.
         let exterior = curves::exterior_margin(shapes, exposed, pad, anchor_min.min(sample_min), work)?;
@@ -2735,14 +2783,14 @@ fn segment_courtyard_margin(
     let at = |t: f64| (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
     let union_units = shapes.iter().map(ClosedRegion::scan_units).sum::<usize>();
     work.charge(2 * union_units)?;
-    let mut worst = union_courtyard_margin(shapes, a).min(union_courtyard_margin(shapes, b));
+    let mut worst = settled_courtyard_margin(shapes, exposed, a, work)?.min(settled_courtyard_margin(shapes, exposed, b, work)?);
     let mut terms: Option<Vec<OutsideMarginTerm>> = None;
     for pair in ts.windows(2) {
         work.charge(union_units)?;
         if let [t0, t1] = pair
             && t1 - t0 > 0.
         {
-            let mid_margin = union_courtyard_margin(shapes, at((t0 + t1) / 2.));
+            let mid_margin = settled_courtyard_margin(shapes, exposed, at((t0 + t1) / 2.), work)?;
             worst = worst.min(mid_margin);
             if mid_margin < 0. {
                 if terms.is_none() {
@@ -2851,7 +2899,7 @@ fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: 
             for path in artwork.graphic.paths() {
                 if let [only] = path.as_slice() {
                     work.charge(shapes.iter().map(ClosedRegion::scan_units).sum())?;
-                    let margin = union_courtyard_margin(&shapes, (only.x_nm as f64, only.y_nm as f64));
+                    let margin = settled_courtyard_margin(&shapes, &exposed, (only.x_nm as f64, only.y_nm as f64), work)?;
                     record(FabricationRef::Artwork { index }, margin);
                 }
                 for pair in path.windows(2) {

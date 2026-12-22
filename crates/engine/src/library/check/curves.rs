@@ -167,8 +167,9 @@ impl CircularPath {
         }
     }
 
-    fn union_margin(self, shapes: &[ClosedRegion], cut: CutAngle) -> f64 {
-        shapes.iter().map(|shape| self.shape_margin(shape, cut)).fold(f64::NEG_INFINITY, f64::max)
+    fn union_margin(self, shapes: &[ClosedRegion], exposed: &[ExposedBoundary], cut: CutAngle, work: &mut Budget) -> Result<f64, CheckError> {
+        let margin = shapes.iter().map(|shape| self.shape_margin(shape, cut)).fold(f64::NEG_INFINITY, f64::max);
+        settle_seam_margin(margin, self.at_cut(cut), exposed, work)
     }
 
     fn at(self, angle: f64) -> Pt {
@@ -410,11 +411,15 @@ impl CircularPath {
                     }
                 }
                 ClosedRegion::Polygon(vertices) => {
-                    let mut poly_angles = Vec::new();
+                    // Extrema only: crossings with exposed edges are added below, and a crossing
+                    // with an interior seam does not change whether the path is enclosed.
                     for (a, b) in polygon_edges(vertices) {
-                        self.cuts(LandBoundaryEdge::Line(a, b), &mut poly_angles);
+                        let (p, q) = if a <= b { (a, b) } else { (b, a) };
+                        let normal = (q.1 - p.1).atan2(q.0 - p.0) + FRAC_PI_2;
+                        for angle in [self.direction(a), normal] {
+                            cuts.extend([angle, angle + PI].map(|angle| CutAngle { angle, deg: None }));
+                        }
                     }
-                    cuts.extend(poly_angles.into_iter().map(|angle| CutAngle { angle, deg: None }));
                 }
             }
         }
@@ -446,8 +451,7 @@ impl CircularPath {
         // Only refine spans outside the union: exposed crossings are cuts, so a span whose
         // midpoint lies inside cannot protrude. On each outside span a rectangle's four side
         // margins, a circle's radial margin, and each negative polygon edge distance attain
-        // their minima at endpoints. A cut between inside spans is inside too. Skip it, because
-        // on an interior seam every shape's own margin can round a few ULPs below zero.
+        // their minima at endpoints. A cut between inside spans is inside too, so skip it.
         let mut best = f64::INFINITY;
         let mut spans = Vec::new();
         let mut previous_outside = false;
@@ -456,7 +460,7 @@ impl CircularPath {
             let mut outside = false;
             if let Some(&hi) = cuts.get(i + 1) {
                 let mid = CutAngle { angle: (lo.angle + hi.angle) / 2., deg: None };
-                let mid_margin = self.union_margin(shapes, mid);
+                let mid_margin = self.union_margin(shapes, exposed, mid, work)?;
                 best = best.min(mid_margin);
                 outside = mid_margin < 0.;
                 if outside {
@@ -465,7 +469,7 @@ impl CircularPath {
             }
             // A zero-length path has one cut and no span.
             if previous_outside || outside || cuts.len() == 1 {
-                best = best.min(self.union_margin(shapes, lo));
+                best = best.min(self.union_margin(shapes, exposed, lo, work)?);
             }
             previous_outside = outside;
         }
@@ -473,7 +477,7 @@ impl CircularPath {
             work.charge(units.saturating_mul(8))?;
             let mid = CutAngle { angle: (lo.angle + hi.angle) / 2., deg: None };
             let (a, b, p) = (self.at_cut(lo), self.at_cut(hi), self.at_cut(mid));
-            best = best.min(self.union_margin(shapes, mid));
+            best = best.min(self.union_margin(shapes, exposed, mid, work)?);
             let mut lower = f64::NEG_INFINITY;
             for shape in shapes {
                 let bound = match shape {

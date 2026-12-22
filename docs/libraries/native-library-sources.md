@@ -773,7 +773,8 @@ A negative reported margin indicates a protrusion; a zero margin is allowed
 because the footprint does not specify an IPC-7351 density level. For compound
 outlines the measured margin is an estimate. Silkscreen uses each artwork's
 stroke and fill, and a nominal 0.15 mm stroke where a legacy path or rectangle
-has no authored width. Curved and text strokes use the drawing paths. The
+has no authored width. Circles and arcs are measured without converting them to
+line segments; text strokes use the drawing paths. The
 checker clips mounting copper to the pad's explicit mask opening or applies
 its mask margin (inherited from the footprint unless overridden). Closed or
 omitted openings expose no copper. Board-specific expansions are not used. Pin-1 marks are

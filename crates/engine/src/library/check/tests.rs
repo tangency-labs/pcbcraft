@@ -3936,12 +3936,45 @@ fn multi_shape_seam_and_circular_contact_keep_exact_zero_margin() {
     item.objects.insert(3, polygon_courtyard([a, (5_000_000, -3_000_000), (5_000_000, 3_000_000), b]));
     let fab_circle =
         |x_nm, y_nm, radius_nm| artwork(GraphicPurpose::Fabrication, Geometry::Circle { center: Point { x_nm, y_nm }, radius_nm }, 100_000);
-    item.objects.insert(4, fab_circle(-800_000, -70_000, 540_000));
-    assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+    // Opposite directions along the seam give crossing angles a few ULPs apart, and the last three
+    // circles put the midpoint of such a pair on the seam.
+    for (x_nm, y_nm, radius_nm) in
+        [(-800_000, -70_000, 540_000), (-1_000_000, 750_000, 1_000_000), (-1_000_000, 470_000, 600_000), (-1_000_000, -300_000, 600_000)]
+    {
+        item.objects.insert(4, fab_circle(x_nm, y_nm, radius_nm));
+        assert!(check(&Capture::from_item(&item).unwrap()).is_clean(), "circle ({x_nm}, {y_nm}) radius {radius_nm}");
+    }
     item.objects.insert(4, fab_circle(4_000_001, 0, 1_000_000));
     let report = check(&Capture::from_item(&item).unwrap());
     assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
     assert_eq!(report.findings()[0].measured.value, -1);
+
+    // A circle centered on the seam: the directions to the two seam ends differ by ULPs from
+    // opposite, so their radial cuts also bracket a point on the seam.
+    let (a, b) = ((197_690, -587_203), (-378_977, 895_655));
+    item.objects.insert(2, polygon_courtyard([(-9_000_000, -587_203), a, b, (-9_000_000, 895_655)]));
+    item.objects.insert(3, polygon_courtyard([a, (9_000_000, -587_203), (9_000_000, 895_655), b]));
+    item.objects.insert(4, fab_circle(-167_969, 353_063, 150_858));
+    assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+
+    // The left polygon's edge spans two right polygons, so the shapes interpolate the seam from
+    // different ends. Both a fabrication circle and a circular pad centered on it are clean.
+    let (a, t, b) = ((-150_688, -1_640_679), (-209_848, -1_344_879), (-543_946, 325_611));
+    item.objects.insert(2, polygon_courtyard([(-9_000_000, -1_640_679), a, b, (-9_000_000, 325_611)]));
+    item.objects.insert(3, polygon_courtyard([a, (9_000_000, -1_640_679), (9_000_000, -1_344_879), t]));
+    item.objects.insert(5, polygon_courtyard([t, (9_000_000, -1_344_879), (9_000_000, 325_611), b]));
+    item.objects.insert(4, fab_circle(-472_210, -33_069, 226_681));
+    assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+    let mut seam_pad = land("1", 0, (453_362, 453_362), PadShape::Circle, None);
+    seam_pad.center = Point { x_nm: -472_210, y_nm: -33_069 };
+    let square_pad = item.objects.insert(1, Primitive::Pad { pad: seam_pad }).unwrap();
+    assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+    item.objects.insert(1, square_pad);
+    item.objects.insert(4, fab_circle(8_500_001, -1_000_000, 500_000));
+    let report = check(&Capture::from_item(&item).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -1);
+    item.objects.remove(&5);
 
     // Concentric circular courtyard contact (single and multi-shape with rotated inner rect).
     item.objects.remove(&3);
@@ -4002,6 +4035,26 @@ fn multi_shape_seam_and_circular_contact_keep_exact_zero_margin() {
     let report = check(&Capture::from_item(&silk_item).unwrap());
     assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
     assert_eq!(report.findings()[0].measured.value, -1);
+}
+
+/// Only a rounding-sized margin away from every exposed boundary counts as seam contact.
+#[test]
+fn seam_rounding_never_hides_a_protrusion_at_an_exposed_boundary() {
+    let exposed = [
+        ExposedBoundary::Segment(((0., 0.), (0., 1_000.))),
+        ExposedBoundary::Arc { center: (0., 0.), radius: 500., theta0: 0., theta1: std::f64::consts::FRAC_PI_2 },
+    ];
+    let mut work = Budget::work(MAX_WORK);
+    let mut settle = |margin, point| settle_seam_margin(margin, point, &exposed, &mut work).unwrap();
+    assert_eq!(settle(-5e-7, (-5e-7, 700.)), -5e-7);
+    assert_eq!(settle(-5e-7, (500. + 5e-7, 0.)), -5e-7);
+    assert_eq!(settle(-5e-7, (100., 100.)), 0.);
+    // The hidden remainder of the circle is not an exposed boundary.
+    assert_eq!(settle(-5e-7, (-500., 0.)), 0.);
+    assert_eq!(settle(-1e-3, (100., 100.)), -1e-3);
+    assert_eq!(settle(2., (100., 100.)), 2.);
+    let exhausted = settle_seam_margin(-5e-7, (100., 100.), &exposed, &mut Budget::work(1));
+    assert!(matches!(exhausted, Err(CheckError::TooLarge { .. })));
 }
 
 /// Exact-integer handoffs at non-dyadic segment parameters must converge cleanly instead of
