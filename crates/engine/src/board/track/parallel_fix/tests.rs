@@ -1419,3 +1419,75 @@ fn collinear_chain_budget_one(clearance_nm: i64) {
     assert_eq!(proposal["tracks"].as_array().unwrap().len(), 4);
     assert!(parallel_findings(&s).is_empty());
 }
+
+/// `nets` and `move_net` share one net correspondence. Building it and resolving each target are
+/// separate steps at any budget, so cancellation is honored between them.
+#[test]
+fn net_targets_resolve_one_per_step_and_cancel_after_the_shared_build() {
+    let mut s = forty_mm_at_015();
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+    let (net0, net1) = (net_target(&s, 0), net_target(&s, 1));
+    let tracks: Vec<Uuid> = view(&s).tracks().iter().filter(|track| track.start.y_nm == track.end.y_nm).map(|track| track.id).collect();
+    let target = s.project().unwrap().board_target().unwrap();
+    let prep = s.copper_preparation(target).unwrap();
+    let source = prep.source();
+    let query = Arc::new(ClearanceQuery::for_source(source).unwrap());
+    let uncanceled = AtomicBool::new(false);
+    let planner = |params: Value| Planner::new(source.clone(), query.clone(), Arc::new(params));
+    // Whether the correspondence is built, how many nets are known and whether `move_net` is still waiting.
+    let progress = |planner: &Planner| match &planner.state {
+        PlannerState::ResolveRequest(resolver) => match &resolver.phase {
+            RequestResolvePhase::ResolveNets(targets) => Some((targets.counterparts.is_some(), targets.nets.len(), targets.move_net.is_some())),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let by_nets = json!({"nets": [net0, net1], "move_net": net1});
+    for budget in [1, usize::MAX] {
+        let mut job = planner(by_nets.clone());
+        if budget == 1 {
+            assert!(job.step(budget, &uncanceled).unwrap().is_none());
+            assert_eq!(progress(&job), Some((false, 0, true)));
+        }
+        for expected in [(true, 0, true), (true, 1, true), (true, 2, true)] {
+            assert!(job.step(budget, &uncanceled).unwrap().is_none());
+            assert_eq!(progress(&job), Some(expected), "budget {budget}");
+        }
+        assert!(job.step(budget, &uncanceled).unwrap().is_none());
+        let PlannerState::AnalyzeSourcePair { req, .. } = &job.state else { panic!("expected resolved nets at budget {budget}") };
+        assert_eq!(req.move_side, Some(1));
+    }
+
+    // With `tracks`, only `move_net` still needs the correspondence.
+    let mut job = planner(json!({"tracks": tracks, "move_net": net0}));
+    assert!(job.step(usize::MAX, &uncanceled).unwrap().is_none());
+    assert_eq!(progress(&job), Some((true, 2, true)));
+    assert!(job.step(usize::MAX, &uncanceled).unwrap().is_none());
+    let PlannerState::AnalyzeSourcePair { req, .. } = &job.state else { panic!("expected resolved tracks") };
+    assert!(req.move_side.is_some());
+
+    // Canceling after the build stops before any target is resolved.
+    let mut job = planner(by_nets);
+    for _ in 0..2 {
+        assert!(job.step(1, &uncanceled).unwrap().is_none());
+    }
+    assert_eq!(progress(&job), Some((true, 0, true)));
+    assert!(matches!(job.step(1, &AtomicBool::new(true)), Err(CommandError::Unavailable(ref message)) if message.contains("canceled")));
+    assert_eq!(progress(&job), Some((true, 0, true)));
+}
+
+/// Walking two member sets one pair at a time visits their whole product once, in order.
+#[test]
+fn member_pairs_walk_the_whole_product_in_order() {
+    let walk = |positive: &[usize], negative: &[usize]| {
+        let (positive, negative) = (positive.iter().copied().collect(), negative.iter().copied().collect());
+        std::iter::successors(drc::parallel::next_member_pair(&positive, &negative, None), |&last| {
+            drc::parallel::next_member_pair(&positive, &negative, Some(last))
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(walk(&[1, 4, 9], &[2, 4]), [(1, 2), (1, 4), (4, 2), (4, 4), (9, 2), (9, 4)]);
+    assert!(walk(&[], &[2]).is_empty());
+    assert!(walk(&[1], &[]).is_empty());
+}

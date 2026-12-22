@@ -18,6 +18,7 @@ use crate::{
         footprint_rule_area::Restriction,
         power,
         rules::ParallelLayers,
+        view::NetCounterparts,
     },
     nets::ClassTarget,
 };
@@ -493,9 +494,70 @@ fn build_jog_path(run: &StraightRun, s0: f64, s1: f64, normal: [f64; 2], shift_n
     Some(JogPath { points, roles, at_gap_length_nm })
 }
 
-/// Resumable request resolver charging one unit per track UUID when `tracks` is provided.
+/// Net targets still to be resolved for a request. The whole-project net correspondence is built
+/// once and shared by every target.
+struct NetTargets {
+    counterparts: Option<NetCounterparts>,
+    /// The two `nets` targets, or empty when `tracks` already named the nets.
+    named: IntoIter<ClassTarget>,
+    move_net: Option<ClassTarget>,
+    nets: Vec<usize>,
+    move_side: Option<usize>,
+    explicit_layer: Option<Uuid>,
+    track_layers: BTreeSet<Uuid>,
+    dry_run: bool,
+}
+
+impl NetTargets {
+    /// Build the net correspondence or resolve one target. Each of these is a shared call that may
+    /// read the whole project, so the caller ends its step after every advance.
+    fn advance(&mut self, project: &Project, view: BoardView<'_>) -> Result<(), CommandError> {
+        let Some(counterparts) = &self.counterparts else {
+            self.counterparts = Some(view.net_counterparts());
+            return Ok(());
+        };
+        let resolve = |target: &ClassTarget| -> Result<usize, CommandError> {
+            Ok(power::resolve_net_membership_using(project, target, |index| counterparts.schematic_to_board(index))?.0)
+        };
+        if let Some(target) = self.named.next() {
+            let net = resolve(&target)?;
+            if self.nets.contains(&net) {
+                return Err(CommandError::InvalidParams("`nets` must name two different nets".into()));
+            }
+            self.nets.push(net);
+        } else if let Some(target) = self.move_net.take() {
+            let net = resolve(&target)?;
+            let side = self
+                .nets
+                .iter()
+                .position(|&candidate| candidate == net)
+                .ok_or_else(|| CommandError::InvalidParams("`move_net` must be one of the two nets in the parallel-run violation".into()))?;
+            self.move_side = Some(side);
+        }
+        Ok(())
+    }
+
+    /// The resolved request once no target is left.
+    fn finish(&mut self) -> Option<ResolvedRequest> {
+        if self.named.len() > 0 || self.move_net.is_some() {
+            return None;
+        }
+        let [a, b] = self.nets[..] else { return None };
+        Some(ResolvedRequest {
+            nets: [a, b],
+            explicit_layer: self.explicit_layer,
+            track_layers: std::mem::take(&mut self.track_layers),
+            move_side: self.move_side,
+            dry_run: self.dry_run,
+        })
+    }
+}
+
+/// Resumable request resolver charging one unit per track UUID when `tracks` is provided, and
+/// ending its step after each shared net resolution.
 enum RequestResolvePhase {
     Init,
+    ResolveNets(Box<NetTargets>),
     ScanTracks {
         ids: Vec<Uuid>,
         idx: usize,
@@ -516,32 +578,23 @@ impl RequestResolver {
         Self { phase: RequestResolvePhase::Init }
     }
 
-    fn finish_with_nets(
-        project: &Project,
-        view: BoardView<'_>,
+    fn net_targets(
         params: &Value,
-        nets: [usize; 2],
+        named: Vec<ClassTarget>,
+        nets: Vec<usize>,
         explicit_layer: Option<Uuid>,
         track_layers: BTreeSet<Uuid>,
-    ) -> Result<ResolvedRequest, CommandError> {
-        if let Some(explicit) = explicit_layer
-            && !track_layers.is_empty()
-            && !track_layers.contains(&explicit)
-        {
-            return Err(CommandError::InvalidParams("`layer` does not match the layer of the named tracks".into()));
-        }
-        let move_side = if let Some(value) = params.get("move_net").filter(|value| !value.is_null()) {
-            let net = power::resolve_net_membership(project, view, &ClassTarget::parse(value)?)?.0;
-            let side = nets
-                .iter()
-                .position(|&candidate| candidate == net)
-                .ok_or_else(|| CommandError::InvalidParams("`move_net` must be one of the two nets in the parallel-run violation".into()))?;
-            Some(side)
-        } else {
-            None
-        };
-        let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
-        Ok(ResolvedRequest { nets, explicit_layer, track_layers, move_side, dry_run })
+    ) -> Result<Box<NetTargets>, CommandError> {
+        Ok(Box::new(NetTargets {
+            counterparts: None,
+            named: named.into_iter(),
+            move_net: params.get("move_net").filter(|value| !value.is_null()).map(ClassTarget::parse).transpose()?,
+            nets,
+            move_side: None,
+            explicit_layer,
+            track_layers,
+            dry_run: params.get("dry_run").and_then(Value::as_bool).unwrap_or(true),
+        }))
     }
 
     fn step(
@@ -575,12 +628,10 @@ impl RequestResolver {
                         if raw.len() != 2 {
                             return Err(CommandError::InvalidParams("`nets` must list exactly two scoped net targets".into()));
                         }
-                        let a = power::resolve_net_membership(project, view, &ClassTarget::parse(&raw[0])?)?.0;
-                        let b = power::resolve_net_membership(project, view, &ClassTarget::parse(&raw[1])?)?.0;
-                        if a == b {
-                            return Err(CommandError::InvalidParams("`nets` must name two different nets".into()));
-                        }
-                        return Ok(Some(Self::finish_with_nets(project, view, params, [a, b], explicit_layer, BTreeSet::new())?));
+                        let named = vec![ClassTarget::parse(&raw[0])?, ClassTarget::parse(&raw[1])?];
+                        let targets = Self::net_targets(params, named, Vec::new(), explicit_layer, BTreeSet::new())?;
+                        self.phase = RequestResolvePhase::ResolveNets(targets);
+                        continue;
                     }
                     let ids: Vec<Uuid> = param(params, "tracks")?;
                     if ids.len() < 2 {
@@ -595,6 +646,11 @@ impl RequestResolver {
                         found_nets: Vec::new(),
                         found_layers: BTreeSet::new(),
                     };
+                }
+                RequestResolvePhase::ResolveNets(targets) => {
+                    targets.advance(project, view)?;
+                    *remaining = 0;
+                    return Ok(targets.finish());
                 }
                 RequestResolvePhase::ScanTracks { ids, idx, explicit_layer, unique, seen_nets, found_nets, found_layers } => {
                     let track_base = query.geometry().lands.len();
@@ -643,10 +699,18 @@ impl RequestResolver {
                                 "`tracks` must lie on one copper layer or one pair of neighbouring copper layers".into(),
                             ));
                         }
-                        let nets = [found_nets[0], found_nets[1]];
-                        let explicit = *explicit_layer;
+                        if let Some(explicit) = *explicit_layer
+                            && !found_layers.contains(&explicit)
+                        {
+                            return Err(CommandError::InvalidParams("`layer` does not match the layer of the named tracks".into()));
+                        }
+                        let nets = std::mem::take(found_nets);
                         let layers = std::mem::take(found_layers);
-                        return Ok(Some(Self::finish_with_nets(project, view, params, nets, explicit, layers)?));
+                        let mut targets = Self::net_targets(params, Vec::new(), nets, *explicit_layer, layers)?;
+                        if let Some(resolved) = targets.finish() {
+                            return Ok(Some(resolved));
+                        }
+                        self.phase = RequestResolvePhase::ResolveNets(targets);
                     }
                 }
             }

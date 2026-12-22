@@ -1555,7 +1555,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &["pcb.route_bundle"],
     ),
     (
-        "no parallel-run limit or violating pair in the board fixture; crates/mcp/src/tests.rs checks headless and live parity for dry run, apply and undo",
+        "no parallel-run limit or violating pair in the board fixture; crates/mcp/src/tests.rs checks headless and live parity for dry run and apply, and headless undo",
         &["pcb.propose_parallel_run_fix"],
     ),
     (

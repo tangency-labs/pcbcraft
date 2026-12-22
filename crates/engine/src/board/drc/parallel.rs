@@ -22,7 +22,7 @@ use crate::board::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Range,
+    ops::{Bound, Range},
     vec::IntoIter,
 };
 use uuid::Uuid;
@@ -726,7 +726,26 @@ enum PairMembershipsPhase {
     Terminals { lookup: Box<TerminalLookup>, entries: TerminalEntries },
     ResolveIntent,
     Intent { entries: std::collections::btree_map::IntoIter<Uuid, usize> },
-    Expand { pair_idx: usize, pos_list: Vec<usize>, neg_list: Vec<usize>, pos_idx: usize, neg_idx: usize },
+    /// `last` is the member pair recorded last for the differential pair at `pair_idx`.
+    Expand { pair_idx: usize, last: Option<(usize, usize)> },
+}
+
+/// The member pair after `last` in ascending order, or the first one when `last` is `None`.
+/// Reads the sets in place, so a net with many members costs no copy.
+pub(in crate::board) fn next_member_pair(
+    positive: &BTreeSet<usize>,
+    negative: &BTreeSet<usize>,
+    last: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    let after = |set: &BTreeSet<usize>, member: usize| set.range((Bound::Excluded(member), Bound::Unbounded)).next().copied();
+    let a = match last {
+        None => positive.first().copied()?,
+        Some((a, b)) => match after(negative, b) {
+            Some(b) => return Some((a, b)),
+            None => after(positive, a)?,
+        },
+    };
+    Some((a, negative.first().copied()?))
 }
 
 impl PairMembershipsBuilder {
@@ -782,41 +801,24 @@ impl PairMembershipsBuilder {
                 PairMembershipsPhase::Intent { entries } => {
                     while *remaining > 0 {
                         let Some((net, member)) = entries.next() else {
-                            self.phase =
-                                PairMembershipsPhase::Expand { pair_idx: 0, pos_list: Vec::new(), neg_list: Vec::new(), pos_idx: 0, neg_idx: 0 };
+                            self.phase = PairMembershipsPhase::Expand { pair_idx: 0, last: None };
                             break;
                         };
                         *remaining -= 1;
                         self.members.entry(net).or_default().insert(member);
                     }
                 }
-                PairMembershipsPhase::Expand { pair_idx, pos_list, neg_list, pos_idx, neg_idx } => {
-                    let diff_pairs = project.differential_pairs();
-                    while *remaining > 0 {
-                        if *pos_idx < pos_list.len() && *neg_idx < neg_list.len() {
-                            *remaining -= 1;
-                            let a = pos_list[*pos_idx];
-                            let b = neg_list[*neg_idx];
-                            if a != b {
-                                self.pairs.insert((a, b));
-                                self.pairs.insert((b, a));
-                            }
-                            *neg_idx += 1;
-                            if *neg_idx >= neg_list.len() {
-                                *neg_idx = 0;
-                                *pos_idx += 1;
-                            }
-                        } else if *pair_idx < diff_pairs.len() {
-                            *remaining -= 1;
-                            let pair = &diff_pairs[*pair_idx];
-                            *pair_idx += 1;
-                            *pos_list = self.members.get(&pair.positive).map(|s| s.iter().copied().collect()).unwrap_or_default();
-                            *neg_list = self.members.get(&pair.negative).map(|s| s.iter().copied().collect()).unwrap_or_default();
-                            *pos_idx = 0;
-                            *neg_idx = 0;
-                        } else {
-                            return Some(std::mem::take(&mut self.pairs));
-                        }
+                PairMembershipsPhase::Expand { pair_idx, last } => {
+                    let Some(pair) = project.differential_pairs().get(*pair_idx) else {
+                        return Some(std::mem::take(&mut self.pairs));
+                    };
+                    *remaining -= 1;
+                    let members = self.members.get(&pair.positive).zip(self.members.get(&pair.negative));
+                    *last = members.and_then(|(positive, negative)| next_member_pair(positive, negative, *last));
+                    match *last {
+                        Some((a, b)) if a != b => self.pairs.extend([(a, b), (b, a)]),
+                        Some(_) => {}
+                        None => *pair_idx += 1,
                     }
                 }
             }
