@@ -614,7 +614,10 @@ net with its authored names and terminal count. Applying also returns the new ju
 to the segment when its ends are anchored. It uses the same
 geometry as the canvas preview and commits one undo step. Optional `connect_ends` names
 up to two of that wire’s degree-one junction IDs to join to exact stationary pin or wire contacts;
-ordinary geometry-only commands omit it. These commands are available in
+ordinary geometry-only commands omit it. A leg or corner move (`schematic.move_wire_segment`,
+`schematic.move_wire_corner`) that would heal the wire onto another net's wire is refused with a
+`joins_nets` error listing the nets, and changes nothing; draw a wire between them to connect
+them on purpose. These commands are available in
 headless MCP and through the live desktop connection.
 
 Right-click a junction dot, or a wire leg that ends at a junction where two or more wire
