@@ -368,7 +368,7 @@ fn select<'v>(
         }
     }
     if request.wants("vias") {
-        for via in view.vias() {
+        for via in view.vias().iter().filter(|via| layer.is_none_or(|layer| via.reaches(layer))) {
             let radius = via.diameter_nm as f64 / 2.;
             let at = (via.at.x_nm as f64, via.at.y_nm as f64);
             if rect.distance_to_point(at) <= radius {

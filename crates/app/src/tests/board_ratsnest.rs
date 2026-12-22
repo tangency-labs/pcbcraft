@@ -477,7 +477,7 @@ fn ratsnest_visibility_is_saved_per_view_and_exposed_to_live_control() {
     let visibility = h.get_by_label("Show all").rect();
     let net_names = h.get_by_label("Net names").rect();
     let net_colors = h.get_by_label("Net colors").rect();
-    let right = h.get_by_label("Collapse Layers").rect().right();
+    let right = h.get_by_label("Close Layers").rect().right();
     let dim = h.get_by_label("Dim inactive layers").rect();
     assert!(net_names.top() >= visibility.bottom());
     assert!(dim.top() >= net_names.bottom());
@@ -639,6 +639,7 @@ fn placement_preview_respects_net_name_visibility() {
         components: vec![component],
         candidate: project.clone(),
         handoff: false,
+        origin: Point { x_nm: 0, y_nm: 0 },
         position: Point { x_nm: 0, y_nm: 0 },
         rotation: 0,
     });

@@ -4,6 +4,7 @@
 //! previous frame already previewed. Building the candidate runs the engine's drag validation
 //! and optional healing, so the canvas keeps the last candidate and rebuilds it only when the
 //! gesture's model inputs change. Commit on release still runs the shared command.
+use super::super::landing::Candidate;
 use pcbcraft_engine::{
     Project,
     schematic::Point,
@@ -29,7 +30,7 @@ pub(crate) struct PreviewCache {
     base: Option<Project>,
     revision: u64,
     key: Option<PreviewKey>,
-    preview: Option<Project>,
+    preview: Option<Candidate>,
     #[cfg(test)]
     builds: usize,
     #[cfg(test)]
@@ -50,7 +51,7 @@ impl PreviewCache {
     /// too, so an invalid position is not rebuilt on every repaint. The project name is compared
     /// as well: a completed save may adopt a new name without changing the revision or the
     /// compared collections, and the preview's title block must show it.
-    pub(crate) fn get(&mut self, base: &Project, revision: u64, key: PreviewKey, build: impl FnOnce() -> Option<Project>) -> Option<Project> {
+    pub(crate) fn get(&mut self, base: &Project, revision: u64, key: PreviewKey, build: impl FnOnce() -> Option<Candidate>) -> Option<Candidate> {
         let same_base = self.base.as_ref().is_some_and(|cached| {
             cached.same_document(base)
                 && cached.name == base.name
@@ -87,6 +88,12 @@ impl PreviewCache {
     #[cfg(test)]
     pub(crate) fn hits(&self) -> usize {
         self.hits
+    }
+
+    /// The last candidate, with its marks for landing pins.
+    #[cfg(test)]
+    pub(crate) fn candidate(&self) -> Option<&Candidate> {
+        self.preview.as_ref()
     }
 
     #[cfg(test)]

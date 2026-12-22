@@ -1431,7 +1431,7 @@ fn retention_header_probe_rejects_oversized_declared_length() {
     for declared in [u32::try_from(MAX_HEADER_BYTES + 1).unwrap(), u32::MAX] {
         let mut prefix = MAGIC.to_vec();
         prefix.extend_from_slice(&declared.to_le_bytes());
-        let err = read_recovery_header_from(HeaderOnlyReader { prefix, pos: 0 }).err().expect("oversized header must fail");
+        let err = read_recovery_header_from(HeaderOnlyReader { prefix, pos: 0 }).expect_err("oversized header must fail");
         assert_eq!(err, "record exceeds its size limit");
     }
 

@@ -345,8 +345,43 @@ reports `stale` with the checked revision and violation count. A check for a
 different board or a missing completed check is `not_recorded`. A later edit
 cannot change what was recorded when an earlier run was captured. Diagnostic
 rule overrides are identified separately. This scope does not record ERC,
-accepted findings or release authorization. Publication and its on-disk record
-format are separate work.
+accepted findings or release authorization.
+
+### Publishing a captured run as a folder
+
+On Linux, **Output Setup → Publish as folder…** requires a saved, unmodified recipe.
+For a new or edited recipe, the tooltip says “Save the recipe first.” The app captures
+one run and uses the existing export worker to call `publish_package_folder` in `Create`
+mode at `<chosen folder>/<file stem>` outside the project. If an existing package blocks
+creation, the app shows the error and offers **Replace**. Confirmation retries with the
+same captured run and destination in `Replace` mode. The folder contains the generated
+members and their complete capture record as `manifest.json`, including the
+`selected_outputs: true` marker.
+
+Other native builds, including Windows and macOS, disable the action with this tooltip:
+“Fabrication package folders are unavailable: this platform has no supported permission-safe
+atomic directory publication. Use the fabrication ZIP instead.” The web build omits the
+action. CLI, MCP and ZIP export are unchanged.
+
+Use a trusted parent owned by the caller and not writable by others. A nonblocking
+parent-directory lock coordinates package publishers; the caller must exclude external
+writers. The app writes and syncs the package beside the destination, then verifies the
+record, exact member names, sizes and SHA-256 digests. Create uses exclusive rename.
+Explicit replace uses a single directory exchange and requires an intact package for
+the same project, board and recipe. Symbolic links, extra files and incomplete records are refused.
+
+The published directory is owner-only. On replacement, new files use only the owner
+read/write permissions common to all prior files, including the old manifest. ACLs,
+capabilities and unknown `system.*` or `security.*` attributes refuse publication.
+Staged inodes retain their kernel-assigned SELinux labels and IMA/EVM metadata; the
+publisher does not copy custom labels or signatures from old files. Choose a location
+whose staging policy is appropriate for the destination.
+
+Pre-commit errors leave the prior package in place. A cleanup or directory sync error
+after commit is reported as a warning about a published package. Retrying the same
+destination recovers its marked private staging area, not unrelated slots. Unsupported
+filesystems and non-Linux targets refuse publication rather than performing multiple
+renames. Atomicity applies to the folder name, not a series of reader opens or power loss.
 
 ### Archive projects and export publication
 

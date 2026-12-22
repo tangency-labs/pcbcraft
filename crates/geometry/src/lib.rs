@@ -19,6 +19,10 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// Whether this build includes the solid-body and STEP kernel.
+pub const HAS_STEP_KERNEL: bool = cfg!(any(not(target_arch = "wasm32"), feature = "wasm-kernel"));
+
+pub mod distance;
 mod guard;
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
 mod kernel;
@@ -210,6 +214,8 @@ impl Transform {
 pub struct Body {
     name: String,
     solid: kernel::KernelBody,
+    // Construction provenance, not a bound inferred from a display mesh.
+    block: Option<BoundingBox>,
 }
 
 impl fmt::Debug for Body {
@@ -240,7 +246,7 @@ impl Body {
         point_mm(far)?;
         let size = point_mm(size_nm)?;
         let solid = kernel::cuboid(origin, size)?;
-        Ok(Body { name, solid })
+        Ok(Body { name, solid, block: Some(BoundingBox { min_nm: origin_nm, max_nm: far }) })
     }
 
     /// Planar material in the XY plane extruded straight up from `bottom_nm` to `top_nm`, with
@@ -264,7 +270,7 @@ impl Body {
         let [_, _, bottom] = point_mm([0, 0, bottom_nm])?;
         let [_, _, top] = point_mm([0, 0, top_nm])?;
         let solid = kernel::extrude(regions, bottom, top)?;
-        Ok(Body { name, solid })
+        Ok(Body { name, solid, block: None })
     }
 
     /// The body's name: the STEP solid's own name, else its product's; empty when it has none.
@@ -295,7 +301,8 @@ impl Body {
     pub fn transformed(&self, transform: &Transform) -> Result<Body> {
         let matrix = transform.matrix_mm()?;
         let solid = kernel::transformed(&self.solid, &matrix)?;
-        Ok(Body { name: self.name.clone(), solid })
+        let block = self.block.as_ref().and_then(|b| distance::placed_block(b, transform));
+        Ok(Body { name: self.name.clone(), solid, block })
     }
 }
 
@@ -410,7 +417,7 @@ pub fn read_step_preview(bytes: &[u8]) -> Result<StepRead> {
 fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
     let text = std::str::from_utf8(bytes).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, format!("STEP text is not UTF-8: {e}")))?;
     let read = kernel::read(text, preview)?;
-    let bodies = read.bodies.into_iter().map(|(name, solid)| Body { name, solid }).collect();
+    let bodies = read.bodies.into_iter().map(|(name, solid)| Body { name, solid, block: None }).collect();
     let placements = read
         .placements
         .iter()

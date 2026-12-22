@@ -31,6 +31,11 @@ impl<'a> NewOutput<'a> {
         Ok(Self { path, bound, what })
     }
 
+    /// Report the resolved parent for a bound output, not a possibly retargeted alias.
+    pub fn destination(&self) -> std::path::PathBuf {
+        self.bound.as_ref().map_or_else(|| self.path.to_owned(), ExternalOutput::resolved_path)
+    }
+
     /// Create the file with `bytes`. An existing file is refused and left as it is. See
     /// [`ExternalOutput::write_new`] for the platform concurrency contract on Windows vs Unix.
     pub fn write(self, bytes: &[u8]) -> Result<(), String> {
@@ -46,7 +51,10 @@ impl<'a> NewOutput<'a> {
                     ErrorKind::AlreadyExists => exists(),
                     _ => format!("could not create {}: {error}", path.display()),
                 })?;
-                file.write_all(bytes).map_err(|error| format!("could not write {}: {error}", path.display()))
+                // A replacement may now occupy the name. Do not unlink it on failure.
+                file.write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|error| format!("could not write {}: {error}; a partial file may remain; inspect it before retrying", path.display()))
             }
         }
     }

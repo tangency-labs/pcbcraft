@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::substrate::{BoardMesh, Recess, Region, RoundDrill, SlotDrill};
+use crate::substrate::{BoardMesh, DepthDrill, Recess, Region, RoundDrill, SlotDrill};
 use crate::{ErrorCode, GeometryError, RefusedItem, Result};
 
 /// No body can be made without a kernel.
@@ -30,6 +30,11 @@ pub(crate) fn extrude(_regions: &crate::planar::Regions, _bottom: f64, _top: f64
 }
 
 pub(crate) fn cut_recesses(body: KernelBody, _recesses: &[Recess], _thickness_nm: i64) -> Result<KernelBody> {
+    match body {}
+}
+
+/// Never called, since no [`KernelBody`] exists.
+pub(crate) fn cut_depth_drills(body: KernelBody, _holes: &[DepthDrill], _thickness_nm: i64) -> Result<KernelBody> {
     match body {}
 }
 

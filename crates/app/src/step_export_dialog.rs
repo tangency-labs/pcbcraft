@@ -118,6 +118,20 @@ impl PcbApp {
                     let dnp = controls::checkbox(ui, &mut options.exclude_dnp, "Leave out do-not-populate parts");
                     automation::publish(ui, &dnp, dialog_target!("step_export", "exclude_dnp"));
                 }
+                ui.label("Export origin (mm, +Y up, +Z above board)");
+                ui.horizontal(|ui| {
+                    for (axis, nm) in ["X", "Y", "Z"].into_iter().zip(&mut options.origin_nm) {
+                        let label = ui.label(axis);
+                        let mut mm = *nm as f64 / 1_000_000.;
+                        if ui
+                            .add(egui::DragValue::new(&mut mm).speed(0.01).max_decimals(6).range(-1_000_000.0..=1_000_000.0))
+                            .labelled_by(label.id)
+                            .changed()
+                        {
+                            *nm = (mm * 1_000_000.).round() as i64;
+                        }
+                    }
+                });
             });
         };
         let closing = shell::form_dialog_width(ctx, "step_export", "Export STEP", 400., &mut edit, body, |ui, edit| {
@@ -182,7 +196,8 @@ impl PcbApp {
     /// slot never hides the saved notice. Returns why there is no file.
     fn offer_step(&mut self, ctx: &egui::Context, running: Running, finished: Result<step_export::Export, String>) -> Result<(), String> {
         let export = finished?;
-        let note = unbound_note(&export.unbound);
+        let omissions = export.omissions();
+        let note = (!omissions.is_empty()).then(|| omissions.join(" "));
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::Step, running.name, export.step, running.directory)?;
         self.message = None;
@@ -190,27 +205,14 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Append any pending STEP export detail to the saved notice once saving completes, and
-    /// drop it on cancellation or failure.
+    /// Show the STEP result after project polling, preserving a simultaneous save notice.
     pub(super) fn finish_step_export_notice(&mut self) {
-        if self.fabrication_exports.busy() {
-            return;
-        }
-        let Some(note) = self.step_export_note.take() else { return };
-        let saved = format!("Saved {}", board_outputs::Kind::Step.label());
-        if self.file_notice.as_deref() == Some(saved.as_str()) {
-            self.file_notice = Some(format!("{saved}. {note}"));
-        }
+        let Some(saved) = self.saved_step_notice.take() else { return };
+        self.file_notice = Some(match self.file_notice.take() {
+            Some(project) => format!("{project} · {saved}"),
+            None => saved,
+        });
     }
-}
-
-/// Post-save status-bar detail for placed parts that got no 3D model.
-fn unbound_note(unbound: &[step_export::Part]) -> Option<String> {
-    if unbound.is_empty() {
-        return None;
-    }
-    let parts: Vec<_> = unbound.iter().map(|part| part.reference.as_str()).collect();
-    Some(format!("No 3D model was written for {}.", parts.join(", ")))
 }
 
 /// The worker's result once it has reported; a worker that stopped without reporting is an

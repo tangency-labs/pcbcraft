@@ -18,8 +18,8 @@ use crate::{
     Project,
     board::update::{self, Baseline, Package},
     persistence::{
-        Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format, oldest_written_format,
-        simulation_setup_flagged,
+        COMMENT_FLAG_FORMATS, Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format,
+        oldest_written_format, simulation_setup_flagged,
     },
 };
 use serde_json::{Value, json};
@@ -165,8 +165,9 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     }
     let setup_dropped = drop_exhausted_setup(&mut merged);
     let has_setup = merged.contains_key(SIMULATION_SETUP_PATH);
+    let owns_comments = our_project.owns_comments || their_project.owns_comments;
     if let Some(entry) = merged.get_mut(ENTRY_POINT) {
-        setup_marker(entry, has_setup);
+        project_markers(entry, has_setup, owns_comments);
         class_catalog_format(entry);
     }
     reference_numbers(&mut merged, &our_json);
@@ -179,7 +180,20 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     }
     let accepted = accepted_state(&mut merged, [&base_json, &our_json, &their_json], [&our_project, &their_project])?;
 
-    for (path, document) in &merged {
+    for (path, document) in &mut merged {
+        if path == "board.json" || path.ends_with("/board.json") {
+            // Only newer headers allow the explicit history bit. Carry it outside the trial
+            // documents so a downgrade can open under /60, which records it implicitly.
+            if let Some(fields) = document.as_object_mut() {
+                fields.remove("pad_override_format");
+            }
+            // Disjoint resets can remove the last custom limits even though both inputs used rules/2.
+            if let Some(rules) = document.get_mut("rules")
+                && let Ok(settings) = serde_json::from_value::<crate::board::rules::Settings>(rules.clone())
+            {
+                rules["format"] = json!(settings.values.saved_format());
+            }
+        }
         documents.insert(path.clone(), serde_json::to_vec(document).map_err(|error| format!("{path}: {error}"))?);
     }
     let fits = |error| format!("The merged project does not fit together: {error}");
@@ -188,12 +202,16 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     if setup_dropped && !mixed.iter().any(|path| path == ENTRY_POINT) {
         mixed.push(ENTRY_POINT.to_owned());
     }
-    let mut project = open_merged(&mut documents, &restored, &mixed).map_err(fits)?;
+    let mut project = open_merged(&mut documents, &restored, &mixed, owns_comments).map_err(fits)?;
     // Either copy's claim on the `comments` folder stays, also when no comment is left. A format
     // that was only tried to open the project, such as `/79`, adds no claim of its own.
-    let owns_comments = our_project.owns_comments || their_project.owns_comments;
     if project.owns_comments != owns_comments {
         Arc::make_mut(&mut project).owns_comments = owns_comments;
+    }
+    // Preserve either copy's history, not the incidental choice of a trial board header.
+    let pad_history = our_project.board.pad_override_format || their_project.board.pad_override_format;
+    if project.board.pad_override_format != pad_history {
+        Arc::make_mut(&mut Arc::make_mut(&mut project).board).pad_override_format = pad_history;
     }
     if let Some(packages) = accepted {
         project = accept(project, &packages).map_err(fits)?;
@@ -312,7 +330,7 @@ fn mixed_formats(ours: &Parsed, theirs: &Parsed) -> Vec<String> {
 /// document changes at most once, which bounds the attempts. Encoding afterwards writes the
 /// lowest format that holds the result. Returns the first error when no combination opens; then
 /// every header is as merged.
-fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[String]) -> Result<Arc<Project>, String> {
+fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[String], owns_comments: bool) -> Result<Arc<Project>, String> {
     let first = match decode_pruned(documents, restored) {
         Ok(project) => return Ok(project),
         Err(error) => error,
@@ -329,7 +347,7 @@ fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[
             for format in other_formats(document["format"].as_str().unwrap_or_default()) {
                 document["format"] = json!(format);
                 if path == ENTRY_POINT {
-                    setup_marker(&mut document, documents.contains_key(SIMULATION_SETUP_PATH));
+                    project_markers(&mut document, documents.contains_key(SIMULATION_SETUP_PATH), owns_comments);
                 }
                 documents.insert(path.clone(), serde_json::to_vec(&document).map_err(|failure| format!("{path}: {failure}"))?);
                 match decode_pruned(documents, restored) {
@@ -369,17 +387,20 @@ fn drop_exhausted_setup(merged: &mut Parsed) -> bool {
     exhausted
 }
 
-/// Make the project header's `simulation_setup` field fit its format: true in a format that
-/// claims the setup document through it while the merged project keeps one (`has_setup`), and
-/// absent otherwise, as in `/74`, which claims the document without the field. Copies that save
-/// `/74` with a setup and `/75` without one each omit it, so the merged header can lack it.
-fn setup_marker(entry: &mut Value, has_setup: bool) {
-    let flagged = entry["format"].as_str().is_some_and(simulation_setup_flagged);
+/// Rebuild ownership markers for the candidate format before decoding. Neither copy need
+/// have a marker: /74 claims the setup document implicitly and /79 claims the comments folder
+/// implicitly, even when its last comment has been deleted.
+fn project_markers(entry: &mut Value, has_setup: bool, owns_comments: bool) {
+    let format = entry["format"].as_str().unwrap_or_default();
+    let setup = has_setup && simulation_setup_flagged(format);
+    let comments = owns_comments && COMMENT_FLAG_FORMATS.contains(&format);
     let Some(fields) = entry.as_object_mut() else { return };
-    if flagged && has_setup {
-        fields.insert("simulation_setup".into(), json!(true));
-    } else {
-        fields.remove("simulation_setup");
+    for (key, required) in [("simulation_setup", setup), ("comments", comments)] {
+        if required {
+            fields.insert(key.into(), json!(true));
+        } else {
+            fields.remove(key);
+        }
     }
 }
 

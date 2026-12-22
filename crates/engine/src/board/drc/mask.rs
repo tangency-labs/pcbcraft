@@ -189,12 +189,14 @@ impl SliverCheck {
         let (_, sliver) = self.slivers.pop_first()?;
         let side = if self.face == 0 { "Front" } else { "Back" };
         Some(Violation {
+            origin: super::Origin::Standard,
             kind: Kind::MaskSliver,
             message: format!("{side} solder mask sliver {} is below the {} rule", mm(sliver.gap), mm(limit)),
             at: sliver.at,
             items: names(sliver.openings),
             clearance: None,
             nets: Vec::new(),
+            measure: Some(super::Measure::new(sliver.gap, limit.round() as i64)),
         })
     }
 }
@@ -202,11 +204,13 @@ impl SliverCheck {
 /// A finding that the sliver rule could not check part of the mask, with the reason.
 fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
     Violation {
+        origin: super::Origin::Standard,
         kind: Kind::MaskSliverUnavailable,
         message: format!("Solder mask sliver could not be checked: {reason}"),
         at,
         items,
         clearance: None,
         nets: Vec::new(),
+        measure: None,
     }
 }

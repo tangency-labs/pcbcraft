@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::inspection::Tag;
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
@@ -22,6 +23,7 @@ use solidcore_record::Vec3;
 pub(super) const MM_PER_NM: f64 = 1e-6;
 /// Preserve depth separation in the raster pass. Ray tracing can keep copper closer to the laminate.
 pub(super) const RASTER_OFFSET_MM: f64 = 0.035;
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const RAYTRACE_OFFSET_MM: f64 = 0.001;
 /// Maximum chord error for round details in both the laminate and copper.
 pub(super) const CHORD_NM: i64 = 500;
@@ -47,8 +49,16 @@ pub(super) struct Face {
     layer: Option<uuid::Uuid>,
 }
 
-/// Resolve selected copper faces through the same physical order for every copper primitive.
-pub(super) fn visible_faces(stack: &[&Layer], thickness_nm: i64, offset_mm: f64, visible_layers: u128) -> BTreeMap<uuid::Uuid, Face> {
+/// Resolve selected copper faces through the same physical order for every copper primitive. Inner
+/// layers lie at the depths that via holes and the exported board use.
+pub(super) fn visible_faces(
+    board: BoardView<'_>,
+    stack: &[&Layer],
+    thickness_nm: i64,
+    offset_mm: f64,
+    visible_layers: u128,
+) -> BTreeMap<uuid::Uuid, Face> {
+    let depths = pcbcraft_board_solid::copper_depths_nm(board, thickness_nm);
     let front = Face { side: Side::Front, z: offset_mm, layer: None };
     let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm, layer: None };
     stack
@@ -62,8 +72,8 @@ pub(super) fn visible_faces(stack: &[&Layer], thickness_nm: i64, offset_mm: f64,
                 Some(Side::Front) => front,
                 Some(Side::Back) => back,
                 None => {
-                    let fraction = index as f64 / (stack.len() - 1) as f64;
-                    Face { side: Side::Front, z: -thickness_nm as f64 * MM_PER_NM * fraction, layer: None }
+                    let depth = depths.iter().find(|(id, _)| *id == layer.id).map_or(0, |(_, nm)| *nm);
+                    Face { side: Side::Front, z: -depth as f64 * MM_PER_NM, layer: None }
                 }
             };
             Some((layer.id, Face { layer: Some(layer.id), ..face }))
@@ -79,12 +89,12 @@ pub(super) fn visit(
     chord_nm: i64,
     visible_layers: u128,
     visibility: Visibility,
-    mut emit: impl FnMut(Option<uuid::Uuid>, [Vec3; 3]),
+    mut emit: impl FnMut(Option<uuid::Uuid>, [Vec3; 3], Tag),
 ) -> Result<()> {
     let front = Face { side: Side::Front, z: offset_mm, layer: None };
     let back = Face { side: Side::Back, z: -thickness_nm as f64 * MM_PER_NM - offset_mm, layer: None };
     let stack = layers(board);
-    let faces = visible_faces(&stack, thickness_nm, offset_mm, visible_layers);
+    let faces = visible_faces(board, &stack, thickness_nm, offset_mm, visible_layers);
     if !stack.is_empty() && faces.is_empty() {
         return Ok(());
     }
@@ -114,6 +124,7 @@ pub(super) fn visit(
     };
 
     for track in board.tracks().iter().filter(|_| visibility.tracks) {
+        let mut emit = |layer, points| emit(layer, points, Tag::Track(track.id));
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = Regions::rounded_core(&[board1_xy(track.start), board1_xy(track.end)], track.width_nm as f64 * 0.5)?;
         subtract_face_openings(&mut copper, face)?;
@@ -121,6 +132,7 @@ pub(super) fn visit(
     }
 
     for track in board.arc_tracks().iter().filter(|_| visibility.tracks) {
+        let mut emit = |layer, points| emit(layer, points, Tag::Track(track.id));
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = arc_region(track)?;
         subtract_face_openings(&mut copper, face)?;
@@ -136,6 +148,11 @@ pub(super) fn visit(
                 CopperOwner::NetTie { .. } => true,
             };
             for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.copper_owner.as_ref().is_some_and(shows_artwork)) {
+                let tag = match &graphic.copper_owner {
+                    Some(CopperOwner::Pad { number }) => footprint.pads.iter().find(|p| p.number == *number).map_or(Tag::Art, Tag::pad),
+                    _ => Tag::Art,
+                };
+                let mut emit = |layer, points| emit(layer, points, tag);
                 let Some(face) = faces.get(&graphic.layer).copied() else { continue };
                 let mut copper = Regions::polygon(&graphic.points.iter().copied().map(board1_xy).collect::<Vec<_>>())?;
                 subtract_face_openings(&mut copper, face)?;
@@ -143,6 +160,8 @@ pub(super) fn visit(
             }
         }
         for pad in footprint.pads.into_iter().filter(shows_pad) {
+            let tag = Tag::pad(&pad);
+            let mut emit = |layer, points| emit(layer, points, tag);
             let Some(base) = pad.default_copper_land() else { continue };
             let overrides = pad.copper_overrides();
             let sides: Vec<_> = match &pad.copper_layers {
@@ -189,15 +208,19 @@ pub(super) fn visit(
     if !visibility.vias {
         return Ok(());
     }
-    let via_faces: Vec<_> = if stack.is_empty() { vec![front, back] } else { faces.into_values().collect() };
+    // Without a board setup every via goes through, and no layer tells its faces apart.
+    let via_faces: Vec<_> =
+        if stack.is_empty() { vec![(None, front), (None, back)] } else { faces.into_iter().map(|(layer, face)| (Some(layer), face)).collect() };
 
     // Reuse the display contour of each via size. Translate every instance before clipping,
     // since overlapping or coincident drills can remove material from a neighboring land.
     let mut meshes = BTreeMap::new();
     for via in board.vias() {
         let at = board1_xy(via.at);
+        let mut emit = |layer, points| emit(layer, points, Tag::Via(via.id));
+        let via_faces = || via_faces.iter().filter(|(layer, _)| layer.is_none_or(|layer| via.reaches(layer))).map(|(_, face)| *face);
         if !recesses.is_empty() {
-            for &face in &via_faces {
+            for face in via_faces() {
                 let mut copper = Regions::circle(at, via.diameter_nm)?;
                 subtract_face_openings(&mut copper, face)?;
                 visit_face(&copper.display_mesh(chord_nm)?, face, &mut emit);
@@ -227,7 +250,7 @@ pub(super) fn visit(
             }
             mesh
         };
-        for &face in &via_faces {
+        for face in via_faces() {
             visit_face(&mesh, face, &mut emit);
         }
     }
@@ -258,9 +281,10 @@ pub(super) fn drawing_arc_region(center: Point, start: Point, end: Point, direct
     arc_geometry_region(center, arc)
 }
 
-/// Collect the same supported round openings as the board substrate, suppressing duplicates.
+/// Collect the same supported round openings as the board substrate, suppressing duplicates. The hole
+/// of a blind or buried via is left out, as it doesn't go through the board.
 pub(super) fn round_drills(board: BoardView<'_>, footprints: &[FootprintView<'_>]) -> BTreeSet<([i64; 2], i64)> {
-    let vias = board.vias().iter().map(|via| (board1_xy(via.at), via.drill_nm));
+    let vias = board.vias().iter().filter(|via| via.span.is_none()).map(|via| (board1_xy(via.at), via.drill_nm));
     let footprint_drills = footprints.iter().flat_map(|footprint| {
         let pads = footprint.pads.iter().filter_map(|pad| Some((board1_xy(pad.center), pad.drill_nm?)));
         let holes = footprint.non_plated_holes.iter().map(|hole| (board1_xy(hole.center), hole.diameter_nm));
@@ -302,7 +326,7 @@ fn overlaps_circle(bounds: [f64; 4], point: [i64; 2], diameter: i64) -> bool {
 }
 
 /// Limit drill candidates by their sorted center X, expanded by the largest drill radius.
-fn nearby_drills(drills: &BTreeSet<([i64; 2], i64)>, bounds: [f64; 4], max_diameter: i64) -> impl Iterator<Item = &([i64; 2], i64)> {
+pub(super) fn nearby_drills(drills: &BTreeSet<([i64; 2], i64)>, bounds: [f64; 4], max_diameter: i64) -> impl Iterator<Item = &([i64; 2], i64)> {
     let radius = max_diameter as f64 * 0.5;
     let left = (bounds[0] - radius).floor() as i64;
     let right = (bounds[2] + radius).ceil() as i64;
@@ -377,7 +401,9 @@ mod tests {
     /// Every copper category leaves a slot owned by a different footprint open.
     #[test]
     fn mechanical_slots_clip_intersecting_copper_across_the_board() {
+        use crate::render_workspace::pick;
         use pcbcraft_engine::kicad_import;
+        use solidcraft_viewport::vec::Bounds;
         let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
         let source = r#"(kicad_pcb (version 20260206)
             (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
@@ -390,12 +416,14 @@ mod tests {
               (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu")))
             (segment (start 3 10) (end 7 10) (width 0.2) (layer "F.Cu") (net 0))
             (arc (start 9 10) (mid 10 9) (end 11 10) (width 0.2) (layer "F.Cu") (net 0))
+            (via (at 15.5 10.65) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0))
             (via (at 20 10) (size 0.9) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0))
             (via (at 24 10) (size 0.9) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0)))"#;
         let project = kicad_import::board::import(kicad_import::import(schematic, "Slot render").unwrap(), source).unwrap().project;
         let board = project.boards().next().unwrap();
         let mut triangles = Vec::new();
-        visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, triangle| triangles.push((layer, triangle))).unwrap();
+        visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, triangle, _| triangles.push((layer, triangle)))
+            .unwrap();
         let stack = layers(board);
         let front = stack.iter().find(|layer| layer.side == Some(Side::Front)).unwrap().id;
         let back = stack.iter().find(|layer| layer.side == Some(Side::Back)).unwrap().id;
@@ -413,6 +441,19 @@ mod tests {
         assert!(!covers(back, 20., 10.21));
         assert!(covers(back, 20., 10.38));
         assert!(covers(front, 24., 10.21), "disjoint same-size via still uses its full land");
+
+        let stock = Bounds { min: Vec3::new(0., -20., -1.6), max: Vec3::new(30., 0., 0.) };
+        let ids = board.footprint_ids().collect();
+        let openings = pick::Openings::new(board);
+        let pads = pick::pad_faces(board, &stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &Default::default(), &ids);
+        let tp = pick::footprint_number(&board.footprints().find(|fp| fp.reference == "TP1").unwrap().id).unwrap();
+        let hit = |x: f64, y: f64| pick::pick(Vec3::new(x - 15., 10. - y, 100.), Vec3::new(0., 0., -1.), None, &pads, None, &openings);
+        assert_eq!(hit(15., 10.), None, "H1 cuts through TP1");
+        assert_eq!(hit(15., 10.65), Some(tp));
+        assert!(!covers(front, 15.5, 10.65));
+        assert_eq!(hit(15.5, 10.65), None, "via drill in TP1");
+        assert!(covers(front, 15.7, 10.65));
+        assert_eq!(hit(15.7, 10.65), Some(tp), "copper beside the via drill");
     }
 
     #[test]
@@ -431,7 +472,7 @@ mod tests {
         let stack = layers(board);
         let back = stack.iter().find(|layer| layer.side == Some(Side::Back)).unwrap().id;
         let mut found = false;
-        visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, points| {
+        visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility::ALL, |layer, points, _| {
             if points.iter().any(|p| p.x < 9.3) && points.iter().any(|p| p.x > 10.7) {
                 assert_eq!(layer, Some(back));
                 assert!(points.iter().all(|p| (p.z + 1.6 + RASTER_OFFSET_MM).abs() < 1e-9));

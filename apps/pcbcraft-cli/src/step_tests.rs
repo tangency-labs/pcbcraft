@@ -65,9 +65,17 @@ fn export_step_writes_the_assembly_through_mcp() {
     reply(&export(&mut cli, json!({"path": second})));
     assert_eq!(std::fs::read(&second).unwrap(), bytes, "the same project gives the same bytes");
 
+    assert_eq!(written["origin_nm"], json!([0, 0, 0]));
+    let shifted = root.join("shifted.step");
+    let origin = [10_000_000, -6_000_000, 1_000_000];
+    let report = reply(&export(&mut cli, json!({"path": shifted, "origin_nm": origin})));
+    assert_eq!(report["origin_nm"], json!(origin));
+    assert_ne!(std::fs::read(shifted).unwrap(), bytes);
     let board = root.join("board-only.step");
     let written = reply(&export(&mut cli, json!({"path": board, "include_components": false, "include_copper": true})));
     assert_eq!(written["components"], json!([]));
+    assert_eq!(written["excluded"].as_array().unwrap().len(), 14);
+    assert_eq!(written["excluded"][0]["reason"], "components_disabled");
     assert_eq!(written["copper_layers"].as_array().unwrap().len(), 2, "{written}");
     assert_eq!(occurrences(&std::fs::read(&board).unwrap()), 3);
 }
@@ -130,22 +138,89 @@ fn export_step_refusals_are_coded() {
     std::fs::create_dir(&source).unwrap();
 
     assert_eq!(code(&export(&mut cli(SessionScope::ReadOnly), json!({"path": root.join("a.step")}))), "out_of_scope");
-    let mut edit = cli(SessionScope::Edit).with_protected_folder(Some(source.clone()));
+    let mut edit = cli(SessionScope::Edit)
+        .with_protected_folder(Ok(Some(pcbcraft_storage::PreviewFolder::for_project(&source).unwrap().into_session().unwrap())));
     assert_eq!(code(&export(&mut edit, json!({"path": "relative.step"}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": root.join("b.step"), "include_copper": "yes"}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": root.join("c.step"), "colour": true}))), "invalid_params");
+    for origin in [json!([1, 2]), json!([1, 2, 3, 4]), json!([1, 2, 0.5])] {
+        assert_eq!(code(&export(&mut edit, json!({"path":root.join("bad.step"),"origin_nm":origin}))), "invalid_params");
+    }
     assert_eq!(code(&export(&mut edit, json!({"path": taken}))), "invalid_params");
     assert_eq!(code(&export(&mut edit, json!({"path": root.join("bad.step"), "variant": false}))), "invalid_params");
     let unknown = export(&mut edit, json!({"path": root.join("missing.step"), "variant": "Winter", "include_components": false}));
     assert_eq!(code(&unknown), "unavailable");
     assert!(unknown.to_string().contains("Winter"));
-    assert_eq!(code(&export(&mut edit, json!({"path": source.join("nested").join("d.step")}))), "invalid_params");
+    assert_eq!(code(&export(&mut edit, json!({"path": source.join("d.step")}))), "invalid_params");
     assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
     let mut left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     left.sort();
     assert_eq!(left, ["source", "taken.step"]);
     assert_eq!(std::fs::read_dir(&source).unwrap().count(), 0);
+}
+
+/// Simulate an unsupported directory identity without requiring a particular Windows filesystem.
+#[test]
+fn split_edit_without_export_binding_can_save_but_not_export_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let source = root.join("source");
+    pcbcraft_storage::conversion::create(example(), &source, Encoding::Json).unwrap();
+    let entry = source.join(ENTRY_POINT);
+    let opened = finish_edit_open(&entry, Err("Unsupported file index".to_owned())).unwrap();
+    let mut edit = CliHeadless::from_opened(SessionScope::Edit, Some(&entry), Some(opened));
+    let rename = json!({"command": "project.rename", "params": {"name": "Still editable"}, "inspect": false});
+    let renamed = pcbcraft_mcp::call_tool(&mut edit, "execute", &rename, None);
+    assert_ne!(renamed["isError"], true, "{renamed}");
+    let save = json!({"command": "file.save", "params": {}});
+    reply(&pcbcraft_mcp::call_tool(&mut edit, "execute", &save, None));
+    assert_eq!(pcbcraft_storage::open(&source).unwrap().name, "Still editable");
+
+    let described = pcbcraft_mcp::call_tool(&mut edit, "describe_command", &json!({"command": EXPORT_STEP_COMMAND}), None);
+    assert_eq!(described["structuredContent"]["command"]["allowed"], false);
+    let path = root.join("outside.step");
+    let result = export(&mut edit, json!({"path": path}));
+    assert_eq!(code(&result), "unavailable");
+    assert!(result.to_string().contains("Unsupported file index"));
+    assert!(!path.exists());
+}
+
+/// A replacement between the reader and backend startup must not inherit the original's protection.
+#[cfg(any(unix, windows))]
+#[test]
+fn split_export_protects_the_directory_read_by_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let source = root.join("source");
+    pcbcraft_storage::conversion::create(example(), &source, Encoding::Json).unwrap();
+    let entry = source.join(ENTRY_POINT);
+    let opened = load_project(&entry, SessionScope::Edit).unwrap();
+    let moved = root.join("moved");
+    std::fs::rename(&source, &moved).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    let mut edit = CliHeadless::from_opened(SessionScope::Edit, Some(&entry), Some(opened));
+    let path = moved.join("inside.step");
+    assert_eq!(code(&export(&mut edit, json!({"path": path}))), "invalid_params");
+    assert!(!path.exists());
+}
+
+/// A split export reports where the bytes went, even if the client supplied a directory alias.
+#[cfg(unix)]
+#[test]
+fn split_export_reports_the_resolved_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let source = root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    let folder = pcbcraft_storage::PreviewFolder::for_project(&source).unwrap().into_session().unwrap();
+    let mut edit = cli(SessionScope::Edit).with_protected_folder(Ok(Some(folder)));
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let result = reply(&export(&mut edit, json!({"path": alias.join("board.step")})));
+    std::fs::remove_file(&alias).unwrap();
+    assert_eq!(result["path"], json!(root.join("board.step")));
+    assert_eq!(occurrences(&std::fs::read(result["path"].as_str().unwrap()).unwrap()), 15);
 }
 
 /// A board without an outline is refused with the reason, and no file is created.
@@ -163,16 +238,25 @@ fn export_step_refuses_a_board_without_an_outline() {
     assert!(!path.exists());
 }
 
+/// Accept each export option once and reject repeated flags.
 #[test]
 fn export_step_flags_parse_once_each() {
     let options = |flags: &[&str]| step_options(&flags.iter().map(OsString::from).collect::<Vec<_>>());
     assert_eq!(options(&[]), Some(StepOptions::default()));
     assert_eq!(
-        options(&["--copper", "--no-components", "--exclude-dnp"]),
-        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true, variant: None })
+        options(&["--copper", "--origin-nm", "10", "-6", "1", "--no-components", "--exclude-dnp"]),
+        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true, variant: None, origin_nm: [10, -6, 1] })
     );
     assert_eq!(options(&["--variant", "Lite build", "--copper"]).unwrap().variant.as_deref(), Some("Lite build"));
-    for bad in [&["--copper", "--copper"][..], &["--dnp"], &["--size", "2x2"], &["--variant"], &["--variant", "A", "--variant", "B"]] {
+    for bad in [
+        &["--copper", "--copper"][..],
+        &["--dnp"],
+        &["--size", "2x2"],
+        &["--variant"],
+        &["--variant", "A", "--variant", "B"],
+        &["--origin-nm", "0", "1"],
+        &["--origin-nm", "1", "2", "3", "--origin-nm", "1", "2", "3"],
+    ] {
         assert_eq!(options(bad), None, "{bad:?}");
     }
 }

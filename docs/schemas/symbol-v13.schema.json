@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:symbol:13",
+  "title": "PCBcraft pinned Project-only symbol definition, format 13",
+  "description": "A saved Project-only symbol variant with an immutable origin address; not a standalone published library record. It carries every format 11 property and optional format 12 swap groups.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "library",
+    "format",
+    "id",
+    "revision",
+    "name",
+    "reference_prefix",
+    "default_value",
+    "terminals",
+    "units",
+    "provenance"
+  ],
+  "properties": {
+    "library": {
+      "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/id"
+    },
+    "format": {
+      "const": "pcbcraft-symbol/13"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/name"
+    },
+    "reference_prefix": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/reference_prefix"
+    },
+    "default_value": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/default_value"
+    },
+    "terminals": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/terminals"
+    },
+    "units": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/units"
+    },
+    "behavior": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/behavior"
+    },
+    "defaults": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/defaults"
+    },
+    "category": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/category"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/source"
+    },
+    "simulation": {
+      "$ref": "urn:pcbcraft:schema:symbol:11#/properties/simulation"
+    },
+    "swap_groups": {
+      "$ref": "urn:pcbcraft:schema:symbol:12#/properties/swap_groups"
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "library_name",
+        "license",
+        "origin"
+      ],
+      "properties": {
+        "library_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])"
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])"
+        },
+        "origin": {
+          "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/reference"
+        }
+      }
+    }
+  }
+}

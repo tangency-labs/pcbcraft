@@ -25,7 +25,7 @@ pub(super) fn intersects(island: &Regions, arc: &ArcGeometry, margin: i64) -> Re
 }
 
 /// Reserve enough clearance around a slightly off-circle endpoint during fill.
-pub(super) fn exclusion(arc: &ArcGeometry, margin: i64) -> Result<Regions, String> {
+pub(in crate::board) fn exclusion(arc: &ArcGeometry, margin: i64) -> Result<Regions, String> {
     let error = end_error_nm(arc);
     let extension = if error > CONTACT_TOLERANCE_NM { error.ceil() } else { 0.0 };
     stroke(arc, margin as f64 + extension)

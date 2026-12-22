@@ -16,8 +16,10 @@ the closed contours on the selected outline layers. Omitted open paths and unsel
 layers do not shift the output. If no outline layer is selected, the corner follows
 the board-wide profile. A configured `origin` always takes precedence for that run.
 Pass the same `configuration` to [`pcb.export_assembly`](bom-and-placement.md)
-to measure `Placement.csv` from the same corner or configured origin. Without it,
-assembly uses the board-wide placement origin.
+to measure `Placement.csv` from the same corner or configured origin, or pass a
+saved recipe's UUID as `recipe` to use that recipe's origin and selected profile
+layers; passing both is refused as `invalid_params`. With neither, assembly uses
+the board-wide placement origin.
 
 **Upgrading an existing output set:** Regenerate fabrication files and
 `Placement.csv` together. Earlier versions counted open Board Outline paths
@@ -64,21 +66,31 @@ validates board and file generation, not ZIP construction; `execute` also return
 `fabrication.manifest` for the same captured files and `fabrication.drill_chart`.
 Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
-`diameter_nm` and `size_mm`, the tool's diameter as the declaration writes it (holes that round
-to the same 0.001 mm size share one tool) and the hole `count`.
+`diameter_nm` and `size_mm`, the tool's diameter as the declaration writes it
+(to 0.001 mm), and the hole `count`.
 A tool for holes with a tolerance or press-fit also has
 [`finished_hole`](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 The rows are built from the same holes as the drill files, so their counts always
-match the files' hits. `fabrication.outline` describes the board edge the outline
-file draws, in the same output frame: `contours` lists the vertices of each
-closed loop in the resolved Board Outline, including cut-outs. When a contour
-has curved edges, `arcs` maps its zero-based contour
-index to those edges, each with an `edge` index, output-frame `center` and winding
-`direction`. The `min` and `max` corners include the extrema of those curves;
-`width_nm` and `height_nm` are the overall dimensions,
-and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
-Neither operation writes files
-or changes the project or revision; `execute` does not build or return a ZIP.
+match the hits the writer is given. `fabrication.drill_census` independently
+reads back the written drill files and compares counts by plating, tool number
+and finished diameter. `matched` is false for a read error or a count difference.
+Alongside totals and ordered `entries`, `mismatches` lists the affected tools:
+`file_count` below `board_count` means missing holes; above it means extra holes.
+This checks counts, not positions. `parse_errors` describes unreadable files.
+A file that cannot be read has no count: its `file_plated_total` or
+`file_non_plated_total` and the `file_count` of its tools are null, and its
+tools are not listed in `mismatches`, while the other file is still compared.
+An absent `-NPTH.drl` counts as zero non-plated holes.
+Saved recipes also include the check in `fabrication.run.drill_census`.
+`fabrication.outline` describes the board edge the outline file draws, in the
+same output frame: `contours` lists the vertices of each closed loop in the
+resolved Board Outline, including cut-outs. When a contour has curved edges,
+`arcs` maps its zero-based contour index to those edges, each with an `edge`
+index, output-frame `center` and winding `direction`. The `min` and `max`
+corners include the extrema of those curves; `width_nm` and `height_nm` are the
+overall dimensions, and `width_mm` and `height_mm` give them in millimeters
+rounded to 0.01 mm. Neither operation writes files or changes the project or
+revision; `execute` does not build or return a ZIP.
 
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
@@ -91,7 +103,7 @@ fabrication. An optional `origin` overrides the board's placement origin for
 this run. The command refuses unknown or unsupported layer IDs. Selecting
 Board Outline requires a closed loop, and selecting copper uses the board's
 current zone fill. Only requested files are returned, with an empty drill chart
-or a null outline when those outputs were left out.
+and null drill census or a null outline when those outputs were left out.
 
 Pass optional `variant` (an [assembly variant](bom-and-placement.md#assembly-variants)
 UUID from `project.inspect_variants`) to export fabrication outputs for that build.
@@ -235,9 +247,9 @@ nothing and runs in `--read-only` sessions and the live editor.
 
 Pass the package as `package`, the ZIP as base64 (at most 8 MiB decoded), or as
 `files`, the `{name, contents}` list `pcb.export_fabrication` returns, which the
-command packs with a fresh manifest. `files` holds at most 79 members, leaving
-room in the reader's 80-entry limit for the manifest, with names of at most
-1024 bytes. Give exactly one. `board` addresses the
+command packs with a fresh manifest. `files` holds at most 2096 members, leaving
+room in the reader's limit for the manifest: 82 entries, plus one for each pair of
+copper layers a blind or buried via file can join. Names are at most 1024 bytes. Give exactly one. `board` addresses the
 board, as for export. The ZIP must be one the Manufacturing reader opens: its
 manifest must match every member, so a file changed after export needs a new
 manifest (passing `files` provides one).
@@ -259,7 +271,8 @@ The found connections come from the package alone:
   Loops that cross or touch each other, and a loop that encloses no area, are
   unsupported.
 - A plated hole or slot joins every piece of copper its barrel shares area with,
-  on every layer. A barrel that only touches a piece at its edge, within 1 nm,
+  on every layer it is drilled through: every layer for a through file, and from the
+  first to the last layer its header names for a blind or buried via file. A barrel that only touches a piece at its edge, within 1 nm,
   does not join it.
 - A Gerber X2 `.P` attribute on copper says which marks are which pad; `.P`
   attributes on other plots, such as assembly drawings, are not used. It
@@ -317,8 +330,11 @@ The check covers the file set PCBcraft writes. It does not verify the board mode
 ([#937](https://github.com/tangency-labs/pcbcraft/issues/937) tracks profile-clipped
 pad-to-via connectivity there), package provenance or check freshness
 ([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
-inner layers carry no `.P` attribute and are reported as missing. Blind and buried
-vias and back-drilling are not modelled: every plated hole is a through hole.
+inner layers carry no `.P` attribute and are reported as missing. A blind or buried via's
+drill joins only the copper layers its [drill file](drill-files.md#blind-and-buried-vias)
+names. The check is `incomplete` when a drill file the board needs is missing, through or
+for a pair of layers, and `out_of_sync` when a drill file spans layers the board does not
+have. Back-drilling is not modelled. IPC-2581 export still refuses blind and buried vias.
 
 In the Manufacturing workspace, **Review → Package → Check connectivity**
 (`toolbar:Package:Check connectivity`) runs the same checker on the package open in
@@ -337,3 +353,48 @@ another package opens; a check still running when another package opens is disca
 rows, in report order. `views[].manufacturing.connectivity` in `inspect_editor`
 holds the report and the session `revision` it checked, and `views[].manufacturing.checking`
 is true while that pane's check runs.
+
+## Check output origins
+
+Fabrication, assembly and saved-recipe ZIPs carry a shared `origin_record` in
+`manifest.json` (also in the `manifest` returned by `pcb.export_fabrication` and
+`pcb.export_assembly`). The optional `-Netlist.d356` member has its own
+`test_netlist_origin` instead: same datum, but `ten_thousandth_inch` units
+(IPC-D-356A CUST 0, 2,540 nm per count). Without this record the netlist is
+unverified, not assumed metric. The two BOM tables have no coordinates. The placement CSV
+uses the assembly record. `pcb.export_assembly_drawing` returns `origin` and prints
+the datum on the PDF; `pcb.export_ipc2581` returns `ipc2581.origin` alongside the XML.
+
+Pass these records to `pcb.check_output_origins` on the open project. For example:
+
+```json
+{"outputs":[
+  {"name":"top.gbr","origin":{"kind":"board_origin","at":{"x_nm":0,"y_nm":0},"units":"mm","axes":"x_right_y_up","bottom_side":"viewed_from_top"}},
+  {"name":"pick.csv","origin":{"kind":"placement_origin","at":{"x_nm":1000000,"y_nm":0},"units":"in","axes":"x_right_y_up","bottom_side":"viewed_from_bottom"}}
+]}
+```
+
+Supply 1–64 independent `outputs`, a base64 manufacturing ZIP `package` (optional
+`package_name`, 8 MiB decoded, up to 80 coordinate members), a saved `recipe` UUID
+resolved on the addressed board, or a combination. For a historical run use the ZIP,
+not a recipe that may since have changed. The command reads metadata, not geometry
+or source identity. It does not edit the project or generate new files.
+
+`kind` is `board_origin`, `placement_origin`, `drill_origin` or `absolute`. As for
+`.SameCoordinates`, the resolved point matters, not the selection name. `at` is
+**always** in integer board nanometres, X right, Y down. No rounding or rescaling
+of that point is necessary: `units` (`mm`, `in` or `ten_thousandth_inch`) describes file distances, not
+`at`. Normalize distances to nm (1 mm = 1,000,000 nm; 1 in = 25,400,000 nm).
+`x_right_y_up` is the top view; `x_right_y_down` reverses local Y. `viewed_from_top`
+leaves bottom positions unchanged; `viewed_from_bottom` reverses local X and
+rotation about the printed datum. On a PDF this is relative to the datum point
+(cross or off-page direction marker), not the paper edge. These changes of basis leave the physical datum fixed.
+
+`origin_check.outputs` lists the inputs. `status` is `aligned`, `warning`, or
+`unverified` (missing record, point, kind, units, axes or bottom convention; see
+`unverified` for the names). Known differences still appear in `findings`.
+One `mixed_origins` warning per displaced group names the reference files first
+(`reference_count`), then the displaced files, with parallel `origins`. The largest
+aligned group is the reference, ties broken by increasing board X then Y. `offset`
+is the signed displacement of the same feature in the second group after normalization
+(X right, Y up, `units: "nm"`): X −1,000,000 nm and Y 0 in this example.

@@ -137,6 +137,40 @@ fn output_that_cannot_be_written_fails_the_run() {
     }
 }
 
+/// Verify `pcbcraft-cli check` exits 3 on a reversed polarized capacitor, prints both nets and
+/// voltages, and matches read-only headless MCP `erc.run` and `erc.report` JSON.
+#[test]
+fn reversed_capacitor_matches_read_only_headless_mcp() {
+    use pcbcraft_mcp::{Backend, Headless};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":false})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"capacitor-polarized","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let pins = s.project().unwrap().symbols()[0].pins();
+    for ((name, value), pin) in [("GND", "0"), ("VCC", "12")].into_iter().zip(pins) {
+        let label = json!({"name":name,"style":"local","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":s.revision()});
+        s.apply(pcbcraft_engine::net_labels::ADD, &label).unwrap();
+        let project = s.project().unwrap();
+        let registry = project.inspect_net_registry().unwrap();
+        let net = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap();
+        let address = json!({"project":project.id(),"scope":registry["scope"],"net":net["id"]});
+        let voltage = json!({"magnitude":{"value":value,"unit":"V"},"reference":{"kind":"earth"},"basis":"dc"});
+        let params =
+            json!({"expected_revision":s.revision(),"version":1,"target":{"kind":"net","address":address},"intent":{"working_voltage":voltage}});
+        s.apply("electrical_intent.set", &params).unwrap();
+    }
+    save(&s, dir.path());
+    let output = run(dir.path(), &["check", "board.pc", "--json", "-"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("+ on GND (0 V), − on VCC (12 V)"));
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut mcp = Headless::with_scope(SessionScope::ReadOnly, reader(&dir.path().join("board.pc")).snapshot());
+    for command in [erc::RUN, erc::REPORT] {
+        let reply = mcp.call("engine.execute", json!({"command":command,"params":{},"inspect":false})).unwrap();
+        assert_eq!(reply["erc_report"], cli["erc"]);
+    }
+}
+
 /// Unconnected pins are warnings: they fail the check only with `--fail-on warning`. A project
 /// without a board passes on its ERC alone, and `--drc` on it cannot run.
 #[test]
@@ -153,6 +187,15 @@ fn warnings_fail_only_when_asked() {
     assert!(summary.ends_with("DRC: not run; the project has no board\n"), "{summary}");
     assert_eq!(run(dir.path(), &["check", "board.pc", "--fail-on", "warning"]).status.code(), Some(3));
     assert_eq!(run(dir.path(), &["check", "board.pc", "--drc"]).status.code(), Some(1));
+
+    // A waived finding no longer counts; the summary says that there is one.
+    let pin = session.execute(erc::RUN, &json!({})).unwrap()["erc_report"]["rules"][0]["result"]["no_connect_check"]["findings"][0]["key"].take();
+    let waiver = json!({"finding": {"key": pin}, "reason": "Spare part", "expected_revision": session.revision()});
+    session.apply(erc::waivers::WAIVE, &waiver).unwrap();
+    save(&session, dir.path());
+    let summary = run(dir.path(), &["check", "board.pc"]).stdout;
+    assert!(text(&summary).starts_with("ERC: 0 errors, 1 warning\n"), "{}", text(&summary));
+    assert!(text(&summary).contains("\n  note: 1 finding waived\n"), "{}", text(&summary));
 }
 
 /// A project without a board has nothing for DRC to check. Asking for DRC by name fails the run,

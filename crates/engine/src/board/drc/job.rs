@@ -100,6 +100,10 @@ impl Session {
         snapshot: std::sync::Arc<crate::Project>,
         fill: super::super::fill::CheckerFill,
     ) -> CheckJob {
+        let found = match snapshot.board_view(target) {
+            Some(view) => Findings::with_waivers(page, view),
+            None => Findings::new(page),
+        };
         CheckJob {
             source: CheckSource {
                 fill_authority: fill.authority,
@@ -125,7 +129,7 @@ impl Session {
             cursor: (0, 1),
             work: 0,
             projection: Default::default(),
-            found: Findings::new(page),
+            found,
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
@@ -249,9 +253,7 @@ impl CheckJob {
                 for footprint in &footprints {
                     silk.footprint(view, footprint);
                 }
-                if !self.source.effective.hole_spacing.is_empty() {
-                    self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
-                }
+                self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
                 self.lands.extend(lands_from_footprints(footprints.into_iter()));
                 self.work = self.work.saturating_add(budget.min(32));
                 if self.work < self.source.snapshot.board.footprints.len() {
@@ -525,6 +527,7 @@ mod tests {
         // including the page fields.
         #[derive(Serialize)]
         struct NativeEnvelope<'a> {
+            #[serde(serialize_with = "crate::board::rules::serialize_resolved")]
             rules: Rules,
             sources: &'a BTreeMap<String, crate::board::rules::Source>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -678,12 +681,14 @@ mod tests {
         let mut findings = Findings::default();
         for x in (0..10_000).rev() {
             findings.push(Violation {
+                origin: Default::default(),
                 kind: Kind::Clearance,
                 message: format!("{x}"),
                 at: Point { x_nm: x, y_nm: 0 },
                 items: Vec::new(),
                 clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
             assert!(findings.listed.len() <= MAX_LISTED);
         }
@@ -707,12 +712,14 @@ mod tests {
         let mut findings = Findings::new(page);
         for index in (0..count).rev() {
             findings.push(Violation {
+                origin: Default::default(),
                 kind: Kind::Clearance,
                 message: format!("{index}"),
                 at: Point { x_nm: (index % 7) as i64, y_nm: 0 },
                 items: Vec::new(),
                 clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
             assert!(findings.listed.len() <= bound);
         }

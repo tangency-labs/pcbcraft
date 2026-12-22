@@ -6,8 +6,8 @@
 //! The export reads one immutable project snapshot and changes nothing. Models are read with the
 //! exact STEP reader (never the display reader), corrected by their record's source frame and
 //! the placement's scale, and posed exactly as the 3D view places them. A footprint whose model
-//! cannot be read is listed as unbound with the reason; it never fails the export. The same
-//! snapshot and options always give the same bytes.
+//! cannot be read is listed as unbound. Only explicitly redistributable models are read;
+//! an integrity mismatch aborts publication.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,13 +22,14 @@ use pcbcraft_board_solid::{
 use pcbcraft_engine::{
     Project,
     board::{
+        fill::{Fill, ProblemKind},
         model_states::{ModelPlacement, PlacedModel, Row, State},
         setup::{Side, Stratum},
         view::{BoardTarget, BoardView, CopperLayers, PadLand},
     },
     library::{
-        parts::{ModelRecord, UpAxis},
-        sources::Catalog,
+        parts::{ModelRecord, Redistribution, UpAxis},
+        sources::{Catalog, ModelAssetError},
     },
 };
 use pcbcraft_geometry::{AssemblyPart, Body, GeometryError, Result as GeometryResult, Transform, planar::Regions, read_step};
@@ -51,11 +52,13 @@ pub struct Options {
     pub include_copper: bool,
     /// Leave out do-not-populate parts and placements waiting for removal. Off by default.
     pub exclude_dnp: bool,
+    /// Point in board/1 coordinates (nanometres) to map to STEP (0, 0, 0).
+    pub origin_nm: [i64; 3],
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { variant: None, include_components: true, include_copper: false, exclude_dnp: false }
+        Self { variant: None, include_components: true, include_copper: false, exclude_dnp: false, origin_nm: [0; 3] }
     }
 }
 
@@ -66,7 +69,7 @@ pub struct Part {
     pub reference: String,
     /// The placement, `footprint-N`.
     pub footprint: String,
-    /// Why the part is excluded or has no body: `do_not_populate`, `pending_removal`, or the
+    /// Why the part is excluded or has no body: `components_disabled`, `do_not_populate`, `pending_removal`, or the
     /// model problem in words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -80,7 +83,9 @@ pub struct Export {
     pub thickness_nm: i64,
     /// Each component placed with its model, in board order, named as in the assembly.
     pub components: Vec<Part>,
-    /// The parts left out by population choices or [`Options::exclude_dnp`], in board order.
+    /// The selected board/1 origin in nanometres.
+    pub origin_nm: [i64; 3],
+    /// The parts left out by population choices, options, or redistribution policy, in board order.
     pub excluded: Vec<Part>,
     /// The placed footprints with no readable model, in board order. They get no body.
     pub unbound: Vec<Part>,
@@ -91,12 +96,37 @@ pub struct Export {
 }
 
 impl Export {
+    /// Group references by reason for the CLI and the editor's save notice.
+    pub fn omissions(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (label, parts) in [("No 3D model was written for", &self.unbound), ("Left out", &self.excluded)] {
+            let mut groups = BTreeMap::<_, Vec<_>>::new();
+            for part in parts {
+                let reason = match part.reason.as_deref() {
+                    Some("components_disabled") => "component models disabled",
+                    Some("do_not_populate") => "do not populate",
+                    Some("pending_removal") => "waiting for removal",
+                    Some("redistribution_unknown") => "model redistribution permission unknown",
+                    Some("redistribution_not_allowed") => "model redistribution not allowed",
+                    Some(other) => other,
+                    None => "not bound",
+                };
+                groups.entry(reason).or_default().push(part.reference.as_str());
+            }
+            for (reason, references) in groups {
+                lines.push(format!("{label} {} ({reason}).", references.join(", ")));
+            }
+        }
+        lines
+    }
+
     /// The report shared by MCP, the CLI and the editor, without the file bytes.
     pub fn summary(&self) -> Value {
         json!({
             "board": self.target.board,
             "thickness_nm": self.thickness_nm,
             "bytes": self.step.len(),
+            "origin_nm": self.origin_nm,
             "components": self.components,
             "excluded": self.excluded,
             "unbound": self.unbound,
@@ -124,6 +154,7 @@ struct Flag<'a>(&'a AtomicBool);
 
 impl Stop for Flag<'_> {
     type Cancelled = ();
+    /// Return `Err(())` once the editor requests cancellation.
     fn check(&self) -> Result<(), Self::Cancelled> {
         if self.0.load(Ordering::Relaxed) { Err(()) } else { Ok(()) }
     }
@@ -154,7 +185,7 @@ impl<C> From<GeometryError> for StopOr<C> {
 /// [`AssemblyError::InvalidVariant`] for an unknown or stale build,
 /// [`AssemblyError::NoOutline`] for a board without a Board Outline,
 /// [`AssemblyError::NoFinishedThickness`] when Board Setup declares no finished thickness, and
-/// the refusals of the board solid, the copper solids and the STEP writer.
+/// [`AssemblyError::ModelIntegrity`] for mismatched model bytes, or a solid or STEP writer error.
 pub fn export(project: &Project, board: BoardView<'_>, catalog: Option<&Catalog>, options: Options) -> Result<Export, AssemblyError> {
     match export_inner(project, board, catalog, options, &Never) {
         Ok(export) => Ok(export),
@@ -179,6 +210,8 @@ pub(crate) fn export_cancellable(
     }
 }
 
+/// Report excluded and unavailable parts individually. Integrity failures, invalid board or
+/// copper geometry and assembly errors abort the file rather than publishing a partial result.
 fn export_inner<S: Stop>(
     project: &Project,
     board: BoardView<'_>,
@@ -192,37 +225,45 @@ fn export_inner<S: Stop>(
     let footprints: Vec<_> = board.footprints().collect();
     let label = |reference: &str, footprint: &str| if reference.trim().is_empty() { footprint.to_owned() } else { reference.trim().to_owned() };
 
-    let mut excluded = Vec::new();
-    if options.exclude_dnp || variant.is_some() {
-        let dnp: BTreeSet<String> = project
-            .components()
-            .filter(|part| variant.map_or(part.metadata.attributes.do_not_populate, |build| !build.fitted(part)))
-            .map(|part| part.id())
-            .collect();
+    let mut skipped = BTreeMap::new();
+    if options.exclude_dnp || variant.is_some() || !options.include_components {
+        let dnp: BTreeSet<String> = if options.include_components {
+            project
+                .components()
+                .filter(|part| variant.map_or(part.metadata.attributes.do_not_populate, |build| !build.fitted(part)))
+                .map(|part| part.id())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         for footprint in &footprints {
-            let reason = if footprint.pending_removal {
+            let reason = if !options.include_components {
+                "components_disabled"
+            } else if footprint.pending_removal {
                 "pending_removal"
             } else if dnp.contains(&footprint.component) {
                 "do_not_populate"
             } else {
                 continue;
             };
-            excluded.push(Part {
-                reference: label(&footprint.reference, &footprint.id),
-                footprint: footprint.id.clone(),
-                reason: Some(reason.into()),
-            });
+            skipped.insert(footprint.id.clone(), reason);
         }
     }
-    let skipped: BTreeSet<&str> = excluded.iter().map(|part| part.footprint.as_str()).collect();
 
     let mut models = Models::default();
     let mut failed = BTreeMap::new();
     if options.include_components {
         let fallback = Catalog::default();
         let (rows, placed) = project.assembly_model_rows(catalog, variant);
-        // Why a footprint has no placed model, as the model states report it.
+        // A footprint can have readable bodies but still lack a visible imported STEP asset.
         for row in rows {
+            if skipped.contains_key(&row.footprint) {
+                continue;
+            }
+            if row.state == State::HashMismatch {
+                let reason = row.reason.as_deref().unwrap_or("the model bytes differ from the record");
+                return Err(AssemblyError::ModelIntegrity(format!("{}: {reason}", label(&row.reference, &row.footprint))).into());
+            }
             if let Some(reason) = missing_model(&row) {
                 failed.insert(row.footprint, reason);
             }
@@ -236,12 +277,31 @@ fn export_inner<S: Stop>(
             }
         }
         let mut local: BTreeMap<usize, Result<Vec<Body>, String>> = BTreeMap::new();
-        for footprint in footprints.iter().filter(|footprint| !skipped.contains(footprint.id.as_str())) {
+        for footprint in &footprints {
             stop.check().map_err(StopOr::Cancelled)?;
+            if skipped.contains_key(&footprint.id) || failed.contains_key(&footprint.id) {
+                continue;
+            }
             let Some(uses) = uses.get(&footprint.id) else { continue };
+            // Check the whole footprint before reading or verifying even its first body.
+            if let Some(reason) = uses.iter().find_map(|(index, _)| redistribution_exclusion(placed[*index].record.redistribution)) {
+                skipped.insert(footprint.id.clone(), reason);
+                continue;
+            }
             for &(index, _) in uses {
                 stop.check().map_err(StopOr::Cancelled)?;
-                local.entry(index).or_insert_with(|| model_bodies(&placed[index], catalog));
+                if let std::collections::btree_map::Entry::Vacant(entry) = local.entry(index) {
+                    let model = &placed[index];
+                    let bodies = match model.read(catalog) {
+                        Ok(bytes) => model_bodies(&model.record, &bytes),
+                        Err(ModelAssetError::Missing(reason)) => Err(reason),
+                        Err(ModelAssetError::Mismatch(reason)) => {
+                            let name = label(&footprint.reference, &footprint.id);
+                            return Err(AssemblyError::ModelIntegrity(format!("{name}: {reason}")).into());
+                        }
+                    };
+                    entry.insert(bodies);
+                }
             }
             match models.bind(&placed, &local, uses) {
                 Ok(binding) => {
@@ -263,12 +323,21 @@ fn export_inner<S: Stop>(
     let part_bodies: Vec<Vec<&Body>> = models.parts.iter().map(|(_, bodies)| bodies.iter().collect()).collect();
     let parts: Vec<AssemblyPart<'_>> =
         models.parts.iter().zip(&part_bodies).map(|((name, _), bodies)| AssemblyPart { name, bodies: bodies.as_slice() }).collect();
-    let built = BoardAssembly::build_parts(board, board.name(), &parts, &models.bindings, &fixed)?;
+    let built = BoardAssembly::build_parts_checked(board, board.name(), &parts, &models.bindings, &fixed, options.origin_nm, || {
+        stop.check().map_err(StopOr::Cancelled)
+    })?;
+    let excluded = footprints
+        .iter()
+        .filter_map(|footprint| {
+            let reason = skipped.get(&footprint.id)?;
+            Some(Part { reference: label(&footprint.reference, &footprint.id), footprint: footprint.id.clone(), reason: Some((*reason).into()) })
+        })
+        .collect();
 
     let unbound = if options.include_components {
         footprints
             .iter()
-            .filter(|footprint| !skipped.contains(footprint.id.as_str()) && !models.bindings.contains_key(&footprint.id))
+            .filter(|footprint| !skipped.contains_key(&footprint.id) && !models.bindings.contains_key(&footprint.id))
             .map(|footprint| Part {
                 reference: label(&footprint.reference, &footprint.id),
                 footprint: footprint.id.clone(),
@@ -280,6 +349,7 @@ fn export_inner<S: Stop>(
     };
     Ok(Export {
         target: built.target,
+        origin_nm: options.origin_nm,
         thickness_nm: built.thickness_nm,
         components: built
             .components
@@ -293,6 +363,15 @@ fn export_inner<S: Stop>(
     })
 }
 
+/// Only explicit permission permits copying the model into a standalone assembly.
+fn redistribution_exclusion(policy: Redistribution) -> Option<&'static str> {
+    match policy {
+        Redistribution::Allowed => None,
+        Redistribution::NotAllowed => Some("redistribution_not_allowed"),
+        Redistribution::Unknown => Some("redistribution_unknown"),
+    }
+}
+
 /// Why a footprint's row leaves it with no model to place, or `None` for a row whose model is
 /// placed and read by the export (those rows stay `unbound` until their bytes are read).
 fn missing_model(row: &Row) -> Option<String> {
@@ -301,8 +380,7 @@ fn missing_model(row: &Row) -> Option<String> {
         State::NoBody => "the package has no 3D body".to_owned(),
         State::RecordMissing => reason("the project does not pin this model record"),
         State::GeometryUnavailable => reason("the project does not carry the model bytes"),
-        State::HashMismatch => reason("the model bytes differ from the record"),
-        State::Unbound | State::KernelUnavailable | State::Unreadable | State::Bound => return None,
+        State::HashMismatch | State::Unbound | State::KernelUnavailable | State::Unreadable | State::Bound => return None,
     })
 }
 
@@ -367,9 +445,8 @@ fn read_bodies(local: &BTreeMap<usize, Result<Vec<Body>, String>>, index: usize)
 /// The model's exact bodies in its model frame: the file read with the exact STEP reader, each
 /// placed body moved where the file puts it, then by the record's source frame. A file with a
 /// refused solid is not used, since a partial body would misrepresent the part.
-fn model_bodies(model: &PlacedModel, catalog: &Catalog) -> Result<Vec<Body>, String> {
-    let bytes = model.read(catalog).map_err(|error| error.to_string())?;
-    let read = read_step(&bytes).map_err(|error| error.to_string())?;
+fn model_bodies(record: &ModelRecord, bytes: &[u8]) -> Result<Vec<Body>, String> {
+    let read = read_step(bytes).map_err(|error| error.to_string())?;
     if let Some(refused) = read.refused.first() {
         return Err(format!("the STEP reader refused {} solid item(s), first #{}: {}", read.refused.len(), refused.entity, refused.message));
     }
@@ -380,7 +457,7 @@ fn model_bodies(model: &PlacedModel, catalog: &Catalog) -> Result<Vec<Body>, Str
     if bodies.iter().any(|body| body.name().chars().any(|c| c.is_ascii_control())) {
         return Err("a body name in the model file has a control character, which STEP cannot write".into());
     }
-    let frame = source_frame(&model.record);
+    let frame = source_frame(record);
     if frame == Transform::IDENTITY {
         return Ok(bodies);
     }
@@ -408,7 +485,7 @@ fn scale(placement: &ModelPlacement) -> Transform {
 /// the footprint rotation, which equals a half turn about Z here, since that commutes with the
 /// side turn-over.
 fn alignment(placement: &ModelPlacement) -> Transform {
-    let mut alignment = crate::model_preview::geometry::alignment_transform(placement.alignment);
+    let mut alignment = crate::model_frame::alignment_transform(placement.alignment);
     if placement.kicad_rotation {
         let axes = alignment.axes;
         alignment.axes = std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i]));
@@ -437,6 +514,22 @@ fn land_region(land: &PadLand) -> GeometryResult<Regions> {
     land.analytic_material().map_or_else(|| land.contour().planar_region(board1_xy, 0), Regions::reflect_y)
 }
 
+/// A completed fill can still omit individual zones, for example after a net disappears.
+fn check_pours(pours: &super::snapshot::Pours, fill: Option<&Fill>) -> Result<(), AssemblyError> {
+    let reason = match pours {
+        super::snapshot::Pours::Unavailable(reason) => Some(reason),
+        _ => fill
+            .into_iter()
+            .flat_map(|fill| &fill.problems)
+            .find(|p| matches!(p.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable))
+            .map(|p| &p.message),
+    };
+    if let Some(reason) = reason {
+        return Err(AssemblyError::Copper(format!("zone fill failed: {reason}")));
+    }
+    Ok(())
+}
+
 /// One solid per outer copper layer with copper on it, named after the layer, top first: its
 /// tracks, arcs, pads, copper artwork, via lands and current zone fill, less every drill and
 /// slot, as thick as the stackup's foil (else [`DEFAULT_COPPER_NM`]) and standing on the board
@@ -449,7 +542,9 @@ fn copper_solids<S: Stop>(board: BoardView<'_>, thickness_nm: i64, stop: &S) -> 
     let recesses: Vec<_> = board.machined_recesses().collect();
     let slots = copper::slot_cutters(&footprints)?;
     stop.check().map_err(StopOr::Cancelled)?;
-    let (fill, _) = super::snapshot::current_fill(board);
+    board.require_no_teardrops().map_err(AssemblyError::Copper)?;
+    let (fill, pours) = super::snapshot::current_fill(board);
+    check_pours(&pours, fill.as_deref())?;
     let mut solids = Vec::new();
     for side in [Side::Front, Side::Back] {
         for stratum in &setup.stackup().strata {
@@ -482,7 +577,7 @@ fn copper_solids<S: Stop>(board: BoardView<'_>, thickness_nm: i64, stop: &S) -> 
                     }
                 }
             }
-            for via in board.vias() {
+            for via in board.vias().iter().filter(|via| via.reaches(*id)) {
                 pieces.push(Regions::circle(board1_xy(via.at), via.diameter_nm)?);
             }
             for zone in fill.iter().flat_map(|fill| fill.zones.iter()).filter(|zone| zone.layer == *id) {
@@ -495,7 +590,11 @@ fn copper_solids<S: Stop>(board: BoardView<'_>, thickness_nm: i64, stop: &S) -> 
             }
             let mut material = Regions::union_all(&pieces)?;
             let depth = if side == Side::Front { 0 } else { thickness_nm };
-            let holes = copper::drill_at_depth(&drills, &recesses, depth, thickness_nm);
+            let mut holes = copper::drill_at_depth(&drills, &recesses, depth, thickness_nm);
+            // The substrate drill set contains through holes only. Open a blind via just on its entry face.
+            for via in board.vias().iter().filter(|via| via.span.is_some() && via.reaches(*id)) {
+                holes.to_mut().insert((board1_xy(via.at), via.drill_nm));
+            }
             let extent = holes.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
             copper::subtract_drills(&mut material, &holes, extent)?;
             copper::subtract_slots(&mut material, &slots)?;

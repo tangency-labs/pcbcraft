@@ -20,8 +20,12 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/9` | [Version 9](../schemas/symbol-v9.schema.json) | An optional `source` provenance record, as footprints and parts carry |
 | `pcbcraft-symbol/10` | [Version 10](../schemas/symbol-v10.schema.json) | An optional `simulation` model and ordered terminal mapping |
 | `pcbcraft-symbol/11` | [Version 11](../schemas/symbol-v11.schema.json) | Diode and bipolar transistor models with SPICE parameters |
+| `pcbcraft-symbol/12` | [Version 12](../schemas/symbol-v12.schema.json) | At least one explicit pin or gate swap group; optional alternate functions |
 
-[The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
+[The standalone dispatcher](../schemas/symbol.schema.json) accepts these versions.
+A separate [version 13 schema](../schemas/symbol-v13.schema.json) describes saved
+Project-only variants carrying `provenance.origin`. It is not a publication
+format. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
 retrieval. Their common vocabulary is in
 [library-common-v1.schema.json](../schemas/library-common-v1.schema.json).
@@ -62,7 +66,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–9 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–13 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -121,6 +125,12 @@ the draft to `pcbcraft-library-item/12` and exports version 9, an explicit
 unchanged. A new revision that changes the record is a structural change for
 project symbol updates, like a change of library attribution.
 
+Saved Project-only version 13 retains the version 11 geometry, optional `source`
+record, optional `simulation` binding and optional version 12 `swap_groups`, and
+requires `provenance.origin`. An independent copy made for standalone
+publication uses its ordinary version without the Project-only provenance
+envelope.
+
 A placed part instance also owns `designator_locked`, independently of its
 symbol definition and unit drawings. All placed units share that flag; unit
 letters have no separate lock. Inspection includes false explicitly, and
@@ -143,11 +153,43 @@ Formats 1–4 refuse the field. Adding an alternate adopts the
 the last alternate is removed. Editing a version-6 definition uses
 `pcbcraft-library-item/6`. Editing versions 7, 8, 9, and 10 uses draft formats
 7, 8, 12, and 14 respectively. Each retains alternate functions.
+Editing a definition with swap groups uses `pcbcraft-library-item/20`, which
+also retains alternate functions. Native export and publication use version 12
+whenever groups are declared.
 
 A placed part can select one alternate per terminal. Selection does not renumber,
 swap or move terminals or change connectivity. See [placed-part storage](../formats/native-project-storage.md#alternate-pin-function-records).
 The current project format stores alternate choices and designator locks
 independently. Project/56 remains readable for older projects that combine them.
+
+## Pin and gate swap groups
+
+Version 12 extends version 11 and requires `swap_groups`, with `pins`, `gates`, or both. For example:
+
+```json
+"swap_groups": {
+  "pins": [["2", "3"]],
+  "gates": [[
+    {"unit": "a", "terminals": ["1", "2", "3", "7"]},
+    {"unit": "b", "terminals": ["4", "5", "6", "7"]}
+  ]]
+}
+```
+
+A pin group declares at least two logical terminal IDs of the same primary
+ electrical type and with the same unit appearances. Each terminal belongs to at
+most one pin group. A gate group declares at least two unit IDs, and each unit
+belongs to at most one gate group. Each unit row lists every terminal of that
+unit exactly once, in corresponding electrical role order. Matching roles
+need the same primary type. Shared terminals stay mapped to themselves in the
+same role, as terminal `7` does above. There can be up to 512 pin groups and
+16 gate groups, with at most 32 units in a gate group and up to 1,024 terminals in
+each unit row.
+
+Eligibility uses only the authored declarations. It does not rewire nets or
+confirm package mappings. Pinned copies and clipboards carry the declarations;
+editing or forking an existing grouped symbol preserves them using
+`pcbcraft-library-item/20`. There is no group editor or board swap action.
 
 ## Explicit category defaults
 
@@ -227,10 +269,12 @@ a hierarchy subtree, allocates that part only once.
 The symbol editor can add and select units through the shared authoring actions.
 It retains source unit order, inactive drawings and globally unique primitive IDs in
 the editable library item. Shared terminal name, type and alternate-list edits
-propagate to other appearances, and native export uses format 5 for any unit
-count. Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
-changes only the authored definition, including its shared terminal appearances;
-it adds no saved fields. It does not swap terminals/gates in placed instances or
+propagate to other appearances. Native export uses `pcbcraft-symbol/12` with swap
+groups, `pcbcraft-symbol/5` for new definitions without them, and preserves format
+6 through 11 when editing an existing definition in that format without swap groups.
+Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
+changes only the authored definition: shared terminal appearances and swap-group
+terminal IDs follow the same renumbering. It adds no saved fields. It does not swap terminals/gates in placed instances or
 update their native package mappings. Alternative symbol definitions for a part,
 repeated circuit occurrences, high-pin-count geometry and a new BOM/ERC subsystem
 remain separate work. Existing single-unit files keep their original

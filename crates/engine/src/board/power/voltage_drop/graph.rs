@@ -23,7 +23,7 @@ use crate::{
     },
     schematic::Point,
 };
-use pcbcraft_geometry::planar::Regions;
+use pcbcraft_geometry::planar::{Operation, Regions};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -52,6 +52,10 @@ pub(crate) struct GraphEdge {
     pub optimistic_ohm: f64,
     pub object: Uuid,
     pub kind: EdgeKind,
+    /// Copper layer of a track/arc, or first contacted copper layer of a via barrel segment.
+    pub layer: Uuid,
+    /// Second contacted copper layer of a via barrel segment (`None` for tracks and arcs).
+    pub barrel_to: Option<Uuid>,
 }
 
 /// The net's solved-shape graph plus the named reasons that leave it unsolved.
@@ -60,6 +64,8 @@ pub(crate) struct RoutedGraph {
     pub edges: Vec<GraphEdge>,
     /// Node index of each pad on the net, keyed by its geometry name `footprint:pad`.
     pub pads: BTreeMap<String, usize>,
+    /// Finished hole diameter in nanometres for each feasible via on the net, keyed by via UUID.
+    pub via_drills_nm: BTreeMap<Uuid, i64>,
     /// Model refusals — parallel-shaped boundaries the analysis will not guess
     /// around. One refusal leaves the net `unsupported`.
     pub refusals: Vec<String>,
@@ -90,7 +96,8 @@ enum NodeKey {
     },
 }
 
-/// One interior contact point recorded to split a straight track.
+/// One interior contact point recorded to split a track: `parameter` is the fraction of a
+/// straight track's length, or the angular offset from an arc's start along its sweep.
 struct Split {
     parameter: f64,
     node: usize,
@@ -102,8 +109,164 @@ struct Builder {
     nodes: BTreeMap<NodeKey, usize>,
     parent: Vec<usize>,
     splits: BTreeMap<usize, Vec<Split>>,
+    /// Track ends inside pad and via lands, joined by [`Builder::resolve_land_contacts`]
+    /// once every track-to-track contact is known.
+    land_contacts: Vec<LandContact>,
     refusals: Vec<String>,
     reasons: Vec<String>,
+}
+
+/// One track whose end lies inside a pad or via land, recorded while contacts are found.
+struct LandContact {
+    /// The land's node: the pad, or the via's node on the track's layer.
+    land: usize,
+    /// The track's item index, so a track touching several lands of one junction counts once.
+    track: usize,
+    /// The track's start node, whether or not it lies inside the land.
+    start: usize,
+    /// The track's end node, whether or not it lies inside the land.
+    end: usize,
+    /// The track's ends inside the land as (endpoint node, depth inside the land's boundary).
+    /// Two entries mean the track lies wholly inside the land.
+    ends: Vec<(usize, f64)>,
+    /// The land's centre, the middle of its bounds, where a pass-through route joins it.
+    centre: (f64, f64),
+    /// The track's drawn copper, where a pass-through join is placed.
+    copper: PieceCopper,
+}
+
+/// The drawn copper of one track touching a land, enough to place a join on it.
+#[derive(Clone, Copy)]
+struct PieceCopper {
+    layer: Uuid,
+    from: Point,
+    to: Point,
+    shape: CopperShape,
+}
+
+/// Where along a track's copper a pass-through join can be placed.
+#[derive(Clone, Copy)]
+enum CopperShape {
+    /// A straight track: anywhere along its centreline, by fraction of its length.
+    Straight,
+    /// An arc: anywhere along its sweep, by angular offset from its start.
+    Arc(ArcGeometry),
+    /// An arc whose circle is unknown: only at its ends.
+    EndsOnly,
+}
+
+/// One track of a land group: its endpoint nodes, its ends inside the group's lands at
+/// their deepest margin, and its drawn copper.
+struct LandPiece {
+    start: usize,
+    end: usize,
+    ends: BTreeMap<usize, f64>,
+    copper: PieceCopper,
+}
+
+/// One land junction's contacts: each touching track once, and the centres of its lands.
+#[derive(Default)]
+struct LandGroup {
+    pieces: BTreeMap<usize, LandPiece>,
+    centres: Vec<(f64, f64)>,
+}
+
+/// The point of a track's copper nearest any of `centres`, as (squared distance, parameter
+/// along the track, point). The parameter is a fraction of a straight track's length or an
+/// arc's angular offset from its start, as [`Split`] records it.
+///
+/// A straight track projects each centre onto its centreline, clamped to its ends. An arc
+/// projects each centre onto its circle by angle, clamped to its sweep; an arc clamped to
+/// an end, or one whose circle is unknown, offers that end's drawn point. A centre on the
+/// arc's own centre is equally far from every point of the circle: the arc then offers
+/// the point of its sweep nearest the circle's leftmost point, at the circle's squared
+/// radius, so the caller's tie-break on coordinates picks the same point however the
+/// circle is split. The point is
+/// computed from the drawn line or circle, not from where the track is split, so tracks
+/// drawn along one line or circle find the same point.
+fn nearest_to_centre(copper: &PieceCopper, centres: &[(f64, f64)]) -> Option<(f64, f64, (f64, f64))> {
+    let (fx, fy) = (copper.from.x_nm as f64, copper.from.y_nm as f64);
+    let (tx, ty) = (copper.to.x_nm as f64, copper.to.y_nm as f64);
+    let (dx, dy) = (tx - fx, ty - fy);
+    let length_squared = dx * dx + dy * dy;
+    let squared = |point: (f64, f64), (cx, cy): (f64, f64)| (point.0 - cx).powi(2) + (point.1 - cy).powi(2);
+    let mut best: Option<(f64, f64, (f64, f64))> = None;
+    for &centre in centres {
+        let candidates: Vec<(f64, f64, (f64, f64))> = match copper.shape {
+            CopperShape::Straight if length_squared > 0. => {
+                let parameter = (((centre.0 - fx) * dx + (centre.1 - fy) * dy) / length_squared).clamp(0., 1.);
+                let point = (fx + parameter * dx, fy + parameter * dy);
+                vec![(squared(point, centre), parameter, point)]
+            }
+            CopperShape::Arc(arc) => vec![nearest_on_arc(&arc, (fx, fy), (tx, ty), centre)],
+            CopperShape::Straight | CopperShape::EndsOnly => {
+                vec![(squared((fx, fy), centre), 0., (fx, fy)), (squared((tx, ty), centre), 1., (tx, ty))]
+            }
+        };
+        for candidate in candidates {
+            if best.is_none_or(|known| nearer(candidate, known)) {
+                best = Some(candidate);
+            }
+        }
+    }
+    best
+}
+
+/// Whether candidate `a` beats `b` for [`nearest_to_centre`]: the smaller squared distance,
+/// and on equal distance the lower rounded coordinates, the order the pass-through join
+/// uses across tracks. Equal candidates keep the earlier one.
+fn nearer(a: (f64, f64, (f64, f64)), b: (f64, f64, (f64, f64))) -> bool {
+    let key = |point: (f64, f64)| (point.0.round() as i64, point.1.round() as i64);
+    a.0.total_cmp(&b.0).then(key(a.2).cmp(&key(b.2))).is_lt()
+}
+
+/// How close, in nanometres, a land's centre must be to an arc's centre to count as on it,
+/// where every point of the circle is equally far from the land's centre.
+const ARC_CENTRE_COINCIDENT_NM: f64 = 1e-6;
+
+/// The point of one arc's sweep nearest `centre`, as (squared distance, angular offset from
+/// the arc's start, point); `from` and `to` are the arc's drawn ends.
+///
+/// The centre projects onto the circle by angle. A projection inside the sweep gives the
+/// circle's point there at the radial distance; one outside it gives the drawn end nearer
+/// by angle, at offset zero or the full sweep. A centre on the arc's own centre projects
+/// to the circle's leftmost point, angle pi, handled likewise, and every candidate then
+/// reports the squared radius, so equal distances compare exactly and fall to the
+/// caller's tie-break on coordinates.
+fn nearest_on_arc(arc: &ArcGeometry, from: (f64, f64), to: (f64, f64), centre: (f64, f64)) -> (f64, f64, (f64, f64)) {
+    let (ox, oy) = arc.center();
+    let (vx, vy) = (centre.0 - ox, centre.1 - oy);
+    let from_centre = vx.hypot(vy);
+    let coincident = from_centre <= ARC_CENTRE_COINCIDENT_NM;
+    let angle = if coincident { std::f64::consts::PI } else { vy.atan2(vx) };
+    let offset = sweep_offset(arc, clamp_to_sweep(arc, angle));
+    // A projection outside the sweep is clamped onto an end; an offset just past either end
+    // is rounding there. Either takes the drawn end nearer by angle.
+    let interior = arc.contains_angle(angle) && offset > 0. && offset < arc.sweep();
+    let (offset, point) = if interior {
+        (offset, arc.point_at_angle(angle))
+    } else if offset.min(std::f64::consts::TAU - offset) <= (offset - arc.sweep()).abs() {
+        (0., from)
+    } else {
+        (arc.sweep(), to)
+    };
+    let distance = if coincident {
+        arc.radius() * arc.radius()
+    } else if interior {
+        (from_centre - arc.radius()).powi(2)
+    } else {
+        (point.0 - centre.0).powi(2) + (point.1 - centre.1).powi(2)
+    };
+    (distance, offset, point)
+}
+
+/// The angular offset of `angle` from the arc's start, in its direction of travel, in
+/// `[0, TAU)`. An angle inside the sweep gives an offset in `[0, sweep]` up to rounding.
+fn sweep_offset(arc: &ArcGeometry, angle: f64) -> f64 {
+    match arc.direction() {
+        Direction::Clockwise => (angle - arc.start_angle()).rem_euclid(std::f64::consts::TAU),
+        Direction::Counterclockwise => (arc.start_angle() - angle).rem_euclid(std::f64::consts::TAU),
+    }
 }
 
 impl Builder {
@@ -153,6 +316,199 @@ impl Builder {
             self.refusals.push(text.to_owned());
         }
     }
+
+    /// Join every recorded track end inside a pad or via land to that land.
+    ///
+    /// Without `drawn_inside`, each track joins the land at its deepest end inside it, so
+    /// track copper lying wholly inside a land is shorted by the land, as an ideal
+    /// conductor would short it.
+    ///
+    /// With `drawn_inside`, the track copper drawn inside a land stays part of the route.
+    /// Contacts are grouped by land junction, so a pad and a via joined to it form one
+    /// group, and each track counts once per group with every end it has inside any of the
+    /// group's lands: a piece inside both a pad and a via in that pad is one piece, while
+    /// two distinct pieces between the same points stay two. A track with only one end
+    /// inside is an entry, where copper arrives from outside the land. A piece with both
+    /// ends inside links its ends in order through every junction where other copper
+    /// splits it, so a track ending on the piece's interior meets the piece there.
+    ///
+    /// Within each set of linked junctions, a free end is a junction where the copper
+    /// inside the land ends: one inner link, or one track arriving from outside and no
+    /// inner link. Copper reaches the set from outside where a track arrives, or where
+    /// outside copper meets the middle of a piece without ending inside the land. A single
+    /// free end joins alone, so a route split into short pieces inside a land measures the
+    /// same as one track ending at the free end. When copper reaches the set from outside
+    /// and more than one free end remains, the inner copper reaches the land at several
+    /// points: every free end joins, so the branches close loops through the land and the
+    /// route reads as parallel copper rather than one length. Inner copper with no
+    /// outside contact joins at its deepest free end.
+    ///
+    /// When copper reaches the set from outside and no free end remains, as for a route
+    /// passing straight through the land, the land joins at the point of that copper
+    /// nearest the land's centre, splitting the track there when no junction lies on it:
+    /// along a straight track's centreline, or by angle along an arc's sweep so both
+    /// halves stay exact arcs (equal distances go to the lower coordinates). The
+    /// point depends on the drawn copper only, so splitting any track inside the land
+    /// leaves the measurement unchanged. Inner copper with neither an outside contact nor
+    /// a free end, a loop wholly inside the land, joins the deepest track end inside it, or
+    /// the deepest junction when there is none. Joins and placed splits are applied after
+    /// every group is classified.
+    fn resolve_land_contacts(&mut self, drawn_inside: bool) {
+        let contacts = std::mem::take(&mut self.land_contacts);
+        if !drawn_inside {
+            for contact in &contacts {
+                if let Some(&(node, _)) = contact.ends.iter().max_by(|left, right| left.1.total_cmp(&right.1)) {
+                    self.join(contact.land, node);
+                }
+            }
+            return;
+        }
+        // Junctions where other copper splits a track, before any land joins: a piece inside a
+        // land with such a junction in its middle is tapped from outside there.
+        let split_nodes: Vec<usize> = self.splits.values().flatten().map(|split| split.node).collect();
+        let tapped: BTreeSet<usize> = split_nodes.into_iter().map(|node| self.root(node)).collect();
+        // Per land group, each track once: its endpoints and every end inside any land of
+        // the group at its deepest margin.
+        let mut by_land: BTreeMap<usize, LandGroup> = BTreeMap::new();
+        for contact in &contacts {
+            let land = self.root(contact.land);
+            let group = by_land.entry(land).or_default();
+            if !group.centres.contains(&contact.centre) {
+                group.centres.push(contact.centre);
+            }
+            let piece = group.pieces.entry(contact.track).or_insert_with(|| LandPiece {
+                start: contact.start,
+                end: contact.end,
+                ends: BTreeMap::new(),
+                copper: contact.copper,
+            });
+            for &(node, margin) in &contact.ends {
+                let deepest = piece.ends.entry(node).or_insert(margin);
+                *deepest = deepest.max(margin);
+            }
+        }
+        // Joins and splits wait until every group is classified, so one group's joins cannot
+        // change another group's junctions.
+        let mut joins: Vec<(usize, usize)> = Vec::new();
+        let mut placed: Vec<(usize, Split)> = Vec::new();
+        for (land, group) in by_land {
+            // Each junction's depth, the inner links between junctions, how many tracks
+            // arrive at each junction from outside the land, and the junctions each track
+            // touches inside the land.
+            let mut depth: BTreeMap<usize, f64> = BTreeMap::new();
+            let mut inner: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            let mut arriving: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut touches: Vec<(usize, Vec<usize>)> = Vec::new();
+            for (&track, piece) in &group.pieces {
+                let mut roots: Vec<usize> = Vec::with_capacity(piece.ends.len());
+                for (&node, &margin) in &piece.ends {
+                    let root = self.root(node);
+                    let deepest = depth.entry(root).or_insert(margin);
+                    *deepest = deepest.max(margin);
+                    roots.push(root);
+                }
+                if piece.start == piece.end || !(piece.ends.contains_key(&piece.start) && piece.ends.contains_key(&piece.end)) {
+                    for &root in &roots {
+                        *arriving.entry(root).or_default() += 1;
+                    }
+                    touches.push((track, roots));
+                    continue;
+                }
+                // The piece's junctions in order along it: its start, every split where
+                // other copper meets it, and its end.
+                let mut splits: Vec<(f64, usize)> =
+                    self.splits.get(&track).into_iter().flatten().map(|split| (split.parameter, split.node)).collect();
+                splits.sort_by(|left, right| left.0.total_cmp(&right.0));
+                let chain: Vec<usize> =
+                    std::iter::once(piece.start).chain(splits.into_iter().map(|(_, node)| node)).chain(std::iter::once(piece.end)).collect();
+                let mut previous: Option<usize> = None;
+                let mut roots: Vec<usize> = Vec::with_capacity(chain.len());
+                for node in chain {
+                    let root = self.root(node);
+                    if let Some(before) = previous
+                        && before != root
+                    {
+                        inner.entry(before).or_default().push(root);
+                        inner.entry(root).or_default().push(before);
+                    }
+                    previous = Some(root);
+                    roots.push(root);
+                }
+                touches.push((track, roots));
+            }
+            let deepest = |candidates: Vec<usize>| {
+                candidates
+                    .into_iter()
+                    .max_by(|left, right| depth.get(left).copied().unwrap_or(0.).total_cmp(&depth.get(right).copied().unwrap_or(0.)))
+            };
+            // A junction's copper inside the land: inner links plus tracks arriving there.
+            let degree = |node: &usize| inner.get(node).map_or(0, Vec::len) + arriving.get(node).copied().unwrap_or(0);
+            let mut seen: BTreeSet<usize> = BTreeSet::new();
+            for &first in depth.keys() {
+                if !seen.insert(first) {
+                    continue;
+                }
+                let mut component = vec![first];
+                let mut pending = vec![first];
+                while let Some(node) = pending.pop() {
+                    for &next in inner.get(&node).into_iter().flatten() {
+                        if seen.insert(next) {
+                            component.push(next);
+                            pending.push(next);
+                        }
+                    }
+                }
+                // Free ends are where the copper inside the land ends. Copper reaches the
+                // component from outside where a track arrives, or where outside copper
+                // crosses the middle of a piece without ending inside the land.
+                let free: Vec<usize> = component.iter().copied().filter(|node| degree(node) == 1).collect();
+                let reached = component.iter().any(|node| arriving.contains_key(node) || (degree(node) == 2 && tapped.contains(node)));
+                if free.len() > 1 && reached {
+                    joins.extend(free.into_iter().map(|node| (land, node)));
+                } else if free.is_empty() && reached {
+                    // Copper passes through the land: join at the point of its copper
+                    // nearest the land's centre, which no split of the drawn copper moves.
+                    let members: BTreeSet<usize> = component.iter().copied().collect();
+                    let mut best: Option<(f64, (i64, i64), usize, f64)> = None;
+                    for (track, roots) in &touches {
+                        if !roots.iter().any(|root| members.contains(root)) {
+                            continue;
+                        }
+                        let Some(piece) = group.pieces.get(track) else { continue };
+                        let Some((distance, parameter, (x, y))) = nearest_to_centre(&piece.copper, &group.centres) else { continue };
+                        let key = (x.round() as i64, y.round() as i64);
+                        if best.is_none_or(|(known, known_key, _, _)| distance.total_cmp(&known).then(key.cmp(&known_key)).is_lt()) {
+                            best = Some((distance, key, *track, parameter));
+                        }
+                    }
+                    let Some((_, (x, y), track, parameter)) = best else { continue };
+                    let Some(piece) = group.pieces.get(&track) else { continue };
+                    let near = |point: Point| ((point.x_nm - x) as f64).hypot((point.y_nm - y) as f64) <= CENTERLINE_MEET_NM;
+                    let node = if near(piece.copper.from) {
+                        piece.start
+                    } else if near(piece.copper.to) {
+                        piece.end
+                    } else {
+                        let node = self.node(NodeKey::Point { layer: piece.copper.layer, x, y });
+                        placed.push((track, Split { parameter, node }));
+                        node
+                    };
+                    joins.push((land, node));
+                } else if let Some(node) = deepest(free)
+                    .or_else(|| deepest(component.iter().copied().filter(|node| depth.contains_key(node)).collect()))
+                    .or_else(|| deepest(component.clone()))
+                {
+                    joins.push((land, node));
+                }
+            }
+        }
+        for (track, split) in placed {
+            self.splits.entry(track).or_default().push(split);
+        }
+        for (land, node) in joins {
+            self.join(land, node);
+        }
+    }
 }
 
 /// One copper edge of a net's topology with its geometric length, before any
@@ -179,6 +535,8 @@ pub(crate) struct CopperEdge {
 
 /// One track or arc on the net with its full centerline or swept length.
 pub(crate) struct MemberTrack {
+    id: Uuid,
+    start: Point,
     pub layer: Uuid,
     pub kind: EdgeKind,
     pub length_nm: f64,
@@ -252,6 +610,9 @@ pub(crate) type Compacted<T> = (usize, Vec<(usize, usize, T)>, BTreeMap<String, 
 /// voltage-drop graph and the route-length measurement.
 ///
 /// Tracks are split at their contact points, zero-length intervals are joined,
+/// track ends inside pads and vias join those lands (see
+/// [`Builder::resolve_land_contacts`]; only [`ZoneCopper::JoinFilled`] shorts track pieces
+/// drawn wholly inside a land),
 /// and every via contributes one barrel edge per consecutive pair of contacted
 /// layers whatever its drill or stackup distance; electrical models decide which
 /// edges they can use. Contacts that the model cannot place are refusals.
@@ -274,7 +635,56 @@ pub(crate) struct Topology {
     pub stackup: StackupFacts,
 }
 
+/// A physical component. A single zone UUID may contribute distinct fill islands.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct Island {
+    source: bool,
+    pins: Vec<String>,
+    objects: BTreeSet<Uuid>,
+    fills: Vec<(Uuid, Uuid, usize)>,
+}
+
 impl Topology {
+    /// Consume the original junctions only on an unreachable-load refusal. Join
+    /// resistive spans as well as contacts, and list the source component first.
+    /// Compacted edges alone miss shorted tracks, single-contact vias and fill.
+    pub(crate) fn disconnected(mut self, source: &str) -> Vec<Island> {
+        for edge in self.edges {
+            self.builder.join(edge.from, edge.to);
+        }
+        let source = self.builder.nodes[&NodeKey::Pad(source.to_owned())];
+        let source = self.builder.root(source);
+        let mut groups = BTreeMap::<usize, Island>::new();
+        for track in self.tracks {
+            let node = self.builder.nodes[&NodeKey::Point { layer: track.layer, x: track.start.x_nm, y: track.start.y_nm }];
+            groups.entry(self.builder.root(node)).or_default().objects.insert(track.id);
+        }
+        for via in self.vias {
+            if via.contacted.is_empty() {
+                let node = self.builder.parent.len();
+                self.builder.parent.push(node);
+                groups.entry(node).or_default().objects.insert(via.id);
+            }
+        }
+        for (key, node) in std::mem::take(&mut self.builder.nodes) {
+            let root = self.builder.root(node);
+            match key {
+                NodeKey::Pad(name) => groups.entry(root).or_default().pins.push(name),
+                NodeKey::ViaLayer { via, .. } => {
+                    groups.entry(root).or_default().objects.insert(via);
+                }
+                NodeKey::Zone { zone, layer, island } => {
+                    let group = groups.entry(root).or_default();
+                    group.objects.insert(zone);
+                    group.fills.push((zone, layer, island));
+                }
+                NodeKey::Point { .. } => {}
+            }
+        }
+        let source_island = groups.remove(&source).map(|island| Island { source: true, ..island });
+        source_island.into_iter().chain(groups.into_values()).collect()
+    }
+
     /// Model refusals found while placing contacts; see [`RoutedGraph::refusals`].
     pub(crate) fn refusals(&self) -> &[String] {
         &self.builder.refusals
@@ -328,18 +738,27 @@ impl Topology {
 /// copper resistivity for every edge. Edges on a layer without a finished copper
 /// thickness and barrels without a stackup distance are left out with a reason;
 /// an infeasible via drill is a refusal.
-pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Option<Uuid>, rise_k: f64) -> Result<RoutedGraph, CommandError> {
+pub(crate) fn build(
+    view: BoardView<'_>,
+    membership: usize,
+    persistent_net: Option<Uuid>,
+    rise_k: f64,
+) -> Result<(RoutedGraph, Topology), CommandError> {
     let mut topology = topology(view, membership, persistent_net, ZoneCopper::JoinFilled)?;
     if topology.capped {
         // Pad membership survives the cap — the request's pads are still on the
         // net — so the cap refusal is reported instead of a pad lookup failure.
-        return Ok(RoutedGraph {
-            node_count: topology.builder.parent.len(),
-            edges: Vec::new(),
-            pads: topology.raw_pads(),
-            refusals: topology.builder.refusals,
-            reasons: Vec::new(),
-        });
+        return Ok((
+            RoutedGraph {
+                node_count: topology.builder.parent.len(),
+                edges: Vec::new(),
+                pads: topology.raw_pads(),
+                via_drills_nm: BTreeMap::new(),
+                refusals: std::mem::take(&mut topology.builder.refusals),
+                reasons: Vec::new(),
+            },
+            topology,
+        ));
     }
     if topology.tracks.iter().any(|track| topology.stackup.thickness(track.layer).is_none()) {
         topology.builder.reason("a layer's finished copper thickness is unspecified");
@@ -347,14 +766,13 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
     let mut drills: BTreeMap<Uuid, i64> = BTreeMap::new();
     for via in &topology.vias {
         if !super::via_drill_is_feasible(via.drill_nm) {
-            topology.builder.refusal("a via drill is too small for the published plating range");
+            topology.builder.refusal("a via finished hole diameter must be positive");
             continue;
         }
         drills.insert(via.id, via.drill_nm);
     }
     let mut kept: Vec<(usize, usize, GraphEdge)> = Vec::new();
-    let edges = std::mem::take(&mut topology.edges);
-    for edge in edges {
+    for edge in &topology.edges {
         let graph_edge = |pessimistic_ohm: f64, optimistic_ohm: f64| GraphEdge {
             from: 0,
             to: 0,
@@ -362,6 +780,8 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
             optimistic_ohm,
             object: edge.object,
             kind: edge.kind,
+            layer: edge.layer,
+            barrel_to: edge.barrel_to,
         };
         match edge.kind {
             EdgeKind::Track | EdgeKind::Arc => {
@@ -378,7 +798,7 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
                     continue;
                 };
                 let super::Barrel::Range { pessimistic_ohm, optimistic_ohm } = super::via_barrel_bounds_ohm(drill_nm, height_nm, rise_k) else {
-                    topology.builder.refusal("a via drill is too small for the published plating range");
+                    topology.builder.refusal("a via barrel geometry is unsupported");
                     continue;
                 };
                 kept.push((edge.from, edge.to, graph_edge(pessimistic_ohm, optimistic_ohm)));
@@ -387,7 +807,9 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
     }
     let (node_count, edges, pads) = topology.compact(kept);
     let edges = edges.into_iter().map(|(from, to, edge)| GraphEdge { from, to, ..edge }).collect();
-    Ok(RoutedGraph { node_count, edges, pads, refusals: topology.builder.refusals, reasons: topology.builder.reasons })
+    let refusals = std::mem::take(&mut topology.builder.refusals);
+    let reasons = std::mem::take(&mut topology.builder.reasons);
+    Ok((RoutedGraph { node_count, edges, pads, via_drills_nm: drills, refusals, reasons }, topology))
 }
 
 /// How [`topology`] treats same-net zone copper.
@@ -518,7 +940,14 @@ pub(crate) fn topology_in(
         _ => fill.as_ref(),
     };
     let project = view.project();
-    let mut builder = Builder { nodes: BTreeMap::new(), parent: Vec::new(), splits: BTreeMap::new(), refusals: Vec::new(), reasons: Vec::new() };
+    let mut builder = Builder {
+        nodes: BTreeMap::new(),
+        parent: Vec::new(),
+        splits: BTreeMap::new(),
+        land_contacts: Vec::new(),
+        refusals: Vec::new(),
+        reasons: Vec::new(),
+    };
     let identity = |name: &str| name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()));
 
     // The net's copper: items carrying the membership directly, plus every item a
@@ -569,10 +998,10 @@ pub(crate) fn topology_in(
                 let id = identity(&item.name)?;
                 if let Some(track) = tracks.get(&id) {
                     let length_nm = track_length_nm(track);
-                    member_tracks.push(MemberTrack { layer: track.layer, kind: EdgeKind::Track, length_nm });
+                    member_tracks.push(MemberTrack { id, start: track.start, layer: track.layer, kind: EdgeKind::Track, length_nm });
                 } else if let Some(arc) = arcs.get(&id) {
                     let length_nm = item.contour.arc_geometry().map_or(0., |geometry| geometry.radius() * geometry.sweep());
-                    member_tracks.push(MemberTrack { layer: arc.layer, kind: EdgeKind::Arc, length_nm });
+                    member_tracks.push(MemberTrack { id, start: arc.start, layer: arc.layer, kind: EdgeKind::Arc, length_nm });
                 }
             }
             ObjectKind::Via => {
@@ -587,7 +1016,14 @@ pub(crate) fn topology_in(
     let stackup = StackupFacts::collect(project);
 
     if member_items.len() > MAX_NET_COPPER {
-        let mut builder = Builder { nodes: BTreeMap::new(), parent: Vec::new(), splits: BTreeMap::new(), refusals: Vec::new(), reasons: Vec::new() };
+        let mut builder = Builder {
+            nodes: BTreeMap::new(),
+            parent: Vec::new(),
+            splits: BTreeMap::new(),
+            land_contacts: Vec::new(),
+            refusals: Vec::new(),
+            reasons: Vec::new(),
+        };
         for &index in &member_items {
             let item = &geometry.items[index];
             if item.kind == ObjectKind::Pad {
@@ -647,13 +1083,30 @@ pub(crate) fn topology_in(
             join_pair(&mut builder, geometry, a, b, tracks, arcs)?;
         }
     }
+    // The drop model treats a land as an ideal conductor that shorts copper drawn inside
+    // it; the route measurements count that copper as drawn track length.
+    builder.resolve_land_contacts(zones != ZoneCopper::JoinFilled);
 
     // Zone islands join their contacted copper at zero resistance. A contacted
     // track with no endpoint inside the island crosses it, which the ideal-node
     // model cannot place, so it becomes a named reason.
+    let mut retained: Vec<(Uuid, Uuid, &Regions, usize)> = Vec::new();
     for (zone, island, contacts) in zone_joins {
         let zone_node = builder.node(NodeKey::Zone { zone: zone.id, layer: zone.layer, island });
         let Some(record) = zone.islands.get(island) else { continue };
+        // Match fill::join_contacts for direct overlaps on this net. Its final physical
+        // roots also include resistive routes, so using those roots here would short them.
+        for &(id, layer, region, node) in &retained {
+            if layer == zone.layer && id != zone.id {
+                let overlap = region
+                    .boolean(&record.region, Operation::Intersection)
+                    .map_err(|err| CommandError::Unavailable(format!("Join zones {id} and {}: {err}", zone.id)))?;
+                if !overlap.is_empty() {
+                    builder.join(node, zone_node);
+                }
+            }
+        }
+        retained.push((zone.id, zone.layer, &record.region, zone_node));
         for contact in contacts {
             let item = &geometry.items[contact];
             match item.kind {
@@ -1070,7 +1523,8 @@ fn straight_node(
 /// Join one overlapping same-net item pair at a shared contact point.
 ///
 /// The contact sits at the contours' shared point. A track or arc with an end
-/// inside the other item's pad or via copper joins at that end. Otherwise a
+/// inside the other item's pad or via copper is recorded as a land contact, joined
+/// by [`Builder::resolve_land_contacts`] after every pair is seen. Otherwise a
 /// splittable item whose own endpoint is within coordinate tolerance of the
 /// contact joins there, and otherwise splits at the contact; a mid-arc contact cannot place its split and becomes a reason. Pads
 /// and vias never split: the pad joins its node and the via joins one layer node
@@ -1108,6 +1562,16 @@ fn join_pair(
         }
         return Ok(());
     }
+    // A track end inside a pad or via joins there, wherever in the land it ends: the
+    // land's copper carries the connection, so the track's own length starts at its end,
+    // never at a split near the land's center. The join waits for every track-to-track
+    // contact, so pieces drawn wholly inside the land can stay on the route.
+    for (track, land) in [(a, b), (b, a)] {
+        if let Some(contact) = land_contact(builder, geometry, track, land, tracks, arcs)? {
+            builder.land_contacts.push(contact);
+            return Ok(());
+        }
+    }
     let contact_node = |builder: &mut Builder, item_index: usize| -> Result<Option<usize>, CommandError> {
         let item = &geometry.items[item_index];
         match item.kind {
@@ -1121,20 +1585,6 @@ fn join_pair(
                     (_, Some(arc)) => (arc.start, arc.end),
                     _ => return Err(CommandError::InvalidParams("unknown copper identity".into())),
                 };
-                // A track end inside a pad or via joins there, wherever in the land it
-                // ends: the land's copper carries the connection, so the track's own
-                // length starts at its end, never at a split near the land's center.
-                let other = &geometry.items[if item_index == a { b } else { a }];
-                if matches!(other.kind, ObjectKind::Pad | ObjectKind::Via) {
-                    let inside = [start, end]
-                        .into_iter()
-                        .map(|point| (point, other.contour.boundary_margin_nm(point)))
-                        .filter(|(_, margin)| *margin >= 0.)
-                        .max_by(|left, right| left.1.total_cmp(&right.1));
-                    if let Some((point, _)) = inside {
-                        return Ok(Some(builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm })));
-                    }
-                }
                 // This item's junction is on its own core: the exact meet point or
                 // its own nearest core point for a width-only overlap. Endpoints
                 // join within coordinate tolerance; every other on-core junction
@@ -1162,10 +1612,7 @@ fn join_pair(
                     }
                     let (cx, cy) = arc_geometry.center();
                     let angle = (contact.y_nm as f64 - cy).atan2(contact.x_nm as f64 - cx);
-                    let offset = match arc_geometry.direction() {
-                        Direction::Clockwise => (angle - arc_geometry.start_angle()).rem_euclid(std::f64::consts::TAU),
-                        Direction::Counterclockwise => (arc_geometry.start_angle() - angle).rem_euclid(std::f64::consts::TAU),
-                    };
+                    let offset = sweep_offset(arc_geometry, angle);
                     let node = builder.node(NodeKey::Point { layer, x: contact.x_nm, y: contact.y_nm });
                     builder.splits.entry(item_index).or_default().push(Split { parameter: offset, node });
                     return Ok(Some(node));
@@ -1218,6 +1665,64 @@ fn join_pair(
     Ok(())
 }
 
+/// The land contact of a track with an end inside a pad or via land: the land's node and
+/// every end of the track inside it with its depth. An end counts as inside when the
+/// track's copper around it reaches the land, that is within half the track width outside
+/// the land's boundary, where its depth is negative. `None` when `track` is not a track,
+/// `land` is not a pad or via, or no end of the track reaches the land. A via's node is its
+/// node on the track's layer, which marks that layer as contacted.
+fn land_contact(
+    builder: &mut Builder,
+    geometry: &BoardGeometry,
+    track: usize,
+    land: usize,
+    tracks: &BTreeMap<Uuid, &Track>,
+    arcs: &BTreeMap<Uuid, &ArcTrack>,
+) -> Result<Option<LandContact>, CommandError> {
+    let (item, other) = (&geometry.items[track], &geometry.items[land]);
+    if item.kind != ObjectKind::Track || !matches!(other.kind, ObjectKind::Pad | ObjectKind::Via) {
+        return Ok(None);
+    }
+    let Some(&layer) = item.layers.first() else { return Ok(None) };
+    let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
+    let (start, end, width_nm) = match (tracks.get(&id), arcs.get(&id)) {
+        (Some(track), _) => (track.start, track.end, track.width_nm),
+        (_, Some(arc)) => (arc.start, arc.end, arc.width_nm),
+        _ => return Err(CommandError::InvalidParams("unknown copper identity".into())),
+    };
+    // An end whose round cap reaches the land counts as inside it, so a joint drawn on or
+    // just past the land's edge behaves like one just inside it rather than splitting the
+    // next track at the overlap.
+    let reach = -(width_nm as f64 / 2.);
+    let inside: Vec<(Point, f64)> = (if start == end { vec![start] } else { vec![start, end] })
+        .into_iter()
+        .map(|point| (point, other.contour.boundary_margin_nm(point)))
+        .filter(|(_, margin)| *margin >= reach)
+        .collect();
+    if inside.is_empty() {
+        return Ok(None);
+    }
+    let land = match other.kind {
+        ObjectKind::Via => {
+            let via = other.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
+            builder.via_layer(via, layer)
+        }
+        _ => builder.node(NodeKey::Pad(other.name.clone())),
+    };
+    let ends = inside.into_iter().map(|(point, margin)| (builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm }), margin)).collect();
+    let shape = if tracks.contains_key(&id) {
+        CopperShape::Straight
+    } else {
+        item.contour.arc_geometry().map_or(CopperShape::EndsOnly, |arc| CopperShape::Arc(*arc))
+    };
+    let copper = PieceCopper { layer, from: start, to: end, shape };
+    let bounds = other.contour.bounds();
+    let centre = ((bounds[0] + bounds[2]) / 2., (bounds[1] + bounds[3]) / 2.);
+    let start = builder.node(NodeKey::Point { layer, x: start.x_nm, y: start.y_nm });
+    let end = builder.node(NodeKey::Point { layer, x: end.x_nm, y: end.y_nm });
+    Ok(Some(LandContact { land, track, start, end, ends, centre, copper }))
+}
+
 /// The stackup distance between two copper layers, in nanometres, when every
 /// stratum between them has a specified thickness.
 fn stackup_distance(strata: &[Option<i64>], stratum_layers: &[Option<Uuid>], a: Uuid, b: Uuid) -> Option<i64> {
@@ -1234,8 +1739,22 @@ fn stackup_distance(strata: &[Option<i64>], stratum_layers: &[Option<Uuid>], a: 
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NET_COPPER, stackup_distance};
+    use super::{CopperShape, MAX_NET_COPPER, PieceCopper, nearest_to_centre, stackup_distance};
+    use crate::schematic::Point;
     use uuid::Uuid;
+
+    /// Two ends equally far from the centre resolve to the lower coordinates, whichever end the
+    /// track starts from, so the join cannot depend on how the copper was drawn or split.
+    #[test]
+    fn an_equal_distance_tie_goes_to_the_lower_coordinates() {
+        let low = Point { x_nm: -1_000, y_nm: 0 };
+        let high = Point { x_nm: 1_000, y_nm: 0 };
+        for (from, to) in [(low, high), (high, low)] {
+            let copper = PieceCopper { layer: Uuid::from_u128(1), from, to, shape: CopperShape::EndsOnly };
+            let (distance, _, point) = nearest_to_centre(&copper, &[(0., 0.)]).unwrap();
+            assert_eq!((distance, point), (1_000_000., (-1_000., 0.)));
+        }
+    }
 
     /// Partial barrel heights come from the strata strictly between the copper
     /// layers, and one unknown dielectric leaves the distance unknown.
