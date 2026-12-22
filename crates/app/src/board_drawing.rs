@@ -20,8 +20,8 @@ use pcbcraft_engine::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Lines and rectangles use the active layer. Arcs and circles use Board Outline. A code carries its own silkscreen layer. Copper becomes conductive segments;
-/// technical layers retain independently editable graphics with physical stroke widths.
+/// Lines and rectangles use the active layer. Arcs and circles use any active layer except copper.
+/// A code carries its own silkscreen layer. Copper becomes conductive segments; technical layers retain independently editable graphics with physical stroke widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
     Lines,
@@ -108,10 +108,10 @@ impl Edit {
     }
 }
 
-/// Only standalone outline curves expose a center grip for translation.
-fn radial_center(view: BoardView<'_>, drawing: &Drawing) -> Option<Point> {
-    if drawing.arcs.is_empty() || drawing.is_anchored() || !view.layers().iter().any(|l| l.id == drawing.layer && l.purpose == LayerPurpose::Outline)
-    {
+/// The center of a circle or a single arc on any drawing layer. These shapes move by their
+/// center grip and resize by their rim; compound paths with arcs have no radial center.
+fn radial_center(drawing: &Drawing) -> Option<Point> {
+    if drawing.arcs.is_empty() || drawing.is_anchored() {
         return None;
     }
     drawing.single_arc().map(|_| drawing.arcs[0].center).or_else(|| pcbcraft_engine::board::circular_guide::drawing_geometry(drawing).map(|x| x.0))
@@ -424,7 +424,13 @@ pub(super) fn can_draw(view: BoardView<'_>, active: Option<&str>, hidden: &BTree
     view.layers().iter().any(|layer| active == Some(layer.id.to_string().as_str()) && !hidden.contains(&layer.id.to_string()))
 }
 
-/// Curve authoring is restricted to the board profile, including interior cutouts.
+/// Whether circles and arcs can be drawn on the active layer: every layer except copper, which
+/// takes validated conductive paths instead. Visibility is checked by [`can_draw`].
+pub(super) fn curve_active(view: BoardView<'_>, active: Option<&str>) -> bool {
+    view.layers().iter().any(|layer| layer.purpose != LayerPurpose::Copper && active == Some(layer.id.to_string().as_str()))
+}
+
+/// Whether the active layer is the board profile, which also holds interior cutouts.
 pub(super) fn outline_active(view: BoardView<'_>, active: Option<&str>) -> bool {
     view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Outline && active == Some(layer.id.to_string().as_str()))
 }
@@ -507,7 +513,7 @@ fn drag_target<'a>(
         Some((drawing, drawing.arcs.is_empty().then_some(handle)))
     };
     selected
-        .filter(|d| radial_center(view, d).is_some_and(|c| camera.screen(c, rect).distance(pointer) <= 6.))
+        .filter(|d| radial_center(d).is_some_and(|c| camera.screen(c, rect).distance(pointer) <= 6.))
         .map(|d| (d, None))
         .or_else(|| selected.and_then(handle))
         .or_else(|| drawings.iter().rev().find_map(handle))
@@ -562,6 +568,17 @@ pub(super) fn edge_choices(
         .rev()
         .filter(move |drawing| !hidden.contains(&drawing.layer.to_string()) && hit(pointer, camera, rect, view, drawing))
         .map(|drawing| drawing.id)
+}
+
+/// The first arc edge of `drawing` under the pointer, within five screen pixels of its stroke.
+pub(super) fn arc_edge_at(drawing: &Drawing, pointer: Pos2, camera: &Camera, rect: Rect) -> Option<usize> {
+    let p = camera.unsnapped(pointer, rect);
+    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    let tolerance = f64::from(5. / scale + drawing.stroke_nm.unwrap_or_default() as f32 * 0.5);
+    let near = |arc: &&pcbcraft_engine::board::drawing::DrawingArc| {
+        drawing.arc_geometry(arc).is_ok_and(|a| a.distance_to_point((p.x_nm as f64, p.y_nm as f64)) <= tolerance)
+    };
+    drawing.arcs.iter().find(near).map(|arc| arc.edge)
 }
 
 /// The closure hit is screen-space and takes priority over the snapped cursor.
@@ -746,7 +763,7 @@ pub(super) fn interact(
                     Some(layer.id.to_string()).as_deref() == active && layer.purpose == LayerPurpose::Copper
                 };
                 can_draw(view, active, hidden)
-                    && (!matches!(tool, Tool::Circle | Tool::Arc) || outline_active(view, active))
+                    && (!matches!(tool, Tool::Circle | Tool::Arc) || curve_active(view, active))
                     && (!state.zone || view.layers().iter().any(copper))
             }
         };
@@ -876,7 +893,7 @@ pub(super) fn interact(
             && let Some((drawing, handle)) =
                 if move_requested { selected.map(|drawing| (drawing, None)) } else { drag_target(origin, camera, rect, view, selected, &drawings) }
         {
-            let radial = radial_center(view, drawing)
+            let radial = radial_center(drawing)
                 .filter(|center| !move_requested && camera.screen(*center, rect).distance(origin) > 6. && hit(origin, camera, rect, view, drawing))
                 .map(|center| RadialDrag { center, last: None });
             let resize = match handle {
@@ -963,13 +980,8 @@ pub(super) fn interact(
                         state.dimensions.pick(source, handle);
                     }
                 } else if drawing.closed && drawing.points.len() >= 4 {
-                    let p = camera.unsnapped(at, rect);
-                    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-                    let tolerance = 5. / scale + drawing.stroke_nm.unwrap_or_default() as f32 * 0.5;
-                    if let Some(arc) = drawing.arcs.iter().find(|arc| {
-                        drawing.arc_geometry(arc).is_ok_and(|a| a.distance_to_point((p.x_nm as f64, p.y_nm as f64)) <= f64::from(tolerance))
-                    }) {
-                        state.dimensions.pick(source, Handle::Edge(arc.edge));
+                    if let Some(edge) = arc_edge_at(drawing, at, camera, rect) {
+                        state.dimensions.pick(source, Handle::Edge(edge));
                     } else if response.double_clicked()
                         && let Some(Handle::Vertex(i)) = (Canvas { camera, rect }).handle(at, path(drawing))
                         && pcbcraft_engine::board::drawing::eligible_corners(drawing).contains(&i)
@@ -1077,11 +1089,9 @@ pub(super) fn paint(
         let drawing_preview = preview_state != PreviewState::Solid && is_preview;
         if !state.zone
             && ((drawing.closed && drawing.arcs.is_empty())
+                || radial_center(&drawing).is_some()
                 || (layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline)
-                    && (drawing.arcs.is_empty()
-                        || drawing.closed
-                        || drawing.single_arc().is_some()
-                        || pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing).is_some())))
+                    && (drawing.arcs.is_empty() || drawing.closed)))
             && !drawing.is_anchored()
             && state.selected.as_ref() == Some(&drawing.id.to_string())
         {
@@ -1124,7 +1134,7 @@ pub(super) fn paint(
         }
         if selected
             && !state.zone
-            && let Some(center) = radial_center(view, &drawing)
+            && let Some(center) = radial_center(&drawing)
         {
             pcbcraft_chrome::board::vertex_handles(painter, [camera.screen(center, rect)], pcbcraft_chrome::canvas_scheme::active().selection);
         }

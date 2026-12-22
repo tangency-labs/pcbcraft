@@ -527,12 +527,13 @@ impl Session {
 impl BoardView<'_> {
     /// Project a solved radius onto the existing pair of semicircles, keeping the centre,
     /// seam direction and winding. The caller commits these points with the original arcs
-    /// through the revision-checked drawing command.
+    /// through the revision-checked drawing command. A Board Outline circle may not cross or
+    /// jump past another outline or cutout; circles on other layers have no such neighbours.
     pub fn preview_circle_radius(self, id: Uuid, radius_nm: i64) -> Result<Drawing, String> {
         use crate::board::{circular_guide::drawing_geometry, geometry::arcs_meet};
         let mut data = Drawings::capture(self);
         let layers: BTreeSet<_> = self.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
-        let item = data.items.iter_mut().find(|d| d.id == id && layers.contains(&d.layer)).ok_or("Select a board outline circle.")?;
+        let item = data.items.iter_mut().find(|d| d.id == id).ok_or("Select a circle.")?;
         let (center, old) = drawing_geometry(item).ok_or("Expected a circle made of two semicircles.")?;
         if !(1..=MAX_CENTER_NM).contains(&radius_nm) {
             return Err("The radius is outside the board coordinate range.".into());
@@ -546,6 +547,9 @@ impl BoardView<'_> {
         }
         let candidate = item.clone();
         data.validate(self.project())?;
+        if !layers.contains(&candidate.layer) {
+            return Ok(candidate);
+        }
         // Check both exact semicircles and reject a change of nesting even if an edit
         // jumps entirely past a neighbouring cutout without touching its final position.
         let others = data.items.iter().filter(|d| d.id != id && layers.contains(&d.layer) && !d.is_anchored());

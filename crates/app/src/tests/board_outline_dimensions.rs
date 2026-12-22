@@ -406,7 +406,7 @@ fn place_and_drive_curves() {
     for circle in [true, false] {
         let (mut h, _) = selected_outline(&[(0, 0), (40, 0), (40, 30), (0, 30)]);
         click(&mut h, "Draw");
-        click(&mut h, if circle { "Draw circle on Board Outline" } else { "Draw arc by center, start and end direction" });
+        click(&mut h, if circle { "Draw circle on active layer" } else { "Draw arc by center, start and end direction" });
         pick(&mut h, 20, 15);
         pick(&mut h, 25, 15);
         if !circle {
@@ -496,7 +496,7 @@ fn drag_curves_by_rim_and_center() {
         let (mut h, _) = selected_outline(&[(0, 0), (40, 0), (40, 30), (0, 30)]);
         h.state_mut().views.active.camera.set_snap_nm(100_000);
         click(&mut h, "Draw");
-        click(&mut h, if circle { "Draw circle on Board Outline" } else { "Draw arc by center, start and end direction" });
+        click(&mut h, if circle { "Draw circle on active layer" } else { "Draw arc by center, start and end direction" });
         pick(&mut h, 20, 15);
         pick(&mut h, 25, 15);
         if !circle {
