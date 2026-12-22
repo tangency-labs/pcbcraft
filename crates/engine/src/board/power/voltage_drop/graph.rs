@@ -1359,8 +1359,8 @@ pub(crate) fn topology_in(
 fn join_width_contacts(
     builder: &mut Builder,
     geometry: &BoardGeometry,
-    tracks: &BTreeMap<Uuid, &Track>,
-    arcs: &BTreeMap<Uuid, &ArcTrack>,
+    tracks: &ById<'_, Track>,
+    arcs: &ById<'_, ArcTrack>,
 ) -> Result<(), CommandError> {
     let pending = std::mem::take(&mut builder.width_contacts);
     if pending.is_empty() {
