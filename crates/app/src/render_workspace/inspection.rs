@@ -129,6 +129,8 @@ pub(super) enum NetEmphasis {
 
 #[derive(Default)]
 pub(super) struct Picker {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub components: ComponentSearch,
     revision: Option<u64>,
     query: String,
     nets: Vec<(String, usize)>,
@@ -194,6 +196,98 @@ impl Picker {
         if !any {
             ui.weak("No matching nets");
         }
+        choice
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(super) struct ComponentSearch {
+    open: bool,
+    query: String,
+    revision: Option<u64>,
+    rows: Vec<(String, String, String)>,
+    matches: Vec<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ComponentSearch {
+    /// Index only placed items, joining manufacturer data by component ID rather than designator.
+    fn index(&mut self, project: &pcbcraft_engine::Project, board: BoardView<'_>) {
+        let parts: BTreeMap<_, _> = project.components().map(|part| (part.id(), part)).collect();
+        self.rows = board
+            .footprints()
+            .map(|fp| {
+                let mut label = format!("{}  {}", fp.reference, fp.value);
+                if let Some(part) = parts.get(&fp.component) {
+                    let field = part.metadata.fields.get("manufacturer_part_number").map(|f| f.value.as_str());
+                    let selected = part.part.as_ref().and_then(|p| p.manufacturer.as_ref()).map(|m| m.mpn.as_str());
+                    for mpn in field.into_iter().chain(selected) {
+                        if !mpn.is_empty() && !label.ends_with(mpn) {
+                            label.push_str("  ");
+                            label.push_str(mpn);
+                        }
+                    }
+                }
+                let key = label.to_lowercase();
+                (fp.id, label, key)
+            })
+            .collect();
+        self.rows.sort_by(|a, b| a.2.cmp(&b.2));
+    }
+
+    /// The pane resets its inspector when switching boards. Defer the index until expanded.
+    pub fn show(&mut self, ui: &mut egui::Ui, project: &pcbcraft_engine::Project, board: BoardView<'_>, revision: u64) -> Option<String> {
+        ui.separator();
+        let header = ui.selectable_label(self.open, "Components");
+        pcbcraft_chrome::automation::publish(ui, &header, "render:components");
+        if header.clicked() {
+            self.open = !self.open;
+        }
+        if !self.open {
+            return None;
+        }
+        let refresh = self.revision != Some(revision);
+        if refresh {
+            self.index(project, board);
+            self.revision = Some(revision);
+        }
+        let changed = pcbcraft_chrome::controls::search(
+            ui,
+            ui.scope_id().with("component_filter"),
+            &mut self.query,
+            "Reference, value or MPN",
+            "Search 3D components",
+        )
+        .changed();
+        if refresh || changed {
+            let query = self.query.trim().to_lowercase();
+            self.matches = self.rows.iter().enumerate().filter_map(|(i, (_, _, key))| key.contains(&query).then_some(i)).collect();
+        }
+        if self.matches.is_empty() {
+            ui.weak("No matching components");
+            return None;
+        }
+        let height = ui.spacing().interact_size.y;
+        let mut list = egui::ScrollArea::vertical().id_salt("component_matches").max_height(height * 6.0);
+        if changed {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        let mut choice = None;
+        list.show_rows(ui, height, self.matches.len(), |ui, range| {
+            for &index in &self.matches[range] {
+                let (id, label, _) = &self.rows[index];
+                let row = ui
+                    .push_id(id, |ui| {
+                        ui.add_sized([ui.available_width(), height], egui::Button::selectable(false, label).truncate()).on_hover_text(label)
+                    })
+                    .inner;
+                pcbcraft_chrome::automation::publish(ui, &row, format!("render:component:{id}"));
+                if row.clicked() {
+                    choice = Some(id.clone());
+                }
+            }
+        });
         choice
     }
 }

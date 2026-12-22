@@ -86,7 +86,23 @@ Live MCP clients control the same 3D render pane through
 `view.set_render_orientation`, `view.fit`, `view.zoom_to_selection`,
 `view.set_render_card`, `view.set_render_visibility` and `view.set_layer`.
 
+## Finding a component on desktop
+
+In the 3D **Browser**, expand **Components** and search by reference, value
+or manufacturer part number. The search ignores case and lists placements
+on the displayed board. Choose a result to frame its body or visible pads
+in the current orientation. If PCB Layout is open for the same board, the
+result also selects its footprint subject to the layout's selection filters.
+
+Live clients can discover `render:components`, `field:Search 3D components`
+and visible results such as `render:component:footprint-5` with `ui.handles`.
+
 ## Net Inspector and opacity
+
+On desktop, hover over an exposed pad in the focused 3D pane and press
+**Backtick** to highlight its net across views. Press it over empty space
+to clear the highlight. If a component covers the land, hide **Components**
+in the visibility filters first. Clicking a part still selects its footprint.
 
 Open the [Sensor Node example](../../examples/sensor-node.pc) and display
 **3D render** beside the schematic and PCB Layout. In the 3D **Browser**,

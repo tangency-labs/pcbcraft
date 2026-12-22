@@ -10451,6 +10451,44 @@ fn opposite_silk_precedes_active_track() {
     assert!(silk < order(path[0], path[1]));
 }
 
+/// A named Browser search narrows the actual placement choices without editing the design.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn render_workspace_finds_placed_components() {
+    use super::assembly_export::{command, live_click};
+    let mut h = routable_connected("resistor-0402", 10_160_000, &["1"], 4);
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    let layout = h.state().views.active.id();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let layer = board.layers().into_iter().find(|l| l.purpose == engine::board::setup::LayerPurpose::Outline).unwrap().id;
+    let fp = board.footprints().find(|f| f.reference == "R2").unwrap();
+    let id = fp.id;
+    let points = [(-5_000_000, -5_000_000), (20_000_000, -5_000_000), (20_000_000, 5_000_000), (-5_000_000, 5_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    h.state_mut()
+        .session
+        .apply(engine::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"stroke_nm":250_000,"expected_revision":revision}))
+        .unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    crate::render_workspace::wait_for_preview(&mut h);
+    h.run_steps(3);
+    live_click(&mut h, "render:components");
+    live_click(&mut h, "field:Search 3D components");
+    h.get_by_label("Search 3D components").type_text("r2");
+    h.run();
+    let results = command(&mut h, "ui.handles", json!({"window":0,"prefix":"render:component:"})).unwrap();
+    let handle = format!("render:component:{id}");
+    assert_eq!(results["handles"].as_array().unwrap().len(), 1, "{results}");
+    assert_eq!(results["handles"][0]["name"], handle);
+    live_click(&mut h, &handle);
+    assert_eq!(h.state().views.view(layout).unwrap().board.selection, BTreeSet::from([id]));
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// Check cross-probing and follow preferences across editors and a four-layer render without edits.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

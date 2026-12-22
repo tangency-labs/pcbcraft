@@ -458,6 +458,13 @@ impl State {
     /// replacement rebuilds. The substrate hides what is behind it unless it is hidden itself.
     #[cfg(not(target_arch = "wasm32"))]
     fn pick_at(&self, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
+        self.hit_at(canvas, pointer, false).map(|hit| hit.0)
+    }
+
+    /// Probe exposed lands even on modeled parts. Ordinary selection keeps the cheaper
+    /// body-first path and only resolves pad geometry for parts without bodies.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hit_at(&self, canvas: Rect, pointer: egui::Pos2, probe: bool) -> Option<(u64, Option<usize>)> {
         let substrate = self.substrate()?;
         let (board, source) = self.displayed_frame()?;
         let frame = source.request;
@@ -468,10 +475,10 @@ impl State {
             f64::from(canvas.height()),
         );
         let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
-        let unbodied: BTreeSet<String> =
-            board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
-        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &unbodied);
-        pick::pick(
+        let candidates: BTreeSet<String> =
+            board.footprint_ids().filter(|id| probe || pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
+        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &candidates);
+        pick::nearest(
             origin,
             direction,
             self.bodies.as_deref(),
@@ -514,6 +521,16 @@ impl State {
     fn selection_frame(&self, highlight: &BTreeSet<u64>) -> Option<Bounds> {
         let bounds = pick::union(&self.selection_boxes(highlight));
         (!bounds.is_empty()).then_some(bounds)
+    }
+
+    /// Queue the same camera operation for a Browser result and Zoom to Selection.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn frame_parts(&mut self, parts: BTreeSet<u64>) {
+        self.fit = false;
+        self.partial_fit = None;
+        self.frame = Some(parts);
+        self.zoom_notice = None;
+        self.trace.clear_frames();
     }
 
     /// The worker repaints on the next upload. Wait for it rather than losing a zoom
@@ -840,11 +857,7 @@ impl PcbApp {
         if state.selection_frame(&highlight).is_none() {
             return Err("The 3D view has not shown the selected parts yet".into());
         }
-        state.fit = false;
-        state.partial_fit = None;
-        state.frame = Some(highlight);
-        state.zoom_notice = None;
-        state.trace.clear_frames();
+        state.frame_parts(highlight);
         self.repaint_editors(ctx);
         Ok(())
     }
@@ -1235,6 +1248,8 @@ impl PcbApp {
         let mut clicked = None;
         let mut frame_selection = false;
         let probe = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership.map(|index| (index, probe.name.clone())));
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut component_choice = None;
         let mut net_choice = None;
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let snapshot = self.session.snapshot();
@@ -1257,6 +1272,10 @@ impl PcbApp {
             let (rect, toggle, board_choice) =
                 chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target, |ui| {
                     if let Some(board) = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target))) {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(project) = snapshot.as_deref() {
+                            component_choice = state.inspector.components.show(ui, project, board, self.session.revision());
+                        }
                         let emphasis = state.net_emphasis(state.inspection.net, &self.session);
                         net_choice = state.inspector.show(ui, board, self.session.revision(), probe.as_ref(), emphasis);
                     }
@@ -1456,6 +1475,24 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 clicked = click;
+                if focused
+                    && !blocked
+                    && ui.is_enabled()
+                    && !dragging
+                    && ui.input(|input| input.focused && !input.pointer.any_down())
+                    && !ui.ctx().egui_wants_keyboard_input()
+                    && !egui::Popup::is_any_open(ui.ctx())
+                    && let Some(pos) = ui.input(|input| input.pointer.hover_pos())
+                    && ui.rect_contains_pointer(canvas)
+                    && !cards.iter().any(|rect| rect.contains(pos))
+                    && self.keymap.consume(ui.ctx(), crate::keymap::VIEW_HIGHLIGHT_NET)
+                {
+                    if state.preview_current(&self.session) {
+                        net_choice = Some(state.hit_at(canvas, pos, true).and_then(|hit| hit.1));
+                    } else {
+                        self.message = Some("Wait for the 3D preview to update before probing a pad.".into());
+                    }
+                }
             }
             #[cfg(target_arch = "wasm32")]
             let _ = click;
@@ -1611,6 +1648,24 @@ impl PcbApp {
                     let progress = self.render_worker.preview_progress(current).unwrap_or("Waiting for 3D preview…");
                     chrome::render_notice(ui, canvas, progress, true);
                 }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(placement) = component_choice
+            && let Some(number) = pick::footprint_number(&placement)
+        {
+            let parts = BTreeSet::from([number]);
+            if !state.preview_current(&self.session) || state.selection_frame(&parts).is_none() {
+                self.message = Some("This component is hidden or its preview is still loading.".into());
+            } else {
+                state.frame_parts(parts);
+                if self.views.render_edit_selection(id, &self.session).is_ok()
+                    && let Err(error) =
+                        self.views.select_from_render(id, BTreeSet::from([placement]), &self.session, self.preferences.selection_follow)
+                {
+                    self.message = Some(error);
+                }
+                self.repaint_editors(ui.ctx());
             }
         }
         if focused && let Some(host) = self.views.hosts.get_mut(&host) {
