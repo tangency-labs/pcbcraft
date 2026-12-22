@@ -905,3 +905,33 @@ fn port_direction_uses_the_selected_alternate_pin_function() {
     assert_eq!(selected_function(&s).as_deref(), Some("TX"));
     assert_eq!(port_direction(&mut s), json!("output"));
 }
+
+/// Junctions on any sheet with a single wire, as ERC's dangling-wire rule sees them.
+fn free_junctions(s: &Session) -> usize {
+    let project = s.project().unwrap();
+    project
+        .sheets()
+        .map(|sheet| {
+            let view = project.for_sheet(sheet.target).unwrap();
+            view.junctions.keys().filter(|id| view.wire_end_degree(**id) == 1).count()
+        })
+        .sum()
+}
+
+/// Moving a connector and two capacitors of the `dual-led` example to a new sheet leaves no
+/// wire on the parent ending where a moved pin was: the sheet pin is wired to each point a cut
+/// wire left from, so no junction is left with a single wire, and merging back keeps it so (#1971).
+#[test]
+fn split_leaves_no_dangling_stub_where_a_moved_pin_was() {
+    let mut s = Session::default();
+    s.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../../examples/dual-led.pc")).unwrap().project);
+    let before = free_junctions(&s);
+    let of = |kind: &str| -> Vec<String> {
+        s.project().unwrap().symbols().iter().filter(|symbol| symbol.definition.id == kind).map(|symbol| symbol.id()).collect()
+    };
+    let (connectors, capacitors) = (of("connector"), of("capacitor"));
+    let root = s.project().unwrap().sheets().next().unwrap().target.id();
+    let items = json!({"symbols":[connectors[0], capacitors[2], capacitors[3]],"wires":[]});
+    apply(&mut s, SPLIT, json!({"items":items,"name":"Input","sheet":root}));
+    assert_eq!(free_junctions(&s), before, "the split leaves a wire ending where a moved pin was");
+}
