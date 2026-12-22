@@ -22,6 +22,9 @@ pub struct ComponentInstance {
     pub id: u64,
     pub reference_number: usize,
     pub reference: String,
+    /// Only explicitly chosen properties; absence follows the drawing.
+    #[serde(default, skip_serializing_if = "super::InstanceOverrides::is_empty")]
+    pub overrides: super::InstanceOverrides,
 }
 
 /// One designator change in a channel naming preview.
@@ -135,6 +138,7 @@ impl Project {
                 id: part.ordinal,
                 reference_number: part.reference_number,
                 reference: part.reference.clone(),
+                overrides: Default::default(),
             });
         }
         let mut channels = Vec::with_capacity(count - 1);
@@ -163,8 +167,9 @@ impl Project {
     /// Preview naming an existing expansion with another scheme, or with none. Uses,
     /// occurrences, part IDs and the channel order stay; only the designators and ordinals of
     /// parts in channels 2 and later and the names of local net copies are re-rendered, with the
-    /// same collision refusals as [`Project::repeat_sheet_named`]. Nothing is applied: the
-    /// caller adopts the returned records or discards them.
+    /// same collision refusals as [`Project::repeat_sheet_named`]. Per-instance overrides are
+    /// kept on their bindings without resolving them, so a stale override does not block
+    /// renaming. Nothing is applied: the caller adopts the returned records or discards them.
     pub fn rename_channels(&self, records: &Instances, naming: Option<ChannelNaming>) -> Result<ChannelRenames, String> {
         if let Some(naming) = &naming {
             naming.check()?;
@@ -187,13 +192,14 @@ impl Project {
                 if part.reference != row.reference {
                     designators.push(DesignatorRename { id: row.id, from: row.reference.clone(), to: part.reference.clone() });
                 }
-                *row = part;
+                row.reference = part.reference;
+                row.reference_number = part.reference_number;
             }
         }
         designators.sort_by_key(|rename| rename.id);
         next.channel_naming = naming;
-        let before = self.instance_netlist(records)?;
-        let after = self.instance_netlist(&next)?;
+        let before = self.expand_instance_netlist(records, false)?;
+        let after = self.expand_instance_netlist(&next, false)?;
         if before.nets.len() != after.nets.len() || before.nets.iter().zip(&after.nets).any(|(old, new)| old.terminals != new.terminals) {
             return Err("Channel renaming changed the net structure.".into());
         }
@@ -261,7 +267,14 @@ impl Project {
                         (number, format!("{prefix}{number}"))
                     }
                 };
-                parts.push(ComponentInstance { circuit_use, definition, id: id(circuit_use, definition)?, reference_number, reference });
+                parts.push(ComponentInstance {
+                    circuit_use,
+                    definition,
+                    id: id(circuit_use, definition)?,
+                    reference_number,
+                    reference,
+                    overrides: Default::default(),
+                });
             }
         }
         Ok(parts)
@@ -293,7 +306,7 @@ impl Project {
     /// expansion must never fall back to the first occurrence of a definition. Designators of
     /// added parts must equal their naming scheme's rendering. Returns the channel sheet and
     /// the channel index of each added use that has parts.
-    fn validate_channels(&self, records: &Instances) -> Result<(SheetTarget, BTreeMap<Uuid, usize>), String> {
+    pub(super) fn validate_channels(&self, records: &Instances) -> Result<(SheetTarget, BTreeMap<Uuid, usize>), String> {
         let naming = records.channel_naming.as_ref();
         if let Some(naming) = naming {
             naming.check()?;
@@ -405,6 +418,14 @@ impl Project {
     /// name that already exists or exceeds the net name limit is refused. An unnamed lone
     /// terminal is unconnected in every channel, and a placeholder name is never suffixed.
     pub fn instance_netlist(&self, records: &Instances) -> Result<Netlist, String> {
+        self.expand_instance_netlist(records, true)
+    }
+
+    /// Expand a channel model into its netlist. When `apply_overrides` is false, skip
+    /// per-instance override resolution so structural checks such as [`Project::rename_channels`]
+    /// stay independent of stale pinned-part overrides while still validating channel bindings,
+    /// connectivity, and generated net names.
+    fn expand_instance_netlist(&self, records: &Instances, apply_overrides: bool) -> Result<Netlist, String> {
         if records == &self.sheet_instances() {
             return Ok(self.netlist()?.netlist);
         }
@@ -433,7 +454,7 @@ impl Project {
         let originals = result.components.len();
         let nets = result.nets.len();
         let unconnected = result.unconnected.len();
-        let order: BTreeMap<_, _> = records.component_instances.iter().map(|p| (format!("component-{}", p.id), p.id)).collect();
+        let order: BTreeMap<_, _> = records.component_instances.iter().map(|p| (format!("component-{}", p.id), p)).collect();
         let mut names: BTreeSet<String> = match naming {
             Some(_) => result.nets.iter().flat_map(|net| std::iter::once(&net.name).chain(&net.names)).cloned().collect(),
             None => BTreeSet::new(),
@@ -494,11 +515,16 @@ impl Project {
         }
         // Keep the native netlist's numeric component and definition-pin order even if a
         // serialized model's uses or component rows were reordered.
-        result.components.sort_by_key(|part| order[&part.id]);
+        result.components.sort_by_key(|part| order[&part.id].id);
         let mut terminal_order = BTreeMap::new();
-        for part in &result.components {
+        for part in &mut result.components {
+            // Apply after expansion so an override on the original cannot leak into a copy.
+            let row = order[&part.id];
+            if apply_overrides && !row.overrides.is_empty() {
+                part.value = self.resolve_instance(row)?.value;
+            }
             for (index, pin) in part.terminals.iter().enumerate() {
-                terminal_order.insert(TerminalRef { part: part.id.clone(), terminal: pin.terminal.clone() }, (order[&part.id], index));
+                terminal_order.insert(TerminalRef { part: part.id.clone(), terminal: pin.terminal.clone() }, (row.id, index));
             }
         }
         for net in &mut result.nets {
