@@ -177,8 +177,9 @@ fn joins_openly(route: &Route, leg: [Point; 2], other: [Point; 2]) -> bool {
 /// Whether a new leg of half-width `radius` may touch a circular track of its net. As
 /// [`joins_openly`] asks for a straight track, the leg ends on a point that was already part of
 /// the route, here the start or the end of the arc, and leaves it at 45° or more from the arc.
-/// The rest of the leg stays off the arc's copper, so it cannot cross the arc farther along or
-/// move the contact along it.
+/// The leg stays out of reach of the arc's other end, and past the joint it stays off the arc's
+/// copper, so it cannot reach a small arc's far end, cross the arc farther along or move the
+/// contact along it.
 fn joins_arc_end(route: &Route, leg: [Point; 2], arc: &ArcGeometry, radius: f64) -> bool {
     let (center_x, center_y) = arc.center();
     [(leg[0], leg[1]), (leg[1], leg[0])].into_iter().filter(|&(at, _)| route.holds(at)).any(|(at, away)| {
@@ -195,6 +196,12 @@ fn joins_arc_end(route: &Route, leg: [Point; 2], arc: &ArcGeometry, radius: f64)
         let (dx, dy) = ((away.x_nm - at.x_nm) as f64, (away.y_nm - at.y_nm) as f64);
         let span = dx.hypot(dy);
         if dx * into_x + dy * into_y > span * into_x.hypot(into_y) * (std::f64::consts::FRAC_1_SQRT_2 + 1e-6) {
+            return false;
+        }
+        // An arc that is small against the track widths can end within reach of the leg next to
+        // the joint. That is a second contact, which the check past the joint does not see.
+        let far = if at == arc.start_point() { arc.end_point() } else { arc.start_point() };
+        if crate::board::geometry::point_distance(far, at, away) <= arc.half_width() + radius {
             return false;
         }
         // Two straight tracks that part at 45° or more are clear of each other past this length.

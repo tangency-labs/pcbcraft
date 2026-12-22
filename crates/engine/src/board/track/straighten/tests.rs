@@ -712,10 +712,13 @@ fn a_shortcut_adds_no_contact_to_a_circular_track() {
     let wide = (p(20, 45), p(25, 45));
     // An arc smaller than its own width: a track along its start covers it from end to end.
     let tight = (from(p(20, 40), 0, MM / 10), from(p(20, 40), MM / 10, MM / 10));
+    // An arc narrower than a track: a track straight down from its start passes its other end.
+    let small = (from(p(20, 40), 0, MM / 5), from(p(20, 40), MM / 5, MM / 5));
     for (why, points, (center, end)) in [
         ("the straight line would run along the start of the arc", vec![p(20, 40), p(24, 36), p(28, 40)], wide),
         ("the straight line would cover the whole arc", vec![p(20, 40), p(24, 36), p(28, 40)], tight),
         ("the diagonal would cross the other end of the arc", vec![p(20, 40), p(20, 50), p(30, 50)], wide),
+        ("the straight line would touch the other end of a small arc", vec![p(20, 40), p(17, 43), p(20, 46)], small),
         ("a contact partway along the arc has no end to hold it", vec![halfway, from(halfway, 0, -3 * MM), from(halfway, 6 * MM, -3 * MM)], wide),
     ] {
         let mut s = routed_fixture();
