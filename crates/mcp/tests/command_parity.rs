@@ -1031,6 +1031,7 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             ("pcb.export_easyeda_pro", Payload("easyeda_pro"), json!({})),
+            ("schematic.export_easyeda_pro", Payload("easyeda_pro_schematic"), json!({})),
             (
                 "pcb.check_capability",
                 Payload("capability_check"),

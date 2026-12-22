@@ -99,7 +99,14 @@ ten `SCH_PAGE` documents, 65 `SYMBOL` documents, their `DEVICE`/`FOOTPRINT` docu
 
 `pcbcraft_engine::easyeda_export::export_schematic` is read-only and deterministic (identifiers
 are hashes of stable names; tickets increase through the file). `archive` packs the rows with a
-`project2.json` into an `.epro2`. CLI: `pcbcraft-cli export-easyeda-schematic PROJECT
+`project2.json` into an `.epro2`.
+
+In the desktop app, **File → Export EasyEDA Pro Schematic…** saves every sheet as one
+`<project>-Schematic.epru` and shows what was left out. MCP and other command clients use
+`schematic.export_easyeda_pro`, headless or live, which edits nothing and returns that file's
+name and text with the findings; a live reply is limited to 16 MiB.
+
+CLI: `pcbcraft-cli export-easyeda-schematic PROJECT
 DESTINATION` (`.epro2` or `.epru`; an existing file is never overwritten). The file is staged
 beside the destination and published only when complete, except for a split project, whose
 output goes through the bound-output writer: a failed write there can leave a partial

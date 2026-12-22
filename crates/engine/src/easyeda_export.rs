@@ -18,7 +18,8 @@
 mod tests;
 
 use crate::{
-    Project, SheetTarget,
+    Command, CommandError, Project, Session, SheetTarget,
+    board::fabrication::file_part,
     library_graphics::{Fill, Geometry},
     schematic::{ElectricalType, PinOrientation, Point, Shape, SymbolPlacement, Terminal, TextAlign, WireEndpoint, place},
 };
@@ -36,6 +37,16 @@ const UNIT_NM: f64 = 254_000.0;
 const EDITOR_VERSION: &str = "3.2.209";
 /// Most `.epru` bytes the exporter will build.
 pub const MAX_EXPORT_BYTES: usize = 64 << 20;
+
+/// Generate the schematic as an EasyEDA Pro row database, without editing it.
+pub const EXPORT_SCHEMATIC: &str = "schematic.export_easyeda_pro";
+
+pub(crate) const COMMAND: Command = Command {
+    id: EXPORT_SCHEMATIC,
+    title: "Export EasyEDA Pro schematic",
+    summary: "Generate every schematic sheet as one EasyEDA Pro .epru row database. Drawings, junction dots, no-connect markers, field layouts and the sheet frame are left out and counted in findings; hierarchy, buses and contacts that cannot be expressed exactly refuse the export. Edits nothing; execute returns the file's name and text.",
+    params: &[],
+};
 
 /// What was left out or changed, as counted notes in a stable order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,6 +94,26 @@ impl std::fmt::Display for ExportError {
 }
 
 impl std::error::Error for ExportError {}
+
+/// [`export_schematic`] with the file name the command and the desktop app suggest,
+/// `<project>-Schematic.epru`.
+pub fn export_schematic_file(project: &Project) -> Result<(String, Exported), ExportError> {
+    let title = file_part(&project.name);
+    let exported = export_schematic(project, &title)?;
+    Ok((format!("{title}-Schematic.epru"), exported))
+}
+
+impl Session {
+    /// Answer [`EXPORT_SCHEMATIC`] with the `<project>-Schematic.epru` file and findings. Fails
+    /// when no project is open or [`export_schematic`] refuses it; edits nothing.
+    pub(crate) fn easyeda_schematic_report(&self) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let (name, exported) = export_schematic_file(project).map_err(|error| CommandError::Unavailable(error.to_string()))?;
+        let findings: Vec<Value> = exported.report.notes().map(|(note, count)| json!({"note": note, "count": count})).collect();
+        let file = json!({"name": name, "contents": exported.epru});
+        Ok(json!({"revision": self.revision(), "easyeda_pro_schematic": {"files": [file], "findings": findings}}))
+    }
+}
 
 /// Round a nanometre length to EasyEDA units with two decimals.
 fn units(nm: i64) -> f64 {

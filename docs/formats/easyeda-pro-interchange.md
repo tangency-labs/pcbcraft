@@ -7,8 +7,8 @@ archives. This page is the entry point; each direction has its own contract.
 |---|---|---|---|
 | Import | PCB document to a standalone native board | Home, File → Import EasyEDA Pro…, `pcbcraft-cli import-easyeda`, MCP `project.import_easyeda_board`, live `file.import_easyeda` | [Reader and import](easyeda-pro-reader.md) |
 | Import | Schematic pages to a native project, one sheet per page | the same entry points, for files with schematic pages and no PCB | [Schematic import](easyeda-pro-reader.md#schematic-import) |
-| Export | Board to an `.epru` | MCP `pcb.export_easyeda_pro`, `pcbcraft-cli export-easyeda` | [Board export](easyeda-pro-export.md) |
-| Export | Every schematic sheet to `.epro2` or `.epru` | `pcbcraft-cli export-easyeda-schematic` | [Schematic export](easyeda-pro-schematic-export.md) |
+| Export | Board to an `.epru` | File → Export EasyEDA Pro Board…, MCP `pcb.export_easyeda_pro`, `pcbcraft-cli export-easyeda` | [Board export](easyeda-pro-export.md) |
+| Export | Every schematic sheet to `.epro2` or `.epru` | File → Export EasyEDA Pro Schematic… (`.epru`), MCP `schematic.export_easyeda_pro` (`.epru`), `pcbcraft-cli export-easyeda-schematic` | [Schematic export](easyeda-pro-schematic-export.md) |
 
 ## Shared rules
 

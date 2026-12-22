@@ -293,6 +293,8 @@ enum ParamKind {
     KicadSchematicText,
     /// An EasyEDA board row database's text, bounded so every transport can carry it.
     EasyedaBoardText,
+    /// An EasyEDA `.epro2` project archive as base64, bounded like the row database text.
+    EasyedaArchive,
     AltiumSchematicText,
     ClipboardUnits,
     BoardSelection,
@@ -837,6 +839,7 @@ impl ParamKind {
                 "description":"An Altium ASCII .SchDoc's text, at most 8 MiB when encoded as UTF-8."}),
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
+            Self::EasyedaArchive => json!({"type":"string","minLength":1,"maxLength":easyeda_import::MAX_TEXT_BASE64}),
             Self::EasyedaBoardText => json!({"type":"string","maxLength":easyeda_import::MAX_TEXT_BYTES,
                 "description":"A .epru clipboard/file text, at most 8 MiB when encoded as UTF-8."}),
             Self::NetlistInputs => {
@@ -1482,6 +1485,8 @@ impl ParamKind {
             Self::AltiumSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::EasyedaArchive if value.as_str().is_some_and(|s| !s.is_empty() && s.len() <= easyeda_import::MAX_TEXT_BASE64) => Ok(()),
+            Self::EasyedaArchive => Err("must be base64 of an .epro2 archive of at most 8 MiB"),
             Self::EasyedaBoardText if value.as_str().is_some_and(|s| s.len() <= easyeda_import::MAX_TEXT_BYTES) => Ok(()),
             Self::EasyedaBoardText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::NetlistInputs
@@ -3850,7 +3855,18 @@ const CATALOG: &[Command] = &[
         summary: "Replace the open project with a new board project converted from an EasyEDA Pro PCB row database (.epru text), or, when the text has schematic pages and no PCB, a schematic project with one sheet per page. Supported pads, tracks, vias, outline, silkscreen and process artwork, or symbols, wires and power symbols, become native objects; unsupported data is refused with addressed reasons or reported. Undoable. Headless sessions only.",
         params: &[
             NEW_NAME,
-            Param { name: "text", kind: ParamKind::EasyedaBoardText, required: true, summary: "The .epru row database UTF-8 text, at most 8 MiB" },
+            Param {
+                name: "text",
+                kind: ParamKind::EasyedaBoardText,
+                required: false,
+                summary: "The .epru row database UTF-8 text, at most 8 MiB; give this or archive",
+            },
+            Param {
+                name: "archive",
+                kind: ParamKind::EasyedaArchive,
+                required: false,
+                summary: "An .epro2 project archive as base64, at most 8 MiB decoded; give this or text",
+            },
         ],
     },
     Command {
@@ -7764,6 +7780,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     board::assembly::drawing::COMMAND,
     board::fabrication::drawing::COMMAND,
     schematic_pdf::command::COMMAND,
+    easyeda_export::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -9868,6 +9885,7 @@ impl Session {
             | page_references::SET
             | page_references::LIST
             | schematic_pdf::EXPORT_PDF
+            | easyeda_export::EXPORT_SCHEMATIC
             | net_labels::bus::INSPECT
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
@@ -10608,6 +10626,10 @@ impl Session {
         if id == schematic_pdf::EXPORT_PDF {
             self.validate_project_command(id, params)?;
             return self.schematic_pdf_report(params);
+        }
+        if id == easyeda_export::EXPORT_SCHEMATIC {
+            self.validate_project_command(id, params)?;
+            return self.easyeda_schematic_report();
         }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
@@ -11396,8 +11418,15 @@ impl Session {
     fn import_easyeda(&mut self, params: &Value) -> Result<easyeda_import::Report, CommandError> {
         self.validate_project_command(easyeda_import::IMPORT, params)?;
         let name = if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() };
-        let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
-        let imported = easyeda_import::import_standalone(&name, text)?;
+        let imported = match (params.get("text").and_then(Value::as_str), params.get("archive").and_then(Value::as_str)) {
+            (Some(text), None) => easyeda_import::import_standalone(&name, text)?,
+            (None, Some(archive)) => {
+                let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, archive)
+                    .map_err(|_| CommandError::InvalidParams("`archive` must be base64".into()))?;
+                easyeda_import::import_archive(&name, &bytes)?
+            }
+            _ => return Err(CommandError::InvalidParams("give exactly one of `text` or `archive`".into())),
+        };
         self.change_replacing(Project::clone(&imported.project))?;
         self.project_replaced = true;
         self.erc = None;
@@ -11421,6 +11450,12 @@ impl Session {
             ) && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
+            }
+            if command == easyeda_import::IMPORT
+                && let Some(archive) = params.get("archive").and_then(Value::as_str).map(str::to_owned)
+            {
+                params["archive"] =
+                    json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(archive.as_bytes())), "bytes": archive.len()});
             }
             observer.committed(edits::CommittedEdit { command: command.to_owned(), params, revision: self.revision, project: project.clone() });
         }
@@ -11788,6 +11823,7 @@ impl Session {
                 | page_references::SET
                 | page_references::LIST
                 | schematic_pdf::EXPORT_PDF
+                | easyeda_export::EXPORT_SCHEMATIC
                 | net_labels::bus::INSPECT
                 | buses::DRAW
                 | buses::SET
@@ -12015,6 +12051,9 @@ impl Session {
             }
             schematic_pdf::EXPORT_PDF => {
                 self.schematic_pdf_report(params)?;
+            }
+            easyeda_export::EXPORT_SCHEMATIC => {
+                self.easyeda_schematic_report()?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;

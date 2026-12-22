@@ -77,6 +77,7 @@ mod desktop_update;
 pub mod diagnostics;
 mod dialog_report;
 #[cfg(not(target_arch = "wasm32"))]
+mod easyeda_export_ui;
 mod easyeda_import_ui;
 mod editor_layout;
 mod editor_view;
@@ -1442,6 +1443,12 @@ impl PcbApp {
         }
         if MenuItem::new("Export Schematic PDF…").named("file:export_schematic_pdf").enabled(self.can_export_schematic_pdf()).show(ui) {
             self.open_schematic_pdf();
+        }
+        if MenuItem::new("Export EasyEDA Pro Schematic…").named("file:export_easyeda_schematic").enabled(self.can_export_easyeda()).show(ui) {
+            self.export_easyeda_schematic(ui.ctx());
+        }
+        if MenuItem::new("Export EasyEDA Pro Board…").named("file:export_easyeda_board").enabled(self.can_export_easyeda_board()).show(ui) {
+            self.export_easyeda_board(ui.ctx());
         }
 
         menu::separator(ui);

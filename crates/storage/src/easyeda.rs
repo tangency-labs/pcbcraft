@@ -5,7 +5,7 @@ use pcbcraft_engine::{Project, easyeda_export, easyeda_import::Imported};
 use std::{fs::File, io::Read, io::Write, path::Path};
 
 /// Most `.epru` text bytes read directly from disk.
-const MAX_EPRU_BYTES: u64 = pcbcraft_engine::easyeda_import::MAX_TEXT_BYTES as u64;
+const MAX_EPRU_BYTES: u64 = pcbcraft_easyeda::MAX_EPRU_BYTES as u64;
 /// Most `.epro2` archive bytes read from disk.
 const MAX_EPRO2_BYTES: u64 = pcbcraft_easyeda::MAX_EPRU_BYTES as u64;
 

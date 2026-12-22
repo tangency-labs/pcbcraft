@@ -44,6 +44,8 @@ pub const IMPORT: &str = "project.import_easyeda_board";
 
 /// Largest board row database accepted by the direct command, in bytes.
 pub const MAX_TEXT_BYTES: usize = 8 << 20;
+/// Longest base64 the command accepts for an `.epro2` archive of [`MAX_TEXT_BYTES`].
+pub const MAX_TEXT_BASE64: usize = MAX_TEXT_BYTES.div_ceil(3) * 4;
 
 /// Most pad references all placements together may copy from their footprint definitions.
 ///
@@ -242,9 +244,13 @@ pub fn import_standalone(name: &str, text: &str) -> Result<Imported, CommandErro
 }
 
 /// [`import_standalone`], counting its steps into `progress`.
+///
+/// Accepts up to the reader's [`pcbcraft_easyeda::MAX_EPRU_BYTES`], the same bound as an archive's
+/// database, so a file that imports inside an `.epro2` also imports on its own. The command's
+/// `text` parameter keeps the smaller [`MAX_TEXT_BYTES`] a transport can carry.
 pub fn import_standalone_with_progress(name: &str, text: &str, progress: &Progress) -> Result<Imported, CommandError> {
-    if text.len() > MAX_TEXT_BYTES {
-        return Err(CommandError::CapExceeded(format!("An EasyEDA row database may be at most {} MiB.", MAX_TEXT_BYTES >> 20)));
+    if text.len() > pcbcraft_easyeda::MAX_EPRU_BYTES {
+        return Err(CommandError::CapExceeded(format!("An EasyEDA row database may be at most {} MiB.", pcbcraft_easyeda::MAX_EPRU_BYTES >> 20)));
     }
     let _ids = crate::id_entropy::SeededScope::new(&[b"easyeda-board", name.as_bytes(), text.as_bytes()]);
     let source = pcbcraft_easyeda::read_epru(text).map_err(read_error)?;
@@ -3308,7 +3314,12 @@ mod tests {
     #[test]
     fn unreadable_and_oversized_text_is_rejected() {
         assert!(matches!(import_standalone("Bad", "not a row"), Err(CommandError::InvalidParams(_))));
-        let huge = " ".repeat(MAX_TEXT_BYTES + 1);
+        // A file may be as large as the reader allows; only the command's `text` is held to less.
+        let large = " ".repeat(MAX_TEXT_BYTES + 1);
+        assert!(!matches!(import_standalone("Large", &large), Err(CommandError::CapExceeded(_))));
+        let mut session = Session::default();
+        assert!(session.apply(IMPORT, &serde_json::json!({"text": large})).is_err());
+        let huge = " ".repeat(pcbcraft_easyeda::MAX_EPRU_BYTES + 1);
         assert!(matches!(import_standalone("Big", &huge), Err(CommandError::CapExceeded(_))));
         assert!(matches!(import_archive("Bad", b"not a zip"), Err(CommandError::InvalidParams(_))));
     }

@@ -84,6 +84,9 @@ fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: 
         pcbcraft_engine::board::fill::INSPECT_FILL => {
             "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
         }
+        pcbcraft_engine::easyeda_export::EXPORT_SCHEMATIC => {
+            "EasyEDA Pro schematic export reply exceeds the 16 MiB live reply limit. Save the project and run schematic.export_easyeda_pro in a headless session."
+        }
         pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
             "The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog."
         }
@@ -1337,6 +1340,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                     id,
                     pcbcraft_engine::board::fill::INSPECT_FILL
                         | pcbcraft_engine::schematic_pdf::EXPORT_PDF
+                        | pcbcraft_engine::easyeda_export::EXPORT_SCHEMATIC
                         | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
                 ) {
                     let size_start = Instant::now();

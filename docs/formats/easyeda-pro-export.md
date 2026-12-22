@@ -2,7 +2,9 @@
 
 `pcb.export_easyeda_pro` writes one board as an EasyEDA Pro `.epru` row database, the
 inverse of the [EasyEDA Pro board reader and import](easyeda-pro-reader.md). It edits
-nothing and works headless and live. From a shell:
+nothing and works headless and live. In the desktop app, **File → Export EasyEDA Pro
+Board…** saves the open board as `<project>-<board>.epru` and shows what was left out.
+From a shell:
 
 ```powershell
 pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
@@ -97,7 +99,7 @@ different revisions get separate documents.
 
 Findings list open outline paths, copper zones that do not change connectivity, copper pour
 keepouts, each with a count, a `too_large_to_reimport` finding when the file exceeds
-the 8 MiB the standalone EasyEDA import reads, and a `too_many_documents_to_reimport` finding when the file holds more than
+the 64 MiB a standalone EasyEDA file import reads, and a `too_many_documents_to_reimport` finding when the file holds more than
 4096 documents (the board plus one per footprint), the most the standalone reader accepts. Two findings are always present:
 copper and dielectric thicknesses and materials are not exported, and silkscreen, mask,
 paste and fabrication artwork, reference text and design rules are not exported.

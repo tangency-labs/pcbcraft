@@ -79,6 +79,10 @@ pub(super) enum Kind {
     Statistics,
     /// The schematic PDF from the File menu.
     Schematic,
+    /// The EasyEDA Pro schematic file from the File menu.
+    EasyedaSchematic,
+    /// The EasyEDA Pro board file from the File menu.
+    EasyedaBoard,
 }
 
 impl Kind {
@@ -96,6 +100,8 @@ impl Kind {
             Self::FabricationDrawing => "fabrication drawing",
             Self::Statistics => "board statistics",
             Self::Schematic => "schematic PDF",
+            Self::EasyedaSchematic => "EasyEDA Pro schematic",
+            Self::EasyedaBoard => "EasyEDA Pro board",
         }
     }
 
@@ -113,6 +119,8 @@ impl Kind {
             Self::FabricationDrawing => "fabrication drawing export",
             Self::Statistics => "board statistics export",
             Self::Schematic => "schematic PDF export",
+            Self::EasyedaSchematic => "EasyEDA Pro schematic export",
+            Self::EasyedaBoard => "EasyEDA Pro board export",
         }
     }
 }
@@ -558,6 +566,8 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),
         Kind::Statistics => ("Save board statistics", "Report file"),
         Kind::Schematic => ("Save schematic PDF", "PDF document"),
+        Kind::EasyedaSchematic => ("Save EasyEDA Pro schematic", "EasyEDA Pro file"),
+        Kind::EasyedaBoard => ("Save EasyEDA Pro board", "EasyEDA Pro file"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {

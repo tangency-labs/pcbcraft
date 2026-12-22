@@ -508,6 +508,7 @@
             "type": "string"
           }
         },
+        "required": [],
         "type": "object"
       }
     },
@@ -33258,7 +33259,7 @@
                     "label": {
                       "maxLength": 256,
                       "minLength": 1,
-                      "pattern": "^[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
                     }
                   },
@@ -33689,6 +33690,11 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "archive": {
+            "maxLength": 11184812,
+            "minLength": 1,
+            "type": "string"
+          },
           "name": {
             "type": "string"
           },
@@ -33697,9 +33703,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "text"
-        ],
+        "required": [],
         "type": "object"
       }
     },
@@ -36795,6 +36799,19 @@
       "params": {
         "additionalProperties": false,
         "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "schematic.export_easyeda_pro": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
         "required": [],
         "type": "object"
       }

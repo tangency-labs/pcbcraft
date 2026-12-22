@@ -297,3 +297,26 @@ fn lossy_pin_types_are_reported() {
     let session = fixture();
     assert!(note(&export_schematic(session.project().unwrap(), "Demo").unwrap()), "passive pins write as Undefined");
 }
+
+/// The command returns the exported database without editing the project, and its file imports
+/// again through `project.import_easyeda_board`, both as `text` and as a base64 `.epro2`.
+#[test]
+fn the_export_command_round_trips_through_both_import_inputs() {
+    let mut session = crate::Session::default();
+    session.apply("project.new", &serde_json::json!({"name": "Round"})).unwrap();
+    let revision = session.revision();
+    let reply = session.execute(EXPORT_SCHEMATIC, &serde_json::json!({})).unwrap();
+    assert_eq!(session.revision(), revision);
+    let file = &reply["easyeda_pro_schematic"]["files"][0];
+    assert_eq!(file["name"], "Round-Schematic.epru");
+    let text = file["contents"].as_str().unwrap();
+
+    let packed = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, archive("Round", text).unwrap());
+    for params in [serde_json::json!({"text": text}), serde_json::json!({"archive": packed})] {
+        let mut imported = crate::Session::default();
+        imported.apply(crate::easyeda_import::IMPORT, &params).unwrap();
+    }
+    for params in [serde_json::json!({}), serde_json::json!({"text": text, "archive": packed}), serde_json::json!({"archive": "!"})] {
+        assert!(crate::Session::default().apply(crate::easyeda_import::IMPORT, &params).is_err(), "{params}");
+    }
+}

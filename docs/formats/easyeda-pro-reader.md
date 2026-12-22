@@ -40,8 +40,10 @@ not committed.
   pad references in total (128 maximum-size native footprints), so a small source
   that reuses a large footprint cannot expand to the product of the placement and
   per-footprint pad limits.
-  The headless command and the CLI/desktop file entry points cap direct `.epru`
-  text at 8 MiB; an `.epro2` archive may be up to 64 MiB. Malformed JSON, unknown
+  The CLI and desktop file imports accept an `.epru` file or `.epro2` archive of up
+  to 64 MiB. The headless command carries its input in the request, so it accepts at
+  most 8 MiB: `.epru` text as `text`, or an `.epro2` archive as base64 in `archive`
+  (exactly one of the two). Malformed JSON, unknown
   path commands and malformed record fields return typed errors instead of panicking.
   The line limit also applies to blank lines. Archive members are selected from the
   central directory before any data is opened, so an unrelated member (such as a

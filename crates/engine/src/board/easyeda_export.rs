@@ -410,10 +410,10 @@ impl BoardView<'_> {
         let stem = format!("{}-{}", file_part(&project.name), file_part(self.name()));
         let mut contents = rows.text;
         contents.push_str(&footprint_rows.text);
-        if contents.len() > crate::easyeda_import::MAX_TEXT_BYTES {
+        if contents.len() > pcbcraft_easyeda::MAX_EPRU_BYTES {
             findings.push(json!({"kind": "too_large_to_reimport", "bytes": contents.len(),
                 "message": format!("The file is {} bytes; PCBcraft's standalone EasyEDA import reads at most {} bytes of .epru text, so it cannot read this file back.",
-                    contents.len(), crate::easyeda_import::MAX_TEXT_BYTES)}));
+                    contents.len(), pcbcraft_easyeda::MAX_EPRU_BYTES)}));
         }
         if definitions.len() + 1 > MAX_REIMPORT_DOCUMENTS {
             findings.push(json!({"kind": "too_many_documents_to_reimport", "documents": definitions.len() + 1,

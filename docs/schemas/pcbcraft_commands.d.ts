@@ -5699,8 +5699,9 @@ export interface CommandSignatures {
     "text": string;
   }): unknown;
   "project.import_easyeda_board"(options: {
+    "archive"?: string;
     "name"?: string;
-    "text": string;
+    "text"?: string;
   }): unknown;
   "project.import_kicad_schematic"(options: {
     "name"?: string;
@@ -6334,6 +6335,9 @@ export interface CommandSignatures {
     "y_nm": number;
   }): unknown;
   "schematic.erc_report"(options: Record<string, never>): unknown;
+  "schematic.export_easyeda_pro"(options: {
+    "sheet"?: string;
+  }): unknown;
   "schematic.export_pdf"(options: {
     "sheet"?: string;
     "style"?: ("monochrome" | "color");
