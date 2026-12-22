@@ -2298,6 +2298,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
                 assert_eq!(props.remove("rebind"), Some(json!({"type": "string", "format": "uuid"})), "{name}");
             }
+            // Optional dry run of a single class or group assignment; nothing else changes.
+            crate::nets::SET_CLASSES | crate::part_groups::SET_GROUPS => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+            }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
                 let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
@@ -2337,6 +2341,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             // path schema, and omission keeps ordinary walkaround/shove planning.
             board::route::PLAN_ROUTE => {
                 assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
+            }
+            // Sheet pins that land on another net ask first, as part pins do (#1903).
+            crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
+                assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
             }
             _ => {}
         }

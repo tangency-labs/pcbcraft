@@ -196,7 +196,7 @@ fn two_edits_are_one_history_entry_and_one_recovery_snapshot() {
     let adopted = session.snapshot().unwrap();
     assert_eq!(adopted.name, "Guest");
     assert_eq!(adopted.symbols().len(), 1);
-    assert!(matches!(session.undo.as_slice(), [crate::HistoryEntry::Project(_)]));
+    assert!(matches!(session.undo.as_slice(), [crate::HistoryEntry::Project(..)]));
     {
         let records = recovery.0.lock().unwrap();
         assert_eq!(records.len(), 1);
@@ -249,6 +249,8 @@ fn committed_revision_stays_at_or_above_observed_scratch_revisions() {
     let after = live.lock().unwrap().execute("project.rename", &json!({"name":"After"})).unwrap()["revision"].as_u64().unwrap();
     assert_eq!(after, second + 1);
     assert!(after > first && after > second);
+    assert!(host.outcome.committed);
+    assert_eq!(host.outcome.revision, second);
 }
 
 #[test]
@@ -549,4 +551,110 @@ fn no_file_groups_storage_or_interactive_authority() {
     assert!(host.user_storage_set("key", &Value::Null).is_err());
     assert!(host.user_storage_remove("key").is_err());
     assert!(host.user_storage_list().is_err());
+}
+
+#[test]
+fn adopt_forwards_model_not_embedded_warnings_for_commit_and_dry_run() {
+    use crate::library::{
+        parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
+        sources::{LOAD, part_digest},
+    };
+
+    for (redistribution, expected_reason) in [("not_allowed", "redistribution: not_allowed"), ("allowed", "bytes are unavailable:")] {
+        let mut part: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/parts/resistor.json")).unwrap();
+        part["format"] = json!(BOUND_PART_FORMAT);
+        part["packages"]["0603"]["model"] = json!({
+            "kind": "library",
+            "definition": {"library": "parts-demo", "id": "resistor-body", "revision": 1},
+            "alignment": {"rotation_mdeg": {"x": 0, "y": 0, "z": 90000}}
+        });
+        let record: ModelRecord = serde_json::from_value(json!({
+            "format": "pcbcraft-model/1",
+            "library": "parts-demo",
+            "id": "resistor-body",
+            "revision": 1,
+            "name": "Resistor body",
+            "license": "CC0-1.0",
+            "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+            "redistribution": redistribution,
+            "geometry": {"kind": "step", "sha256": "ab".repeat(32), "size_bytes": 10}
+        }))
+        .unwrap();
+        let documents = json!({
+            "library.json": include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/resistor.json": include_str!("../../../../examples/native-parts/symbols/resistor.json"),
+            "footprints/resistor-0603.json": include_str!("../../../../examples/native-parts/footprints/resistor-0603.json"),
+            "categories/resistor.json": include_str!("../../../../examples/native-parts/categories/resistor.json"),
+            "manufacturer-parts/test-resistor.json": include_str!("../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json"),
+            "parts/resistor.json": part.to_string(),
+            "models/resistor-body.json": record.encode().unwrap(),
+        });
+
+        let mut session = Session::default();
+        session.execute("project.new", &json!({"create_board": true})).unwrap();
+        session.execute(LOAD, &json!({"source": "demo", "documents": documents})).unwrap();
+        let rev = session.revision();
+        session.execute("project.set_model_storage", &json!({"default": "embed", "expected_revision": rev})).unwrap();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = part_digest(session.libraries().resolve_part(&reference).unwrap());
+        let live = Arc::new(Mutex::new(session));
+
+        let stage_part_and_rename = |host: &mut SessionHost| {
+            host.begin_transaction().unwrap();
+            {
+                let tx = host.transaction.as_mut().unwrap();
+                let scratch_rev = tx.scratch.revision();
+                tx.scratch
+                    .execute_without_inspection(
+                        crate::part_instances::PLACE_PART,
+                        &json!({
+                            "library": "parts-demo",
+                            "definition": "resistor",
+                            "definition_revision": 1,
+                            "definition_digest": digest,
+                            "x_nm": 0,
+                            "y_nm": 0,
+                            "expected_revision": scratch_rev
+                        }),
+                    )
+                    .unwrap();
+                tx.record_scratch_model_refusals();
+            }
+            host.run_command("project.rename", &json!({"name": "AfterModelPlace"})).unwrap();
+        };
+
+        // 1. Dry-run preview reports the warning without touching the live session.
+        let before = Before::capture(&live);
+        let mut dry = host(&live);
+        dry.dry_run = true;
+        stage_part_and_rename(&mut dry);
+        dry.commit_transaction().unwrap();
+        assert!(!dry.outcome.committed);
+        assert_eq!(dry.outcome.warnings.len(), 1, "{:?}", dry.outcome.warnings);
+        assert_eq!(dry.outcome.warnings[0]["code"], "model_not_embedded");
+        assert!(dry.outcome.warnings[0]["reason"].as_str().unwrap().starts_with(expected_reason), "{:?}", dry.outcome.warnings);
+        assert!(live.lock().unwrap().model_notices().is_empty());
+        before.unchanged(&live);
+
+        // 2. Cancelled commit leaves live session, notices, and model_refusals clean.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut aborting = SessionHost::new(Arc::clone(&live), HASH, cancelled.clone(), |_| {});
+        stage_part_and_rename(&mut aborting);
+        cancelled.store(true, Ordering::Release);
+        assert!(matches!(aborting.commit_transaction(), Err(HostError::Cancelled)));
+        assert!(live.lock().unwrap().model_notices().is_empty());
+        assert!(live.lock().unwrap().model_refusals.lock().unwrap().is_empty());
+        before.unchanged(&live);
+
+        // 3. Real commit carries the exact refusal reason through to both outcome.warnings and live.model_notices().
+        let mut real = host(&live);
+        stage_part_and_rename(&mut real);
+        real.commit_transaction().unwrap();
+        assert!(real.outcome.committed);
+        assert_eq!(real.outcome.warnings.len(), 1, "{:?}", real.outcome.warnings);
+        assert_eq!(real.outcome.warnings[0]["code"], "model_not_embedded");
+        assert_eq!(real.outcome.warnings[0]["model"], json!({"library": "parts-demo", "id": "resistor-body", "revision": 1}));
+        assert!(real.outcome.warnings[0]["reason"].as_str().unwrap().starts_with(expected_reason), "{:?}", real.outcome.warnings);
+        assert_eq!(live.lock().unwrap().model_notices(), real.outcome.warnings.as_slice());
+    }
 }

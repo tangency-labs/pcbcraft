@@ -190,7 +190,7 @@ impl BoardView<'_> {
     /// cutouts over the thickness of the dielectric layers, or of the finished board less its
     /// copper when a dielectric has no thickness. Drilled holes are not taken out. Copper
     /// off the board or inside a cutout does not count, except on a board whose outline has no exact
-    /// material, such as a curved one, where copper counts as drawn. A layer whose copper or thickness is unknown carries the
+    /// material, where copper counts as drawn. A layer whose copper or thickness is unknown carries the
     /// reason, and so does the bare board's total.
     fn bare_board(self, laminate_density_kg_m3: i64) -> BareBoard {
         let strata = self.setup().map_or(&[][..], |setup| &setup.stackup().strata);

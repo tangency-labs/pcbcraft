@@ -775,3 +775,136 @@ fn only_scoped_rules_that_limit_something_are_kept() {
         assert!(session.project().unwrap().design_rules().is_empty());
     }
 }
+
+/// Unsupported scope selectors and non-portable rule kinds fail decoding by name and never
+/// broaden a rule or appear as ordinary unresolved IDs. Mismatched version labels are refused in
+/// every combination, while a valid `/3` net-aware file reports an unknown net under `unresolved`.
+#[test]
+fn unsupported_selectors_and_mismatched_versions_are_distinguished_from_unresolved_ids() {
+    let mut session = empty();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let base = export(&mut source());
+    let hole_source = {
+        let mut s = source();
+        set_board(&mut s, Values { min_non_plated_drill_nm: 500_000, ..Values::default() }, json!({}));
+        export(&mut s)
+    };
+    assert_eq!(hole_source["format"], HOLE_FORMAT);
+
+    // Unsupported selectors are rejected at decode time across /1, /2 and /3.
+    let unknown_net = Uuid::from_u128(999);
+    let mut net_doc = base.clone();
+    net_doc["format"] = json!(NET_FORMAT);
+    net_doc["scoped_rules"][0]["scope"] = json!({"nets":[unknown_net]});
+    for template in [&base, &hole_source, &net_doc] {
+        for (selector, value) in [
+            ("layers", json!(["F.Cu"])),
+            ("layer_group", json!("outer")),
+            ("area", json!("keepout-1")),
+            ("class_pair", json!([Uuid::from_u128(1), Uuid::from_u128(2)])),
+        ] {
+            let mut bad = template.clone();
+            bad["scoped_rules"][0]["scope"][selector] = value;
+            let error = session.execute(PREVIEW, &json!({"document":bad})).unwrap_err();
+            assert!(matches!(&error, CommandError::InvalidParams(msg) if msg.contains(selector)), "{selector}: {error}");
+            assert!(edit(&mut session, IMPORT, json!({"document":bad,"acceptance":"0".repeat(64)})).is_err());
+        }
+    }
+
+    // Per-net electrical length bounds are not portable scoped rule kinds.
+    for non_portable_kind in ["max_length_nm", "max_delay_ps", "working_voltage"] {
+        let bad = with(&net_doc, "/scoped_rules/0/kind", json!(non_portable_kind));
+        assert!(RuleSet::from_value(&bad).is_err(), "{non_portable_kind}");
+        assert!(matches!(session.execute(PREVIEW, &json!({"document":bad})), Err(CommandError::InvalidParams(_))));
+    }
+
+    // Mismatched version labels are refused across all three formats plus unknown labels.
+    for (bad, expected) in [
+        (with(&net_doc, "/format", json!(FORMAT)), NET_FORMAT),
+        (with(&net_doc, "/format", json!(HOLE_FORMAT)), NET_FORMAT),
+        (with(&base, "/format", json!(NET_FORMAT)), FORMAT),
+        (with(&hole_source, "/format", json!(NET_FORMAT)), HOLE_FORMAT),
+        (with(&base, "/format", json!("pcbcraft-rule-set/99")), FORMAT),
+    ] {
+        let error = session.execute(PREVIEW, &json!({"document":bad})).unwrap_err();
+        assert!(matches!(&error, CommandError::InvalidParams(msg) if msg.contains(expected)), "{expected}: {error}");
+    }
+
+    // By contrast, a valid `/3` file with an unknown net decodes cleanly and flags the specific
+    // net UUID under `unresolved` with no acceptance and no project change.
+    let review = refused(&mut session, &net_doc, json!({}));
+    assert_eq!(review["unresolved"].as_array().unwrap().len(), 1, "{review}");
+    assert_eq!(review["unresolved"][0]["field"], "scope.nets");
+    assert_eq!(review["unresolved"][0]["reference"], json!(unknown_net));
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// Importing a rule set (even with `apply_looser_limits` and `remove_missing`) leaves board
+/// stackup setup, fabrication profile capability findings, and per-net electrical intent intact,
+/// and never exports those design- or fab-owned records into the portable rule set.
+#[test]
+fn rule_set_import_leaves_fabrication_constraints_and_net_intent_unchanged() {
+    use crate::{
+        ADD_TRACKS, ADD_VIA,
+        board::{
+            drc::{capability::CHECK_CAPABILITY, tests::outline},
+            fabrication_profile::CURRENT_FORMAT,
+            track::tests::copper_layers,
+        },
+        net_labels,
+        nets::{NetAddress, intent},
+    };
+
+    let mut session = routed_fixture();
+    outline(&mut session);
+    let front = copper_layers(&session)[0];
+    let points = json!([{"x_nm":0,"y_nm":30_000_000},{"x_nm":8_000_000,"y_nm":30_000_000}]);
+    edit(&mut session, ADD_TRACKS, json!({"layer":front,"width_nm":100_000,"points":points})).unwrap();
+    edit(&mut session, ADD_VIA, json!({"at":{"x_nm":15_000_000,"y_nm":30_000_000},"via_diameter_nm":500_000,"via_drill_nm":200_000})).unwrap();
+
+    // Attach per-net electrical intent to a promoted net.
+    edit(&mut session, net_labels::ADD, json!({"name":"HV_NET","style":"local","x_nm":0,"y_nm":50_800_000})).unwrap();
+    let records = &session.project().unwrap().net_registry.records;
+    let hv_net = records.iter().find(|record| matches!(record.state, nets::State::Active {})).unwrap().id;
+    let project = session.project().unwrap();
+    let net_target = json!({"kind":"net","address":NetAddress { project: project.id(), scope: project.net_scope(), net: hv_net }});
+    let voltage = json!({"working_voltage":{"magnitude":{"value":"60","unit":"V"},"basis":"dc","reference":{"kind":"earth"}}});
+    edit(&mut session, intent::SET, json!({"version":1,"target":net_target,"intent":voltage})).unwrap();
+
+    let strict_profile = json!({
+        "format":CURRENT_FORMAT,"id":Uuid::from_u128(70),"revision":1,"name":"Fab Standard",
+        "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},
+        "units":{"length":"nm","ratio":"1"},
+        "constraints":{"copper":{"min_trace_width_nm":127_000},"holes":{"min_finished_plated_hole_nm":250_000}}
+    });
+    let capability_before = session.execute(CHECK_CAPABILITY, &json!({"profile":strict_profile})).unwrap()["capability_check"].clone();
+    assert_eq!((&capability_before["passed"], &capability_before["total"]), (&json!(false), &json!(2)));
+    let setup_before = session.project().unwrap().board_setup().cloned().expect("routed fixture has board setup");
+    let intent_before = session.execute(intent::INSPECT, &json!({"version":1,"target":net_target})).unwrap();
+
+    // Exporting never includes stackup setup, fabrication profile, or per-net electrical intent.
+    let exported_text = export(&mut session).to_string();
+    assert!(!exported_text.contains("HV_NET") && !exported_text.contains("authored_intent") && !exported_text.contains("working_voltage"));
+
+    // Import a looser rule set with both switches enabled.
+    let mut loose_source = empty();
+    let loose_values = Values { min_track_width_nm: 80_000, preferred_track_width_nm: 100_000, min_via_drill_nm: 150_000, ..Values::default() };
+    set_board(&mut loose_source, loose_values, json!({}));
+    let document = export(&mut loose_source);
+    let before_import = session.snapshot().unwrap();
+    import(&mut session, &document, json!({"apply_looser_limits":true,"remove_missing":true}));
+    assert_eq!(saved(&session).values.min_track_width_nm, 80_000);
+    assert_eq!(saved(&session).values.min_via_drill_nm, 150_000);
+
+    // Stackup setup, fabrication profile findings, and per-net electrical intent are all unchanged.
+    assert_eq!(session.project().unwrap().board_setup(), Some(&setup_before));
+    let capability_after = session.execute(CHECK_CAPABILITY, &json!({"profile":strict_profile})).unwrap()["capability_check"].clone();
+    assert_eq!(capability_after, capability_before);
+    let intent_after = session.execute(intent::INSPECT, &json!({"version":1,"target":net_target})).unwrap();
+    assert_eq!(intent_after["intent"], intent_before["intent"]);
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before_import, &session.snapshot().unwrap());
+}
