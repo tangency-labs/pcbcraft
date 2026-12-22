@@ -245,13 +245,13 @@ impl BoardView<'_> {
             Ok(required) => missing_files(package, required),
         };
         // Every copy writes the same references and pad numbers, so correct copies would look open.
-        if package.panel_copies > 1 {
+        let copies = package.layers.iter().map(|layer| layer.panel_copies).max().unwrap_or_default();
+        if copies > 1 {
             gaps.push(Gap {
                 kind: GapKind::UnsupportedPanel,
                 message: format!(
-                    "The package is a panel of {} board copies whose pads share their names, so the check cannot tell the \
-                     copies apart. A single-board export can be checked, but that does not verify this panel.",
-                    package.panel_copies
+                    "The package is a panel of {copies} board copies whose pads share their names, so the check cannot tell the \
+                     copies apart. A single-board export can be checked, but that does not verify this panel."
                 ),
             });
         }
