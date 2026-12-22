@@ -580,13 +580,13 @@ fn silkscreen_circle_exports_two_true_arcs() {
     outline(&mut s);
     let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
     let before = view(&s).fabrication_outputs().unwrap();
-    let center = pt_json(10_000_000, 8_000_000);
+    let arcs = [0, 1].map(|edge| json!({"edge": edge, "center": pt_json(10_000_000, 8_000_000), "direction": "clockwise"}));
     s.apply(
         ADD_DRAWING,
         &json!({
             "layer": silk,
             "points": [pt_json(13_000_000, 8_000_000), pt_json(7_000_000, 8_000_000)],
-            "arcs": [0, 1].map(|edge| json!({"edge": edge, "center": center, "direction": "clockwise"})),
+            "arcs": arcs,
             "closed": true,
             "stroke_nm": 250_000,
             "expected_revision": s.revision(),
