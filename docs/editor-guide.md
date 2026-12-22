@@ -870,10 +870,15 @@ the library, results and preview stack in the scrolling body while **Assign** an
 terminal-to-pad connection or use **Match numbers** when their identifiers agree,
 then **Assign**. Source/license details remain available beneath the preview.
 The **Library** tab shows the pinned source/revision and opens **Manage libraries**
-or **Edit symbol copy**. Copy editing opens an independent definition document;
-it does not update the placed symbol. Updating a placed symbol from a library
-revision or replacing it with another symbol is not implemented. Apply or cancel
-pending field changes before using these actions.
+or **Edit symbol in this project**. That opens a copy of the pinned symbol in the
+Symbol Editor; the placed symbol changes only when you choose **Apply to part
+instance** there, which pins a
+[Project-only symbol variant](libraries/native-library-sources.md#project-only-symbol-variants)
+for this part. Saving a project with a Project-only symbol variant writes
+`pcbcraft-symbol/13` and requires a build that supports format 13 to reopen;
+keep a pre-edit project copy if an older build must open the project later.
+Replacing a placed symbol with another symbol is not implemented.
+Apply or cancel pending field changes before using these actions.
 
 Power symbols use these same properties and independent fields. Value supplies
 the global net name, while drawing and terminal behavior belong to the pinned
@@ -887,7 +892,10 @@ with the current rotation, rotating afterwards turns the mirrored drawing, and
 applying the same axis twice restores the original pose. Attached wires stay on
 their terminals, and reference/value text remains upright and editable. Net
 labels stay where they are; a rotation or mirror that would leave a label on
-another pin of the part is refused with a message naming the label and the pin. With
+another pin of the part is refused with a message naming the label and the pin.
+An attached wire that passes a net label or power symbol on its way to the turned
+or mirrored part keeps its old route to it, with a short leg to the pin's new
+place, as a move does, so the label stays on its net. With
 several items selected, for example by a box selection, **X**, **Y** and the
 ribbon buttons mirror the whole selection as one undo step about its center.
 The center is snapped so pins and wire corners stay on the grid; symbols
@@ -1328,8 +1336,9 @@ With an open footprint outline segment, all open outline paths must join
 into closed loops. Gerber plots those loops, but export fails if even an
 unrelated outline path has an unmatched endpoint.
 Manufacturing ZIP review displays arcs as short strokes.
-Copper zone fill is unavailable with a curved closed **Board Outline**, including
-curved cut-outs; curved artwork on other layers does not block pouring.
+Copper zones fill boards with a curved closed **Board Outline** and curved cut-outs:
+arcs are followed within 1 µm and the board-edge clearance is kept from the true curve.
+Curved artwork on other layers does not affect pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
 and one drawn inside a cut-out is board again: closed outlines whose boundaries cross,
 touch or share an edge (such as an L-shaped board drawn as two overlapping rectangles or
@@ -1368,7 +1377,8 @@ one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
 points along the adjoining edges. The board stores the resulting arc. Curved
-outlines currently prevent whole-board pours, but export as Gerber arcs.
+outlines fill copper zones and export as Gerber arcs, but currently prevent
+generating a whole-board zone.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units

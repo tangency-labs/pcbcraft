@@ -662,7 +662,11 @@ instances in 256 groups. Copy/Cut leave groups project-owned; pasted independent
 parts start ungrouped. Rules that consume groups are later work. Net-class and
 part-group removal commands expose referencing record identities, support
 read-only `dry_run` previews, and can explicitly rebind references in one undo
-step without cascade deletion.
+step without cascade deletion. Bulk assignment commands accept 1–4096 complete
+target sets, subject to transport byte limits, with per-target dry-run previews.
+A changed, accepted request creates one Undo step; a no-op creates none and a bad
+target refuses all entries. The schematic Properties panel supports relative class
+changes on multiple nets. There is no part-group multi-select widget.
 
 The boardless PCB workspace explains setup, footprint updates and routing, with
 explicit Create board and Open schematic actions. Create board opens a disposable
