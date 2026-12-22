@@ -5441,6 +5441,7 @@ export interface CommandSignatures {
     "add_length_nm"?: number;
     "amplitude_max_nm": number;
     "amplitude_min_nm"?: number;
+    "at_most"?: boolean;
     "board"?: string;
     "chamfer_nm"?: number;
     "dry_run"?: boolean;
@@ -5477,6 +5478,7 @@ export interface CommandSignatures {
     "add_length_nm"?: number;
     "amplitude_max_nm": number;
     "amplitude_min_nm"?: number;
+    "at_most"?: boolean;
     "board"?: string;
     "chamfer_nm"?: number;
     "dry_run"?: boolean;

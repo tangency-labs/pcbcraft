@@ -814,7 +814,7 @@ sizes come from the command's defaults (net class at the start pads, else the bo
 via); there is no pair via-size field yet. The tool and its fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
 `routing_size:{view}:pair_gap`, `routing_size:{view}:pair_radius` and the `canvas_menu:{view}:route_pair:…` rows.
 `inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
-`track`, `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+`track`, `via`, `pair`, `track_group`, `tune` ([Route › Tune length](length-tuning.md#tune-length-tool)), `follow_circle`, `radius` or null.
 
 ## Rounded corners
 

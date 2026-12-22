@@ -911,9 +911,10 @@ pub(super) fn show(
         || live_routing
         || live_moving
         || highlighted_net.is_some()
-        || state.tracks.route_contact().is_some())
-    .then(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires))
-    .transpose();
+        || state.tracks.route_contact().is_some()
+        || state.tracks.tune.tool)
+        .then(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires || state.tracks.tune.tool))
+        .transpose();
     let connectivity = match connectivity {
         Ok(value) => value,
         Err(error) => {
@@ -935,6 +936,7 @@ pub(super) fn show(
             &mut state.tracks,
             state.active_layer.as_deref(),
             hatch_unconfirmed_previews,
+            connectivity.as_deref(),
         );
     }
     if hatch_unconfirmed_previews {

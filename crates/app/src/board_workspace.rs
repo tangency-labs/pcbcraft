@@ -525,13 +525,11 @@ impl PcbApp {
         }
     }
 
-    /// Tracks and vias share layer and dimension controls. Route › Pair arms the differential
-    /// pair tool from the group's menu; the unfinished length-tuning tool stays disabled there.
+    /// Tracks and vias share layer and dimension controls. Route › Pair, Track group and Tune
+    /// length arm their tools from the group's menu, under the same conditions as the track tool.
     fn board_route_tools(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
         let editing = self.views.active.board.editing_footprint();
-        let planned =
-            |icon, label, description| RibbonTool { icon, label, description, shortcut: "", enabled: false, active: false, menu_check: None };
         let route_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE);
         let pair_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_PAIR);
         let group_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_GROUP);
@@ -603,7 +601,15 @@ impl PcbApp {
                 active: self.views.active.board.tracks.bundle.tool,
                 menu_check: None,
             },
-            planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
+            RibbonTool {
+                icon: ToolIcon::Tune,
+                label: "Tune length",
+                description: "Lengthen a straight track or differential pair with a meander",
+                shortcut: "",
+                enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.committing(),
+                active: self.views.active.board.tracks.tune.tool,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
             Some(0) => self.start_route(),
@@ -619,6 +625,7 @@ impl PcbApp {
             Some(4) => self.start_radius_route(),
             Some(5) => self.start_route_pair(),
             Some(6) => self.start_route_group(),
+            Some(7) => self.start_route_tune(),
             _ => {}
         }
     }
@@ -1230,6 +1237,14 @@ impl PcbApp {
     pub(super) fn start_route_group(&mut self) {
         if self.ready_to_route() {
             self.views.active.board.tracks.start_bundle();
+        }
+    }
+
+    /// Arm Route › Tune length in the focused board view, as [`Self::start_route_pair`] does.
+    pub(super) fn start_route_tune(&mut self) {
+        if self.ready_to_route() {
+            let unit = self.preferences.units;
+            self.views.active.board.tracks.start_tune(unit);
         }
     }
 

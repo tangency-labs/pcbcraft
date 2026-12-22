@@ -527,10 +527,13 @@ impl PcbApp {
                 self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 ctx.request_repaint();
             }
-            let awaiting_preview =
-                (tracks.segment.is_some() || tracks.planning.validation_current() || tracks.pair.routing() || tracks.bundle.routing())
-                    && !tracks.preparation.ready()
-                    && tracks.preparation.refusal().is_none();
+            let awaiting_preview = (tracks.segment.is_some()
+                || tracks.planning.validation_current()
+                || tracks.pair.routing()
+                || tracks.bundle.routing()
+                || tracks.tune.awaiting_preview())
+                && !tracks.preparation.ready()
+                && tracks.preparation.refusal().is_none();
             let pair_commit = tracks.pair.routing()
                 && tracks.preparation.wanted.as_ref().is_some_and(|wanted| {
                     wanted.commit && wanted.key.command == pcbcraft_engine::board::track::ROUTE_PAIR && Some(wanted.key.source) == source
@@ -582,6 +585,7 @@ impl PcbApp {
                         // A published pair or group route ends its draft; a refused one keeps it below.
                         tracks.pair.published();
                         tracks.bundle.published();
+                        tracks.tune.published();
                         self.message = None;
                         changed = true;
                     }
@@ -603,7 +607,8 @@ impl PcbApp {
                                 if tracks.bundle.tool {
                                     tracks.bundle.notice = Some(error.clone());
                                 }
-                                self.message = Some(error);
+                                // A refused meander reads as the tune tool's pointer label does.
+                                self.message = Some(if tracks.tune.tool { super::tune::readable(&error, tracks.tune.unit) } else { error });
                             }
                         }
                     }

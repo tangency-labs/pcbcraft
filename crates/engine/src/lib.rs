@@ -2848,6 +2848,8 @@ impl Command {
             ]);
             // A measured span names both pads or neither.
             schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
+            schema["if"] = at_most_guard();
+            schema["then"] = json!({"required": ["add_length_nm"]});
         }
         if self.id == TUNE_PAIR_LENGTH {
             // An added length, a target for the pair's mean length, or a matching group with the
@@ -2859,9 +2861,18 @@ impl Command {
                 {"required": ["target_length_nm"], "not": {"anyOf": [&group[0], &group[1], &add]}},
                 {"required": ["group", "member"], "not": {"anyOf": [&target, &add]}}
             ]);
+            schema["if"] = at_most_guard();
+            schema["then"] = json!({"required": ["add_length_nm"]});
         }
         schema
     }
+}
+
+/// The guard of the tune commands' `if`/`then`: `at_most: true` caps an added length, so with it
+/// the `then` requires `add_length_nm`, which the `oneOf` keeps apart from a target or a group,
+/// as the handlers refuse it. `at_most: false` (or absent) stays valid with every form.
+fn at_most_guard() -> Value {
+    json!({"required": ["at_most"], "properties": {"at_most": {"const": true}}})
 }
 
 const INTENT_VERSION: Param =
@@ -6028,6 +6039,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::RuleLength,
             },
             Param {
+                name: "at_most",
+                required: false,
+                summary: "With add_length_nm only: treat it as a cap, so where the segment cannot hold it within amplitude_max_nm the meander adds the most it holds, every bump at amplitude_max_nm",
+                kind: ParamKind::Flag,
+            },
+            Param {
                 name: "amplitude_min_nm",
                 required: false,
                 summary: "Smallest bump height; omitted, and never less than, width plus spacing plus one corner cut",
@@ -6126,6 +6143,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "Largest bump height, pair centerline to bump centerline, in integer nanometers; a cap for the spread layout",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "at_most",
+                required: false,
+                summary: "With add_length_nm only: treat it as a cap, so where the pair's side-by-side stretch cannot hold it within amplitude_max_nm the meander adds the most it holds, every bump at amplitude_max_nm",
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "amplitude_min_nm",

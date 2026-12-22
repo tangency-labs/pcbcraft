@@ -2703,12 +2703,14 @@ mod live {
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
                     // The armed routing tool, as `drawing_tool` names the drawing one: `track`
-                    // (Route › Track), `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+                    // (Route › Track), `via`, `pair`, `track_group`, `tune`, `follow_circle`, `radius` or null.
                     let tracks = &view.board.tracks;
                     entry["board"]["route_tool"] = json!(if tracks.pair.tool {
                         Some("pair")
                     } else if tracks.bundle.tool {
                         Some("track_group")
+                    } else if tracks.tune.tool {
+                        Some("tune")
                     } else if tracks.radius.active {
                         Some(if tracks.radius.guided { "follow_circle" } else { "radius" })
                     } else if tracks.via_tool {

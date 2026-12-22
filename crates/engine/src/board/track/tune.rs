@@ -255,6 +255,19 @@ fn check_tunable(member: &matching_groups::Member) -> Result<(), CommandError> {
     }
 }
 
+/// Read the optional `at_most` flag, which makes `add_length_nm` a cap: where the segment (or a
+/// pair's side-by-side stretch) cannot hold that length within `amplitude_max_nm`, the meander
+/// adds the most it holds, every bump at full height ([`meander::capacity`]). `adding` tells
+/// whether `add_length_nm` was given; the flag is refused with the other modes, whose length is
+/// fixed by a target.
+pub(super) fn at_most(params: &Value, adding: bool) -> Result<bool, CommandError> {
+    let at_most = params.get("at_most").map(|_| param::<bool>(params, "at_most")).transpose()?.unwrap_or(false);
+    if at_most && !adding {
+        return Err(CommandError::InvalidParams("at_most goes with add_length_nm only; a target sets the length to add".into()));
+    }
+    Ok(at_most)
+}
+
 /// A planned tune: the `pcb.replace_track_path` parameters that apply it, and the
 /// `tune_track_length` report without the nested replacement report.
 pub(crate) struct TunePlan {
@@ -546,6 +559,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     if params.get("target_length_nm").is_none() && ["target", "from", "to"].iter().any(|key| params.get(*key).is_some()) {
         return Err(CommandError::InvalidParams("target, from and to describe a target_length_nm measurement".into()));
     }
+    let at_most = at_most(params, modes[0])?;
     let required =
         || requested.ok_or_else(|| CommandError::InvalidParams("track is required unless group and member name a signal path member".into()));
     let (add, target) = match modes {
@@ -598,7 +612,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     };
     let side: Side = params.get("side").map(|_| param(params, "side")).transpose()?.unwrap_or_default();
     let layout: Layout = params.get("layout").map(|_| param(params, "layout")).transpose()?.unwrap_or_default();
-    let plan = meander::plan(&Spec {
+    let mut spec = Spec {
         start: track.start,
         end: track.end,
         width_nm: track.width_nm,
@@ -612,8 +626,12 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         layout,
         add_nm: add,
         max_points: MAX_PATH_POINTS,
-    })
-    .map_err(CommandError::InvalidParams)?;
+    };
+    if at_most {
+        spec.add_nm = add.min(meander::capacity(&spec).map_err(CommandError::InvalidParams)?);
+    }
+    let add = spec.add_nm;
+    let plan = meander::plan(&spec).map_err(CommandError::InvalidParams)?;
 
     // Copper the segment already touches (its end pads, a via) may stay touching it.
     let source = &query.objects()[index];
@@ -709,6 +727,8 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         "spacing_from": spacing_from,
         "segment": {"start": track.start, "end": track.end},
         "segment_length_nm": track.length_nm(),
+        // The new path, so a live preview can draw exactly what the replacement places.
+        "points": plan.points,
         "from_nm": params.get("from_nm").cloned().unwrap_or(json!(0)),
         "to_nm": params.get("to_nm").cloned().unwrap_or(json!(track.length_nm())),
         "requested_added_nm": add,
@@ -730,14 +750,15 @@ pub(crate) fn wrap_report(key: &str, mut tune: Value, replaced: Option<Value>) -
 
 impl Session {
     /// Exactly one of `add_length_nm`, `target_length_nm` and `group` (with `member`) is
-    /// required, and `target`, `from` and `to` only go with `target_length_nm`. A group member
+    /// required, and `target`, `from` and `to` only go with `target_length_nm`. `at_most` (with
+    /// `add_length_nm` only) caps the addition at what the segment holds ([`at_most`]), and the
+    /// report's `requested_added_nm` is then the capped length. A group member
     /// is resolved by [`group_baseline`] against the job's snapshot, before the meander is
     /// planned. `track` is required, except that a group's path member without one is tuned on
     /// its default segment ([`default_tune_track`]); the reply's `track_source` says which. A
     /// target at or below the current length is refused. `spacing_nm` defaults to
-    /// [`default_spacing`]; `layout`
-    /// defaults to spread. A bump that would come within the pair clearance of
-    /// another net's copper, within `spacing_nm` of same-net copper the segment did not already
+    /// [`default_spacing`]; `layout` defaults to spread. A bump that would come within the pair
+    /// clearance of another net's copper, within `spacing_nm` of same-net copper the segment did not already
     /// touch, reach into a pad or via the segment already joins (which would shortcut the
     /// meander), or come within the edge clearance of the board outline is refused
     /// and the object named.
