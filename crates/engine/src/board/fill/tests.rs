@@ -566,6 +566,37 @@ fn curved_silkscreen_does_not_block_zone_fill() {
     assert!(!fill.zones[0].islands.is_empty());
 }
 
+/// A mechanical circle and arc over copper, a zone and the board edge change no fabrication file,
+/// design check result, board bounds or zone fill.
+#[test]
+fn mechanical_curves_change_no_edge_check_fill_or_fabrication_file() {
+    let mut s = fixture(Connection::Solid, 0);
+    let layer = uuid::Uuid::from_u128(0x6d65_6368);
+    let mut setup = json!(s.project().unwrap().board_setup().unwrap());
+    setup["layers"].as_array_mut().unwrap().push(json!({"id":layer,"name":"Mechanical 1","purpose":"mechanical"}));
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let results = |s: &mut Session| {
+        let islands = assert_curved_outline_fills(s);
+        let v = view(s);
+        let report = json!(v.check_design(v.effective_rules().values));
+        (format!("{islands:?}"), report, v.outline_bounds(), v.fabrication_outputs().unwrap())
+    };
+    let before = results(&mut s);
+    // The board spans x -5..25 mm and y -5..35 mm; both shapes cross its right edge.
+    let p = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let (center, clockwise) = (p(20, 10), Direction::Clockwise);
+    for (points, closed) in [([p(30, 10), p(10, 10)], true), ([p(28, 10), p(20, 18)], false)] {
+        let arcs: Vec<_> = (0..if closed { 2 } else { 1 }).map(|edge| DrawingArc { edge, center, direction: clockwise }).collect();
+        let params = json!({"layer":layer,"points":points,"closed":closed,"stroke_nm":250_000,"arcs":arcs,"expected_revision":s.revision()});
+        s.apply(ADD_DRAWING, &params).unwrap();
+        let after = results(&mut s);
+        assert_eq!(after.0, before.0, "zone fill");
+        assert_eq!(after.1, before.1, "design check");
+        assert_eq!(after.2, before.2, "board bounds");
+        assert_eq!(after.3, before.3, "fabrication files");
+    }
+}
+
 /// Author the same closed circle on the selected layer to isolate layer purpose in fill.
 fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
     let layer = view(s).layers().into_iter().find(|layer| layer.purpose == purpose).unwrap().id;

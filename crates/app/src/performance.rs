@@ -7,6 +7,7 @@ mod bga;
 mod browser_capture;
 pub mod budget;
 pub mod checker;
+pub mod curved_outline;
 mod envelope;
 pub mod erc;
 mod fixture;
@@ -1030,6 +1031,34 @@ mod tests {
             let metric = report["metrics"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
             assert_eq!(metric["samples_ms"].as_array().unwrap().len(), 2);
         }
+    }
+
+    /// Two separate generations differ only in identities: both reports carry the same geometry
+    /// digest. The ordinary replay accepts the artifact, and other artifacts are refused.
+    #[test]
+    fn curved_outline_fixture_repeats_its_geometry_and_reports_each_cost() {
+        let artifacts = [0, 1].map(|_| generate(curved_outline::RECIPE, "test").unwrap());
+        assert_ne!(artifacts[0], artifacts[1]);
+        let reports = [0, 1].map(|index| curved_outline::run(&artifacts[index], environment(), 2).unwrap());
+        assert_eq!(reports[0]["geometry_sha256"], reports[1]["geometry_sha256"]);
+        assert_eq!(reports[0]["geometry"], reports[1]["geometry"]);
+        let report = &reports[0];
+        assert_eq!(report["schema"], "pcbcraft-curved-outline-performance/1");
+        assert_eq!((&report["geometry"]["outer_arcs"], &report["geometry"]["cutouts"]), (&json!(256), &json!(8)));
+        assert_eq!(report["geometry"]["cutout_arcs"], 136);
+        assert_eq!(report["geometry"]["outer_joints"], json!({"smooth":190,"cusp":62,"right_angle":4,"other":0}));
+        for (id, count) in [("outline.bounds", 2), ("outline.select_edge", 8), ("outline.local_edit", 2)] {
+            let metric = report["metrics"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(metric["samples_ms"].as_array().unwrap().len(), count, "{id}");
+        }
+
+        assert_eq!(run(&artifacts[0], environment(), 1).unwrap().geometry["tracks"], 60);
+        assert!(curved_outline::run(&artifacts[0], environment(), 0).is_err());
+        let reference = generate("reference-v1", "test").unwrap();
+        assert!(curved_outline::run(&reference, environment(), 1).unwrap_err().contains(curved_outline::RECIPE));
+        let mut altered = load_artifact(&reference).unwrap();
+        altered.recipe = curved_outline::RECIPE.into();
+        assert!(curved_outline::run(&serde_json::to_string(&altered).unwrap(), environment(), 1).unwrap_err().contains("differs"));
     }
 
     /// Deferred live `pcb.merge_tracks` on `envelope-v1` (65,536 tracks, 32,768 selected)
