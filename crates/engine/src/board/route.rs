@@ -254,7 +254,9 @@ impl Session {
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let (head, goal, layer): (Point, Point, Uuid) = (field(params, "from")?, field(params, "to")?, field(params, "layer")?);
         let explicit_width: Option<i64> = params.get("width_nm").map(|_| field(params, "width_nm")).transpose()?;
-        let width_nm = match view.route_rules_at(head, Some(layer))?.filter(|policy| policy.has_dimensions()) {
+        let fixed: Vec<FixedCopper> = params.get("fixed").map(|_| field(params, "fixed")).transpose()?.unwrap_or_default();
+        let origin = fixed.iter().find_map(FixedCopper::origin);
+        let width_nm = match route_width_policy(view, head, layer, origin)? {
             Some(policy) => policy.track_width(explicit_width)?,
             None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
         };
@@ -264,8 +266,6 @@ impl Session {
         let mode: Mode = params.get("mode").map(|_| field(params, "mode")).transpose()?.unwrap_or_default();
         let budget = params.get("budget").map(|_| field(params, "budget")).transpose()?.unwrap_or_else(|| mode.default_probe_budget());
         let merge_same_net = params.get("merge_same_net").and_then(Value::as_bool).unwrap_or(false);
-        let fixed: Vec<FixedCopper> = params.get("fixed").map(|_| field(params, "fixed")).transpose()?.unwrap_or_default();
-        let origin = fixed.iter().find_map(FixedCopper::origin);
         let trace: Option<Vec<Point>> = params.get("trace").map(|_| field(params, "trace")).transpose()?;
         let request = Request { mode, merge_same_net, fixed, head, target: goal, layer, origin, width_nm, posture, flipped, previous };
         let stale = params.get("expected_revision").is_some_and(|revision| revision.as_u64() != Some(self.revision()));
@@ -306,6 +306,25 @@ impl Session {
             result["route_plan"]["start_blocker"] = json!(blocker);
         }
         Ok(result)
+    }
+}
+
+/// The class rules a planned route takes its width from: those of the copper under the route
+/// head, or, when the head is in free space without dimensioned rules, those under the
+/// gesture's pickup that its first fixed segment records. A route continued after a fixed
+/// segment or via therefore keeps its net class width (#1958). `None` means board defaults.
+fn route_width_policy(
+    view: super::view::BoardView<'_>,
+    head: Point,
+    layer: Uuid,
+    origin: Option<(Point, Uuid)>,
+) -> Result<Option<super::class_rules::Applied>, CommandError> {
+    if let Some(policy) = view.route_rules_at(head, Some(layer))?.filter(|policy| policy.has_dimensions()) {
+        return Ok(Some(policy));
+    }
+    match origin {
+        Some((pickup, pickup_layer)) => Ok(view.route_rules_at(pickup, Some(pickup_layer))?.filter(|policy| policy.has_dimensions())),
+        None => Ok(None),
     }
 }
 

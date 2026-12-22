@@ -1852,3 +1852,26 @@ fn a_back_section_after_a_via_ignores_front_smd_pads_when_shoving() {
         }
     }
 }
+
+/// A route continued in free space after a fixed segment from a classed pad, with or without a
+/// via, keeps the class's preferred width; a route started in free space keeps the board's
+/// (#1958).
+#[test]
+fn a_continued_route_keeps_its_class_width() {
+    let mut s = board();
+    let layer = copper_layers(&s)[0];
+    let b = pad(&s, "footprint-8", "1");
+    let target = view(&s).net_class_target_for_copper("footprint-8:1").unwrap().unwrap();
+    add(&mut s, crate::net_classes::CREATE, json!({"name":"Continued","rules":{"min_track_width_nm":400_000,"preferred_track_width_nm":500_000}}));
+    let class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Continued").unwrap().id;
+    add(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    let bend = p(b.x_nm, 6_000_000);
+    let segment = json!({"kind":"segment","start":b,"end":bend,"layer":layer,"width_nm":500_000});
+    let width = |s: &Session, fixed: Value| {
+        let params = json!({"from":bend,"to":p(-2_000_000, 6_000_000),"layer":layer,"fixed":fixed});
+        s.execute(PLAN_ROUTE, &params).unwrap()["route_plan"]["width_nm"].as_i64().unwrap()
+    };
+    assert_eq!(width(&s, json!([segment])), 500_000);
+    assert_eq!(width(&s, json!([segment, {"kind":"via","at":bend,"diameter_nm":600_000}])), 500_000);
+    assert_ne!(width(&s, json!([])), 500_000, "free space without a pickup uses board defaults");
+}
