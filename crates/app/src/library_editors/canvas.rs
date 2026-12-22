@@ -816,6 +816,7 @@ impl Document {
         navigation: Navigation,
         grid: (u8, grid::Style),
         active: bool,
+        nav_toggle: &mut crate::nav_mode::NavToggleState,
         keymap: &crate::keymap::Keymap,
         hatch_unconfirmed_previews: bool,
     ) {
@@ -833,6 +834,7 @@ impl Document {
         // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
         // to selection, so the bar steps the zoom and fits.
         let cards = [&covered[..], &self.host_cards].concat();
+        self.covered_cards = cards.iter().copied().filter(Rect::is_positive).collect();
         let bar = pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(area, &cards), false);
         let dialog = highlight.as_ref().filter(|highlight| highlight.viewport == ui.ctx().viewport_id()).map(|highlight| highlight.dialog);
         let covered: Vec<Rect> = covered.into_iter().chain([bar.rect]).chain(dialog).collect();
@@ -871,7 +873,7 @@ impl Document {
                 .flat_map(move |p| [Point { x_nm: p.x_nm - r, y_nm: p.y_nm - r }, Point { x_nm: p.x_nm + r, y_nm: p.y_nm + r }])
         }));
         let extents = extents.chain(self.reference_images.extents(&item));
-        self.camera.navigate_definition(&response, area, extents, over, navigation);
+        self.camera.navigate_definition(&response, area, extents, over, navigation, nav_toggle, active && ui.is_enabled());
         if let Some(pin) = highlight.as_ref().and_then(|highlight| item.objects.get(&highlight.object)) {
             let whole = bounds(pin, &self.camera, Rect::ZERO);
             self.camera.reveal_bounds(whole);

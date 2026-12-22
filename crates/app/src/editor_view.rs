@@ -1264,6 +1264,8 @@ pub(super) struct EditorView {
     pub(super) simulation: Option<crate::circuit_flow::Flow>,
     pub(super) camera: Camera,
     parked_camera: Camera,
+    /// Transient pointer-motion navigation toggle state (Pan, Orbit, Zoom) for this view.
+    pub(crate) nav_toggle: crate::nav_mode::NavToggleState,
     pub(super) schematic: SchematicState,
     pub(super) board: BoardState,
     unavailable: Option<ViewState>,
@@ -1560,6 +1562,12 @@ impl EditorView {
         self.unavailable.is_some()
     }
 
+    /// Whether the pane paints the unavailable-document placeholder. A library, fabrication or 3D
+    /// workspace opened in such a pane covers it, while the missing document stays recorded.
+    pub(super) fn shows_unavailable_document(&self) -> bool {
+        self.unavailable() && !self.auxiliary()
+    }
+
     /// Create an unbound schematic presentation with fresh navigation and interaction state.
     pub(super) fn new(id: ViewId) -> Self {
         Self::new_in_workspace(id, Workspace::Schematic)
@@ -1591,6 +1599,7 @@ impl EditorView {
             simulation: None,
             camera,
             parked_camera,
+            nav_toggle: crate::nav_mode::NavToggleState::default(),
             schematic: SchematicState::default(),
             board: BoardState::default(),
             unavailable: None,
@@ -1832,6 +1841,12 @@ impl EditorView {
 
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
+        self.nav_toggle.clear();
+        self.cancel_edit_gesture();
+    }
+
+    /// Drop editing previews without undoing a navigation command run from Command Search.
+    pub(super) fn cancel_edit_gesture(&mut self) {
         if self.board.drc.cancel() {
             self.cancel_board_pending_frame();
         }

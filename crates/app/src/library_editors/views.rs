@@ -10,6 +10,16 @@ impl Editors {
         let doc = self.documents.get(&definition)?;
         if doc.bound_view == Some(view) { Some(&doc.camera) } else { doc.presentations.get(&view).map(|presentation| &presentation.camera) }
     }
+
+    /// Read the floating cards last painted over this definition view (excluding its nav bar).
+    pub(crate) fn view_covered_cards(&self, definition: u64, view: ViewId) -> &[egui::Rect] {
+        let Some(doc) = self.documents.get(&definition) else { return &[] };
+        if doc.bound_view == Some(view) {
+            &doc.covered_cards
+        } else {
+            doc.presentations.get(&view).map_or(&[], |presentation| presentation.covered_cards.as_slice())
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -32,6 +42,7 @@ pub(super) struct Presentation {
     tool: canvas::Tool,
     ribbon_tab: usize,
     error: Option<String>,
+    covered_cards: Vec<egui::Rect>,
 }
 impl Presentation {
     /// Duplicate navigation and panel choices while leaving selection and field/gesture drafts independent.
@@ -55,6 +66,7 @@ impl Presentation {
             tool: canvas::Tool::Select,
             ribbon_tab: doc.ribbon_tab,
             error: None,
+            covered_cards: Vec::new(),
         }
     }
     /// Start a copied pane from this pane's retained navigation and panel choices, as
@@ -81,6 +93,7 @@ impl Presentation {
             tool: canvas::Tool::Select,
             ribbon_tab: self.ribbon_tab,
             error: None,
+            covered_cards: Vec::new(),
         }
     }
     /// Only presentation exchanges render slots; the definition's session/history never moves.
@@ -103,6 +116,7 @@ impl Presentation {
         std::mem::swap(&mut self.tool, &mut doc.tool);
         std::mem::swap(&mut self.ribbon_tab, &mut doc.ribbon_tab);
         std::mem::swap(&mut self.error, &mut doc.error);
+        std::mem::swap(&mut self.covered_cards, &mut doc.covered_cards);
     }
     /// Retained field input participates in document close and save protection.
     fn pending(&self) -> bool {
@@ -450,14 +464,16 @@ impl PcbApp {
         doc.reference_images.sync(ui.ctx(), &doc.session.snapshot(), self.session.project(), self.session.libraries());
         doc.host_cards = covered.to_vec();
         let active = self.views.active.id() == view;
-        let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };
+        let Some(editor_view) = self.views.view_mut(view) else { return };
+        let panel = &mut editor_view.panels[crate::workspace_panels::PROPERTIES];
+        let nav_toggle = &mut editor_view.nav_toggle;
         let grid = self.preferences.definition_grid();
         let revision = doc.session.revision();
         let keymap = &self.keymap;
         let hatch = self.preferences.hatch_unconfirmed_previews;
         let expanded = ui
             .push_id(("library_document", view, id), |ui| {
-                doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel, keymap, hatch)
+                doc.show(ui, self.preferences.navigation, grid, active, properties_modal, panel, nav_toggle, keymap, hatch)
             })
             .inner;
         // The bar the canvas measured this frame moves this pane's presentation of the drawing.

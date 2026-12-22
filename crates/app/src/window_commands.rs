@@ -1544,6 +1544,24 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: crate::keymap::VIEW_PAN_MODE,
+            title: "Pan Mode",
+            summary: "Toggle or set pointer-motion Pan Mode on the addressed view.",
+            params: &[VIEW, Param { name: "on", summary: "Turn Pan Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: crate::keymap::VIEW_ORBIT_MODE,
+            title: "Orbit Mode",
+            summary: "Toggle or set pointer-motion Orbit Mode on the addressed view (no-op on 2D canvases).",
+            params: &[VIEW, Param { name: "on", summary: "Turn Orbit Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: crate::keymap::VIEW_ZOOM_MODE,
+            title: "Zoom Mode",
+            summary: "Toggle or set pointer-motion Zoom Mode on the addressed view.",
+            params: &[VIEW, Param { name: "on", summary: "Turn Zoom Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
+        },
+        WindowCommand {
             id: "view.set_render_orientation",
             title: "Orient 3D Render",
             summary: "Set the addressed 3D Render pane's compass orientation. The project and other panes stay unchanged.",
@@ -2846,7 +2864,7 @@ mod live {
         /// the editor thread with the main window bound. The live refusal normally requires no
         /// dialog/file operation; addressed remap and item-deletion phases are modal exceptions.
         /// A refused command changes nothing.
-        pub(crate) fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
+        pub fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
             let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
             command.check(params)?;
             if id == "app.compare_board" {
@@ -2929,6 +2947,9 @@ mod live {
                             | "view.dock"
                             | "view.close"
                             | "view.fit"
+                            | "view.pan_mode"
+                            | "view.orbit_mode"
+                            | "view.zoom_mode"
                             | "view.set_panel_position"
                     )))
                 && self.session.project().is_none()
@@ -2985,6 +3006,9 @@ mod live {
                             | "view.dock"
                             | "view.close"
                             | "view.fit"
+                            | "view.pan_mode"
+                            | "view.orbit_mode"
+                            | "view.zoom_mode"
                             | "view.set_panel_position"
                             | "view.set_workspace"
                     )
@@ -3070,6 +3094,22 @@ mod live {
                         self.fit_library_document(document);
                     } else {
                         self.fit_view(view);
+                    }
+                }
+                (id, Some((view, _)), _) if crate::nav_mode::toggle_mode(id).is_some() => {
+                    if let Some(mode) = crate::nav_mode::toggle_mode(id)
+                        && let Some(view) = self.views.view_mut(view)
+                    {
+                        // The Parts Library browser and the unavailable-document placeholder have no canvas
+                        // to navigate, and `nav_mode_shortcuts` skips both, so Escape could not stop a mode.
+                        if view.library.is_some() {
+                            return Err("Pan, Orbit and Zoom Mode are not available in the Parts Library browser.".into());
+                        }
+                        if view.shows_unavailable_document() {
+                            return Err("Pan, Orbit and Zoom Mode are not available while the view's document is unavailable.".into());
+                        }
+                        let on = params.get("on").and_then(Value::as_bool);
+                        view.nav_toggle.apply_command(mode, on, None);
                     }
                 }
                 (

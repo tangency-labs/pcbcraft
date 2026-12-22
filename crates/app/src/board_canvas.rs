@@ -316,6 +316,8 @@ pub(super) fn show(
     appearance: &crate::board_appearance::Appearance,
     owner_enabled: bool,
     navigation_enabled: bool,
+    nav_toggle: &mut crate::nav_mode::NavToggleState,
+    nav_mode_enabled: bool,
     navigation: Navigation,
     opacity: u8,
     grid_style: pcbcraft_chrome::grid::Style,
@@ -354,7 +356,15 @@ pub(super) fn show(
     state.tracks.pair.step_radius(&response, radius_enabled, unit, keymap);
     state.tracks.bundle.step_sizes(&response, radius_enabled, unit, keymap);
     state.tracks.step_corner_radius(&response, radius_enabled, unit, keymap);
-    camera.navigate_board(&response, rect, project, navigation_enabled && !egui::Popup::is_any_open(ui.ctx()), navigation);
+    camera.navigate_board(
+        &response,
+        rect,
+        project,
+        navigation_enabled && !egui::Popup::is_any_open(ui.ctx()),
+        navigation,
+        nav_toggle,
+        nav_mode_enabled,
+    );
     let placement_enabled = enabled;
     let enabled = enabled && state.placement.is_none();
     // The view-only ruler owns its clicks, so nothing else selects or edits while it is armed.
@@ -3436,6 +3446,8 @@ mod tests {
                     &appearance,
                     preview,
                     preview,
+                    &mut crate::nav_mode::NavToggleState::default(),
+                    false,
                     Navigation::default(),
                     0,
                     pcbcraft_chrome::grid::Style::Off,
@@ -3526,6 +3538,8 @@ mod tests {
                     &appearance,
                     preview,
                     preview,
+                    &mut crate::nav_mode::NavToggleState::default(),
+                    false,
                     Navigation::default(),
                     0,
                     pcbcraft_chrome::grid::Style::Off,
@@ -3733,6 +3747,8 @@ mod tests {
                 &appearance,
                 true,
                 true,
+                &mut crate::nav_mode::NavToggleState::default(),
+                false,
                 Navigation::default(),
                 0,
                 pcbcraft_chrome::grid::Style::Off,

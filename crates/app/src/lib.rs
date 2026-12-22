@@ -117,6 +117,7 @@ mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_sources::git::CacheLease as GitCacheLease;
 mod native_viewport;
+pub mod nav_mode;
 mod net_appearance;
 mod net_class_editor;
 mod net_highlight;
@@ -992,12 +993,50 @@ impl PcbApp {
         &self.preferences
     }
 
+    pub fn preferences_mut(&mut self) -> &mut Preferences {
+        &mut self.preferences
+    }
+
     pub fn keymap(&self) -> &keymap::Keymap {
         &self.keymap
     }
 
     pub fn keymap_mut(&mut self) -> &mut keymap::Keymap {
         &mut self.keymap
+    }
+
+    /// Active pointer-motion navigation mode for the focused view, if any.
+    pub fn active_nav_mode(&self) -> Option<nav_mode::NavMode> {
+        self.views.active.nav_toggle.active
+    }
+
+    /// Runtime view ID of the focused pane.
+    pub fn active_view_id(&self) -> u64 {
+        self.views.active.id().0
+    }
+
+    /// Current 2D camera `(zoom, [offset_x, offset_y])` for the focused canvas view.
+    pub fn active_camera_2d(&self) -> Option<(f32, [f32; 2])> {
+        let active = &self.views.active;
+        if let Some(doc_id) = active.definition {
+            let (zoom, offset) = self.library_editors.view_camera(doc_id, active.id())?.view_transform();
+            return Some((zoom, [offset.x, offset.y]));
+        }
+        if let Some(mfg) = &active.manufacturing {
+            let (zoom, offset) = mfg.camera.view_transform();
+            return Some((zoom, [offset.x, offset.y]));
+        }
+        if active.auxiliary() {
+            return None;
+        }
+        let (zoom, offset) = active.camera.view_transform();
+        Some((zoom, [offset.x, offset.y]))
+    }
+
+    /// Current 3D Render camera `(target, yaw, pitch, distance)` once geometry is ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn active_render_camera(&self) -> Option<([f64; 3], f64, f64, f64)> {
+        self.views.active.render.as_ref().and_then(render_workspace::State::camera_snapshot)
     }
 
     /// Enable or disable named automation target publication during frames (for headless tests).
@@ -3068,6 +3107,8 @@ impl PcbApp {
                             self.views.active.filters,
                             input_enabled,
                             navigation_enabled,
+                            &mut self.views.active.nav_toggle,
+                            input_enabled,
                             self.preferences.navigation,
                             self.preferences.schematic_display(),
                             self.preferences.auto_heal_wires,
@@ -4876,9 +4917,110 @@ impl PcbApp {
         if integrated_titlebar {
             shell::resize_window_edges(ui);
         }
+        if let Some(icon) = self.views.active.nav_toggle.active_cursor(&ctx) {
+            ctx.set_cursor_icon(icon);
+        }
         self.editor_drag_cursor(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.automation_painted(ui.ctx(), painted_dialog);
+    }
+
+    /// Handle toggleable pointer-motion navigation keys and nav-mode `Escape` across all canvas
+    /// workspaces (Schematic, Board, Library Editor, Manufacturing, and 3D Render).
+    fn nav_mode_shortcuts(&mut self, ctx: &egui::Context, main: bool) {
+        if main && self.home {
+            self.views.active.nav_toggle.clear();
+            return;
+        }
+        // Command Search (native only) leaves the modes as they are; any other dialog ends them.
+        #[cfg(not(target_arch = "wasm32"))]
+        let keeps_modes = matches!(self.dialog, Dialog::None | Dialog::CommandSearch(_));
+        #[cfg(target_arch = "wasm32")]
+        let keeps_modes = matches!(self.dialog, Dialog::None);
+        if !keeps_modes {
+            for view in self.views.all_mut() {
+                view.nav_toggle.clear();
+            }
+            return;
+        }
+        if !matches!(self.dialog, Dialog::None)
+            || self.files.busy()
+            || self.project_action_pending()
+            || self.parts.is_modal()
+            || self.views.active.library.is_some()
+            || self.views.active.shows_unavailable_document()
+            || self.views.active.schematic.text_edit.is_some()
+        {
+            return;
+        }
+        if !ctx.input(|input| input.focused) || ctx.egui_wants_keyboard_input() || ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        if self.views.active.nav_toggle.active.is_some() && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.views.active.nav_toggle.clear();
+            self.repaint_editors(ctx);
+            return;
+        }
+        let ids = [keymap::VIEW_PAN_MODE, keymap::VIEW_ORBIT_MODE, keymap::VIEW_ZOOM_MODE];
+        while let Some((index, repeat)) = ctx.input_mut(|input| self.keymap.consume_any_with_repeat(input, &ids)) {
+            if repeat {
+                continue;
+            }
+            let pointer = ctx.input(|input| input.pointer.hover_pos());
+            if self.views.active.nav_toggle.active.is_some() || pointer.is_some_and(|pos| self.pointer_can_start_nav_mode(ctx, pos)) {
+                self.views.active.nav_toggle.apply_command(nav_mode::TOGGLE_MODES[index].1, None, pointer);
+                self.repaint_editors(ctx);
+            }
+        }
+    }
+
+    /// Whether `pos` lies over the focused canvas surface or its bottom navigation bar,
+    /// unblocked by floating cards, popups, menus, toolbars, sidebars, or dialogs.
+    fn pointer_can_start_nav_mode(&self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
+        let host = self.views.hosts.get(&self.views.host);
+        let active = &self.views.active;
+        let active_pane_rect = host.and_then(|host| host.rects.iter().find(|(id, _)| *id == active.id()).map(|(_, rect)| *rect));
+        let over_workspace_card = host.is_some_and(|host| host.workspace_cards.iter().any(|card| card.contains(pos)));
+        if host.is_some_and(|host| host.navigation_bars.iter().any(|bar| bar.contains(pos)))
+            && active_pane_rect.is_none_or(|pane| pane.contains(pos))
+            && ctx.layer_id_at(pos).is_none_or(|layer| layer.order <= egui::Order::Middle)
+        {
+            // Floating cards can cover a stationary bar and share its Middle layer order.
+            return !over_workspace_card;
+        }
+        let background_layer = ctx.layer_id_at(pos).is_none_or(|layer| layer.order == egui::Order::Background);
+        if let Some(render) = &active.render {
+            return render.mesh_ready_rect().is_some_and(|canvas| canvas.contains(pos))
+                && !render.cards.into_iter().flatten().any(|card| card.is_positive() && card.contains(pos))
+                && !over_workspace_card
+                && background_layer;
+        }
+        if let Some(mfg) = &active.manufacturing {
+            return mfg.is_opened()
+                && mfg.camera.painted_rect().is_some_and(|canvas| canvas.contains(pos))
+                && !over_workspace_card
+                && background_layer;
+        }
+        if let Some(doc_id) = active.definition {
+            return self
+                .library_editors
+                .view_camera(doc_id, active.id())
+                .and_then(canvas_camera::Camera::painted_rect)
+                .is_some_and(|canvas| canvas.contains(pos))
+                && !self.library_editors.view_covered_cards(doc_id, active.id()).iter().any(|card| card.contains(pos))
+                && !over_workspace_card
+                && background_layer;
+        }
+        if active.library.is_some() || active.unavailable() {
+            return false;
+        }
+        if active.workspace == Workspace::Board && active.board.target.is_none() {
+            return false;
+        }
+        active.camera.painted_rect().is_some_and(|canvas| canvas.contains(pos))
+            && !active.canvas_cards.iter().any(|card| card.contains(pos))
+            && !over_workspace_card
+            && background_layer
     }
 
     /// Paint the optional bottom-right FPS readout on the main host over the active workspace.
@@ -4932,6 +5074,12 @@ impl PcbApp {
         let focus_after_drop = self.editor_pointer_focus(&ctx);
         self.sync_library_focus();
         self.pending_clipboard_response(&ctx);
+        self.nav_mode_shortcuts(&ctx, main);
+        if !self.views.is_split()
+            && let Some(host) = self.views.hosts.get_mut(&self.views.host)
+        {
+            host.navigation_bars.clear();
+        }
         // Manufacturing and the 3D render return before `shortcuts`, but their ribbon shows Ctrl+K.
         #[cfg(not(target_arch = "wasm32"))]
         if (self.views.active.render.is_some() || self.views.active.manufacturing.is_some())

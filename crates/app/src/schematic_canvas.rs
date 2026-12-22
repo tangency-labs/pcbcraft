@@ -414,6 +414,8 @@ pub(crate) fn show(
     filters: crate::selection_filters::Filters,
     input_enabled: bool,
     navigation_enabled: bool,
+    nav_toggle: &mut crate::nav_mode::NavToggleState,
+    nav_mode_enabled: bool,
     navigation: Navigation,
     display: Display,
     auto_heal: bool,
@@ -448,7 +450,7 @@ pub(crate) fn show(
                 | Tool::BusMove { .. }
         )
     );
-    camera.navigate(&response, rect, project, navigation_enabled && !moving, navigation);
+    camera.navigate(&response, rect, project, navigation_enabled && !moving, navigation, nav_toggle, nav_mode_enabled && !moving);
 
     let field_destination = if let Some(Tool::Field { drag, .. }) = &tool {
         ui.input(|i| i.pointer.hover_pos()).and_then(|p| fields::destination(project, camera, rect, drag, p))

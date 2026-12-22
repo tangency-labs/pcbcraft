@@ -451,6 +451,8 @@ impl PcbApp {
             &self.board_appearance,
             true,
             true,
+            &mut view.nav_toggle,
+            false,
             navigation,
             self.preferences.grid_opacity(true),
             self.preferences.board_grid_style,

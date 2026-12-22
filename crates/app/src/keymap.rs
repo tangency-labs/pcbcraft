@@ -52,6 +52,9 @@ pub const VIEW_SWITCH_UNITS: &str = "view.switch_units";
 pub const VIEW_GRID_FINER: &str = "view.grid_finer";
 pub const VIEW_GRID_COARSER: &str = "view.grid_coarser";
 pub const VIEW_HIGHLIGHT_NET: &str = "view.highlight_net";
+pub const VIEW_PAN_MODE: &str = "view.pan_mode";
+pub const VIEW_ORBIT_MODE: &str = "view.orbit_mode";
+pub const VIEW_ZOOM_MODE: &str = "view.zoom_mode";
 
 // Schematic
 pub const SCHEMATIC_ADD_SYMBOL: &str = "schematic.add_symbol";
@@ -365,6 +368,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(VIEW_GRID_FINER, "View", "Finer grid", &["N"], Scope::Everywhere),
     spec(VIEW_GRID_COARSER, "View", "Coarser grid", &["Shift+N"], Scope::Everywhere),
     spec(VIEW_HIGHLIGHT_NET, "View", "Highlight net", &["Backtick"], Scope::Everywhere),
+    spec(VIEW_PAN_MODE, "View", "Pan Mode", &[], Scope::Everywhere),
+    spec(VIEW_ORBIT_MODE, "View", "Orbit Mode", &[], Scope::Everywhere),
+    spec(VIEW_ZOOM_MODE, "View", "Zoom Mode", &[], Scope::Everywhere),
     // Schematic
     spec(SCHEMATIC_ADD_SYMBOL, "Schematic", "Add symbol", &["A"], Scope::Schematic),
     spec(SCHEMATIC_ADD_POWER, "Schematic", "Place power/ground", &["P"], Scope::Schematic),
@@ -1116,6 +1122,48 @@ impl Keymap {
     /// inactive actions listed in `ignore`.
     pub fn consume_ignoring(&self, ctx: &egui::Context, id: &str, ignore: &[&str]) -> bool {
         ctx.input_mut(|input| self.consume_with(input, id, ConsumeOptions::new(ignore)))
+    }
+
+    /// Consume the first pressed key event matching any action in `ids`, returning
+    /// `(index_in_ids, repeat)` so toggle commands can suppress OS key repeats.
+    pub(crate) fn consume_any_with_repeat(&self, input: &mut egui::InputState, ids: &[&str]) -> Option<(usize, bool)> {
+        self.consume_any_with_repeat_on(input, ids, WINDOWS)
+    }
+
+    fn consume_any_with_repeat_on(&self, input: &mut egui::InputState, ids: &[&str], windows: bool) -> Option<(usize, bool)> {
+        let mut altgr = altgr_at_start(input);
+        let mut matched = None;
+        for (index, event) in input.events.iter().enumerate() {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event else {
+                continue;
+            };
+            if *key == egui::Key::AltRight {
+                altgr = *pressed;
+            }
+            // A consumed AltRight transition stays behind as a repeat event (see below).
+            if !*pressed || (*repeat && *key == egui::Key::AltRight) {
+                continue;
+            }
+            let raw = *modifiers;
+            if suppress_altgr_key(*key, raw, altgr, windows) {
+                continue;
+            }
+            let normalized = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
+            let chord_key = ChordKey { key: *key, pressed: true, repeat: *repeat, raw, modifiers: normalized };
+            if let Some(id_index) = ids.iter().position(|id| self.matches_chord_key(id, chord_key)) {
+                matched = Some((index, id_index, *repeat));
+                break;
+            }
+        }
+        let (event_index, id_index, repeat) = matched?;
+        // Keep an AltRight transition as a repeat event, as `consume_with` does, so later scans
+        // keep the AltGr history of earlier keys.
+        if let Some(egui::Event::Key { key: egui::Key::AltRight, repeat: kept, .. }) = input.events.get_mut(event_index) {
+            *kept = true;
+        } else {
+            input.events.remove(event_index);
+        }
+        Some((id_index, repeat))
     }
 
     /// Consume the first pressed key event matching `id` in `input`.
@@ -3701,6 +3749,53 @@ mod tests {
         assert!(!keys[1].pressed);
         assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_ADD_TEXT, true, false, &[]));
         assert!(!km.matches_with_mode_on(SCHEMATIC_DRAW_WIRE, &input, MatchMode::Logical, true));
+    }
+
+    #[test]
+    fn nav_mode_leaves_windows_altgr_chords_unconsumed_even_with_raw_ctrl_alt() {
+        let ids = [VIEW_PAN_MODE, VIEW_ORBIT_MODE, VIEW_ZOOM_MODE];
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(VIEW_PAN_MODE, "Ctrl+Alt+F9", true), Ok(()));
+        let ctrl_alt = egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::COMMAND;
+        for already_down in [true, false] {
+            let mut input = input_with(vec![pressed(egui::Key::F9, ctrl_alt)]);
+            if already_down {
+                input.keys_down.insert(egui::Key::AltRight);
+            } else {
+                input.events.insert(0, pressed(egui::Key::AltRight, egui::Modifiers::NONE));
+            }
+            let events = input.events.clone();
+            assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), None);
+            assert_eq!(input.events, events);
+        }
+
+        let mut input = input_with(vec![pressed(egui::Key::F9, ctrl_alt)]);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), Some((0, false)));
+        assert!(input.events.is_empty());
+    }
+
+    #[test]
+    fn nav_mode_toggle_on_altright_keeps_altgr_history_and_reports_repeats() {
+        let ids = [VIEW_PAN_MODE, VIEW_ORBIT_MODE, VIEW_ZOOM_MODE];
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(VIEW_ZOOM_MODE, "Alt", true), Ok(()));
+        assert_eq!(km.bind(SCHEMATIC_ADD_TEXT, "Ctrl+Alt+Q", false), Ok(()));
+        let mut input = input_with(vec![pressed(egui::Key::Q, egui::Modifiers::NONE), pressed(egui::Key::AltRight, egui::Modifiers::NONE)]);
+        input.keys_down.insert(egui::Key::AltRight);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), Some((2, false)));
+        // The transition stays for history but can never toggle again.
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), None);
+        let keys = chord_keys_on(&input, true);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(key_name(keys[0].key, keys[0].modifiers), "Q", "the earlier Q stays plain");
+        assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_ADD_TEXT, true, false, &[]));
+
+        assert_eq!(km.bind(VIEW_PAN_MODE, "E", true), Ok(()));
+        let repeated =
+            egui::Event::Key { key: egui::Key::E, physical_key: Some(egui::Key::E), pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        let mut input = input_with(vec![repeated]);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, false), Some((0, true)));
+        assert!(input.events.is_empty(), "a matched non-modifier key is removed");
     }
 
     #[test]

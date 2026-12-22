@@ -371,6 +371,8 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             Default::default(),
             false,
             false,
+            &mut crate::nav_mode::NavToggleState::default(),
+            false,
             Navigation::default(),
             super::Display { opacity: 35, outside_paper: true, appearance: Default::default(), hatch_unconfirmed_previews: false },
             true,
