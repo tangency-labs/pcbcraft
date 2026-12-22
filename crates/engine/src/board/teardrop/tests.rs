@@ -366,7 +366,7 @@ pub(crate) mod regeneration {
                 break;
             }
         }
-        assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message.contains("CopperClearance")
+        assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message.contains("copper_clearance")
             && message.contains(&intent.id.to_string()) && message.contains(&obstacle.to_string())));
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(session.revision(), revision);
@@ -456,7 +456,7 @@ pub(crate) mod regeneration {
         assert!(matches!(
             job.take_result(),
             Err(CommandError::InvalidParams(message))
-                if message.contains("CopperClearance")
+                if message.contains("copper_clearance")
                     && message.contains(&intent1.id.to_string())
                     && message.contains(&via2.to_string())
                     && !message.contains(&intent2.id.to_string())
@@ -1937,8 +1937,12 @@ pub(crate) mod regeneration {
         let block = super::super::command::check_edge(board, &board.outline_edges(), &shape, None).unwrap().unwrap();
         assert_eq!(block.other_object, Uuid::from_u128(512).to_string());
         let expected = format!(
-            "teardrop {} blocked by {:?} at {} (gap {} nm; required {} nm)",
-            intent.id, block.rule, block.other_object, block.actual_nm, block.required_nm
+            "teardrop {} blocked by {} at {} (gap {} nm; required {} nm)",
+            intent.id,
+            crate::board::teardrop::reason_name(block.rule),
+            block.other_object,
+            block.actual_nm,
+            block.required_nm
         );
         session.open_snapshot(Arc::new(project));
         session.apply("project.rename", &json!({"name":"Nested outlines"})).unwrap();
@@ -2320,8 +2324,12 @@ pub(crate) mod regeneration {
         assert_eq!(block.rule, super::super::edit::Rule::OutsideBoardOutline);
         assert_eq!(block.other_object, cutouts[0].id.to_string());
         let expected = format!(
-            "teardrop {} blocked by {:?} at {} (gap {} nm; required {} nm)",
-            intent.id, block.rule, block.other_object, block.actual_nm, block.required_nm
+            "teardrop {} blocked by {} at {} (gap {} nm; required {} nm)",
+            intent.id,
+            crate::board::teardrop::reason_name(block.rule),
+            block.other_object,
+            block.actual_nm,
+            block.required_nm
         );
 
         let before = session.snapshot().unwrap();

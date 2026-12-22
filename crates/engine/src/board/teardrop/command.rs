@@ -128,9 +128,9 @@ impl<'a> Evaluator<'a> {
         }
         if !self.initialized {
             for &intent in retained {
-                let copper = intent
-                    .derive(board)
-                    .map_err(|error| CommandError::Unavailable(format!("cannot check retained teardrop {}: {error:?}", intent.id)))?;
+                let copper = intent.derive(board).map_err(|error| {
+                    CommandError::Unavailable(format!("cannot check retained teardrop {}: {}", intent.id, super::reason_name(error)))
+                })?;
                 let (source, island) = self.source(intent)?;
                 self.stage(&Addition { intent, copper }, source, island)?;
             }
