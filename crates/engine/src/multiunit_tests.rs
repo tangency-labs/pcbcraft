@@ -258,6 +258,43 @@ fn pinned_units_share_fields_and_round_trip_across_sheets() {
     assert_eq!(session.project().unwrap().components().count(), 0);
 }
 
+/// Two placed units draw one marked shared pin. A bus entry whose wire end already sits on the
+/// first drawing moves with it when both units move onto the other drawing's place, and is
+/// refused when only its unit moves there, since the second drawing stays where the entry lands.
+#[test]
+fn an_entry_on_a_shared_marked_pin_tells_its_drawings_apart() {
+    let mut session = session();
+    let part = session.project().unwrap().symbols()[0].component_id();
+    apply(&mut session, PLACE_UNIT, json!({"component":part,"unit":"b","x_nm":25_400_000,"y_nm":0}));
+    let project = session.snapshot().unwrap();
+    let pin3 = |index: usize| {
+        let symbol = &project.symbols()[index];
+        let (terminal, at) = symbol.terminals().into_iter().zip(symbol.pins()).find(|(pin, _)| pin.number() == "3").unwrap();
+        (symbol.id(), terminal, at)
+    };
+    let ((first, terminal, a), (second, _, b)) = (pin3(0), pin3(1));
+    apply(&mut session, crate::buses::PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_left"}));
+    let entry = session.project().unwrap().bus_entries()[0].clone();
+    let end = entry.wire_end();
+    let lone = |id: &str| json!({"symbols":[],"wires":[],"bus_entries":[id]});
+    apply(&mut session, MOVE_ITEMS, json!({"items":lone(&entry.object_id()),"dx_nm":a.x_nm - end.x_nm,"dy_nm":a.y_nm - end.y_nm}));
+    let target = session.project().unwrap().no_connect_target(terminal).unwrap();
+    apply(&mut session, crate::no_connect::SET, json!({"target":target,"marked":true}));
+    let marks: Vec<crate::schematic::Point> = session.project().unwrap().no_connect_appearances().map(|(_, at)| at).collect();
+    assert!(marks.contains(&a) && marks.contains(&b), "{marks:?}");
+    let delta = json!({"dx_nm":b.x_nm - a.x_nm,"dy_nm":b.y_nm - a.y_nm});
+
+    let both = json!({"symbols":[first, second],"wires":[],"bus_entries":[entry.object_id()]});
+    apply(&mut session, MOVE_ITEMS, json!({"items":both,"dx_nm":delta["dx_nm"],"dy_nm":delta["dy_nm"]}));
+    assert_eq!(session.project().unwrap().bus_entries()[0].wire_end(), b);
+    session.apply("edit.undo", &Value::Null).unwrap();
+
+    let alone = json!({"symbols":[first],"wires":[],"bus_entries":[entry.object_id()]});
+    let refused =
+        session.execute(MOVE_ITEMS, &json!({"items":alone,"dx_nm":delta["dx_nm"],"dy_nm":delta["dy_nm"],"expected_revision":session.revision()}));
+    assert!(refused.is_err_and(|error| error.to_string().contains(crate::no_connect::WIRE_BLOCKED)));
+}
+
 /// Repeated bare supply appearances remain unconnected, without creating false physical nets.
 #[test]
 fn bare_shared_terminal_appearances_remain_unconnected() {

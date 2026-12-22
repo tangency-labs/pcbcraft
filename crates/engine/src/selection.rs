@@ -11,6 +11,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 
+/// No-connect mark appearances at one point: each mark's target and the symbol drawing it
+/// (`None` for a wire-end mark).
+type MarkAppearances = BTreeSet<(crate::no_connect::Attachment, Option<u64>)>;
+
 /// A disposable set of schematic identities; never stored in the native project.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Selection {
@@ -460,14 +464,31 @@ impl Selection {
     /// wire end in `before` (a saved sheet may hold one) may stay there through the edit. A moved
     /// entry is still refused when it lands on a mark appearance that sat at that point before the
     /// edit, as another drawing of the same marked pin may: that mark did not travel with it.
+    /// Appearances are told apart by the symbol that draws them, not by the shared target alone.
     fn check_entry_attachments(&self, before: &Project, next: &Project) -> Result<(), CommandError> {
         if self.bus_entries.is_empty() {
             return Ok(());
         }
-        let marks_at = |project: &Project, at: Point| -> BTreeSet<crate::no_connect::Attachment> {
-            project.no_connect_appearances().filter(|&(_, mark)| mark == at).map(|(target, _)| target).collect()
+        // Each mark appearance at `at`, keyed by its target and the symbol drawing it: placed units
+        // of one terminal share the target, so the owner tells their appearances apart.
+        let marks_at = |project: &Project, at: Point| -> MarkAppearances {
+            project
+                .no_connect_appearances()
+                .filter(|&(_, mark)| mark == at)
+                .map(|(target, _)| {
+                    let owner = match &target {
+                        crate::no_connect::Attachment::Pin(pin) => project
+                            .symbols()
+                            .iter()
+                            .find(|symbol| symbol.component_id() == pin.part && symbol.pins().contains(&at))
+                            .map(|symbol| symbol.ordinal),
+                        crate::no_connect::Attachment::WireEnd(_) => None,
+                    };
+                    (target, owner)
+                })
+                .collect()
         };
-        let earlier: std::collections::BTreeMap<String, (Point, BTreeSet<crate::no_connect::Attachment>)> = before
+        let earlier: std::collections::BTreeMap<String, (Point, MarkAppearances)> = before
             .bus_entries()
             .iter()
             .filter(|entry| self.bus_entries.contains(&entry.object_id()))
