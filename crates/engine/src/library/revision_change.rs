@@ -51,7 +51,7 @@ pub struct Change {
 }
 
 const RECORD_FORMAT: &str = "pcbcraft-library-release/1";
-const RECORD_FORMAT_PREFIX: &str = "pcbcraft-library-release/";
+pub(crate) const RECORD_FORMAT_PREFIX: &str = "pcbcraft-library-release/";
 const MAX_NOTE_CHARS: usize = 1024;
 /// An explicit opted-in source record, stored atomically with the exact native document.
 pub(crate) const SUFFIX: &str = ".pcrelease.json";

@@ -679,6 +679,8 @@ impl Transported {
             let malformed = |reason: &str| CheckError::Malformed { file: path.clone(), reason: reason.into() };
             let library = library.as_deref().ok_or_else(|| malformed("library.json is required to bind document identity"))?;
             if path.starts_with("footprints/") {
+                let decoded = super::revision_change::decode_source_record(path, text).map_err(|reason| malformed(&reason))?;
+                let text = decoded.as_ref().map_or(text.as_str(), |(_, native)| native.as_str());
                 let definition = decode_footprint(path, text)?;
                 if definition.library != library {
                     return Err(malformed("Footprint library does not match library.json"));
@@ -691,6 +693,8 @@ impl Transported {
                 let footprint = capture_definition(reference.clone(), source, &definition, work)?;
                 transported.footprints.insert(reference, footprint);
             } else if path.starts_with("symbols/") {
+                let decoded = super::revision_change::decode_source_record(path, text).map_err(|reason| malformed(&reason))?;
+                let text = decoded.as_ref().map_or(text.as_str(), |(_, native)| native.as_str());
                 reject_duplicate_json_keys(text).map_err(|reason| malformed(&reason))?;
                 let symbol = parse_symbol(text).map_err(|reason| malformed(&reason))?;
                 let reference = Reference { library: library.into(), id: symbol.id.clone(), revision: symbol.revision() };
@@ -702,6 +706,8 @@ impl Transported {
                     return Err(malformed("Another document defines the same symbol revision"));
                 }
             } else if path.starts_with("parts/") {
+                let decoded = super::revision_change::decode_source_record(path, text).map_err(|reason| malformed(&reason))?;
+                let text = decoded.as_ref().map_or(text.as_str(), |(_, native)| native.as_str());
                 let part = decode_part(path, text)?;
                 if part.library != library {
                     return Err(malformed("Part library does not match library.json"));

@@ -1845,6 +1845,57 @@ fn noncanonical_fixed_quantity_reports_why_the_part_is_unavailable() {
     assert_eq!(missing, "Unavailable Part parts-demo/resistor r2.");
 }
 
+/// A refused `.pcrelease.json` part keeps its file diagnostic in `library.resolve_part` and
+/// `library.check`, both when the enclosed native part is refused (such as a non-canonical
+/// quantity `"1.0"`) and when the release wrapper itself is refused with readable native text.
+#[test]
+fn noted_part_refusal_reports_same_reason_through_resolve_part() {
+    use crate::CommandError;
+    use crate::library::revision_change::{Change, Reason};
+    use std::sync::atomic::AtomicBool;
+
+    let mut docs = documents();
+    let mut part: serde_json::Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["fixed_parameters"] = json!({"pcbcraft:resistance": {"type":"quantity","value":"1.0","unit":"Ohm"}});
+    let native_bad = part.to_string();
+    let change = Change { reason: Reason::Specification, note: "Update fixed resistance".into() };
+    docs.remove("parts/resistor.json");
+    docs.insert("parts/resistor.pcrelease.json".into(), change.encode_record(&native_bad).unwrap());
+
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let reason = "Fixed parameter pcbcraft:resistance (unit \"Ohm\"): Quantity value \"1.0\" is not a canonical decimal; write \"1\"";
+
+    let mut session = crate::Session::default();
+    session.execute("library.load_source", &json!({"source":"parts-demo","documents":docs.clone()})).unwrap();
+    let Err(CommandError::InvalidParams(resolve)) = session.execute("library.resolve_part", &reference) else {
+        panic!("noted 1.0 part must not resolve")
+    };
+    assert!(resolve.starts_with("Unavailable Part parts-demo/resistor r1: parts/resistor.pcrelease.json: ") && resolve.contains(reason), "{resolve}");
+
+    let checked = session.library_check_job().run(&json!({"documents":docs}), Arc::new(AtomicBool::new(false)));
+    let Err(CommandError::InvalidParams(check)) = checked else { panic!("library.check must refuse noted 1.0: {checked:?}") };
+    assert!(check.starts_with("parts/resistor.pcrelease.json: ") && check.contains(reason), "{check}");
+
+    // Even when the release wrapper itself is invalid (e.g. invalid reason), a readable enclosed
+    // native document still preserves the diagnostic at the part's declared address.
+    let mut bad_wrapper_docs = documents();
+    let valid_native = bad_wrapper_docs.remove("parts/resistor.json").unwrap();
+    let bad_wrapper = json!({
+        "format": "pcbcraft-library-release/1",
+        "change": {"reason": "typo", "note": "Bad wrapper reason"},
+        "native": valid_native
+    })
+    .to_string();
+    bad_wrapper_docs.insert("parts/resistor.pcrelease.json".into(), bad_wrapper);
+    let mut session = crate::Session::default();
+    session.execute("library.load_source", &json!({"source":"parts-demo","documents":bad_wrapper_docs})).unwrap();
+    let Err(CommandError::InvalidParams(resolve)) = session.execute("library.resolve_part", &reference) else {
+        panic!("part with invalid release wrapper must not resolve")
+    };
+    let prefix = "Unavailable Part parts-demo/resistor r1: parts/resistor.pcrelease.json: ";
+    assert!(resolve.starts_with(prefix) && resolve.contains("release change reason"), "{resolve}");
+}
+
 /// A model binding on the `0603` package, aligned with a quarter turn and a seating offset.
 fn bound_model() -> ModelBinding {
     serde_json::from_value(json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-0603-body","revision":1},
