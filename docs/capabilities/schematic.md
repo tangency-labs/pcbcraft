@@ -235,8 +235,11 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 without a parent placement. It also warns once per wired or named net with input pins but no
 [driving pin](../automation/board-commands.md#electrical-rules-check), and checks pairs of physical driver types
 against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
-one warning or error per conflicting net. Use **Show** to navigate to a receiver
-or a conflicting driver. The `pin_conflict` rule also reports each conflicting type
+one warning or error per conflicting net. It also warns once per wired or named net with an
+open-collector or open-emitter pin that lacks a push-pull driver, rail connection or recognised
+two-pin pull resistor (a bundled resistor or a two-pin passive symbol with a resistor simulation
+model; arrays, other custom symbols, rail polarity and do-not-populate are not checked).
+Use **Show** to navigate to a receiver, conflicting driver or open pin. The `pin_conflict` rule also reports each conflicting type
 pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
 [part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
 [one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.

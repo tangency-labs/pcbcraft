@@ -427,8 +427,9 @@ The rules, in this order, are:
   Non-resistive two-terminal passives (such as capacitors, inductors, diodes,
   fuses and switches), custom symbols without a `resistor` simulation binding,
   and passives with more than two pins (such as resistor arrays) are not
-  recognised, regardless of reference prefix or display name. Rail polarity is
-  not checked. Each finding lists up to 64 open pins with sheet positions,
+  recognised, regardless of reference prefix or display name. Rail polarity and
+  `do_not_populate` are not checked. Each finding lists up to 64 open pins with
+  sheet positions,
   `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
   findings with exact totals.
 
