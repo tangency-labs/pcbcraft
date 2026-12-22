@@ -719,18 +719,7 @@ impl RoutedImpedanceJob {
                 let base_bytes = self.envelope_base_bytes(total_groups, total_length_nm);
 
                 if page_groups.is_empty() {
-                    let report = self.finalize_report(
-                        view,
-                        cacheable,
-                        total_groups,
-                        total_length_nm,
-                        Vec::new(),
-                        Vec::new(),
-                        0,
-                        0,
-                        0,
-                        false,
-                    );
+                    let report = self.finalize_report(view, cacheable, total_groups, total_length_nm, Vec::new(), Vec::new(), 0, 0, 0, false);
                     self.state = JobState::Done(Some(report));
                     return true;
                 }
