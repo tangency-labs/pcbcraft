@@ -420,7 +420,7 @@ impl BoardView<'_> {
         }
         let spacing = HoleSpacing { hole_to_hole_nm: get(Limit::HoleToHole), hole_to_copper_nm: None };
         if !spacing.is_empty() {
-            let mut drills = holes::HoleCheck::new(self, &geometry, holes::board_holes(self, &spacing), &spacing);
+            let mut drills = holes::HoleCheck::new(self, &geometry, holes::board_holes(self), &spacing);
             while !drills.step(&geometry, 4096, &mut found) {}
         }
         let wanted = |kind: Kind| Limit::found_by(kind).filter(|limit| get(*limit).is_some());

@@ -766,3 +766,64 @@ fn a_hole_flattened_outside_its_outline_falls_back_to_the_kernel() {
 fn area_is_within(value_mm2: f64, expected_mm2: f64, tolerance_mm2: f64) {
     assert!((value_mm2 - expected_mm2).abs() <= tolerance_mm2, "{value_mm2} mm², expected {expected_mm2} mm²");
 }
+
+/// Exact line-and-arc loops preserve analytic areas regardless of input winding and refuse
+/// open, degenerate or zero-area inputs.
+#[test]
+fn line_arc_loop_preserves_exact_curves_and_validates_inputs() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let r = 10.0 * MM as f64;
+    // Two half-arcs in either winding produce the exact area π r².
+    for sweep in [PI, -PI] {
+        let circle = Regions::line_arc_loop(&[
+            Edge::Arc { start_nm: [-r, 0.0], center_nm: [0.0, 0.0], radius_nm: r, sweep_rad: sweep },
+            Edge::Arc { start_nm: [r, 0.0], center_nm: [0.0, 0.0], radius_nm: r, sweep_rad: sweep },
+        ])
+        .unwrap();
+        area_is(&circle, PI * 100.0);
+        assert_eq!(circle.contains([0, 0]).unwrap(), Some(true));
+        assert_eq!(circle.contains([11 * MM, 0]).unwrap(), Some(false));
+    }
+
+    // A 10 x 10 mm square with a 2 mm quarter-circle corner fillet.
+    let s = 10.0 * MM as f64;
+    let c = 2.0 * MM as f64;
+    let filleted = Regions::line_arc_loop(&[
+        Edge::Line { start_nm: [0.0, 0.0] },
+        Edge::Line { start_nm: [s - c, 0.0] },
+        Edge::Arc { start_nm: [s - c, 0.0], center_nm: [s - c, c], radius_nm: c, sweep_rad: FRAC_PI_2 },
+        Edge::Line { start_nm: [s, c] },
+        Edge::Line { start_nm: [s, s] },
+        Edge::Line { start_nm: [0.0, s] },
+    ]);
+    // Line [s-c, 0] -> [s-c, 0] is zero-length and must be refused.
+    assert!(filleted.is_err());
+
+    let filleted = Regions::line_arc_loop(&[
+        Edge::Line { start_nm: [0.0, 0.0] },
+        Edge::Arc { start_nm: [s - c, 0.0], center_nm: [s - c, c], radius_nm: c, sweep_rad: FRAC_PI_2 },
+        Edge::Line { start_nm: [s, c] },
+        Edge::Line { start_nm: [s, s] },
+        Edge::Line { start_nm: [0.0, s] },
+    ])
+    .unwrap();
+    area_is(&filleted, 100.0 - (4.0 - PI));
+
+    // Open loop and off-circle start are refused.
+    assert!(Regions::line_arc_loop(&[]).is_err());
+    assert!(
+        Regions::line_arc_loop(&[
+            Edge::Arc { start_nm: [0.0, 0.0], center_nm: [0.0, 0.0], radius_nm: c, sweep_rad: FRAC_PI_2 },
+            Edge::Line { start_nm: [c, 0.0] },
+        ])
+        .is_err()
+    );
+    assert!(
+        Regions::line_arc_loop(&[
+            Edge::Arc { start_nm: [-r, 0.0], center_nm: [0.0, 0.0], radius_nm: r, sweep_rad: FRAC_PI_2 },
+            Edge::Line { start_nm: [r, 0.0] },
+        ])
+        .is_err()
+    );
+}
