@@ -57,10 +57,12 @@ const PICK_OF_NETS: &str =
     "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`, or ask for fewer points with `per_net`.";
 /// The pick for one net ran out of work.
 const PICK_OF_ONE_NET: &str = "Choosing the test points of this net takes too much work; nothing was marked. Ask for fewer points with `per_net`, or mark its pads and vias one at a time with `pcb.set_test_point`.";
-/// The pick of one point for each of several nets ran out of work: `per_net` is at its least.
-const PICK_OF_NETS_AT_ONE: &str = "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`; one point for each net is already the least `per_net` asks for.";
-/// The pick of one point for one net ran out of work: no request for this net is smaller.
-const PICK_OF_ONE_NET_AT_ONE: &str = "Choosing a test point for this net takes too much work; nothing was marked. The automatic choice is not available for this net under the current limits, and one point is already the least `per_net` asks for. Its pads and vias can still be marked one at a time with `pcb.set_test_point`.";
+/// The pick of several nets ran out of work before each had a point, or with one point each:
+/// every `per_net` needs that first point.
+const PICK_FIRST_OF_NETS: &str = "Choosing the first test point of each net takes too much work; nothing was marked. Name fewer nets in `nets`; asking for fewer points with `per_net` does not help, because every request needs that first point.";
+/// The pick of one net ran out of work before its first point, or with one point: no request
+/// for this net is smaller.
+const PICK_FIRST_OF_ONE_NET: &str = "Choosing the first test point of this net takes too much work; nothing was marked. The automatic choice is not available for this net under the current limits, and asking for fewer points with `per_net` does not help, because every request needs that first point. Its pads and vias can still be marked one at a time with `pcb.set_test_point`.";
 /// The report is over [`MAX_REPORT_BYTES`].
 const REPORT_TOO_LONG: &str = "The report of these test points is too long; nothing was marked. Name fewer nets in `nets`.";
 
@@ -84,8 +86,8 @@ impl Remedy {
             return None;
         };
         let (fewer_nets, fewer_points) = match refusal.as_str() {
-            SURVEY_OF_NETS | PICK_OF_NETS_AT_ONE | REPORT_TOO_LONG => (true, false),
-            SURVEY_OF_ONE_NET | PICK_OF_ONE_NET_AT_ONE => (false, false),
+            SURVEY_OF_NETS | PICK_FIRST_OF_NETS | REPORT_TOO_LONG => (true, false),
+            SURVEY_OF_ONE_NET | PICK_FIRST_OF_ONE_NET => (false, false),
             PICK_OF_NETS => (true, true),
             PICK_OF_ONE_NET => (false, true),
             _ => return None,
@@ -99,7 +101,8 @@ impl Remedy {
 enum Phase {
     /// Sorting the pads and vias of the nets. Its work does not depend on `per_net`.
     Survey,
-    /// Choosing among the candidates. Its work grows with `per_net`.
+    /// Choosing among the candidates. Its first point of each net is the same for every
+    /// `per_net`; only the points after it grow with `per_net`.
     Pick,
 }
 
@@ -108,25 +111,33 @@ enum Phase {
 struct Work {
     /// The comparisons left.
     left: Cell<u64>,
-    /// What the refusal says when none are left: the advice that can help in this phase.
-    refusal: &'static str,
+    /// What the refusal says when none are left: the advice that can help at this point.
+    refusal: Cell<&'static str>,
 }
 
 impl Work {
     /// A budget of `steps` comparisons for `phase` of a request that covers `nets` nets with
     /// `per_net` points each. The refusal advises only what makes that phase smaller: fewer nets
     /// when there are several, fewer points only in the pick and only above one, and single
-    /// marks when one net alone is too much.
+    /// marks when one net alone is too much. The pick starts with `per_net` 1 and widens its
+    /// advice with [`Work::advise`] once each net has its first point.
     fn new(steps: u64, phase: Phase, nets: usize, per_net: usize) -> Self {
-        let refusal = match (phase, nets > 1, per_net > 1) {
+        let work = Self { left: Cell::new(steps), refusal: Cell::new(SURVEY_OF_NETS) };
+        work.advise(phase, nets, per_net);
+        work
+    }
+
+    /// Set the refusal to the advice that helps `phase` of a request for `nets` nets, where
+    /// `per_net` is the most points per net that the work still to come depends on.
+    fn advise(&self, phase: Phase, nets: usize, per_net: usize) {
+        self.refusal.set(match (phase, nets > 1, per_net > 1) {
             (Phase::Survey, true, _) => SURVEY_OF_NETS,
             (Phase::Survey, false, _) => SURVEY_OF_ONE_NET,
             (Phase::Pick, true, true) => PICK_OF_NETS,
-            (Phase::Pick, true, false) => PICK_OF_NETS_AT_ONE,
+            (Phase::Pick, true, false) => PICK_FIRST_OF_NETS,
             (Phase::Pick, false, true) => PICK_OF_ONE_NET,
-            (Phase::Pick, false, false) => PICK_OF_ONE_NET_AT_ONE,
-        };
-        Self { left: Cell::new(steps), refusal }
+            (Phase::Pick, false, false) => PICK_FIRST_OF_ONE_NET,
+        });
     }
 
     /// Take the `steps` comparisons of one scan.
@@ -135,7 +146,7 @@ impl Work {
     /// `CapExceeded` once the request has none left, with the advice of its phase.
     fn spend(&self, steps: usize) -> Result<(), CommandError> {
         let left = u64::try_from(steps).ok().and_then(|steps| self.left.get().checked_sub(steps));
-        self.left.set(left.ok_or_else(|| CommandError::CapExceeded(self.refusal.into()))?);
+        self.left.set(left.ok_or_else(|| CommandError::CapExceeded(self.refusal.get().into()))?);
         Ok(())
     }
 }
@@ -418,6 +429,8 @@ impl Survey {
         let mut moved = false;
         let mut reached: BTreeMap<usize, usize> = order.iter().map(|(id, net)| (*id, net.kept)).collect();
         for round in 0..request.per_net {
+            // Until each net has its first point, the work is the same for every `per_net`.
+            work.advise(Phase::Pick, wanted.len(), if round == 0 { 1 } else { request.per_net });
             for (id, _) in &order {
                 // The count stays below the round once a net runs out, so it is not searched again.
                 let Some(count) = reached.get_mut(id).filter(|count| **count == round) else { continue };
@@ -427,6 +440,7 @@ impl Survey {
                 }
             }
         }
+        work.advise(Phase::Pick, wanted.len(), request.per_net);
         // Only a move opens a place. Each further pass needs a point from the one before, so this ends.
         while std::mem::take(&mut moved) {
             for (id, _) in &order {

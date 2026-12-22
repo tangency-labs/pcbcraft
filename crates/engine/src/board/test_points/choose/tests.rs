@@ -512,9 +512,10 @@ fn remedy(session: &mut Session, extra: Value, budget: u64) -> Option<Remedy> {
 }
 
 /// A caller reads from the refusal what still makes the request smaller: fewer nets only when
-/// the command resolved several, fewer points only when the pick ran out with more than one
-/// point per net. A request without `nets` on a board with one connected net is a request for
-/// one net, so nothing narrows its survey. Other errors have no remedy.
+/// the command resolved several, fewer points only when the pick ran out after the first point
+/// of each net with more than one point per net. Every `per_net` needs that first round, so a
+/// refusal in it offers no fewer points. A request without `nets` on a board with one connected
+/// net is a request for one net, so nothing narrows its survey. Other errors have no remedy.
 #[test]
 fn the_remedy_of_a_refusal_follows_the_resolved_nets_and_the_step() {
     let mut session = routed_fixture();
@@ -522,8 +523,13 @@ fn the_remedy_of_a_refusal_follows_the_resolved_nets_and_the_step() {
     assert_eq!(remedy(&mut session, json!({}), 0), Some(Remedy { fewer_nets: true, fewer_points: false }));
     assert_eq!(remedy(&mut session, json!({"nets":[name]}), 0), Some(Remedy { fewer_nets: false, fewer_points: false }));
     let surveyed = pads_on(&session, member);
-    assert_eq!(remedy(&mut session, json!({"nets":[name],"per_net":2}), surveyed), Some(Remedy { fewer_nets: false, fewer_points: true }));
+    // Nothing is left for the first point of the net, which every `per_net` needs.
+    assert_eq!(remedy(&mut session, json!({"nets":[name],"per_net":2}), surveyed), Some(Remedy { fewer_nets: false, fewer_points: false }));
     assert_eq!(remedy(&mut session, json!({"nets":[name]}), surveyed), Some(Remedy { fewer_nets: false, fewer_points: false }));
+    let second = needed(&mut session, "fabrication", "top", json!({"nets":[name],"per_net":2}));
+    assert_eq!(remedy(&mut session, json!({"nets":[name],"per_net":2}), second - 1), Some(Remedy { fewer_nets: false, fewer_points: true }));
+    let first = surveyed_all(&session);
+    assert_eq!(remedy(&mut session, json!({"per_net":2}), first), Some(Remedy { fewer_nets: true, fewer_points: false }));
     let every = needed(&mut session, "fabrication", "top", json!({"per_net":2}));
     assert_eq!(remedy(&mut session, json!({"per_net":2}), every - 1), Some(Remedy { fewer_nets: true, fewer_points: true }));
     let every = needed(&mut session, "fabrication", "top", json!({}));
@@ -545,32 +551,41 @@ fn the_remedy_of_a_refusal_follows_the_resolved_nets_and_the_step() {
     assert_eq!(Remedy::of(&CommandError::InvalidParams(SURVEY_OF_NETS.into())), None);
 }
 
-/// A pick that runs out of work advises fewer points only when the request asks for more than
-/// one point per net, and fewer nets only when it has more than one. One point for one net
-/// cannot be made smaller: the refusal says that the automatic choice is not available.
+/// A pick that runs out of work advises fewer points only after the first point of each net and
+/// only when the request asks for more than one point per net, and fewer nets only when it has
+/// more than one. Every `per_net` needs the first point, so a pick of one net that runs out
+/// before it cannot be made smaller: the refusal says that the automatic choice is not
+/// available.
 #[test]
-fn a_pick_over_the_bound_advises_fewer_points_only_above_one_per_net() {
+fn a_pick_over_the_bound_advises_fewer_points_only_after_the_first_point() {
     let mut session = routed_fixture();
     let [(member, name), _] = two_nets(&session);
     // A bare board has no parts: the survey of one net takes one comparison per pad, so this
-    // budget runs out in the pick.
+    // budget runs out in the pick, before its first point.
     let surveyed = pads_on(&session, member);
-    let one = refusal(&mut session, json!({"nets":[name],"per_net":2}), surveyed);
+    let unhelped = "asking for fewer points with `per_net` does not help";
+    for extra in [json!({"nets":[name],"per_net":2}), json!({"nets":[name]})] {
+        let first = refusal(&mut session, extra, surveyed);
+        assert!(first.contains("not available for this net") && first.contains("`pcb.set_test_point`") && first.contains(unhelped), "{first}");
+        assert!(!first.contains("fewer nets") && !first.contains("Ask for fewer points"), "{first}");
+    }
+    let second = needed(&mut session, "fabrication", "top", json!({"nets":[name],"per_net":2}));
+    let one = refusal(&mut session, json!({"nets":[name],"per_net":2}), second - 1);
     assert!(one.contains("fewer points with `per_net`") && !one.contains("fewer nets") && !one.contains("does not help"), "{one}");
-    let least = refusal(&mut session, json!({"nets":[name]}), surveyed);
-    assert!(least.contains("not available for this net") && least.contains("`pcb.set_test_point`"), "{least}");
-    assert!(!least.contains("fewer points") && !least.contains("fewer nets"), "{least}");
+    let pads = surveyed_all(&session);
+    let first = refusal(&mut session, json!({"per_net":2}), pads);
+    assert!(first.contains("fewer nets in `nets`") && first.contains(unhelped), "{first}");
     // The pick spends last, so one comparison under the need of every net runs out there too.
     let every = needed(&mut session, "fabrication", "top", json!({"per_net":2}));
     let all = refusal(&mut session, json!({"per_net":2}), every - 1);
     assert!(all.contains("fewer nets in `nets`") && all.contains("fewer points with `per_net`") && !all.contains("does not help"), "{all}");
     let every = needed(&mut session, "fabrication", "top", json!({}));
     let all = refusal(&mut session, json!({}), every - 1);
-    assert!(all.contains("fewer nets in `nets`") && !all.contains("fewer points"), "{all}");
+    assert!(all.contains("fewer nets in `nets`") && all.contains(unhelped), "{all}");
 }
 
 /// The comparisons the survey of every net of a bare board takes: one for each pad.
-fn surveyed(session: &Session) -> u64 {
+fn surveyed_all(session: &Session) -> u64 {
     covered(view(session), &json!({})).unwrap().keys().map(|member| pads_on(session, *member)).sum()
 }
 
@@ -581,7 +596,7 @@ fn surveyed(session: &Session) -> u64 {
 fn the_outline_scan_takes_work_for_each_pad_that_reaches_it() {
     let mut session = routed_fixture();
     let bare = needed(&mut session, "fabrication", "top", json!({}));
-    let pads = surveyed(&session);
+    let pads = surveyed_all(&session);
     crate::board::drc::tests::outline_square(&mut session, -100, -100, 200);
     let scan = pads * 4 * EDGE_WORK as u64;
     assert_eq!(needed(&mut session, "fabrication", "top", json!({})), bare + scan);
