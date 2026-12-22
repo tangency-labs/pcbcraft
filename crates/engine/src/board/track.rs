@@ -1754,6 +1754,9 @@ struct CarryPad {
     max_y: f64,
     from: [Point; 4],
     to: Option<[Point; 4]>,
+    /// The pad centre before and after the edit: an end exactly on the old centre lands exactly
+    /// on the new one rather than on a frame of rounded corners.
+    centers: (Point, Option<Point>),
     changed_contour: Option<PadContour>,
     contour: PadContour,
 }
@@ -1786,6 +1789,7 @@ impl CarryIndex {
                     max_y,
                     from: land.corners,
                     to: destination.map(|moved| moved.corners),
+                    centers: (land.center, destination.map(|moved| moved.center)),
                     changed_contour: destination.filter(|moved| moved.group != land.group).map(Land::contour),
                     contour: contour.clone(),
                 });
@@ -1811,7 +1815,9 @@ impl CarryIndex {
         self.by_layer.is_empty()
     }
 
-    /// Resolve a track endpoint against the first matching moved pad on its layer.
+    /// Resolve a track endpoint against the first matching moved pad on its layer. An end exactly
+    /// on the pad centre moves to the new centre; any other end keeps its place relative to the
+    /// pad, through its corners.
     fn follow(&self, track: &Track, end: Point) -> Result<Point, &'static str> {
         let Some(layer_pads) = self.by_layer.get(&track.layer) else { return Ok(end) };
         let radius = track.width_nm as f64 / 2.;
@@ -1835,7 +1841,11 @@ impl CarryIndex {
             }
         }
         let Some((_, pad)) = best else { return Ok(end) };
-        let at = pad.to.map_or(end, |to| reframe(end, &pad.from, &to));
+        let at = match (pad.centers, pad.to) {
+            ((from, Some(to)), _) if end == from => to,
+            (_, Some(to)) => reframe(end, &pad.from, &to),
+            (_, None) => end,
+        };
         if pad.changed_contour.as_ref().is_some_and(|contour| !contour.overlaps_segment(at, at, radius)) {
             return Err("this flip would disconnect an attached track from its pad");
         }
