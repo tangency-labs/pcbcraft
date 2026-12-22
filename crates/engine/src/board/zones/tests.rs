@@ -768,3 +768,16 @@ fn zone_layer_selectors_match_the_published_schema() {
     assert!(matches!(edit(&mut s, SET_ZONE, refused), Err(CommandError::InvalidParams(_))));
     assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
 }
+
+#[test]
+fn crossing_holes_are_refused_in_zone_terms() {
+    let p = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let square = |x0: i64, y0: i64, x1: i64, y1: i64| vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+    let exterior = square(0, 0, 20, 20);
+    let cases = [vec![square(2, 2, 8, 8), square(6, 6, 12, 12)], vec![square(15, 5, 25, 10)]];
+    for holes in cases {
+        let error = material(&exterior, &holes).unwrap_err();
+        assert_eq!(error, "Zone holes cannot cross or touch each other or the zone edge.");
+    }
+    assert!(material(&exterior, &[square(2, 2, 8, 8), square(10, 10, 15, 15)]).is_ok());
+}

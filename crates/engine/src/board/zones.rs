@@ -475,7 +475,7 @@ fn validate_holes_topology(points: &[Point], holes: &[Vec<Point>]) -> Result<pcb
         .chain(holes.iter().map(Vec::as_slice))
         .map(|ring| OutlinePath { points: ring.iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(), closed: true })
         .collect::<Vec<_>>();
-    let material = planar_outline(&paths).map_err(|e| format!("Invalid zone holes: {e}"))?;
+    let material = planar_outline(&paths).map_err(hole_refusal)?;
     let boundaries = material.boundaries().map_err(|e| e.to_string())?;
     if boundaries.len() != 1 || boundaries[0].holes.len() != holes.len() {
         return Err("Zone holes must be separate and cannot enclose one another.".into());
@@ -510,6 +510,17 @@ pub(super) fn validate_addition_capacity(existing: &[Zone], points: usize, layer
 /// Count every authored vertex, including the hole rings.
 fn point_count(zone: &Zone) -> usize {
     zone.points.len() + zone.holes.iter().map(Vec::len).sum::<usize>()
+}
+
+/// Word a planar-outline refusal for zone holes. Each ring was validated on its own
+/// before assembly, so an invalid-parameter refusal here means that rings cross or
+/// touch one another; any other failure keeps the geometry reason without its code.
+fn hole_refusal(error: pcbcraft_geometry::GeometryError) -> String {
+    if error.code() == pcbcraft_geometry::ErrorCode::InvalidParams {
+        "Zone holes cannot cross or touch each other or the zone edge.".into()
+    } else {
+        format!("Zone holes could not be built: {}", error.message())
+    }
 }
 
 /// Validate all authored records against this physical board; inactive net identities remain inspectable.

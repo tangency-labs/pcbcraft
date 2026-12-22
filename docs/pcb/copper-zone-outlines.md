@@ -539,6 +539,8 @@ boundaries and keeps the outline hatch on the surrounding material. Movement
 translates the exterior and holes together. To set or clear holes through MCP,
 pass the optional `holes` array to `pcb.add_zone` or `pcb.set_zone`. Each entry
 is a polygon in board coordinates. Pass an empty array to clear existing holes.
+Holes must lie strictly inside the exterior and must not cross or touch each
+other or the zone edge; the refusal names which of these rules failed.
 
 ## Storage and limits
 
