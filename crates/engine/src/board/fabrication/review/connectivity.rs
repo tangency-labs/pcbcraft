@@ -9,11 +9,11 @@
 //!
 //! The verdict is `match`, `mismatch` (opens, shorts or pads absent from the copper) or
 //! `incomplete` when the evidence cannot support a verdict: a required file is missing, the
-//! schematic and board are out of sync, or the package uses geometry or construction the
-//! check does not support. Missing or unreadable files, copper layers the board lacks and a
-//! board without a setup stop the comparison; when only the schematic and board, or the
-//! package's references, are out of sync, opens and shorts are still listed but the verdict
-//! stays incomplete.
+//! schematic and board are out of sync, the package is a panel of several copies, or it uses
+//! geometry or construction the check does not support. Missing or unreadable files, copper
+//! layers the board lacks, a multi-copy panel and a board without a setup stop the comparison;
+//! when only the schematic and board, or the package's references, are out of sync, opens and
+//! shorts are still listed but the verdict stays incomplete.
 
 mod contact;
 mod extract;
@@ -59,6 +59,8 @@ pub enum GapKind {
     OutOfSync,
     /// The package uses geometry or construction this check cannot evaluate.
     UnsupportedGeometry,
+    /// The package holds several copies of the board, whose pads share their names.
+    UnsupportedPanel,
 }
 
 /// One reason the verdict is incomplete, with a message for people.
@@ -224,9 +226,9 @@ impl BoardView<'_> {
     }
 
     /// Check an already verified package, such as the one open in Manufacturing, against this
-    /// board's expected nets. Missing files, extra copper layers, a board without a setup or
-    /// unsupported geometry stop before comparing copper; otherwise opens, shorts and missing
-    /// pads decide the verdict. Edits nothing.
+    /// board's expected nets. Missing files, extra copper layers, a board without a setup, a
+    /// panel of several copies or unsupported geometry stop before comparing copper; otherwise
+    /// opens, shorts and missing pads decide the verdict. Edits nothing.
     pub fn check_fabrication_package(self, package: &Package) -> Report {
         self.prepare_fabrication_check(package).run(package)
     }
@@ -234,15 +236,27 @@ impl BoardView<'_> {
     /// The board side of [`Self::check_fabrication_package`]: the expected nets and the files
     /// the board needs, read from this view so the copper comparison can run without it, for
     /// example on a worker thread. Reading the accepted netlist is the only work here; when a
-    /// required file is missing or the board has no setup, the prepared check already holds its
-    /// `incomplete` report. Edits nothing.
+    /// required file is missing, the board has no setup or the package is a panel of several
+    /// copies, the prepared check already holds its `incomplete` report. Edits nothing.
     pub fn prepare_fabrication_check(self, package: &Package) -> PreparedCheck {
         let expected = self.expected_connectivity();
-        let stopped = match self.required_files() {
-            Err(message) => Some(vec![Gap { kind: GapKind::OutOfSync, message }]),
-            Ok(required) => Some(missing_files(package, required)).filter(|missing| !missing.is_empty()),
+        let mut gaps = match self.required_files() {
+            Err(message) => vec![Gap { kind: GapKind::OutOfSync, message }],
+            Ok(required) => missing_files(package, required),
         };
-        PreparedCheck { stopped: stopped.map(|gaps| Report::incomplete(&expected, gaps, Counts::default())), expected }
+        // Every copy writes the same references and pad numbers, so correct copies would look open.
+        if package.panel_copies > 1 {
+            gaps.push(Gap {
+                kind: GapKind::UnsupportedPanel,
+                message: format!(
+                    "The package is a panel of {} board copies whose pads share their names, so the check cannot tell the \
+                     copies apart. A single-board export can be checked, but that does not verify this panel.",
+                    package.panel_copies
+                ),
+            });
+        }
+        let stopped = (!gaps.is_empty()).then(|| Report::incomplete(&expected, gaps, Counts::default()));
+        PreparedCheck { stopped, expected }
     }
 
     /// The pads each accepted net must join, through the accepted terminal-to-pad mapping, keyed

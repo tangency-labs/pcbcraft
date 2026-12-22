@@ -203,7 +203,8 @@ top left. Include Board Outline, top copper, top mask and drill to see all these
 Check the displayed minimum gap before generating. **Save recipe** records the layout
 as one undoable project edit. Reopening the recipe and generating again uses the
 current board, not a frozen copy. The profile contains closed contours; it does not
-add breakaway tabs or scoring.
+add breakaway tabs or scoring. **Check connectivity** in Manufacturing reports a panel
+of several copies as unsupported.
 
 [![Manufacturing preview of the LED flasher ZIP showing the verified package, preflight, layer toggles, and plated drill sizes and counts.](book/images/manufacturing-review.png)](book/images/manufacturing-review.png)
 

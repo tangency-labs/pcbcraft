@@ -191,6 +191,8 @@ pub struct Package {
     pub selected_outputs: bool,
     pub layers: Vec<Layer>,
     pub findings: Vec<Finding>,
+    /// The most board copies any plot or drill header places; zero for a single-board export.
+    pub panel_copies: usize,
     pub bounds: Option<[Point; 2]>,
 }
 
@@ -244,6 +246,7 @@ impl Package {
         let mut machining = BTreeMap::new();
         let mut via_protection = None;
         let mut netlist = None;
+        let mut panel_copies = 0;
         let mut budget = MAX_MARKS;
         for (name, bytes) in members {
             let record = expected.remove(name.as_str()).ok_or_else(|| format!("{name}: missing manifest record"))?;
@@ -288,6 +291,7 @@ impl Package {
             if *frame.get_or_insert(layer_frame) != layer_frame {
                 return Err(format!("{name}: fabrication layer coordinate frames differ"));
             }
+            panel_copies = panel_copies.max(super::panel_copies(text));
             layers.push(Layer { name, ..layer });
         }
         for (pilot_file, role, scheduled) in machining.into_values() {
@@ -335,7 +339,14 @@ impl Package {
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
         let mut findings = preflight(&layers, manifest.selected_outputs);
         findings.extend(unverified);
-        Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
+        Ok(Self {
+            generator_version: manifest.generator_version,
+            selected_outputs: manifest.selected_outputs,
+            layers,
+            findings,
+            panel_copies,
+            bounds,
+        })
     }
 }
 

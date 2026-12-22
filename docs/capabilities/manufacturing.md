@@ -45,8 +45,8 @@
   reads a fabrication package's copper plots, board profile and drill files and compares the
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing
   from the copper, or incomplete evidence when a required file is missing, the schematic and
-  board are out of sync, or the geometry is unsupported. Electrical contact comes from the
-  geometry; Gerber X2 pin attributes only identify the pads. The desktop app's Manufacturing
+  board are out of sync, the package is a panel of several copies, or the geometry is
+  unsupported. Electrical contact comes from the geometry; Gerber X2 pin attributes only identify the pads. The desktop app's Manufacturing
   workspace runs the same check on an open package with **Check connectivity**; the browser
   disables it.
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser

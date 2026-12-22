@@ -414,3 +414,27 @@ fn a_missing_blind_or_through_drill_file_leaves_the_check_incomplete() {
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:#?}");
     assert!(report.incomplete.iter().any(|gap| gap.kind == GapKind::OutOfSync && gap.message.contains("L1 to L5")), "{report:#?}");
 }
+
+/// Correctly routed panel copies repeat every pad name on separate copper, so the check calls a
+/// panel of several copies unsupported instead of listing opens. One rotated copy has unique
+/// names and is still compared.
+#[test]
+fn a_panel_of_several_copies_is_unsupported_rather_than_open() {
+    let s = four_layer_board();
+    let mut configuration = full_recipe(&s, "panel");
+    configuration["panel"] = json!({"rows":1,"columns":2,"spacing_nm":2 * MM,"rotations":[0,90]});
+    let files = s.export_fabrication(&json!({"configuration":configuration})).unwrap();
+    let report = check(&s, &files);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:#?}");
+    assert!(report.opens.is_empty() && report.shorts.is_empty() && report.missing_pads.is_empty(), "{report:#?}");
+    let [gap] = &report.incomplete[..] else { panic!("one gap: {report:#?}") };
+    assert_eq!(gap.kind, GapKind::UnsupportedPanel);
+    assert!(gap.message.contains("panel of 2 board copies"), "{}", gap.message);
+    let reply = s.execute(CHECK_CONNECTIVITY, &json!({"files":files})).unwrap();
+    assert_eq!(reply["connectivity"]["incomplete"][0]["kind"], "unsupported_panel", "{reply:#}");
+
+    configuration["panel"] = json!({"rows":1,"columns":1,"spacing_nm":0,"rotations":[90]});
+    let report = check(&s, &s.export_fabrication(&json!({"configuration":configuration})).unwrap());
+    assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
+    assert_eq!((report.checked.nets, report.checked.pads, report.checked.plated_holes), (2, 6, 5));
+}

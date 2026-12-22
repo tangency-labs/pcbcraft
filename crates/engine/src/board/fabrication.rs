@@ -1706,6 +1706,19 @@ impl BoardView<'_> {
     }
 }
 
+/// Starts the header comment that places one copy of a panel.
+const PANEL_COPY: &str = "Panel copy ";
+
+/// The number of panel copies a Gerber or drill file places, read from the comments that
+/// [`mark_panel_copies`] puts at the start of its header. A single-board file has none.
+fn panel_copies(text: &str) -> usize {
+    text.lines()
+        .skip_while(|line| *line == "M48")
+        .map_while(|line| line.strip_prefix("G04 ").or_else(|| line.strip_prefix("; ")))
+        .filter(|comment| comment.starts_with(PANEL_COPY))
+        .count()
+}
+
 /// Put the same row-major placement key in every layer, including empty ones.
 /// The image of board (0, 0) and the rotation identify the whole transform even
 /// when drills are sorted by tool rather than grouped by copy.
@@ -1714,7 +1727,7 @@ fn mark_panel_copies(files: &mut [Output], frame: Frame, copies: &[super::panel:
     let mut drill = String::new();
     for (i, copy) in copies.iter().enumerate() {
         let origin = frame.to_output(copy.point(Point { x_nm: 0, y_nm: 0 }));
-        let label = format!("Panel copy {} origin X{} Y{} nm clockwise {} deg", i + 1, origin.x_nm, origin.y_nm, copy.rotation);
+        let label = format!("{PANEL_COPY}{} origin X{} Y{} nm clockwise {} deg", i + 1, origin.x_nm, origin.y_nm, copy.rotation);
         let _ = writeln!(gerber, "G04 {label}*");
         let _ = writeln!(drill, "; {label}");
     }
