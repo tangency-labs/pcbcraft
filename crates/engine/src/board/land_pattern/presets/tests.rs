@@ -74,6 +74,8 @@ fn every_preset_generates_the_footprint_of_its_typed_dimensions() {
     }
 }
 
+/// A preset file is refused as a whole for another format, a repeated or malformed ID, a missing
+/// or empty source or license, an unknown field, or dimensions the calculator refuses.
 #[test]
 fn preset_files_refuse_wrong_formats_identities_sources_and_dimensions() {
     assert_eq!(parse(BUNDLED).unwrap(), built_in().unwrap());
