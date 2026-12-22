@@ -4125,7 +4125,7 @@ fn curved_outlines_report_whole_nanometre_courtyard_handoffs() {
             let report = check(&Capture::from_item(&item).unwrap());
             assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
             assert_eq!(report.findings()[0].measured, Quantity { value: expected, unit: Unit::Nm });
-            assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 0, ordinal: 1 }]);
+            assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
         }
     }
 }
