@@ -13,7 +13,7 @@ use pcbcraft_chrome::{
     units::{self, Unit},
 };
 use pcbcraft_engine::{
-    CHOOSE_TEST_POINTS, Project,
+    CHOOSE_TEST_POINTS, CommandError, Project,
     board::{test_points::choose::MAX_PER_NET, view::BoardTarget},
     schematic::Point,
 };
@@ -275,7 +275,11 @@ impl PcbApp {
         let mut params = request.clone();
         params["dry_run"] = json!(true);
         params["expected_revision"] = json!(revision);
-        edit.result = self.session.execute(CHOOSE_TEST_POINTS, &params).map(|reply| choice(&reply)).map_err(|error| error.to_string());
+        edit.result = self
+            .session
+            .execute(CHOOSE_TEST_POINTS, &params)
+            .map(|reply| choice(&reply))
+            .map_err(|error| refused(&error, edit.only_selected, edit.selected_nets.len()));
         edit.key = Some((revision, snapshot, request));
         true
     }
@@ -327,7 +331,7 @@ impl PcbApp {
                 }
                 Some(error) => {
                     self.message = None;
-                    edit.result = Err(error.to_string());
+                    edit.result = Err(refused(&error, edit.only_selected, edit.selected_nets.len()));
                 }
             }
         }
@@ -350,6 +354,26 @@ fn fields(ui: &mut Ui, edit: &mut Edit, scope: &str) {
         }
         properties::named_text(ui, &format!("{} ({symbol})", length.label), text, format!("{scope}:{}", length.name));
     }
+}
+
+/// What else helps when no selection of parts makes the request small enough.
+const WITHOUT_THE_FORM: &str =
+    "If no selection is small enough, name the nets in `pcb.choose_test_points` over MCP, or use Mark as Test Point on single pads and vias.";
+
+/// What the form shows for a refused request: the engine's reason and, when the request is over
+/// the work limit, how this form can ask for fewer nets. The form has no list of nets: it asks
+/// for every net, or with `only_selected` for the nets of the parts that were selected when it
+/// opened, of which there are `selected`. One selected net cannot be narrowed, so it gets the
+/// engine's reason alone.
+fn refused(error: &CommandError, only_selected: bool, selected: usize) -> String {
+    let reason = error.to_string();
+    if !matches!(error, CommandError::CapExceeded(_)) || (only_selected && selected < 2) {
+        return reason;
+    }
+    let offered = if !only_selected && selected > 0 { "set Nets to \"Nets of the selected parts\", or " } else { "" };
+    format!(
+        "{reason}\n\nTo ask for fewer nets here, {offered}cancel, select parts that reach fewer nets and open Choose Test Points again. {WITHOUT_THE_FORM}"
+    )
 }
 
 /// What the dry run found, or why the request cannot be used.
@@ -414,5 +438,23 @@ mod tests {
         );
         let nothing = super::choice(&json!({"test_points":{"nets":3,"per_net":1,"kept":3,"added":[],"short":[]}}));
         assert_eq!(nothing.summary[0], "Every net has enough test points.");
+    }
+
+    /// A request over the work limit says how this form can ask for fewer nets. Other refusals
+    /// and a request for one selected net keep the engine's reason alone.
+    #[test]
+    fn a_request_over_the_work_limit_says_how_the_form_can_narrow_it() {
+        let over = CommandError::CapExceeded("Too much work. Name fewer nets in `nets`.".into());
+        let reason = over.to_string();
+        let all = refused(&over, false, 0);
+        assert!(all.starts_with(&reason) && all.contains("cancel, select parts that reach fewer nets and open Choose Test Points again"), "{all}");
+        assert!(all.contains("`pcb.choose_test_points` over MCP") && all.contains("Mark as Test Point") && !all.contains("set Nets to"), "{all}");
+        let offered = refused(&over, false, 3);
+        assert!(offered.contains("set Nets to \"Nets of the selected parts\", or cancel, select parts") && offered.contains("over MCP"), "{offered}");
+        let several = refused(&over, true, 3);
+        assert!(several.contains("select parts that reach fewer nets") && !several.contains("set Nets to"), "{several}");
+        assert_eq!(refused(&over, true, 1), reason);
+        let other = CommandError::InvalidParams("no placed pad is on a net named X".into());
+        assert_eq!(refused(&other, false, 3), other.to_string());
     }
 }

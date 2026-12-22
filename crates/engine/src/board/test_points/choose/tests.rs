@@ -510,3 +510,41 @@ fn a_pick_over_the_bound_keeps_the_advice_to_ask_for_fewer_points() {
     let all = refusal(&mut session, json!({}), every - 1);
     assert!(all.contains("fewer nets in `nets`") && all.contains("fewer points with `per_net`") && !all.contains("does not help"), "{all}");
 }
+
+/// The comparisons the survey of every net of a bare board takes: one for each pad.
+fn surveyed(session: &Session) -> u64 {
+    covered(view(session), &json!({})).unwrap().keys().map(|member| pads_on(session, *member)).sum()
+}
+
+/// A closed outline is measured edge by edge for each pad that reaches that check, so each of
+/// its edges takes [`EDGE_WORK`] comparisons there. One comparison short stops the survey, and
+/// the next one lets it end.
+#[test]
+fn the_outline_scan_takes_work_for_each_pad_that_reaches_it() {
+    let mut session = routed_fixture();
+    let bare = needed(&mut session, "fabrication", "top", json!({}));
+    let pads = surveyed(&session);
+    crate::board::drc::tests::outline_square(&mut session, -100, -100, 200);
+    let scan = pads * 4 * EDGE_WORK as u64;
+    assert_eq!(needed(&mut session, "fabrication", "top", json!({})), bare + scan);
+    let short = refusal(&mut session, json!({}), pads + scan - 1);
+    assert!(short.starts_with("Surveying") && short.contains("Name fewer nets in `nets`"), "{short}");
+    assert!(refusal(&mut session, json!({}), pads + scan).starts_with("Choosing"));
+}
+
+/// A pad refused before the outline check takes no work for the outline, and neither does an
+/// outline that is answered without a scan: one with no closed drawing.
+#[test]
+fn the_outline_takes_no_work_when_it_is_not_scanned() {
+    let mut session = routed_fixture();
+    let bare = needed(&mut session, "fabrication", "top", json!({}));
+    let small = needed(&mut session, "fabrication", "top", json!({"land_nm":50_000_000}));
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let open = json!({"layer":layer,"points":[{"x_nm":-100_000_000,"y_nm":-100_000_000},{"x_nm":100_000_000,"y_nm":-100_000_000}],
+        "closed":false,"expected_revision":session.revision()});
+    session.apply(crate::ADD_DRAWING, &open).unwrap();
+    assert_eq!(needed(&mut session, "fabrication", "top", json!({})), bare);
+    crate::board::drc::tests::outline_square(&mut session, -100, -100, 200);
+    assert_eq!(needed(&mut session, "fabrication", "top", json!({"land_nm":50_000_000})), small);
+    assert!(needed(&mut session, "fabrication", "top", json!({})) > bare);
+}

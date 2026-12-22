@@ -20,6 +20,12 @@ one undo step. If the form says that nets stay short, try the other side next: p
 already marked count.
 The controls have live MCP targets (`test_points:VIEW_ID:…`).
 
+A request that takes [too much work](#the-report) is refused and marks nothing, and the form
+shows the reason. The form has no list of nets. To ask for fewer nets, set **Nets** to the nets of
+the selected parts, or cancel, select parts that reach fewer nets and open the form again. If no
+selection is small enough, name the nets in `pcb.choose_test_points` over MCP, or
+[mark single pads and vias](#mark-a-single-pad-or-via).
+
 ## See the marked points
 
 Each marked pad and via has a ring in every PCB Layout view. A ring shows while the outer copper
@@ -130,9 +136,13 @@ fewer nets in `nets`.
 
 The work of a request grows with the pads and vias of its nets times the points
 it chooses. The command counts each comparison of a pad or via with a part, a
-mark or a chosen point while it surveys the board and picks. A request that
-needs more than 30 million of them is refused with `cap_exceeded` at that
-moment and marks nothing. The message says which step ran out:
+mark or a chosen point while it surveys the board and picks. A closed board
+outline is measured edge by edge for each pad or via that no part refuses, and
+each edge counts as 50 comparisons, so an outline drawn with many short
+segments takes much more work than one drawn with a few lines and arcs. A
+request that needs more than 30 million comparisons is refused with
+`cap_exceeded` at that moment and marks nothing. The message says which step
+ran out:
 
 - **The survey of several nets.** Name fewer nets in `nets`. Fewer points with
   `per_net` do not help, because the survey does not depend on it.

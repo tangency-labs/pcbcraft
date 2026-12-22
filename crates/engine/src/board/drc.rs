@@ -2331,6 +2331,12 @@ impl Outline {
         self.ambiguous.iter().any(|(_, drawings)| drawings.contains(&drawing))
     }
 
+    /// The outline edges [`Self::allows_copper`] measures one contour against: none when it
+    /// answers without a scan, for a failed cut-out profile or no closed outline.
+    pub(super) fn copper_scan_edges(&self) -> usize {
+        if self.cutout_error.is_some() || self.polygons.is_empty() { 0 } else { self.edges.len() }
+    }
+
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
         if self.cutout_error.is_some() {

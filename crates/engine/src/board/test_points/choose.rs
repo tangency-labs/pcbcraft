@@ -36,11 +36,17 @@ pub const MAX_PER_NET: u64 = 100;
 /// Most nets one request can name.
 pub const MAX_NETS: usize = 4_096;
 
-/// Most comparisons one request may make: a pad or via against a part, a mark or a chosen point.
+/// Most comparisons one request may make: a pad or via against a part, a mark, a chosen point or
+/// an edge of the board outline, which counts as [`EDGE_WORK`] of them.
 /// The editor previews a request on its own thread and a live client waits for the reply, so the
 /// work has to end well inside the two seconds a live client waits. A request at this bound
 /// measured a few tenths of a second in a release build.
 const MAX_WORK: u64 = 30_000_000;
+
+/// The comparisons one edge of the board outline counts as. A pad or via is measured against
+/// every edge of a closed outline, and one such measurement took 40 to 50 times as long as a
+/// counted comparison in a release build: 2048 pads against 256 edges took 0.4 s.
+const EDGE_WORK: usize = 50;
 
 /// The step of a request that takes comparisons: the survey of the board, then the pick.
 #[derive(Clone, Copy)]
@@ -226,6 +232,8 @@ struct Limits<'a> {
     request: &'a Request,
     parts: Vec<Part>,
     outline: Outline,
+    /// The comparisons one scan of `outline` takes; none when it answers without a scan.
+    outline_work: usize,
 }
 
 /// The largest circle round `center` inside every contour, as a diameter in nanometers.
@@ -259,7 +267,9 @@ impl Survey {
         let faces = view.setup().map_or([None; 2], aperture_copper_faces);
         let layer = faces[usize::from(request.side == Side::Back)];
         let probed = |side: Side| faces[usize::from(side == Side::Back)];
-        let limits = Limits { request, parts: request.parts(view), outline: view.outline_edges() };
+        let outline = view.outline_edges();
+        let outline_work = outline.copper_scan_edges().saturating_mul(EDGE_WORK);
+        let limits = Limits { request, parts: request.parts(view), outline, outline_work };
         let mut survey = Self { nets: BTreeMap::new(), occupied: Vec::new() };
         for footprint in view.footprints() {
             let Some(placement) = view.placement(&footprint.id) else { continue };
@@ -472,7 +482,8 @@ impl Net {
 
     /// Add a candidate, or count why it fails the request's limits. `own` is set for a pad whose
     /// part covers the probed face; `footprint` is the part its pad belongs to. The candidate
-    /// takes one comparison from `work`, and one per part only when it is measured against them.
+    /// takes one comparison from `work`, one per part only when it is measured against them, and
+    /// the work of the outline scan only when no part refuses it first.
     ///
     /// # Errors
     /// `CapExceeded` when `work` runs out.
@@ -495,11 +506,14 @@ impl Net {
             work.spend(limits.parts.len())?;
             if limits.parts.iter().any(|part| Some(part.footprint.as_str()) != footprint && part.blocks(copper, limits.request.part_nm)) {
                 Reason::NearPart
-            } else if !limits.outline.allows_copper(copper, limits.request.edge_nm) {
-                Reason::NearEdge
             } else {
-                self.candidates.push(candidate);
-                return Ok(());
+                // Every edge of a closed outline is measured, so the scan is paid for before it runs.
+                work.spend(limits.outline_work)?;
+                if limits.outline.allows_copper(copper, limits.request.edge_nm) {
+                    self.candidates.push(candidate);
+                    return Ok(());
+                }
+                Reason::NearEdge
             }
         };
         self.refuse(reason);
