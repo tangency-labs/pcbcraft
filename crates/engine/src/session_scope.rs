@@ -121,6 +121,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_forces::PLACEMENT_FORCES
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
             | board::mass::BOARD_MASS
@@ -147,6 +148,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+            | crate::CHECK_OUTPUT_ORIGINS
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
@@ -195,6 +197,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREVIEW_LOCAL_FOOTPRINT
+            | sources::PREVIEW_LOCAL_SYMBOL
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
             | sources::PREPARE_MODEL_IMPORT

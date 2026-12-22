@@ -303,6 +303,8 @@ fn fan_for(
     onward: geometry::Vector,
     clear: impl Fn(&[Point]) -> Result<bool, CommandError>,
 ) -> Result<Vec<Point>, CommandError> {
+    // The board editor shows these refusals too, so the parameter reads as words there.
+    let named = key.replace('_', " ");
     let mut ways = geometry::fans(pad, join, onward);
     if let Some(converge) = converge
         && let Some(index) = ways.iter().position(|way| geometry::converges_at_pad(way, onward) == (converge == "pads"))
@@ -314,7 +316,7 @@ fn fan_for(
     {
         let place = if converge == "pads" { "next to the pads" } else { "next to the coupled run" };
         return Err(CommandError::InvalidParams(format!(
-            "{key}: the fan cannot converge {place} here, because that way would turn back; choose the other convergence or move the join"
+            "{named}: the fan cannot converge {place} here, because that way would turn back; choose the other convergence or move the join"
         )));
     }
     let mut order: Vec<usize> = (0..ways.len()).collect();
@@ -326,7 +328,7 @@ fn fan_for(
     }
     ways.into_iter().next().ok_or_else(|| {
         CommandError::InvalidParams(format!(
-            "{key}: the pad or via lies behind the pair's end of the centerline, so its fan-in would turn back; start or end the centerline farther from it"
+            "{named}: the pad or via lies behind the pair's end of the centerline, so its fan-in would turn back; start or end the centerline farther from it"
         ))
     })
 }
@@ -344,7 +346,7 @@ fn obstacle(
         let contour = PadContour::capsule(pair[0], pair[1], radius);
         let probe = query.probe_membership(&contour, &[layer], &[membership], None)?;
         let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
-        if let Some(decision) = probe.decisions.iter().find(|decision| decision.conflicting_nets || decision.clearance_violation) {
+        if let Some(decision) = super::tune::blocking(query, &probe.decisions, &[membership]) {
             let object = &query.objects()[decision.second];
             return Ok(Some(format!(
                 "would {}, inside the {} nm clearance; route the centerline around it",
@@ -1080,7 +1082,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
                 let gap = a.gap(b);
                 if gap + 1e-3 < between as f64 {
                     let at = a.gap_midpoint(b);
-                    let how = if gap <= 0. { "touch".to_owned() } else { format!("come {gap:.0} nm apart") };
+                    let how = if gap <= 0. { "touch".to_owned() } else { format!("come {} nm apart", crate::board::gap_text::whole_nm(gap)) };
                     let what = if a_layer.is_none() || b_layer.is_none() { "copper (a via is involved)" } else { "tracks" };
                     return Err(CommandError::InvalidParams(format!(
                         "the positive and negative {what} would {how} near ({}, {}), inside the {between} nm clearance between them; move the centerline's ends, the pads' approach or the via pair",
@@ -1098,16 +1100,14 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
                 let probe = query.probe_membership(contour, &layers, &[member.membership], None)?;
                 let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
                 let kind = if item_layer.is_some() { "track" } else { "via" };
-                for decision in probe.decisions {
-                    if decision.conflicting_nets || decision.clearance_violation {
-                        let object = &query.objects()[decision.second];
-                        return Err(CommandError::InvalidParams(format!(
-                            "the {} {kind} would {}, inside the {} nm clearance; route the centerline around it",
-                            member.role,
-                            super::tune::approach(decision.gap_nm, &super::tune::describe(view, object)),
-                            decision.clearance_nm
-                        )));
-                    }
+                if let Some(decision) = super::tune::blocking(&query, &probe.decisions, &[member.membership]) {
+                    let object = &query.objects()[decision.second];
+                    return Err(CommandError::InvalidParams(format!(
+                        "the {} {kind} would {}, inside the {} nm clearance; route the centerline around it",
+                        member.role,
+                        super::tune::approach(decision.gap_nm, &super::tune::describe(view, object)),
+                        decision.clearance_nm
+                    )));
                 }
                 if !outline.allows_copper(contour, edge_clearance) {
                     return Err(CommandError::InvalidParams(format!(
@@ -1352,7 +1352,7 @@ fn check_new_drills(
         for (name, contour) in existing.iter().map(|(name, contour)| (format!("hole {name}"), contour)).chain(earlier) {
             let gap = drill.gap(contour);
             if gap <= 0. || gap < limit as f64 {
-                let how = if gap <= 0. { "overlap or touch".to_owned() } else { format!("come {gap:.0} nm from") };
+                let how = if gap <= 0. { "overlap or touch".to_owned() } else { format!("come {} nm from", crate::board::gap_text::whole_nm(gap)) };
                 let rule = if limit > 0 { format!(", inside the {limit} nm hole-to-hole rule") } else { String::new() };
                 return Err(CommandError::InvalidParams(format!(
                     "the new {role} via drill at ({}, {}) would {how} {name}{rule}; move the via pair",

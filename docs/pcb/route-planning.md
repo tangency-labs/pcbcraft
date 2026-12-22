@@ -828,7 +828,9 @@ pass every board check, which includes the limit of 4,096 arcs on a board:
 - An arc lies inside its corner. Where it would come too near other copper or the board edge, or
   enter an area that forbids tracks, the router samples smaller radii from largest to smallest
   and refines the first clear result. A narrow gap between obstacles can fall between samples.
-  A distance that the sharp corner already fell short of does not count against the arc.
+  A distance that the sharp corner already fell short of does not count against the arc. One the
+  sharp corner kept counts even by a fraction of a nanometre, measured on the arc and its legs as
+  stored, so a rounded route passes the design check.
 - An arc never cuts away a joint: a via, a pad centre or the end of another track on a leg stays
   on the track.
 - A corner stays sharp where the width changes, where the path doubles back, where other copper ends
@@ -898,7 +900,8 @@ a path.
   from its net classes or the board rules, so widths can differ within a bundle.
 - **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
   straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
-  together than the tracks. Where the pads do not leave room for `gap_nm`, the fans come closer
+  together than the tracks. Where a 45° leg would cross the pad beside it, as on a fine-pitch chip,
+  the tracks first run straight to the end of the longest pad. Where the pads do not leave room for `gap_nm`, the fans come closer
   than that, but never within clearance.
 - **Rounded bends.** `corner_radius_nm` turns every bend of the bundle into one arc per track about
   the same centre. The innermost track gets this radius and each other track as much more as it lies
