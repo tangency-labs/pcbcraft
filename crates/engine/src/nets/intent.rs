@@ -428,7 +428,7 @@ impl IntentV1 {
     }
 
     /// Whether either current or temperature-rise sizing target is authored.
-    fn has_sizing(&self) -> bool {
+    pub(crate) fn has_sizing(&self) -> bool {
         self.current_a.is_some() || self.rise_k.is_some()
     }
 

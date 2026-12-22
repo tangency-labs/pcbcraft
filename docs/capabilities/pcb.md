@@ -298,7 +298,8 @@
   [Placement report](../pcb/board-ratsnest.md#placement-report).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
   against a requested current and allowed temperature rise with the published IPC-2221
-  relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
+  relationship by default, or with an IPC-2152 chart the caller supplies in the request; no chart
+  data is bundled. Vias, pads and zones are named as not checked, unknown copper thickness stays
   unknown, and the read-only report is identical headless and live; see
   [Track current capacity](../pcb/track-capacity.md).
 - `pcb.analyze_current_necks` scans every net with authored current intent and reports routed
