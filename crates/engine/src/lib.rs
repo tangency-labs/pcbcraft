@@ -566,6 +566,20 @@ enum ParamKind {
     CircleFacing,
     /// Which footprint takes which place on the circle.
     CircleOrder,
+    /// Unique placed footprint IDs to repeat in a placement array.
+    ArrayFootprintIds,
+    /// Footprint array layout kind: grid or circular.
+    FootprintArrayKind,
+    /// Coordinate frame for footprint array references.
+    ArrayCoordinateFrame,
+    /// Row or column count of a grid footprint array.
+    ArrayGridAxis,
+    /// Signed nanometer step between grid array rows or columns.
+    ArrayPitch,
+    /// Grid corner held at the source footprint selection.
+    ArrayGridAnchor,
+    /// Total instance count of a circular footprint array.
+    ArrayCircularCount,
     /// Unique symbol IDs on the addressed sheet, at least one.
     SymbolIds,
     /// The coordinate a symbol arrangement changes: x or y.
@@ -1079,6 +1093,13 @@ impl ParamKind {
             Self::CircleStep => board::transform::circle::angle_schema(1),
             Self::CircleFacing => json!({"type":"string","enum":["keep","center","outward"]}),
             Self::CircleOrder => json!({"type":"string","enum":["given","reference","current"]}),
+            Self::ArrayFootprintIds => board::transform::array::footprint_ids_schema(),
+            Self::FootprintArrayKind => board::transform::array::kind_schema(),
+            Self::ArrayCoordinateFrame => board::transform::array::coordinate_frame_schema(),
+            Self::ArrayGridAxis => board::transform::array::grid_axis_schema(),
+            Self::ArrayPitch => board::transform::array::pitch_schema(),
+            Self::ArrayGridAnchor => board::transform::array::grid_anchor_schema(),
+            Self::ArrayCircularCount => board::transform::array::circular_count_schema(),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::HeightArea => {
                 json!({"type":"object","properties":{"min":point_schema(),"max":point_schema()},"required":["min","max"],"additionalProperties":false})
@@ -2308,6 +2329,20 @@ impl ParamKind {
             Self::CircleFacing => Err("must be keep, center or outward"),
             Self::CircleOrder if serde_json::from_value::<board::transform::circle::Order>(value.clone()).is_ok() => Ok(()),
             Self::CircleOrder => Err("must be given, reference or current"),
+            Self::ArrayFootprintIds if board::transform::array::valid_footprint_ids(value) => Ok(()),
+            Self::ArrayFootprintIds => Err("must list 1 to 64 unique placed footprint IDs"),
+            Self::FootprintArrayKind if board::transform::array::valid_kind(value) => Ok(()),
+            Self::FootprintArrayKind => Err("must be grid or circular"),
+            Self::ArrayCoordinateFrame if board::transform::array::valid_coordinate_frame(value) => Ok(()),
+            Self::ArrayCoordinateFrame => Err("must be board_zero or placement_origin"),
+            Self::ArrayGridAxis if board::transform::array::valid_grid_axis(value) => Ok(()),
+            Self::ArrayGridAxis => Err("must be an integer from 1 to 256"),
+            Self::ArrayPitch if board::transform::array::valid_pitch(value) => Ok(()),
+            Self::ArrayPitch => Err("must be an integer nanometer pitch within board coordinate span"),
+            Self::ArrayGridAnchor if board::transform::array::valid_grid_anchor(value) => Ok(()),
+            Self::ArrayGridAnchor => Err("must be top_left, top_right, bottom_left or bottom_right"),
+            Self::ArrayCircularCount if board::transform::array::valid_circular_count(value) => Ok(()),
+            Self::ArrayCircularCount => Err("must be an integer from 2 to 256"),
             Self::FootprintPitch => Err("requires pitch_nm to be a positive whole number of nanometers within the maximum placement span"),
             Self::SymbolIds
                 if value.as_array().is_some_and(|ids| {
@@ -2744,6 +2779,25 @@ impl Command {
             schema["if"] = json!({"required": ["recipe"]});
             schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
         }
+        if self.id == PLACE_FOOTPRINT_ARRAY {
+            schema["oneOf"] = json!([
+                {
+                    "required":["rows","columns"],
+                    "properties":{"kind":{"const":"grid"},"count":false,"center":false,"step_mdeg":false,"clockwise":false,"rotate_copies":false},
+                    "not":{"properties":{"rows":{"const":1},"columns":{"const":1}}},
+                    "allOf":[
+                        {"if":{"properties":{"rows":{"minimum":2}}},
+                         "then":{"required":["row_pitch_nm"],"properties":{"row_pitch_nm":{"not":{"const":0}}}}},
+                        {"if":{"properties":{"columns":{"minimum":2}}},
+                         "then":{"required":["column_pitch_nm"],"properties":{"column_pitch_nm":{"not":{"const":0}}}}}
+                    ]
+                },
+                {
+                    "required":["count","center"],
+                    "properties":{"kind":{"const":"circular"},"rows":false,"columns":false,"row_pitch_nm":false,"column_pitch_nm":false,"anchor":false}
+                }
+            ]);
+        }
         if self.id == board::impedance::ESTIMATE_IMPEDANCE {
             // A track alone, or a side with its width; the handler refuses any mix of the two.
             schema["oneOf"] = json!([
@@ -2933,6 +2987,7 @@ pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_AS
 pub use board::back_annotation::{APPLY_REFERENCE_RENAME, PREVIEW_REFERENCE_RENAME, PREVIEW_REFERENCE_RENUMBER};
 pub use board::near::PLACE_NEAR_PAD;
 pub use board::replication::layout::COPY_BLOCK_LAYOUT;
+pub use board::transform::array::{self as footprint_array, PLACE_FOOTPRINT_ARRAY};
 pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode, SWAP_FOOTPRINTS};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
@@ -6528,6 +6583,89 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: PLACE_FOOTPRINT_ARRAY,
+        title: "Place Footprint Array",
+        summary: "Place a grid or circular array of footprints. Repeat unlocked footprints with fresh stable identities and matching schematic counterparts in one undo step. Positions are exact to 1 nm; each copy keeps the source side and rotation (plus the step angle for rotated circular arrays). dry_run: true returns the full planned change without editing.",
+        params: &[
+            BOARD,
+            Param {
+                required: true,
+                name: "footprints",
+                summary: "1 to 64 unique unlocked placed footprint IDs to repeat",
+                kind: ParamKind::ArrayFootprintIds,
+            },
+            Param { required: true, name: "kind", summary: "grid or circular", kind: ParamKind::FootprintArrayKind },
+            Param {
+                required: false,
+                name: "coordinate_frame",
+                summary: "board_zero (default) or placement_origin",
+                kind: ParamKind::ArrayCoordinateFrame,
+            },
+            Param {
+                required: false,
+                name: "rows",
+                summary: "Grid row count (1 to 256; rows * columns must be 2 to 256)",
+                kind: ParamKind::ArrayGridAxis,
+            },
+            Param {
+                required: false,
+                name: "columns",
+                summary: "Grid column count (1 to 256; rows * columns must be 2 to 256)",
+                kind: ParamKind::ArrayGridAxis,
+            },
+            Param {
+                required: false,
+                name: "row_pitch_nm",
+                summary: "Signed vertical pitch between grid rows in nanometers (nonzero when rows > 1)",
+                kind: ParamKind::ArrayPitch,
+            },
+            Param {
+                required: false,
+                name: "column_pitch_nm",
+                summary: "Signed horizontal pitch between grid columns in nanometers (nonzero when columns > 1)",
+                kind: ParamKind::ArrayPitch,
+            },
+            Param {
+                required: false,
+                name: "anchor",
+                summary: "Grid corner held at the source selection: top_left (default), top_right, bottom_left or bottom_right",
+                kind: ParamKind::ArrayGridAnchor,
+            },
+            Param {
+                required: false,
+                name: "count",
+                summary: "Total circular array instances including the source selection (2 to 256)",
+                kind: ParamKind::ArrayCircularCount,
+            },
+            Param {
+                required: false,
+                name: "center",
+                summary: "Circular array center in nanometers in the chosen coordinate_frame",
+                kind: ParamKind::Point,
+            },
+            Param {
+                required: false,
+                name: "step_mdeg",
+                summary: "Angle step between circular copies in thousandths of a degree; omit for an even full-circle spread",
+                kind: ParamKind::CircleStep,
+            },
+            Param {
+                required: false,
+                name: "clockwise",
+                summary: "Place circular copies clockwise instead of counterclockwise (default false)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                required: false,
+                name: "rotate_copies",
+                summary: "Rotate each circular copy by its angular step (default true)",
+                kind: ParamKind::Flag,
+            },
+            MOVE_DRY_RUN,
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: SWAP_FOOTPRINTS,
         title: "Swap Footprints",
         summary: "Exchange the position, rotation and side of two placed footprints. Track ends follow the moving pads as in an ordinary move; edits that join two nets or move a locked footprint are refused, and courtyard overlaps with neighbours are reported as warnings. One undo step.",
@@ -9876,6 +10014,7 @@ impl Session {
             | SET_FOOTPRINT_TRANSFORM
             | PLACE_NEAR_PAD
             | ARRANGE_ON_CIRCLE
+            | PLACE_FOOTPRINT_ARRAY
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
             | TIDY_FOOTPRINT_REFERENCES
@@ -10278,6 +10417,10 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(result);
+        }
+        if id == PLACE_FOOTPRINT_ARRAY {
+            self.validate_project_command(id, params)?;
+            return self.place_footprint_array_reply(params, Some(&mut inspect));
         }
         if is_assignment_preview(id, params) {
             self.validate_project_command(id, params)?;
@@ -10944,6 +11087,8 @@ impl Session {
     /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
     /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
     /// project inspection. `pcb.apply_update` adds `board_update_result` as `execute` does.
+    /// `pcb.place_footprint_array` returns `placement` and `courtyard_overlaps` alongside the
+    /// revision; its dry run returns the preview without publishing any changes.
     /// Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
@@ -10962,6 +11107,12 @@ impl Session {
     fn route_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
             return self.execute(id, params);
+        }
+        if id == PLACE_FOOTPRINT_ARRAY {
+            self.authorize_command(id)?;
+            self.refuse_stale(id, params)?;
+            self.validate_project_command(id, params)?;
+            return self.place_footprint_array_reply(params, None);
         }
         if id == ADD_TRACKS
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
@@ -11524,6 +11675,7 @@ impl Session {
                 | SET_FOOTPRINT_TRANSFORM
                 | PLACE_NEAR_PAD
                 | ARRANGE_ON_CIRCLE
+                | PLACE_FOOTPRINT_ARRAY
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | TIDY_FOOTPRINT_REFERENCES
@@ -11779,6 +11931,7 @@ impl Session {
                 | SET_FOOTPRINT_TRANSFORM
                 | PLACE_NEAR_PAD
                 | ARRANGE_ON_CIRCLE
+                | PLACE_FOOTPRINT_ARRAY
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | TIDY_FOOTPRINT_REFERENCES
@@ -12137,6 +12290,7 @@ impl Session {
                 let planned = self.arranged_on_circle(params)?.0;
                 self.commit_planned_move(planned.next, planned.poses, params)?;
             }
+            PLACE_FOOTPRINT_ARRAY => self.place_footprint_array(params)?,
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
             TIDY_FOOTPRINT_REFERENCES => self.tidy_footprint_references(params)?,

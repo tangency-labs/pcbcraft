@@ -424,6 +424,15 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::CopyLayout(_)),
             menu_check: None,
         };
+        let footprint_array = RibbonTool {
+            icon: ToolIcon::Align,
+            label: "Place Array…",
+            description: "Repeat selected unlocked footprints in a grid or circular array",
+            shortcut: "",
+            enabled: enabled && !editing && crate::footprint_array::can_array(count),
+            active: matches!(self.dialog, Dialog::FootprintArray(_)),
+            menu_check: None,
+        };
         let decoupling = RibbonTool {
             icon: ToolIcon::Align,
             label: "Decoupling…",
@@ -433,8 +442,11 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::Decoupling(_)),
             menu_check: None,
         };
-        let menu: Vec<_> =
-            [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout, set_outline, decoupling]).collect();
+        let menu: Vec<_> = [delete, merge, straighten]
+            .into_iter()
+            .chain(aligns)
+            .chain([circle, swap, tidy, copy_layout, set_outline, decoupling, footprint_array])
+            .collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -449,6 +461,7 @@ impl PcbApp {
             Some(index) if index == 9 + ALIGNMENTS.len() => self.begin_copy_layout(),
             Some(index) if index == 10 + ALIGNMENTS.len() => self.set_outline_from_selection(),
             Some(index) if index == 11 + ALIGNMENTS.len() => self.begin_decoupling(),
+            Some(index) if index == 12 + ALIGNMENTS.len() => self.begin_footprint_array(),
             _ => {}
         }
     }

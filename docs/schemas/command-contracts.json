@@ -18889,6 +18889,207 @@
         "type": "object"
       }
     },
+    "pcb.place_footprint_array": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "rows": {
+                      "minimum": 2
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "row_pitch_nm": {
+                      "not": {
+                        "const": 0
+                      }
+                    }
+                  },
+                  "required": [
+                    "row_pitch_nm"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "columns": {
+                      "minimum": 2
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "column_pitch_nm": {
+                      "not": {
+                        "const": 0
+                      }
+                    }
+                  },
+                  "required": [
+                    "column_pitch_nm"
+                  ]
+                }
+              }
+            ],
+            "not": {
+              "properties": {
+                "columns": {
+                  "const": 1
+                },
+                "rows": {
+                  "const": 1
+                }
+              }
+            },
+            "properties": {
+              "center": false,
+              "clockwise": false,
+              "count": false,
+              "kind": {
+                "const": "grid"
+              },
+              "rotate_copies": false,
+              "step_mdeg": false
+            },
+            "required": [
+              "rows",
+              "columns"
+            ]
+          },
+          {
+            "properties": {
+              "anchor": false,
+              "column_pitch_nm": false,
+              "columns": false,
+              "kind": {
+                "const": "circular"
+              },
+              "row_pitch_nm": false,
+              "rows": false
+            },
+            "required": [
+              "count",
+              "center"
+            ]
+          }
+        ],
+        "properties": {
+          "anchor": {
+            "enum": [
+              "top_left",
+              "top_right",
+              "bottom_left",
+              "bottom_right"
+            ],
+            "type": "string"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "center": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "clockwise": {
+            "type": "boolean"
+          },
+          "column_pitch_nm": {
+            "maximum": 1974600000,
+            "minimum": -1974600000,
+            "type": "integer"
+          },
+          "columns": {
+            "maximum": 256,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "coordinate_frame": {
+            "enum": [
+              "board_zero",
+              "placement_origin"
+            ],
+            "type": "string"
+          },
+          "count": {
+            "maximum": 256,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprints": {
+            "items": {
+              "pattern": "^footprint-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "kind": {
+            "enum": [
+              "grid",
+              "circular"
+            ],
+            "type": "string"
+          },
+          "rotate_copies": {
+            "type": "boolean"
+          },
+          "row_pitch_nm": {
+            "maximum": 1974600000,
+            "minimum": -1974600000,
+            "type": "integer"
+          },
+          "rows": {
+            "maximum": 256,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "step_mdeg": {
+            "maximum": 359999,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "footprints",
+          "kind",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.place_near_pad": {
       "params": {
         "additionalProperties": false,

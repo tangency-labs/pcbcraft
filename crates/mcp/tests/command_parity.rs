@@ -1205,7 +1205,7 @@ fn bus_selection_cases(coverage: &mut Coverage) {
         .run(&s, &[("pcb.resolve_bus_connections", Payload("members"), json!({"board":board,"bus":{"name":"D[0..1]"},"expected_revision":null}))]);
 }
 
-/// Fill the assignment and placement cases without relying on any installed library source.
+/// Check assignment and placement parity, including one-step array undo, without an installed library source.
 fn placement_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
     s.execute("project.new", &json!({"create_board":true})).unwrap();
@@ -1252,6 +1252,17 @@ fn placement_cases(coverage: &mut Coverage) {
     );
     let circle = json!({"footprints":footprints,"center":{"x_nm":0,"y_nm":0},"radius_nm":20_000_000,"facing":"center","expected_revision":null});
     coverage.run(&s, &[("pcb.arrange_on_circle", EditWith(&["dragged_tracks", "courtyard_overlaps", "placement"]), circle)]);
+    let array = json!({
+        "footprints":[footprints[0]],
+        "kind":"grid",
+        "rows":2,
+        "columns":3,
+        "column_pitch_nm":5_080_000,
+        "row_pitch_nm":2_540_000,
+        "anchor":"top_left",
+        "expected_revision":null
+    });
+    coverage.run(&s, &[("pcb.place_footprint_array", EditWith(&["courtyard_overlaps", "placement"]), array)]);
 
     // Two footprints stacked at one point put each reference over the other's pads and
     // reference, so tidying them moves at least one reference.

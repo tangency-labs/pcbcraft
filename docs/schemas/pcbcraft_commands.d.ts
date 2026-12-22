@@ -3473,6 +3473,45 @@ export interface CommandSignatures {
     "x_nm": number;
     "y_nm": number;
   }): unknown;
+  "pcb.place_footprint_array"(options: ({
+    "anchor"?: ("top_left" | "top_right" | "bottom_left" | "bottom_right");
+    "board"?: string;
+    "center"?: {
+      "x_nm": number;
+      "y_nm": number;
+    };
+    "clockwise"?: boolean;
+    "column_pitch_nm"?: number;
+    "columns"?: number;
+    "coordinate_frame"?: ("board_zero" | "placement_origin");
+    "count"?: number;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "footprints": Array<string>;
+    "kind": ("grid" | "circular");
+    "rotate_copies"?: boolean;
+    "row_pitch_nm"?: number;
+    "rows"?: number;
+    "step_mdeg"?: number;
+  } & ({
+    "center"?: never;
+    "clockwise"?: never;
+    "columns": unknown;
+    "count"?: never;
+    "kind"?: "grid";
+    "rotate_copies"?: never;
+    "rows": unknown;
+    "step_mdeg"?: never;
+  } | {
+    "anchor"?: never;
+    "center": unknown;
+    "column_pitch_nm"?: never;
+    "columns"?: never;
+    "count": unknown;
+    "kind"?: "circular";
+    "row_pitch_nm"?: never;
+    "rows"?: never;
+  }))): unknown;
   "pcb.place_near_pad"(options: {
     "anchor_footprint": string;
     "anchor_pad": string;
