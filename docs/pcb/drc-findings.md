@@ -42,6 +42,8 @@ value as the board. Use the source, not value equality, to distinguish those two
 - `net_classes`: the lowest [maximum via count](board-rules.md#maximum-via-count) among
   the net's classes. `items` lists the vias that were counted. There is no `measure`
   and no waiver.
+  `via_count` and `via_count_unavailable` appear only while a class sets that limit, so a
+  client with an earlier copy of the schema still reads every report of a project without one.
 - `implicit`: a built-in predicate rather than an authored dimension. The table
   below and the schema give the symbolic IDs.
 

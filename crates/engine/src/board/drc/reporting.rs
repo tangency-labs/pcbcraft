@@ -53,6 +53,11 @@ impl Violation {
         }
     }
 
+    /// The rule this finding was checked against, as `(rule_id, rule_source)`. An authored
+    /// limit names its field and where its value came from, such as `sources`, `class_rules`,
+    /// `pad`, `net_classes` (a class maximum via count), `parallel_runs`, `tie` or `project`.
+    /// A built-in predicate with no authored value, such as a via count that could not be
+    /// measured, is `implicit`. `None` only when a dimension kind has no rule property.
     fn rule(&self) -> Option<(&'static str, &'static str)> {
         use crate::board::rules::Field;
         use Kind::*;
