@@ -408,6 +408,41 @@ count, compiler/profile, and exact revision. This is command service time, not
 file-open, MCP transport, or rendered latency. CI checks correctness without a
 wall-clock cutoff.
 
+## Voltage reference chain diagnostic
+
+To measure the voltage rating check on long chains of declarations, run this
+focused Engine test on the revision under review:
+
+```sh
+cargo test --locked --release -p pcbcraft-engine --lib \
+  erc::voltage_rating::tests::chain_timing -- --nocapture
+```
+
+The test builds synthetic, in-memory ladders of 15, 30, 60 and 120 steps. `N0` is
+declared 0 V DC against Earth and each `N<k>` 1 V DC against `N<k-1>`. One rated
+part spans each step and one spans the whole ladder, so every pair of chains
+meets at its first shared reference. Each length is timed five times after one
+warm-up, without fixture building. The test checks the report in every build:
+each step within its limit and one finding at the ladder's full voltage. Keep
+the printed `voltage_rating_ladder` lines, CPU model and core count,
+compiler/profile, and exact revision. CI checks correctness without a
+wall-clock cutoff.
+
+Release samples (`rustc 1.99.1`, `--release`, Intel Xeon Gold 6248, 80 logical
+CPUs, a shared and loaded build host), medians of five:
+
+| Nets | Before (ns) | After (ns) |
+| ---: | ---: | ---: |
+| 16 | 155,357 | 104,457 |
+| 31 | 484,917 | 227,367 |
+| 61 | 1,688,324 | 435,791 |
+| 121 | 7,031,790 | 921,353 |
+
+Before, every net followed its whole chain on its own and each pair searched one
+chain for every step of the other. Each step now resolves once and pairs meet by
+chain depth, so doubling the ladder about doubles the time instead of
+quadrupling it.
+
 ## Record browser evidence
 
 The browser diagnostic is a separate opt-in WebAssembly example, without changing
