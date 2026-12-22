@@ -253,6 +253,8 @@ the screen's `horizontal` (left-to-right) or `vertical` (top-to-bottom) axis,
 composes with its quarter-turn rotation, keeps attached wires on their terminals,
 and is one undoable revision-checked edit. Applying the same axis twice restores
 the original pose; inspection publishes `mirrored` on each affected symbol.
+Rotating or mirroring in place keeps an attached wire on a net label or power pin
+it passed, by keeping its old route to that point.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
 the selected symbol origins, net-label anchors and wire vertices, snapped so grid

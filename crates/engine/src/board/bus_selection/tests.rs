@@ -374,3 +374,29 @@ fn resolve_bus_connections_is_read_only_and_checks_revision() {
         assert_eq!(error.code(), ErrorCode::InvalidParams, "{bad}");
     }
 }
+
+/// A member whose only contact on the bus's sheet is a sheet pin of that name resolves to the
+/// pin's schematic net instead of `no_net` (#1902).
+#[test]
+fn a_member_named_by_a_sheet_pin_has_its_net() {
+    let mut f = bus_fixture();
+    apply(&mut f.s, crate::hierarchy::CREATE_CHILD, json!({"sheet":f.sheet.id(),"name":"Child","x_nm":60 * G,"y_nm":-60 * G}));
+    let child = f.s.project().unwrap().sheets().find(|sheet| sheet.target != f.sheet).unwrap().target;
+    apply(&mut f.s, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"D8","direction":"input","x_nm":0,"y_nm":0}));
+    apply(&mut f.s, PLACE_RESISTOR, json!({"sheet":child.id(),"x_nm":8 * G,"y_nm":0}));
+    let projection = f.s.project().unwrap().for_sheet(child).unwrap();
+    let label = crate::schematic::WireEndpoint::Label(projection.labels[0].id);
+    let terminal = projection.symbols()[0].terminals()[0];
+    let from = projection.terminal_position(terminal).unwrap();
+    let to = projection.endpoint_position(label).unwrap();
+    let bends = if from.x_nm != to.x_nm && from.y_nm != to.y_nm { vec![json!({"x_nm":from.x_nm,"y_nm":to.y_nm})] } else { vec![] };
+    apply(&mut f.s, crate::DRAW_WIRE, json!({"sheet":child.id(),"from":terminal.inspect(),"to":label.inspect(),"bends":bends,"auto_heal":false}));
+    apply(&mut f.s, net_labels::SET, json!({"sheet":f.sheet.id(),"id":f.bus_label_id,"name":"D[7..8]","style":"bus","x_nm":0,"y_nm":-20 * G}));
+
+    let reply = f.s.execute(RESOLVE_BUS, &json!({"board":f.board,"bus":{"name":"D[7..8]"}})).unwrap();
+    let members = reply["members"].as_array().unwrap();
+    assert_eq!((&members[0]["name"], &members[0]["status"]), (&json!("D7"), &json!("matched")));
+    assert_eq!(members[1]["name"], json!("D8"));
+    assert_eq!(members[1]["schematic_net"], json!("D8"), "{reply}");
+    assert_ne!(members[1]["status"], json!("no_net"), "{reply}");
+}

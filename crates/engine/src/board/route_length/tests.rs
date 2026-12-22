@@ -1063,3 +1063,86 @@ fn inner_layer_copper_on_a_via_keeps_its_path_barrel() {
     assert_eq!(nm(&through_stub["barrel_length_nm"]), THROUGH, "Bottom..Top through In1: {through_stub}");
     assert_eq!(nm(&through_stub["offset_nm"]), 3_000_000 + THROUGH + (middle.x_nm - mid_a.x_nm));
 }
+
+/// A narrow bump whose two legs overlap through their width is still measured along its
+/// drawn centreline: the legs are already joined through the bump's top, so the overlap
+/// isn't a shortcut, and the path agrees with the net totals (#1925).
+#[test]
+fn legs_touching_through_their_width_keep_the_copper_between_them() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let low = a.y_nm - 3_000_000;
+    let left = (a.x_nm + b.x_nm) / 2;
+    // The legs are 150 µm apart: closer than the 200 µm track width.
+    let right = left + 150_000;
+    let top = low - 1_000_000;
+    let points = [
+        a,
+        Point { x_nm: a.x_nm, y_nm: low },
+        Point { x_nm: left, y_nm: low },
+        Point { x_nm: left, y_nm: top },
+        Point { x_nm: right, y_nm: top },
+        Point { x_nm: right, y_nm: low },
+        Point { x_nm: b.x_nm, y_nm: low },
+        b,
+    ];
+    route(&mut session, layer, &points);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let report = &reply["route_length"];
+    let path = &report["path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+    assert_eq!(nm(&path["length_nm"]), 6_000_000 + (b.x_nm - a.x_nm) + 2_000_000, "the bump counts");
+    assert_eq!(nm(&report["totals"]["length_nm"]), nm(&path["length_nm"]));
+    assert_eq!(path["object_total"], 7, "every drawn track is on the path");
+}
+
+/// A route whose two tips both reach another route's side through their width gives two
+/// competing connections. Both join, so the path is `ambiguous` whatever the item order,
+/// rather than measured through whichever contact came first.
+#[test]
+fn two_width_only_contacts_between_routes_are_both_kept() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    assert!(a.x_nm < b.x_nm - 2_000_000, "the fixture's pads are apart: {a:?} {b:?}");
+    let low = a.y_nm - 3_000_000;
+    let (left, right) = (b.x_nm - 1_000_000, b.x_nm + 1_000_000);
+    route(&mut session, layer, &[a, Point { x_nm: a.x_nm, y_nm: low }, Point { x_nm: right + 2_000_000, y_nm: low }]);
+    // Both tips stop 150 µm short of the base's centreline, inside its 200 µm copper.
+    let tip = low + 150_000;
+    let upper = [
+        Point { x_nm: left, y_nm: tip },
+        Point { x_nm: left, y_nm: b.y_nm },
+        b,
+        Point { x_nm: right, y_nm: b.y_nm },
+        Point { x_nm: right, y_nm: tip },
+    ];
+    route(&mut session, layer, &upper);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let path = &reply["route_length"]["path"];
+    assert_eq!(path["status"], "ambiguous", "{path}");
+}
+
+/// Two routes that meet only where one's copper overlaps the other's side, with nothing else
+/// linking them, still connect there.
+#[test]
+fn routes_joined_only_through_their_width_still_connect() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let low = a.y_nm - 3_000_000;
+    let middle = (a.x_nm + b.x_nm) / 2;
+    route(&mut session, layer, &[a, Point { x_nm: a.x_nm, y_nm: low }, Point { x_nm: middle, y_nm: low }]);
+    let side = low - 150_000;
+    route(&mut session, layer, &[Point { x_nm: middle - 500_000, y_nm: side }, Point { x_nm: b.x_nm, y_nm: side }, b]);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let path = &reply["route_length"]["path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+}
