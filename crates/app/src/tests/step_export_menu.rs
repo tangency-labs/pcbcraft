@@ -81,7 +81,7 @@ fn the_file_menu_exports_the_board_assembly() {
     let points: Vec<_> = [(0, 0), (20, 0), (20, 10), (0, 10)].iter().map(|(x, y)| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000})).collect();
     apply(&mut h, pcbcraft_engine::board::drawing::ADD_DRAWING, json!({"layer": outline, "points": points, "closed": true, "stroke_nm": 250_000}));
     let options = step_export::Options { origin_nm: [1_000_000, -2_000_000, 500_000], ..Default::default() };
-    let bytes = expected(&h, options);
+    let bytes = expected(&h, options.clone());
 
     click(&mut h, "File");
     click_handle(&mut h, "file:export_step");
