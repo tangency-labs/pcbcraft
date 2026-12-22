@@ -406,7 +406,6 @@ pub(crate) fn show(
     selected_leg: Option<&LegTarget>,
     whole_wire_drag: bool,
     selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
-    selected_bus: Option<crate::bus::Item>,
     highlighted: &Selection,
     net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     inspection: &[pcbcraft_engine::board::correspondence::Source],
@@ -676,7 +675,6 @@ pub(crate) fn show(
         highlighted,
         selected_wires: &whole_wires,
         highlighted_wires,
-        selected_bus,
         selected_hierarchy,
         net,
         editing,
@@ -933,7 +931,9 @@ pub(crate) fn show(
             || wires::node_at(project, camera, rect, p, draft, revision).is_some()
             || (filters.symbols && fields::at(ui, project, camera, rect, p, sources).is_some())
     };
-    if let Some(click) = crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, occupied) {
+    if let Some(click) =
+        crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, selected, occupied)
+    {
         return click;
     }
     // Inspection cannot turn a press on a pin into a drag of its owning definition.
@@ -1172,11 +1172,17 @@ pub(crate) fn show(
         if !wire_picked && let Some(current) = selected.single_symbol().filter(|current| choices.iter().any(|(id, _)| id == current)) {
             target = Some(current.to_owned());
         }
+        // A selected bus or entry under the pointer opens the group menu too; ordinary selection
+        // picking never returns them, so check the bus pick only where nothing else is hit.
         let mut group = selected.len() > 1
             && (pressed.is_none()
                 || pressed.is_some_and(|p| {
                     let hit = selection::at(ui, project, camera, rect, p, filters, &appearances);
-                    !hit.is_empty() && hit.is_subset(selected)
+                    if hit.is_empty() {
+                        filters.wires && crate::bus::at(project, camera, rect, p).is_some_and(|item| item.is_selected(selected))
+                    } else {
+                        hit.is_subset(selected)
+                    }
                 }));
         // Capture the menu's hit once. An empty-space menu must not turn into the selected
         // symbol's menu on the next frame, or clear that selection just to keep its rows stable.

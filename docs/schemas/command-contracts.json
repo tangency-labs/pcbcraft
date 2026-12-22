@@ -20980,6 +20980,24 @@
                       "items": {
                         "additionalProperties": false,
                         "properties": {
+                          "bus_entries": {
+                            "items": {
+                              "pattern": "^bus-entry-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 512,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "buses": {
+                            "items": {
+                              "pattern": "^bus-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 256,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "graphics": {
                             "items": {
                               "pattern": "^graphic-[1-9][0-9]*$",
@@ -21110,6 +21128,24 @@
                       "items": {
                         "additionalProperties": false,
                         "properties": {
+                          "bus_entries": {
+                            "items": {
+                              "pattern": "^bus-entry-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 512,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "buses": {
+                            "items": {
+                              "pattern": "^bus-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 256,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "graphics": {
                             "items": {
                               "pattern": "^graphic-[1-9][0-9]*$",
@@ -35251,6 +35287,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -35394,6 +35448,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -35597,6 +35669,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -35756,6 +35846,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -35985,6 +36093,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -36813,6 +36939,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -37307,6 +37451,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -37489,6 +37651,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -38993,6 +39173,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -39111,6 +39309,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -40447,6 +40663,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -40619,6 +40853,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -44321,6 +44573,22 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "type": "string"

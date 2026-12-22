@@ -104,7 +104,7 @@ pub(super) fn excluded_in_box(ui: &egui::Ui, project: &Project, camera: &Camera,
     let hits = boxed(ui, project, camera, canvas, start, end, crate::selection_filters::Filters::ALL);
     [
         ("symbols", hits.symbols.is_empty()),
-        ("wires", hits.wires.is_empty()),
+        ("wires", hits.wires.is_empty() && hits.buses.is_empty() && hits.bus_entries.is_empty()),
         ("labels", hits.net_labels.is_empty()),
         ("no_connects", hits.no_connects.is_empty()),
         ("text", hits.texts.is_empty()),
@@ -118,7 +118,8 @@ pub(super) fn excluded_in_box(ui: &egui::Ui, project: &Project, camera: &Camera,
 /// Window selection contains whole symbol bodies and complete wire paths; crossing selection
 /// touches bodies or actual orthogonal segments, never merely a wire's overall bounding box.
 /// Named-net anchors, including power/ground symbols, use their painted glyph/text bounds.
-/// Drawings are contained by their whole outline and crossed by any of its segments.
+/// Drawings, buses and bus entries are contained by all their points and crossed by any of
+/// their segments; buses and entries follow the Wires filter.
 /// Disabled categories are excluded from both containment and crossing selection.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn boxed(
@@ -162,6 +163,24 @@ pub(super) fn boxed(
         };
         if hit {
             hits.wires.insert(wire.id());
+        }
+    }
+    let polyline = |points: &[Pos2]| {
+        if crossing {
+            points.windows(2).any(|pair| segment_intersects(window, pair[0], pair[1]))
+        } else {
+            !points.is_empty() && points.iter().all(|point| window.contains(*point))
+        }
+    };
+    for bus in project.buses().iter().filter(|_| filters.wires) {
+        let points: Vec<_> = bus.points.iter().map(|&point| camera.screen(point, canvas)).collect();
+        if polyline(&points) {
+            hits.buses.insert(bus.object_id());
+        }
+    }
+    for entry in project.bus_entries().iter().filter(|_| filters.wires) {
+        if polyline(&[camera.screen(entry.at, canvas), camera.screen(entry.wire_end(), canvas)]) {
+            hits.bus_entries.insert(entry.object_id());
         }
     }
     for graphic in project.graphics().iter().filter(|_| filters.graphics) {

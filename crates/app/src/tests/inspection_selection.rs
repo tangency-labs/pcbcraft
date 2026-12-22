@@ -898,7 +898,7 @@ fn select_bus_entry(h: &mut Harness<'_, PcbApp>) -> crate::bus::Item {
         .run(pcbcraft_engine::buses::PLACE_ENTRY, &json!({"x_nm":-20 * g,"y_nm":-20 * g,"direction":"up_right","expected_revision":revision}));
     h.run();
     let item = crate::bus::Item::Entry(h.state().session.project().unwrap().bus_entries()[0].id);
-    h.state_mut().views.active.schematic.selected_bus = Some(item);
+    h.state_mut().views.active.schematic.selection = item.selection();
     item
 }
 
@@ -916,10 +916,46 @@ fn additive_pin_inspection_keeps_bus_entry_keys() {
     h.state_mut().select_inspection(id, vec![target], "add").unwrap();
     h.run();
     assert_eq!(h.state().views.active.inspection, vec![target]);
-    assert_eq!(h.state().views.active.schematic.selected_bus, Some(entry));
+    assert_eq!(h.state().views.active.schematic.selected_bus(), Some(entry));
     h.key_press(Key::R);
     h.run();
     assert_eq!(h.state().session.project().unwrap().bus_entries()[0].direction, pcbcraft_engine::buses::Direction::UpLeft);
+}
+
+/// Shift and Ctrl clicks on a bus entry extend the shared selection like other objects and keep an
+/// inspected pin, instead of clearing the inspection as a plain click does.
+#[test]
+fn modified_bus_entry_click_keeps_pin_inspection() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    let id = h.state().views.active.id();
+    h.state_mut().set_selection_filters(id, &json!({"pins":true})).unwrap();
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::buses::PLACE_ENTRY, &json!({"x_nm":6 * g,"y_nm":6 * g,"direction":"up_right","expected_revision":revision}));
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let project = h.state().session.project().unwrap();
+    let entry = &project.bus_entries()[0];
+    let item = crate::bus::Item::Entry(entry.id);
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let camera = &h.state().views.active.camera;
+    let (start, end) = (camera.screen(entry.at, canvas), camera.screen(entry.wire_end(), canvas));
+    let mid = start + (end - start) / 2.0;
+    for modifier in [Modifiers::SHIFT, Modifiers::CTRL] {
+        let (target, _) = pin(&h, 0);
+        h.state_mut().select_inspection(id, vec![target], "replace").unwrap();
+        h.state_mut().views.active.schematic.selection = Default::default();
+        h.run();
+        click_at(&mut h, mid, modifier);
+        assert_eq!(h.state().views.active.inspection, vec![target]);
+        assert_eq!(h.state().views.active.schematic.selected_bus(), Some(item));
+    }
+    click_at(&mut h, mid, Modifiers::NONE);
+    assert!(h.state().views.active.inspection.is_empty());
+    assert_eq!(h.state().views.active.schematic.selected_bus(), Some(item));
 }
 
 /// Neither inspection-only suppression nor a selected bus entry may steal a drawing shortcut.

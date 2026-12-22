@@ -84,6 +84,8 @@ impl Fragment {
         root.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
         root.texts = Arc::new(project.texts().iter().filter(|t| items.texts.contains(&t.object_id())).cloned().collect());
         root.graphics = Arc::new(project.graphics().iter().filter(|g| items.graphics.contains(&g.object_id())).cloned().collect());
+        root.buses = Arc::new(project.buses().iter().filter(|b| items.buses.contains(&b.object_id())).cloned().collect());
+        root.bus_entries = Arc::new(project.bus_entries().iter().filter(|e| items.bus_entries.contains(&e.object_id())).cloned().collect());
         root.subsheets = Arc::new(blocks);
         root.labels = Arc::new(labels);
         let symbols: BTreeSet<_> = root.symbols.iter().map(|s| s.ordinal).collect();
@@ -148,6 +150,8 @@ impl Fragment {
                 && p.subsheets.is_empty()
                 && p.texts().is_empty()
                 && p.graphics().is_empty()
+                && p.buses().is_empty()
+                && p.bus_entries().is_empty()
             || self.cut_sheets && p.subsheets.is_empty()
         {
             return Err(invalid("clipboard must contain a nonempty schematic fragment of the declared version"));
@@ -292,6 +296,9 @@ impl Fragment {
                 net_labels: projection.net_labels().iter().map(|l| l.object_id()).collect(),
                 texts: projection.texts().iter().map(|t| t.object_id()).collect(),
                 graphics: projection.graphics().iter().map(|g| g.object_id()).collect(),
+                // The root holds the user's selected buses; standalone child sheets took theirs above.
+                buses: if index == 0 { projection.buses().iter().map(|b| b.object_id()).collect() } else { BTreeSet::new() },
+                bus_entries: if index == 0 { projection.bus_entries().iter().map(|e| e.object_id()).collect() } else { BTreeSet::new() },
                 ..Default::default()
             };
             if items.is_empty() {
@@ -442,6 +449,8 @@ impl Session {
         Arc::make_mut(&mut sheet.net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));
         Arc::make_mut(&mut sheet.texts).retain(|t| !items.texts.contains(&t.object_id()));
         Arc::make_mut(&mut sheet.graphics).retain(|g| !items.graphics.contains(&g.object_id()));
+        Arc::make_mut(&mut sheet.buses).retain(|b| !items.buses.contains(&b.object_id()));
+        Arc::make_mut(&mut sheet.bus_entries).retain(|e| !items.bus_entries.contains(&e.object_id()));
         Arc::make_mut(&mut sheet.labels).retain(|l| !label_ids.contains(&l.id));
         let block_ids: BTreeSet<_> = blocks.iter().map(|b| b.id).collect();
         Arc::make_mut(&mut sheet.subsheets).retain(|b| !block_ids.contains(&b.id));

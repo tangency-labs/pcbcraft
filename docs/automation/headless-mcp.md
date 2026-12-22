@@ -874,8 +874,10 @@ counterclockwise degrees, defaulting to 0.
 
 `schematic.move_items` and `schematic.delete_items` perform the same atomic group
 edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
-and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
-inspection. Missing IDs, stale revisions and invalid geometry reject the complete
+and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Optional
+`net_labels`, `no_connects`, `texts`, `graphics`, `buses` and `bus_entries` lists
+add those objects; buses and bus entries move rigidly and are deleted with the rest.
+Obtain IDs from inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state. Moves
 report the nets they split, join or rename; see
 [net changes from schematic moves](#net-changes-from-schematic-moves).

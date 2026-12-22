@@ -132,6 +132,22 @@ drag it to move it, press Delete to remove it, and R, X or Y (or Rotate, Mirror 
 and Mirror Y in the Modify group) to turn an entry. An entry's wire end cannot be
 placed on a wire end marked no-connect; remove the mark first.
 
+Buses and entries belong to the shared item selection, under the **Wires**
+selection filter. Select All, window and crossing boxes, and Shift or Ctrl clicks
+include them, and dragging one of several selected items moves the whole
+selection. Group Move, Mirror, Delete, Copy, Cut, Paste and Move to New Sheet
+then take them along with the wires and labels, so a bus keeps its label and its
+entries stay on their wires. A bus or entry carries no contact, so it moves
+rigidly and nothing unselected follows it: moving a bus without its label or
+entries leaves them where they were. Mirroring flips each entry's direction, and
+a pasted quarter turn turns it. A group move, mirror or paste that would put an
+entry's wire end on a no-connect mark is refused. A reusable block captured from
+a selection that includes a hierarchical label is wrapped in its own sheet, so it
+can hold the selected buses and entries. Without a hierarchical label the
+selection would be inserted flat, and capturing it with buses or entries is
+refused; add a hierarchical label to the selection or capture the whole sheet
+instead.
+
 A bus never merges nets and never connects to a pin, wire, junction or label.
 Each entry reaches the member whose net its wire is on, so name the wire with an
 ordinary label such as D3, as for a bus label alone, or run it to a sheet pin
@@ -161,15 +177,17 @@ and `schematic.delete_bus` removes it. `schematic.place_bus_entry` takes the bus
 point (`x_nm`, `y_nm`) and a `direction` (`up_right`, `down_right`, `down_left`
 or `up_left`, on the sheet's Y-down axis); `schematic.set_bus_entry` moves or
 turns one and `schematic.delete_bus_entry` removes it. Each takes the sheet,
-`expected_revision` and `dry_run`, and is one undo step. `schematic.inspect_buses`
+`expected_revision` and `dry_run`, and is one undo step. The item lists of
+`schematic.move_items`, `schematic.mirror_items`, `schematic.delete_items`,
+`schematic.copy`, `schematic.cut` and `schematic.split_sheet` take optional
+`buses` (`bus-N`) and `bus_entries` (`bus-entry-N`) lists, and the
+split preview lists the `buses` and `bus_entries` it moves. `schematic.inspect_buses`
 returns the sheet's buses, entries, bus groups with their labels and members,
 and each entry's `status`, `member` and the names involved. Whole-project
 inspection lists `buses`, and `bus_entries` with each entry's status.
 
 Not yet supported: taps from one bus to another bus, buses passed through
-hierarchical labels and sheet pins, and bus groups such as `{SDA SCL}`. Buses
-and entries are also not part of the shared item selection yet, so box
-selection, group moves, copy and paste, and Move to New Sheet leave them out.
+hierarchical labels and sheet pins, and bus groups such as `{SDA SCL}`.
 
 ## Generated names and copper labels
 

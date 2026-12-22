@@ -257,7 +257,7 @@ Rotating or mirroring in place keeps an attached wire on a net label or power pi
 it passed, by keeping its old route to that point.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
-the selected symbol origins, net-label anchors and wire vertices, snapped so grid
+the selected symbol origins, net-label anchors, wire vertices and bus points, snapped so grid
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
 `schematic.move_symbol`, `schematic.rotate_symbol`, `schematic.mirror_symbol`,

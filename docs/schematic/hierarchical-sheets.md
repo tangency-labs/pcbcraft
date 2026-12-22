@@ -118,6 +118,9 @@ on their own. The reply lists:
   end outside is cut even when it is selected, and a selected wire with neither
   end inside is listed in `staying_wires`; selected no-connect markers whose pin
   or wire end stays are listed in `staying_no_connects`;
+- selected free text notes (`texts`), drawings (`graphics`), buses (`buses`)
+  and bus entries (`bus_entries`), each omitted when empty; they move with the
+  selection, keep their IDs and coordinates, and cannot move on their own;
 - the `ports`: each net with members on both sides becomes one hierarchical
   label and sheet pin, named with the net's authored name (the first in
   alphabetical order when it has several), without the sheet path that may be
