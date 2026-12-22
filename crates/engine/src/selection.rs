@@ -457,7 +457,9 @@ impl Selection {
     /// Bus Entry does. Call it after selected symbols and wire ends reach their final positions,
     /// so a mark that moves with the group is checked where it ends up, not where it started.
     /// Only a conflict the edit introduces is refused: a mark that already sat on the same entry's
-    /// wire end in `before` (a saved sheet may hold one) may stay there through the edit.
+    /// wire end in `before` (a saved sheet may hold one) may stay there through the edit. A moved
+    /// entry is still refused when it lands on a mark appearance that sat at that point before the
+    /// edit, as another drawing of the same marked pin may: that mark did not travel with it.
     fn check_entry_attachments(&self, before: &Project, next: &Project) -> Result<(), CommandError> {
         if self.bus_entries.is_empty() {
             return Ok(());
@@ -465,22 +467,25 @@ impl Selection {
         let marks_at = |project: &Project, at: Point| -> BTreeSet<crate::no_connect::Attachment> {
             project.no_connect_appearances().filter(|&(_, mark)| mark == at).map(|(target, _)| target).collect()
         };
-        let earlier: std::collections::BTreeMap<String, BTreeSet<crate::no_connect::Attachment>> = before
+        let earlier: std::collections::BTreeMap<String, (Point, BTreeSet<crate::no_connect::Attachment>)> = before
             .bus_entries()
             .iter()
             .filter(|entry| self.bus_entries.contains(&entry.object_id()))
-            .map(|entry| (entry.object_id(), marks_at(before, entry.wire_end())))
+            .map(|entry| (entry.object_id(), (entry.wire_end(), marks_at(before, entry.wire_end()))))
             .collect();
         let policy = next.wire_attachment_policy();
         next.bus_entries().iter().filter(|entry| self.bus_entries.contains(&entry.object_id())).try_for_each(|entry| {
-            if policy.check(entry.wire_end()).is_ok() {
+            let end = entry.wire_end();
+            if policy.check(end).is_ok() {
                 return Ok(());
             }
-            let kept = earlier.get(&entry.object_id());
-            if marks_at(next, entry.wire_end()).iter().all(|mark| kept.is_some_and(|marks| marks.contains(mark))) {
-                return Ok(());
-            }
-            Err(CommandError::InvalidParams(crate::no_connect::WIRE_BLOCKED.into()))
+            let carried = earlier.get(&entry.object_id()).is_some_and(|(was, marks)| {
+                // A mark that stood at the landing point before the edit did not move with the entry.
+                let (stood, now) = (marks_at(before, end), marks_at(next, end));
+                let stationary = *was != end && now.iter().any(|mark| stood.contains(mark));
+                !stationary && now.iter().all(|mark| marks.contains(mark))
+            });
+            if carried { Ok(()) } else { Err(CommandError::InvalidParams(crate::no_connect::WIRE_BLOCKED.into())) }
         })
     }
 
