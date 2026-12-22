@@ -233,8 +233,12 @@ impl AcpBackend {
                     }
                 }
             }
-            Incoming::Text { thought, text } => out.push(Event::Text { thought, text }),
-            Incoming::Tool { id, title, kind, status, input, output } => out.push(Event::Tool { id, title, kind, status, input, output }),
+            // Streamed news of a retired session (ended by sign-in or a new chat) is not shown.
+            Incoming::Text { session, thought, text } if self.session.as_deref() == Some(session.as_str()) => out.push(Event::Text { thought, text }),
+            Incoming::Tool { session, id, title, kind, status, input, output } if self.session.as_deref() == Some(session.as_str()) => {
+                out.push(Event::Tool { id, title, kind, status, input, output })
+            }
+            Incoming::Text { .. } | Incoming::Tool { .. } => {}
             Incoming::Plan(p) => out.push(Event::Plan(p)),
             Incoming::Permission { rpc, title, kind, options } => {
                 self.next_key += 1;
@@ -570,6 +574,47 @@ mod tests {
             assert!(backend.pid().is_some() && !backend.exited, "{case}");
             backend.shutdown(true);
         }
+    }
+
+    /// Streamed text and tool updates of a retired session are dropped: neither the session a
+    /// sign-in demand ended nor its successor shows them. The successor's own updates still pass.
+    #[test]
+    fn streamed_updates_of_a_retired_session_are_dropped() {
+        let chunk = |session: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"late"}}}}}}}}"#
+            )
+        };
+        let tool = |session: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{session}","update":{{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}}}}"#
+            )
+        };
+        let mut backend = ready_backend().unwrap();
+        backend.prompt(&[PromptPart::Text("old task".into())]);
+        backend.set_model("smart");
+        let setting = backend.next_id;
+        let mut events = Vec::new();
+        backend.handle(Incoming::Reply { id: setting, result: Err((acp::AUTH_REQUIRED, "Authentication required".into())) }, &mut events);
+        events.clear();
+        for raw in [chunk("s1"), tool("s1")] {
+            backend.handle(acp::parse(&raw).unwrap(), &mut events);
+        }
+        assert!(events.is_empty(), "updates of the ended session while signing in: {events:?}");
+        backend.authenticate("browser");
+        backend.handle(Incoming::Reply { id: backend.next_id, result: Ok(json!({})) }, &mut events);
+        backend.handle(Incoming::Reply { id: backend.next_id, result: Ok(json!({"sessionId":"s2"})) }, &mut events);
+        assert!(matches!(events.last(), Some(Event::Ready { .. })), "{events:?}");
+        events.clear();
+        for raw in [chunk("s1"), tool("s1")] {
+            backend.handle(acp::parse(&raw).unwrap(), &mut events);
+        }
+        assert!(events.is_empty(), "updates of the ended session after sign-in: {events:?}");
+        for raw in [chunk("s2"), tool("s2")] {
+            backend.handle(acp::parse(&raw).unwrap(), &mut events);
+        }
+        assert!(matches!(events.as_slice(), [Event::Text { text, .. }, Event::Tool { id, .. }] if text == "late" && id == "t1"), "{events:?}");
+        backend.shutdown(true);
     }
 
     fn snapshot(session: &str, value: &str) -> Value {
