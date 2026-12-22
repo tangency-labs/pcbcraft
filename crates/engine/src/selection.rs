@@ -469,24 +469,23 @@ impl Selection {
         if self.bus_entries.is_empty() {
             return Ok(());
         }
-        // Each mark appearance at `at`, keyed by its target and the symbol drawing it: placed units
-        // of one terminal share the target, so the owner tells their appearances apart.
+        // Each mark appearance at `at`, keyed by its target and the symbol drawing it, taken from
+        // that symbol's own marked pins: placed units of one terminal share the target, and two
+        // units may draw marked pins at one point.
         let marks_at = |project: &Project, at: Point| -> MarkAppearances {
-            project
+            let pins = project.symbols().iter().flat_map(|symbol| {
+                symbol.terminals().into_iter().zip(symbol.pins()).filter(move |&(pin, point)| point == at && project.has_no_connect(pin)).map(
+                    move |(pin, _)| {
+                        let target = crate::no_connect::Target { part: symbol.component_id(), terminal: pin.number().into() };
+                        (crate::no_connect::Attachment::Pin(target), Some(symbol.ordinal))
+                    },
+                )
+            });
+            let ends = project
                 .no_connect_appearances()
-                .filter(|&(_, mark)| mark == at)
-                .map(|(target, _)| {
-                    let owner = match &target {
-                        crate::no_connect::Attachment::Pin(pin) => project
-                            .symbols()
-                            .iter()
-                            .find(|symbol| symbol.component_id() == pin.part && symbol.pins().contains(&at))
-                            .map(|symbol| symbol.ordinal),
-                        crate::no_connect::Attachment::WireEnd(_) => None,
-                    };
-                    (target, owner)
-                })
-                .collect()
+                .filter(|(target, mark)| *mark == at && matches!(target, crate::no_connect::Attachment::WireEnd(_)))
+                .map(|(target, _)| (target, None));
+            pins.chain(ends).collect()
         };
         let earlier: std::collections::BTreeMap<String, (Point, MarkAppearances)> = before
             .bus_entries()

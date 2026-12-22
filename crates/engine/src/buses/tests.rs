@@ -729,6 +729,30 @@ fn an_existing_entry_mark_conflict_moves_with_the_group() {
     assert!(s.project().unwrap().no_connect_appearances().any(|(_, at)| at == moved));
 }
 
+/// An entry cut together with a mark that overlaps its wire end pastes with that overlap kept:
+/// only marks already in the destination refuse a pasted entry.
+#[test]
+fn an_entry_and_its_overlapping_mark_paste_together() {
+    let mut s = session();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_left"}));
+    let entry = s.project().unwrap().bus_entries()[0].clone();
+    let end = entry.wire_end();
+    let start = Point { x_nm: end.x_nm + 10 * G, y_nm: end.y_nm };
+    apply(&mut s, DRAW_WIRE, json!({"from":point(start.x_nm, start.y_nm),"to":point(start.x_nm, start.y_nm - 6 * G),"bends":[]}));
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == start).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let wire = s.project().unwrap().wires()[0].id();
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":{"symbols":[],"wires":[wire.clone()],"no_connects":[target.clone()]},"dx_nm":-10 * G,"dy_nm":0}));
+    let items = json!({"symbols":[],"wires":[wire],"bus_entries":[entry.object_id()],"no_connects":[target]});
+    let cut = apply(&mut s, crate::clipboard::CUT, json!({"items":items}));
+    let text = cut["clipboard"].as_str().unwrap().to_owned();
+    assert!(s.project().unwrap().bus_entries().is_empty());
+    apply(&mut s, crate::clipboard::PASTE, json!({"text":text,"x_nm":40 * G,"y_nm":40 * G}));
+    let project = s.project().unwrap();
+    let landed = project.bus_entries()[0].wire_end();
+    assert!(project.no_connect_appearances().any(|(_, at)| at == landed), "the mark came along");
+}
+
 /// Deleting everything leaves no bus or entry behind (#1901), in one undo step.
 #[test]
 fn deleting_everything_removes_buses_and_entries() {

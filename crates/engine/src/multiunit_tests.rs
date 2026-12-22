@@ -295,6 +295,55 @@ fn an_entry_on_a_shared_marked_pin_tells_its_drawings_apart() {
     assert!(refused.is_err_and(|error| error.to_string().contains(crate::no_connect::WIRE_BLOCKED)));
 }
 
+/// A group Mirror of both units and the entry carries the existing overlap too.
+#[test]
+fn mirroring_units_with_an_entry_on_their_shared_marked_pin_keeps_the_overlap() {
+    let mut session = session();
+    let part = session.project().unwrap().symbols()[0].component_id();
+    apply(&mut session, PLACE_UNIT, json!({"component":part,"unit":"b","x_nm":25_400_000,"y_nm":0}));
+    let project = session.snapshot().unwrap();
+    let symbol = &project.symbols()[0];
+    let (terminal, a) = symbol.terminals().into_iter().zip(symbol.pins()).find(|(pin, _)| pin.number() == "3").unwrap();
+    let ids: Vec<String> = project.symbols().iter().map(|symbol| symbol.id()).collect();
+    apply(&mut session, crate::buses::PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_left"}));
+    let entry = session.project().unwrap().bus_entries()[0].clone();
+    let end = entry.wire_end();
+    let lone = json!({"symbols":[],"wires":[],"bus_entries":[entry.object_id()]});
+    apply(&mut session, MOVE_ITEMS, json!({"items":lone,"dx_nm":a.x_nm - end.x_nm,"dy_nm":a.y_nm - end.y_nm}));
+    let target = session.project().unwrap().no_connect_target(terminal).unwrap();
+    apply(&mut session, crate::no_connect::SET, json!({"target":target,"marked":true}));
+    apply(&mut session, MIRROR_ITEMS, json!({"items":{"symbols":ids,"wires":[],"bus_entries":[entry.object_id()]},"axis":"horizontal"}));
+    let project = session.project().unwrap();
+    let landed = project.bus_entries()[0].wire_end();
+    assert!(project.no_connect_appearances().any(|(_, at)| at == landed), "the mark stays under the entry");
+}
+
+/// Two units drawn so one unit's pin overlaps the other's marked pin. An entry already on that
+/// point moves with the unit that draws the mark without being refused, whichever unit's pin a
+/// coordinate search would find first there.
+#[test]
+fn an_entry_moves_with_the_unit_whose_marked_pin_it_sits_on() {
+    let mut session = session();
+    let part = session.project().unwrap().symbols()[0].component_id();
+    apply(&mut session, PLACE_UNIT, json!({"component":part,"unit":"b","x_nm":10_160_000,"y_nm":0,"connect_pins":false}));
+    let project = session.snapshot().unwrap();
+    let (first, second) = (&project.symbols()[0], &project.symbols()[1]);
+    let shared = first.pins().into_iter().find(|point| second.pins().contains(point));
+    let Some(at) = shared else { panic!("the units' pins overlap: {:?} {:?}", first.pins(), second.pins()) };
+    let (terminal, _) = second.terminals().into_iter().zip(second.pins()).find(|(_, point)| *point == at).unwrap();
+    let second_id = second.id();
+    apply(&mut session, crate::buses::PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_left"}));
+    let entry = session.project().unwrap().bus_entries()[0].clone();
+    let end = entry.wire_end();
+    let lone = json!({"symbols":[],"wires":[],"bus_entries":[entry.object_id()]});
+    apply(&mut session, MOVE_ITEMS, json!({"items":lone,"dx_nm":at.x_nm - end.x_nm,"dy_nm":at.y_nm - end.y_nm}));
+    let target = session.project().unwrap().no_connect_target(terminal).unwrap();
+    apply(&mut session, crate::no_connect::SET, json!({"target":target,"marked":true}));
+    let items = json!({"symbols":[second_id],"wires":[],"bus_entries":[entry.object_id()]});
+    apply(&mut session, MOVE_ITEMS, json!({"items":items,"dx_nm":0,"dy_nm":10_160_000}));
+    assert_eq!(session.project().unwrap().bus_entries()[0].wire_end(), crate::schematic::Point { x_nm: at.x_nm, y_nm: at.y_nm + 10_160_000 });
+}
+
 /// Repeated bare supply appearances remain unconnected, without creating false physical nets.
 #[test]
 fn bare_shared_terminal_appearances_remain_unconnected() {
