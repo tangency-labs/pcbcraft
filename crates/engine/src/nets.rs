@@ -161,6 +161,11 @@ impl Registry {
         self.records.iter().any(|record| !record.authored_intent.is_empty())
     }
 
+    /// Whether any record carries a current or temperature-rise target, which needs a newer project header.
+    pub(crate) fn has_sizing(&self) -> bool {
+        self.records.iter().any(|record| record.authored_intent.has_sizing())
+    }
+
     /// Numbered identities select the newer native envelope; old unnumbered files stay exact.
     pub(crate) fn has_generated_numbers(&self) -> bool {
         self.records.iter().any(|record| record.generated_number.is_some())

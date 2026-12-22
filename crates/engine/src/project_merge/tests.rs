@@ -810,6 +810,42 @@ fn a_first_comment_merges_with_a_first_class_drill_limit() {
     }
 }
 
+/// Current and rise targets need `pcbcraft-project/86` in the merged project too, beside a first
+/// comment from the other copy. When each copy clears a different target, the header steps back.
+#[test]
+fn sizing_targets_select_the_merged_project_format() {
+    let set = |session: &mut Session, class: usize, current: Value| {
+        let project = session.project().unwrap();
+        let target = json!({"kind":"net_class","project":project.id(),"class":project.net_classes().definitions[class].id});
+        apply(session, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"maximum_continuous_current":current}}));
+    };
+    let two_amps = json!({"value":"2","unit":"A"});
+    let base = edited(&base(), |session| {
+        for name in ["Power", "Signal"] {
+            apply(session, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+        }
+    });
+    let comments = edited(&base, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let sized = edited(&base, |session| set(session, 0, two_amps.clone()));
+    for (ours, theirs) in [(&comments, &sized), (&sized, &comments)] {
+        let merged = merge(&base, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
+        let session = open(&merged);
+        assert_eq!(session.project().unwrap().review_comments().len(), 1);
+        assert_eq!(save(&session), merged);
+    }
+
+    let both = edited(&sized, |session| set(session, 1, two_amps.clone()));
+    let ours = edited(&both, |session| set(session, 0, Value::Null));
+    let theirs = edited(&both, |session| set(session, 1, Value::Null));
+    let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/68");
+    assert_eq!(save(&open(&merged)), merged);
+}
+
 #[test]
 fn merged_disjoint_drill_resets_restore_the_core_rule_format() {
     check_drill_resets(false);

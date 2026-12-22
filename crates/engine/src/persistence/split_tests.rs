@@ -737,6 +737,24 @@ fn a_format_84_project_with_class_hole_limits_is_refused_by_a_format_83_reader()
     assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/84", "pcbcraft-project/83"));
 }
 
+/// A reader up to project/85 refuses a saved sizing target as a newer file, before it inspects the
+/// intent fields it does not know.
+#[test]
+fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
+    use super::documents::{MATCHING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let project = s.project().unwrap();
+    let target = json!({"kind":"net_class","project":project.id(),"class":project.net_classes().definitions[0].id});
+    let intent = json!({"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let format = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
+    assert_eq!(format, "pcbcraft-project/86");
+    let refused = refuse_newer_format(ENTRY_POINT, &format, MATCHING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/86", "pcbcraft-project/85"));
+}
+
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
@@ -751,7 +769,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::MATCHING_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::SIZING_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::JUMPER_WAIVER_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,

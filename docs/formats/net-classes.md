@@ -242,7 +242,8 @@ empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
 A plated drill or slot width override on any class selects `pcbcraft-project/84` (`/85` while a
-project without a board has [matching groups](matching-groups.md#groups-before-there-is-a-board))
+project without a board has [matching groups](matching-groups.md#groups-before-there-is-a-board), `/86` while a net or class has a
+[current or temperature-rise target](native-project-storage.md#authored-electrical-intent))
 and `pcbcraft-net-classes/7`, even in a schematic-only project. Project format 84 and catalog format 7 require
 at least one such override, and earlier versions reject these properties. Under
 `pcbcraft-project/84`, projects that own review comments carry `"comments": true`.

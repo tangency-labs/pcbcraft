@@ -245,8 +245,10 @@ fn authored_electrical_intent_reference_survives_first_board_adoption() {
     assert_eq!(inspect(&mut session, &target)["working_voltage"], requested["working_voltage"]);
 }
 
-/// The one project header the writer produces; intent records never select another.
+/// The header of a project whose intent, if any, declares only voltage.
 const CURRENT: &str = "pcbcraft-project/68";
+/// The header a current or temperature-rise target selects.
+const SIZING: &str = "pcbcraft-project/86";
 const CURRENT_INSTANCES: &str = "pcbcraft-instances/12";
 const PRE_INTENT_PROJECT: &str = "pcbcraft-project/63";
 const PRE_INTENT_INSTANCES: &str = "pcbcraft-instances/10";
@@ -283,7 +285,8 @@ fn refused(docs: &Documents, reason: &str) {
     assert!(error.contains(reason), "expected {reason:?}, got {error:?}");
 }
 
-/// Both storage homes emit the current envelopes with or without intent. Reopen and migrate
+/// Both storage homes select project/86 while a current or rise target exists and return to the
+/// base envelope once the last one is cleared. Reopen and migrate
 /// pre-intent documents, refuse intent under older headers, and preserve bytes across clear/Undo.
 #[test]
 fn authored_electrical_intent_native_lazy_round_trip_and_refusals() {
@@ -313,7 +316,7 @@ fn authored_electrical_intent_native_lazy_round_trip_and_refusals() {
         let args = request(&session, &net_target, &values);
         session.apply(SET, &args).unwrap();
         let net_only = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document(&net_only, ENTRY_POINT)["format"], CURRENT);
+        assert_eq!(document(&net_only, ENTRY_POINT)["format"], SIZING);
         assert_eq!(document(&net_only, ENTRY_POINT)["net_classes"]["format"], "pcbcraft-net-classes/1");
         let old_header = older_headers(&net_only, board.then_some(path.as_str()), "pcbcraft-project/23", "pcbcraft-instances/4");
         refused(&old_header, INTENT_REFUSAL);
@@ -373,7 +376,7 @@ fn authored_electrical_intent_native_lazy_round_trip_and_refusals() {
         if board {
             assert_eq!(class_only[&path], old[&path]);
         }
-        assert_eq!(document(&class_only, ENTRY_POINT)["format"], CURRENT);
+        assert_eq!(document(&class_only, ENTRY_POINT)["format"], SIZING);
         refused(&older_headers(&class_only, board.then_some(path.as_str()), "pcbcraft-project/23", "pcbcraft-instances/4"), INTENT_REFUSAL);
         refused(&older_headers(&class_only, board.then_some(path.as_str()), PRE_INTENT_PROJECT, PRE_INTENT_INSTANCES), INTENT_REFUSAL);
         assert_eq!(encode_documents(decode_documents(&class_only).unwrap()).unwrap(), class_only);
@@ -387,6 +390,98 @@ fn authored_electrical_intent_native_lazy_round_trip_and_refusals() {
             assert_eq!(document(&cleared, &path)["format"], CURRENT_INSTANCES);
         }
     }
+}
+
+/// Either target alone, on a net or a class, selects project/86. Voltage alone keeps the base header. The header and the targets must agree,
+/// and clearing the last target restores the voltage-only project, which an earlier build can read.
+#[test]
+fn sizing_targets_select_their_own_project_format() {
+    use crate::persistence::has_current_write_formats;
+    for board in [false, true] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":board})).unwrap();
+        let (address, _) = named_net(&mut session, "TEST_SUPPLY", 0);
+        apply(&mut session, net_classes::CREATE, json!({"name":"Supply class","rules":{}}));
+        let class = session.project().unwrap().net_classes().definitions[0].id;
+        for target in [json!({"kind":"net","address":address}), json!({"kind":"net_class","project":address.project,"class":class})] {
+            let args = request(&session, &target, &volts("5"));
+            session.apply(SET, &args).unwrap();
+            let voltage_only = encode_documents(session.snapshot().unwrap()).unwrap();
+            assert_eq!(document(&voltage_only, ENTRY_POINT)["format"], CURRENT);
+            refused(&altered(&voltage_only, ENTRY_POINT, |v| v["format"] = json!(SIZING)), "requires at least one target");
+            for (field, unit) in [("maximum_continuous_current", "A"), ("allowed_temperature_rise", "K")] {
+                let mut intent = volts("5");
+                intent[field] = json!({"value":"2","unit":unit});
+                let args = request(&session, &target, &intent);
+                session.apply(SET, &args).unwrap();
+                let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+                assert_eq!(document(&saved, ENTRY_POINT)["format"], SIZING, "{field}");
+                let reopened = decode_documents(&saved).unwrap();
+                assert!(has_current_write_formats(&saved, &reopened));
+                assert_eq!(encode_documents(reopened).unwrap(), saved);
+                for earlier in [CURRENT, "pcbcraft-project/79"] {
+                    refused(&altered(&saved, ENTRY_POINT, |v| v["format"] = json!(earlier)), "targets require pcbcraft-project/86");
+                }
+            }
+            let mut cleared = volts("5");
+            cleared["maximum_continuous_current"] = Value::Null;
+            let args = request(&session, &target, &cleared);
+            session.apply(SET, &args).unwrap();
+            // Only the revision of an edited class still advances.
+            let cleared = encode_documents(session.snapshot().unwrap()).unwrap();
+            let mut entry = document(&cleared, ENTRY_POINT);
+            let before = document(&voltage_only, ENTRY_POINT);
+            entry["net_classes"]["definitions"][0]["revision"] = before["net_classes"]["definitions"][0]["revision"].clone();
+            assert_eq!(entry, before);
+            assert!(cleared.iter().filter(|(path, _)| *path != ENTRY_POINT).eq(voltage_only.iter().filter(|(path, _)| *path != ENTRY_POINT)));
+        }
+    }
+}
+
+/// Every record that selects an earlier project format stays optional in project/86: comments,
+/// a Simulation setup, class drill limits and matching groups are kept beside a sizing target,
+/// and removing the target restores the bytes from before it.
+#[test]
+fn sizing_targets_keep_the_records_of_earlier_project_formats() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let (first, _) = named_net(&mut session, "TEST_FIRST", 0);
+    let (second, _) = named_net(&mut session, "TEST_SECOND", 25_400_000);
+    let target = json!({"kind":"net","address":first});
+    let check = |session: &mut Session, format: &str, comments: bool, setup: bool| {
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(document(&before, ENTRY_POINT)["format"], format);
+        let args = request(session, &target, &json!({"maximum_continuous_current":{"value":"2","unit":"A"}}));
+        session.apply(SET, &args).unwrap();
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry = document(&saved, ENTRY_POINT);
+        assert_eq!(entry["format"], SIZING);
+        assert_eq!(entry["comments"], if comments { json!(true) } else { Value::Null });
+        assert_eq!(entry["simulation_setup"], if setup { json!(true) } else { Value::Null });
+        assert_eq!(crate::persistence::project_owns_comments(&saved[ENTRY_POINT]), comments);
+        assert_eq!(crate::persistence::project_owns_simulation_setup(&saved[ENTRY_POINT]), setup);
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+        let args = request(session, &target, &json!({"maximum_continuous_current":null}));
+        session.apply(SET, &args).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    };
+    check(&mut session, CURRENT, false, false);
+    let sheet = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet.id(),"configuration":{"playback_speed":2.0}}));
+    check(&mut session, "pcbcraft-project/74", false, true);
+    let comment = json!({"expected_revision":session.revision(),"at":{"x_nm":0,"y_nm":0},"text":"Check this","author":"Ada"});
+    session.execute(crate::review_comments::ADD, &comment).unwrap();
+    check(&mut session, "pcbcraft-project/79", true, true);
+    apply(&mut session, net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":300_000}}));
+    check(&mut session, "pcbcraft-project/84", true, true);
+    let member = |net: Uuid| json!({"kind":"net","net":net});
+    let group = json!({
+        "expected_revision":session.revision(), "name":"Pair",
+        "members":[member(first.net), member(second.net)], "reference":member(first.net),
+        "tolerance":{"kind":"relative_to_reference","length_nm":1_000_000},
+    });
+    session.execute(crate::board::matching_groups::CREATE, &group).unwrap();
+    check(&mut session, "pcbcraft-project/85", true, true);
 }
 
 /// An existing unnumbered net registry does not acquire numbering as a side effect of intent.
