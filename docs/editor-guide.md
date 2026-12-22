@@ -539,6 +539,9 @@ The report also includes the participating pins or interfaces. Parent sheet-pin
 mismatch, boundary direction and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
+**Analyze → Power Tree** opens a card that follows each supply through its converters to
+its loads. Click a part in it to find it on the schematic. See [Power tree](schematic/power-tree.md).
+
 ### Wires
 
 Click an unconnected symbol pin or free wire end to start directly. Press **W** to

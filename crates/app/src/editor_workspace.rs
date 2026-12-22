@@ -2177,6 +2177,9 @@ impl PcbApp {
             Rect::NOTHING
         };
         cards[crate::workspace_panels::FILTERS] = filters_rect;
+        if project_focus && !board {
+            covered.push(self.power_tree_card(ui, area, &covered));
+        }
         if defer_browser {
             let side = slot_panels[BROWSER].position();
             let mut slot = slots[BROWSER];

@@ -818,7 +818,8 @@ fn power_tree_command_returns_deterministic_read_only_json_through_mcp() {
             "loads": 1,
             "sources": 1,
             "reference_nets": 0,
-            "unresolved": 0
+            "unresolved": 0,
+            "voltage_warnings": 0
         })
     );
 }

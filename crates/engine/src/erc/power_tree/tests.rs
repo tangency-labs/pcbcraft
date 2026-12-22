@@ -462,7 +462,8 @@ fn required_fixture_has_three_rails_two_converters_three_loads_and_byte_identica
             "loads": 3,
             "sources": 1,
             "reference_nets": 1,
-            "unresolved": 0
+            "unresolved": 0,
+            "voltage_warnings": 0
         })
     );
     assert_eq!(tree["rails"].as_array().unwrap().len(), 3);
@@ -542,7 +543,8 @@ fn opaque_names_yield_identical_power_tree_topology() {
             "loads": 3,
             "sources": 1,
             "reference_nets": 1,
-            "unresolved": 0
+            "unresolved": 0,
+            "voltage_warnings": 0
         })
     );
     assert_eq!(tree["roots"].as_array().unwrap().len(), 1);
@@ -1196,7 +1198,8 @@ fn rejects_closed_session_and_unknown_params() {
             "loads": 0,
             "sources": 0,
             "reference_nets": 0,
-            "unresolved": 0
+            "unresolved": 0,
+            "voltage_warnings": 0
         })
     );
 }

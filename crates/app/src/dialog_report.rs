@@ -163,7 +163,6 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::WaiveErc(_) => ("waive_erc_finding", Some("Waive Finding"), fixed(dialog_target!("waive_erc_finding", "cancel"))),
         Dialog::RatingRules(edit) => ("rating_rules", Some("Voltage Ratings"), owned(edit.dismiss_target())),
         Dialog::NoConnects(_) => ("no_connect_check", Some("Electrical rules check"), fixed(dialog_target!("no_connect_check", "close"))),
-        Dialog::PowerTree(_) => ("power_tree", Some("Power Tree"), fixed(dialog_target!("power_tree", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::KiCadImport(status) => {
             use crate::kicad_import_ui::Status;
@@ -427,7 +426,6 @@ mod tests {
             | Dialog::Mass(_)
             | Dialog::FabricationCheck(_)
             | Dialog::NoConnects(_)
-            | Dialog::PowerTree(_)
             | Dialog::RatingRules(_)
             | Dialog::WaiveErc(_)
             | Dialog::Sheet(_)

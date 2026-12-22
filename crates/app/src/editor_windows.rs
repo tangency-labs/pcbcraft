@@ -150,6 +150,7 @@ struct Panels {
     parts: crate::parts_browser::PartsBrowser,
     nets: crate::net_inspector::NetInspector,
     comments: crate::comments::Comments,
+    power_tree: crate::power_tree::View,
     ribbon: usize,
     pointer: Option<pcbcraft_engine::schematic::Point>,
     pointer_next: Option<pcbcraft_engine::schematic::Point>,
@@ -166,6 +167,7 @@ impl Default for Panels {
             parts: Default::default(),
             nets: Default::default(),
             comments: Default::default(),
+            power_tree: Default::default(),
             ribbon: 0,
             pointer: None,
             pointer_next: None,
@@ -785,6 +787,7 @@ impl PcbApp {
         std::mem::swap(&mut self.parts, &mut panels.parts);
         std::mem::swap(&mut self.net_inspector, &mut panels.nets);
         std::mem::swap(&mut self.comments, &mut panels.comments);
+        std::mem::swap(&mut self.power_tree, &mut panels.power_tree);
         std::mem::swap(&mut self.properties_open, &mut panels.properties);
         std::mem::swap(&mut self.ribbon_tab, &mut panels.ribbon);
         std::mem::swap(&mut self.pointer, &mut panels.pointer);
