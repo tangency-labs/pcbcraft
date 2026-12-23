@@ -2,7 +2,9 @@
 //!
 //! Evaluates hierarchy-resolved schematic nets ([`Project::electrical_connectivity`]) and reports
 //! once per net when one or more `input` pins share a net that has no driving pin (`output`,
-//! `bidirectional`, `tri_state`, `open_collector`, `open_emitter`, or `power_out`).
+//! `bidirectional`, `tri_state`, `open_collector`, `open_emitter`, or `power_out`) and no supply.
+//! A power symbol supplies the net it names, and a resistor carries a drive or supply from its
+//! other end, so a tied, pulled-up, pulled-down or series-terminated input is not reported.
 //! Classification uses each logical pin's selected function, or its primary type when unselected.
 //!
 //! Defaults stay quiet on passive-only and `power_in`-only nets so passive-heavy power designs
@@ -10,8 +12,9 @@
 //! stay with `no_connect`. [`super::multiply_driven`] checks contention separately.
 
 use super::waivers::Screen;
-use crate::{Project, schematic::ElectricalType};
+use crate::{PartInstance, Project, schematic::ElectricalType};
 use serde::Serialize;
+use std::{cell::OnceCell, collections::BTreeSet};
 
 /// Stable machine rule identity for the undriven-input check.
 pub const RULE_ID: &str = "undriven_input";
@@ -64,6 +67,42 @@ pub struct Report {
     pub truncated: bool,
 }
 
+/// Whether a part is a fitted resistor: two passive pins, the reference prefix `R` and not marked
+/// do-not-populate. Other two-pin parts don't hold an input at a level: a capacitor blocks DC and
+/// a switch can be open.
+fn is_fitted_resistor(project: &Project, part: &PartInstance) -> bool {
+    let pins = part.definition.pins();
+    part.definition.reference_prefix() == "R"
+        && pins.len() == 2
+        && pins.iter().all(|pin| project.effective_pin(part, pin).1 == ElectricalType::Passive)
+        && !part.metadata.attributes.do_not_populate
+}
+
+/// The ordinals of the fitted resistors with an end on a net that a driving pin or a power symbol holds.
+/// Follows one resistor, not a chain of them.
+fn held_resistors(project: &Project) -> BTreeSet<u64> {
+    let graph = project.borrowed_electrical_connectivity();
+    let (mut held, mut ends) = (BTreeSet::new(), Vec::new());
+    for symbol in project.all_symbols() {
+        let Some(part) = project.component(symbol) else { continue };
+        let resistor = is_fitted_resistor(project, part);
+        let power = part.definition.power_terminal();
+        for (terminal, pin) in symbol.terminals().into_iter().zip(symbol.unit_definition().pins()) {
+            let holds = power == Some(terminal.number()) || is_driver(project.effective_pin(part, pin).1);
+            if !resistor && !holds {
+                continue;
+            }
+            let Some(net) = graph.net_index_for(terminal) else { continue };
+            if holds {
+                held.insert(net);
+            } else {
+                ends.push((part.ordinal, net));
+            }
+        }
+    }
+    ends.into_iter().filter(|(_, net)| held.contains(net)).map(|(part, _)| part).collect()
+}
+
 /// Evaluate the undriven-input rule over hierarchy-resolved connectivity without editing the project.
 pub fn check(project: &Project, revision: u64) -> Report {
     screen(project, revision, &mut Screen::default())
@@ -71,13 +110,23 @@ pub fn check(project: &Project, revision: u64) -> Report {
 
 /// The same check, leaving out the findings `screen` covers.
 pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
+    // Only a net with inputs, a passive pin and nothing holding it directly needs the resistors.
+    let resistors = OnceCell::new();
     // Every finding is a warning.
     let (findings, total_findings, _) = super::net_pins::findings(
         project,
         RULE_ID,
         super::net_pins::NetScope::WiredOrNamed,
         screen,
-        |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(((), false)),
+        |pins| {
+            let undriven = pins.values().any(|pin| is_receiver(pin.electrical_type))
+                && !pins.values().any(|pin| pin.component_type().is_none_or(is_driver))
+                && !pins
+                    .values()
+                    .filter(|pin| pin.electrical_type == ElectricalType::Passive)
+                    .any(|pin| resistors.get_or_init(|| held_resistors(project)).contains(&pin.component()));
+            undriven.then_some(((), false))
+        },
         |(), pin| is_receiver(pin.electrical_type),
         |(), net| Finding {
             key: net.key,

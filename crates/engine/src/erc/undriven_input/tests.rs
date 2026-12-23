@@ -282,6 +282,96 @@ fn non_driving_pin_types_do_not_satisfy_an_input_net() {
     }
 }
 
+/// Place a bundled symbol and return its symbol ID.
+fn place_bundled(session: &mut Session, library: &str, id: &str, x_nm: i64, y_nm: i64) -> String {
+    let definition = session.libraries().latest_symbol(library, id).unwrap();
+    let digest = library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        session,
+        PLACE_SYMBOL,
+        json!({
+            "library": library,
+            "definition": id,
+            "definition_revision": definition.revision(),
+            "definition_digest": digest,
+            "x_nm": x_nm,
+            "y_nm": y_nm,
+        }),
+    );
+    session.project().unwrap().symbols().last().unwrap().id()
+}
+
+/// How many nets the rule reports now.
+fn undriven(session: &Session) -> usize {
+    session.project().unwrap().check_undriven_inputs(session.revision()).total_findings
+}
+
+/// An input wired to a power symbol is supplied by the net the symbol names (#1911).
+#[test]
+fn a_power_symbol_supplies_the_input_wired_to_it() {
+    for power in ["gnd", "3v3"] {
+        let mut session = session_with_pin_library();
+        let first = place_pin(&mut session, ElectricalType::Input, 0, 0);
+        let second = place_pin(&mut session, ElectricalType::Input, 25_400_000, 0);
+        connect(&mut session, &first, "1", &second, "1");
+        assert_eq!(undriven(&session), 1);
+        let symbol = place_bundled(&mut session, "power", power, 50_800_000, 0);
+        connect(&mut session, &symbol, "1", &second, "1");
+        assert_eq!(undriven(&session), 0, "{power}");
+    }
+}
+
+/// A resistor holds an input at the level of its other end: a power symbol's net (pull-up or
+/// pull-down) or an output's (#1911). One that leads nowhere, or is not fitted, holds nothing.
+#[test]
+fn a_resistor_to_a_held_net_drives_its_input() {
+    for source in ["3v3", "gnd", "output"] {
+        let mut session = session_with_pin_library();
+        let input = place_pin(&mut session, ElectricalType::Input, 0, 0);
+        let resistor = place_bundled(&mut session, "basic-components", "resistor", 25_400_000, 0);
+        connect(&mut session, &input, "1", &resistor, "1");
+        assert_eq!(undriven(&session), 1, "{source}: the resistor's other end is open");
+        let source_symbol = match source {
+            "output" => place_pin(&mut session, ElectricalType::Output, 50_800_000, 0),
+            power => place_bundled(&mut session, "power", power, 50_800_000, 0),
+        };
+        connect(&mut session, &resistor, "2", &source_symbol, "1");
+        assert_eq!(undriven(&session), 0, "{source}");
+
+        let attributes = json!({"do_not_populate": true, "exclude_from_bom": false, "exclude_from_board": false,
+            "exclude_from_simulation": false, "exclude_from_position_files": false});
+        apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol": resistor, "metadata": {"fields": {}, "attributes": attributes}}));
+        assert_eq!(undriven(&session), 1, "{source}: the resistor is not fitted");
+    }
+}
+
+/// An input that only a capacitor joins to a supply floats, and so does one joined by a resistor
+/// to another floating input. A supply is followed through one resistor, not a chain.
+#[test]
+fn a_capacitor_or_a_floating_far_end_drives_no_input() {
+    let mut session = session_with_pin_library();
+    let input = place_pin(&mut session, ElectricalType::Input, 0, 0);
+    let capacitor = place_bundled(&mut session, "basic-components", "capacitor", 25_400_000, 0);
+    let ground = place_bundled(&mut session, "power", "gnd", 50_800_000, 0);
+    connect(&mut session, &input, "1", &capacitor, "1");
+    connect(&mut session, &capacitor, "2", &ground, "1");
+    assert_eq!(undriven(&session), 1);
+
+    let mut session = session_with_pin_library();
+    let near = place_pin(&mut session, ElectricalType::Input, 0, 0);
+    let resistor = place_bundled(&mut session, "basic-components", "resistor", 25_400_000, 0);
+    let far = place_pin(&mut session, ElectricalType::Input, 50_800_000, 0);
+    connect(&mut session, &near, "1", &resistor, "1");
+    connect(&mut session, &resistor, "2", &far, "1");
+    assert_eq!(undriven(&session), 2);
+
+    let second = place_bundled(&mut session, "basic-components", "resistor", 76_200_000, 0);
+    let supply = place_bundled(&mut session, "power", "3v3", 101_600_000, 0);
+    connect(&mut session, &far, "1", &second, "1");
+    connect(&mut session, &second, "2", &supply, "1");
+    assert_eq!(undriven(&session), 1, "only the input next to the supplied resistor is held");
+}
+
 /// Passive-only nets, connector+power_in nets and bidirectional-only nets stay quiet by default.
 #[test]
 fn passive_only_and_power_in_passive_nets_stay_quiet_by_default() {

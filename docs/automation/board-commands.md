@@ -384,7 +384,11 @@ The rules, in this order, are:
 - `undriven_input`: `result.undriven_input_check` warns once per wired or named net
   with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
   `open_emitter` or `power_out` driver. The selected function determines the
-  type, falling back to the primary type. Each finding names the net and
+  type, falling back to the primary type. A power symbol on the net supplies its
+  inputs. So does a fitted resistor (two passive pins, reference prefix `R`) whose
+  other end is on a net with a driver or a power symbol, such as a pull-up,
+  pull-down or series resistor; a capacitor or a chain of resistors does not.
+  Each finding names the net and
   lists up to 64 receiving terminals with sheet positions, `total_receivers`
   and `receivers_truncated`. The report keeps up to 256 findings with exact
   totals. Pins sharing a contact without a wire or name stay in the no-connect check.

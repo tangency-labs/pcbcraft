@@ -29,7 +29,13 @@ pub(super) struct LogicalPin<'a> {
 }
 
 impl LogicalPin<'_> {
-    /// The component pin type for contention checks. A power symbol's terminal only names the net.
+    /// The ordinal of the component this pin belongs to.
+    pub(super) fn component(&self) -> u64 {
+        self.part.ordinal
+    }
+
+    /// The component pin type for driver checks; none for a power symbol's terminal, which only
+    /// names the net.
     pub(super) fn component_type(&self) -> Option<ElectricalType> {
         (self.part.definition.power_terminal() != Some(self.pin_number)).then_some(self.electrical_type)
     }
