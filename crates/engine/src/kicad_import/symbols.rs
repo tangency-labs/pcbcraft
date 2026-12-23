@@ -494,7 +494,8 @@ fn appearance(pin: &Pin, at: (i64, i64), symbol: &LibSymbol, reach: &Reach, repo
         "orientation": orientation,
         "length_nm": pin.length_nm,
         "style": style,
-        "show_name": !symbol.pin_names_hidden && !pin.name.is_empty(),
+        // A pin without a name of its own still shows the alternate function a part chooses.
+        "show_name": !symbol.pin_names_hidden && !(pin.name.is_empty() && pin.alternates.is_empty()),
         "show_number": !symbol.pin_numbers_hidden,
         "name_height_nm": name_height,
         "number_height_nm": number_height,

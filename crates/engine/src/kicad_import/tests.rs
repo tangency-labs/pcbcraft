@@ -2132,6 +2132,11 @@ fn alternate_pin_functions_and_the_chosen_one_import() {
         assert_eq!(function(project, "U1", "1"), ("ALT_1".into(), Output));
         assert_eq!(function(project, "U1", "2"), ("J".into(), Input));
     }
+    // A pin without a name of its own draws the chosen one.
+    let unnamed = import(&text.replace(r#"(name "I")"#, r#"(name "~")"#), "Mcu").unwrap();
+    assert_eq!(function(&unnamed.project, "U1", "1"), ("ALT_1".into(), Output));
+    let pin = &unnamed.project.symbols()[0].unit_definition().pins()[0];
+    assert!(pin.name.is_none() && pin.appearance.as_ref().unwrap().show_name);
     // KiCad keeps the pin's own function for a choice its symbol doesn't declare, or one that
     // repeats the pin's own name.
     for (declared, choice) in [(declared, "NOPE"), (r#"(alternate "I" output line)"#, "I")] {
