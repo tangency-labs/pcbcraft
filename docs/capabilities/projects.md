@@ -128,6 +128,10 @@
   `.kicad_sch` through `project.import_kicad_schematic` in headless MCP and
   `pcbcraft-cli import-kicad`: symbols, units, pins, references, values, fields, power symbols,
   wires, labels and no-connects.
+- Headless MCP imports a KiCad project with its companions, a root schematic with its child
+  sheets or a standalone board from disk with
+  [`file.import_kicad`](../automation/headless-mcp.md#import-a-kicad-project), with the
+  conversion report in the reply.
 - The import is exact or refused with reasons (including KiCad 10 jumper pin groups and parts
   shown in another body style than the normal one), checked against the nets the file describes.
 

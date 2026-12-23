@@ -758,9 +758,71 @@ which lists added, removed and changed objects with their old and new values
 default, and `counts` is complete either way. A copy that cannot be opened returns
 `unavailable`; a project without this board returns `invalid_params`.
 
+#### Import a KiCad project
+
+An editable session can import KiCad files from disk with `file.import_kicad`, using
+the live command's `path` and `board` parameters. The session then holds the imported
+project, so the next request can inspect it, check it or edit it. It works with or
+without `--project`:
+
+```sh
+pcbcraft-cli mcp
+```
+
+```json
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pro"}}
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_sch"}}
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_sch","board":"/absolute/path/layout/Routed.kicad_pcb"}}
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pcb"}}
+```
+
+| Input | What is read |
+| --- | --- |
+| `.kicad_pro` | The project settings, the same-name `.kicad_sch` with its child sheets and, when it exists, the same-name `.kicad_pcb` |
+| Root `.kicad_sch` | The schematic and its child sheets |
+| Standalone `.kicad_pcb` | The board alone, without a schematic |
+
+`path` and `board` must be absolute. `board` pairs a project file or a root schematic
+with a `.kicad_pcb` of any name in any folder; a standalone board takes no `board`.
+The conversion, its limits and its refusals are the ones of the
+[KiCad import](../schematic/kicad-import.md) on the desktop and in
+`pcbcraft-cli import-kicad`, and the session holds the same project those write.
+The reply is complete when the call returns, also with `inspect: false`:
+
+```json
+{"revision":31,"report":[{"what":"other board drawings left out","count":1}]}
+```
+
+`report` lists what the import left out or changed, as
+`project.import_kicad_schematic` does: the `[{what, count}]` shape is stable and the
+descriptions may be reworded. A project file without a same-name board imports the
+schematic and reports `matching KiCad board file not found`.
+
+The import is one edit, so `edit.undo` returns to the project that was open. The
+session's saved location does not change: write the imported project with
+`file.save_as`, because `file.save` refuses a project other than the one the
+session opened. Model files are linked, not embedded, as `import-kicad` does
+without `--models`.
+
+The session reads every file with the permissions of the `pcbcraft-cli` process,
+and reads nothing else: child sheets must be regular files inside the root
+schematic's folder. Nothing is written or locked. The import fails as a whole, and
+the open project, its revision and its Undo history stay as they were, when:
+
+- `path` or `board` is missing, relative or longer than 4096 characters, or another
+  parameter is sent: `invalid_params`.
+- The input or the same-name schematic of a project file is missing, or a project
+  file or a board may not be read: `unavailable`, with the file and the system's
+  reason.
+- The importer refuses the design, a schematic or child sheet may not be read, a
+  child sheet is missing or lies outside the root schematic's folder, or the
+  project settings are not a JSON object: `invalid_params`, with every reason the
+  importer found.
+- A size limit is exceeded: `cap_exceeded`.
+
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
 `describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
-`file.restore_version` and `file.compare_board` with the session's scope; a `--read-only`
+`file.restore_version`, `file.compare_board` and `file.import_kicad` with the session's scope; a `--read-only`
 session refuses them with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:

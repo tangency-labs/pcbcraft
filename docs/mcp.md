@@ -563,6 +563,20 @@ Headless sessions refuse window commands with a reason. The exceptions are
 its snapshot back to that project, and `file.save_as`, which writes it as a new
 project; see [saving a headless session](automation/headless-mcp.md#save-a-headless-session).
 
+An editable headless session also runs `file.import_kicad` with the same `path` and
+`board` parameters as the live command in the table above. It reads a `.kicad_pro`
+with its companions, a root `.kicad_sch` with its child sheets or a standalone
+`.kicad_pcb`, and returns when the import is done, with the new `revision` and the
+conversion `report`. No dialog, operation ID or follow-up call is involved:
+
+```json
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pro"}}
+```
+
+A refused import leaves the open project unchanged. See
+[importing a KiCad project in headless MCP](automation/headless-mcp.md#import-a-kicad-project)
+for the inputs, the reply and the refusals.
+
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
 `ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
 wheel input through `execute`. `ui.screenshot` returns a PNG of the main window or one

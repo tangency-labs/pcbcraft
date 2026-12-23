@@ -3,6 +3,28 @@ use crate::persistence::{decode_documents, encode_documents};
 
 const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
 
+/// A finished file import replaces the open project as one undo step, with the project exactly
+/// as the importer built it. A read-only session refuses it and keeps what it has.
+#[test]
+fn a_finished_file_import_is_adopted_as_one_undo_step() {
+    let imported = import(DIVIDER, "Divider").unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Before"})).unwrap();
+    let before = session.snapshot().unwrap();
+    let revision = session.adopt_kicad_import(&imported).unwrap();
+    assert_eq!(revision, session.revision());
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &imported.project));
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(before.clone());
+    let revision = reader.revision();
+    assert!(matches!(reader.adopt_kicad_import(&imported), Err(CommandError::OutOfScope { command: IMPORT_FILES })));
+    assert!(Arc::ptr_eq(&reader.snapshot().unwrap(), &before));
+    assert_eq!(reader.revision(), revision);
+}
+
 #[test]
 fn imported_filled_arc_keeps_its_solid_segment() {
     use crate::{
