@@ -1084,6 +1084,28 @@ mod substitution {
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): null}}));
     }
 
+    /// The matrix lists a typed value override in the display form of its Value column and the
+    /// build's BOM, not in its stored form (#1965), also when only the substitute takes it.
+    #[test]
+    fn the_matrix_shows_a_typed_value_override_in_display_form() {
+        let note = |s: &mut Session, component: &str| {
+            apply(s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component: {"value": "4.7 kOhm"}}}));
+            assert_eq!(inspect(s)[0]["overrides"][0]["fields"]["value"], "4700 Ohm");
+            assert_eq!(rows(s)[0]["Value"], "4.7 kΩ");
+            s.project().unwrap().variant_matrix().rows[0].1[3].clone()
+        };
+        let (mut s, component) = fixture();
+        assert_eq!(note(&mut s, &component), "Fitted (Base); Value=4.7 kΩ");
+        let csv = s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap()["file"]["contents"].clone();
+        assert!(csv.as_str().unwrap().contains("Fitted (Base); Value=4.7 kΩ\r\n"), "{csv}");
+
+        let (mut s, component) = placed("resistor-fixed");
+        let generic = request(&s, "resistor", None);
+        substitute(&mut s, &component, generic).unwrap();
+        let cell = note(&mut s, &component);
+        assert!(cell.starts_with("Fitted (Base); Value=4.7 kΩ; Substitute: "), "{cell}");
+    }
+
     /// A project whose variant holds field overrides (a typed value and a component field) and
     /// a substitution by another pinned library part saves natively: the variant document lists
     /// both, and the substitute's part record is stored with the project. The folder documents
@@ -1209,6 +1231,8 @@ mod substitution {
             );
         }
         assert!(s.execute(crate::BOM, &json!({})).is_ok());
+        // The matrix, which the Variants table still draws, shows such an override as stored.
+        assert_eq!(s.project().unwrap().variant_matrix().rows[0].1[3], "Fitted (Base); Value=4700 Ohm");
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": null}}}));
         assert_eq!(rows(&mut s).len(), 1);
     }

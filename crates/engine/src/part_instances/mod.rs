@@ -142,8 +142,9 @@ impl Selection {
             self.requirements.insert(id.clone(), Requirement::Exact { value: value.clone() });
         }
     }
-    /// Normalize a visible Value edit against its explicit category; fixed values cannot be overridden.
-    pub(crate) fn set_primary_value(&mut self, input: &str) -> Result<Option<String>, String> {
+    /// The primary-value field and quantity a visible Value edit gives, or None when the category
+    /// has no primary value. Refuses text the quantity doesn't parse and a change of a fixed value.
+    fn parse_primary_value(&self, input: &str) -> Result<Option<(String, Value)>, String> {
         let Some(id) = self.resolved.definition.category.as_ref().and_then(|binding| binding.primary_value.clone()) else {
             return Ok(None);
         };
@@ -152,10 +153,23 @@ impl Selection {
             return Err("Primary value must be a quantity.".into());
         };
         let value = quantity.parse(input).map(Value::from).map_err(|error| format!("{id}: {error}{}", self.tolerance_hint(input)))?;
-        if let Some(fixed) = self.resolved.definition.fixed_parameters.get(&id) {
-            if fixed != &value {
-                return Err(format!("{id} is fixed by the reusable part."));
-            }
+        if self.resolved.definition.fixed_parameters.get(&id).is_some_and(|fixed| fixed != &value) {
+            return Err(format!("{id} is fixed by the reusable part."));
+        }
+        Ok(Some((id, value)))
+    }
+    /// Value text as [`Self::display_primary_value`] would show it once set, without setting it.
+    /// None when the selection has no primary value or doesn't take the text.
+    pub(crate) fn display_primary_input(&self, input: &str) -> Option<String> {
+        match self.parse_primary_value(input).ok()?? {
+            (_, Value::Quantity { value, unit }) => Some(crate::library::parts::display_quantity(&value, &unit)),
+            _ => None,
+        }
+    }
+    /// Normalize a visible Value edit against its explicit category; fixed values cannot be overridden.
+    pub(crate) fn set_primary_value(&mut self, input: &str) -> Result<Option<String>, String> {
+        let Some((id, value)) = self.parse_primary_value(input)? else { return Ok(None) };
+        if self.resolved.definition.fixed_parameters.contains_key(&id) {
             return Ok(self.primary_value());
         }
         self.requirements.insert(id, Requirement::Exact { value });
