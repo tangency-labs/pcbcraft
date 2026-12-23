@@ -253,6 +253,8 @@ the screen's `horizontal` (left-to-right) or `vertical` (top-to-bottom) axis,
 composes with its quarter-turn rotation, keeps attached wires on their terminals,
 and is one undoable revision-checked edit. Applying the same axis twice restores
 the original pose; inspection publishes `mirrored` on each affected symbol.
+Rotating or mirroring in place keeps an attached wire on a net label or power pin
+it passed, by keeping its old route to that point.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
 the selected symbol origins, net-label anchors and wire vertices, snapped so grid
@@ -907,6 +909,12 @@ optional `footprints` list limits it to airwires touching those parts, and
 `limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
+
+`pcb.placement_forces` lists, per placed footprint, the move that makes its airwires to
+other parts shortest: its `position`, `target`, `vector`, `length_nm` and the airwire length
+before and after. `footprints` and `limit` work as for the placement report. It is read-only,
+runs headless and live, and keeps its report with `inspect: false`. See
+[Force vectors](pcb/board-ratsnest.md#force-vectors).
 
 ## Desktop diagnostic logs
 

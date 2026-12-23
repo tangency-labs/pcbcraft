@@ -503,6 +503,10 @@ hides the others and cancels unfinished drawing in that view.
 `view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
 **Layers → Dim inactive layers**. It fades copper off the active layer in that view
 only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
+`view.set_force_vectors` takes `view` and `visible` and uses the same handler as
+**Layers → Force vectors**. It draws or hides the [force vectors](../pcb/board-ratsnest.md#force-vectors)
+in that view only, without changing project revision or undo, and is refused on a board without
+accepted connectivity; `inspect_editor` reports the choice in `board.force_vectors_visible`.
 `view.apply_preset` takes `view` and `preset`, a built-in or saved
 [view preset](../pcb/view-presets.md)'s name in any letter case, and uses the same handler as
 **Layers → View presets**. `view.save_preset` takes `view`, `name` and optional `replace`,
