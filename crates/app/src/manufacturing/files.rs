@@ -135,6 +135,19 @@ impl Files {
         Ok(())
     }
 
+    /// Take a finished worker result out of the slot and return the call that puts it back, so
+    /// a test can run frames while the read still counts as pending.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn hold_ready_read(&mut self) -> Result<Box<dyn FnOnce()>, &'static str> {
+        let job = self.0.as_mut().ok_or("no pending read")?;
+        let completion = job.result.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "reader did not finish")?;
+        let (send, result) = mpsc::sync_channel(1);
+        job.result = result;
+        Ok(Box::new(move || {
+            let _ = send.send(completion);
+        }))
+    }
+
     /// Release the slot and deliver at most one result to a live pane. Keep the automatic
     /// source for the caller to validate, even when the save no longer owns global status.
     pub(super) fn poll(&mut self) -> Option<(crate::ViewId, Arc<()>, Option<AutoReview>, Completion)> {

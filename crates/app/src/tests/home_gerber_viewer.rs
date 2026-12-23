@@ -180,3 +180,94 @@ fn quick_tools_stay_usable_at_narrow_widths() {
     assert!(!h.state().home);
     assert_eq!(shown(h.state())["package"]["filename"], "fabrication.zip");
 }
+
+/// Deliver the export's save while Home is up and return where the ZIP was written.
+fn save_export(h: &mut Harness<'_, PcbApp>, dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("canvas.zip");
+    std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path.clone()))).unwrap();
+    h.run();
+    assert!(h.state().fabrication_exports.auto_open_pending(), "{:?}", h.state().message);
+    path
+}
+
+/// A package that finishes loading after the user went back to the project does not take over
+/// the editor: the schematic keeps its view, no package is installed and the status bar says why.
+#[test]
+fn a_package_that_loads_after_home_was_left_does_not_take_over_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = package(dir.path());
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    resistor_at_origin(&mut h);
+    let view = h.state().views.active.id();
+    open_home(&mut h);
+    let ctx = h.ctx.clone();
+    h.state().manufacturing_files.stand_in_pick(Some(path));
+    h.state_mut().open_gerber_viewer(&ctx).unwrap();
+    let deliver = h.state_mut().manufacturing_files.hold_ready_read().unwrap();
+    click(&mut h, "Back to Untitled");
+    assert!(!h.state().home);
+    deliver();
+    h.run();
+    assert!(h.state().manufacturing_files.idle());
+    assert!(!h.state().home);
+    assert_eq!(h.state().views.active.id(), view);
+    assert!(shown(h.state()).is_null(), "{}", shown(h.state()));
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Home was closed")), "{:?}", h.state().message);
+    h.get_by_label("Fit schematic");
+}
+
+/// A fabrication ZIP saved after the card was chosen keeps its automatic review: once the
+/// chosen package has opened, the newly saved ZIP opens in Manufacturing as it would have.
+#[test]
+fn an_export_saved_after_the_card_was_chosen_keeps_its_automatic_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = super::manufacturing::pending_canvas_export();
+    let path = dir.path().join("fabrication.zip");
+    std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    open_home(&mut h);
+    let ctx = h.ctx.clone();
+    h.state().manufacturing_files.stand_in_pick(Some(path));
+    h.state_mut().open_gerber_viewer(&ctx).unwrap();
+    let deliver = h.state_mut().manufacturing_files.hold_ready_read().unwrap();
+    save_export(&mut h, dir.path());
+    assert!(h.state().home);
+    deliver();
+    h.run();
+    assert!(!h.state().home);
+    for _ in 0..500 {
+        h.run();
+        if shown(h.state())["package"]["filename"] == "canvas.zip" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(shown(h.state())["package"]["filename"], "canvas.zip", "{:?}", h.state().message);
+    assert!(!h.state().fabrication_exports.auto_open_pending());
+}
+
+/// Choosing the card supersedes a review that was already waiting, as Open ZIP does, and Last
+/// export still knows the saved ZIP.
+#[test]
+fn choosing_the_card_supersedes_a_review_that_was_already_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = super::manufacturing::pending_canvas_export();
+    open_home(&mut h);
+    let saved = save_export(&mut h, dir.path());
+    let ctx = h.ctx.clone();
+    h.state().manufacturing_files.stand_in_pick(None);
+    h.state_mut().open_gerber_viewer(&ctx).unwrap();
+    assert!(!h.state().fabrication_exports.auto_open_pending());
+    assert_eq!(h.state().fabrication_exports.latest(&h.state().session), Some(saved.as_path()));
+    for _ in 0..500 {
+        h.run();
+        if h.state().manufacturing_files.idle() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.state().manufacturing_files.idle());
+    assert!(h.state().home);
+    assert!(shown(h.state()).is_null());
+}

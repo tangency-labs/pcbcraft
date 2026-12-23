@@ -31,7 +31,8 @@ fabrication ZIPs exported by PCBcraft, which carry a manifest with the size and
 SHA-256 hash of each file. Single Gerber or drill files, and ZIPs made by other
 tools, are not supported yet: they are refused with the reason in the status bar.
 Home stays up until the package has loaded, so cancelling the picker or choosing a
-file that cannot be read changes nothing. A valid package opens in Manufacturing
+file that cannot be read changes nothing. If you leave Home before the package has
+loaded, it is not opened and the status bar says so: choose **Gerber Viewer** again. A valid package opens in Manufacturing
 without creating a project, a recent-project entry or a save question. An open
 project keeps its unsaved edits and Undo history, and the package is not attached
 to it; choose its workspace from the workspace picker to go back. The house button

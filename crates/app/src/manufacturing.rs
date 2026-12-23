@@ -191,7 +191,9 @@ impl PcbApp {
     /// workspace. The read belongs to the app, not to a pane, and the picker does not start in
     /// the open project's folder, so the package is not tied to that project.
     /// [`Self::poll_manufacturing`] opens Manufacturing only once a valid package has loaded.
-    /// Refused during a project operation, an open dialog or another package read.
+    /// Starting supersedes a deferred automatic review, as Open ZIP does; a review requested
+    /// after this point is kept. Refused during a project operation, an open dialog or another
+    /// package read.
     pub(super) fn open_gerber_viewer(&mut self, ctx: &egui::Context) -> Result<(), String> {
         if self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return Err("Finish the current project operation before opening a fabrication ZIP.".into());
@@ -200,21 +202,27 @@ impl PcbApp {
         let binding = Arc::new(());
         self.manufacturing_files.adopt(started, self.views.active.id(), &binding, None);
         self.home_package = Some(binding);
+        self.fabrication_exports.cancel_auto_open();
         Ok(())
     }
 
-    /// Finish the read Home's Gerber Viewer started. A valid package enters Manufacturing in the
-    /// focused view, through the same boundary as the workspace picker, and supersedes a
-    /// deferred automatic review. A cancelled picker changes nothing. A failed read, or a
-    /// workspace that cannot be entered now, reports in the status bar and leaves Home, the
-    /// focused view and any package it already shows as they were.
+    /// Finish the read Home's Gerber Viewer started. While Home is still up, a valid package
+    /// enters Manufacturing in the focused view, through the same boundary as the workspace
+    /// picker. Once the user has left Home the editor they went to keeps its view and its
+    /// unfinished input: the package is dropped and the status bar says so. A cancelled picker
+    /// changes nothing. A failed read, or a workspace that cannot be entered now, reports in
+    /// the status bar and leaves Home, the focused view and any package it already shows as
+    /// they were.
     fn finish_gerber_viewer(&mut self, ctx: &egui::Context, completion: files::Completion) {
         match completion {
+            Ok(Some(_)) if !self.home => {
+                self.message =
+                    Some("The fabrication ZIP was not opened because Home was closed first. Choose Gerber Viewer again to open it.".into());
+            }
             Ok(Some(opened)) => {
                 let id = self.views.active.id();
                 match self.enter_workspace(ctx, "manufacturing", Placement::Here) {
                     Ok(()) => {
-                        self.fabrication_exports.cancel_auto_open();
                         if let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) {
                             state.install(opened);
                         }
