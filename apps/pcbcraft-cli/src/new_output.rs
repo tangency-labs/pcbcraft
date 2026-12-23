@@ -33,10 +33,21 @@ impl<'a> NewOutput<'a> {
     /// Create the file with `bytes`. An existing file is refused and left as it is. See
     /// [`ExternalOutput::write_new`] for the platform concurrency contract on Windows vs Unix.
     pub fn write(self, bytes: &[u8]) -> Result<(), String> {
+        self.write_with(bytes, ExternalOutput::write_new)
+    }
+
+    /// Like [`Self::write`], but inside a project's surroundings too the file appears only once
+    /// complete, through [`ExternalOutput::publish_complete`].
+    pub fn write_complete(self, bytes: &[u8]) -> Result<(), String> {
+        self.write_with(bytes, ExternalOutput::publish_complete)
+    }
+
+    /// Write through `bound_write` for a folder project, or stage and publish otherwise.
+    fn write_with(self, bytes: &[u8], bound_write: fn(ExternalOutput, &[u8]) -> std::io::Result<()>) -> Result<(), String> {
         let Self { path, bound, what } = self;
         let exists = || format!("{what} already exists: {}", path.display());
         match bound {
-            Some(bound) => bound.write_new(bytes).map_err(|error| match error.kind() {
+            Some(bound) => bound_write(bound, bytes).map_err(|error| match error.kind() {
                 ErrorKind::AlreadyExists => exists(),
                 _ => format!("could not write {}: {error}", path.display()),
             }),

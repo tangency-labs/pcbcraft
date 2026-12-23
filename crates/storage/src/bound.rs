@@ -653,6 +653,57 @@ impl ExternalOutput {
     ///      POSIX this is indistinguishable from another process moving that directory into the
     ///      project after `write_new` returns and is outside the supported protection boundary.
     pub fn write_new(self, bytes: &[u8]) -> io::Result<()> {
+        self.create_and_write(bytes)
+    }
+
+    /// Like [`Self::write_new`], but the destination appears only once its bytes are complete:
+    /// they are staged beside it and hard-linked into place, which never replaces a file. A
+    /// failed write removes the staged file and leaves no destination. Where the filesystem
+    /// refuses the hard link, this falls back to [`Self::write_new`].
+    pub fn publish_complete(self, bytes: &[u8]) -> io::Result<()> {
+        self.verify_location()?;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
+        let staged = format!(".pcbcraft-export-{}-{nanos}.tmp", std::process::id());
+        let mut file = self.parent.create_document(&staged)?;
+        let written = (|| {
+            #[cfg(test)]
+            output_checkpoint("before_write")?;
+            io::Write::write_all(&mut file, bytes)?;
+            file.sync_all()?;
+            self.verify_location()
+        })();
+        let linked = written.map(|()| self.link_staged(&staged));
+        // Best effort: the staged name is our own, and a leftover does not affect the result.
+        let _ = self.parent.remove_file(&staged);
+        match linked? {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Err(error) = self.verify_location() {
+                    return Err(Self::left_in_place(error, file));
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+            Err(_) => {
+                drop(file);
+                self.create_and_write(bytes)
+            }
+        }
+    }
+
+    /// Give the staged file the destination's name, refusing an existing entry.
+    fn link_staged(&self, staged: &str) -> io::Result<()> {
+        #[cfg(test)]
+        output_checkpoint("before_link")?;
+        #[cfg(unix)]
+        rustix::fs::linkat(self.parent.file.as_ref(), staged, self.parent.file.as_ref(), &self.name, AtFlags::empty())?;
+        #[cfg(not(unix))]
+        fs::hard_link(self.parent.path.join(staged), self.parent.path.join(&self.name))?;
+        Ok(())
+    }
+
+    /// The exclusive create-then-write behind [`Self::write_new`].
+    fn create_and_write(&self, bytes: &[u8]) -> io::Result<()> {
         self.verify_location()?;
         #[cfg(test)]
         output_checkpoint("before_create")?;
@@ -1166,6 +1217,36 @@ mod tests {
                 assert_eq!(std::fs::read(export.join("image.png")).unwrap(), b"other-process");
             }
         }
+    }
+
+    /// A staged publication leaves nothing after a failed write, never replaces a file, and
+    /// still publishes where hard links are refused.
+    #[test]
+    fn publish_complete_leaves_no_partial_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let export = dir.path().join("export");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&export).unwrap();
+        let preview = PreviewFolder::open(&project).unwrap();
+        let target = export.join("board.epru");
+        let publish = |bytes: &[u8], failing: &'static str| {
+            let bound = ExternalOutput::bind(&target, &preview).unwrap();
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == failing {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "simulated failure"));
+                }
+                Ok(())
+            });
+            bound.publish_complete(bytes)
+        };
+        assert!(publish(b"rows", "before_write").is_err());
+        assert_eq!(std::fs::read_dir(&export).unwrap().count(), 0);
+        publish(b"rows", "before_link").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"rows");
+        assert_eq!(publish(b"other", "").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"rows");
+        assert_eq!(std::fs::read_dir(&export).unwrap().count(), 1);
     }
 
     /// On any platform, a write failure after exclusive creation leaves the created entry in

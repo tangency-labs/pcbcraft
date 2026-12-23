@@ -214,9 +214,6 @@ fn convert_part(
             drawing.push(entry);
         }
     }
-    for (kind, count) in &part.unsupported {
-        report.add(&format!("EasyEDA symbol primitives of type {kind:?} left out"), *count);
-    }
     let title = clip(&document.title, 64).unwrap_or_else(|| id.clone());
     let mut doc = json!({
         "format": match (shared, exact) {
@@ -550,6 +547,8 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     let mut converted = BTreeMap::<VariantKey, Converted>::new();
     // Symbol documents whose own omissions are already reported.
     let mut reported = BTreeSet::<String>::new();
+    // The same for symbol parts: variants of one part convert it more than once.
+    let mut reported_parts = BTreeSet::<(String, String)>::new();
     for page in &pages {
         for component in &page.components {
             let Some(symbol_uuid) = symbol_uuid(component, &by_part) else {
@@ -585,6 +584,11 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
             let designator = designator_of(component, &devices);
             let power = names_net(component, Some(part)) && part.pins.len() == 1;
             let id = symbol_id(&document.title, &digest_hex(&[&symbol_uuid, &component.part_id, if power { "p" } else { "s" }])[..8]);
+            if reported_parts.insert((symbol_uuid.clone(), component.part_id.clone())) {
+                for (kind, count) in &part.unsupported {
+                    report.add(&format!("EasyEDA symbol primitives of type {kind:?} left out"), *count);
+                }
+            }
             match convert_part(document, part, &designator, power, id, &mut report) {
                 Ok(symbol) => {
                     converted.insert(key, symbol);
@@ -1661,6 +1665,19 @@ mod tests {
         assert!(notes.iter().any(|note| note.contains("sheet frames and title blocks")), "{notes:?}");
         let named: Vec<String> = project.netlist().unwrap().netlist.nets.iter().flat_map(|net| net.names.clone()).collect();
         assert_eq!(named, vec!["GND".to_owned()]);
+    }
+
+    /// Two components convert one symbol part as different variants, and its omissions are
+    /// reported once.
+    #[test]
+    fn a_symbol_parts_omissions_are_reported_once() {
+        let text = page(concat!(r#"{"type":"ATTR","ticket":60,"id":"c2g"}||{"parentId":"c2","key":"Global Net Name","value":"X"}|"#, "\n")).replace(
+            r#"{"type":"RECT","ticket":8,"id":"r"}"#,
+            concat!(r#"{"type":"IMAGE","ticket":9,"id":"i"}||{"partId":"R.1"}|"#, "\n", r#"{"type":"RECT","ticket":8,"id":"r"}"#),
+        );
+        let imported = import_standalone("Demo", &text).unwrap();
+        let counts: Vec<usize> = imported.report.notes().filter(|(what, _)| what.contains("\"IMAGE\"")).map(|(_, count)| count).collect();
+        assert_eq!(counts, [1]);
     }
 
     #[test]

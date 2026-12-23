@@ -74,11 +74,11 @@ pub fn export_schematic(project: &Project, destination: &Path) -> Result<easyeda
 /// folder `project` was read from (as returned by `preview_with_folder_root`). A file written
 /// into a folder project's owned directories would make the project unreadable.
 ///
-/// An existing destination is never overwritten. Without a `folder` the file is staged beside
-/// the destination and published only once complete, so a refused or failed export leaves
-/// nothing behind. With a `folder`, the bound [`ExternalOutput::write_new`] creates the
-/// destination before writing, so a failed write can leave a partial file there; a retry then
-/// reports `already exists` until the caller removes it. Returns what was left out or changed.
+/// An existing destination is never overwritten. The file is staged beside the destination and
+/// published only once complete, so a refused or failed export leaves nothing behind; with a
+/// `folder` on a filesystem without hard links, [`ExternalOutput::publish_complete`] writes the
+/// destination directly, and a failed write can then leave a partial file there. Returns what
+/// was left out or changed.
 pub fn export_schematic_outside(project: &Project, destination: &Path, folder: Option<&PreviewFolder>) -> Result<easyeda_export::Report, String> {
     let archive = destination.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epro2"));
     if !archive && !destination.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epru")) {
@@ -96,7 +96,7 @@ pub fn export_schematic_outside(project: &Project, destination: &Path, folder: O
     let bytes =
         if archive { easyeda_export::archive(&title, &exported.epru).map_err(|error| error.to_string())? } else { exported.epru.into_bytes() };
     if let Some(bound) = bound {
-        bound.write_new(&bytes).map_err(|error| match error.kind() {
+        bound.publish_complete(&bytes).map_err(|error| match error.kind() {
             std::io::ErrorKind::AlreadyExists => format!("{}: already exists", destination.display()),
             _ => format!("{}: {error}", destination.display()),
         })?;

@@ -238,7 +238,7 @@ pub fn export_easyeda(project: &Path, output: &Path) -> Result<(), String> {
     let reply = session.execute(EXPORT_EASYEDA_PRO, &json!({})).map_err(|error| error.to_string())?;
     let export = &reply["easyeda_pro"];
     let contents = export["files"][0]["contents"].as_str().ok_or("the export returned no file")?;
-    destination.write(contents.as_bytes())?;
+    destination.write_complete(contents.as_bytes())?;
     let mut text = format!("EasyEDA Pro board written to {}\n", output.display());
     for finding in export["findings"].as_array().into_iter().flatten() {
         if let Some(message) = finding["message"].as_str() {
