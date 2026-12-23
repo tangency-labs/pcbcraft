@@ -28,7 +28,7 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use pcbcraft_mcp::{
-    Backend, Failure, Headless, ProjectVersions, ReadCopy, Save, SaveAs, SavedProject, Server,
+    Backend, Failure, Headless, ImportKicad, ProjectVersions, ReadCopy, Save, SaveAs, SavedProject, Server,
     live::{Remote, TOKEN_ENV, check_reply_size},
     timing::{TimingSink, format_summary, summarize_file},
 };
@@ -56,8 +56,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         An editable headless session can write a new project copy with file.save_as,
                         save back to its --project with file.save, list and restore the
                         project's Git versions with file.versions and file.restore_version,
-                        and compare its board with another saved copy of the project with
-                        file.compare_board.
+                        compare its board with another saved copy of the project with
+                        file.compare_board, and import a KiCad project, root schematic or
+                        standalone board from disk with file.import_kicad.
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
@@ -969,8 +970,9 @@ fn print_comparison(report: Result<Value, String>, success: &str) -> ExitCode {
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
 /// whose `file.save` writes back to the opened project through [`save_in_place`]. `file.versions`
 /// and `file.restore_version` read the repository of the opened project, and `file.compare_board`
-/// reads other copies through [`read_copy`]. Read-only sessions keep all of these only so that they
-/// refuse the commands as out of scope.
+/// reads other copies through [`read_copy`]. `file.import_kicad` reads KiCad files through
+/// [`read_kicad`]. Read-only sessions keep all of these only so that they refuse the commands as
+/// out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
@@ -985,6 +987,24 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
         }))
         .with_versions(project_versions(source))
         .with_read_copy(ReadCopy::new(read_copy))
+        .with_import_kicad(ImportKicad::new(read_kicad))
+}
+
+/// Read and convert KiCad files for `file.import_kicad` with the importer `import-kicad` and
+/// the desktop use, and the same model linking as `import-kicad` without `--models`. Nothing is
+/// written or locked. A design the importer refuses keeps the importer's own code, such as
+/// `invalid_params` or `cap_exceeded`; any other failure, such as an input, companion or board
+/// that is missing or may not be read, is `unavailable`. The message is the importer's, which
+/// names the file.
+fn read_kicad(source: &Path, board: Option<&Path>) -> Result<pcbcraft_engine::kicad_import::Imported, Failure> {
+    use pcbcraft_storage::kicad::{ImportStage, ModelOptions, import_with_progress};
+    let mut refused = None;
+    import_with_progress(source, board, None, Some(&ModelOptions::default()), &mut |stage| {
+        if let ImportStage::Refused { code, .. } = stage {
+            refused = Some(code);
+        }
+    })
+    .map_err(|message| Failure::new(refused.unwrap_or(ErrorCode::Unavailable), message))
 }
 
 /// Read the Git versions of the project opened from `source` for `file.versions` and

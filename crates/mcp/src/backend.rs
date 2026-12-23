@@ -274,7 +274,11 @@ const DEFAULT_VERSIONS: u64 = 50;
 /// when the host supplies [`ReadCopy`].
 pub const COMPARE_BOARD: &str = "file.compare_board";
 
-/// The longest `file.save_as` and `file.compare_board` path accepted, in characters, as the live editor's path schema.
+/// The `file.` command that imports KiCad files as the session's project when the host supplies
+/// [`ImportKicad`].
+pub const IMPORT_KICAD: &str = pcbcraft_engine::kicad_import::IMPORT_FILES;
+
+/// The longest `file.save_as`, `file.compare_board` and `file.import_kicad` path accepted, in characters, as the live editor's path schema.
 const MAX_PATH_CHARS: usize = 4096;
 
 /// A host's way to write a validated snapshot as a new project at an unused absolute
@@ -325,12 +329,18 @@ fn save_as_descriptor() -> Value {
 
 /// Read the required `path`: absolute and at most [`MAX_PATH_CHARS`] long, else `invalid_params`.
 fn absolute_path(fields: &serde_json::Map<String, Value>) -> Result<PathBuf, Failure> {
+    absolute_field(fields, "path")
+}
+
+/// Read the path parameter `key`: absolute and at most [`MAX_PATH_CHARS`] long. A missing,
+/// ill-typed, empty, relative or longer value is `invalid_params`.
+fn absolute_field(fields: &serde_json::Map<String, Value>, key: &str) -> Result<PathBuf, Failure> {
     fields
-        .get("path")
+        .get(key)
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty() && path.chars().count() <= MAX_PATH_CHARS && Path::new(path).is_absolute())
         .map(PathBuf::from)
-        .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, format!("`path` must be an absolute path of at most {MAX_PATH_CHARS} characters")))
+        .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, format!("`{key}` must be an absolute path of at most {MAX_PATH_CHARS} characters")))
 }
 
 /// Read `file.save_as` parameters: an absolute `path` of at most 4096 characters and a `format`
@@ -649,6 +659,75 @@ fn compare_board(session: &Session, read: &ReadCopy, params: &Value) -> Result<V
     Ok(json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report}))
 }
 
+/// A host's way to read and convert KiCad files with the importer the desktop and the command
+/// line use: the selected `.kicad_pro`, root `.kicad_sch` or standalone `.kicad_pcb`, and an
+/// optional board to pair with it. The host reads the input and everything it depends on with
+/// its own file permissions and writes nothing. Errors are coded tool failures.
+pub struct ImportKicad(Box<KicadReader>);
+
+/// The reader behind [`ImportKicad`]: the absolute input and board paths in, the finished import
+/// or a coded failure out.
+type KicadReader = dyn Fn(&Path, Option<&Path>) -> Result<pcbcraft_engine::kicad_import::Imported, Failure> + Send;
+
+impl ImportKicad {
+    /// Wrap the host's reader. Nothing is read until an edit-scope session runs `file.import_kicad`.
+    pub fn new(read: impl Fn(&Path, Option<&Path>) -> Result<pcbcraft_engine::kicad_import::Imported, Failure> + Send + 'static) -> Self {
+        Self(Box::new(read))
+    }
+}
+
+impl std::fmt::Debug for ImportKicad {
+    /// The reader is opaque; say only that one is installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ImportKicad(..)")
+    }
+}
+
+/// `file.import_kicad` as a headless session describes it, with the live editor's parameter names.
+fn import_kicad_descriptor() -> Value {
+    json!({
+        "id": IMPORT_KICAD,
+        "title": "Import KiCad Project",
+        "summary": "Import a KiCad project with its companions, a schematic hierarchy, or a standalone board as the session's project, through the importer the desktop and `pcbcraft-cli import-kicad` use. The reply has the new `revision` and the conversion `report`: what was left out or changed, each entry with `what` and `count`. The import is one edit that edit.undo takes back. Files are only read, with this process's file permissions: an input, companion, child sheet or board that cannot be read, or a design the importer refuses, returns an error and leaves the open project, its revision and its history unchanged. The session's saved location does not change, so write the imported project with file.save_as. Edit-scope sessions only; read-only sessions refuse it.",
+        "params": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_PATH_CHARS,
+                    "description": "Absolute path of a .kicad_pro, root .kicad_sch or standalone .kicad_pcb",
+                },
+                "board": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_PATH_CHARS,
+                    "description": "Absolute path of the matching .kicad_pcb, for a project file or a root schematic",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+/// Replace `session`'s project with the KiCad design at `path`. Scope and parameters are checked
+/// before the host reads anything, so a read-only session never reaches a file. The host's
+/// failure, for a file it could not read or a design the importer refused, is returned as it
+/// is and the session keeps its project, revision and history. Success adopts the finished
+/// project as one undo step and reports the new revision with what the import left out.
+fn import_kicad(session: &mut Session, read: &ImportKicad, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: IMPORT_KICAD }));
+    }
+    let fields = known_fields(IMPORT_KICAD, params, &["path", "board"])?;
+    let path = absolute_field(&fields, "path")?;
+    let board = if fields.contains_key("board") { Some(absolute_field(&fields, "board")?) } else { None };
+    let imported = (read.0)(&path, board.as_deref())?;
+    let revision = session.adopt_kicad_import(&imported).map_err(Failure::from)?;
+    Ok(json!({"revision": revision, "report": imported.report.to_json()}))
+}
+
 /// A session of its own, with no window.
 #[derive(Debug)]
 pub struct Headless {
@@ -661,6 +740,7 @@ pub struct Headless {
     save: Option<Save>,
     versions: Option<ProjectVersions>,
     read_copy: Option<ReadCopy>,
+    import_kicad: Option<ImportKicad>,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
     last_step_timings: Vec<StepTiming>,
@@ -678,6 +758,7 @@ impl Default for Headless {
             save: None,
             versions: None,
             read_copy: None,
+            import_kicad: None,
             timing_enabled: false,
             last_timing: None,
             last_step_timings: Vec::new(),
@@ -736,6 +817,14 @@ impl Headless {
         self
     }
 
+    /// Offer `file.import_kicad` through the host's KiCad reader. Discovery then lists it; an
+    /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
+    /// this, `file.import_kicad` is refused like every other window command.
+    pub fn with_import_kicad(mut self, import: ImportKicad) -> Self {
+        self.import_kicad = Some(import);
+        self
+    }
+
     /// Run one of the `file.` commands the host offered, else `None` so ordinary dispatch
     /// refuses it like any other window command. A stated command API `version` is checked
     /// first, as for every other command, so a call pinned to another version reads and writes
@@ -765,6 +854,10 @@ impl Headless {
                 let read = self.read_copy.as_ref()?;
                 Some(pinned(COMPARE_BOARD).and_then(|()| compare_board(&self.session, read, params)))
             }
+            IMPORT_KICAD => {
+                let read = self.import_kicad.as_ref()?;
+                Some(pinned(IMPORT_KICAD).and_then(|()| import_kicad(&mut self.session, read, params)))
+            }
             _ => None,
         }
     }
@@ -776,6 +869,7 @@ impl Headless {
         commands.extend(self.save_as.is_some().then(save_as_descriptor));
         commands.extend(self.versions.is_some().then(version_descriptors).into_iter().flatten());
         commands.extend(self.read_copy.is_some().then(compare_board_descriptor));
+        commands.extend(self.import_kicad.is_some().then(import_kicad_descriptor));
         commands
     }
 
@@ -929,13 +1023,15 @@ impl Backend for Headless {
 
     /// Describe this headless process, the scope it actually enforces and which file commands
     /// its host offers: `file.save`, `file.save_as`,
-    /// `file.versions`, `file.restore_version` and `file.compare_board`.
+    /// `file.versions`, `file.restore_version`, `file.compare_board` and `file.import_kicad`.
     fn describe(&self) -> String {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
         let versions =
             if self.versions.is_some() { "; file.versions and file.restore_version read the project's Git history in edit scope" } else { "" };
         let compare = if self.read_copy.is_some() { "; file.compare_board compares the board with another saved copy in edit scope" } else { "" };
+        let import =
+            if self.import_kicad.is_some() { "; file.import_kicad imports a KiCad project, schematic or board from disk in edit scope" } else { "" };
         let duplicates = self
             .session
             .project()
@@ -953,7 +1049,7 @@ impl Backend for Headless {
             })
             .unwrap_or_default();
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{versions}{compare}{duplicates}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{versions}{compare}{import}{duplicates}",
             self.session.scope().as_str()
         )
     }

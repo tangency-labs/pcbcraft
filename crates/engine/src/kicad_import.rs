@@ -46,6 +46,11 @@ use std::sync::Arc;
 /// Replace the open project with one imported from a KiCad schematic's text. Undoable.
 pub const IMPORT: &str = "project.import_kicad_schematic";
 
+/// Replace the open project with one imported from KiCad files that the host read: a project
+/// file with its companions, a root schematic with its child sheets, or a standalone board.
+/// Hosts offer it under this name, and recovery records use it. Undoable.
+pub const IMPORT_FILES: &str = "file.import_kicad";
+
 /// The largest schematic text accepted, in bytes. Smaller than the reader's own bound so that
 /// the escaped JSON parameter fits every transport's 16 MiB message limit.
 pub const MAX_TEXT_BYTES: usize = 8 << 20;
@@ -302,6 +307,29 @@ pub enum Progress {
 /// A sheet point as a command parameter.
 fn at(p: Point) -> Value {
     json!({"x_nm": p.x_nm, "y_nm": p.y_nm})
+}
+
+impl Session {
+    /// Adopt a finished import of KiCad files as one undo step and return the new revision.
+    /// The host reads and converts the files; the session takes the project as the importer
+    /// built it, so it is the project the same importer gives the desktop and the command line.
+    /// When the open project is the same document, as after importing the same files before, the
+    /// adopted copy keeps the session's reserved ID watermark, so a later save cannot give a
+    /// retired ID out again; an unrelated project is adopted unchanged.
+    /// A read-only session refuses with `out_of_scope` and keeps its project. Nothing else can
+    /// fail, so a host that could not read or convert the files never reaches this call and the
+    /// open project, its revision and its history stay as they were.
+    pub fn adopt_kicad_import(&mut self, imported: &Imported) -> Result<u64, CommandError> {
+        if self.scope() != crate::SessionScope::Edit {
+            return Err(CommandError::OutOfScope { command: IMPORT_FILES });
+        }
+        let highest = imported.project.highest_id();
+        self.adopt_change(Arc::clone(&imported.project), highest);
+        self.erc = None;
+        // The paths stay out of recovery records; the adopted project carries the result.
+        self.report_committed(IMPORT_FILES, &json!({}));
+        Ok(self.revision())
+    }
 }
 
 /// Import `text` as a new project named `name`. Fails, with every reason found, when the file

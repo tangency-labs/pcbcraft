@@ -3,8 +3,9 @@
 PCBcraft can import a KiCad schematic as a new, editable project
 ([#60](https://github.com/tangency-labs/pcbcraft/issues/60)). The desktop importer and command line
 load the root `.kicad_sch` and its child sheets, including repeated
-occurrences of a source sheet. The headless engine command accepts one
-self-contained sheet. The desktop importer and CLI also open standalone routed boards.
+occurrences of a source sheet. Headless MCP reads the same files with
+`file.import_kicad`; its older text command accepts one
+self-contained sheet. The desktop importer, the CLI and headless MCP also open standalone routed boards.
 
 The import is exact or refused: a project it produces connects the same pins
 the file describes. Anything that would change a connection, copper or
@@ -30,7 +31,24 @@ and names every problem it finds, so one attempt shows what to fix (see
   project open. Live MCP can use `file.import_kicad` with an absolute
   project, schematic or standalone board `path`. Use the optional absolute `board` path
   to pair a schematic with a matching board explicitly.
-- **Headless MCP and agents:** `project.import_kicad_schematic` with `text` (the
+- **Headless MCP and agents, from files:** `file.import_kicad` in an editable
+  `pcbcraft-cli mcp` session takes the absolute `path` of a `.kicad_pro`, a root
+  `.kicad_sch` or a standalone `.kicad_pcb`, and an optional absolute `board` to pair
+  a project or schematic with a board explicitly:
+
+  ```json
+  {"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pro"}}
+  ```
+
+  It reads the same companions and child sheets as the desktop and the command
+  line, applies the same limits and refusals, and replaces the open project in one
+  undoable step. The reply has the revision and the `report` of what was left out,
+  also with `inspect: false`, so no dialog or second call is needed. A file that is
+  missing or may not be read, or a refused design, returns an error and leaves the
+  open project unchanged. Read-only sessions can't run it. Save the result with
+  `file.save_as`. See
+  [importing a KiCad project in headless MCP](../automation/headless-mcp.md#import-a-kicad-project).
+- **Headless MCP and agents, from text:** `project.import_kicad_schematic` with `text` (the
   file's UTF-8 contents, at most 8 MiB) and an optional `name`. It replaces the
   open project in one undoable step and returns the revision and a `report` of
   what was left out, each entry with a description and a count, also with
@@ -434,10 +452,10 @@ covers contacts and connections for this snapshot and the geometry actually
 compared. Clearance and manufacturing checks are separate. The source polygons
 and temporary native pour are both discarded.
 
-The desktop and CLI resolve child sheets from the local filesystem and can
-import a matching routed board at the same time. The browser editor
-does not open KiCad projects. The synchronous headless import command remains
-limited to a self-contained sheet.
+The desktop, the CLI and headless `file.import_kicad` resolve child sheets from
+the local filesystem and can import a matching routed board at the same time. The
+browser editor does not open KiCad projects. The headless text command
+`project.import_kicad_schematic` remains limited to a self-contained sheet.
 
 A symbol pin placed directly on a sheet pin or hierarchical port requires a
 wire between separate endpoints before import. The importer reports the source
