@@ -74,6 +74,8 @@ mod grid_snap;
 mod grid_spacing;
 mod group_grab;
 pub(super) mod hierarchy;
+#[cfg(not(target_arch = "wasm32"))]
+mod home_gerber_viewer;
 mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]

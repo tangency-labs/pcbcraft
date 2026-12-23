@@ -182,6 +182,52 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Whether Home's Gerber Viewer can start: no project file job and no other package read.
+    pub(super) fn gerber_viewer_ready(&self) -> bool {
+        !self.files.busy() && !self.manufacturing_files.busy()
+    }
+
+    /// Home's Gerber Viewer: show the fabrication ZIP picker without leaving Home or touching the
+    /// workspace. The read belongs to the app, not to a pane, and the picker does not start in
+    /// the open project's folder, so the package is not tied to that project.
+    /// [`Self::poll_manufacturing`] opens Manufacturing only once a valid package has loaded.
+    /// Refused during a project operation, an open dialog or another package read.
+    pub(super) fn open_gerber_viewer(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        if self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+            return Err("Finish the current project operation before opening a fabrication ZIP.".into());
+        }
+        let started = self.manufacturing_files.start(ctx, None, None, None)?;
+        let binding = Arc::new(());
+        self.manufacturing_files.adopt(started, self.views.active.id(), &binding, None);
+        self.home_package = Some(binding);
+        Ok(())
+    }
+
+    /// Finish the read Home's Gerber Viewer started. A valid package enters Manufacturing in the
+    /// focused view, through the same boundary as the workspace picker, and supersedes a
+    /// deferred automatic review. A cancelled picker changes nothing. A failed read, or a
+    /// workspace that cannot be entered now, reports in the status bar and leaves Home, the
+    /// focused view and any package it already shows as they were.
+    fn finish_gerber_viewer(&mut self, ctx: &egui::Context, completion: files::Completion) {
+        match completion {
+            Ok(Some(opened)) => {
+                let id = self.views.active.id();
+                match self.enter_workspace(ctx, "manufacturing", Placement::Here) {
+                    Ok(()) => {
+                        self.fabrication_exports.cancel_auto_open();
+                        if let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) {
+                            state.install(opened);
+                        }
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.message = Some(error),
+        }
+        self.repaint_editors(ctx);
+    }
+
     /// Whether live workspace, canvas, picker or modal state should keep focus before review opens.
     /// Dispatch checks raw events after all hosts render, even if a widget consumed them.
     /// For scheduling a follow-up frame only retained work matters.
@@ -345,6 +391,7 @@ impl PcbApp {
     /// inactive. A project switch discards both success and failure of an automatic read, not
     /// a manual read or the displayed package. Drop a connectivity report if its pane closed or
     /// now shows a different package; show a report from before a later edit as out of date.
+    /// A read started by Home's Gerber Viewer belongs to no pane and is finished separately.
     pub(super) fn poll_manufacturing(&mut self, ctx: &egui::Context) {
         if let Some(finished) = self.manufacturing_checks.poll() {
             if let Some(state) = self
@@ -365,6 +412,10 @@ impl PcbApp {
         if save.as_ref().is_some_and(|save| !save.source.current(&self.session)) {
             // The pane can survive a project switch. Stop showing the busy state there.
             self.repaint_editors(ctx);
+            return;
+        }
+        if self.home_package.take_if(|pending| Arc::ptr_eq(pending, &binding)).is_some() {
+            self.finish_gerber_viewer(ctx, completion);
             return;
         }
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).filter(|state| Arc::ptr_eq(&state.binding, &binding))

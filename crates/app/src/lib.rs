@@ -598,6 +598,8 @@ pub struct PcbApp {
     library_checks: library_workspace::checks::Checks,
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
+    /// Owns the package read that Home's Gerber Viewer started, until its worker reports.
+    home_package: Option<std::sync::Arc<()>>,
     manufacturing_checks: manufacturing::Checks,
     render_worker: render_workspace::Worker,
     #[cfg(not(target_arch = "wasm32"))]
