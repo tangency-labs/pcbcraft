@@ -71,6 +71,11 @@
 - **Board mass** from **Analyze → Reports → Mass** in PCB Layout: laminate, copper on each layer and
   the **Mass** field of each part, for Base or an assembly variant; agents use `pcb.board_mass`.
   See [Board mass](../pcb/board-mass.md).
+- **Fabrication and assembly ZIPs through MCP**: `pcb.export_fabrication` and `pcb.export_assembly`
+  take `format: "zip"` and return the archive the desktop export saves, as base64 with its
+  suggested filename, in the open editor and in a headless session. See
+  [the fabrication ZIP](../manufacturing/fabrication-mcp.md#get-the-fabrication-zip) and
+  [the assembly ZIP](../manufacturing/bom-and-placement.md#mcp).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,

@@ -368,6 +368,68 @@ fn manufacturing_checks_package_connectivity_through_named_input() {
     assert!(h.query_by_label_contains("Match · 1 nets").is_some());
 }
 
+/// Through live MCP in the open app, `format: "zip"` returns both archives as base64 without a
+/// save dialog or an edit. Each unpacks to the members its `manifest.json` lists, with their
+/// sizes and SHA-256 values; they are the archives the desktop export saves. The fabrication
+/// ZIP opens in Manufacturing review and the assembly ZIP holds the BOM and placement files.
+#[test]
+fn live_mcp_zip_exports_open_in_manufacturing_review() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let (mut h, _, _) = connectivity_harness();
+    let revision = h.state().session.revision();
+    let mut archives = Vec::new();
+    for (id, key) in [(pcbcraft_engine::EXPORT_FABRICATION, "fabrication"), (pcbcraft_engine::EXPORT_ASSEMBLY, "assembly")] {
+        let plain = command(&mut h, id, json!({})).unwrap();
+        assert!(plain[key]["files"].is_array() && plain[key].get("file").is_none(), "{plain}");
+        let reply = command(&mut h, id, json!({"format":"zip"})).unwrap();
+        let file = &reply[key]["file"];
+        assert_eq!(file["encoding"], "base64", "{reply}");
+        let name = file["name"].as_str().unwrap().to_owned();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(file["contents"].as_str().unwrap()).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
+        let mut members = std::collections::BTreeMap::new();
+        for index in 0..archive.len() {
+            let mut member = archive.by_index(index).unwrap();
+            let mut contents = Vec::new();
+            member.read_to_end(&mut contents).unwrap();
+            members.insert(member.name().unwrap().into_owned(), contents);
+        }
+        let manifest: pcbcraft_engine::board::fabrication::Manifest = serde_json::from_slice(&members["manifest.json"]).unwrap();
+        assert_eq!(manifest.files.len() + 1, members.len());
+        for artifact in &manifest.files {
+            let contents = &members[&artifact.name];
+            assert_eq!(artifact.size_bytes, contents.len() as u64, "{}", artifact.name);
+            assert_eq!(artifact.sha256, format!("{:x}", Sha256::digest(contents)), "{}", artifact.name);
+        }
+        let saved = h.state().session.export_board_archive(id, &json!({})).unwrap();
+        assert_eq!(bytes, saved.bytes(), "{id}");
+        archives.push((name, bytes, members));
+    }
+    assert_eq!(h.state().session.revision(), revision, "exporting edits nothing");
+    assert!(h.state().fabrication_exports.captured.is_none(), "no save dialog was started");
+
+    let (name, _, members) = &archives[1];
+    let stem = name.strip_suffix("-assembly.zip").unwrap();
+    for suffix in ["-BOM.csv", "-BOM_Grouped.csv", "-Placement.csv"] {
+        assert!(!members[&format!("{stem}{suffix}")].is_empty(), "{suffix}");
+    }
+
+    let (name, bytes, _) = &archives[0];
+    assert!(name.ends_with("-fabrication.zip"), "{name}");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    let view = h.state().views.active.id();
+    open_package(&mut h, view, &path);
+    let state = inspect_pane(h.state(), view);
+    assert_eq!(state["package"]["filename"], name.as_str(), "{state:#}");
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// A check belongs to the package it started on. When another package opens while the check is
 /// still running, its late report is dropped; when the check finished first, opening the other
 /// package clears its report. A held worker fixes each order. Either way the pane can check again.

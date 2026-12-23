@@ -3850,6 +3850,7 @@ fn fabrication_apply_and_execute_share_validation() {
     assert_eq!(s.inspect(), before);
 }
 
+mod archive_reply;
 mod connectivity;
 mod span_drills;
 mod test_netlist;

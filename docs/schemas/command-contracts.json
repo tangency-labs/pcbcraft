@@ -15629,6 +15629,12 @@
           "dry_run": {
             "type": "boolean"
           },
+          "format": {
+            "enum": [
+              "zip"
+            ],
+            "type": "string"
+          },
           "placement_columns": {
             "items": {
               "additionalProperties": false,
@@ -16268,6 +16274,12 @@
                 "type": "object"
               }
             ]
+          },
+          "format": {
+            "enum": [
+              "zip"
+            ],
+            "type": "string"
           },
           "recipe": {
             "format": "uuid",

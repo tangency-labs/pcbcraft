@@ -660,6 +660,8 @@ enum ParamKind {
     BomFormat,
     /// A board statistics file format: csv or json.
     StatisticsFormat,
+    /// How an export returns its files: zip for one archive.
+    ArchiveFormat,
     /// The density of the board's laminate in kg/m³.
     LaminateDensity,
     /// Fitted choices by component ID: true, false, or null to follow Base again.
@@ -1150,6 +1152,7 @@ impl ParamKind {
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
             Self::StatisticsFormat => json!({"type":"string","enum":board::statistics::FORMATS}),
+            Self::ArchiveFormat => json!({"type":"string","enum":board::fabrication::ARCHIVE_FORMATS}),
             Self::LaminateDensity => {
                 json!({"type":"integer","minimum":board::mass::LAMINATE_DENSITIES.start(),"maximum":board::mass::LAMINATE_DENSITIES.end()})
             }
@@ -2159,6 +2162,8 @@ impl ParamKind {
             Self::BomFormat => Err("must be csv, tsv, xlsx or html"),
             Self::StatisticsFormat if value.as_str().is_some_and(|format| board::statistics::FORMATS.contains(&format)) => Ok(()),
             Self::StatisticsFormat => Err("must be csv or json"),
+            Self::ArchiveFormat if value.as_str().is_some_and(|format| board::fabrication::ARCHIVE_FORMATS.contains(&format)) => Ok(()),
+            Self::ArchiveFormat => Err("must be zip"),
             Self::LaminateDensity if value.as_i64().is_some_and(|density| board::mass::LAMINATE_DENSITIES.contains(&density)) => Ok(()),
             Self::LaminateDensity => Err("must be a density from 100 to 10000 kg/m³"),
             Self::VariantPopulation
@@ -7586,7 +7591,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
-        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. A saved output recipe or placement_columns sets the placement column order and custom titles. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name, text and a placement preview without editing the project; dry_run returns the file names, findings and placement preview without full file text.",
+        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. A saved output recipe or placement_columns sets the placement column order and custom titles. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name, text and a placement preview without editing the project; dry_run returns the file names, findings and placement preview without full file text. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused.",
         params: &[
             BOARD,
             VARIANT,
@@ -7619,6 +7624,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "True returns the file list, findings and first rows of the placement CSV preview without full file contents",
                 kind: ParamKind::Flag,
+            },
+            Param {
+                name: "format",
+                required: false,
+                summary: "zip returns the assembly archive as one base64 file instead of the file list",
+                kind: ParamKind::ArchiveFormat,
             },
         ],
     },
@@ -7772,7 +7783,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. A named variant selects fitted parts only for X3 and is recorded in the manifest; silkscreen and paste stay unchanged. Returns each file's name and text without editing the project. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
+        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. A named variant selects fitted parts only for X3 and is recorded in the manifest; silkscreen and paste stay unchanged. Returns each file's name and text without editing the project. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
         params: &[
             BOARD,
             Param {
@@ -7792,6 +7803,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Optional saved output recipe UUID for a captured run (cannot be combined with configuration)",
                 kind: ParamKind::OutputRecipeId,
+            },
+            Param {
+                name: "format",
+                required: false,
+                summary: "zip returns the fabrication archive as one base64 file instead of the file list",
+                kind: ParamKind::ArchiveFormat,
             },
         ],
     },

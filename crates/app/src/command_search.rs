@@ -7,10 +7,7 @@ use crate::board_outputs::{Kind, Source};
 use egui::{Context, Key, Modifiers};
 use pcbcraft_chrome::{controls, shell};
 use pcbcraft_engine::command_search::{SearchableCommand, search_commands};
-use pcbcraft_engine::{
-    EXPORT_ASSEMBLY, EXPORT_FABRICATION,
-    board::{assembly, fabrication},
-};
+use pcbcraft_engine::{EXPORT_ASSEMBLY, EXPORT_FABRICATION, board::assembly};
 use pcbcraft_mcp::live::{Editor as _, call_editor};
 use serde_json::{Value, json};
 
@@ -352,10 +349,7 @@ impl PcbApp {
             let variant = selected("variant").and_then(|id| project.assembly_variants().iter().find(|v| v.id == id));
             (Kind::Assembly, assembly::archive_name(project, variant))
         } else {
-            let recipe = selected("recipe").and_then(|id| project.output_recipes().iter().find(|r| r.id == id));
-            let stem =
-                params["configuration"]["file_stem"].as_str().or_else(|| recipe.map(|r| r.content.file_stem.as_str())).unwrap_or(&project.name);
-            (Kind::Fabrication, fabrication::archive_name(stem))
+            (Kind::Fabrication, self.session.fabrication_archive_name(params).map_err(|error| error.to_string())?)
         };
         let source = Source { board, opening: self.session.history_root_revision(), kind };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
