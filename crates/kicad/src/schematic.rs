@@ -176,6 +176,19 @@ pub struct Pin {
     pub number_height_nm: i64,
     /// Whether the pin is hidden. A hidden pin still connects.
     pub hidden: bool,
+    /// The functions a placed part can choose instead of the pin's own name and type, in file
+    /// order. Names are distinct: KiCad 10, run as a black box, uses the last of two entries with
+    /// one name, and so does this.
+    pub alternates: Vec<Alternate>,
+}
+
+/// An alternate function of a pin: `(alternate "NAME" type style)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alternate {
+    pub name: String,
+    pub electrical: Electrical,
+    /// How the pin is drawn in this function, as [`Pin::style`].
+    pub style: String,
 }
 
 /// A pin's electrical type, as the format names them.
@@ -229,6 +242,10 @@ pub struct PlacedSymbol {
     pub instances: Vec<Instance>,
     /// Every field the placed symbol carries, including `Reference` and `Value`. Sheet frame.
     pub properties: Vec<Property>,
+    /// The alternate function chosen for a pin, by pin number, as written: the library symbol
+    /// may not declare it, or this placement's unit may not draw the pin. KiCad 10, run as a
+    /// black box, then keeps the pin's own function.
+    pub alternates: BTreeMap<String, String>,
     /// Whether the part is listed in the bill of materials.
     pub in_bom: bool,
     /// Whether the part belongs on the board.
@@ -766,7 +783,9 @@ impl State {
             .filter_map(|r| Some((r.text(0)?.to_ascii_lowercase(), r.child("reference")?.text(0)?.to_owned(), unit_of(r))))
             .collect::<Vec<_>>();
         let properties = properties(node);
-        self.count(properties.len().saturating_add(records.len()).saturating_add(1))?;
+        let alternates: BTreeMap<String, String> =
+            node.all("pin").filter_map(|pin| Some((pin.text(0)?.to_owned(), pin.child("alternate")?.text(0)?.to_owned()))).collect();
+        self.count(properties.len().saturating_add(records.len()).saturating_add(alternates.len()).saturating_add(1))?;
         let says = |key: &str, default: bool| match node.child(key).and_then(|n| n.text(0)) {
             Some("yes") => true,
             Some("no") => false,
@@ -791,6 +810,7 @@ impl State {
             reference_from: ReferenceSource::None,
             instances: Vec::new(),
             properties,
+            alternates,
             in_bom: says("in_bom", true),
             on_board: says("on_board", true),
             dnp: says("dnp", false),
@@ -977,7 +997,9 @@ pub(crate) fn raw_lib_symbol(node: &Node) -> RawLibSymbol {
                 other => lost.add(&format!("symbol unit item `{}` left out", short(other))),
             }
         }
+        let alternates: usize = out.pins.iter().map(|pin| pin.alternates.len()).sum();
         items = items.saturating_add(out.graphics.len()).saturating_add(out.texts.len()).saturating_add(out.pins.len()).saturating_add(1);
+        items = items.saturating_add(alternates);
         units.push(out);
     }
     let properties = properties(node);
@@ -1015,9 +1037,10 @@ pub(crate) fn raw_lib_symbol(node: &Node) -> RawLibSymbol {
     }
 }
 
-/// A pin of a symbol unit; `None` without a number or a position in range.
-fn pin(node: &Node, notes: &mut Notes) -> Option<Pin> {
-    let electrical = match node.text(0)? {
+/// A pin's or an alternate function's electrical type by its name in the file; an unknown one is
+/// read as unspecified, with a note.
+fn electrical(name: &str, notes: &mut Notes) -> Electrical {
+    match name {
         "input" => Electrical::Input,
         "output" => Electrical::Output,
         "bidirectional" => Electrical::Bidirectional,
@@ -1034,7 +1057,34 @@ fn pin(node: &Node, notes: &mut Notes) -> Option<Pin> {
             notes.add("pin of an unknown electrical type read as unspecified");
             Electrical::Unspecified
         }
-    };
+    }
+}
+
+/// The alternate functions a pin declares, one per name; a later entry replaces an earlier one of
+/// the same name. An entry without a name or type is left out with a note.
+fn alternates(node: &Node, notes: &mut Notes) -> Vec<Alternate> {
+    let mut found: Vec<Alternate> = Vec::new();
+    let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in node.all("alternate") {
+        let (Some(name), Some(kind)) = (entry.text(0).filter(|name| !name.is_empty()), entry.text(1)) else {
+            notes.add("alternate pin function without a name or type left out");
+            continue;
+        };
+        let alternate = Alternate { name: name.to_owned(), electrical: electrical(kind, notes), style: entry.text(2).unwrap_or("line").to_owned() };
+        match by_name.get(name).and_then(|&index| found.get_mut(index)) {
+            Some(earlier) => *earlier = alternate,
+            None => {
+                by_name.insert(name, found.len());
+                found.push(alternate);
+            }
+        }
+    }
+    found
+}
+
+/// A pin of a symbol unit; `None` without a number or a position in range.
+fn pin(node: &Node, notes: &mut Notes) -> Option<Pin> {
+    let electrical = electrical(node.text(0)?, notes);
     let at = node.child("at")?;
     let number = node.child("number").and_then(|n| n.text(0))?;
     if number.trim().is_empty() {
@@ -1051,6 +1101,7 @@ fn pin(node: &Node, notes: &mut Notes) -> Option<Pin> {
         name_height_nm: node.child("name").map_or(1_270_000, text_size),
         number_height_nm: node.child("number").map_or(1_270_000, text_size),
         hidden: hidden(node),
+        alternates: alternates(node, notes),
     })
 }
 

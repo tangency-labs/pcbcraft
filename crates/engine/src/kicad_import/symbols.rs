@@ -6,7 +6,7 @@
 //! format, which holds pins, leads and drawings up to 500 mm.
 
 use super::Report;
-use pcbcraft_kicad::schematic::{Electrical, Fill, Graphic, Justify, LibSymbol, Pin, Shape, SymbolUnit, Text};
+use pcbcraft_kicad::schematic::{Alternate, Electrical, Fill, Graphic, Justify, LibSymbol, Pin, Shape, SymbolUnit, Text};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,7 +57,7 @@ const MAX_FILE_BYTES: usize = crate::library::sources::MAX_FILE_BYTES;
 /// isn't bounded by the file's size alone.
 ///
 /// Reading a symbol costs one point per unit and pin it has, and converting each pin of each
-/// unit one more.
+/// unit, and each alternate function it declares, one more.
 pub(super) const MAX_DRAWING_WORK: usize = 2_000_000;
 
 /// A converted symbol: its native document and how to place it.
@@ -75,6 +75,9 @@ pub(super) struct Converted {
     /// unit in `units` and of the pin in that unit, so its name is read from the file, not copied.
     pub(super) power_pin: Option<(usize, usize)>,
 }
+
+/// A terminal's native alternate functions, in file order.
+type NativeAlternates = Vec<(String, &'static str)>;
 
 /// What an alternate body style must keep of a pin: unit, number, name, position,
 /// electrical type and whether it is hidden.
@@ -186,6 +189,10 @@ pub(super) fn convert(
 
     let mut terminals: BTreeMap<String, (Option<String>, &'static str)> = BTreeMap::new();
     let mut terminal_order: Vec<String> = Vec::new();
+    // The pins that declare alternate functions, by number, once each: every unit draws the common ones.
+    let mut declaring: BTreeMap<&str, Vec<&Pin>> = BTreeMap::new();
+    // Pins with alternates that draw no lead somewhere, which a native terminal with alternates needs.
+    let mut leadless: BTreeSet<&str> = BTreeSet::new();
     let mut units = BTreeMap::new();
     let mut native_units = Vec::new();
     let mut exact = false;
@@ -205,7 +212,7 @@ pub(super) fn convert(
         let mut numbers_here: BTreeSet<&str> = BTreeSet::new();
         for pin in parts.iter().flat_map(|unit| &unit.pins) {
             // Electrical pins cannot be skipped if conversion exhausts its budget.
-            if !pay(budget, 1) {
+            if !pay(budget, pin.alternates.len().saturating_add(1)) {
                 return Err("it has more pins than the remaining import budget".into());
             }
             let terminal = terminal(pin, symbol, power_terminal.as_deref(), report)?;
@@ -219,6 +226,12 @@ pub(super) fn convert(
                     terminals.insert(pin.number.clone(), terminal);
                 }
             }
+            if !pin.alternates.is_empty() {
+                let pins = declaring.entry(&pin.number).or_default();
+                if !pins.iter().any(|other| std::ptr::eq(*other, pin)) {
+                    pins.push(pin);
+                }
+            }
             if !numbers_here.insert(&pin.number) {
                 return Err(format!("pin number {} appears twice in one unit", pin.number));
             }
@@ -229,8 +242,11 @@ pub(super) fn convert(
             exact |= !legacy_pin_offset(at.0, at.1);
             shared_contacts |= !positions.insert(at);
             let mut saved = json!({"terminal": pin.number, "at_nm": [at.0, at.1]});
-            if let Some(appearance) = appearance(pin, at, symbol, reach, report) {
-                saved["appearance"] = appearance;
+            match appearance(pin, at, symbol, reach, report) {
+                Some(appearance) => saved["appearance"] = appearance,
+                None => {
+                    leadless.insert(&pin.number);
+                }
             }
             native.pins.push(saved);
         }
@@ -270,6 +286,22 @@ pub(super) fn convert(
         native_units.push(native);
     }
 
+    for number in leadless {
+        if declaring.remove(number).is_some() {
+            report.note("alternate functions of pins drawn without a lead left out");
+        }
+    }
+    let mut functions: BTreeMap<&str, NativeAlternates> = BTreeMap::new();
+    for (number, pins) in declaring {
+        let primary = terminals.get(number).and_then(|(name, _)| name.as_deref());
+        let mut native = NativeAlternates::new();
+        for pin in pins {
+            add_alternates(pin, primary, &mut native, report);
+        }
+        if !native.is_empty() {
+            functions.insert(number, native);
+        }
+    }
     let terminals: Vec<Value> = terminal_order
         .iter()
         .filter_map(|number| {
@@ -302,7 +334,8 @@ pub(super) fn convert(
         document["behavior"] = json!({"type": "power", "terminal": terminal});
     }
     // A per-sheet ID suffix can change when another name maps to the same slug.
-    // Compare the converted symbol content independently of that allocated ID.
+    // Compare the converted symbol content independently of that allocated ID, and of the alternate
+    // functions, added below: sheets can hold copies of one symbol from before and after it got them.
     let definition = if units.len() > 1 {
         use sha2::Digest;
         let native_id = document["id"].take();
@@ -312,7 +345,24 @@ pub(super) fn convert(
     } else {
         [0; 32]
     };
-    let text = document.to_string();
+    let mut text = document.to_string();
+    if !functions.is_empty() {
+        if document["format"] == crate::library::SYMBOL_FORMAT_V4 {
+            document["format"] = json!(crate::library::SYMBOL_FORMAT_V5);
+        }
+        for terminal in document["terminals"].as_array_mut().into_iter().flatten() {
+            if let Some(functions) = terminal["id"].as_str().and_then(|number| functions.get(number)) {
+                terminal["alternates"] = functions.iter().map(|(name, kind)| json!({"name": name, "electrical_type": kind})).collect();
+            }
+        }
+        // A symbol that fits only without them still imports.
+        let with_alternates = document.to_string();
+        if with_alternates.len() <= MAX_FILE_BYTES {
+            text = with_alternates;
+        } else {
+            report.note("alternate pin functions of symbols that would exceed 1 MiB with them left out");
+        }
+    }
     if text.len() > MAX_FILE_BYTES {
         return Err(format!("its native document would take {} KiB; a library file holds at most {} KiB", text.len() >> 10, MAX_FILE_BYTES >> 10));
     }
@@ -329,7 +379,21 @@ fn terminal(pin: &Pin, symbol: &LibSymbol, power_terminal: Option<&str>, report:
     if pin.hidden && pin.electrical == Electrical::PowerIn && power_terminal != Some(pin.number.as_str()) && !symbol.power {
         return Err(format!("hidden power pin {} joins a net by its name, which PCBCraft doesn't do", pin.number));
     }
-    let electrical_type = match pin.electrical {
+    let electrical_type = electrical_type(pin.electrical, report);
+    // A name of more than 128 bytes is longer than 32 characters; checked first so a huge name
+    // isn't counted through.
+    let name = if pin.name.len() > 128 || pin.name.chars().count() > 32 {
+        report.note("pin names longer than 32 characters shortened");
+        clip(&pin.name, 32)
+    } else {
+        clip(&pin.name, 32)
+    };
+    Ok((name, electrical_type))
+}
+
+/// A pin type's native name; a free pin becomes an unspecified one, with a note.
+fn electrical_type(electrical: Electrical, report: &mut Report) -> &'static str {
+    match electrical {
         Electrical::Input => "input",
         Electrical::Output => "output",
         Electrical::Bidirectional => "bidirectional",
@@ -345,16 +409,44 @@ fn terminal(pin: &Pin, symbol: &LibSymbol, power_terminal: Option<&str>, report:
             report.note("free pins imported as unspecified");
             "unspecified"
         }
-    };
-    // A name of more than 128 bytes is longer than 32 characters; checked first so a huge name
-    // isn't counted through.
-    let name = if pin.name.len() > 128 || pin.name.chars().count() > 32 {
-        report.note("pin names longer than 32 characters shortened");
-        clip(&pin.name, 32)
-    } else {
-        clip(&pin.name, 32)
-    };
-    Ok((name, electrical_type))
+    }
+}
+
+/// Add a pin's alternate functions to its terminal's `native` ones, which a terminal drawn in
+/// several units gathers from each. `primary` is the terminal's native name, which an alternate
+/// can't repeat. One with the pin's own name in the file is left out unreported, since KiCad 10,
+/// run as a black box, never uses it. A name is trimmed to 32 characters; one that is then blank
+/// or repeats another of a different type, and any past [`crate::pin_functions::MAX_ALTERNATES`],
+/// is left out with a note.
+fn add_alternates(pin: &Pin, primary: Option<&str>, native: &mut NativeAlternates, report: &mut Report) {
+    for alternate in pin.alternates.iter().filter(|alternate| alternate.name != pin.name) {
+        let kind = electrical_type(alternate.electrical, report);
+        let name = clip(&alternate.name, 32);
+        let held = native.iter().find(|(other, _)| Some(other) == name.as_ref());
+        match name {
+            Some(_) if held.is_some_and(|(_, other)| *other == kind) => {}
+            Some(name) if held.is_none() && Some(name.as_str()) != primary => {
+                if native.len() >= crate::pin_functions::MAX_ALTERNATES {
+                    report.note("alternate pin functions past the first 16 of a pin left out");
+                    continue;
+                }
+                if name != alternate.name {
+                    report.note("alternate pin function names trimmed to one line of 32 characters");
+                }
+                if alternate.style != pin.style {
+                    report.note("alternate pin functions drawn with their pin's own mark");
+                }
+                native.push((name, kind));
+            }
+            _ => report.note("alternate pin functions whose name is blank or, trimmed to 32 characters, repeats another left out"),
+        }
+    }
+}
+
+/// The native name and type a pin's alternate function would have, to find it in a converted
+/// symbol; `None` when its name is blank.
+pub(super) fn native_alternate(alternate: &Alternate) -> Option<(String, &'static str)> {
+    Some((clip(&alternate.name, 32)?, electrical_type(alternate.electrical, &mut Report::default())))
 }
 
 /// How a visible pin is drawn: its lead from the connection point toward the body, its marks

@@ -176,6 +176,7 @@ fn every_rotation_and_mirror_puts_each_pin_where_kicad_does() {
             reference_from: Default::default(),
             instances: Vec::new(),
             properties: Vec::new(),
+            alternates: Default::default(),
             in_bom: true,
             on_board: true,
             dnp: false,
@@ -216,6 +217,7 @@ fn kicad_pin_rules_turn_counterclockwise_then_mirror() {
         reference_from: Default::default(),
         instances: Vec::new(),
         properties: Vec::new(),
+        alternates: Default::default(),
         in_bom: true,
         on_board: true,
         dnp: false,
@@ -859,6 +861,7 @@ fn a_wire_ending_where_the_other_mirror_order_puts_a_pin_refuses_the_pose() {
         reference_from: Default::default(),
         instances: Vec::new(),
         properties: Vec::new(),
+        alternates: Default::default(),
         in_bom: true,
         on_board: true,
         dnp: false,
@@ -1198,7 +1201,7 @@ fn symbols_sharing_a_drawing_share_one_pin_table() {
     assert_eq!(pins.tables.len(), 2);
     assert_eq!(pins.by_name.len(), 52);
     let placed = |lib: &str, unit: u32| PlacedSymbol { lib_symbol: lib.to_owned(), unit, ..schematic.symbols[0].clone() };
-    let numbers = |symbol: &PlacedSymbol| pins.of(symbol).map(|(n, _)| n.to_string()).collect::<Vec<_>>();
+    let numbers = |symbol: &PlacedSymbol| pins.of(symbol).map(|pin| pin.number.clone()).collect::<Vec<_>>();
     assert_eq!(numbers(&placed("L:D7", 2)), ["9", "2"]);
     assert_eq!(numbers(&placed("L:Base", 1)), ["9", "1"]);
     // A unit the symbol doesn't have shows only the common pins.
@@ -2090,4 +2093,161 @@ fn electrical_variables_check_the_finished_name_and_marker_kind() {
     let mixed = file("(label \"${SIGNAL}\" (at 0 0 0)) (global_label \"RESET\" (at 10 0 0) (shape input))");
     let error = import_with_settings(&mixed, "Expressions", Some(&settings)).unwrap_err();
     assert!(error.to_string().contains("different kinds of electrical marker"), "{error}");
+}
+
+/// A file with a two-pin part `L:Mcu`, whose pin 1 `I` (input) has `alternates` and is drawn with
+/// `pin`, placed as U1 with `choices` for its pins.
+fn mcu(alternates: &str, pin: &str, choices: &str) -> String {
+    format!(
+        r#"(kicad_sch (version 20250114) (uuid "aaaaaaaa-0000-4000-8000-000000000000")
+        (lib_symbols (symbol "L:Mcu" (property "Reference" "U") (property "Value" "Mcu")
+          (symbol "Mcu_1_1" (pin input line (at -5.08 0 0) {pin} (name "I") (number "1") {alternates})
+                            (pin input line (at -5.08 -2.54 0) (length 2.54) (name "J") (number "2")))))
+        (symbol (lib_id "L:Mcu") (at 50.8 50.8 0) (unit 1) (property "Reference" "U1") (property "Value" "Mcu") {choices}))"#
+    )
+}
+
+/// The effective name and type of `part`'s pin `number`.
+fn function(project: &Project, reference: &str, number: &str) -> (String, crate::schematic::ElectricalType) {
+    let part = project.components().find(|part| part.reference() == reference).unwrap();
+    let pin = &part.definition.pins()[part.definition.pin_index(number).unwrap()];
+    let (name, kind) = project.effective_pin(part, pin);
+    (name.unwrap().to_owned(), kind)
+}
+
+/// A pin's alternate functions and the one its part chooses import, and survive saving (#1921).
+#[test]
+fn alternate_pin_functions_and_the_chosen_one_import() {
+    use crate::schematic::ElectricalType::{Bidirectional, Input, Output};
+    let declared = r#"(alternate "ALT_1" output line) (alternate "ALT_2" bidirectional line)"#;
+    let lead = "(length 2.54)";
+    let text = mcu(declared, lead, r#"(pin "1" (uuid "aaaaaaaa-0000-4000-8000-000000000001") (alternate "ALT_1")) (pin "2")"#);
+    let imported = import(&text, "Mcu").unwrap();
+    assert_eq!(imported.report.notes().count(), 0, "{:?}", imported.report);
+    let part = imported.project.components().next().unwrap();
+    let alternates: Vec<_> = part.definition.pins()[0].alternates.iter().map(|a| (a.name.as_str(), a.electrical_type)).collect();
+    assert_eq!(alternates, [("ALT_1", Output), ("ALT_2", Bidirectional)]);
+    let reopened = decode_documents(&encode_documents(imported.project.clone()).unwrap()).unwrap();
+    for project in [&imported.project, &reopened] {
+        assert_eq!(function(project, "U1", "1"), ("ALT_1".into(), Output));
+        assert_eq!(function(project, "U1", "2"), ("J".into(), Input));
+    }
+    // KiCad keeps the pin's own function for a choice its symbol doesn't declare, or one that
+    // repeats the pin's own name.
+    for (declared, choice) in [(declared, "NOPE"), (r#"(alternate "I" output line)"#, "I")] {
+        let imported = import(&mcu(declared, lead, &format!(r#"(pin "1" (alternate "{choice}"))"#)), "Mcu").unwrap();
+        assert_eq!(function(&imported.project, "U1", "1"), ("I".into(), Input), "{choice}");
+        assert_eq!(imported.report.notes().count(), 0, "{:?}", imported.report);
+    }
+}
+
+/// A function the native symbol can't hold keeps the pin's own one, and the report names a chosen
+/// one: past the native limit, on a pin drawn without a lead, or with a name that repeats another
+/// once shortened.
+#[test]
+fn alternate_pin_functions_left_out_are_reported() {
+    let many: String = (1..=17).map(|n| format!(r#"(alternate "F{n}" output line)"#)).collect();
+    let long = "N".repeat(32);
+    let clash = format!(r#"(alternate "{long}A" output line) (alternate "{long}B" bidirectional line)"#);
+    let lead = "(length 2.54)";
+    for (declared, pin, chosen, note) in [
+        (many.as_str(), lead, "F17", "alternate pin functions past the first 16 of a pin left out"),
+        (r#"(alternate "ALT_1" output line)"#, "(length 2.54) (hide yes)", "ALT_1", "alternate functions of pins drawn without a lead left out"),
+        (
+            clash.as_str(),
+            lead,
+            &format!("{long}B"),
+            "alternate pin functions whose name is blank or, trimmed to 32 characters, repeats another left out",
+        ),
+    ] {
+        let imported = import(&mcu(declared, pin, &format!(r#"(pin "1" (alternate "{chosen}"))"#)), "Mcu").unwrap();
+        assert_eq!(function(&imported.project, "U1", "1").0, "I", "{chosen}");
+        let notes: Vec<_> = imported.report.notes().map(|(note, count)| (note.to_owned(), count)).collect();
+        assert!(notes.contains(&(note.to_owned(), 1)), "{chosen}: {notes:?}");
+        assert!(
+            notes.iter().any(|(note, _)| note.starts_with("alternate function `") && note.ends_with("chosen for U1 pin 1 left out")),
+            "{notes:?}"
+        );
+    }
+}
+
+/// KiCad joins a hidden pin set to a power input function to a net by name, so the file refuses.
+#[test]
+fn a_hidden_pin_set_to_a_power_input_refuses_the_file() {
+    let declared = r#"(alternate "VDDX" power_in line)"#;
+    let choice = r#"(pin "1" (alternate "VDDX"))"#;
+    let refused = import(&mcu(declared, "(length 2.54) (hide yes)", choice), "Mcu");
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("U1 sets hidden pin 1 to the power input function `VDDX`")),
+        "{refused:?}"
+    );
+    assert!(import(&mcu(declared, "(length 2.54) (hide yes)", ""), "Mcu").is_ok(), "the function isn't chosen");
+    assert!(import(&mcu(declared, "(length 2.54)", choice), "Mcu").is_ok(), "the pin is visible");
+}
+
+/// Each unit's own pin takes the function its placed unit chooses. A pin every unit draws has one
+/// function in PCBCraft, so units that choose differently keep the first and say so.
+#[test]
+fn units_choose_their_own_pins_functions() {
+    use crate::schematic::ElectricalType::{Bidirectional, Input, Output};
+    let pin = |y: f64, name: &str, number: u32| {
+        format!(
+            r#"(pin input line (at -5.08 {y} 0) (length 2.54) (name "{name}") (number "{number}") (alternate "ALT_1" output line) (alternate "ALT_2" bidirectional line))"#
+        )
+    };
+    let unit = |unit: u32, x: f64, choices: &str| {
+        format!(r#"(symbol (lib_id "L:Two") (at {x} 50.8 0) (unit {unit}) (property "Reference" "U1") (property "Value" "Two") {choices})"#)
+    };
+    let text = format!(
+        r#"(kicad_sch (version 20250114) (uuid "aaaaaaaa-0000-4000-8000-000000000000")
+        (lib_symbols (symbol "L:Two" (property "Reference" "U") (property "Value" "Two")
+          (symbol "Two_0_1" {}) (symbol "Two_1_1" {}) (symbol "Two_2_1" {}))) {} {})"#,
+        pin(5.08, "C", 9),
+        pin(0.0, "I", 1),
+        pin(0.0, "J", 2),
+        // Unit 1 also lists a choice for pin 2, which only unit 2 draws: KiCad ignores it.
+        unit(1, 50.8, r#"(pin "9" (alternate "ALT_1")) (pin "2" (alternate "ALT_1"))"#),
+        unit(2, 101.6, r#"(pin "9" (alternate "ALT_2")) (pin "1" (alternate "ALT_1")) (pin "2" (alternate "ALT_2"))"#),
+    );
+    let imported = import(&text, "Two").unwrap();
+    let project = &imported.project;
+    assert_eq!(function(project, "U1", "1"), ("I".into(), Input));
+    assert_eq!(function(project, "U1", "2"), ("ALT_2".into(), Bidirectional));
+    assert_eq!(function(project, "U1", "9"), ("ALT_1".into(), Output));
+    let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
+    assert_eq!(notes, ["function of U1 pin 9 that differs between its units taken from the first"]);
+}
+
+/// A placed unit chooses only among the functions its own drawing of a pin declares, by name and
+/// type, though the terminal holds every unit's.
+#[test]
+fn a_unit_chooses_among_the_functions_its_own_pin_declares() {
+    use crate::schematic::ElectricalType::{Input, Output};
+    let pin = |alternate: &str| format!(r#"(pin input line (at -5.08 0 0) (length 2.54) (name "I") (number "1") {alternate})"#);
+    let text = |first: &str, second: &str, unit: u32| {
+        format!(
+            r#"(kicad_sch (version 20250114) (uuid "aaaaaaaa-0000-4000-8000-000000000000")
+            (lib_symbols (symbol "L:Two" (property "Reference" "U") (property "Value" "Two")
+              (symbol "Two_1_1" {}) (symbol "Two_2_1" {})))
+            (symbol (lib_id "L:Two") (at 50.8 50.8 0) (unit {unit}) (property "Reference" "U1") (property "Value" "Two") (pin "1" (alternate "ALT"))))"#,
+            pin(first),
+            pin(second)
+        )
+    };
+    let (output, passive) = (r#"(alternate "ALT" output line)"#, r#"(alternate "ALT" passive line)"#);
+    for (first, second, unit, expected, left_out) in [
+        (output, "", 1, ("ALT", Output), false),
+        // Unit 2 doesn't declare it, so KiCad keeps the pin's own function.
+        (output, "", 2, ("I", Input), false),
+        // The terminal holds unit 1's; unit 2's has another type.
+        (output, passive, 1, ("ALT", Output), false),
+        (output, passive, 2, ("I", Input), true),
+        ("", output, 2, ("ALT", Output), false),
+    ] {
+        let imported = import(&text(first, second, unit), "Two").unwrap();
+        let (name, kind) = function(&imported.project, "U1", "1");
+        assert_eq!((name.as_str(), kind), expected, "{first} / {second}, unit {unit}");
+        let reported = imported.report.notes().any(|(note, _)| note == "alternate function `ALT` chosen for U1 pin 1 left out");
+        assert_eq!(reported, left_out, "{:?}", imported.report);
+    }
 }

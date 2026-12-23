@@ -219,6 +219,7 @@ verification starts; the notice reports its result.
 | Global power symbols (`power`, `(power global)`) | Converted with native power behavior |
 | Local power symbols (`(power local)`) | Refused |
 | Jumper pin groups, duplicate pin numbers as jumpers | Refused |
+| Alternate pin functions | As in the [schematic import](../schematic/kicad-import.md#what-is-imported) |
 | Drawings, texts, pin styles | As in the [schematic import](../schematic/kicad-import.md#what-is-left-out-and-reported) |
 | Text boxes in symbols, embedded fonts and files | Left out |
 
