@@ -43,7 +43,7 @@ fn convert_schematic(
             return Err("sheet source is outside the project directory or is not a regular file".into());
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
+        open_sheet(folder, &path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
         files += 1;
         total += bytes.len();
         String::from_utf8(bytes).map_err(|_| "sheet source is not UTF-8 text".to_owned())
@@ -218,6 +218,36 @@ fn load_board(
         .map_err(|error| format!("{}: {error}", board.display()))?;
     models.attach(&mut imported.project);
     Ok(imported)
+}
+
+/// Opens a child sheet for reading by its resolved path, which the caller checked to lie in
+/// `folder`. On Unix the check and the read can't come apart: every entry from the folder down
+/// is opened as itself, never through a link, and the opened file must be regular, so a sheet
+/// or a folder replaced by a link after the check is refused instead of being read from
+/// outside the folder. The open doesn't wait for a pipe. Elsewhere the resolved path is opened
+/// as it is.
+fn open_sheet(folder: &Path, resolved: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let outside =
+            || std::io::Error::new(std::io::ErrorKind::InvalidInput, "sheet source is outside the project directory or is not a regular file");
+        let inside = resolved.strip_prefix(folder).map_err(|_| outside())?;
+        let entry = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut at = rustix::fs::open(folder, entry | OFlags::DIRECTORY, Mode::empty())?;
+        let mut names = inside.components().peekable();
+        while let Some(name) = names.next() {
+            let kind = if names.peek().is_some() { OFlags::DIRECTORY } else { OFlags::NONBLOCK };
+            at = rustix::fs::openat(&at, name.as_os_str(), entry | kind, Mode::empty())?;
+        }
+        let file = File::from(at);
+        if file.metadata()?.is_file() { Ok(file) } else { Err(outside()) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        File::open(resolved)
+    }
 }
 
 /// Opens KiCad project settings or a board for reading. Only a regular file is read: a folder,
@@ -750,7 +780,34 @@ mod tests {
         }
     }
 
-    /// A packed library that isn't a regular file is refused before it is opened.
+    /// A child sheet, or a folder on the way to it, that is replaced by a link after its path was
+    /// checked is not read through the link: the read stays inside the schematic's folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sheet_replaced_by_a_link_after_the_check_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (folder, outside) = (dir.join("design"), dir.join("outside"));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        for sheet in [folder.join("top.kicad_sch"), folder.join("sub").join("child.kicad_sch")] {
+            std::fs::write(&sheet, "inside").unwrap();
+            let mut text = String::new();
+            open_sheet(&folder, &sheet).unwrap().read_to_string(&mut text).unwrap();
+            assert_eq!(text, "inside");
+        }
+        std::fs::write(outside.join("child.kicad_sch"), "outside").unwrap();
+
+        std::fs::rename(folder.join("sub"), folder.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("sub")).unwrap();
+        assert!(open_sheet(&folder, &folder.join("sub").join("child.kicad_sch")).is_err(), "a linked folder was followed");
+
+        std::fs::remove_file(folder.join("top.kicad_sch")).unwrap();
+        std::os::unix::fs::symlink(outside.join("child.kicad_sch"), folder.join("top.kicad_sch")).unwrap();
+        assert!(open_sheet(&folder, &folder.join("top.kicad_sch")).is_err(), "a linked sheet was followed");
+        assert!(open_sheet(&folder, &outside.join("child.kicad_sch")).is_err(), "a path outside the folder was opened");
+    }
+
     #[test]
     fn a_packed_symbol_library_must_be_a_regular_file() {
         let root = tempfile::tempdir().unwrap();

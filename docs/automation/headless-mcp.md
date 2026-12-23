@@ -815,7 +815,9 @@ edit and a second Undo step.
 
 The session reads every file with the permissions of the `pcbcraft-cli` process,
 and reads nothing else: child sheets must be regular files inside the root
-schematic's folder. Nothing is written or locked. The import fails as a whole, and
+schematic's folder. On Linux and macOS a sheet or a folder that is replaced by a
+link while the import runs is refused, not read from outside that folder. Nothing
+is written or locked. The import fails as a whole, and
 the open project, its revision and its Undo history stay as they were, when:
 
 - `path` or `board` is missing, relative or longer than 4096 characters, or another
