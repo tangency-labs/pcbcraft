@@ -20,6 +20,8 @@ pub(super) const STORAGE_KEY: &str = "pcbcraft.native-library-sources.v1";
 const MAX_STORAGE_BYTES: usize = 64 * 1024;
 /// Status of a library that loaded but would push the saved list past `MAX_STORAGE_BYTES`.
 pub(crate) const LIST_FULL_MESSAGE: &str = "Too many library folders to remember; remove one before adding another";
+/// Ends the status of a source whose folder could not be read while its last loaded library stays in use.
+const KEPT_LAST_LOADED: &str = " · Showing the library as last loaded. Refresh to try again.";
 
 /// Whether `registered` stays within `MAX_STORAGE_BYTES` with `registration` added, or replacing
 /// the registration of the same source. Free of `Sources`, so a worker can check a snapshot.
@@ -91,6 +93,9 @@ pub(super) struct Sources {
     pub(super) statuses: std::collections::BTreeMap<String, String>,
     /// Display names for sources whose first read failed before they were registered.
     pub(super) failed_names: std::collections::BTreeMap<String, String>,
+    /// Sources whose last read failed while the catalog kept the library they last loaded. Held
+    /// apart from `statuses`, whose text a discarded or refused retry replaces.
+    kept: std::collections::BTreeSet<String>,
     next: u64,
     #[cfg(target_arch = "wasm32")]
     last_browser_text: Option<String>,
@@ -388,6 +393,27 @@ impl Sources {
         self.job.is_some()
     }
 
+    /// Whether the last read of `source` failed while its last loaded library stayed in use.
+    /// A retry that is discarded or refused leaves this set; it ends when the source is
+    /// reported available again through [`Self::set_available`] or removed.
+    pub(super) fn kept_last_loaded(&self, source: &str) -> bool {
+        self.kept.contains(source)
+    }
+
+    /// Report a read of `source` that installed nothing. The text is followed by
+    /// [`KEPT_LAST_LOADED`] while a failed read is recorded and the catalog still serves the
+    /// library last loaded, so the source row keeps saying what its items are.
+    fn report(&mut self, session: &pcbcraft_engine::Session, source: String, text: String) {
+        let kept = self.kept.contains(&source) && session.libraries().has_available_source(&source);
+        self.statuses.insert(source, if kept { text + KEPT_LAST_LOADED } else { text });
+    }
+
+    /// Report `source` available after its library was installed, ending any earlier failed read.
+    pub(super) fn set_available(&mut self, source: &str) {
+        self.kept.remove(source);
+        self.statuses.insert(source.into(), "Available".into());
+    }
+
     /// Shared desktop and live-editor exclusion. Adoption reads the catalog before editing
     /// the project, so even an ordinary refresh (not an install) must finish first.
     pub(super) fn command_refusal(&self, command: &str) -> Option<&'static str> {
@@ -445,6 +471,7 @@ impl Sources {
         self.git.cache_unverified.remove(source);
         self.statuses.remove(source);
         self.failed_names.remove(source);
+        self.kept.remove(source);
         let _ = session.execute(sources::REMOVE, &json!({"source":source}));
     }
 
@@ -494,8 +521,13 @@ impl Sources {
     }
 
     /// Consume a worker result only while its registration request is still current.
-    /// Failed reads make sources unavailable; revision history limits preserve their prior
-    /// availability. Refreshes never change pinned project copies or project history.
+    /// A folder that cannot be read, or whose content does not load as a library, keeps serving
+    /// the library it last loaded and reports the error with [`KEPT_LAST_LOADED`]; a source with
+    /// nothing loaded just reports the error. That failure stays recorded for
+    /// [`Self::kept_last_loaded`] while later retries are discarded or refused.
+    /// A loaded library the catalog refuses to install makes the source unavailable, except that
+    /// revision history limits preserve its prior availability. Refreshes never change pinned
+    /// project copies or project history.
     /// Cancelled pickers restore their prior status only while the source request remains current.
     fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
         let result = self.job.as_ref().map(|job| job.receive.try_recv());
@@ -569,7 +601,11 @@ impl Sources {
                         #[cfg(not(target_arch = "wasm32"))]
                         self.record_git_cache_outcome(&job.source, job.git_locator.as_deref(), cache_verified);
                         if job.generation != session.libraries().generation() && !startup_git_cache {
-                            self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
+                            // The read failed even though its result is set aside.
+                            if result.is_err() && !preserve && session.libraries().has_available_source(&job.source) {
+                                self.kept.insert(job.source.clone());
+                            }
+                            self.report(session, job.source, "Library sources changed during loading; load this source again".into());
                             ctx.request_repaint();
                             return;
                         }
@@ -587,7 +623,7 @@ impl Sources {
                                     if let Some(name) = picked {
                                         self.failed_names.insert(job.source.clone(), name);
                                     }
-                                    self.statuses.insert(job.source, LIST_FULL_MESSAGE.into());
+                                    self.report(session, job.source, LIST_FULL_MESSAGE.into());
                                 } else {
                                     match session.install_library_source(&job.source, source.clone()) {
                                         Ok(()) => {
@@ -598,7 +634,7 @@ impl Sources {
                                             }
                                             self.pending.retain(|r| r.source != job.source);
                                             self.failed_names.remove(&job.source);
-                                            self.statuses.insert(job.source.clone(), "Available".into());
+                                            self.set_available(&job.source);
                                             if let Some(registration) = registration {
                                                 self.registered.retain(|r| r.source != job.source);
                                                 self.registered.push(registration);
@@ -620,7 +656,7 @@ impl Sources {
                                             if let Some(name) = picked {
                                                 self.failed_names.insert(job.source.clone(), name);
                                             }
-                                            self.statuses.insert(job.source, error.to_string());
+                                            self.report(session, job.source, error.to_string());
                                         }
                                     }
                                 }
@@ -637,13 +673,15 @@ impl Sources {
                                 }
                             }
                             Err(error) => {
-                                if !preserve {
-                                    session.mark_library_unavailable(&job.source);
-                                }
                                 if let Some(name) = picked {
                                     self.failed_names.insert(job.source.clone(), name);
                                 }
-                                self.statuses.insert(job.source, error);
+                                // No library was loaded, so the catalog is left alone: an offline, denied
+                                // or invalid folder keeps the library it last loaded until a later read succeeds.
+                                if !preserve && session.libraries().has_available_source(&job.source) {
+                                    self.kept.insert(job.source.clone());
+                                }
+                                self.report(session, job.source, error);
                             }
                         }
                         ctx.request_repaint();
@@ -660,14 +698,15 @@ impl Sources {
                             return;
                         }
                         if job.generation != session.libraries().generation() {
-                            self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
+                            self.report(session, job.source, "Library sources changed during loading; load this source again".into());
                             ctx.request_repaint();
                             return;
                         }
-                        if !preserve {
+                        // A source already serving its last loaded library after a failed read keeps it.
+                        if !preserve && !self.kept.contains(&job.source) {
                             session.mark_library_unavailable(&job.source);
                         }
-                        self.statuses.insert(job.source, "Library reader disconnected".into());
+                        self.report(session, job.source, "Library reader disconnected".into());
                     }
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
@@ -688,8 +727,12 @@ impl Sources {
                 // only after the whole call; a later catalog change or a removal runs it again.
                 let mut errors = session.restore_git_sources(&mut self.deferred);
                 for id in ids {
-                    let status = errors.remove(&id).unwrap_or_else(|| "Available".into());
-                    self.statuses.insert(id, status);
+                    match errors.remove(&id) {
+                        Some(error) => {
+                            self.statuses.insert(id, error);
+                        }
+                        None => self.set_available(&id),
+                    }
                 }
             }
             self.git.retry_generation = Some(session.libraries().generation());

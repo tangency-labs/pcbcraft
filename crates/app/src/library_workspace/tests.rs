@@ -548,6 +548,11 @@ fn delete_library_is_disabled_when_a_writable_folder_fails_to_load() {
     assert!(h.get_by_label(reason).accesskit_node().is_disabled());
     assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
     assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+    // The folder returns: the next Refresh reads it and Delete library is offered again.
+    std::fs::rename(root.path().join("moved"), &folder).unwrap();
+    click(&mut h, "Refresh library");
+    settle(&mut h);
+    assert!(!h.get_by_label("Delete library folder").accesskit_node().is_disabled());
 }
 
 /// A disabled Sources tool names why, after its own name, in its tooltip and accessible

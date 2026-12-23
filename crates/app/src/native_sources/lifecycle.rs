@@ -244,6 +244,10 @@ impl PcbApp {
                             match result {
                                 Ok(loaded) => {
                                     self.message = self.session.install_library_source(&source, loaded).err().map(|e| e.to_string());
+                                    // The folder was just reread, so an earlier failed read no longer applies.
+                                    if self.message.is_none() && self.library_sources.kept_last_loaded(&source) {
+                                        self.library_sources.set_available(&source);
+                                    }
                                 }
                                 Err(refresh) => {
                                     self.session.mark_library_unavailable(&source);

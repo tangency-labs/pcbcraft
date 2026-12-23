@@ -439,6 +439,32 @@ pub(crate) mod tests {
         assert_eq!(h.state().message.as_deref(), Some("Trash uncertain"));
         assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
     }
+    /// A deletion that rereads the folder ends an earlier failed read: the source is reported
+    /// available again, so Delete library is offered without another Refresh.
+    #[test]
+    fn completion_after_a_failed_read_reports_the_library_available_again() {
+        let (_temp, mut app, _key) = fixture();
+        let ctx = egui::Context::default();
+        let path = app.library_sources.registered[0].path.clone();
+        let root = std::path::PathBuf::from(&path);
+        let away = root.with_file_name("away");
+        std::fs::rename(&root, &away).unwrap();
+        app.library_sources.load_path("deletable-item".into(), path.clone(), &ctx, app.session.libraries().generation()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.library_sources.busy() && Instant::now() < deadline {
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.library_sources.kept_last_loaded("deletable-item"));
+        std::fs::rename(&away, &root).unwrap();
+        let loaded = Arc::new(pcbcraft_storage::library::load(&root).unwrap());
+        let (send, receive) = mpsc::channel();
+        send.send(Ok(Outcome::ItemFinished { source: "deletable-item".into(), path, result: Ok(loaded), error: None })).unwrap();
+        app.library_sources.mutation = Some(Job { receive });
+        app.poll_library_mutation(&ctx);
+        assert!(!app.library_sources.kept_last_loaded("deletable-item"));
+        assert_eq!(app.library_sources.statuses["deletable-item"], "Available");
+    }
     /// A writable folder library with one published original symbol, selected in Browse.
     #[allow(clippy::unwrap_used)]
     pub(crate) fn symbol_fixture() -> (tempfile::TempDir, PcbApp, Key) {
