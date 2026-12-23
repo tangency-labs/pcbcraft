@@ -632,6 +632,28 @@ fn an_old_overlap_does_not_exempt_a_new_one_between_the_same_wires() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// An old overlap that two legs of the followed route covered together stays allowed as one
+/// stretch. Pin 1's wire doubles back along y = 0, sharing x = -9..-4 and -6..-2 with a separate
+/// wire drawn without healing; after the mirror the first leg shares x = -9..-2 with it, which
+/// the two old stretches already cover, so the mirror goes through.
+#[test]
+fn an_old_overlap_split_over_two_legs_stays_allowed() {
+    let at = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y * GRID_NM});
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Split overlap"})).unwrap();
+    let symbol = resistor(&mut session);
+    apply(
+        &mut session,
+        DRAW_WIRE,
+        json!({"from":{"symbol":symbol,"terminal":"1"},"to":at(-2, -10),"bends":[at(-10, 0), at(-10, 10), at(-6, 10), at(-6, 0), at(-2, 0)],"auto_heal":false}),
+    );
+    apply(&mut session, DRAW_WIRE, json!({"from":at(-9, 0),"to":at(-4, -5),"bends":[at(-2, 0), at(-2, 5), at(-4, 5)],"auto_heal":false}));
+    let mut params = json!({"symbol":symbol,"axis":"horizontal"});
+    params["expected_revision"] = json!(session.revision());
+    let result = session.apply(MIRROR_SYMBOL, &params);
+    assert!(result.is_ok(), "{result:?}");
+}
+
 /// A hierarchical label on a pin connects it, and it stays put like a text label when its part
 /// mirrors or turns in place. With label A on pin 1 and B on pin 2 and no wires, a mirror would
 /// swap the pins' nets, so Mirror Symbol, a group mirror of the part alone and a half turn by

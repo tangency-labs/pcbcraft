@@ -201,6 +201,35 @@ impl Project {
 
 /// Whether an exact point touches an orthogonal path, including a corner or a repeated
 /// traversal. Contact markers need only one contact; unlike splitting a wire, they do not
+/// Whether the axis-aligned `stretch` lies within the union of the `had` stretches on its line.
+/// Stretches on one line that overlap or meet end to end count as one, so an overlap that two
+/// legs of an old route covered together stays covered. A diagonal stretch is never covered.
+fn covered((lo, hi): (Point, Point), had: &[(Point, Point)]) -> bool {
+    // A stretch as (horizontal, the fixed coordinate, its span along the line).
+    let line = |(a, b): (Point, Point)| -> Option<(bool, i64, (i64, i64))> {
+        if a.y_nm == b.y_nm {
+            Some((true, a.y_nm, (a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm))))
+        } else if a.x_nm == b.x_nm {
+            Some((false, a.x_nm, (a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm))))
+        } else {
+            None
+        }
+    };
+    let Some((horizontal, fixed, (start, end))) = line((lo, hi)) else { return false };
+    let mut spans: Vec<(i64, i64)> =
+        had.iter().filter_map(|&stretch| line(stretch)).filter(|&(h, f, _)| h == horizontal && f == fixed).map(|(_, _, span)| span).collect();
+    spans.sort_unstable();
+    let mut reach: Option<(i64, i64)> = None;
+    for (from, to) in spans {
+        reach = match reach {
+            Some((first, last)) if from <= last => Some((first, last.max(to))),
+            Some((first, last)) if first <= start && end <= last => return true,
+            _ => Some((from, to)),
+        };
+    }
+    reach.is_some_and(|(first, last)| first <= start && end <= last)
+}
+
 /// require a unique route index. Empty paths have no contact.
 pub fn path_contains_point(path: &[Point], at: Point) -> bool {
     path.first() == Some(&at)
@@ -581,9 +610,7 @@ impl Project {
                 // An overlap the old routes already had stays allowed, but only along that stretch:
                 // a new one elsewhere between the same two wires is refused.
                 let had = earlier(other.ordinal()).map(|was| shared(&old, &before.wire_path(was))).unwrap_or_default();
-                let within =
-                    |(lo, hi): (Point, Point)| had.iter().any(|&(a, b)| path_contains_point(&[a, b], lo) && path_contains_point(&[a, b], hi));
-                if shared(&path, &route).into_iter().any(|stretch| !within(stretch)) {
+                if shared(&path, &route).into_iter().any(|stretch| !covered(stretch, &had)) {
                     return Err(CommandError::InvalidParams(format!(
                         "A wire that follows the moved pins would lie along a wire of {}, which is on another net. Reroute the wire first.",
                         nets.net_name(other_net)
@@ -1746,5 +1773,31 @@ mod tests {
             assert!(nets.iter().any(|net| net.contains(&right)), "the far pin attaches, auto_heal={auto_heal}: {nets:?}");
             assert!(!nets.iter().any(|net| net.contains(&left) && net.contains(&right)), "the resistor is shorted, auto_heal={auto_heal}: {nets:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod covered_tests {
+    use super::{Point, covered};
+
+    fn at(x_nm: i64, y_nm: i64) -> Point {
+        Point { x_nm, y_nm }
+    }
+
+    /// A stretch is covered by the union of old stretches on its own line, not by ones elsewhere.
+    #[test]
+    fn a_stretch_is_covered_by_the_union_on_its_line() {
+        let had = [(at(-9, 0), at(-4, 0)), (at(-6, 0), at(-2, 0)), (at(0, 5), at(0, 9))];
+        assert!(covered((at(-9, 0), at(-2, 0)), &had));
+        assert!(covered((at(-5, 0), at(-3, 0)), &had));
+        assert!(!covered((at(-10, 0), at(-2, 0)), &had));
+        assert!(!covered((at(-9, 1), at(-2, 1)), &had));
+        assert!(covered((at(0, 5), at(0, 9)), &had));
+        assert!(!covered((at(0, 4), at(0, 9)), &had));
+        let gap = [(at(0, 0), at(3, 0)), (at(4, 0), at(6, 0))];
+        assert!(!covered((at(0, 0), at(6, 0)), &gap));
+        assert!(covered((at(4, 0), at(6, 0)), &gap));
+        let touching = [(at(0, 0), at(3, 0)), (at(3, 0), at(6, 0))];
+        assert!(covered((at(0, 0), at(6, 0)), &touching));
     }
 }
