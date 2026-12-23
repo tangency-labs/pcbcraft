@@ -47,15 +47,20 @@ an attachment whose requested taper no longer fits also loses its intent.
 Undo restores the copper edit and any removed intents in one step.
 
 `pcb.edit_teardrops` refuses a whole batch, changing nothing, when it lists a
-teardrop ID or a via and track site twice, adds an ID or a site the board
-already has and the batch does not remove, removes a teardrop the board does
-not have or uses a nil ID. The refusal is `invalid_params` with
-`details.reason` set to `duplicate_teardrop_id`, `duplicate_teardrop_site`,
-`unknown_teardrop` or `invalid_teardrop_id`. Removals are applied first, so a
-batch can replace a teardrop by removing it and adding one with a new ID at the
-same via and track. A `board` that names no board of the project is `not_found`
-before the batch is read; a removal ID the selected board does not have is
-`unknown_teardrop`. More than 8192 teardrops on a board is `cap_exceeded`.
+teardrop ID or a via and track site twice, adds an ID the board already has,
+adds a site the board has and the batch does not remove, removes a teardrop the
+board does not have, uses a nil ID or would leave more than 8192 teardrops on
+the board. The refusal is `invalid_params` with `details.reason` set to
+`duplicate_teardrop_id`, `duplicate_teardrop_site`, `unknown_teardrop`,
+`invalid_teardrop_id` or `too_many_teardrops`. Removals free their sites first,
+so a batch can replace a teardrop by removing it and adding one with a new ID
+at the same via and track; re-adding the removed ID is `duplicate_teardrop_id`.
+
+Requests are checked in this order. An `edits` value that does not match the
+command schema is `invalid_params`. A project without a board is
+`unavailable`, and a `board` that names no board of the project is
+`not_found`. A removal ID the selected board does not have is then
+`unknown_teardrop`.
 
 Copper preparation checks surviving polygons against the new copper and
 outline using the same rules as an addition. The native worker builds a

@@ -45,15 +45,14 @@ impl Batch {
 
 /// A readable refusal for a teardrop batch the planner rejected as a whole. Batch
 /// errors are `invalid_params` with a stable `reason` and the offending IDs in the
-/// message; too many teardrops is `cap_exceeded`. A rule evaluator's own error
+/// message, including too many teardrops, which keeps the `invalid_params` code it always had.
+/// A rule evaluator's own error
 /// passes through unchanged, and a malformed rule report is `unavailable`.
 fn edit_refusal(error: edit::Error<CommandError>) -> CommandError {
     let (reason, message) = match error {
         edit::Error::RuleEvaluation { cause, .. } => return cause,
         edit::Error::InvalidRuleReport(_) => return CommandError::Unavailable("invalid teardrop rule report".into()),
-        edit::Error::TooManyIntents => {
-            return CommandError::CapExceeded(format!("A board can hold at most {} teardrops.", edit::MAX_INTENTS));
-        }
+        edit::Error::TooManyIntents => ("too_many_teardrops", format!("A board can hold at most {} teardrops.", edit::MAX_INTENTS)),
         edit::Error::InvalidIdentity => ("invalid_teardrop_id", "Teardrop IDs must not be the nil UUID.".to_owned()),
         edit::Error::WrongBoard(id) => ("teardrop_on_other_board", format!("Teardrop {id} belongs to a different board than the one edited.")),
         edit::Error::DuplicateId(id) => ("duplicate_teardrop_id", format!("Teardrop {id} is listed more than once or already exists.")),
@@ -268,4 +267,20 @@ fn report(target: BoardTarget, diff: &edit::Plan, added: &[Record], removed: &[R
         .map(|addition| json!({"id":addition.intent.id,"layer":addition.copper.layer,"vertices":addition.copper.vertices}))
         .collect();
     json!({"board":target.board,"dry_run":dry_run,"added":added,"removed":removed,"rejected":rejected,"copper":copper})
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::{CommandError, edit, edit_refusal};
+
+    /// A board past the teardrop cap keeps the `invalid_params` code it had before readable
+    /// reasons, with `too_many_teardrops` as its reason, so clients that branch on the code see
+    /// no change.
+    #[test]
+    fn the_board_cap_stays_invalid_params() {
+        let error = edit_refusal(edit::Error::<CommandError>::TooManyIntents);
+        assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+        assert_eq!(error.details()["reason"], "too_many_teardrops");
+        assert!(error.to_string().contains(&edit::MAX_INTENTS.to_string()), "{error}");
+    }
 }
