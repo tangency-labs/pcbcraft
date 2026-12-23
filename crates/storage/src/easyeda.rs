@@ -75,10 +75,10 @@ pub fn export_schematic(project: &Project, destination: &Path) -> Result<easyeda
 /// into a folder project's owned directories would make the project unreadable.
 ///
 /// An existing destination is never overwritten. The file is staged beside the destination and
-/// published only once complete, so a refused or failed export leaves nothing behind; with a
-/// `folder` on a filesystem without hard links, [`ExternalOutput::publish_complete`] writes the
-/// destination directly, and a failed write can then leave a partial file there. Returns what
-/// was left out or changed.
+/// published only once complete, so a refused or failed export leaves nothing behind. The
+/// exception is a `folder` export whose hard link is refused, which
+/// [`ExternalOutput::publish_complete`] then writes directly: a failed write can leave a partial
+/// file there. Returns what was left out or changed.
 pub fn export_schematic_outside(project: &Project, destination: &Path, folder: Option<&PreviewFolder>) -> Result<easyeda_export::Report, String> {
     let archive = destination.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epro2"));
     if !archive && !destination.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epru")) {

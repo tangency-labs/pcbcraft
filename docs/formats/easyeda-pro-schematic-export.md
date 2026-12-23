@@ -112,8 +112,11 @@ name and text with the findings; a live reply is limited to 16 MiB.
 CLI: `pcbcraft-cli export-easyeda-schematic PROJECT
 DESTINATION` (`.epro2` or `.epru`; an existing file is never overwritten). The file is staged
 beside the destination and published only when complete, so a failed write leaves no
-destination. Only for a split project on a filesystem without hard links is the destination
-written directly, where a failed write can leave it partial.
+destination. For a split project, if the hard link that publishes the staged file fails for
+any reason other than an existing file (a filesystem without hard links, or a policy that
+denies them), the destination is written directly, and a failed write can then leave it
+partial. On Unix, if the destination folder is found to have moved after publication, the
+export reports an error and leaves the complete file in place.
 
 - One `SCH` document and one `SCH_PAGE` per sheet, in project order, at 0.01 inch units with
   the origin at the sheet's bottom-left corner.

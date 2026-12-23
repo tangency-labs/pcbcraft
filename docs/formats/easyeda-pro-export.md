@@ -12,8 +12,11 @@ pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
 
 The CLI accepts only an `.epru` destination, reads the project without a lock, refuses to overwrite an existing file (the file is
 staged beside the destination and published only when complete, so a failed write leaves no
-destination; only for a split project on a filesystem without hard links is the destination
-written directly, where a failed write can leave it partial), and prints the findings below. The desktop export also refuses a destination
+destination), and prints the findings below. For a split project, if the hard link that publishes the staged file fails for
+any reason other than an existing file (a filesystem without hard links, or a policy that
+denies them), the destination is written directly, and a failed write can then leave it
+partial. On Unix, if the destination folder is found to have moved after publication, the
+export reports an error and leaves the complete file in place. The desktop export also refuses a destination
 inside the open folder project.
 
 The file is written from the public EasyEDA Pro format reference and the record shapes the

@@ -36,8 +36,9 @@ impl<'a> NewOutput<'a> {
         self.write_with(bytes, ExternalOutput::write_new)
     }
 
-    /// Like [`Self::write`], but inside a project's surroundings too the file appears only once
-    /// complete, through [`ExternalOutput::publish_complete`].
+    /// Like [`Self::write`], but for a folder project too the file is staged and linked into
+    /// place, through [`ExternalOutput::publish_complete`]. That method writes directly when the
+    /// link is refused, where a failed write can leave a partial file.
     pub fn write_complete(self, bytes: &[u8]) -> Result<(), String> {
         self.write_with(bytes, ExternalOutput::publish_complete)
     }
