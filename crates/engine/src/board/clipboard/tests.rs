@@ -767,3 +767,82 @@ fn schematic_copy_landing_on_existing_pins_refuses_net_joins() {
     s.apply(PASTE, &clear).unwrap();
     assert_eq!(s.project().unwrap().board.footprints().len(), 4);
 }
+
+/// The two units of a duplicated amplifier both draw its shared supply pin 3. When the copy's
+/// unit a lands that pin on a GND marker and unit b lands it on an AGND marker, the one pin would
+/// join both nets. Board paste refuses it as `joins_nets` and leaves the project and revision
+/// unchanged (#1952).
+#[test]
+fn a_shared_pin_landing_on_two_nets_through_separate_units_is_refused() {
+    const MM: i64 = 1_000_000;
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Shared pin","create_board":true})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"units","documents":{
+            "library.json":r#"{"format":"pcbcraft-library/1","id":"units","name":"Unit tests","license":"MIT OR Apache-2.0"}"#,
+            "symbols/dual.json":include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json"),
+            "footprints/six-pad.json":include_str!("../../../../../examples/native-parts/footprints/illustrative-six-pad.json").replace("parts-demo", "units"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("units", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    let revision = s.revision();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"units","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":revision}),
+    )
+    .unwrap();
+    let component = s.project().unwrap().symbols()[0].component_id();
+    s.apply(crate::PLACE_UNIT, &json!({"component":component,"unit":"b","x_nm":30 * MM,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let six: Value = (1..=6).map(|pad| (pad.to_string(), json!(pad.to_string()))).collect::<serde_json::Map<_, _>>().into();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":"units","definition":"illustrative-six-pad","definition_revision":1,"mapping":six,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+
+    let text = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    let fragment = BoardFragment::from_text(&text).unwrap();
+    let circuit = &fragment.circuits()[0];
+    let anchor = circuit.fragment.anchor();
+    let at = Point { x_nm: anchor.x_nm, y_nm: anchor.y_nm + 40 * MM };
+    // Pin 3 of each copied unit, where the copy will put it.
+    let shared: Vec<Point> = s
+        .project()
+        .unwrap()
+        .symbols()
+        .iter()
+        .map(|unit| {
+            let index = unit.terminals().iter().position(|pin| pin.number() == "3").unwrap();
+            let pin = unit.pins()[index];
+            Point { x_nm: pin.x_nm, y_nm: pin.y_nm + 40 * MM }
+        })
+        .collect();
+    assert_eq!(shared.len(), 2);
+    let gnd = s.libraries.latest_symbol("power", "gnd").unwrap();
+    for (value, pin) in ["GND", "AGND"].into_iter().zip(&shared) {
+        s.apply(
+            PLACE_SYMBOL,
+            &json!({"library":"power","definition":"gnd","definition_revision":gnd.revision(),
+                "definition_digest":crate::library::sources::symbol_digest(&gnd).unwrap(),
+                "x_nm":pin.x_nm,"y_nm":pin.y_nm,"value":value,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+
+    let sheet = s.project().unwrap().sheet_target().id();
+    let mut params = paste_params(&s, &text);
+    params["schematic_targets"] = json!({circuit.source_sheet.to_string(): SchematicDestination { sheet, at }});
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let error = s.apply(PASTE, &params).unwrap_err();
+    assert!(matches!(error, CommandError::JoinsNets { .. }), "{error}");
+    assert_eq!(error.details()["reason"], "joins_nets");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+}

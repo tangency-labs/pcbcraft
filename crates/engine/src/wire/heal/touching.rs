@@ -195,11 +195,16 @@ impl Connections {
         let landed = WireEndpoint::Terminal(pin);
         let Some(a) = before.net_index_for_endpoint(end) else { return };
         let Some(b) = before.net_index_for_endpoint(landed) else {
-            if self.before.terminal_symbol(pin).is_none()
-                && let Some(b) = self.added_net(a, pin)
-            {
-                let nets = [net_label(&self.before, a), net_label(self.added(), b)];
-                self.note(nets, WireEndpoint::Terminal(pin), at);
+            if self.before.terminal_symbol(pin).is_none() {
+                if let Some(b) = self.added_net(a, pin) {
+                    let nets = [net_label(&self.before, a), net_label(self.added(), b)];
+                    self.note(nets, WireEndpoint::Terminal(pin), at);
+                } else if let Some(b) = self.other_established_net(a, pin, at) {
+                    let nets = [a, b].map(|index| net_label(&self.before, index));
+                    if !self.merges.iter().any(|merge| merge.nets == [nets[1].clone(), nets[0].clone()]) {
+                        self.note(nets, WireEndpoint::Terminal(pin), at);
+                    }
+                }
             }
             return;
         };
@@ -210,6 +215,41 @@ impl Connections {
         }
         let nets = [a, b].map(|index| net_label(&self.before, index));
         self.note(nets, WireEndpoint::Terminal(pin), at);
+    }
+
+    /// An established net of `before`, other than `a`, that the new `pin` reaches at another point
+    /// where it is drawn, or `None`. A new part can draw one pin at several points, as the units of
+    /// a multi-unit part draw a shared supply pin, so that pin can touch a name or pin of a
+    /// different net at each point and join them without a wire of its own. Only pins and net
+    /// labels of `before` at those other points count, so a part's own name joining a net is left
+    /// alone, as for any new part.
+    fn other_established_net(&self, a: usize, pin: Terminal, at: Point) -> Option<usize> {
+        let before = self.before.borrowed_electrical_connectivity();
+        // The units of one part draw a shared pin as terminals of the same number.
+        let component = self.project.terminal_symbol(pin)?.component;
+        let elsewhere: BTreeSet<(i64, i64)> = self
+            .project
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.component == component)
+            .flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()))
+            .filter(|&(drawn, point)| drawn.number() == pin.number() && point != at)
+            .map(|(_, point)| (point.x_nm, point.y_nm))
+            .collect();
+        if elsewhere.is_empty() {
+            return None;
+        }
+        let pins = self
+            .before
+            .symbols
+            .iter()
+            .flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()))
+            .map(|(old, point)| (WireEndpoint::Terminal(old), point));
+        let labels = self.before.net_labels().iter().map(|label| (WireEndpoint::NetLabel(label.id), label.at));
+        pins.chain(labels)
+            .filter(|(_, point)| elsewhere.contains(&(point.x_nm, point.y_nm)))
+            .filter_map(|(end, _)| before.net_index_for_endpoint(end))
+            .find(|&other| other != a && established_net(&self.before, other))
     }
 
     /// Add a merge to the review, once per point and pair of nets.
