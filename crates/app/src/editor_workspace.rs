@@ -2610,27 +2610,18 @@ impl PcbApp {
                     && let Some(path) = self.views.active.sheet_path(&self.session)
                 {
                     let [left, right] = crate::workspace_panels::heading_edges(&slot_panels, &cards, catalog);
-                    let count = if self.views.active.workspace == Workspace::Board {
-                        format!(
-                            "{} footprints",
-                            self.session
-                                .project()
-                                .and_then(|project| project.board_view(self.views.active.board.target?))
-                                .map_or(0, |board| board.footprint_ids().len())
-                        )
+                    if self.views.active.workspace == Workspace::Board {
+                        // Properties shows the footprint count; the heading names the board only.
+                        let scheme = pcbcraft_chrome::canvas_scheme::active();
+                        workspace::canvas_heading(ui.painter(), canvas, left, right, &path, "", [scheme.text; 2], Some(scheme.background));
                     } else {
-                        self.session.project().map_or_else(String::new, |project| {
+                        let count = self.session.project().map_or_else(String::new, |project| {
                             let index = project
                                 .sheets()
                                 .position(|sheet| Some(DocumentTarget::Sheet(sheet.target)) == self.views.active.target())
                                 .unwrap_or(0);
                             format!("{} / {}", index + 1, project.sheets().len())
-                        })
-                    };
-                    if self.views.active.workspace == Workspace::Board {
-                        let scheme = pcbcraft_chrome::canvas_scheme::active();
-                        workspace::canvas_heading(ui.painter(), canvas, left, right, &path, &count, [scheme.text; 2], Some(scheme.background));
-                    } else {
+                        });
                         let backing = self.preferences.schematic_display().appearance.canvas;
                         workspace::sheet_heading(ui.painter(), canvas, left, right, &path, &count, backing);
                     }
