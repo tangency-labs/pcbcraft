@@ -261,12 +261,18 @@ impl Session {
                 return Err(CommandError::InvalidParams("connection must name a free end of the moved wire".into()));
             }
         }
-        let next = project.reshaped(edit, to)?.healed_with_connections(project, self.revision(), super::auto_heal(params), &connections)?;
+        let reshaped = project.reshaped(edit, to)?;
+        let next = reshaped.healed_with_connections(project, self.revision(), super::auto_heal(params), &connections)?;
         // Sliding a leg or corner is not a request to connect: one that heals onto another net's
-        // wire is refused like any other unreviewed join (#1959). Free ends asked to connect,
-        // and junction or free-end moves, connect as before.
-        if matches!(edit, Reshape::Segment { .. } | Reshape::Corner { .. }) && connections.is_empty() {
-            refuse_joined_nets(project, &next)?;
+        // wire is refused like any other unreviewed join (#1959). Only the free ends asked to
+        // connect may join nets, so the check runs on the same move without those requests.
+        // Junction and free-end moves connect as before.
+        if matches!(edit, Reshape::Segment { .. } | Reshape::Corner { .. }) {
+            if connections.is_empty() {
+                refuse_joined_nets(project, &next)?;
+            } else if let Ok(unrequested) = reshaped.healed_with_connections(project, self.revision(), super::auto_heal(params), &[]) {
+                refuse_joined_nets(project, &unrequested)?;
+            }
         }
         // A bus entry connects a wire ending on it, so a marked end may not be moved onto one.
         let was_on_entry =
@@ -281,9 +287,11 @@ impl Session {
     }
 }
 
-/// Refuse `next` when it puts pins of two different nets of `before` on one net. Each joined
-/// pair is listed once, named by its net name or, for an unnamed net, by its first pin, in the
-/// same `joins_nets` error that other edits report.
+/// Refuse `next` when it puts two different nets of `before` on one net. A net is compared by
+/// its pins and its other stable endpoints, such as net labels and hierarchy pins, so a named
+/// net with no pins on this sheet counts; a loose unnamed wire, which has only junctions, is
+/// free to join. Each joined pair is listed once, named by its net name or, for an unnamed net,
+/// by its first pin, in the same `joins_nets` error that other edits report.
 fn refuse_joined_nets(before: &Project, next: &Project) -> Result<(), CommandError> {
     let (old, new) = (before.connectivity(), next.connectivity());
     let label = |index: usize| {
@@ -294,9 +302,9 @@ fn refuse_joined_nets(before: &Project, next: &Project) -> Result<(), CommandErr
     };
     let mut owner: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     let mut joins: Vec<[usize; 2]> = Vec::new();
-    for (index, pins) in old.nets.iter().enumerate() {
-        for pin in pins {
-            let Some(merged) = new.net_index_for(*pin) else { continue };
+    for index in 0..old.nets.len() {
+        for end in old.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_))) {
+            let Some(merged) = new.net_index_for_endpoint(end) else { continue };
             let first = *owner.entry(merged).or_insert(index);
             if first != index && !joins.contains(&[first, index]) {
                 joins.push([first, index]);

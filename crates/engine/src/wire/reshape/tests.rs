@@ -255,3 +255,50 @@ fn sliding_onto_another_nets_wire_is_refused() {
     run(&mut session, crate::MOVE_WIRE_SEGMENT, json!({"wire": lower, "at": from, "to": clear})).unwrap();
     assert_eq!(session.project().unwrap().connectivity().nets.len(), 2);
 }
+
+/// Two resistors joined by a straight wire along y = 0, from R1 pin 2 at x = 4 to R2 pin 1 at
+/// x = 16, and a third resistor at (0, 20).
+fn one_wired_net() -> (Session, Vec<String>) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "One net"})).unwrap();
+    for (x, y) in [(0, 0), (20, 0), (0, 20)] {
+        run(&mut session, PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": x * GRID_NM, "y_nm": y * GRID_NM})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    run(&mut session, CONNECT_PINS, json!({"from": {"symbol": symbols[0], "terminal": "2"}, "to": {"symbol": symbols[1], "terminal": "1"}})).unwrap();
+    (session, symbols)
+}
+
+/// Asking to connect a free end that has nothing to connect to does not license the slide: the
+/// leg that lands on another net's wire is still refused (#1959).
+#[test]
+fn a_connect_request_does_not_license_an_unrelated_join() {
+    let (mut session, symbols) = one_wired_net();
+    run(&mut session, DRAW_WIRE, json!({"from": {"symbol": symbols[2], "terminal": "2"}, "to": at(16, 20), "bends": []})).unwrap();
+    let project = session.project().unwrap();
+    let wire = project.wires().last().unwrap();
+    let free = wire.endpoints().into_iter().find_map(|end| match end {
+        WireEndpoint::Junction(id) => Some(format!("junction-{id}")),
+        _ => None,
+    });
+    let (id, free) = (wire.id(), free.unwrap());
+    let snapshot = session.snapshot().unwrap();
+    let params = json!({"wire": id, "at": at(10, 20), "to": at(10, 0), "connect_ends": [free]});
+    let error = run(&mut session, crate::MOVE_WIRE_SEGMENT, params).unwrap_err();
+    assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error}");
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+}
+
+/// A net with no pins on the sheet, here a dangling wire carrying the label SIG, is still a
+/// net: sliding a pin-connected leg onto it is refused (#1959).
+#[test]
+fn sliding_onto_a_labelled_wire_without_pins_is_refused() {
+    let (mut session, _) = one_wired_net();
+    run(&mut session, DRAW_WIRE, json!({"from": at(6, 10), "to": at(14, 10), "bends": []})).unwrap();
+    run(&mut session, crate::net_labels::ADD, json!({"name": "SIG", "style": "local", "x_nm": 8 * GRID_NM, "y_nm": 10 * GRID_NM})).unwrap();
+    let lower = session.project().unwrap().wires()[0].id();
+    let snapshot = session.snapshot().unwrap();
+    let error = run(&mut session, crate::MOVE_WIRE_SEGMENT, json!({"wire": lower, "at": at(10, 0), "to": at(10, 10)})).unwrap_err();
+    assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error}");
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+}
