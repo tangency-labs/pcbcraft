@@ -813,9 +813,13 @@ for the reply. If no reply arrives, read `revision` and `project` with
 `inspect_project` before sending the import again: a second import is a second
 edit and a second Undo step.
 
-The session reads every file with the permissions of the `pcbcraft-cli` process,
-and reads nothing else: child sheets must be regular files inside the root
-schematic's folder. On Linux and macOS a sheet or a folder that is replaced by a
+The session reads every file with the permissions of the `pcbcraft-cli` process.
+It reads the inputs in the table above and, for a board, the 3D model files its
+footprints name: files beside the board, and stock models through the KiCad
+preferences and `*_3DMODEL_DIR` environment variables of that process, as
+[STEP models](../schematic/kicad-import.md#step-models) describes. A linked model
+adds its SHA-256 and size to the project, not its bytes. Child sheets must be
+regular files inside the root schematic's folder. On Linux and macOS a sheet or a folder that is replaced by a
 link while the import runs is refused, not read from outside that folder. Nothing
 is written or locked. The import fails as a whole, and
 the open project, its revision and its Undo history stay as they were, when:

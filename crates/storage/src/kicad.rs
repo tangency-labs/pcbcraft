@@ -224,8 +224,9 @@ fn load_board(
 /// `folder`. On Unix the check and the read can't come apart: every entry from the folder down
 /// is opened as itself, never through a link, and the opened file must be regular, so a sheet
 /// or a folder replaced by a link after the check is refused instead of being read from
-/// outside the folder. The open doesn't wait for a pipe. Elsewhere the resolved path is opened
-/// as it is.
+/// outside the folder. The open doesn't wait for a pipe. On Linux the folders need search
+/// permission only; other Unix systems also need permission to list them. Elsewhere the
+/// resolved path is opened as it is.
 fn open_sheet(folder: &Path, resolved: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
@@ -233,12 +234,18 @@ fn open_sheet(folder: &Path, resolved: &Path) -> std::io::Result<File> {
         let outside =
             || std::io::Error::new(std::io::ErrorKind::InvalidInput, "sheet source is outside the project directory or is not a regular file");
         let inside = resolved.strip_prefix(folder).map_err(|_| outside())?;
-        let entry = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut at = rustix::fs::open(folder, entry | OFlags::DIRECTORY, Mode::empty())?;
+        // Where the platform has a search-only handle, a folder the process may enter but not
+        // list still leads to its sheets, as it does for an open by path.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let folder_entry = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let folder_entry = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sheet_entry = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut at = rustix::fs::open(folder, folder_entry, Mode::empty())?;
         let mut names = inside.components().peekable();
         while let Some(name) = names.next() {
-            let kind = if names.peek().is_some() { OFlags::DIRECTORY } else { OFlags::NONBLOCK };
-            at = rustix::fs::openat(&at, name.as_os_str(), entry | kind, Mode::empty())?;
+            let flags = if names.peek().is_some() { folder_entry } else { sheet_entry };
+            at = rustix::fs::openat(&at, name.as_os_str(), flags, Mode::empty())?;
         }
         let file = File::from(at);
         if file.metadata()?.is_file() { Ok(file) } else { Err(outside()) }
@@ -808,6 +815,29 @@ mod tests {
         assert!(open_sheet(&folder, &outside.join("child.kicad_sch")).is_err(), "a path outside the folder was opened");
     }
 
+    /// A sheet in folders the process may enter but not list still opens, as it did when sheets
+    /// were opened by path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sheet_in_search_only_folders_still_opens() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap().join("design");
+        let sheet = folder.join("sub").join("child.kicad_sch");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(&sheet, "inside").unwrap();
+        let folders = [folder.join("sub"), folder.clone()];
+        for path in &folders {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o111)).unwrap();
+        }
+        let opened = open_sheet(&folder, &sheet).map(|_| ()).map_err(|error| error.kind());
+        for path in folders.iter().rev() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(opened, Ok(()));
+    }
+
+    /// A packed library that isn't a regular file is refused before it is opened.
     #[test]
     fn a_packed_symbol_library_must_be_a_regular_file() {
         let root = tempfile::tempdir().unwrap();
