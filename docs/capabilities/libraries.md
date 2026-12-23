@@ -7,7 +7,7 @@
 - Bundled Basic components, Power and Simulation native libraries with ordinary component instances, explicit
   global-terminal roles and editable instance defaults.
 - 30 Basic components symbols, 11 Power symbols and two independent Simulation source symbols.
-- 18 original SMD and plated-header footprint definitions.
+- 22 original SMD and plated-header footprint definitions.
 - Saved built-in library switches and configurable typed placement filters.
 - Native generic part/package/MPN selection, typed exact/min/max/range/one-of requirements with
   canonical units and compatibility findings, and complete pinned dependencies survive offline
@@ -130,13 +130,16 @@ unknown; electrical rule checking does not yet consume them.
 The **Parts Library** workspace browses native libraries with search/Type, nested and
 flat orderable parts, native previews, revisions and dependencies. Desktop source
 actions include remembered folders, refresh/relocate, bundle installation into
-unused folders, removal and confirmed system-trash deletion of whole libraries, plus individual
-generic/orderable identities on Unix desktop with dependency and open-document
-guards. Browser folder/bundle
+unused folders, removal and confirmed system-trash deletion of whole libraries. Individual
+parts, symbols and footprints can be
+[deleted on Linux, macOS and Windows](../libraries/native-library-sources.md)
+with dependency and open-document guards. Browser folder/bundle
 reads remember names that need reopening after reload. See
 [native library sources](../libraries/native-library-sources.md) for platform limits. Share ›
-Export writes the selected library to one bundle file. Disabled planned controls
-do not yet provide comparison or connections.
+Export writes the selected library to one bundle file. **Add to comparison** on two generic or
+orderable part rows opens a [Comparison tab](../libraries/native-library-sources.md)
+beside the results. **Add connection** connects a
+[Git library](../libraries/library-workspace.md) on desktop.
 Desktop New library, New symbol/footprint, Edit and Edit copy use the existing
 authoring workspaces; Publish writes immutable native revisions into writable
 registered folders. Browser publishing remains unavailable.
