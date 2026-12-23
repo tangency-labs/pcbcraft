@@ -2,6 +2,7 @@
 use super::*;
 use pcbcraft_chrome::units::{self, Unit};
 use pcbcraft_chrome::{automation, controls};
+use pcbcraft_engine::{authoring::Primitive, schematic::ElectricalType};
 
 /// Shown below the reference offset fields when the default pad clearance trims the reference.
 pub(super) const REFERENCE_CLIPPED: &str = "This reference may violate the default pad clearance";
@@ -11,6 +12,40 @@ const DEFAULT_TOLERANCE_NM: i64 = 50_000;
 
 /// Shown below Fill when None is chosen for artwork whose stroke is zero, which Apply refuses.
 pub(super) const UNFILLED_NEEDS_STROKE: &str = "Set a stroke above 0 mm to remove the fill";
+
+/// The attributes that keep a power symbol off the board, the bill of materials and the
+/// pick-and-place files, as the bundled Power symbols set them. Without the first, Update PCB
+/// would ask for a footprint.
+const POWER_EXCLUSIONS: [&str; 3] = ["exclude_from_board", "exclude_from_bom", "exclude_from_position_files"];
+
+/// A symbol pin offered as the power pin. Pins that several units share are listed once.
+#[derive(Debug)]
+struct PowerPin {
+    number: String,
+    name: Option<String>,
+    electrical_type: ElectricalType,
+}
+
+/// The symbol's pins in drawing order, the active unit first.
+fn power_pins(item: &Item) -> Vec<PowerPin> {
+    let mut pins: Vec<PowerPin> = Vec::new();
+    for primitive in item.objects.values().chain(item.other_units.values().flat_map(|objects| objects.values())) {
+        if let Primitive::Pin { number, name, electrical_type, .. } = primitive
+            && !pins.iter().any(|pin| pin.number == *number)
+        {
+            pins.push(PowerPin { number: number.clone(), name: name.clone(), electrical_type: *electrical_type });
+        }
+    }
+    pins
+}
+
+/// The pin that **Power symbol** selects when it is turned on; the designer can choose another
+/// one before Apply. A power input comes first, as on the bundled Power symbols; a power output
+/// gets no preference, since the symbol names a net and doesn't drive it. Without a power input
+/// it is the first pin. Returns `None` only for a symbol without pins.
+fn default_power_pin(pins: &[PowerPin]) -> Option<&PowerPin> {
+    pins.iter().find(|pin| pin.electrical_type == ElectricalType::PowerIn).or_else(|| pins.first())
+}
 
 #[derive(Debug)]
 pub(super) struct Draft {
@@ -24,6 +59,10 @@ pub(super) struct Draft {
     /// taken, ignoring stored custom settings: a newly enabled or re-enabled custom setting
     /// starts from its current default, never from the override it replaces.
     assembly_label: Option<pcbcraft_engine::board::definition::ResolvedAssemblyLabel>,
+    /// Pins offered as the power pin; filled for symbol definition metadata only.
+    power_pins: Vec<PowerPin>,
+    /// The symbol has a simulation model, which a power symbol can't have.
+    simulated: bool,
 }
 impl Draft {
     /// Capture the selected primitive or definition metadata with its document authority.
@@ -59,7 +98,18 @@ impl Draft {
                 definition.assembly_label = None;
                 definition.assembly_label()
             });
-        Self { revision, object, kind: item.kind, original: value.clone(), value, numbers: BTreeMap::new(), assembly_label }
+        let power_pins = if object.is_none() && item.kind == Kind::Symbol { power_pins(item) } else { Vec::new() };
+        Self {
+            revision,
+            object,
+            kind: item.kind,
+            original: value.clone(),
+            value,
+            numbers: BTreeMap::new(),
+            assembly_label,
+            power_pins,
+            simulated: item.simulation.is_some(),
+        }
     }
     /// The edited JSON value, for harness tests of the property controls.
     #[cfg(test)]
@@ -95,6 +145,8 @@ impl Draft {
             hidden.push("category");
             // `default_fields` shows these grouped by field.
             hidden.push("defaults");
+            // Shown as a checkbox and a pin choice; see `power_symbol`.
+            hidden.push("behavior");
         }
         if self.kind == Kind::Footprint {
             // Footprint artwork offers only the fills it can hold; see `footprint_fill`.
@@ -225,6 +277,7 @@ impl Draft {
         }
         let old_shape = self.value["pad"]["shape"].clone();
         fields(ui, &mut self.value, &mut self.numbers, "", expanded, &hidden, scope);
+        self.power_symbol(ui, scope);
         if let Some(defaults) = self.value.pointer_mut("/symbol_settings/defaults") {
             default_fields(ui, defaults, &mut self.numbers, expanded, scope);
         }
@@ -261,6 +314,69 @@ impl Draft {
                     }
                 }
             }
+        }
+    }
+
+    /// Show whether the symbol is a power symbol and, if so, which pin its Value names the net of.
+    /// The checkbox is disabled, with the reason on hover, while the symbol has no pin or has a
+    /// simulation model. Other selections show nothing. The controls are published as
+    /// `{scope}:power_symbol` and `{scope}:power_pin`, each pin as `{scope}:power_pin:{number}`.
+    fn power_symbol(&mut self, ui: &mut Ui, scope: &str) {
+        if self.value.get("symbol_settings").is_none() {
+            return;
+        }
+        let mut power = !self.value["symbol_settings"]["behavior"].is_null();
+        let refusal = if power {
+            None
+        } else if self.simulated {
+            Some("A symbol with a simulation model can't be a power symbol.")
+        } else if self.power_pins.is_empty() {
+            Some("Add a pin first; it carries the net.")
+        } else {
+            None
+        };
+        let response = ui
+            .add_enabled_ui(refusal.is_none(), |ui| controls::named_checkbox(ui, &mut power, "Power symbol", format!("{scope}:power_symbol")))
+            .inner;
+        if response.on_disabled_hover_text(refusal.unwrap_or_default()).changed() {
+            self.set_power(power);
+        }
+        if let Some(Value::String(terminal)) = self.value.pointer_mut("/symbol_settings/behavior/terminal") {
+            let options = self
+                .power_pins
+                .iter()
+                .map(|pin| {
+                    let text = pin.name.as_ref().map_or_else(|| pin.number.clone(), |name| format!("{} · {name}", pin.number));
+                    (pin.number.as_str(), text)
+                })
+                .collect::<Vec<_>>();
+            properties::named_choice(ui, "Power pin", egui::Id::unique("power_pin"), terminal, &options, &format!("{scope}:power_pin"));
+        }
+    }
+
+    /// Turn the power role on or off in this draft, together with [`POWER_EXCLUSIONS`]. Going back
+    /// to the role the draft started with restores its stored role and exclusions, so turning the
+    /// role on and off again leaves nothing to apply.
+    fn set_power(&mut self, power: bool) {
+        let original = &self.original["symbol_settings"];
+        let unchanged = power != original["behavior"].is_null();
+        let settings = &mut self.value["symbol_settings"];
+        settings["behavior"] = if unchanged {
+            original["behavior"].clone()
+        } else if power {
+            default_power_pin(&self.power_pins).map_or(Value::Null, |pin| json!({"type":"power","terminal":pin.number}))
+        } else {
+            Value::Null
+        };
+        if settings["defaults"].is_null() {
+            settings["defaults"] = json!(pcbcraft_engine::library::Defaults::default());
+        }
+        for key in POWER_EXCLUSIONS {
+            let stored = original["defaults"]["metadata"]["attributes"][key].as_bool().unwrap_or_default();
+            settings["defaults"]["metadata"]["attributes"][key] = json!(if unchanged { stored } else { power });
+        }
+        if original["defaults"].is_null() && settings["defaults"] == json!(pcbcraft_engine::library::Defaults::default()) {
+            settings["defaults"] = Value::Null;
         }
     }
 
@@ -620,7 +736,6 @@ fn label(path: &str) -> String {
         return if axis == "x_nm" { "Reference X offset (mm)" } else { "Reference Y offset (mm)" }.into();
     }
     match path {
-        "symbol_settings.behavior.terminal" => return "Power pin".into(),
         "symbol_settings.defaults.metadata.attributes.do_not_populate" => return "Do not populate".into(),
         "symbol_settings.defaults.metadata.attributes.exclude_from_board" => return "Exclude from board".into(),
         "symbol_settings.defaults.metadata.attributes.exclude_from_bom" => return "Exclude from bill of materials".into(),
@@ -1006,6 +1121,121 @@ mod default_field_tests {
         for &object in item.objects.keys() {
             Draft::new(&item, Some(object), 0).action().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod power_symbol_tests {
+    use super::*;
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT as _, Queryable},
+    };
+
+    fn harness(item: &Item) -> Harness<'static, Draft> {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(280., 900.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, false, false, "test_definition"), Draft::new(item, None, 0));
+        h.run();
+        h
+    }
+
+    fn click(h: &mut Harness<'_, Draft>, label: &str) {
+        h.get_by_label(label).click();
+        h.run();
+    }
+
+    /// Apply the draft to a session of `item` and return the result.
+    fn applied(item: Item, draft: &Draft) -> Item {
+        let mut session = Session::new(item, false).unwrap();
+        session.execute(0, draft.action().unwrap()).unwrap();
+        (*session.snapshot()).clone()
+    }
+
+    /// Turning the role on also keeps the symbol off the board, as bundled Power symbols are;
+    /// turning it off in a later edit makes the symbol an ordinary board part again.
+    #[test]
+    fn the_role_and_its_exclusions_change_together() {
+        let item = Item::new(Kind::Symbol).unwrap();
+        let mut h = harness(&item);
+        assert!(h.query_by_label("Power pin").is_none());
+        click(&mut h, "Power symbol");
+        h.get_by_label("Power pin");
+        let power = applied(item, h.state());
+        let symbol = power.symbol().unwrap();
+        assert!(symbol.power_terminal().is_some());
+        let attributes = &power.defaults.as_ref().unwrap().metadata.attributes;
+        assert!(attributes.exclude_from_board && attributes.exclude_from_bom && attributes.exclude_from_position_files);
+        assert!(!attributes.exclude_from_simulation && !attributes.do_not_populate);
+
+        let mut h = harness(&power);
+        click(&mut h, "Power symbol");
+        assert!(h.query_by_label("Power pin").is_none());
+        let ordinary = applied(power, h.state());
+        assert_eq!(ordinary.behavior, None);
+        assert_eq!(ordinary.defaults, Some(pcbcraft_engine::library::Defaults::default()));
+    }
+
+    /// Changing one's mind before Apply leaves nothing to apply, from either starting role.
+    #[test]
+    fn toggling_twice_leaves_the_draft_clean() {
+        let ordinary = Item::new(Kind::Symbol).unwrap();
+        let mut power = ordinary.clone();
+        power.behavior = Some(pcbcraft_engine::library::Behavior::Power { terminal: "2".into() });
+        for item in [ordinary, power] {
+            let mut h = harness(&item);
+            assert!(!h.state().dirty());
+            click(&mut h, "Power symbol");
+            assert!(h.state().dirty());
+            click(&mut h, "Power symbol");
+            assert!(!h.state().dirty(), "{:?}", item.behavior);
+        }
+    }
+
+    /// A symbol without pins, or with a simulation model, can't be turned into a power symbol.
+    #[test]
+    fn the_checkbox_is_disabled_when_the_role_is_impossible() {
+        let mut bare = Item::new(Kind::Symbol).unwrap();
+        bare.objects.retain(|_, primitive| !matches!(primitive, Primitive::Pin { .. }));
+        let app = PcbApp::default();
+        let simulated = Item::from_symbol(&app.session.libraries().latest_symbol("simulation", "npn").unwrap()).unwrap();
+        for item in [bare, simulated] {
+            let mut h = harness(&item);
+            assert!(h.get_by_label("Power symbol").accesskit_node().is_disabled());
+            click(&mut h, "Power symbol");
+            assert!(!h.state().dirty());
+        }
+        let footprint = harness(&Item::new(Kind::Footprint).unwrap());
+        assert!(footprint.query_by_label("Power symbol").is_none());
+    }
+
+    /// A power input is suggested before earlier pins, a power output is not, and without either
+    /// the first pin is.
+    #[test]
+    fn a_power_input_is_the_suggested_pin() {
+        let pins = |types: &[ElectricalType]| {
+            (1..)
+                .zip(types)
+                .map(|(number, &electrical_type)| PowerPin { number: number.to_string(), name: None, electrical_type })
+                .collect::<Vec<_>>()
+        };
+        for (types, expected) in [
+            (&[ElectricalType::Passive, ElectricalType::PowerOut, ElectricalType::PowerIn, ElectricalType::PowerIn][..], Some("3")),
+            (&[ElectricalType::Passive, ElectricalType::PowerOut], Some("1")),
+            (&[], None),
+        ] {
+            assert_eq!(default_power_pin(&pins(types)).map(|pin| pin.number.as_str()), expected, "{types:?}");
+        }
+    }
+
+    /// A pin that several units show is offered once.
+    #[test]
+    fn pins_shared_between_units_are_listed_once() {
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        let shared = item.objects[&1].clone();
+        item.other_units.insert("second".into(), [(9, shared)].into());
+        assert_eq!(power_pins(&item).iter().map(|pin| pin.number.as_str()).collect::<Vec<_>>(), ["1", "2"]);
     }
 }
 

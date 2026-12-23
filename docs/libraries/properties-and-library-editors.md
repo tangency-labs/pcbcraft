@@ -382,6 +382,33 @@ clears the mark. Placed castellated pads are read-only in Pad Properties; edit
 the library definition instead. This mark does not authorize edge clearance
 exceptions or change fabrication files.
 
+## Make a power symbol
+
+A power symbol names its net across the whole schematic with its **Value**, like
+the bundled `+3V3` and `GND`. To make your own:
+
+1. Clear the canvas selection, or choose the definition in the Browser, so
+   Properties shows **Definition**.
+2. Turn on **Power symbol**.
+3. Check **Power pin**, the pin that carries the net. PCBcraft suggests the first
+   pin with the electrical type Power in, or else the first pin.
+4. Set **Value** to the net name, such as `+3V3_SENSOR`, and choose
+   **Apply**.
+
+Turning it on also turns on **Exclude from board**, **Exclude from bill of
+materials** and **Exclude from pick-and-place files**, as on the bundled power
+symbols. Without **Exclude from board**, Update PCB would ask for a footprint.
+You can change these before **Apply**. Turning **Power symbol** off makes the
+symbol ordinary again and turns the three exclusions off. Each **Apply** is one
+Undo step.
+
+The checkbox is disabled while the symbol has no pins, and for a symbol with a
+simulation model. Symbols already placed in a project keep the revision they were
+placed with.
+
+Live MCP targets are `definition_properties:{view}:{unit}:definition:power_symbol`
+and `…:power_pin`, with one option per pin at `…:power_pin:{number}`.
+
 ## Pin type labels
 
 The Symbol Editor writes each pin's electrical type (Input, Output, Power in,
