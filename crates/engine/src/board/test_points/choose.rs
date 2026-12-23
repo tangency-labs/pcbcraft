@@ -23,6 +23,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -34,6 +35,121 @@ pub const CHOOSE_TEST_POINTS: &str = "pcb.choose_test_points";
 pub const MAX_PER_NET: u64 = 100;
 /// Most nets one request can name.
 pub const MAX_NETS: usize = 4_096;
+
+/// Most comparisons one request may make: a pad or via against a part, a mark, a chosen point or
+/// an edge of the board outline, which counts as [`EDGE_WORK`] of them.
+/// The editor previews a request on its own thread and a live client waits for the reply, so the
+/// work has to end well inside the two seconds a live client waits. A request at this bound
+/// measured a few tenths of a second in a release build.
+const MAX_WORK: u64 = 30_000_000;
+
+/// The comparisons one edge of the board outline counts as. A pad or via is measured against
+/// every edge of a closed outline, and one such measurement took 40 to 50 times as long as a
+/// counted comparison in a release build: 2048 pads against 256 edges took 0.4 s.
+const EDGE_WORK: usize = 50;
+
+/// The survey of several nets ran out of work.
+const SURVEY_OF_NETS: &str = "Surveying the pads and vias of these nets takes too much work; nothing was marked. Name fewer nets in `nets`; asking for fewer points with `per_net` does not help, because the survey does not depend on it.";
+/// The survey of one net ran out of work: no request for this net is smaller.
+const SURVEY_OF_ONE_NET: &str = "Surveying the pads and vias of this net takes too much work; nothing was marked. The automatic choice is not available for this net under the current limits, and asking for fewer points with `per_net` does not help. Its pads and vias can still be marked one at a time with `pcb.set_test_point`.";
+/// The pick for several nets ran out of work.
+const PICK_OF_NETS: &str =
+    "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`, or ask for fewer points with `per_net`.";
+/// The pick for one net ran out of work.
+const PICK_OF_ONE_NET: &str = "Choosing the test points of this net takes too much work; nothing was marked. Ask for fewer points with `per_net`, or mark its pads and vias one at a time with `pcb.set_test_point`.";
+/// The first round of a pick of several nets ran out of work, or a pick of one point each:
+/// every `per_net` needs that round.
+const PICK_FIRST_OF_NETS: &str = "Choosing the first test point of each net takes too much work; nothing was marked. Name fewer nets in `nets`; asking for fewer points with `per_net` does not help, because every request needs that first point.";
+/// The first round of a pick of one net ran out of work, or a pick of one point: no request
+/// for this net is smaller.
+const PICK_FIRST_OF_ONE_NET: &str = "Choosing the first test point of this net takes too much work; nothing was marked. The automatic choice is not available for this net under the current limits, and asking for fewer points with `per_net` does not help, because every request needs that first point. Its pads and vias can still be marked one at a time with `pcb.set_test_point`.";
+/// The report is over [`MAX_REPORT_BYTES`].
+const REPORT_TOO_LONG: &str = "The report of these test points is too long; nothing was marked. Name fewer nets in `nets`.";
+
+/// What still makes a request smaller after the command refused it for its size. A caller that
+/// offers a next step reads this, so that it offers only what the nets the command resolved
+/// and the step that ran out allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Remedy {
+    /// The request covers several nets, and one for fewer of them takes less work.
+    pub fewer_nets: bool,
+    /// Fewer points for each net take less work: the pick ran out, not the survey.
+    pub fewer_points: bool,
+}
+
+impl Remedy {
+    /// The remedy of a refusal `pcb.choose_test_points` made for the size of a request, or `None`
+    /// for any other error. The command resolves the nets, so a request without `nets` on a
+    /// board where one net has two or more pads is a request for one net.
+    pub fn of(error: &CommandError) -> Option<Self> {
+        let CommandError::CapExceeded(refusal) = error else {
+            return None;
+        };
+        let (fewer_nets, fewer_points) = match refusal.as_str() {
+            SURVEY_OF_NETS | PICK_FIRST_OF_NETS | REPORT_TOO_LONG => (true, false),
+            SURVEY_OF_ONE_NET | PICK_FIRST_OF_ONE_NET => (false, false),
+            PICK_OF_NETS => (true, true),
+            PICK_OF_ONE_NET => (false, true),
+            _ => return None,
+        };
+        Some(Self { fewer_nets, fewer_points })
+    }
+}
+
+/// The step of a request that takes comparisons: the survey of the board, then the pick.
+#[derive(Clone, Copy)]
+enum Phase {
+    /// Sorting the pads and vias of the nets. Its work does not depend on `per_net`.
+    Survey,
+    /// Choosing among the candidates. Its first round looks for the first point of each net and
+    /// is the same for every `per_net`; only the rounds after it grow with `per_net`.
+    Pick,
+}
+
+/// The comparisons a request may still make. The survey and the pick loop take from it before
+/// each scan, so a request that needs more stops there and not after the work is done.
+struct Work {
+    /// The comparisons left.
+    left: Cell<u64>,
+    /// What the refusal says when none are left: the advice that can help at this point.
+    refusal: Cell<&'static str>,
+}
+
+impl Work {
+    /// A budget of `steps` comparisons for `phase` of a request that covers `nets` nets with
+    /// `per_net` points each. The refusal advises only what makes that phase smaller: fewer nets
+    /// when there are several, fewer points only in the pick and only above one, and single
+    /// marks when one net alone is too much. The pick starts with `per_net` 1 and widens its
+    /// advice with [`Work::advise`] once its first round is done.
+    fn new(steps: u64, phase: Phase, nets: usize, per_net: usize) -> Self {
+        let work = Self { left: Cell::new(steps), refusal: Cell::new(SURVEY_OF_NETS) };
+        work.advise(phase, nets, per_net);
+        work
+    }
+
+    /// Set the refusal to the advice that helps `phase` of a request for `nets` nets, where
+    /// `per_net` is the most points per net that the work still to come depends on.
+    fn advise(&self, phase: Phase, nets: usize, per_net: usize) {
+        self.refusal.set(match (phase, nets > 1, per_net > 1) {
+            (Phase::Survey, true, _) => SURVEY_OF_NETS,
+            (Phase::Survey, false, _) => SURVEY_OF_ONE_NET,
+            (Phase::Pick, true, true) => PICK_OF_NETS,
+            (Phase::Pick, true, false) => PICK_FIRST_OF_NETS,
+            (Phase::Pick, false, true) => PICK_OF_ONE_NET,
+            (Phase::Pick, false, false) => PICK_FIRST_OF_ONE_NET,
+        });
+    }
+
+    /// Take the `steps` comparisons of one scan.
+    ///
+    /// # Errors
+    /// `CapExceeded` once the request has none left, with the advice of its phase.
+    fn spend(&self, steps: usize) -> Result<(), CommandError> {
+        let left = u64::try_from(steps).ok().and_then(|steps| self.left.get().checked_sub(steps));
+        self.left.set(left.ok_or_else(|| CommandError::CapExceeded(self.refusal.get().into()))?);
+        Ok(())
+    }
+}
 
 /// The limits and scope of one request.
 struct Request {
@@ -168,6 +284,8 @@ struct Limits<'a> {
     request: &'a Request,
     parts: Vec<Part>,
     outline: Outline,
+    /// The comparisons one scan of `outline` takes; none when it answers without a scan.
+    outline_work: usize,
 }
 
 /// The largest circle round `center` inside every contour, as a diameter in nanometers.
@@ -190,15 +308,20 @@ struct Survey {
 }
 
 impl Survey {
-    /// Sort every pad and via with a net into marks, candidates and refusals.
+    /// Sort every pad and via on a net in `wanted` into marks, candidates and refusals. Marks on
+    /// every net are collected as occupied, and every part stays an obstacle. Each candidate
+    /// takes comparisons from `work` as [`Net::offer`] measures it.
     ///
     /// # Errors
-    /// A message when the net of routed copper cannot be resolved.
-    fn capture(view: BoardView<'_>, request: &Request) -> Result<Self, String> {
+    /// `Unavailable` when the net of routed copper cannot be resolved, and `CapExceeded` when
+    /// `work` runs out.
+    fn capture(view: BoardView<'_>, request: &Request, wanted: &BTreeMap<usize, String>, work: &Work) -> Result<Self, CommandError> {
         let faces = view.setup().map_or([None; 2], aperture_copper_faces);
         let layer = faces[usize::from(request.side == Side::Back)];
         let probed = |side: Side| faces[usize::from(side == Side::Back)];
-        let limits = Limits { request, parts: request.parts(view), outline: view.outline_edges() };
+        let outline = view.outline_edges();
+        let outline_work = outline.copper_scan_edges().saturating_mul(EDGE_WORK);
+        let limits = Limits { request, parts: request.parts(view), outline, outline_work };
         let mut survey = Self { nets: BTreeMap::new(), occupied: Vec::new() };
         for footprint in view.footprints() {
             let Some(placement) = view.placement(&footprint.id) else { continue };
@@ -213,6 +336,9 @@ impl Survey {
                     survey.occupied.push(pad.center);
                 }
                 let (Some(membership), Some(target)) = (pad.net_membership, Pad::parse(&footprint.id, &pad.number)) else { continue };
+                if !wanted.contains_key(&membership) {
+                    continue;
+                }
                 let net = survey.nets.entry(membership).or_default();
                 let open = |side: Side| pad.solder_mask_opening(side, probed(side));
                 // A kept mark counts only where its copper is exposed. The request's land, spacing
@@ -244,16 +370,17 @@ impl Survey {
                 };
                 let land_nm = open_circle(pad.center, &[&opening, &copper]);
                 let candidate = Candidate { target: Target::Pad(target), at: pad.center, rank, land_nm };
-                net.offer(candidate, own, &copper, Some(&footprint.id), &limits);
+                net.offer(candidate, own, &copper, Some(&footprint.id), &limits, work)?;
             }
         }
-        let members = view.copper_query_memberships(&view.project().board_intent_memberships())?;
+        let members = view.copper_query_memberships(&view.project().board_intent_memberships()).map_err(CommandError::Unavailable)?;
         for via in view.vias() {
             let mark = request.marked(via.test_points);
             if mark.is_some_and(|sides| covers(sides, request.side)) {
                 survey.occupied.push(via.at);
             }
-            // A via on copper that reaches no pad belongs to no net a fixture could test.
+            // A via on copper that reaches no pad belongs to no net a fixture could test, and a
+            // via of a net outside the request has no entry.
             let Some(net) = members.get(&via.id).and_then(|member| survey.nets.get_mut(member)) else { continue };
             let open = |side: Side| {
                 view.via_on_face(via, side == Side::Back)
@@ -269,7 +396,7 @@ impl Survey {
             }
             let candidate = Candidate { target: Target::Via(via.id), at: via.at, rank: Rank::Via, land_nm: via.diameter_nm };
             let copper = Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
-            net.offer(candidate, false, &copper, None, &limits);
+            net.offer(candidate, false, &copper, None, &limits, work)?;
         }
         for net in survey.nets.values_mut() {
             net.candidates.sort_by_key(|candidate| (candidate.rank, -candidate.land_nm, candidate.at.y_nm, candidate.at.x_nm));
@@ -292,58 +419,84 @@ impl Survey {
     /// net gets its first point before any gets a second, and nets with few candidates go first.
     /// A net blocked only by one pick moves that pick to another candidate of its own net. The
     /// place it leaves can serve a net that went without, so those are tried again after a move.
-    fn pick(&self, wanted: &[usize], request: &Request) -> Vec<Pick> {
+    ///
+    /// # Errors
+    /// `CapExceeded` when `work` runs out before the last point is found.
+    fn pick(&self, wanted: &[usize], request: &Request, work: &Work) -> Result<Vec<Pick>, CommandError> {
         let mut order: Vec<(usize, &Net)> = wanted.iter().filter_map(|id| Some((*id, self.nets.get(id)?))).collect();
         order.sort_by_key(|(id, net)| (net.candidates.len(), *id));
         let mut picks: Vec<Pick> = Vec::new();
         let mut moved = false;
         let mut reached: BTreeMap<usize, usize> = order.iter().map(|(id, net)| (*id, net.kept)).collect();
         for round in 0..request.per_net {
+            // The first round looks for the first point of each net: every `per_net` needs it.
+            work.advise(Phase::Pick, wanted.len(), if round == 0 { 1 } else { request.per_net });
             for (id, _) in &order {
                 // The count stays below the round once a net runs out, so it is not searched again.
                 let Some(count) = reached.get_mut(id).filter(|count| **count == round) else { continue };
-                if let Some(displaced) = self.serve(&mut picks, *id, request.spacing_nm) {
+                if let Some(displaced) = self.serve(&mut picks, *id, request.spacing_nm, work)? {
                     *count += 1;
                     moved |= displaced;
                 }
             }
         }
+        // The rounds after the first took work that a lower `per_net` leaves for the passes below.
+        work.advise(Phase::Pick, wanted.len(), request.per_net);
         // Only a move opens a place. Each further pass needs a point from the one before, so this ends.
         while std::mem::take(&mut moved) {
             for (id, _) in &order {
                 let Some(count) = reached.get_mut(id).filter(|count| **count < request.per_net) else { continue };
-                if self.serve(&mut picks, *id, request.spacing_nm).is_some() {
+                if self.serve(&mut picks, *id, request.spacing_nm, work)?.is_some() {
                     *count += 1;
                     // The net may lack more points, so it gets another pass.
                     moved = true;
                 }
             }
         }
-        picks
+        Ok(picks)
     }
 
     /// Add a point for `net`, moving one pick out of its way when no candidate is free. Returns
     /// whether a pick moved, or `None` when the net cannot get a point.
-    fn serve(&self, picks: &mut Vec<Pick>, net: usize, spacing_nm: i64) -> Option<bool> {
-        if let Some(candidate) = self.free(picks, net, spacing_nm) {
+    ///
+    /// # Errors
+    /// `CapExceeded` when `work` runs out.
+    fn serve(&self, picks: &mut Vec<Pick>, net: usize, spacing_nm: i64, work: &Work) -> Result<Option<bool>, CommandError> {
+        if let Some(candidate) = self.free(picks, net, spacing_nm, work)? {
             picks.push(Pick { net, candidate });
-            return Some(false);
+            return Ok(Some(false));
         }
-        let (blocker, moved, candidate) = self.make_room(picks, net, spacing_nm)?;
-        picks.get_mut(blocker)?.candidate = moved;
+        let Some((blocker, moved, candidate)) = self.make_room(picks, net, spacing_nm, work)? else { return Ok(None) };
+        let Some(blocking) = picks.get_mut(blocker) else { return Ok(None) };
+        blocking.candidate = moved;
         picks.push(Pick { net, candidate });
-        Some(true)
+        Ok(Some(true))
+    }
+
+    /// The comparisons one candidate takes: every mark and every pick, and one for itself.
+    fn scan(&self, picks: &[Pick]) -> usize {
+        self.occupied.len() + picks.len() + 1
     }
 
     /// The best candidate of `net` that keeps the spacing to every mark and pick.
-    fn free(&self, picks: &[Pick], net: usize, spacing_nm: i64) -> Option<usize> {
-        let candidates = &self.nets.get(&net)?.candidates;
-        (0..candidates.len()).find(|index| {
-            let pick = Pick { net, candidate: *index };
-            self.clear_of_marks(pick, spacing_nm)
-                && !picks.iter().any(|other| other.net == net && other.candidate == *index)
-                && candidates.get(*index).is_some_and(|candidate| self.neighbours(picks, candidate.at, spacing_nm).is_empty())
-        })
+    ///
+    /// # Errors
+    /// `CapExceeded` when `work` runs out.
+    fn free(&self, picks: &[Pick], net: usize, spacing_nm: i64, work: &Work) -> Result<Option<usize>, CommandError> {
+        let Some(found) = self.nets.get(&net) else { return Ok(None) };
+        // One pass finds the net's own picks, so a candidate that is taken costs no scan.
+        work.spend(picks.len() + 1)?;
+        let taken: BTreeSet<usize> = picks.iter().filter(|pick| pick.net == net).map(|pick| pick.candidate).collect();
+        for (index, candidate) in found.candidates.iter().enumerate() {
+            if taken.contains(&index) {
+                continue;
+            }
+            work.spend(self.scan(picks))?;
+            if self.clear_of_marks(Pick { net, candidate: index }, spacing_nm) && self.neighbours(picks, candidate.at, spacing_nm).is_empty() {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether a candidate keeps the spacing to the points marked before this request.
@@ -353,19 +506,27 @@ impl Survey {
 
     /// Find a candidate of `net` blocked by one pick that can move out of the way: the pick's
     /// position in `picks`, its new candidate, and the candidate of `net` this frees.
-    fn make_room(&self, picks: &[Pick], net: usize, spacing_nm: i64) -> Option<(usize, usize, usize)> {
-        let candidates = &self.nets.get(&net)?.candidates;
-        candidates.iter().enumerate().find_map(|(index, candidate)| {
+    ///
+    /// # Errors
+    /// `CapExceeded` when `work` runs out.
+    fn make_room(&self, picks: &[Pick], net: usize, spacing_nm: i64, work: &Work) -> Result<Option<(usize, usize, usize)>, CommandError> {
+        let Some(found) = self.nets.get(&net) else { return Ok(None) };
+        for (index, candidate) in found.candidates.iter().enumerate() {
+            work.spend(self.scan(picks))?;
             let wanted = Pick { net, candidate: index };
-            let &[blocker] = self.neighbours(picks, candidate.at, spacing_nm).as_slice() else { return None };
-            let blocking = *picks.get(blocker)?;
+            let &[blocker] = self.neighbours(picks, candidate.at, spacing_nm).as_slice() else { continue };
+            let Some(blocking) = picks.get(blocker).copied() else { continue };
             if blocking.net == net || !self.clear_of_marks(wanted, spacing_nm) {
-                return None;
+                continue;
             }
             let mut others = picks.to_vec();
-            *others.get_mut(blocker)? = wanted;
-            Some((blocker, self.free(&others, blocking.net, spacing_nm)?, index))
-        })
+            let Some(place) = others.get_mut(blocker) else { continue };
+            *place = wanted;
+            if let Some(moved) = self.free(&others, blocking.net, spacing_nm, work)? {
+                return Ok(Some((blocker, moved, index)));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -376,21 +537,43 @@ impl Net {
     }
 
     /// Add a candidate, or count why it fails the request's limits. `own` is set for a pad whose
-    /// part covers the probed face; `footprint` is the part its pad belongs to.
-    fn offer(&mut self, candidate: Candidate, own: bool, copper: &Contour, footprint: Option<&str>, limits: &Limits<'_>) {
+    /// part covers the probed face; `footprint` is the part its pad belongs to. The candidate
+    /// takes one comparison from `work`, one per part only when it is measured against them, and
+    /// the work of the outline scan only when no part refuses it first.
+    ///
+    /// # Errors
+    /// `CapExceeded` when `work` runs out.
+    fn offer(
+        &mut self,
+        candidate: Candidate,
+        own: bool,
+        copper: &Contour,
+        footprint: Option<&str>,
+        limits: &Limits<'_>,
+        work: &Work,
+    ) -> Result<(), CommandError> {
+        work.spend(1)?;
         let reason = if candidate.land_nm < limits.request.land_nm {
             Reason::LandTooSmall
         } else if own {
             Reason::UnderOwnPart
-        } else if limits.parts.iter().any(|part| Some(part.footprint.as_str()) != footprint && part.blocks(copper, limits.request.part_nm)) {
-            Reason::NearPart
-        } else if !limits.outline.allows_copper(copper, limits.request.edge_nm) {
-            Reason::NearEdge
         } else {
-            self.candidates.push(candidate);
-            return;
+            // The scan may stop at the first part in the way, so this charge is an upper bound.
+            work.spend(limits.parts.len())?;
+            if limits.parts.iter().any(|part| Some(part.footprint.as_str()) != footprint && part.blocks(copper, limits.request.part_nm)) {
+                Reason::NearPart
+            } else {
+                // Every edge of a closed outline is measured, so the scan is paid for before it runs.
+                work.spend(limits.outline_work)?;
+                if limits.outline.allows_copper(copper, limits.request.edge_nm) {
+                    self.candidates.push(candidate);
+                    return Ok(());
+                }
+                Reason::NearEdge
+            }
         };
         self.refuse(reason);
+        Ok(())
     }
 }
 
@@ -445,7 +628,7 @@ const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
 /// `CapExceeded`, with the advice to name fewer nets.
 fn check_size(report: &Value, limit: usize) -> Result<(), CommandError> {
     if report.to_string().len() > limit {
-        return Err(CommandError::CapExceeded("The report of these test points is too long; nothing was marked. Name fewer nets in `nets`.".into()));
+        return Err(CommandError::CapExceeded(REPORT_TOO_LONG.into()));
     }
     Ok(())
 }
@@ -459,11 +642,12 @@ fn address(target: Target) -> Address {
 }
 
 /// The nets a request covers, with their names: those named in `nets`, or every net with two or
-/// more pads. A net with a single pad connects nothing, so it is only covered by name.
+/// more pads. A net with a single pad connects nothing, so it is only covered by name. A caller
+/// that offers a narrower request compares two of these.
 ///
 /// # Errors
 /// `InvalidParams` naming the first requested name that no placed pad carries.
-fn covered(view: BoardView<'_>, params: &Value) -> Result<BTreeMap<usize, String>, CommandError> {
+pub fn covered(view: BoardView<'_>, params: &Value) -> Result<BTreeMap<usize, String>, CommandError> {
     let mut pads = BTreeMap::<usize, (String, usize)>::new();
     for pad in view.footprints().flat_map(|footprint| footprint.pads) {
         if let (Some(member), Some(name)) = (pad.net_membership, pad.net) {
@@ -491,9 +675,17 @@ impl Session {
     ///
     /// # Errors
     /// A stale revision, an unknown board or net name, a board without a layer setup, copper whose
-    /// net cannot be resolved, and a report over [`MAX_REPORT_BYTES`] are refused before anything
-    /// changes.
+    /// net cannot be resolved, a choice that needs more than [`MAX_WORK`] comparisons, and a report
+    /// over [`MAX_REPORT_BYTES`] are refused before anything changes.
     pub(crate) fn choose_test_points(&mut self, params: &Value) -> Result<Value, CommandError> {
+        self.choose_test_points_within(params, MAX_WORK)
+    }
+
+    /// [`Self::choose_test_points`] with at most `max_work` comparisons.
+    ///
+    /// # Errors
+    /// The same refusals; `CapExceeded` when the survey or the choice needs more comparisons.
+    fn choose_test_points_within(&mut self, params: &Value, max_work: u64) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -503,9 +695,12 @@ impl Session {
         }
         let request = Request::parse(params)?;
         let names = covered(view, params)?;
-        let survey = Survey::capture(view, &request).map_err(CommandError::Unavailable)?;
+        let work = Work::new(max_work, Phase::Survey, names.len(), request.per_net);
+        let survey = Survey::capture(view, &request, &names, &work)?;
         let wanted: Vec<usize> = names.keys().copied().collect();
-        let picks = survey.pick(&wanted, &request);
+        // The pick goes on with what the survey left, under its own advice.
+        let work = Work::new(work.left.get(), Phase::Pick, names.len(), request.per_net);
+        let picks = survey.pick(&wanted, &request, &work)?;
         let report = report(&survey, &picks, &names, &request);
         check_size(&report, MAX_REPORT_BYTES)?;
 
