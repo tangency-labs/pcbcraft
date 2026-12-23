@@ -7,7 +7,9 @@ use std::sync::{
     mpsc::{self, Receiver, TryRecvError},
 };
 
-type Completion = Result<Option<Arc<Opened>>, String>;
+/// What a finished worker reports: a validated package, a cancelled picker, or the reason the
+/// file was refused.
+pub(super) type Completion = Result<Option<Arc<Opened>>, String>;
 
 #[derive(Debug)]
 struct Job {
@@ -23,7 +25,12 @@ pub(super) struct Started(Receiver<Completion>);
 
 /// Keep the picker slot until the worker finishes, even if its pane is closed.
 #[derive(Debug, Default)]
-pub(crate) struct Files(Option<Job>);
+pub(crate) struct Files(
+    Option<Job>,
+    /// What the next native picker answers in a test, instead of showing a dialog.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    std::sync::Mutex<Option<Option<std::path::PathBuf>>>,
+);
 
 impl Files {
     /// Only one picker or read can be active at a time.
@@ -65,10 +72,22 @@ impl Files {
         }
         let (send, result) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let stand_in = self.1.lock().ok().and_then(|mut pick| pick.take());
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("fabrication-review".into())
             .spawn(move || {
+                #[cfg(test)]
+                let path = match stand_in {
+                    Some(None) if path.is_none() => {
+                        let _ = send.send(Ok(None));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    Some(choice) => path.or(choice),
+                    None => path,
+                };
                 let _ = send.send(native(path, directory.as_deref(), expected.as_deref().map(Vec::as_slice)));
                 ctx.request_repaint();
             })
@@ -90,6 +109,20 @@ impl Files {
         self.0 = Some(Job { owner, binding: Arc::downgrade(binding), save, result: started.0 });
     }
 
+    /// Answer the next native picker with `choice`, `None` for Cancel, without showing it.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn stand_in_pick(&self, choice: Option<std::path::PathBuf>) {
+        if let Ok(mut pick) = self.1.lock() {
+            *pick = Some(choice);
+        }
+    }
+
+    /// Whether no picker or read is pending, so a test can wait for the worker's result.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn idle(&self) -> bool {
+        self.0.is_none()
+    }
+
     /// Leave a real worker result queued for the same tick as a project open.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn wait_for_ready_read(&mut self) -> Result<(), &'static str> {
@@ -100,6 +133,19 @@ impl Files {
         send.send(completion).map_err(|_| "could not queue read")?;
         job.result = result;
         Ok(())
+    }
+
+    /// Take a finished worker result out of the slot and return the call that puts it back, so
+    /// a test can run frames while the read still counts as pending.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn hold_ready_read(&mut self) -> Result<Box<dyn FnOnce()>, &'static str> {
+        let job = self.0.as_mut().ok_or("no pending read")?;
+        let completion = job.result.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "reader did not finish")?;
+        let (send, result) = mpsc::sync_channel(1);
+        job.result = result;
+        Ok(Box::new(move || {
+            let _ = send.send(completion);
+        }))
     }
 
     /// Release the slot and deliver at most one result to a live pane. Keep the automatic
@@ -122,7 +168,7 @@ impl Files {
 fn native(path: Option<std::path::PathBuf>, directory: Option<&std::path::Path>, expected: Option<&[u8]>) -> Completion {
     use std::io::Read;
     let Some(path) = path.or_else(|| {
-        let mut dialog = rfd::FileDialog::new().set_title("Open fabrication ZIP").add_filter("Fabrication ZIP", &["zip"]);
+        let mut dialog = rfd::FileDialog::new().set_title("Open PCBcraft fabrication ZIP").add_filter("Fabrication ZIP", &["zip"]);
         if let Some(directory) = directory {
             dialog = dialog.set_directory(directory);
         }
