@@ -755,7 +755,8 @@ impl PcbApp {
             return Some(format!("{name}: Git connections are read-only; use Refresh or Disconnect"));
         }
         // Checked after the busy test: an idle source missing from the catalog failed to load.
-        let failed = !data.is_some_and(|s| s["available"] == true);
+        // A folder whose last read failed counts too, even while its last loaded library is shown.
+        let failed = !data.is_some_and(|s| s["available"] == true) || self.library_sources.kept_last_loaded(id);
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(action, Action::Check) {
             let reason = if data.is_some_and(|s| s["builtin"] == true) {

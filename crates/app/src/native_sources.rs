@@ -20,6 +20,8 @@ pub(super) const STORAGE_KEY: &str = "pcbcraft.native-library-sources.v1";
 const MAX_STORAGE_BYTES: usize = 64 * 1024;
 /// Status of a library that loaded but would push the saved list past `MAX_STORAGE_BYTES`.
 pub(crate) const LIST_FULL_MESSAGE: &str = "Too many library folders to remember; remove one before adding another";
+/// Ends the status of a source whose folder could not be read while its last loaded library stays in use.
+const KEPT_LAST_LOADED: &str = " · Showing the library as last loaded. Refresh to try again.";
 
 /// Whether `registered` stays within `MAX_STORAGE_BYTES` with `registration` added, or replacing
 /// the registration of the same source. Free of `Sources`, so a worker can check a snapshot.
@@ -388,6 +390,11 @@ impl Sources {
         self.job.is_some()
     }
 
+    /// Whether the last read of `source` failed while its last loaded library stayed in use.
+    pub(super) fn kept_last_loaded(&self, source: &str) -> bool {
+        self.statuses.get(source).is_some_and(|status| status.ends_with(KEPT_LAST_LOADED))
+    }
+
     /// Shared desktop and live-editor exclusion. Adoption reads the catalog before editing
     /// the project, so even an ordinary refresh (not an install) must finish first.
     pub(super) fn command_refusal(&self, command: &str) -> Option<&'static str> {
@@ -494,8 +501,11 @@ impl Sources {
     }
 
     /// Consume a worker result only while its registration request is still current.
-    /// Failed reads make sources unavailable; revision history limits preserve their prior
-    /// availability. Refreshes never change pinned project copies or project history.
+    /// A folder that cannot be read keeps serving the library it last loaded and reports the
+    /// error with [`KEPT_LAST_LOADED`]; a source with nothing loaded just reports the error.
+    /// Readable content the catalog refuses makes the source unavailable, except that revision
+    /// history limits preserve its prior availability. Refreshes never change pinned project
+    /// copies or project history.
     /// Cancelled pickers restore their prior status only while the source request remains current.
     fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
         let result = self.job.as_ref().map(|job| job.receive.try_recv());
@@ -637,13 +647,13 @@ impl Sources {
                                 }
                             }
                             Err(error) => {
-                                if !preserve {
-                                    session.mark_library_unavailable(&job.source);
-                                }
                                 if let Some(name) = picked {
                                     self.failed_names.insert(job.source.clone(), name);
                                 }
-                                self.statuses.insert(job.source, error);
+                                // Nothing was read, so the catalog is left alone: an offline or denied
+                                // folder keeps the library it last loaded until a later read succeeds.
+                                let kept = !preserve && session.libraries().has_available_source(&job.source);
+                                self.statuses.insert(job.source, if kept { error + KEPT_LAST_LOADED } else { error });
                             }
                         }
                         ctx.request_repaint();

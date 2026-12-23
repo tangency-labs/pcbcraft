@@ -261,7 +261,7 @@ fn live_source_commands_share_parts_catalog_without_project_edits() {
 }
 
 /// Restored registrations perform bounded reads off-thread. Relocating a folder preserves item
-/// identity, and a failed refresh leaves the source unavailable instead of offering stale content.
+/// identity, and a failed read reports its error while the library last loaded stays in use.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn personal_folder_registration_restores_and_reports_missing_sources() {
@@ -292,8 +292,71 @@ fn personal_folder_registration_restores_and_reports_missing_sources() {
     let missing = root.path().join("missing").to_str().unwrap().to_owned();
     manager.load_path("folder".into(), missing, &egui::Context::default(), session.libraries().generation()).unwrap();
     pump(&mut manager, &mut session);
-    assert!(session.libraries().search("Workshop", None).is_empty());
-    assert_ne!(manager.statuses["folder"], "Available");
+    assert_eq!(session.libraries().search("Workshop", Some(Kind::Symbol)).len(), 1);
+    assert!(manager.statuses["folder"].ends_with(KEPT_LAST_LOADED));
+}
+
+/// A registered folder that goes away keeps serving the library it last loaded. The failed
+/// Refresh reports the error and leaves the project, its Undo history and the saved registration
+/// alone; the next Refresh reads the folder again once it is back.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_folder_refresh_keeps_the_last_loaded_library_until_the_folder_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("shared-parts");
+    std::fs::create_dir_all(folder.join("symbols")).unwrap();
+    for (path, text) in documents() {
+        std::fs::write(folder.join(path), text).unwrap();
+    }
+    let path = folder.to_str().unwrap().to_owned();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let mut manager = Sources::default();
+    let refresh = |manager: &mut Sources, session: &mut Session| {
+        manager.load_path("folder".into(), path.clone(), &egui::Context::default(), session.libraries().generation()).unwrap();
+        let start = std::time::Instant::now();
+        while manager.job.is_some() {
+            manager.poll(session, &egui::Context::default());
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    refresh(&mut manager, &mut session);
+    assert_eq!(manager.statuses["folder"], "Available");
+    assert_eq!(session.libraries().search("Workshop resistor", Some(Kind::Symbol)).len(), 1);
+    let project = session.snapshot().unwrap();
+    let revision = session.revision();
+    let catalog = session.libraries().inspect();
+    let registrations = manager.storage_text();
+
+    // The folder becomes unreachable; a second Refresh while it is still away changes nothing more.
+    let away = root.path().join("away");
+    std::fs::rename(&folder, &away).unwrap();
+    for _ in 0..2 {
+        refresh(&mut manager, &mut session);
+        let status = &manager.statuses["folder"];
+        assert!(status.ends_with(KEPT_LAST_LOADED), "{status}");
+        assert_ne!(status, KEPT_LAST_LOADED, "the read error is reported too");
+        assert_eq!(session.libraries().search("Workshop resistor", Some(Kind::Symbol)).len(), 1);
+        assert_eq!(session.libraries().inspect(), catalog);
+        assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!(manager.storage_text(), registrations);
+    }
+
+    // The folder returns with one more symbol: Refresh loads it and clears the error.
+    let mut added: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(away.join("symbols/resistor.json")).unwrap()).unwrap();
+    added["id"] = json!("returned");
+    added["name"] = json!("Returned resistor");
+    std::fs::write(away.join("symbols/returned.json"), added.to_string()).unwrap();
+    std::fs::rename(&away, &folder).unwrap();
+    refresh(&mut manager, &mut session);
+    assert_eq!(manager.statuses["folder"], "Available");
+    assert_eq!(session.libraries().search("Returned resistor", Some(Kind::Symbol)).len(), 1);
+    assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(manager.storage_text(), registrations);
+    session.execute("edit.undo", &serde_json::Value::Null).unwrap();
 }
 
 /// Load an actual desktop folder worker and drive the app until its bounded result is adopted.
@@ -375,7 +438,8 @@ fn desktop_native_part_relocation_and_offline_handoff() {
         let moved = root.path().join("relocated-library");
         std::fs::rename(&original, &moved).unwrap();
         load_desktop_source(&mut h, &original);
-        assert!(h.state().session.libraries().search("parts-demo", Some(Kind::Part)).is_empty());
+        assert_eq!(h.state().session.libraries().search("parts-demo", Some(Kind::Part)).len(), 1);
+        assert!(h.state().library_sources.kept_last_loaded("desktop-parts"));
         assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
         load_desktop_source(&mut h, &moved);
         assert_eq!(h.state().session.libraries().search("parts-demo", Some(Kind::Part)).len(), 1);
