@@ -400,6 +400,14 @@ impl Sources {
         self.kept.contains(source)
     }
 
+    /// Report a read of `source` that installed nothing. The text is followed by
+    /// [`KEPT_LAST_LOADED`] while a failed read is recorded and the catalog still serves the
+    /// library last loaded, so the source row keeps saying what its items are.
+    fn report(&mut self, session: &pcbcraft_engine::Session, source: String, text: String) {
+        let kept = self.kept.contains(&source) && session.libraries().has_available_source(&source);
+        self.statuses.insert(source, if kept { text + KEPT_LAST_LOADED } else { text });
+    }
+
     /// Report `source` available after its library was installed, ending any earlier failed read.
     pub(super) fn set_available(&mut self, source: &str) {
         self.kept.remove(source);
@@ -597,7 +605,7 @@ impl Sources {
                             if result.is_err() && !preserve && session.libraries().has_available_source(&job.source) {
                                 self.kept.insert(job.source.clone());
                             }
-                            self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
+                            self.report(session, job.source, "Library sources changed during loading; load this source again".into());
                             ctx.request_repaint();
                             return;
                         }
@@ -615,7 +623,7 @@ impl Sources {
                                     if let Some(name) = picked {
                                         self.failed_names.insert(job.source.clone(), name);
                                     }
-                                    self.statuses.insert(job.source, LIST_FULL_MESSAGE.into());
+                                    self.report(session, job.source, LIST_FULL_MESSAGE.into());
                                 } else {
                                     match session.install_library_source(&job.source, source.clone()) {
                                         Ok(()) => {
@@ -648,7 +656,7 @@ impl Sources {
                                             if let Some(name) = picked {
                                                 self.failed_names.insert(job.source.clone(), name);
                                             }
-                                            self.statuses.insert(job.source, error.to_string());
+                                            self.report(session, job.source, error.to_string());
                                         }
                                     }
                                 }
@@ -670,11 +678,10 @@ impl Sources {
                                 }
                                 // No library was loaded, so the catalog is left alone: an offline, denied
                                 // or invalid folder keeps the library it last loaded until a later read succeeds.
-                                let kept = !preserve && session.libraries().has_available_source(&job.source);
-                                if kept {
+                                if !preserve && session.libraries().has_available_source(&job.source) {
                                     self.kept.insert(job.source.clone());
                                 }
-                                self.statuses.insert(job.source, if kept { error + KEPT_LAST_LOADED } else { error });
+                                self.report(session, job.source, error);
                             }
                         }
                         ctx.request_repaint();
@@ -691,14 +698,14 @@ impl Sources {
                             return;
                         }
                         if job.generation != session.libraries().generation() {
-                            self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
+                            self.report(session, job.source, "Library sources changed during loading; load this source again".into());
                             ctx.request_repaint();
                             return;
                         }
                         if !preserve {
                             session.mark_library_unavailable(&job.source);
                         }
-                        self.statuses.insert(job.source, "Library reader disconnected".into());
+                        self.report(session, job.source, "Library reader disconnected".into());
                     }
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),

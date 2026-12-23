@@ -404,6 +404,7 @@ fn a_failed_read_stays_recorded_until_the_source_is_available_again() {
     finish(&mut manager, &mut session, true, offline());
     assert!(manager.statuses["folder"].contains("changed during loading"));
     assert!(manager.kept_last_loaded("folder"), "the read failed although its result was set aside");
+    assert!(manager.statuses["folder"].ends_with(KEPT_LAST_LOADED), "the row still says what its items are");
 
     finish(&mut manager, &mut session, false, offline());
     assert!(manager.statuses["folder"].ends_with(KEPT_LAST_LOADED));
@@ -415,6 +416,7 @@ fn a_failed_read_stays_recorded_until_the_source_is_available_again() {
         assert!(manager.statuses["folder"].contains("changed during loading"));
         assert!(session.libraries().has_available_source("folder"));
         assert!(manager.kept_last_loaded("folder"), "a discarded retry is not a successful read");
+        assert!(manager.statuses["folder"].ends_with(KEPT_LAST_LOADED));
     }
 
     // A retry whose registration no longer fits the saved list is refused before installing.
@@ -427,7 +429,7 @@ fn a_failed_read_stays_recorded_until_the_source_is_available_again() {
         manager.registered.push(registration);
     }
     finish(&mut manager, &mut session, false, Some(Ok(Some((loaded.clone(), Some(format!("/libraries/{}", "y".repeat(1000))), true)))));
-    assert_eq!(manager.statuses["folder"], LIST_FULL_MESSAGE);
+    assert_eq!(manager.statuses["folder"], format!("{LIST_FULL_MESSAGE}{KEPT_LAST_LOADED}"));
     assert!(session.libraries().has_available_source("folder"));
     assert!(manager.kept_last_loaded("folder"), "a refused retry is not a successful read");
 
