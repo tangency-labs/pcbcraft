@@ -466,7 +466,9 @@ fn zone_fill(
     let excluded = footprint_keepouts.iter().filter(|(_, allowed)| !allowed.contains(&zone.net)).map(|(area, _)| area);
     for keepout in view.pour_keepouts().iter().chain(excluded).filter(|area| area.layers.contains(&layer)) {
         check_cancel(canceled)?;
-        let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
+        // Footprint areas here are placed, so rounding may take them just under the authored
+        // minimum; board keepouts were checked against it when they were drawn.
+        let region = super::zones::projected_material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
         if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
             cuts.push(Keepout::plane(region));
         }

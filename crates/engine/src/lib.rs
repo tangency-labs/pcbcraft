@@ -1857,7 +1857,7 @@ impl ParamKind {
             }
             Self::ZonePoints => {
                 serde_json::from_value::<Vec<schematic::Point>>(value.clone()).map_err(|_| "must contain bounded zone vertices").and_then(|points| {
-                    board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
+                    board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon that encloses at least 1 µm²")
                 })
             }
             Self::ZoneHoles => value

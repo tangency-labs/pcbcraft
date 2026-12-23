@@ -424,3 +424,37 @@ fn an_exception_needs_and_keeps_format_24() {
     definition.rule_areas[0].allow_pad_nets.clear();
     assert!(write_saved(&definition).unwrap_err().contains("requires a rule area that allows pad nets"));
 }
+
+/// A rule area of exactly the 1 µm² zone minimum stays valid where placement rounds it below
+/// that: turned 45 degrees, its corners round to whole nanometres and the placed square
+/// encloses slightly less, yet the pour still fills.
+#[test]
+fn a_minimum_rule_area_turned_45_degrees_still_fills() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let tiny = RuleArea {
+        // Placed this far below the origin, the turned corners round inward on both sides.
+        boundary: vec![at(0, 2 * MM + 13), at(1_000, 2 * MM + 13), at(1_000, 2 * MM + 1_013), at(0, 2 * MM + 1_013)],
+        ..area("tiny", &[Restriction::Pours], &[])
+    };
+    set_areas(&mut s, &[tiny]);
+    let placed = view(&s).footprints().find(|footprint| footprint.position.x_nm == 8 * MM).unwrap().id;
+    let params = json!({"footprint":placed,"x_nm":8 * MM,"y_nm":0,"rotation":45,"side":"front","expected_revision":s.revision()});
+    s.apply(crate::SET_FOOTPRINT_TRANSFORM, &params).unwrap();
+    let projected = super::placed(view(&s), |_| true).unwrap();
+    let ring = &projected.iter().find(|area| area.owner == placed).unwrap().area.points;
+    let twice: i128 = (0..ring.len())
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            i128::from(a.x_nm) * i128::from(b.y_nm) - i128::from(b.x_nm) * i128::from(a.y_nm)
+        })
+        .sum();
+    assert!(twice.abs() < 2 * crate::board::zones::MIN_AREA_NM2, "placement rounds the area below the minimum: {twice}");
+    let corners = [(-4, -4), (24, -4), (24, 34), (-4, 34)].map(|(x, y)| Point { x_nm: x * MM, y_nm: y * MM });
+    let target = view(&s).net_class_target_for_copper(&format!("{placed}:2")).unwrap().unwrap();
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    let params = json!({"target": target, "layer": copper_layers(&s)[0], "points": corners, "options": options, "expected_revision": s.revision()});
+    s.apply(ADD_ZONE, &params).unwrap();
+    crate::board::fill::compute(view(&s)).unwrap();
+}

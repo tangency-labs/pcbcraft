@@ -768,3 +768,28 @@ fn zone_layer_selectors_match_the_published_schema() {
     assert!(matches!(edit(&mut s, SET_ZONE, refused), Err(CommandError::InvalidParams(_))));
     assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
 }
+
+/// An outline or hole a few nanometres across is refused before it reaches the fill, where one
+/// such zone made every pour on the board unavailable (#1967). A long thin outline that encloses
+/// enough area is accepted.
+#[test]
+fn outlines_too_small_to_fill_are_refused() {
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let tiny = [p(5_000_000, 5_000_000), p(5_000_002, 5_000_000), p(5_000_000, 5_000_002)];
+    let refusal = validate_outline(&tiny).unwrap_err();
+    assert!(refusal.contains("at least 1 µm²"), "{refusal}");
+    assert!(validate_outline(&[p(0, 0), p(999, 0), p(999, 999), p(0, 999)]).is_err());
+    assert!(validate_outline(&[p(0, 0), p(1_000, 0), p(1_000, 1_000), p(0, 1_000)]).is_ok());
+    assert!(validate_outline(&[p(0, 0), p(10_000_000, 0), p(5_000_000, 1)]).is_ok());
+    let exterior = [p(0, 0), p(20_000_000, 0), p(20_000_000, 20_000_000), p(0, 20_000_000)];
+    let hole = vec![p(5_000_000, 5_000_000), p(5_000_002, 5_000_000), p(5_000_000, 5_000_002)];
+    assert!(material(&exterior, &[hole]).unwrap_err().contains("at least 1 µm²"));
+
+    let mut s = fixture();
+    let mut params = add_params(&s);
+    params["points"] = json!(tiny);
+    let revision = s.revision();
+    let refused = edit(&mut s, ADD_ZONE, params);
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(reason)) if reason.contains("1 µm²")), "{refused:?}");
+    assert_eq!(s.revision(), revision);
+}

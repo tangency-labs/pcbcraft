@@ -568,8 +568,8 @@ use the authored records. Fill and preview are derived in memory.
 
 A board allows 256 zones, 1,024 zone layers in total (each zone counts once per
 layer) and 8,192 total vertices, with 3–256 distinct bounded
-vertices per zone. Closure is implicit, area must be nonzero and edges must not
-self-intersect or touch. Priority is 0–1000. Clearance overrides, thermal gaps
+vertices per zone. Closure is implicit, the outline and each hole must enclose
+at least 1 µm², and edges must not self-intersect or touch. Priority is 0–1000. Clearance overrides, thermal gaps
 and spoke widths are 10 µm–10 mm, and both island area limits are 0–1 m². Layer UUIDs
 must name copper on the owning board, up to 64 per zone, and net UUIDs must exist in its registry.
 Zone clipboard copying and duplication remain outside this slice; a selection
