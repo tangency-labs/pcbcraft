@@ -3579,3 +3579,23 @@ fn unusable_hatches_are_refused() {
     }
     assert_eq!(s.revision(), revision);
 }
+
+/// A foreign via standing inside one opening of a hatched zone keeps a border, and the rest of
+/// that opening is still cut rather than poured solid.
+#[test]
+fn a_hatch_opening_around_a_foreign_via_is_still_cut() {
+    let (mut s, _) = foreign_via_in_a_zone(None);
+    // 0.3 mm lines and an 8 mm gap: the via at (12, 20) mm sits inside the opening
+    // (8.45..16.45, 16.75..24.75) mm with its 1.2 mm border clear of the opening's edges.
+    set_hatch(&mut s, json!({"line_width_nm":300_000,"gap_nm":8_000_000,"angle_mdeg":0})).unwrap();
+    let fill = compute(view(&s)).unwrap();
+    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+    let cell = Regions::polygon(&[[8_450_000, 16_750_000], [16_450_000, 16_750_000], [16_450_000, 24_750_000], [8_450_000, 24_750_000]]).unwrap();
+    let inside: f64 = fill.zones[0]
+        .islands
+        .iter()
+        .map(|island| clip(&island.region, &cell, Operation::Intersection).unwrap().area().unwrap().value_nm2)
+        .sum::<f64>()
+        / 1e12;
+    assert!(inside < 16.0, "{inside} mm² of copper in a 64 mm² opening");
+}

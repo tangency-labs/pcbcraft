@@ -4,6 +4,8 @@
 //! island's outline and every clearance cut in it, and at least one line width from other
 //! openings. Copper of the zone's own pads and vias gets the same solid collar. The copper is
 //! therefore nowhere narrower than a line because of the hatch, and an island stays in one piece.
+//! Where a border or collar stands inside an opening, a strip one line wide along the grid ties
+//! it to the hatch lines on both sides, so the rest of that opening is still cut.
 
 use super::{clip, keep_away, region};
 use crate::board::{fabrication::check_pour_island, geometry::Contour, origin::Frame, zones::Hatch};
@@ -16,6 +18,9 @@ const MAX_OPENINGS: usize = 6_000;
 /// An opening cut down by a border or collar below this share of a whole one stays copper: a
 /// speck that small does not etch reliably.
 const MIN_OPENING_SHARE: f64 = 0.15;
+
+/// Most enclosed outlines one opening is split around before the rest of it stays copper.
+const MAX_BRIDGES: usize = 4;
 
 /// How much smaller, in nanometres on each side, a clipped opening is tried when fabrication could
 /// not write it: where the grid just misses a corner it has an edge of a micrometre or less.
@@ -133,6 +138,17 @@ impl Grid {
         [[x0, y0], [x0 + side, y0], [x0 + side, y0 + side], [x0, y0 + side]]
             .map(|[x, y]| [(x * self.cos - y * self.sin).round() as i64, (x * self.sin + y * self.cos).round() as i64])
     }
+
+    /// A strip `width_nm` wide along the grid's rows through `centre`, reaching two pitches to
+    /// each side so that it crosses any opening containing `centre`.
+    fn strip(&self, [x, y]: [f64; 2], width_nm: i64) -> pcbcraft_geometry::Result<Regions> {
+        let (u, v) = (x * self.cos + y * self.sin, y * self.cos - x * self.sin);
+        let (reach, half) = (2. * self.pitch, width_nm as f64 / 2.);
+        Regions::polygon(
+            &[[u - reach, v - half], [u + reach, v - half], [u + reach, v + half], [u - reach, v + half]]
+                .map(|[a, b]| [(a * self.cos - b * self.sin).round() as i64, (a * self.sin + b * self.cos).round() as i64]),
+        )
+    }
 }
 
 /// The straight pieces of one closed outline, in board nanometres. An arc becomes the sides of
@@ -172,18 +188,53 @@ fn envelope(corners: &[[i64; 2]; 4]) -> [f64; 4] {
         .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, &[x, y]| [b[0].min(x as f64), b[1].min(y as f64), b[2].max(x as f64), b[3].max(y as f64)])
 }
 
-/// The parts of an opening inside `core` that are worth cutting: at least `least_nm2` large, and
-/// not around a collar, which such a part would cut off.
-fn clipped(corners: &[[i64; 2]; 4], core: &Regions, least_nm2: f64) -> Result<Vec<Regions>, String> {
+/// The parts of an opening inside `core` that are worth cutting: at least `least_nm2` large.
+/// A part that encloses a clearance cutout or a collar would cut that ring of copper off, so it
+/// is first split by a strip one line wide along the grid through the enclosed outline; the strip
+/// stays copper and ties the ring to the hatch lines on both sides. A part that still encloses
+/// an outline after [`MAX_BRIDGES`] splits, such as one whose enclosed outline does not contain
+/// its own centre, stays copper.
+fn clipped(corners: &[[i64; 2]; 4], core: &Regions, least_nm2: f64, grid: &Grid, line_nm: i64) -> Result<Vec<Regions>, String> {
     let kernel = |error: pcbcraft_geometry::GeometryError| format!("hatch: {error}");
     let mut pieces = Vec::new();
     for piece in clip(&Regions::polygon(corners).map_err(kernel)?, core, Operation::Intersection)?.islands() {
-        let pierced = piece.boundaries().map_err(kernel)?.iter().any(|boundary| !boundary.holes.is_empty());
-        if !pierced && piece.area().map_err(kernel)?.value_nm2 >= least_nm2 {
-            pieces.push(piece);
+        let mut parts = vec![piece];
+        for _ in 0..MAX_BRIDGES {
+            let mut next = Vec::new();
+            let mut split = false;
+            for part in parts {
+                let enclosed = part.boundaries().map_err(kernel)?.into_iter().find_map(|boundary| boundary.holes.into_iter().next());
+                match enclosed {
+                    None => next.push(part),
+                    Some(ring) => {
+                        split = true;
+                        let rest = clip(&part, &grid.strip(middle(&ring), line_nm).map_err(kernel)?, Operation::Difference)?;
+                        next.extend(rest.islands());
+                    }
+                }
+            }
+            parts = next;
+            if !split {
+                break;
+            }
+        }
+        for part in parts {
+            let pierced = part.boundaries().map_err(kernel)?.iter().any(|boundary| !boundary.holes.is_empty());
+            if !pierced && part.area().map_err(kernel)?.value_nm2 >= least_nm2 {
+                pieces.push(part);
+            }
         }
     }
     Ok(pieces)
+}
+
+/// The middle of the box around a closed outline's corner points.
+fn middle(ring: &[Edge]) -> [f64; 2] {
+    let [x0, y0, x1, y1] = ring.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, edge| {
+        let (Edge::Line { start_nm: [x, y] } | Edge::Arc { start_nm: [x, y], .. }) = *edge;
+        [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+    });
+    [(x0 + x1) / 2., (y0 + y1) / 2.]
 }
 
 /// Whether the outline of an opening can be written to Gerber, so that the finished fill can.
@@ -232,7 +283,7 @@ pub(super) fn cut(island: &Regions, hatch: Hatch, contacts: &[&Contour], cancele
             } else {
                 let mut pieces = Vec::new();
                 for trim in TRIMS_NM.into_iter().take_while(|trim| 2 * trim < hatch.gap_nm) {
-                    pieces = clipped(&grid.opening(column, row, trim), &core, whole_nm2 * MIN_OPENING_SHARE)?;
+                    pieces = clipped(&grid.opening(column, row, trim), &core, whole_nm2 * MIN_OPENING_SHARE, &grid, hatch.line_width_nm)?;
                     if pieces.iter().all(writable) {
                         break;
                     }
@@ -432,5 +483,24 @@ mod tests {
                 check_pour_island(&hatched, Frame::BOARD_ZERO).unwrap_or_else(|refusal| panic!("{angle} {line}/{gap}: {}", refusal.reason));
             }
         }
+    }
+
+    /// A foreign via's clearance in the middle of an opening keeps a border tied to the hatch
+    /// lines, and the rest of that opening is still cut; the copper stays one piece.
+    #[test]
+    fn an_opening_around_a_clearance_is_still_cut() {
+        let at = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
+        // Openings of a 0.3 mm line and 3 mm gap span 3.45..6.45 mm in the second cell.
+        let centre = 4_950_000;
+        let via = Contour::segment(at(centre, centre), at(centre, centre), 600_000).unwrap();
+        let solid = clip(&square(13_200_000), &region(&via, 250_000).unwrap(), Operation::Difference).unwrap();
+        let hatched = cut(&solid, hatch(300_000, 3 * MM, 0), &[], None).unwrap();
+        let cell = Regions::polygon(&[[3_450_000, 3_450_000], [6_450_000, 3_450_000], [6_450_000, 6_450_000], [3_450_000, 6_450_000]]).unwrap();
+        let inside = clip(&hatched, &cell, Operation::Intersection).unwrap().area().unwrap().value_nm2 / (MM * MM) as f64;
+        // A border ring 0.3 mm wide around the 1.1 mm clearance and two 0.3 mm bridges; a whole
+        // opening left as copper would hold about 8 mm².
+        assert!((1.0..3.0).contains(&inside), "{inside} mm² of copper in the opening");
+        assert_eq!(hatched.islands().count(), 1);
+        check_pour_island(&hatched, Frame::BOARD_ZERO).unwrap();
     }
 }
