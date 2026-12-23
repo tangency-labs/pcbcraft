@@ -187,21 +187,24 @@ fn the_default_spacing_is_the_larger_of_clearance_and_three_widths() {
 }
 
 /// A bump that comes near another net's track without touching it is refused with the object's
-/// kind, net, the real edge-to-edge gap and the required clearance, not "0 nm".
+/// kind, net, the real edge-to-edge gap and the required clearance, not "0 nm". A gap 1 nm below
+/// the clearance reads 199999 nm, not the rule value rounded up (#1871).
 #[test]
 fn a_near_miss_reports_the_real_gap_and_the_clearance() {
-    let (mut s, _, _, _, middle, away) = tunable();
-    let request = json!({"track":middle,"add_length_nm":1_900_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"dry_run":true});
-    let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
-    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
-    // Bump top centerline at `amplitude`, so the copper gap is the offset less two half widths.
-    let offset = amplitude + DEFAULT_WIDTH_NM + 120_000;
-    let offset = if away == "right" { offset } else { -offset };
-    let beside = [segment.start, segment.end].map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm + offset });
-    route(&mut s, segment.layer, &beside).unwrap();
-    let obstacle = view(&s).tracks().iter().find(|t| t.start == beside[0]).unwrap().id;
-    let error = tune(&mut s, request).unwrap_err();
-    assert!(error.contains(&format!("come 120000 nm from track {obstacle} (no net), inside the 200000 nm clearance")), "{error}");
+    for gap in [120_000, 199_999] {
+        let (mut s, _, _, _, middle, away) = tunable();
+        let request = json!({"track":middle,"add_length_nm":1_900_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"dry_run":true});
+        let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
+        let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+        // Bump top centerline at `amplitude`, so the copper gap is the offset less two half widths.
+        let offset = amplitude + DEFAULT_WIDTH_NM + gap;
+        let offset = if away == "right" { offset } else { -offset };
+        let beside = [segment.start, segment.end].map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm + offset });
+        route(&mut s, segment.layer, &beside).unwrap();
+        let obstacle = view(&s).tracks().iter().find(|t| t.start == beside[0]).unwrap().id;
+        let error = tune(&mut s, request).unwrap_err();
+        assert!(error.contains(&format!("come {gap} nm from track {obstacle} (no net), inside the 200000 nm clearance")), "{error}");
+    }
 }
 
 /// Same-net copper beyond the clearance rule but inside the requested leg spacing still blocks a
