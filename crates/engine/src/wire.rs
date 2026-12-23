@@ -199,8 +199,6 @@ impl Project {
     }
 }
 
-/// Whether an exact point touches an orthogonal path, including a corner or a repeated
-/// traversal. Contact markers need only one contact; unlike splitting a wire, they do not
 /// Whether the axis-aligned `stretch` lies within the union of the `had` stretches on its line.
 /// Stretches on one line that overlap or meet end to end count as one, so an overlap that two
 /// legs of an old route covered together stays covered. A diagonal stretch is never covered.
@@ -230,6 +228,8 @@ fn covered((lo, hi): (Point, Point), had: &[(Point, Point)]) -> bool {
     reach.is_some_and(|(first, last)| first <= start && end <= last)
 }
 
+/// Whether an exact point touches an orthogonal path, including a corner or a repeated
+/// traversal. Contact markers need only one contact; unlike splitting a wire, they do not
 /// require a unique route index. Empty paths have no contact.
 pub fn path_contains_point(path: &[Point], at: Point) -> bool {
     path.first() == Some(&at)
