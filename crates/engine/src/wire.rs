@@ -521,14 +521,18 @@ impl Project {
     /// Connectivity comes from wire ends, so such an overlap looks joined without being joined,
     /// and healing would later merge the collinear runs and short the nets. Wires listed in
     /// `moved` move on purpose with a selection and are left to the user, as are new wires,
-    /// wires whose route did not change and contacts the old route already had. Nets are those of
+    /// wires whose route did not change and contacts the old route already had; an old overlap
+    /// with another net's wire is kept only along the stretch it already covered. Nets are those of
     /// `before`, so a bare pin, on no net, never refuses. Only wires whose box reaches a changed
     /// route are routed.
     pub(crate) fn check_followed_crossings(&self, before: &Project, moved: &BTreeSet<String>) -> Result<(), CommandError> {
         let nets = before.connectivity();
         let ends = MovedEnds::between(before, self);
         let earlier = |ordinal: u64| before.wires.binary_search_by_key(&ordinal, |wire| wire.ordinal()).ok().map(|index| &before.wires[index]);
-        let overlaps = |path: &[Point], route: &[Point]| path.windows(2).any(|leg| route.windows(2).any(|run| heal::overlap(leg, run).is_some()));
+        // The collinear stretches two routes share, leg against leg.
+        let shared = |path: &[Point], route: &[Point]| -> Vec<(Point, Point)> {
+            path.windows(2).flat_map(|leg| route.windows(2).filter_map(move |run| heal::overlap(leg, run))).collect()
+        };
         let mut pins: Option<Vec<(usize, Terminal, Point)>> = None;
         for wire in self.wires.iter().filter(|wire| !moved.contains(&wire.id())) {
             let Some(was) = earlier(wire.ordinal()) else { continue };
@@ -574,7 +578,12 @@ impl Project {
                     continue;
                 }
                 let route = wire_path(other, from, to);
-                if overlaps(&path, &route) && !earlier(other.ordinal()).is_some_and(|was| overlaps(&old, &before.wire_path(was))) {
+                // An overlap the old routes already had stays allowed, but only along that stretch:
+                // a new one elsewhere between the same two wires is refused.
+                let had = earlier(other.ordinal()).map(|was| shared(&old, &before.wire_path(was))).unwrap_or_default();
+                let within =
+                    |(lo, hi): (Point, Point)| had.iter().any(|&(a, b)| path_contains_point(&[a, b], lo) && path_contains_point(&[a, b], hi));
+                if shared(&path, &route).into_iter().any(|stretch| !within(stretch)) {
                     return Err(CommandError::InvalidParams(format!(
                         "A wire that follows the moved pins would lie along a wire of {}, which is on another net. Reroute the wire first.",
                         nets.net_name(other_net)

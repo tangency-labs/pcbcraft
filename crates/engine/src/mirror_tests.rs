@@ -607,6 +607,31 @@ fn mirroring_an_example_led_across_its_wires_is_refused() {
     }
 }
 
+/// An overlap the routes already had exempts only that stretch. A resistor's pin 1 wire bends
+/// down to (-20, 20) grid steps, and a separate wire of another net, drawn without healing, shares
+/// its stretch at x = -20 and also runs along y = 0 between the pins. Mirroring the resistor moves
+/// pin 1 to x = 4, so the followed wire's first leg would lie along that other wire at y = 0: a
+/// new overlap, refused even though the old one at x = -20 remains.
+#[test]
+fn an_old_overlap_does_not_exempt_a_new_one_between_the_same_wires() {
+    let at = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y * GRID_NM});
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Overlap"})).unwrap();
+    let symbol = resistor(&mut session);
+    apply(&mut session, DRAW_WIRE, json!({"from":{"symbol":symbol,"terminal":"1"},"to":at(-20, 20),"bends":[at(-4, 10), at(-20, 10)]}));
+    apply(
+        &mut session,
+        DRAW_WIRE,
+        json!({"from":at(-2, -10),"to":at(-20, 18),"bends":[at(-2, 0), at(2, 0), at(2, 12), at(-20, 12)],"auto_heal":false}),
+    );
+    let before = session.snapshot().unwrap();
+    let mut params = json!({"symbol":symbol,"axis":"horizontal"});
+    params["expected_revision"] = json!(session.revision());
+    let result = session.apply(MIRROR_SYMBOL, &params);
+    assert!(matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains("lie along a wire")), "{result:?}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
 /// A hierarchical label on a pin connects it, and it stays put like a text label when its part
 /// mirrors or turns in place. With label A on pin 1 and B on pin 2 and no wires, a mirror would
 /// swap the pins' nets, so Mirror Symbol, a group mirror of the part alone and a half turn by
