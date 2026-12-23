@@ -419,6 +419,12 @@ fn a_failed_read_stays_recorded_until_the_source_is_available_again() {
         assert!(manager.statuses["folder"].ends_with(KEPT_LAST_LOADED));
     }
 
+    // A retry whose reader goes away reads nothing either: the library last loaded stays in use.
+    finish(&mut manager, &mut session, false, None);
+    assert_eq!(manager.statuses["folder"], format!("Library reader disconnected{KEPT_LAST_LOADED}"));
+    assert!(session.libraries().has_available_source("folder"));
+    assert!(manager.kept_last_loaded("folder"));
+
     // A retry whose registration no longer fits the saved list is refused before installing.
     let filler = format!("/libraries/{}", "x".repeat(240));
     for index in 0.. {

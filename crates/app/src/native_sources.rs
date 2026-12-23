@@ -702,7 +702,8 @@ impl Sources {
                             ctx.request_repaint();
                             return;
                         }
-                        if !preserve {
+                        // A source already serving its last loaded library after a failed read keeps it.
+                        if !preserve && !self.kept.contains(&job.source) {
                             session.mark_library_unavailable(&job.source);
                         }
                         self.report(session, job.source, "Library reader disconnected".into());
