@@ -398,9 +398,18 @@ the bundled `+3V3` and `GND`. To make your own:
 Turning it on also turns on **Exclude from board**, **Exclude from bill of
 materials** and **Exclude from pick-and-place files**, as on the bundled power
 symbols. Without **Exclude from board**, Update PCB would ask for a footprint.
-You can change these before **Apply**. Turning **Power symbol** off makes the
-symbol ordinary again and turns the three exclusions off. Each **Apply** is one
-Undo step.
+The reference is hidden and its prefix becomes `PWR`, so the symbol uses up no
+part number. You can change all of these before **Apply**.
+
+Turning **Power symbol** off makes an applied power symbol ordinary again: the
+three exclusions go off, the reference is visible and the prefix `PWR` becomes
+`U`. If you change your mind before **Apply**, switching back restores the
+settings you had. Each **Apply** is one Undo step.
+
+The power pin can't be deleted or given another number in its pin properties.
+Choose another **Power pin** first, or change the number with
+[Remap pins](#review-pin-renumbering), which updates the power pin too. In a symbol
+with several units, only a placed unit that has the power pin names the net.
 
 The checkbox is disabled while the symbol has no pins, and for a symbol with a
 simulation model. Symbols already placed in a project keep the revision they were

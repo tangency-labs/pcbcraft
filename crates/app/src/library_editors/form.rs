@@ -18,6 +18,20 @@ pub(super) const UNFILLED_NEEDS_STROKE: &str = "Set a stroke above 0 mm to remov
 /// would ask for a footprint.
 const POWER_EXCLUSIONS: [&str; 3] = ["exclude_from_board", "exclude_from_bom", "exclude_from_position_files"];
 
+/// The reference prefix of the bundled Power symbols, so a power symbol uses up no part number.
+const POWER_PREFIX: &str = "PWR";
+
+/// The draft settings that change with **Power symbol**: the role with its pin, the
+/// [`POWER_EXCLUSIONS`], and the reference, which bundled Power symbols hide.
+#[derive(Debug)]
+struct RoleSettings {
+    behavior: Value,
+    exclusions: [bool; 3],
+    /// `None` when the symbol stores no text settings for its reference, which is then visible.
+    reference_visible: Option<bool>,
+    reference_prefix: Value,
+}
+
 /// A symbol pin offered as the power pin. Pins that several units share are listed once.
 #[derive(Debug)]
 struct PowerPin {
@@ -63,6 +77,8 @@ pub(super) struct Draft {
     power_pins: Vec<PowerPin>,
     /// The symbol has a simulation model, which a power symbol can't have.
     simulated: bool,
+    /// Settings of the role that **Power symbol** last switched away from in this draft.
+    other_role: Option<RoleSettings>,
 }
 impl Draft {
     /// Capture the selected primitive or definition metadata with its document authority.
@@ -109,6 +125,7 @@ impl Draft {
             assembly_label,
             power_pins,
             simulated: item.simulation.is_some(),
+            other_role: None,
         }
     }
     /// The edited JSON value, for harness tests of the property controls.
@@ -354,29 +371,62 @@ impl Draft {
         }
     }
 
-    /// Turn the power role on or off in this draft, together with [`POWER_EXCLUSIONS`]. Going back
-    /// to the role the draft started with restores its stored role and exclusions, so turning the
-    /// role on and off again leaves nothing to apply.
+    /// Turn the power role on or off in this draft, with the settings that belong to it; see
+    /// [`RoleSettings`]. The draft keeps the settings of the role it leaves, so switching back
+    /// before Apply restores them, including edits that were not applied.
     fn set_power(&mut self, power: bool) {
-        let original = &self.original["symbol_settings"];
-        let unchanged = power != original["behavior"].is_null();
+        let left = self.role_settings();
+        let next = self.other_role.take().unwrap_or_else(|| {
+            if power {
+                RoleSettings {
+                    behavior: default_power_pin(&self.power_pins).map_or(Value::Null, |pin| json!({"type":"power","terminal":pin.number})),
+                    exclusions: [true; 3],
+                    reference_visible: Some(false),
+                    reference_prefix: json!(POWER_PREFIX),
+                }
+            } else {
+                RoleSettings {
+                    behavior: Value::Null,
+                    exclusions: [false; 3],
+                    reference_visible: left.reference_visible.map(|_| true),
+                    reference_prefix: if left.reference_prefix == POWER_PREFIX { json!("U") } else { left.reference_prefix.clone() },
+                }
+            }
+        });
+        self.other_role = Some(left);
+        self.value["reference_prefix"] = next.reference_prefix;
         let settings = &mut self.value["symbol_settings"];
-        settings["behavior"] = if unchanged {
-            original["behavior"].clone()
-        } else if power {
-            default_power_pin(&self.power_pins).map_or(Value::Null, |pin| json!({"type":"power","terminal":pin.number}))
-        } else {
-            Value::Null
-        };
+        settings["behavior"] = next.behavior;
+        let empty = json!(pcbcraft_engine::library::Defaults::default());
         if settings["defaults"].is_null() {
-            settings["defaults"] = json!(pcbcraft_engine::library::Defaults::default());
+            settings["defaults"] = empty.clone();
         }
-        for key in POWER_EXCLUSIONS {
-            let stored = original["defaults"]["metadata"]["attributes"][key].as_bool().unwrap_or_default();
-            settings["defaults"]["metadata"]["attributes"][key] = json!(if unchanged { stored } else { power });
+        let defaults = &mut settings["defaults"];
+        for (key, excluded) in POWER_EXCLUSIONS.into_iter().zip(next.exclusions) {
+            defaults["metadata"]["attributes"][key] = json!(excluded);
         }
-        if original["defaults"].is_null() && settings["defaults"] == json!(pcbcraft_engine::library::Defaults::default()) {
-            settings["defaults"] = Value::Null;
+        if let Some(layouts) = defaults["field_layout"].as_object_mut() {
+            if let Some(visible) = next.reference_visible {
+                layouts.entry("reference").or_insert_with(|| json!(pcbcraft_engine::schematic::fields::Layout::default()))["visible"] =
+                    json!(visible);
+            } else {
+                layouts.remove("reference");
+                self.numbers.retain(|path, _| !path.starts_with(&format!("{FIELD_LAYOUT}.reference.")));
+            }
+        }
+        if self.original["symbol_settings"]["defaults"].is_null() && *defaults == empty {
+            *defaults = Value::Null;
+        }
+    }
+
+    /// The settings of the draft's current role, as [`Self::set_power`] switches them.
+    fn role_settings(&self) -> RoleSettings {
+        let settings = &self.value["symbol_settings"];
+        RoleSettings {
+            behavior: settings["behavior"].clone(),
+            exclusions: POWER_EXCLUSIONS.map(|key| settings["defaults"]["metadata"]["attributes"][key] == true),
+            reference_visible: settings["defaults"]["field_layout"]["reference"]["visible"].as_bool(),
+            reference_prefix: self.value["reference_prefix"].clone(),
         }
     }
 
@@ -1153,10 +1203,10 @@ mod power_symbol_tests {
         (*session.snapshot()).clone()
     }
 
-    /// Turning the role on also keeps the symbol off the board, as bundled Power symbols are;
-    /// turning it off in a later edit makes the symbol an ordinary board part again.
+    /// Turning the role on also keeps the symbol off the board and hides its reference, as on the
+    /// bundled Power symbols; turning it off in a later edit makes the symbol an ordinary board part again.
     #[test]
-    fn the_role_and_its_exclusions_change_together() {
+    fn the_role_and_its_settings_change_together() {
         let item = Item::new(Kind::Symbol).unwrap();
         let mut h = harness(&item);
         assert!(h.query_by_label("Power pin").is_none());
@@ -1168,13 +1218,35 @@ mod power_symbol_tests {
         let attributes = &power.defaults.as_ref().unwrap().metadata.attributes;
         assert!(attributes.exclude_from_board && attributes.exclude_from_bom && attributes.exclude_from_position_files);
         assert!(!attributes.exclude_from_simulation && !attributes.do_not_populate);
+        assert_eq!(power.reference_prefix, "PWR");
+        assert!(!power.defaults.as_ref().unwrap().field_layout["reference"].visible);
 
         let mut h = harness(&power);
         click(&mut h, "Power symbol");
         assert!(h.query_by_label("Power pin").is_none());
         let ordinary = applied(power, h.state());
         assert_eq!(ordinary.behavior, None);
-        assert_eq!(ordinary.defaults, Some(pcbcraft_engine::library::Defaults::default()));
+        assert_eq!(ordinary.reference_prefix, "U");
+        let defaults = ordinary.defaults.unwrap();
+        assert_eq!(defaults.metadata.attributes, pcbcraft_engine::schematic::fields::Attributes::default());
+        assert!(defaults.field_layout["reference"].visible);
+    }
+
+    /// Edits made in either role before Apply survive switching away and back.
+    #[test]
+    fn switching_roles_keeps_unapplied_edits() {
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.defaults = Some(pcbcraft_engine::library::Defaults::default());
+        item.reference_prefix = "J".into();
+        let mut h = harness(&item);
+        click(&mut h, "Exclude from bill of materials");
+        click(&mut h, "Power symbol");
+        h.state_mut().value["symbol_settings"]["behavior"]["terminal"] = json!("2");
+        click(&mut h, "Power symbol");
+        let settings = h.state().role_settings();
+        assert_eq!((settings.exclusions, settings.reference_prefix), ([false, true, false], json!("J")));
+        click(&mut h, "Power symbol");
+        assert_eq!(h.state().role_settings().behavior["terminal"], "2");
     }
 
     /// Changing one's mind before Apply leaves nothing to apply, from either starting role.
