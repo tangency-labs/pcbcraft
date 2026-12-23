@@ -821,8 +821,9 @@ the open project, its revision and its Undo history stay as they were, when:
 - `path` or `board` is missing, relative or longer than 4096 characters, or another
   parameter is sent: `invalid_params`.
 - The input or the same-name schematic of a project file is missing, or a project
-  file or a board may not be read: `unavailable`, with the file and the system's
-  reason.
+  file or a board may not be read or is not a regular file, such as a folder or a
+  pipe: `unavailable`, with the file and the reason. A pipe is refused without
+  being read, so it cannot hold up the session.
 - The importer refuses the design, a schematic or child sheet may not be read, a
   child sheet is missing or lies outside the root schematic's folder, or the
   project settings are not a JSON object: `invalid_params`, with every reason the

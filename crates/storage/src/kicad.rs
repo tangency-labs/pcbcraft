@@ -113,7 +113,7 @@ pub fn import_with_progress(
         let read = |error: std::io::Error| format!("{}: {error}", source.display());
         const MAX_PROJECT_BYTES: u64 = 4 << 20;
         let mut bytes = Vec::new();
-        File::open(source).map_err(read)?.take(MAX_PROJECT_BYTES + 1).read_to_end(&mut bytes).map_err(read)?;
+        open_regular(source).map_err(read)?.take(MAX_PROJECT_BYTES + 1).read_to_end(&mut bytes).map_err(read)?;
         if bytes.len() as u64 > MAX_PROJECT_BYTES {
             progress(ImportStage::Refused { code: ErrorCode::CapExceeded, reason: "source_size" });
             return Err("KiCad project settings exceed 4 MiB".into());
@@ -220,12 +220,28 @@ fn load_board(
     Ok(imported)
 }
 
+/// Opens KiCad project settings or a board for reading. Only a regular file is read: a folder,
+/// pipe or device is refused with `not a regular file`, because reading one could wait without
+/// end and hold up the session that asked for the import. A symbolic link to a regular file is
+/// followed. On Unix the open doesn't wait for a pipe's writer and the check is made on the
+/// opened file, so a file replaced after a check is refused too.
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        File::from(rustix::fs::open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if file.metadata()?.is_file() { Ok(file) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")) }
+}
+
 /// A diagnostic-only board check never looks up model files.
 fn read_board(board: &Path) -> Result<String, String> {
     use pcbcraft_engine::kicad_import::board::MAX_TEXT_BYTES;
     let read = |error: std::io::Error| format!("{}: {error}", board.display());
     let mut text = String::new();
-    File::open(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
+    open_regular(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
     Ok(text)
 }
 
@@ -712,6 +728,25 @@ mod tests {
         assert_eq!(trees[0].keys().collect::<Vec<_>>(), trees[1].keys().collect::<Vec<_>>());
         for (path, bytes) in &trees[0] {
             assert!(trees[1][path] == *bytes, "{path} differs between identical imports");
+        }
+    }
+
+    /// A pipe chosen as the project settings or as a board is refused at once and never read:
+    /// reading it would wait for a writer and hold up the session that asked for the import.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pipe_as_project_settings_or_board_is_refused_without_waiting() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Piped.kicad_pro", "Piped.kicad_pcb"] {
+            let pipe = dir.path().join(name);
+            mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let source = pipe.clone();
+            std::thread::spawn(move || send.send(import_project(&source, None).map(|_| ())));
+            let outcome = receive.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(outcome.is_ok(), "{name}: the import waited on a pipe");
+            assert_eq!(outcome.unwrap().unwrap_err(), format!("{}: not a regular file", pipe.display()));
         }
     }
 

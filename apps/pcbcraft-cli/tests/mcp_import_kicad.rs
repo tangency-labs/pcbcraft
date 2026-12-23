@@ -374,6 +374,30 @@ fn unreadable_inputs_and_dependencies_refuse_the_import() {
     assert_eq!(std::fs::read(&archive).unwrap(), saved);
 }
 
+/// A pipe given as the input or as the board is refused at once: the session does not wait on
+/// it, names the file, and answers the next request with the project it had.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipe_as_input_is_refused_and_the_session_keeps_answering() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("Kept.pc");
+    saved_project(&archive);
+    let root = schematic(&dir.path().join("explicit"), false);
+    let pipes = [dir.path().join("Piped.kicad_pro"), dir.path().join("Piped.kicad_pcb"), dir.path().join("explicit").join("Routed.kicad_pcb")];
+    if !pipes.iter().all(|pipe| std::process::Command::new("mkfifo").arg(pipe).status().is_ok_and(|status| status.success())) {
+        eprintln!("skipped: mkfifo is not available");
+        return;
+    }
+    let calls = [inspect(), import(&pipes[0]), import(&pipes[1]), execute(IMPORT, json!({"path": root, "board": pipes[2]})), inspect()];
+    let replies = session(&["--project".as_ref(), archive.as_os_str()], &calls);
+    for (pipe, reply) in pipes.iter().zip(&replies[1..]) {
+        assert_eq!(reply.code(), "unavailable", "{reply:?}");
+        assert!(reply.message().contains(pipe.file_name().unwrap().to_str().unwrap()), "{reply:?}");
+        assert!(reply.message().ends_with("not a regular file"), "{reply:?}");
+    }
+    assert_eq!(replies[4].ok(), replies[0].ok());
+}
+
 /// A read-only session lists the command as not allowed and refuses it before reading anything:
 /// a valid input and a missing one get the same `out_of_scope` answer.
 #[test]
