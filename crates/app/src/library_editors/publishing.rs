@@ -1355,7 +1355,7 @@ impl PcbApp {
         self.session.install_library_source(source, parsed).map_err(|e| e.to_string())?;
         self.library_sources.registered.retain(|registration| registration.source != source);
         self.library_sources.registered.push(registration);
-        self.library_sources.statuses.insert(source.into(), "Available".into());
+        self.library_sources.set_available(source);
         Ok(())
     }
 

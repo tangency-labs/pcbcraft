@@ -527,7 +527,7 @@ impl PcbApp {
         self.library_sources.deferred.remove(&source_id);
         self.library_sources.git.cache_unverified.remove(&source_id);
         self.library_sources.failed_names.remove(&source_id);
-        self.library_sources.statuses.insert(source_id.clone(), "Available".into());
+        self.library_sources.set_available(&source_id);
         self.library_sources.registered.retain(|r| r.source != source_id);
         self.library_sources.registered.push(registration);
         self.library_sources.clear_staged_git_preview();

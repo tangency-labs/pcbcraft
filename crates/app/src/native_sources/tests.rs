@@ -400,6 +400,11 @@ fn a_failed_read_stays_recorded_until_the_source_is_available_again() {
     };
     let offline = || Some(Err("Folder is offline".to_owned()));
 
+    // A first failed read is recorded even when another catalog change sets its result aside.
+    finish(&mut manager, &mut session, true, offline());
+    assert!(manager.statuses["folder"].contains("changed during loading"));
+    assert!(manager.kept_last_loaded("folder"), "the read failed although its result was set aside");
+
     finish(&mut manager, &mut session, false, offline());
     assert!(manager.statuses["folder"].ends_with(KEPT_LAST_LOADED));
     assert!(manager.kept_last_loaded("folder"));
@@ -432,11 +437,7 @@ fn a_failed_read_stays_recorded_until_the_source_is_available_again() {
     assert_eq!(manager.statuses["folder"], "Available");
     assert!(!manager.kept_last_loaded("folder"));
 
-    // So does any other path that reports the source available again, and removing the source.
-    finish(&mut manager, &mut session, false, offline());
-    assert!(manager.kept_last_loaded("folder"));
-    manager.statuses.insert("folder".into(), "Available".into());
-    assert!(!manager.kept_last_loaded("folder"));
+    // So does removing the source.
     finish(&mut manager, &mut session, false, offline());
     assert!(manager.kept_last_loaded("folder"));
     manager.remove("folder", &mut session);

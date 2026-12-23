@@ -395,9 +395,15 @@ impl Sources {
 
     /// Whether the last read of `source` failed while its last loaded library stayed in use.
     /// A retry that is discarded or refused leaves this set; it ends when the source is
-    /// reported available again or removed.
+    /// reported available again through [`Self::set_available`] or removed.
     pub(super) fn kept_last_loaded(&self, source: &str) -> bool {
-        self.kept.contains(source) && self.statuses.get(source).is_none_or(|status| status != "Available")
+        self.kept.contains(source)
+    }
+
+    /// Report `source` available after its library was installed, ending any earlier failed read.
+    pub(super) fn set_available(&mut self, source: &str) {
+        self.kept.remove(source);
+        self.statuses.insert(source.into(), "Available".into());
     }
 
     /// Shared desktop and live-editor exclusion. Adoption reads the catalog before editing
@@ -587,6 +593,10 @@ impl Sources {
                         #[cfg(not(target_arch = "wasm32"))]
                         self.record_git_cache_outcome(&job.source, job.git_locator.as_deref(), cache_verified);
                         if job.generation != session.libraries().generation() && !startup_git_cache {
+                            // The read failed even though its result is set aside.
+                            if result.is_err() && !preserve && session.libraries().has_available_source(&job.source) {
+                                self.kept.insert(job.source.clone());
+                            }
                             self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
                             ctx.request_repaint();
                             return;
@@ -616,8 +626,7 @@ impl Sources {
                                             }
                                             self.pending.retain(|r| r.source != job.source);
                                             self.failed_names.remove(&job.source);
-                                            self.kept.remove(&job.source);
-                                            self.statuses.insert(job.source.clone(), "Available".into());
+                                            self.set_available(&job.source);
                                             if let Some(registration) = registration {
                                                 self.registered.retain(|r| r.source != job.source);
                                                 self.registered.push(registration);
@@ -710,8 +719,12 @@ impl Sources {
                 // only after the whole call; a later catalog change or a removal runs it again.
                 let mut errors = session.restore_git_sources(&mut self.deferred);
                 for id in ids {
-                    let status = errors.remove(&id).unwrap_or_else(|| "Available".into());
-                    self.statuses.insert(id, status);
+                    match errors.remove(&id) {
+                        Some(error) => {
+                            self.statuses.insert(id, error);
+                        }
+                        None => self.set_available(&id),
+                    }
                 }
             }
             self.git.retry_generation = Some(session.libraries().generation());
