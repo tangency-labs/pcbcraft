@@ -327,7 +327,7 @@ impl CopperKeepouts {
         let mut parsed = Vec::with_capacity(areas.len());
         for placed in areas {
             let area = placed.area;
-            let region = zones::material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
+            let region = zones::projected_material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
             let bounds = region.bounds_nm().ok_or_else(|| format!("{} has no material", area.name))?;
             parsed.push(CopperKeepout {
                 owner: placed.owner,

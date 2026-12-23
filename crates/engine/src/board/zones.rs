@@ -509,12 +509,29 @@ fn validate_holes_topology(points: &[Point], holes: &[Vec<Point>]) -> Result<pcb
 }
 /// Validate the authored exterior and holes and build the corresponding planar material.
 pub(crate) fn material(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraft_geometry::planar::Regions, String> {
+    ring_material(points, holes, validate_outline)
+}
+
+/// Build the planar material of rings projected from authored ones, such as a placed footprint's
+/// rule area. Placement rounds vertices to whole nanometres, which can take a ring that met
+/// [`MIN_AREA_NM2`] slightly below it, so only the simple-polygon and topology rules apply here.
+pub(crate) fn projected_material(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraft_geometry::planar::Regions, String> {
+    ring_material(points, holes, validate_simple_polygon)
+}
+
+/// Check the vertex budget and each ring with `ring`, then the holes' topology, and build the
+/// planar material.
+fn ring_material(
+    points: &[Point],
+    holes: &[Vec<Point>],
+    ring: fn(&[Point]) -> Result<(), String>,
+) -> Result<pcbcraft_geometry::planar::Regions, String> {
     if holes.iter().fold(points.len(), |total, ring| total.saturating_add(ring.len())) > MAX_POINTS {
         return Err("A zone's exterior and holes may contain up to 256 vertices in total.".into());
     }
-    validate_outline(points)?;
+    ring(points)?;
     for hole in holes {
-        validate_outline(hole)?;
+        ring(hole)?;
     }
     validate_holes_topology(points, holes)
 }
