@@ -329,7 +329,7 @@ pub(crate) mod regeneration {
             (
                 json!({"add":[Record::from(other)],"remove":[]}),
                 "duplicate_teardrop_site",
-                intent.via.to_string(),
+                format!("track {} meets via {}", intent.track, intent.via),
                 json!({"via":intent.via,"track":intent.track}),
             ),
             (json!({"add":[],"remove":[other.id]}), "unknown_teardrop", other.id.to_string(), json!({"teardrop":other.id})),

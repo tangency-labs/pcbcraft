@@ -60,13 +60,12 @@ one with a new ID at the same via and track; re-adding the removed ID is
 
 Requests are checked in this order. A stale `expected_revision` is
 `stale_revision` before anything else. An `edits` value that does not match the
-command schema is then `invalid_params`. A project without a board is
+command schema, has invalid teardrop dimensions or lists more edits than one
+request may carry is then `invalid_params`. A project without a board is
 `unavailable`, and a `board` that names no board of the project is
-`not_found`. Invalid teardrop dimensions are `invalid_params`, and more edits
-than one request may carry are `cap_exceeded`. An added ID that a track or via
-already uses is `invalid_params`. Only then does the planner refuse a removal
-ID the selected board does not have as `unknown_teardrop`, or give any other
-batch refusal above.
+`not_found`. An added ID that a track or via already uses is `invalid_params`.
+Only then does the planner refuse a removal ID the selected board does not have
+as `unknown_teardrop`, or give any other batch refusal above.
 
 Copper preparation checks surviving polygons against the new copper and
 outline using the same rules as an addition. The native worker builds a
