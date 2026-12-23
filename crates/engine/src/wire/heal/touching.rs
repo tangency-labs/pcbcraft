@@ -237,7 +237,7 @@ impl Connections {
     }
 
     /// The established nets of `before`, other than `a`, that the new `pin` reaches at the other
-    /// points where it is drawn, each once and in net order. A new part can draw one pin at several points, as the units of
+    /// points where it is drawn, each once and in net order; none when `a` is not established. A new part can draw one pin at several points, as the units of
     /// a multi-unit part draw a shared supply pin, so that pin can touch a name or pin of a
     /// different net at each point and join them without a wire of its own. Only pins and net
     /// labels of `before` at those other points count, so a part's own name joining a net is left
@@ -245,6 +245,10 @@ impl Connections {
     fn other_established_nets(&self, a: usize, pin: Terminal, at: Point) -> BTreeSet<usize> {
         let before = self.before.borrowed_electrical_connectivity();
         // The units of one part draw a shared pin as terminals of the same number.
+        // A merge needs two established nets; a contact that is not one is free to take.
+        if !established_net(&self.before, a) {
+            return BTreeSet::new();
+        }
         let Some(component) = self.project.terminal_symbol(pin).map(|symbol| symbol.component) else { return BTreeSet::new() };
         let elsewhere: BTreeSet<(i64, i64)> = self
             .project
