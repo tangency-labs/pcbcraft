@@ -254,7 +254,9 @@ composes with its quarter-turn rotation, keeps attached wires on their terminals
 and is one undoable revision-checked edit. Applying the same axis twice restores
 the original pose; inspection publishes `mirrored` on each affected symbol.
 Rotating or mirroring in place keeps an attached wire on a net label or power pin
-it passed, by keeping its old route to that point.
+it passed, by keeping its old route to that point. An in-place rotation or mirror
+that would lay an attached wire along another net's wire or across another
+net's pin is refused unchanged; reroute the wire first.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
 the selected symbol origins, net-label anchors and wire vertices, snapped so grid

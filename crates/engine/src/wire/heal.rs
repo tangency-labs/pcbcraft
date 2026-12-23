@@ -1543,7 +1543,8 @@ impl Project {
     /// turns (0..=3); mirroring reflects left-to-right before that rotation. None preserves
     /// either value. Disconnection leaves old routes in place. Invalid bounds, orientation or
     /// contacts fail atomically, as does a move whose attached wires would follow their pins over
-    /// another net's label; an unchanged pose is a no-op. Attached wires keep the fixed labels and
+    /// another net's label, or a new orientation that would lay them along another net's wire or
+    /// over its pin; an unchanged pose is a no-op. Attached wires keep the fixed labels and
     /// power pins they passed through.
     #[allow(clippy::too_many_arguments)]
     pub fn transformed_symbol(
@@ -1566,6 +1567,7 @@ impl Project {
         }
         let rotation = rotation.unwrap_or(self.symbols[index].rotation);
         let mirrored = mirrored.unwrap_or(self.symbols[index].mirrored);
+        let turned = rotation != self.symbols[index].rotation || mirrored != self.symbols[index].mirrored;
         if rotation > 3 {
             return Err(CommandError::InvalidParams("symbol orientation must be 0 through 3 quarter turns".into()));
         }
@@ -1578,6 +1580,11 @@ impl Project {
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
         edit.project = edit.project.kept_anchor_routes(self)?;
+        // Only a new orientation can swap pins along their wires, so a plain drag skips this pass.
+        // It runs before healing, which would merge collinear runs and hide the overlap.
+        if turned {
+            edit.project.check_followed_crossings(self, &BTreeSet::new())?;
+        }
         let posed = if auto_heal && edit.touched.is_empty() {
             edit.project.sheet_mut().connectivity = Arc::default();
             edit.project

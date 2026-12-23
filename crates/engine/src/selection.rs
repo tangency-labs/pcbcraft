@@ -440,8 +440,9 @@ impl Selection {
     /// unselected wire that passed a fixed label or power pin instead keeps its old route to it,
     /// as in a move, so the label stays on its net.
     /// Refuse to move a label off a directly contacted pin or a selected route off a power pin outside the selection,
-    /// refuse to leave an unselected net or hierarchical label on another pin of a mirrored symbol, and refuse
-    /// when a wire following its pins would run over a label or power pin of another net.
+    /// refuse to leave an unselected net or hierarchical label on another pin of a mirrored symbol,
+    /// and refuse when a wire following its pins would run over a label, power pin or pin of
+    /// another net, or along another net's wire.
     pub fn mirrored(&self, project: &Project, axis: MirrorAxis, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
         self.validate(project)?;
         self.validate_marker_owners(project)?;
@@ -545,6 +546,7 @@ impl Selection {
         self.check_stationary_power_contacts(project, &next)?;
         next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &self.net_labels, landing)?;
         next.check_followed_wires(project, &self.wires, landing)?;
+        next.check_followed_crossings(project, &self.wires)?;
         Ok(next)
     }
 
