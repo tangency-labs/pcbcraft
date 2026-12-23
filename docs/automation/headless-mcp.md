@@ -804,6 +804,15 @@ session's saved location does not change: write the imported project with
 session opened. Model files are linked, not embedded, as `import-kicad` does
 without `--models`.
 
+Importing the same files again replaces the project with the same document: the
+object IDs the session reserved in between stay reserved, so a later save never
+gives a retired ID to a new object.
+
+The session finishes an import it has started, also when the client stops waiting
+for the reply. If no reply arrives, read `revision` and `project` with
+`inspect_project` before sending the import again: a second import is a second
+edit and a second Undo step.
+
 The session reads every file with the permissions of the `pcbcraft-cli` process,
 and reads nothing else: child sheets must be regular files inside the root
 schematic's folder. Nothing is written or locked. The import fails as a whole, and

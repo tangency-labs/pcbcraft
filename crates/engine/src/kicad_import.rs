@@ -313,6 +313,9 @@ impl Session {
     /// Adopt a finished import of KiCad files as one undo step and return the new revision.
     /// The host reads and converts the files; the session takes the project as the importer
     /// built it, so it is the project the same importer gives the desktop and the command line.
+    /// When the open project is the same document, as after importing the same files before, the
+    /// adopted copy keeps the session's reserved ID watermark, so a later save cannot give a
+    /// retired ID out again; an unrelated project is adopted unchanged.
     /// A read-only session refuses with `out_of_scope` and keeps its project. Nothing else can
     /// fail, so a host that could not read or convert the files never reaches this call and the
     /// open project, its revision and its history stay as they were.
@@ -321,7 +324,7 @@ impl Session {
             return Err(CommandError::OutOfScope { command: IMPORT_FILES });
         }
         let highest = imported.project.highest_id();
-        self.publish_change(Arc::clone(&imported.project), highest);
+        self.adopt_change(Arc::clone(&imported.project), highest);
         self.erc = None;
         // The paths stay out of recovery records; the adopted project carries the result.
         self.report_committed(IMPORT_FILES, &json!({}));
