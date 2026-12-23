@@ -271,3 +271,63 @@ fn choosing_the_card_supersedes_a_review_that_was_already_waiting() {
     assert!(h.state().home);
     assert!(shown(h.state()).is_null());
 }
+
+/// Going back to Home does not revive a request from an earlier visit: a package that loads
+/// then is not opened, Home stays up, the status bar says why and the card works again.
+#[test]
+fn a_package_from_an_earlier_visit_to_home_is_not_opened_on_a_later_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = package(dir.path());
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    resistor_at_origin(&mut h);
+    open_home(&mut h);
+    let ctx = h.ctx.clone();
+    h.state().manufacturing_files.stand_in_pick(Some(path.clone()));
+    h.state_mut().open_gerber_viewer(&ctx).unwrap();
+    let deliver = h.state_mut().manufacturing_files.hold_ready_read().unwrap();
+    click(&mut h, "Back to Untitled");
+    open_home(&mut h);
+    deliver();
+    h.run();
+    assert!(h.state().manufacturing_files.idle());
+    assert!(h.state().home);
+    assert!(shown(h.state()).is_null(), "{}", shown(h.state()));
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Home was closed")), "{:?}", h.state().message);
+
+    choose(&mut h, Some(path));
+    assert!(!h.state().home);
+    assert_eq!(shown(h.state())["package"]["filename"], "fabrication.zip");
+}
+
+/// A project that opens in the same tick as the package wins: the project is shown, the package
+/// is not opened over it and the reason is still in the status bar after the project's own reset.
+#[test]
+fn a_project_opened_in_the_same_tick_keeps_the_package_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = package(dir.path());
+    let incoming = dir.path().join("incoming");
+    let mut source = pcbcraft_engine::Session::default();
+    source.apply("project.new", &json!({"name":"Incoming","create_board":true})).unwrap();
+    let docs = pcbcraft_engine::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
+    pcbcraft_storage::save(&incoming, None, &docs, &mut |_| Ok(())).unwrap();
+    let mut h = startup_harness();
+    h.state_mut().automation.observing = true;
+    h.run();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.manufacturing_files.stand_in_pick(Some(path));
+    app.open_gerber_viewer(&ctx).unwrap();
+    // Both workers have finished before a single tick can poll either one.
+    app.files.open_path_for_test(&incoming.join("project.json"), app.session.revision());
+    app.manufacturing_files.wait_for_ready_read().unwrap();
+    app.project_file_tick(&ctx);
+    assert_eq!(app.session.project().unwrap().name, "Incoming");
+    assert!(!app.home);
+    assert!(app.manufacturing_files.idle());
+    assert!(shown(app).is_null(), "{}", shown(app));
+    assert!(app.message.as_deref().is_some_and(|message| message.contains("Home was closed")), "{:?}", app.message);
+    h.run();
+    assert!(shown(h.state()).is_null());
+    assert_eq!(h.state().session.project().unwrap().name, "Incoming");
+}

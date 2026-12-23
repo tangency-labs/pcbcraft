@@ -49,8 +49,12 @@ enum Action {
 }
 
 impl PcbApp {
-    /// Show Home and drop any canvas tool preview, which belongs to the hidden schematic.
+    /// Show Home and drop any canvas tool preview, which belongs to the hidden schematic. A
+    /// Gerber Viewer request from an earlier visit to Home no longer opens its package.
     pub(super) fn show_home(&mut self) {
+        if !self.home {
+            self.retire_gerber_viewer_request();
+        }
         self.home = true;
         self.views.suspend();
     }
