@@ -118,13 +118,15 @@ startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
 
 If a registered folder cannot be read during **Refresh** or **Relocate**, for
-example while a network share is offline or access is denied, the library stays
+example while a network share is offline or access is denied, or its content
+no longer loads as a library, the library stays
 as it was last loaded in this session: its items can still be searched,
 previewed and placed, and the source shows the error followed by **Showing the
 library as last loaded. Refresh to try again.** The project and its Undo history
 are not changed. **Refresh** after the folder returns loads its current content
 and clears the error; **Relocate** points the source at its new location.
-**Delete library** stays disabled until a read succeeds. A
+**Delete library** stays disabled until a read succeeds, also when a retry is
+refused or set aside because other library sources changed meanwhile. A
 source that could not be read at startup has no loaded library to keep and
 supplies no items until a read succeeds.
 

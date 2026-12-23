@@ -359,6 +359,133 @@ fn failed_folder_refresh_keeps_the_last_loaded_library_until_the_folder_returns(
     session.execute("edit.undo", &serde_json::Value::Null).unwrap();
 }
 
+/// A failed read stays recorded while later retries are discarded or refused, so the workspace
+/// keeps Delete library disabled until the source is available again or removed.
+#[test]
+fn a_failed_read_stays_recorded_until_the_source_is_available_again() {
+    let mut session = Session::default();
+    let loaded = Arc::new(NativeSource::load(&documents()).unwrap());
+    session.install_library_source("folder", loaded.clone()).unwrap();
+    let mut manager = Sources::default();
+    let registration = Registration { source: "folder".into(), path: "/libraries/folder".into(), name: "Workshop".into(), writable: true };
+    manager.registered.push(registration);
+    manager.statuses.insert("folder".into(), "Available".into());
+    // Finish one read of the folder. `overtaken` loads another source while the read is pending;
+    // no `result` drops the reader.
+    let finish = |manager: &mut Sources, session: &mut Session, overtaken: bool, result: Option<LoadResult>| {
+        let (send, receive) = mpsc::channel();
+        let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
+        manager.job = Some(Job {
+            installing: false,
+            picked: None,
+            empty: None,
+            source: "folder".into(),
+            previous_status,
+            generation: session.libraries().generation(),
+            receive,
+            #[cfg(not(target_arch = "wasm32"))]
+            startup: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            git_locator: None,
+        });
+        if overtaken {
+            session.execute(sources::LOAD, &json!({"source":"other","documents":documents()})).unwrap();
+        }
+        match result {
+            Some(result) => send.send(result).unwrap(),
+            None => drop(send),
+        }
+        manager.poll(session, &egui::Context::default());
+        assert!(manager.job.is_none());
+    };
+    let offline = || Some(Err("Folder is offline".to_owned()));
+
+    finish(&mut manager, &mut session, false, offline());
+    assert!(manager.statuses["folder"].ends_with(KEPT_LAST_LOADED));
+    assert!(manager.kept_last_loaded("folder"));
+
+    // A retry overtaken by another catalog change is discarded, with or without a reader result.
+    for result in [offline(), None] {
+        finish(&mut manager, &mut session, true, result);
+        assert!(manager.statuses["folder"].contains("changed during loading"));
+        assert!(session.libraries().has_available_source("folder"));
+        assert!(manager.kept_last_loaded("folder"), "a discarded retry is not a successful read");
+    }
+
+    // A retry whose registration no longer fits the saved list is refused before installing.
+    let filler = format!("/libraries/{}", "x".repeat(240));
+    for index in 0.. {
+        let registration = Registration { source: format!("filler-{index}"), path: filler.clone(), name: format!("Library {index}"), writable: true };
+        if !manager.fits(&registration) {
+            break;
+        }
+        manager.registered.push(registration);
+    }
+    finish(&mut manager, &mut session, false, Some(Ok(Some((loaded.clone(), Some(format!("/libraries/{}", "y".repeat(1000))), true)))));
+    assert_eq!(manager.statuses["folder"], LIST_FULL_MESSAGE);
+    assert!(session.libraries().has_available_source("folder"));
+    assert!(manager.kept_last_loaded("folder"), "a refused retry is not a successful read");
+
+    // A read that installs clears the record.
+    manager.registered.retain(|registration| registration.source == "folder");
+    finish(&mut manager, &mut session, false, Some(Ok(Some((loaded, Some("/libraries/folder".into()), true)))));
+    assert_eq!(manager.statuses["folder"], "Available");
+    assert!(!manager.kept_last_loaded("folder"));
+
+    // So does any other path that reports the source available again, and removing the source.
+    finish(&mut manager, &mut session, false, offline());
+    assert!(manager.kept_last_loaded("folder"));
+    manager.statuses.insert("folder".into(), "Available".into());
+    assert!(!manager.kept_last_loaded("folder"));
+    finish(&mut manager, &mut session, false, offline());
+    assert!(manager.kept_last_loaded("folder"));
+    manager.remove("folder", &mut session);
+    assert!(!manager.kept_last_loaded("folder"));
+}
+
+/// A folder whose content stops loading as a library is handled like one that cannot be read:
+/// the library last loaded stays in use until a Refresh loads the folder again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_folder_that_stops_loading_as_a_library_keeps_the_last_loaded_library() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("symbols")).unwrap();
+    for (path, text) in documents() {
+        std::fs::write(root.path().join(path), text).unwrap();
+    }
+    let path = root.path().to_str().unwrap().to_owned();
+    let mut session = Session::default();
+    let mut manager = Sources::default();
+    let refresh = |manager: &mut Sources, session: &mut Session| {
+        manager.load_path("folder".into(), path.clone(), &egui::Context::default(), session.libraries().generation()).unwrap();
+        let start = std::time::Instant::now();
+        while manager.job.is_some() {
+            manager.poll(session, &egui::Context::default());
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    refresh(&mut manager, &mut session);
+    assert_eq!(manager.statuses["folder"], "Available");
+    let catalog = session.libraries().inspect();
+
+    let manifest = root.path().join("library.json");
+    let valid = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, "{").unwrap();
+    refresh(&mut manager, &mut session);
+    let status = &manager.statuses["folder"];
+    assert!(status.ends_with(KEPT_LAST_LOADED), "{status}");
+    assert_ne!(status, KEPT_LAST_LOADED, "the load error is reported too");
+    assert!(manager.kept_last_loaded("folder"));
+    assert_eq!(session.libraries().inspect(), catalog);
+    assert_eq!(session.libraries().search("Workshop resistor", Some(Kind::Symbol)).len(), 1);
+
+    std::fs::write(&manifest, valid).unwrap();
+    refresh(&mut manager, &mut session);
+    assert_eq!(manager.statuses["folder"], "Available");
+    assert!(!manager.kept_last_loaded("folder"));
+}
+
 /// Load an actual desktop folder worker and drive the app until its bounded result is adopted.
 fn load_desktop_source(h: &mut Harness<'_, PcbApp>, path: &std::path::Path) {
     let ctx = h.ctx.clone();

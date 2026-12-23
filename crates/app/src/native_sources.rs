@@ -93,6 +93,9 @@ pub(super) struct Sources {
     pub(super) statuses: std::collections::BTreeMap<String, String>,
     /// Display names for sources whose first read failed before they were registered.
     pub(super) failed_names: std::collections::BTreeMap<String, String>,
+    /// Sources whose last read failed while the catalog kept the library they last loaded. Held
+    /// apart from `statuses`, whose text a discarded or refused retry replaces.
+    kept: std::collections::BTreeSet<String>,
     next: u64,
     #[cfg(target_arch = "wasm32")]
     last_browser_text: Option<String>,
@@ -391,8 +394,10 @@ impl Sources {
     }
 
     /// Whether the last read of `source` failed while its last loaded library stayed in use.
+    /// A retry that is discarded or refused leaves this set; it ends when the source is
+    /// reported available again or removed.
     pub(super) fn kept_last_loaded(&self, source: &str) -> bool {
-        self.statuses.get(source).is_some_and(|status| status.ends_with(KEPT_LAST_LOADED))
+        self.kept.contains(source) && self.statuses.get(source).is_none_or(|status| status != "Available")
     }
 
     /// Shared desktop and live-editor exclusion. Adoption reads the catalog before editing
@@ -452,6 +457,7 @@ impl Sources {
         self.git.cache_unverified.remove(source);
         self.statuses.remove(source);
         self.failed_names.remove(source);
+        self.kept.remove(source);
         let _ = session.execute(sources::REMOVE, &json!({"source":source}));
     }
 
@@ -501,11 +507,13 @@ impl Sources {
     }
 
     /// Consume a worker result only while its registration request is still current.
-    /// A folder that cannot be read keeps serving the library it last loaded and reports the
-    /// error with [`KEPT_LAST_LOADED`]; a source with nothing loaded just reports the error.
-    /// Readable content the catalog refuses makes the source unavailable, except that revision
-    /// history limits preserve its prior availability. Refreshes never change pinned project
-    /// copies or project history.
+    /// A folder that cannot be read, or whose content does not load as a library, keeps serving
+    /// the library it last loaded and reports the error with [`KEPT_LAST_LOADED`]; a source with
+    /// nothing loaded just reports the error. That failure stays recorded for
+    /// [`Self::kept_last_loaded`] while later retries are discarded or refused.
+    /// A loaded library the catalog refuses to install makes the source unavailable, except that
+    /// revision history limits preserve its prior availability. Refreshes never change pinned
+    /// project copies or project history.
     /// Cancelled pickers restore their prior status only while the source request remains current.
     fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
         let result = self.job.as_ref().map(|job| job.receive.try_recv());
@@ -608,6 +616,7 @@ impl Sources {
                                             }
                                             self.pending.retain(|r| r.source != job.source);
                                             self.failed_names.remove(&job.source);
+                                            self.kept.remove(&job.source);
                                             self.statuses.insert(job.source.clone(), "Available".into());
                                             if let Some(registration) = registration {
                                                 self.registered.retain(|r| r.source != job.source);
@@ -650,9 +659,12 @@ impl Sources {
                                 if let Some(name) = picked {
                                     self.failed_names.insert(job.source.clone(), name);
                                 }
-                                // Nothing was read, so the catalog is left alone: an offline or denied
-                                // folder keeps the library it last loaded until a later read succeeds.
+                                // No library was loaded, so the catalog is left alone: an offline, denied
+                                // or invalid folder keeps the library it last loaded until a later read succeeds.
                                 let kept = !preserve && session.libraries().has_available_source(&job.source);
+                                if kept {
+                                    self.kept.insert(job.source.clone());
+                                }
                                 self.statuses.insert(job.source, if kept { error + KEPT_LAST_LOADED } else { error });
                             }
                         }
