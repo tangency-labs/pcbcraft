@@ -548,6 +548,8 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     }
     // Convert each distinct symbol part that a placed component uses.
     let mut converted = BTreeMap::<VariantKey, Converted>::new();
+    // Symbol documents whose own omissions are already reported.
+    let mut reported = BTreeSet::<String>::new();
     for page in &pages {
         for component in &page.components {
             let Some(symbol_uuid) = symbol_uuid(component, &by_part) else {
@@ -565,6 +567,11 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
                 refusals.skip(format!("component {} on page {:?}: symbol {symbol_uuid} is missing", component.id, page.title));
                 continue;
             };
+            if reported.insert(symbol_uuid.clone()) {
+                for (kind, count) in &document.unsupported {
+                    report.add(&format!("EasyEDA symbol primitives of type {kind:?} left out"), *count);
+                }
+            }
             let Some(part) = document.parts.iter().find(|part| part.id == component.part_id) else {
                 refusals.skip(format!(
                     "component {} on page {:?}: part {} is missing from symbol {:?}",

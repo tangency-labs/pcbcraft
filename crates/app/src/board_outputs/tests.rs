@@ -17,12 +17,15 @@ fn a_destination_inside_the_project_folder_writes_nothing() {
     pcbcraft_storage::save(&root, None, &documents, &mut |_| Ok(())).unwrap();
     for name in ["out.epru", "sheets/out.epru"] {
         let path = root.join(name);
-        assert!(publish_outside(&path, b"rows", Some(&root)).is_err(), "{name}");
+        assert!(publish_outside(&path, b"rows", Some(&root), None).is_err(), "{name}");
+        // A project opened after the save started is protected too.
+        let current = std::sync::RwLock::new(Some(root.clone()));
+        assert!(publish_outside(&path, b"rows", None, Some(&current)).is_err(), "{name}");
         assert!(!path.exists(), "{name}");
     }
     pcbcraft_storage::preview(&root).unwrap();
     let outside = dir.path().join("out.epru");
-    publish_outside(&outside, b"rows", Some(&root)).unwrap();
+    publish_outside(&outside, b"rows", Some(&root), None).unwrap();
     assert_eq!(fs::read(outside).unwrap(), b"rows");
 }
 

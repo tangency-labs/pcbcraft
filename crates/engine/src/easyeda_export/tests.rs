@@ -336,6 +336,46 @@ fn a_wire_ending_inside_another_net_is_refused() {
     assert!(reasons(&session).iter().any(|reason| reason.contains("import would join them")), "{:?}", reasons(&session));
 }
 
+/// A label exactly on a wire end stays exportable when another point of that wire rounds to the
+/// same position.
+#[test]
+fn a_label_on_a_wire_end_with_a_close_bend_is_exported() {
+    let mut session = two_free_wires(true);
+    let id = session.project().unwrap().sheet_target().id();
+    let (x, y) = (10 * GRID_NM, 30 * GRID_NM);
+    apply(
+        &mut session,
+        crate::DRAW_WIRE,
+        json!({"sheet":id,"from":{"x_nm":x,"y_nm":y},"to":{"x_nm":x + 1000,"y_nm":y + GRID_NM},"bends":[{"x_nm":x + 1000,"y_nm":y}]}),
+    );
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":id,"name":"N","style":"local","x_nm":x,"y_nm":y}));
+    export_schematic(session.project().unwrap(), "Demo").unwrap();
+}
+
+/// A same-net wire ending inside another connects a shared terminal, so it is not reported split.
+#[test]
+fn a_shared_terminal_joined_by_a_tee_is_exported() {
+    let mut session = amplifier_with_supply_labels(0);
+    let id = session.project().unwrap().sheet_target().id();
+    let symbols = session.project().unwrap().symbols();
+    let terminals: Vec<_> = symbols
+        .iter()
+        .map(|symbol| (symbol.pins()[symbol.unit_definition().pin_index("3").unwrap()], format!("symbol-{}", symbol.ordinal)))
+        .collect();
+    let [(a, a_symbol), (b, b_symbol)] = [terminals[0].clone(), terminals[1].clone()];
+    let up = a.y_nm.min(b.y_nm) - 8 * GRID_NM;
+    let right = a.x_nm.max(b.x_nm) + 8 * GRID_NM;
+    let pin = |symbol: &str| json!({"symbol":symbol,"terminal":"3"});
+    let point = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    apply(&mut session, crate::DRAW_WIRE, json!({"sheet":id,"from":pin(&a_symbol),"to":point(right, up),"bends":[point(a.x_nm, up)]}));
+    apply(
+        &mut session,
+        crate::DRAW_WIRE,
+        json!({"sheet":id,"from":pin(&b_symbol),"to":point(a.x_nm + 4 * GRID_NM, up),"bends":[point(a.x_nm + 4 * GRID_NM, b.y_nm)]}),
+    );
+    export_schematic(session.project().unwrap(), "Demo").unwrap();
+}
+
 /// The two-unit amplifier, whose supply pins 3 and 4 are on both units, with a global label of the
 /// same name on pin 3 of the first `labeled` units.
 fn amplifier_with_supply_labels(labeled: usize) -> Session {

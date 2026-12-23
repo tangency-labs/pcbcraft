@@ -79,6 +79,8 @@ pub struct SymbolDocument {
     pub uuid: String,
     pub title: String,
     pub parts: Vec<SymbolPart>,
+    /// Unrepresented primitive kinds that name no part, with counts.
+    pub unsupported: BTreeMap<String, usize>,
 }
 
 /// A placed component on a schematic page.
@@ -178,6 +180,7 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
             }
         }
     }
+    let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
     for row in &document.rows {
         if row.kind == "ATTR" {
             let map = object(&row.body)?;
@@ -195,9 +198,16 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
         }
         // Only a supported kind needs an object body; any other is just counted.
         if !matches!(row.kind.as_str(), "PIN" | "RECT" | "CIRCLE" | "ARC" | "POLY" | "TEXT") {
-            let part_id = row.body.get("partId").and_then(Value::as_str).unwrap_or_default();
-            let index = part_index(&mut parts, part_id);
-            *parts[index].unsupported.entry(row.kind.clone()).or_default() += 1;
+            // A record that names no part is counted on the document, so it is not lost with a
+            // part nothing places.
+            let count = match row.body.get("partId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                Some(part_id) => {
+                    let index = part_index(&mut parts, part_id);
+                    &mut parts[index].unsupported
+                }
+                None => &mut unsupported,
+            };
+            *count.entry(row.kind.clone()).or_default() += 1;
             continue;
         }
         let map = object(&row.body)?;
@@ -260,7 +270,7 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
             _ => {}
         }
     }
-    Ok(SymbolDocument { uuid: document.uuid.clone(), title, parts })
+    Ok(SymbolDocument { uuid: document.uuid.clone(), title, parts, unsupported })
 }
 
 /// Decode a `SCH_PAGE` document: placed components, wires and free text.
@@ -402,7 +412,8 @@ mod tests {
         assert!(matches!(part.graphics[1], SymbolGraphic::Poly { closed: false, .. }));
         assert_eq!(part.unsupported.get("IMAGE"), Some(&1));
         // An unsupported record whose body is not an object is counted, not refused.
-        assert_eq!(symbol.parts.iter().filter_map(|part| part.unsupported.get("OBJ_LIST")).sum::<usize>(), 1);
+        assert_eq!(symbol.unsupported.get("OBJ_LIST"), Some(&1));
+        assert_eq!(symbol.parts.len(), 1);
     }
 
     /// Wire segments whose `WIRE` row is gone (left behind by EasyEDA Pro after a deletion) are

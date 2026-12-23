@@ -513,10 +513,12 @@ impl Exports {
             #[cfg(not(target_arch = "wasm32"))]
             let latest = self.latest.as_ref().map(|saved| saved.path.clone());
             #[cfg(not(target_arch = "wasm32"))]
+            let working_folder = std::sync::Arc::clone(&self.working_folder);
+            #[cfg(not(target_arch = "wasm32"))]
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
-                    let mut result = native(kind, &name, &bytes, directory.as_deref(), excluded.as_deref());
+                    let mut result = native(kind, &name, &bytes, directory.as_deref(), excluded.as_deref(), &working_folder);
                     if let Some(latest) = latest {
                         match &mut result {
                             Ok(Outcome::Saved(path)) if kind != Kind::Fabrication => match_destination(path, latest),
@@ -571,7 +573,14 @@ fn match_destination(path: &mut PathBuf, latest: PathBuf) {
 /// drawing is filtered by its own extension. Cancellation writes nothing; publication errors are reported
 /// rather than success.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>, excluded: Option<&Path>) -> Result<Outcome, SaveError> {
+fn native(
+    kind: Kind,
+    name: &str,
+    bytes: &[u8],
+    directory: Option<&Path>,
+    excluded: Option<&Path>,
+    working_folder: &std::sync::RwLock<Option<PathBuf>>,
+) -> Result<Outcome, SaveError> {
     let extension = name.rsplit_once('.').map_or("zip", |(_, extension)| extension);
     let (title, filter) = match kind {
         Kind::Fabrication => ("Save fabrication outputs", "Zip archive"),
@@ -594,7 +603,9 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>, exclud
     let Some(path) = dialog.save_file() else {
         return Ok(Outcome::Cancelled);
     };
-    publish_outside(&path, bytes, excluded)?;
+    // EasyEDA files must also stay out of a project opened while the picker was up.
+    let current = matches!(kind, Kind::EasyedaSchematic | Kind::EasyedaBoard).then_some(working_folder);
+    publish_outside(&path, bytes, excluded, current)?;
     Ok(Outcome::Saved(path))
 }
 
@@ -680,10 +691,20 @@ fn publish_package_at(
     }
 }
 
-/// Publish `bytes` at `path`, refusing a destination inside `excluded` before anything is staged.
+/// Publish `bytes` at `path`, refusing a destination inside `excluded`, or inside the folder
+/// `current` names now, before anything is staged. The read guard on `current` is held through
+/// publication, so another project is not adopted in between.
 #[cfg(not(target_arch = "wasm32"))]
-fn publish_outside(path: &Path, bytes: &[u8], excluded: Option<&Path>) -> Result<(), SaveError> {
-    check_package_destination(path, excluded).map_err(|_| "Nothing was saved: choose a destination outside the open project folder.".to_owned())?;
+fn publish_outside(
+    path: &Path,
+    bytes: &[u8],
+    excluded: Option<&Path>,
+    current: Option<&std::sync::RwLock<Option<PathBuf>>>,
+) -> Result<(), SaveError> {
+    let guard = current.map(|folder| folder.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    for root in [excluded, guard.as_ref().and_then(|guard| guard.as_deref())] {
+        check_package_destination(path, root).map_err(|_| "Nothing was saved: choose a destination outside the open project folder.".to_owned())?;
+    }
     publish_archive_with_sync(path, bytes, sync_directory)
 }
 

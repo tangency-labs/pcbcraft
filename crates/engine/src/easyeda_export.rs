@@ -168,15 +168,16 @@ fn contact_refusals(sheet: &Project, name: &str) -> Vec<String> {
 ///
 /// Both are written as net ports at their own rounded position, and the file carries geometry
 /// alone, so a port that rounds onto a nearby wire endpoint or bend would read back as connected.
-/// A port that sits exactly on a wire point natively is unaffected.
+/// A port that sits exactly on a point of every wire that rounds to its position is unaffected.
 fn port_refusals(sheet: &Project, name: &str) -> Vec<String> {
     let Some([top_left, bottom_right]) = sheet.page().map(|page| page.corners()) else { return Vec::new() };
     let origin = [top_left.x_nm, bottom_right.y_nm];
     let key = |at: Point| (unit_steps(at.x_nm - origin[0]), unit_steps(at.y_nm - origin[1]));
-    let mut wires: BTreeMap<(i64, i64), Vec<Point>> = BTreeMap::new();
-    for wire in sheet.wires() {
+    // Every wire vertex by its exported position, with the index of its wire.
+    let mut wires: BTreeMap<(i64, i64), Vec<(usize, Point)>> = BTreeMap::new();
+    for (index, wire) in sheet.wires().iter().enumerate() {
         for at in sheet.wire_path(wire) {
-            wires.entry(key(at)).or_default().push(at);
+            wires.entry(key(at)).or_default().push((index, at));
         }
     }
     let labels = sheet.net_labels().iter().map(|label| label.at);
@@ -186,7 +187,7 @@ fn port_refusals(sheet: &Project, name: &str) -> Vec<String> {
     });
     labels
         .chain(power)
-        .filter(|&port| wires.get(&key(port)).is_some_and(|points| points.iter().any(|&at| at != port)))
+        .filter(|&port| wires.get(&key(port)).is_some_and(|points| points.iter().any(|&(wire, _)| !points.contains(&(wire, port)))))
         .map(|port| {
             let (x, y) = key(port);
             format!("sheet `{name}`: a net label or power port at ({x}, {y}) in 0.01 EasyEDA units would touch a wire it is not on after rounding")
@@ -343,10 +344,15 @@ fn shared_terminal_refusals(sheets: &[(Project, String)]) -> Vec<String> {
     let mut touching: BTreeMap<(usize, (i64, i64)), usize> = BTreeMap::new();
     for (index, (sheet, _)) in sheets.iter().enumerate() {
         let Some(Placed { segments, pins, ports }) = placed(sheet) else { continue };
-        for [a, b] in segments {
+        for &[a, b] in &segments {
             joined.join(Node::At(index, a), Node::At(index, b));
             for at in [a, b] {
                 *touching.entry((index, at)).or_default() += 1;
+                // The import splits a segment where another ends inside it. A tee between nets
+                // is refused separately.
+                for &other in segments.iter().filter(|&&other| inside(other, at)) {
+                    joined.join(Node::At(index, at), Node::At(index, other[0]));
+                }
             }
         }
         for (port, at) in ports {
