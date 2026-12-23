@@ -36,7 +36,8 @@ the package has loaded, it is not opened and the status bar says so: choose
 **Gerber Viewer** again. A valid package opens in Manufacturing
 without creating a project, a recent-project entry or a save question. It takes the
 place of a saved fabrication ZIP that was waiting to open in Manufacturing when you
-chose the card; **Last export** still opens that ZIP. An open
+chose the card. **Last export** then opens the file that is at that ZIP's path now,
+without comparing it with what was exported. An open
 project keeps its unsaved edits and Undo history, and the package is not attached
 to it; choose its workspace from the workspace picker to go back. The house button
 returns to Home. For automation the card is the live target
