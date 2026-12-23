@@ -43,25 +43,34 @@ impl Batch {
     }
 }
 
-/// A readable refusal for a teardrop batch the planner rejected as a whole. Batch
-/// errors are `invalid_params` with a stable `reason` and the offending IDs in the
-/// message, including too many teardrops, which keeps the `invalid_params` code it always had.
-/// A rule evaluator's own error
-/// passes through unchanged, and a malformed rule report is `unavailable`.
+/// A readable refusal for a teardrop batch the planner rejected as a whole. Batch errors are
+/// `invalid_params` with a stable `reason`; the offending IDs are in the message and in
+/// `details`, as `teardrop`, or `via` and `track` for a site. Too many teardrops keeps the
+/// `invalid_params` code it always had. A rule evaluator's own error passes through
+/// unchanged, and a malformed rule report is `unavailable`.
 fn edit_refusal(error: edit::Error<CommandError>) -> CommandError {
-    let (reason, message) = match error {
+    let named = |pairs: &[(&str, Uuid)]| pairs.iter().map(|(role, id)| ((*role).to_owned(), json!(id))).collect::<serde_json::Map<_, _>>();
+    let (reason, message, objects) = match error {
         edit::Error::RuleEvaluation { cause, .. } => return cause,
         edit::Error::InvalidRuleReport(_) => return CommandError::Unavailable("invalid teardrop rule report".into()),
-        edit::Error::TooManyIntents => ("too_many_teardrops", format!("A board can hold at most {} teardrops.", edit::MAX_INTENTS)),
-        edit::Error::InvalidIdentity => ("invalid_teardrop_id", "Teardrop IDs must not be the nil UUID.".to_owned()),
-        edit::Error::WrongBoard(id) => ("teardrop_on_other_board", format!("Teardrop {id} belongs to a different board than the one edited.")),
-        edit::Error::DuplicateId(id) => ("duplicate_teardrop_id", format!("Teardrop {id} is listed more than once or already exists.")),
-        edit::Error::DuplicateSite { via, track } => {
-            ("duplicate_teardrop_site", format!("The teardrop where track {track} meets via {via} is listed more than once or already exists."))
+        edit::Error::TooManyIntents => ("too_many_teardrops", format!("A board can hold at most {} teardrops.", edit::MAX_INTENTS), named(&[])),
+        edit::Error::InvalidIdentity => ("invalid_teardrop_id", "Teardrop IDs must not be the nil UUID.".to_owned(), named(&[])),
+        edit::Error::WrongBoard(id) => {
+            ("teardrop_on_other_board", format!("Teardrop {id} belongs to a different board than the one edited."), named(&[("teardrop", id)]))
         }
-        edit::Error::MissingRemoval(id) => ("unknown_teardrop", format!("Teardrop {id} cannot be removed because the board has no such teardrop.")),
+        edit::Error::DuplicateId(id) => {
+            ("duplicate_teardrop_id", format!("Teardrop {id} is listed more than once or already exists."), named(&[("teardrop", id)]))
+        }
+        edit::Error::DuplicateSite { via, track } => (
+            "duplicate_teardrop_site",
+            format!("The teardrop where track {track} meets via {via} is listed more than once or already exists."),
+            named(&[("via", via), ("track", track)]),
+        ),
+        edit::Error::MissingRemoval(id) => {
+            ("unknown_teardrop", format!("Teardrop {id} cannot be removed because the board has no such teardrop."), named(&[("teardrop", id)]))
+        }
     };
-    CommandError::InvalidValue { reason, message }
+    CommandError::InvalidObjects { reason, message, objects }
 }
 
 /// Publish the bounded board-local record vocabulary in the shared catalog.
@@ -280,7 +289,7 @@ mod refusal_tests {
     fn the_board_cap_stays_invalid_params() {
         let error = edit_refusal(edit::Error::<CommandError>::TooManyIntents);
         assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
-        assert_eq!(error.details()["reason"], "too_many_teardrops");
+        assert_eq!(error.details(), serde_json::json!({"reason":"too_many_teardrops"}));
         assert!(error.to_string().contains(&edit::MAX_INTENTS.to_string()), "{error}");
     }
 }

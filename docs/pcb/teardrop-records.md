@@ -52,15 +52,21 @@ adds a site the board has and the batch does not remove, removes a teardrop the
 board does not have, uses a nil ID or would leave more than 8192 teardrops on
 the board. The refusal is `invalid_params` with `details.reason` set to
 `duplicate_teardrop_id`, `duplicate_teardrop_site`, `unknown_teardrop`,
-`invalid_teardrop_id` or `too_many_teardrops`. Removals free their sites first,
-so a batch can replace a teardrop by removing it and adding one with a new ID
-at the same via and track; re-adding the removed ID is `duplicate_teardrop_id`.
+`invalid_teardrop_id` or `too_many_teardrops`. `details` also names the IDs
+involved: `teardrop` for an ID, or `via` and `track` for a site. Removals free
+their sites first, so a batch can replace a teardrop by removing it and adding
+one with a new ID at the same via and track; re-adding the removed ID is
+`duplicate_teardrop_id`.
 
-Requests are checked in this order. An `edits` value that does not match the
-command schema is `invalid_params`. A project without a board is
+Requests are checked in this order. A stale `expected_revision` is
+`stale_revision` before anything else. An `edits` value that does not match the
+command schema is then `invalid_params`. A project without a board is
 `unavailable`, and a `board` that names no board of the project is
-`not_found`. A removal ID the selected board does not have is then
-`unknown_teardrop`.
+`not_found`. Invalid teardrop dimensions are `invalid_params`, and more edits
+than one request may carry are `cap_exceeded`. An added ID that a track or via
+already uses is `invalid_params`. Only then does the planner refuse a removal
+ID the selected board does not have as `unknown_teardrop`, or give any other
+batch refusal above.
 
 Copper preparation checks surviving polygons against the new copper and
 outline using the same rules as an addition. The native worker builds a

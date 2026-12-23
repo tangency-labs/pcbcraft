@@ -8732,6 +8732,14 @@ pub enum CommandError {
         reason: &'static str,
         message: String,
     },
+    /// A refused value like [`Self::InvalidValue`] that names the objects it is about: their IDs
+    /// sit in [`Self::details`] beside `reason`, so clients need not parse the message.
+    InvalidObjects {
+        reason: &'static str,
+        message: String,
+        /// Object IDs by role, such as `via` and `track`; `reason` is added beside them.
+        objects: serde_json::Map<String, Value>,
+    },
     /// Zones of several nets contain a via's point, so the caller must choose its net. Reported as
     /// `invalid_params` with reason `choose_via_net` and the active nets in `choices`.
     ChooseViaNet {
@@ -8749,6 +8757,7 @@ impl CommandError {
             Self::InvalidParams(_)
             | Self::CopperCollision { .. }
             | Self::InvalidValue { .. }
+            | Self::InvalidObjects { .. }
             | Self::JoinsNets { .. }
             | Self::ChooseViaNet { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
@@ -8774,6 +8783,11 @@ impl CommandError {
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
             Self::ClassReferenced { references, .. } => json!({"references": references}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
+            Self::InvalidObjects { reason, objects, .. } => {
+                let mut details = objects.clone();
+                details.insert("reason".into(), json!(reason));
+                Value::Object(details)
+            }
             Self::JoinsNets { details, .. } => details.clone(),
             Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
             _ => json!({}),
@@ -8791,6 +8805,7 @@ impl std::fmt::Display for CommandError {
             | Self::NotFound(m)
             | Self::CapExceeded(m)
             | Self::InvalidValue { message: m, .. }
+            | Self::InvalidObjects { message: m, .. }
             | Self::JoinsNets { message: m, .. }
             | Self::ChooseViaNet { message: m, .. } => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
