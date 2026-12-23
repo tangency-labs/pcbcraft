@@ -373,7 +373,7 @@ fn a_shared_terminal_joined_by_a_tee_is_exported() {
         crate::DRAW_WIRE,
         json!({"sheet":id,"from":pin(&b_symbol),"to":point(a.x_nm + 4 * GRID_NM, up),"bends":[point(a.x_nm + 4 * GRID_NM, b.y_nm)]}),
     );
-    export_schematic(session.project().unwrap(), "Demo").unwrap();
+    assert_pin_three_on_one_net(&session);
 }
 
 /// The two-unit amplifier, whose supply pins 3 and 4 are on both units, with a global label of the
@@ -408,17 +408,9 @@ fn amplifier_with_supply_labels(labeled: usize) -> Session {
     session
 }
 
-/// A supply net on one unit only would not reach the other unit's pin after import, so it is
-/// refused; labeled on both units, or on neither, it exports.
-#[test]
-fn a_shared_terminal_that_would_split_is_refused() {
-    let split = reasons(&amplifier_with_supply_labels(1));
-    assert!(split.iter().any(|reason| reason.contains("pin 3 is shared")), "{split:?}");
-    for labeled in [0, 2] {
-        export_schematic(amplifier_with_supply_labels(labeled).project().unwrap(), "Demo").unwrap();
-    }
-    // Reimported, both units' supply pins are still on the one named net.
-    let exported = export_schematic(amplifier_with_supply_labels(2).project().unwrap(), "Demo").unwrap();
+/// Export and reimport `session`, asserting that both units' pin 3 stay on one net.
+fn assert_pin_three_on_one_net(session: &Session) {
+    let exported = export_schematic(session.project().unwrap(), "Demo").unwrap();
     let imported = crate::easyeda_import::import_standalone("Demo", &exported.epru).unwrap().project;
     let connectivity = imported.connectivity();
     let nets: Vec<_> = imported
@@ -429,6 +421,19 @@ fn a_shared_terminal_that_would_split_is_refused() {
         .collect();
     assert_eq!(nets.len(), 2);
     assert!(nets[0].is_some() && nets[0] == nets[1], "{nets:?}");
+}
+
+/// A supply net on one unit only would not reach the other unit's pin after import, so it is
+/// refused; labeled on both units, or on neither, it exports.
+#[test]
+fn a_shared_terminal_that_would_split_is_refused() {
+    let split = reasons(&amplifier_with_supply_labels(1));
+    assert!(split.iter().any(|reason| reason.contains("pin 3 is shared")), "{split:?}");
+    for labeled in [0, 2] {
+        export_schematic(amplifier_with_supply_labels(labeled).project().unwrap(), "Demo").unwrap();
+    }
+    // Reimported, both units' supply pins are still on the one named net.
+    assert_pin_three_on_one_net(&amplifier_with_supply_labels(2));
 }
 
 /// The command returns the exported database without editing the project, and its file imports

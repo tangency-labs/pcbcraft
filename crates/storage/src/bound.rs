@@ -664,7 +664,8 @@ impl ExternalOutput {
         self.verify_location()?;
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
         let staged = format!(".pcbcraft-export-{}-{nanos}.tmp", std::process::id());
-        let mut file = self.parent.create_document(&staged)?;
+        // Owner-only, like [`Self::write_new`]: the link keeps these permissions.
+        let mut file = self.parent.create(&staged)?;
         let written = (|| {
             #[cfg(test)]
             output_checkpoint("before_write")?;
@@ -1242,6 +1243,13 @@ mod tests {
         };
         assert!(publish(b"rows", "before_write").is_err());
         assert_eq!(std::fs::read_dir(&export).unwrap().count(), 0);
+        publish(b"rows", "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o077, 0);
+        }
+        std::fs::remove_file(&target).unwrap();
         publish(b"rows", "before_link").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"rows");
         assert_eq!(publish(b"other", "").unwrap_err().kind(), io::ErrorKind::AlreadyExists);

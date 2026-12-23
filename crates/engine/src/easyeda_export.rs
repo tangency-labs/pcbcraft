@@ -249,7 +249,8 @@ fn inside([a, b]: [(i64, i64); 2], at: (i64, i64)) -> bool {
 /// some segment is exempt, as the importer splits the other wires there.
 fn interior_refusals(sheet: &Project, name: &str) -> Vec<String> {
     let Some(Placed { segments, pins, ports }) = placed(sheet) else { return Vec::new() };
-    let ends: BTreeSet<(i64, i64)> = segments.iter().flatten().copied().collect();
+    // A segment that rounds to one point is dropped by the import, so it ends nothing.
+    let ends: BTreeSet<(i64, i64)> = segments.iter().filter(|[a, b]| a != b).flatten().copied().collect();
     let contacts: BTreeSet<(i64, i64)> = pins.iter().map(|pin| pin.2).chain(ports.iter().map(|port| port.1)).collect();
     contacts
         .into_iter()
@@ -350,7 +351,7 @@ fn shared_terminal_refusals(sheets: &[(Project, String)]) -> Vec<String> {
                 *touching.entry((index, at)).or_default() += 1;
                 // The import splits a segment where another ends inside it. A tee between nets
                 // is refused separately.
-                for &other in segments.iter().filter(|&&other| inside(other, at)) {
+                for &other in segments.iter().filter(|&&other| a != b && inside(other, at)) {
                     joined.join(Node::At(index, at), Node::At(index, other[0]));
                 }
             }
