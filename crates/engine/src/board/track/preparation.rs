@@ -2709,7 +2709,7 @@ mod tests {
         };
         let refused = |error: CommandError| {
             let message = error.to_string();
-            let blocked = format!("blocked by CopperClearance at {other} (gap ");
+            let blocked = format!("blocked by copper_clearance at {other} (gap ");
             assert!(message.contains(&blocked) && message.ends_with("required 400000 nm)"), "{message}");
         };
         let near = toward(&s);

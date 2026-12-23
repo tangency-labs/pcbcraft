@@ -43,6 +43,36 @@ impl Batch {
     }
 }
 
+/// A readable refusal for a teardrop batch the planner rejected as a whole. Batch errors are
+/// `invalid_params` with a stable `reason`; the offending IDs are in the message and in
+/// `details`, as `teardrop`, or `via` and `track` for a site. Too many teardrops keeps the
+/// `invalid_params` code it always had. A rule evaluator's own error passes through
+/// unchanged, and a malformed rule report is `unavailable`.
+fn edit_refusal(error: edit::Error<CommandError>) -> CommandError {
+    let named = |pairs: &[(&str, Uuid)]| pairs.iter().map(|(role, id)| ((*role).to_owned(), json!(id))).collect::<serde_json::Map<_, _>>();
+    let (reason, message, objects) = match error {
+        edit::Error::RuleEvaluation { cause, .. } => return cause,
+        edit::Error::InvalidRuleReport(_) => return CommandError::Unavailable("invalid teardrop rule report".into()),
+        edit::Error::TooManyIntents => ("too_many_teardrops", format!("A board can hold at most {} teardrops.", edit::MAX_INTENTS), named(&[])),
+        edit::Error::InvalidIdentity => ("invalid_teardrop_id", "Teardrop IDs must not be the nil UUID.".to_owned(), named(&[])),
+        edit::Error::WrongBoard(id) => {
+            ("teardrop_on_other_board", format!("Teardrop {id} belongs to a different board than the one edited."), named(&[("teardrop", id)]))
+        }
+        edit::Error::DuplicateId(id) => {
+            ("duplicate_teardrop_id", format!("Teardrop {id} is listed more than once or already exists."), named(&[("teardrop", id)]))
+        }
+        edit::Error::DuplicateSite { via, track } => (
+            "duplicate_teardrop_site",
+            format!("The teardrop where track {track} meets via {via} is listed more than once or already exists."),
+            named(&[("via", via), ("track", track)]),
+        ),
+        edit::Error::MissingRemoval(id) => {
+            ("unknown_teardrop", format!("Teardrop {id} cannot be removed because the board has no such teardrop."), named(&[("teardrop", id)]))
+        }
+    };
+    CommandError::InvalidObjects { reason, message, objects }
+}
+
 /// Publish the bounded board-local record vocabulary in the shared catalog.
 pub(crate) fn schema() -> Value {
     let uuid = json!({"type":"string","format":"uuid"});
@@ -106,9 +136,9 @@ impl<'a> Evaluator<'a> {
         }
         if !self.initialized {
             for &intent in retained {
-                let copper = intent
-                    .derive(board)
-                    .map_err(|error| CommandError::Unavailable(format!("cannot check retained teardrop {}: {error:?}", intent.id)))?;
+                let copper = intent.derive(board).map_err(|error| {
+                    CommandError::Unavailable(format!("cannot check retained teardrop {}: {}", intent.id, super::reason_name(error)))
+                })?;
                 let (source, island) = self.source(intent)?;
                 self.stage(&Addition { intent, copper }, source, island)?;
             }
@@ -215,11 +245,7 @@ impl Session {
         let diff = edit::plan(board, &current, &edits, |addition, retained, _| {
             evaluator.as_mut().ok_or_else(|| CommandError::Unavailable("missing teardrop clearance query".into()))?.check(board, addition, retained)
         })
-        .map_err(|error| match error {
-            edit::Error::RuleEvaluation { cause, .. } => cause,
-            edit::Error::InvalidRuleReport(_) => CommandError::Unavailable("invalid teardrop rule report".into()),
-            error => CommandError::InvalidParams(format!("invalid teardrop edit: {error:?}")),
-        })?;
+        .map_err(edit_refusal)?;
         let removed: Vec<_> = diff.removed.iter().copied().map(Record::from).collect();
         let added: Vec<_> = diff.added.iter().map(|addition| Record::from(addition.intent)).collect();
         let report = report(target, &diff, &added, &removed, dry_run);
@@ -250,4 +276,20 @@ fn report(target: BoardTarget, diff: &edit::Plan, added: &[Record], removed: &[R
         .map(|addition| json!({"id":addition.intent.id,"layer":addition.copper.layer,"vertices":addition.copper.vertices}))
         .collect();
     json!({"board":target.board,"dry_run":dry_run,"added":added,"removed":removed,"rejected":rejected,"copper":copper})
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::{CommandError, edit, edit_refusal};
+
+    /// A board past the teardrop cap keeps the `invalid_params` code it had before readable
+    /// reasons, with `too_many_teardrops` as its reason, so clients that branch on the code see
+    /// no change.
+    #[test]
+    fn the_board_cap_stays_invalid_params() {
+        let error = edit_refusal(edit::Error::<CommandError>::TooManyIntents);
+        assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+        assert_eq!(error.details(), serde_json::json!({"reason":"too_many_teardrops"}));
+        assert!(error.to_string().contains(&edit::MAX_INTENTS.to_string()), "{error}");
+    }
 }

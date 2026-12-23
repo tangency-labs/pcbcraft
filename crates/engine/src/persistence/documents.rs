@@ -6492,7 +6492,10 @@ impl BoardChecks {
                     if self.copper_ids.contains(&intent.id) || !self.teardrop_sites.insert((intent.via, intent.track)) {
                         return Err("duplicate teardrop attachment or copper identity".into());
                     }
-                    intent.on(view.target).derive(view).map_err(|error| format!("invalid teardrop {}: {error:?}", intent.id))?;
+                    intent
+                        .on(view.target)
+                        .derive(view)
+                        .map_err(|error| format!("invalid teardrop {}: {}", intent.id, crate::board::teardrop::reason_name(error)))?;
                     self.index += 1;
                 } else {
                     self.advance();
