@@ -369,6 +369,11 @@ pub const CHECK_MODELS_HANDLE: &str = "render_models:check";
 /// Live target of the Models panel's collapse header. Its close button is `panel:Models:close`.
 pub const MODELS_HEADER_HANDLE: &str = "render_models:collapse";
 
+/// Height the Models panel needs for its header, so the host can keep it clear of other cards.
+pub fn models_panel_min_height(ctx: &egui::Context) -> f32 {
+    workspace::panel_min_height(workspace::PanelStyle::compact(ctx))
+}
+
 /// What the user asked of the Models panel this frame.
 pub struct ModelsPanelResponse {
     /// The panel's bounds, or nothing when it did not fit.

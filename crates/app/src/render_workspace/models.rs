@@ -111,6 +111,16 @@ impl Models {
         self.queue.busy() && self.queue.source().is_some_and(|source| source.target() == target)
     }
 
+    /// Whether opening the panel for `target` should check it: only when no result for it is
+    /// kept and no check of the session's current state is under way. A kept result, even a
+    /// stale one, is shown instead; **Check again** refreshes it. A check left from an earlier
+    /// opening of the project does not count as current.
+    pub(super) fn needs_check(&self, session: &Session, target: BoardTarget) -> bool {
+        let kept = self.result.as_ref().is_some_and(|(checked, _)| *checked == target);
+        let current = self.running(target) && self.queue.source().is_some_and(|source| source.is_current(session));
+        !kept && !current
+    }
+
     /// Capture a model state check of `target` and queue it, replacing any check still running.
     /// A refusal is kept as the card's result.
     pub(crate) fn check(&mut self, session: &Session, target: BoardTarget) {

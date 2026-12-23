@@ -1163,15 +1163,16 @@ impl PcbApp {
         area
     }
 
-    /// Show and expand the Models panel of render view `id`, and check `target` unless a check
-    /// of it is already running, so a second press never restarts the reads.
+    /// Show and expand the Models panel of render view `id`. Check `target` only when the panel
+    /// has nothing to show for it yet, so reopening keeps the last result and a second press
+    /// never restarts the reads.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_render_models(&mut self, id: ViewId, target: BoardTarget) {
         if let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) {
             state.models_open = true;
             state.models_collapsed = false;
         }
-        if !self.render_models.running(target) {
+        if self.render_models.needs_check(&self.session, target) {
             self.render_models.check(&self.session, target);
         }
     }
@@ -1293,9 +1294,16 @@ impl PcbApp {
         state.inspection.net = probe.as_ref().map(|(index, _)| *index);
         let mut browser = Rect::NOTHING;
         if focused {
+            // An open Models panel keeps room for its header under the Browser.
+            #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+            let mut browser_area = card_area;
+            #[cfg(not(target_arch = "wasm32"))]
+            if state.models_open && state.target.is_some() {
+                browser_area.max.y = (browser_area.max.y - chrome::models_panel_min_height(ui.ctx())).max(browser_area.min.y);
+            }
             let boards: Vec<_> = snapshot.iter().flat_map(|project| project.boards()).map(|board| (board.target, board.name())).collect();
             let (rect, toggle, board_choice) =
-                chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target, |ui| {
+                chrome::boards_card(ui, panel_id.with("browser"), browser_area, state.browser_collapsed, &boards, state.target, |ui| {
                     if let Some(board) = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target))) {
                         let emphasis = state.net_emphasis(state.inspection.net, &self.session);
                         net_choice = state.inspector.show(ui, board, self.session.revision(), probe.as_ref(), emphasis);

@@ -5029,7 +5029,8 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
 /// The 3D workspace's Models panel starts hidden. **Check models** in the ribbon opens it and
 /// checks the board on the background queue; the panel lists each footprint without a usable
 /// body, marks the result stale after an edit, and collapses through the window command. Close
-/// gives the space back to the canvas, and the ribbon reopens it with the last result.
+/// gives the space back to the canvas, and the ribbon reopens it with the last result without
+/// checking again.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn models_panel_opens_from_the_ribbon_checks_and_closes() {
@@ -5088,11 +5089,9 @@ fn models_panel_opens_from_the_ribbon_checks_and_closes() {
 
     click_handle(&mut h, ribbon);
     assert!(open(&h), "the ribbon did not reopen the panel");
-    for _ in 0..200 {
-        if h.query_by_label_contains("Check again").is_some() {
-            break;
-        }
-        tick(&mut h);
-    }
+    // Reopening shows the kept result at once, still marked stale, without starting a check.
     assert!(h.query_by_label("R1  unbound").is_some(), "the reopened panel lost its result");
+    assert!(h.query_by_label_contains("changed since").is_some());
+    assert!(h.query_by_label_contains("models read").is_none(), "reopening started another check");
+    assert!(h.query_by_label_contains("Check again").is_some());
 }
