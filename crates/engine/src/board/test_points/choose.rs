@@ -57,10 +57,10 @@ const PICK_OF_NETS: &str =
     "Choosing these test points takes too much work; nothing was marked. Name fewer nets in `nets`, or ask for fewer points with `per_net`.";
 /// The pick for one net ran out of work.
 const PICK_OF_ONE_NET: &str = "Choosing the test points of this net takes too much work; nothing was marked. Ask for fewer points with `per_net`, or mark its pads and vias one at a time with `pcb.set_test_point`.";
-/// The pick of several nets ran out of work before each had a point, or with one point each:
-/// every `per_net` needs that first point.
+/// The first round of a pick of several nets ran out of work, or a pick of one point each:
+/// every `per_net` needs that round.
 const PICK_FIRST_OF_NETS: &str = "Choosing the first test point of each net takes too much work; nothing was marked. Name fewer nets in `nets`; asking for fewer points with `per_net` does not help, because every request needs that first point.";
-/// The pick of one net ran out of work before its first point, or with one point: no request
+/// The first round of a pick of one net ran out of work, or a pick of one point: no request
 /// for this net is smaller.
 const PICK_FIRST_OF_ONE_NET: &str = "Choosing the first test point of this net takes too much work; nothing was marked. The automatic choice is not available for this net under the current limits, and asking for fewer points with `per_net` does not help, because every request needs that first point. Its pads and vias can still be marked one at a time with `pcb.set_test_point`.";
 /// The report is over [`MAX_REPORT_BYTES`].
@@ -101,8 +101,8 @@ impl Remedy {
 enum Phase {
     /// Sorting the pads and vias of the nets. Its work does not depend on `per_net`.
     Survey,
-    /// Choosing among the candidates. Its first point of each net is the same for every
-    /// `per_net`; only the points after it grow with `per_net`.
+    /// Choosing among the candidates. Its first round looks for the first point of each net and
+    /// is the same for every `per_net`; only the rounds after it grow with `per_net`.
     Pick,
 }
 
@@ -120,7 +120,7 @@ impl Work {
     /// `per_net` points each. The refusal advises only what makes that phase smaller: fewer nets
     /// when there are several, fewer points only in the pick and only above one, and single
     /// marks when one net alone is too much. The pick starts with `per_net` 1 and widens its
-    /// advice with [`Work::advise`] once each net has its first point.
+    /// advice with [`Work::advise`] once its first round is done.
     fn new(steps: u64, phase: Phase, nets: usize, per_net: usize) -> Self {
         let work = Self { left: Cell::new(steps), refusal: Cell::new(SURVEY_OF_NETS) };
         work.advise(phase, nets, per_net);
@@ -429,7 +429,7 @@ impl Survey {
         let mut moved = false;
         let mut reached: BTreeMap<usize, usize> = order.iter().map(|(id, net)| (*id, net.kept)).collect();
         for round in 0..request.per_net {
-            // Until each net has its first point, the work is the same for every `per_net`.
+            // The first round looks for the first point of each net: every `per_net` needs it.
             work.advise(Phase::Pick, wanted.len(), if round == 0 { 1 } else { request.per_net });
             for (id, _) in &order {
                 // The count stays below the round once a net runs out, so it is not searched again.
@@ -440,6 +440,7 @@ impl Survey {
                 }
             }
         }
+        // The rounds after the first took work that a lower `per_net` leaves for the passes below.
         work.advise(Phase::Pick, wanted.len(), request.per_net);
         // Only a move opens a place. Each further pass needs a point from the one before, so this ends.
         while std::mem::take(&mut moved) {

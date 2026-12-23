@@ -513,7 +513,7 @@ fn a_request_over_the_work_limit_on_the_only_net_offers_no_narrower_request() {
 }
 
 /// "Nets of the selected parts" is offered as a narrower request only when the selection reaches
-/// fewer nets than every net with two or more pads, as the engine resolves both: a selection
+/// some of the nets with two or more pads and not all, as the engine resolves both: a selection
 /// that reaches every net, no selection and a name no longer on the board are not narrower.
 #[test]
 fn the_selected_parts_are_narrower_only_when_they_reach_fewer_nets() {

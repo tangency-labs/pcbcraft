@@ -512,9 +512,9 @@ fn remedy(session: &mut Session, extra: Value, budget: u64) -> Option<Remedy> {
 }
 
 /// A caller reads from the refusal what still makes the request smaller: fewer nets only when
-/// the command resolved several, fewer points only when the pick ran out after the first point
-/// of each net with more than one point per net. Every `per_net` needs that first round, so a
-/// refusal in it offers no fewer points. A request without `nets` on a board with one connected
+/// the command resolved several, fewer points only when the pick ran out after its first round
+/// with more than one point per net. Every `per_net` needs that first round, so a refusal in it
+/// offers no fewer points. A request without `nets` on a board with one connected
 /// net is a request for one net, so nothing narrows its survey. Other errors have no remedy.
 #[test]
 fn the_remedy_of_a_refusal_follows_the_resolved_nets_and_the_step() {
@@ -551,17 +551,17 @@ fn the_remedy_of_a_refusal_follows_the_resolved_nets_and_the_step() {
     assert_eq!(Remedy::of(&CommandError::InvalidParams(SURVEY_OF_NETS.into())), None);
 }
 
-/// A pick that runs out of work advises fewer points only after the first point of each net and
-/// only when the request asks for more than one point per net, and fewer nets only when it has
-/// more than one. Every `per_net` needs the first point, so a pick of one net that runs out
-/// before it cannot be made smaller: the refusal says that the automatic choice is not
-/// available.
+/// A pick that runs out of work advises fewer points only after its first round and only when
+/// the request asks for more than one point per net, and fewer nets only when it has more than
+/// one. The first round looks for the first point of each net and every `per_net` needs it, so a
+/// pick of one net that runs out in it cannot be made smaller: the refusal says that the
+/// automatic choice is not available. After that round one point fits the work two did not.
 #[test]
-fn a_pick_over_the_bound_advises_fewer_points_only_after_the_first_point() {
+fn a_pick_over_the_bound_advises_fewer_points_only_after_the_first_round() {
     let mut session = routed_fixture();
     let [(member, name), _] = two_nets(&session);
     // A bare board has no parts: the survey of one net takes one comparison per pad, so this
-    // budget runs out in the pick, before its first point.
+    // budget runs out in the first round of the pick.
     let surveyed = pads_on(&session, member);
     let unhelped = "asking for fewer points with `per_net` does not help";
     for extra in [json!({"nets":[name],"per_net":2}), json!({"nets":[name]})] {
@@ -572,6 +572,8 @@ fn a_pick_over_the_bound_advises_fewer_points_only_after_the_first_point() {
     let second = needed(&mut session, "fabrication", "top", json!({"nets":[name],"per_net":2}));
     let one = refusal(&mut session, json!({"nets":[name],"per_net":2}), second - 1);
     assert!(one.contains("fewer points with `per_net`") && !one.contains("fewer nets") && !one.contains("does not help"), "{one}");
+    // The advice helps: one point for the net fits the work that two did not.
+    assert!(needed(&mut session, "fabrication", "top", json!({"nets":[name]})) < second);
     let pads = surveyed_all(&session);
     let first = refusal(&mut session, json!({"per_net":2}), pads);
     assert!(first.contains("fewer nets in `nets`") && first.contains(unhelped), "{first}");

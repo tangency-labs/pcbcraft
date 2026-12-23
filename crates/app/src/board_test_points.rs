@@ -21,7 +21,10 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Shown in place of the result once the view shows another board.
 const GONE: &str = "The view no longer shows this board. Cancel and open Choose Test Points again.";
@@ -284,8 +287,8 @@ impl PcbApp {
         true
     }
 
-    /// Whether switching `edit` from every net to the nets of its selected parts asks for fewer
-    /// nets on its board as the board is now.
+    /// Whether switching `edit` from every net to the nets of its selected parts asks for some
+    /// of those nets and no other, on its board as the board is now.
     fn selection_is_narrower(&self, edit: &Edit) -> bool {
         !edit.only_selected
             && self.session.project().and_then(|project| project.board_view(edit.board)).is_some_and(|view| narrower(view, &edit.selected_nets))
@@ -373,12 +376,19 @@ fn refused(error: &CommandError, narrower: bool) -> String {
     advice(error.to_string(), Remedy::of(error), narrower)
 }
 
-/// Whether setting Nets to "Nets of the selected parts" asks for fewer nets than the request
-/// for every net with two or more pads on `view`, as the engine resolves both. The selection may
-/// reach every net, and then switching to it is no smaller.
+/// Whether setting Nets to "Nets of the selected parts" narrows the request for every net with
+/// two or more pads on `view`, as the engine resolves both: the selection reaches some of those
+/// nets, not all, and no other. The selection may reach every net, and then switching to it is
+/// no smaller. It may reach a net with a single pad, which the request for every net leaves out,
+/// and then switching to it asks for other nets and not for fewer.
 pub(crate) fn narrower(view: BoardView<'_>, selected: &BTreeSet<String>) -> bool {
     let Ok(all) = covered(view, &json!({})) else { return false };
-    !selected.is_empty() && covered(view, &json!({"nets":selected})).is_ok_and(|nets| nets.len() < all.len())
+    !selected.is_empty() && covered(view, &json!({"nets":selected})).is_ok_and(|nets| within(&nets, &all))
+}
+
+/// Whether `nets` are some of `all` and not all of them: fewer nets, and none from outside.
+fn within(nets: &BTreeMap<usize, String>, all: &BTreeMap<usize, String>) -> bool {
+    nets.len() < all.len() && nets.keys().all(|net| all.contains_key(net))
 }
 
 /// `reason`, followed by the next steps `remedy` allows; `reason` alone without one. The engine
@@ -496,5 +506,19 @@ mod tests {
         assert!(BY_HAND.contains("Test point in Properties") && BY_HAND.contains("for this test"));
         let other = CommandError::InvalidParams("no placed pad is on a net named X".into());
         assert_eq!(refused(&other, true), other.to_string());
+    }
+
+    /// The nets of the selected parts narrow a request only as some of its nets. Fewer nets with
+    /// one from outside, such as a net with a single pad, replace the request and do not narrow it.
+    #[test]
+    fn the_selected_nets_narrow_a_request_only_inside_its_nets() {
+        let nets = |ids: &[usize]| ids.iter().map(|id| (*id, format!("N{id}"))).collect::<BTreeMap<usize, String>>();
+        let all = nets(&[1, 2, 3]);
+        assert!(within(&nets(&[1]), &all));
+        assert!(within(&nets(&[1, 3]), &all));
+        assert!(!within(&all, &all));
+        assert!(!within(&nets(&[4]), &all), "one net from outside");
+        assert!(!within(&nets(&[1, 4]), &all), "one net of the request and one from outside");
+        assert!(!within(&nets(&[]), &nets(&[])));
     }
 }
