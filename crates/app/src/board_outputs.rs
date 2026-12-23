@@ -313,6 +313,20 @@ impl Exports {
         }
     }
 
+    /// Name the save whose review is waiting now, so a later manual review can supersede that
+    /// one and no newer one. `None` when no review is waiting.
+    pub(super) fn waiting_review(&self) -> Option<std::sync::Weak<()>> {
+        self.latest.as_ref().filter(|saved| saved.review.is_some()).map(|saved| std::sync::Arc::downgrade(&saved.binding))
+    }
+
+    /// Supersede the queued open only if it still belongs to the save `waiting` names. A
+    /// review requested by a newer save is kept, and Last export is not lost.
+    pub(super) fn cancel_auto_open_of(&mut self, waiting: &std::sync::Weak<()>) {
+        if let Some(saved) = self.latest.as_mut().filter(|saved| std::sync::Weak::ptr_eq(waiting, &std::sync::Arc::downgrade(&saved.binding))) {
+            saved.review = None;
+        }
+    }
+
     /// Wait out temporary blockers, but discard stale intent even while blocked. Consume
     /// before trying the reader so a real failure never retries or clears Last export.
     pub(super) fn take_auto_open(&mut self, session: &Session, blocked: bool) -> Option<(PathBuf, AutoReview)> {

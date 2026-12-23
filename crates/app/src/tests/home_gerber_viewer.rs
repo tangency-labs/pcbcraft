@@ -247,29 +247,29 @@ fn an_export_saved_after_the_card_was_chosen_keeps_its_automatic_review() {
     assert!(!h.state().fabrication_exports.auto_open_pending());
 }
 
-/// Choosing the card supersedes a review that was already waiting, as Open ZIP does, and Last
-/// export still knows the saved ZIP.
+/// A review that was already waiting is superseded only when the chosen package opens. A
+/// cancelled picker leaves it waiting, and Last export still knows the saved ZIP afterwards.
 #[test]
-fn choosing_the_card_supersedes_a_review_that_was_already_waiting() {
+fn a_waiting_review_is_superseded_only_when_the_chosen_package_opens() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = super::manufacturing::pending_canvas_export();
+    h.state_mut().automation.observing = true;
+    let path = dir.path().join("fabrication.zip");
+    std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
     open_home(&mut h);
     let saved = save_export(&mut h, dir.path());
-    let ctx = h.ctx.clone();
-    h.state().manufacturing_files.stand_in_pick(None);
-    h.state_mut().open_gerber_viewer(&ctx).unwrap();
+
+    choose(&mut h, None);
+    assert!(h.state().home);
+    assert!(h.state().fabrication_exports.auto_open_pending(), "a cancelled picker keeps the waiting review");
+
+    choose(&mut h, Some(path));
+    assert!(!h.state().home);
+    assert_eq!(shown(h.state())["package"]["filename"], "fabrication.zip");
     assert!(!h.state().fabrication_exports.auto_open_pending());
     assert_eq!(h.state().fabrication_exports.latest(&h.state().session), Some(saved.as_path()));
-    for _ in 0..500 {
-        h.run();
-        if h.state().manufacturing_files.idle() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(h.state().manufacturing_files.idle());
-    assert!(h.state().home);
-    assert!(shown(h.state()).is_null());
+    h.run_steps(3);
+    assert_eq!(shown(h.state())["package"]["filename"], "fabrication.zip");
 }
 
 /// Going back to Home does not revive a request from an earlier visit: a package that loads

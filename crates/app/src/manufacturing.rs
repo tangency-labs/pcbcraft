@@ -24,6 +24,8 @@ pub(super) struct HomePackage {
     binding: Arc<()>,
     /// Home was left and shown again after the card was chosen.
     stale: bool,
+    /// The automatic review that was waiting when the card was chosen, if any.
+    waiting_review: Option<std::sync::Weak<()>>,
     arrived: Option<files::Completion>,
 }
 
@@ -201,9 +203,9 @@ impl PcbApp {
     /// workspace. The read belongs to the app, not to a pane, and the picker does not start in
     /// the open project's folder, so the package is not tied to that project.
     /// [`Self::poll_manufacturing`] opens Manufacturing only once a valid package has loaded.
-    /// Starting supersedes a deferred automatic review, as Open ZIP does; a review requested
-    /// after this point is kept. Refused during a project operation, an open dialog or another
-    /// package read.
+    /// A deferred automatic review that is waiting now is remembered, so that only it is
+    /// superseded if the package opens. Refused during a project operation, an open dialog or
+    /// another package read.
     pub(super) fn open_gerber_viewer(&mut self, ctx: &egui::Context) -> Result<(), String> {
         if self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return Err("Finish the current project operation before opening a fabrication ZIP.".into());
@@ -211,8 +213,8 @@ impl PcbApp {
         let started = self.manufacturing_files.start(ctx, None, None, None)?;
         let binding = Arc::new(());
         self.manufacturing_files.adopt(started, self.views.active.id(), &binding, None);
-        self.home_package = Some(HomePackage { binding, stale: false, arrived: None });
-        self.fabrication_exports.cancel_auto_open();
+        let waiting_review = self.fabrication_exports.waiting_review();
+        self.home_package = Some(HomePackage { binding, stale: false, waiting_review, arrived: None });
         Ok(())
     }
 
@@ -227,14 +229,18 @@ impl PcbApp {
     /// Finish the read Home's Gerber Viewer started, once its result has arrived and the
     /// project result of the same tick has been applied. While the visit to Home that chose
     /// it is still up, a valid package enters Manufacturing in the focused view, through the
-    /// same boundary as the workspace picker. Once the user has left Home, or a project has
+    /// same boundary as the workspace picker, and supersedes the automatic review that was
+    /// waiting when the card was chosen, not one requested later. Nothing else supersedes
+    /// that review. Once the user has left Home, or a project has
     /// opened, the view they went to keeps its place and its unfinished input, also when Home
     /// is shown again later: the package is dropped and the status bar says so. A cancelled
     /// picker changes nothing. A failed read, or a workspace that cannot be entered now,
     /// reports in the status bar and leaves Home, the focused view and any package it already
     /// shows as they were.
     pub(super) fn finish_gerber_viewer(&mut self, ctx: &egui::Context) {
-        let Some(HomePackage { stale, arrived: Some(completion), .. }) = self.home_package.take_if(|pending| pending.arrived.is_some()) else {
+        let Some(HomePackage { stale, waiting_review, arrived: Some(completion), .. }) =
+            self.home_package.take_if(|pending| pending.arrived.is_some())
+        else {
             return;
         };
         match completion {
@@ -246,6 +252,9 @@ impl PcbApp {
                 let id = self.views.active.id();
                 match self.enter_workspace(ctx, "manufacturing", Placement::Here) {
                     Ok(()) => {
+                        if let Some(waiting) = &waiting_review {
+                            self.fabrication_exports.cancel_auto_open_of(waiting);
+                        }
                         if let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) {
                             state.install(opened);
                         }
