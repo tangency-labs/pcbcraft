@@ -41,6 +41,8 @@ On Linux x86-64, make the AppImage executable with
 AppImage extracts to a private temporary directory while PCBcraft runs and
 uses the host’s Linux graphics libraries. Pass `--cli` to run the included CLI,
 for example `./pcbcraft-<version>-linux-x86_64.AppImage --cli --version`.
+The image is a type 2 AppImage with a zlib-compressed SquashFS payload, so
+AppImageLauncher and similar tools can add its menu entry and icon and start it.
 
 Install the Linux RPM on Fedora with `sudo dnf install ./<downloaded-file>.rpm`
 or the DEB on Debian or Ubuntu with `sudo apt install ./<downloaded-file>.deb`.

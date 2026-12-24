@@ -1,0 +1,108 @@
+//! Pack a small AppDir with the real packager, then read and start the image the way Linux
+//! desktop launchers do.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const PACKAGER: &str = env!("CARGO_BIN_EXE_pcbcraft-appimage");
+/// The SquashFS compression ID of zlib, the one method every SquashFS reader must support.
+const ZLIB: u16 = 1;
+
+/// Build an AppDir whose AppRun reports how it was started, and pack it into `image`.
+fn pack(work: &Path) -> PathBuf {
+    let appdir = work.join("Sample.AppDir");
+    fs::create_dir_all(appdir.join("usr/share")).unwrap();
+    fs::write(appdir.join("usr/share/notice.txt"), "notice ".repeat(4096)).unwrap();
+    fs::write(appdir.join("AppRun"), "#!/bin/sh\nprintf '%s|%s|' \"$APPIMAGE\" \"$*\"\ncat \"$APPDIR/usr/share/notice.txt\"\n").unwrap();
+    fs::set_permissions(appdir.join("AppRun"), Permissions::from_mode(0o755)).unwrap();
+    let image = work.join("sample.AppImage");
+    let packed = Command::new(PACKAGER).arg("pack").arg(&appdir).arg(&image).output().unwrap();
+    assert!(packed.status.success(), "{}", String::from_utf8_lossy(&packed.stderr));
+    image
+}
+
+/// The payload starts after the ELF section table, where AppImage tools look for it.
+fn payload_offset(image: &[u8]) -> usize {
+    let section_offset = u64::from_le_bytes(image[40..48].try_into().unwrap());
+    let entry_size = u64::from(u16::from_le_bytes(image[58..60].try_into().unwrap()));
+    let count = u64::from(u16::from_le_bytes(image[60..62].try_into().unwrap()));
+    usize::try_from(section_offset + entry_size * count).unwrap()
+}
+
+/// Run `program` with its temporary files kept inside the test folder.
+fn run(program: &Path, work: &Path, target: Option<&Path>, args: &[&str]) -> Output {
+    let mut command = Command::new(program);
+    command.args(args).env("TMPDIR", work).env_remove("TARGET_APPIMAGE");
+    if let Some(target) = target {
+        command.env("TARGET_APPIMAGE", target);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn the_payload_uses_the_compression_every_squashfs_reader_supports() {
+    let work = tempfile::tempdir().unwrap();
+    let image = fs::read(pack(work.path())).unwrap();
+    let superblock = &image[payload_offset(&image)..];
+    assert_eq!(&superblock[..4], b"hsqs");
+    assert_eq!(u16::from_le_bytes(superblock[20..22].try_into().unwrap()), ZLIB, "SquashFS compression ID");
+}
+
+#[test]
+fn the_image_starts_its_own_payload() {
+    let work = tempfile::tempdir().unwrap();
+    let image = pack(work.path());
+    let output = run(&image, work.path(), None, &["--cli", "--version"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let expected = format!("{}|--cli --version|{}", image.display(), "notice ".repeat(4096));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+
+    // An image that carries its own marker ignores a variable left over from another launch.
+    let output = run(&image, work.path(), Some(&work.path().join("missing.AppImage")), &["--cli", "--version"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+}
+
+/// AppImageLauncher starts a copy of the runtime with the type marker cleared and names the
+/// image in `TARGET_APPIMAGE`.
+#[test]
+fn a_runtime_copy_starts_the_image_named_by_the_launcher() {
+    let work = tempfile::tempdir().unwrap();
+    let image = pack(work.path());
+    let bytes = fs::read(&image).unwrap();
+    let mut runtime = bytes[..payload_offset(&bytes)].to_vec();
+    runtime[8..11].fill(0);
+    let copy = work.path().join("runtime-copy");
+    fs::write(&copy, runtime).unwrap();
+    fs::set_permissions(&copy, Permissions::from_mode(0o755)).unwrap();
+
+    let output = run(&copy, work.path(), Some(&image), &["--cli", "--version"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let expected = format!("{}|--cli --version|{}", image.display(), "notice ".repeat(4096));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+
+    let offset = run(&copy, work.path(), Some(&image), &["--appimage-offset"]);
+    assert_eq!(String::from_utf8_lossy(&offset.stdout).trim(), payload_offset(&bytes).to_string());
+}
+
+#[test]
+fn a_runtime_copy_refuses_a_target_that_is_not_an_appimage() {
+    let work = tempfile::tempdir().unwrap();
+    let image = pack(work.path());
+    let bytes = fs::read(&image).unwrap();
+    let mut runtime = bytes[..payload_offset(&bytes)].to_vec();
+    runtime[8..11].fill(0);
+    let copy = work.path().join("runtime-copy");
+    fs::write(&copy, runtime).unwrap();
+    fs::set_permissions(&copy, Permissions::from_mode(0o755)).unwrap();
+
+    let output = run(&copy, work.path(), Some(&copy), &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("TARGET_APPIMAGE does not name an AppImage"));
+}
