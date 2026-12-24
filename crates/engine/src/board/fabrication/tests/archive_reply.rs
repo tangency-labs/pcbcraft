@@ -116,3 +116,41 @@ fn zip_format_refuses_an_archive_over_the_limit() {
     assert!(message.contains(&size.to_string()) && message.contains(&(size - 1).to_string()), "{message}");
     assert_eq!(MAX_ARCHIVE_REPLY_BYTES, 8 << 20);
 }
+
+/// A saved recipe's ZIP reply holds the run record of the capture that built the archive: the
+/// record's manifest fields are those of the archive's `manifest.json` and its time is the
+/// creation date in every Gerber. A default export is no capture, so its ZIP reply has no run record.
+#[test]
+fn zip_format_returns_the_run_record_of_a_saved_recipe_capture() {
+    const RECIPE: Uuid = Uuid::from_u128(0x5260);
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let content = full_recipe(&s, "kit");
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": content}))
+        .unwrap();
+    let before = s.inspect();
+
+    let reply = s.execute(EXPORT_FABRICATION, &json!({"recipe": RECIPE, "format": "zip"})).unwrap()["fabrication"].clone();
+    let keys: Vec<_> = reply.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["file", "run"]);
+    let (name, _, members) = unpack(&reply);
+    assert_eq!(name, archive_name("kit"));
+    let run = &reply["run"];
+    assert_eq!(run["recipe"], json!(RECIPE));
+    let manifest: Value = serde_json::from_slice(&members["manifest.json"]).unwrap();
+    assert!(!manifest["files"].as_array().unwrap().is_empty());
+    for (field, value) in manifest.as_object().unwrap() {
+        assert_eq!(&run[field], value, "{field}");
+    }
+    let date = format!("%TF.CreationDate,{}*%", run["captured_at_utc"].as_str().unwrap());
+    let gerbers: Vec<_> = members.iter().filter(|(member, _)| member.ends_with(".gbr")).collect();
+    assert!(!gerbers.is_empty());
+    for (member, contents) in gerbers {
+        assert!(String::from_utf8_lossy(contents).contains(&date), "{member}");
+    }
+    assert_eq!(s.inspect(), before);
+
+    let default = s.execute(EXPORT_FABRICATION, &json!({"format": "zip"})).unwrap();
+    let keys: Vec<_> = default["fabrication"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["file"]);
+}

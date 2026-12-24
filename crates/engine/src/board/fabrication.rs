@@ -238,9 +238,9 @@ struct Captured {
 pub(crate) const ARCHIVE_FORMATS: [&str; 1] = ["zip"];
 
 /// The largest archive a `format: "zip"` reply returns, before base64. It is the size the
-/// commands that read a manufacturing `package` accept, so a returned archive can be passed
-/// back to them, and its base64 text fits the live editor's reply frame, so both hosts refuse
-/// at the same size.
+/// commands that read a manufacturing `package` accept, so a headless session can pass a
+/// returned archive back to them (a live request is held to its smaller first frame), and its
+/// base64 text fits the live editor's reply frame, so both hosts refuse at the same size.
 pub const MAX_ARCHIVE_REPLY_BYTES: usize = review::connectivity::MAX_TRANSPORT_BYTES;
 
 /// True when the caller asked for the export as one archive with `format: "zip"`. Command
@@ -2095,9 +2095,18 @@ impl Session {
     /// records as the ZIP manifest. Saved recipe runs also return their captured run record.
     /// With `format: "zip"`, return instead the archive [`Self::export_fabrication_archive`]
     /// builds, as [`archive_reply`] describes it; an archive over [`MAX_ARCHIVE_REPLY_BYTES`]
-    /// is refused as `cap_exceeded`.
+    /// is refused as `cap_exceeded`. A saved recipe's archive reply also holds `run`, the record
+    /// of the one capture that built that archive.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
         if wants_archive(params) {
+            if let Some(recipe) = requested_recipe(params)? {
+                let generated = self.generate_fabrication_recipe(params, recipe, true)?;
+                let run = json!(generated.record());
+                let archive = generated.into_archive().map_err(CommandError::Unavailable)?;
+                let mut reply = archive_reply(self.fabrication_archive_name(params)?, &archive, MAX_ARCHIVE_REPLY_BYTES)?;
+                reply["run"] = run;
+                return Ok(reply);
+            }
             let archive = self.fabrication_archive(params, true)?;
             return archive_reply(self.fabrication_archive_name(params)?, &archive, MAX_ARCHIVE_REPLY_BYTES);
         }
