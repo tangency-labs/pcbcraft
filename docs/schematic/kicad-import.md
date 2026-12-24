@@ -552,6 +552,13 @@ What blocks and what is left out:
   kinds isn't confirmed. A local label beside a power symbol of the same name
   imports: KiCad 10.0.9 netlists join the two on that sheet, and keep the label
   a separate net on a sheet without the power symbol.
+- A pin that several units of one part share, wired to differently named nets on
+  those units: say, unit A's copy to `V1` and unit B's to `V2`. KiCad keeps the
+  two nets apart and reports an electrical-rules error, but the part has one such
+  pin, so importing would merge them. The refusal names the part, the pin and
+  both nets. A local label names a different net on each sheet. Units whose nets
+  have a name in common still import. So do those where one net or neither is
+  named, joined into one net although KiCad keeps them apart.
 - In a file that doesn't say it comes from KiCad 8 or later (through its
   `generator_version`), a power symbol whose Value differs from its power pin's
   name: KiCad 6 and 7 name the net after the pin, KiCad 8 and later after the

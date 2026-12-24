@@ -756,6 +756,78 @@ fn a_shared_pin_wired_on_one_unit_only_is_one_connection() {
     assert!(found.contains(&net(&["R1.1", "U1.5"])), "{found:?}");
 }
 
+/// U1's two units, whose shared pin 5 sits at (0, -5.08) and (25.4, -5.08), with `items`.
+fn shared_pin_units(items: &[&str]) -> String {
+    let unit =
+        |x: f64, unit: u32| format!(r#"(symbol (lib_id "T:Dual") (at {x} 0 0) (unit {unit}) (property "Reference" "U1") (property "Value" "Dual"))"#);
+    file(&[unit(0.0, 1), unit(25.4, 2), items.concat()].concat())
+}
+
+#[test]
+fn units_wiring_a_shared_pin_to_differently_named_nets_are_refused() {
+    let ground = place("power:GND", "#PWR01", 0.0, -5.08, 0, "");
+    for (items, first, second) in [
+        // Each copy wired to a resistor on its own net, as in #1922.
+        (
+            [
+                &place("T:R", "R1", 0.0, -13.97, 0, ""),
+                &wire(&[(0.0, -5.08), (0.0, -10.16)]),
+                r#"(label "V1" (at 0 -7.62 0))"#,
+                &place("T:R", "R2", 25.4, -13.97, 0, ""),
+                &wire(&[(25.4, -5.08), (25.4, -10.16)]),
+                r#"(label "V2" (at 25.4 -7.62 0))"#,
+            ]
+            .concat(),
+            "V1",
+            "V2",
+        ),
+        (r#"(global_label "V1" (at 0 -5.08 0)) (global_label "V2" (at 25.4 -5.08 0))"#.into(), "V1", "V2"),
+        (format!(r#"{ground} (label "V2" (at 25.4 -5.08 0))"#), "GND", "V2"),
+    ] {
+        let error = import(&shared_pin_units(&[&items]), "Shared").unwrap_err().to_string();
+        assert!(error.contains(&format!("U1 pin 5 joins the net `{first}` to the net `{second}`")), "{error}");
+    }
+}
+
+/// No pin here is on both named nets, but U1's and U2's shared pins join them through R1's net.
+#[test]
+fn named_nets_joined_through_an_unnamed_net_are_refused() {
+    let second = |x: f64, unit: u32| format!(r#"(symbol (lib_id "T:Dual") (at {x} 0 0) (unit {unit}) (property "Reference" "U2"))"#);
+    let items = [
+        r#"(label "V1" (at 0 -5.08 0))"#,
+        &second(50.8, 1),
+        &second(76.2, 2),
+        &place("T:R", "R1", 25.4, -13.97, 0, ""),
+        &wire(&[(25.4, -10.16), (25.4, -5.08), (50.8, -5.08)]),
+        r#"(label "V2" (at 76.2 -5.08 0))"#,
+    ];
+    let error = import(&shared_pin_units(&items), "Chain").unwrap_err().to_string();
+    assert!(error.contains("pin 5 joins the net `V1` to the net `V2`"), "{error}");
+}
+
+#[test]
+fn units_wiring_a_shared_pin_to_one_named_net_still_import() {
+    let resistors = [place("T:R", "R1", 0.0, -8.89, 180, ""), place("T:R", "R2", 25.4, -8.89, 180, "")].concat();
+    let joined = net(&["R1.1", "R2.1", "U1.5"]);
+    for labels in [
+        // One name on both, a name on one only, and none.
+        r#"(label "V1" (at 0 -5.08 0)) (label "V1" (at 25.4 -5.08 0))"#.to_owned(),
+        r#"(global_label "V1" (at 0 -5.08 0)) (global_label "V1" (at 25.4 -5.08 0))"#.into(),
+        r#"(label "V1" (at 0 -5.08 0))"#.into(),
+        String::new(),
+        // Two names the file's own wire already joins.
+        [r#"(label "V1" (at 0 -5.08 0)) (label "V2" (at 25.4 -5.08 0))"#, &wire(&[(0.0, -5.08), (25.4, -5.08)])].concat(),
+    ] {
+        let found = nets(&import(&shared_pin_units(&[&resistors, &labels]), "Shared").unwrap().project);
+        assert!(found.contains(&joined), "{labels}: {found:?}");
+    }
+    // Two spellings of one name, once the project's variables are applied.
+    let labels = r#"(label "${RAIL}" (at 0 -5.08 0)) (label "V1" (at 25.4 -5.08 0))"#;
+    let settings = json!({"text_variables":{"RAIL":"V1"}});
+    let found = nets(&import_with_settings(&shared_pin_units(&[&resistors, labels]), "Shared", Some(&settings)).unwrap().project);
+    assert!(found.contains(&joined), "{found:?}");
+}
+
 #[test]
 fn a_copied_reference_becomes_a_second_renumbered_part() {
     let items = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R1", 10.16, 0.0, 0, "")].concat();

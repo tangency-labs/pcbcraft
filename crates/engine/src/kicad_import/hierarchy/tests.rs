@@ -417,6 +417,61 @@ fn repeated_annotation_fallback_keeps_one_multi_unit_part_per_occurrence() {
     }
 }
 
+/// U1's units sit on the root and the child sheet, sharing pin 5 at (40, 60) on each. `parent` and
+/// `child` are what each copy touches. KiCad 10.0.9 netlists of such files agree, but for the two power
+/// symbols of one name on different sheets, which weren't exported.
+#[test]
+fn shared_pins_compare_net_names_across_sheets() {
+    const LIBRARY: &str = r##"(lib_symbols
+        (symbol "Fixture:Dual" (property "Reference" "U")
+            (symbol "Dual_0_1" (pin passive line (at 0 0 0) (length 2.54) (number "5")))
+            (symbol "Dual_1_1" (pin passive line (at 5.08 0 0) (length 2.54) (number "1")))
+            (symbol "Dual_2_1" (pin passive line (at 5.08 0 0) (length 2.54) (number "2"))))
+        (symbol "power:VCC" (power) (property "Reference" "#PWR")
+            (symbol "VCC_1_1" (pin power_in line (at 0 0 0) (length 0) (name "VCC") (number "1")))))"##;
+    let unit = |unit| format!(r#"(symbol (lib_id "Fixture:Dual") (at 40 60 0) (unit {unit}) (property "Reference" "U1"))"#);
+    let attempt = |parent: &str, child: &str| {
+        let root = project(&format!(
+            r#"(generator_version "10.0") {LIBRARY} (sheet (uuid "{A}") (at 10 20) (size 25 25)
+              (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch") (pin "SIG" input (at 10 25 180)))
+            {} {parent}"#,
+            unit(1)
+        ));
+        let child =
+            format!(r#"(kicad_sch (generator_version "10.0") {LIBRARY} (hierarchical_label "SIG" (shape input) (at 30 40 0)) {} {child})"#, unit(2));
+        let sheets = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.clone() })).unwrap();
+        import(&sheets, "Shared pin").map(|_| ()).map_err(|error| error.to_string())
+    };
+    let vcc = |number: u32| {
+        format!(r##"(symbol (lib_id "power:VCC") (at 40 60 0) (unit 1) (property "Reference" "#PWR0{number}") (property "Value" "VCC"))"##)
+    };
+    let to_port = r#"(wire (pts (xy 40 60) (xy 5 60) (xy 5 25) (xy 10 25)))"#;
+    let from_port = r#"(wire (pts (xy 30 40) (xy 30 60) (xy 40 60)))"#;
+    let label = |kind: &str, name: &str| format!(r#"({kind} "{name}" (at 40 60 0))"#);
+
+    for (parent, child, names) in [
+        (label("global_label", "V1"), label("global_label", "V2"), "`V1` to the net `V2`"),
+        (vcc(1), label("label", "V2"), "`VCC` to the net `V2` on sheet Child"),
+        // The port names the root's net, which has no label of its own.
+        (to_port.into(), label("label", "V2"), "`SIG` on sheet Child to the net `V2` on sheet Child"),
+        // A local label names a net of its own on each sheet.
+        (label("label", "V1"), label("label", "V1"), "`V1` on sheet Main to the net `V1` on sheet Child"),
+    ] {
+        let error = attempt(&parent, &child).unwrap_err();
+        assert!(error.contains("U1 pin 5 joins the net ") && error.contains(names), "{names}: {error}");
+    }
+    for (parent, child) in [
+        (label("global_label", "VCC"), label("global_label", "VCC")),
+        (vcc(1), vcc(2)),
+        (label("global_label", "VCC"), vcc(2)),
+        // The port joins `V1` on the root to `SIG` in the child.
+        (format!("{to_port} {}", label("label", "V1")), from_port.into()),
+        (label("label", "V1"), String::new()),
+    ] {
+        assert_eq!(attempt(&parent, &child), Ok(()), "{parent} / {child}");
+    }
+}
+
 #[test]
 fn joining_power_flags_are_refused_with_only_hierarchical_contacts() {
     const FLAG: &str = r##"(lib_symbols
@@ -498,7 +553,7 @@ fn coincident_symbol_pins_and_hierarchy_ports_are_refused_on_either_side() {
     let imported = import(&sheets, "Separate endpoints").unwrap();
     let part = imported.project.all_symbols().next().unwrap();
     let port = imported.project.sheets[1].labels[0].id;
-    let claims_join = vec![BTreeSet::from([Contact::Terminal(part.component, "1".into()), Contact::Interface(port)])];
+    let claims_join = BTreeSet::from([BTreeSet::from([Contact::Terminal(part.component, "1".into()), Contact::Interface(port)])]);
     let error = verify_nets(claims_join, &imported.project).unwrap_err().to_string();
     assert!(error.contains("terminal or port connections") && error.contains("port Child / IN"), "{error}");
 }
