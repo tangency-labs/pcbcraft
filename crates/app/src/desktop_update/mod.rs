@@ -254,6 +254,13 @@ impl Updater {
     }
 }
 
+/// The absolute path of the AppImage this process runs from, verified as for an in-place update.
+/// `None` outside an AppImage.
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn running_appimage() -> Option<PathBuf> {
+    appimage::Target::running().map(|target| target.path().to_owned())
+}
+
 #[cfg(target_os = "linux")]
 /// Verify and replace the image at its existing path so launchers continue to find it.
 fn install_image(release: Release, name: &str, target: appimage::Target) -> ResultMessage {

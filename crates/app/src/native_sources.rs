@@ -426,6 +426,16 @@ impl Sources {
         move || send.send(Ok(None)).unwrap()
     }
 
+    /// Hold a library deletion inspection open, without starting a filesystem worker. The release
+    /// reports a deletion of an unregistered folder, which changes nothing.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn hold_mutation_for_test(&mut self) -> impl FnOnce() + use<> {
+        assert!(self.mutation.is_none());
+        let (send, receive) = mpsc::channel();
+        self.mutation = Some(lifecycle::Job { receive });
+        move || assert!(send.send(Ok(lifecycle::Outcome::Deleted { source: String::new(), path: String::new() })).is_ok())
+    }
+
     /// Folder deletion owns separate mutation authority; an immutable publication can coexist
     /// with definition edits while still excluding competing source writes.
     pub(crate) fn mutating(&self) -> bool {

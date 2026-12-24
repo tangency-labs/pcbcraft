@@ -128,3 +128,102 @@ fn update_indicator_opens_the_available_release_from_home() {
         assert!(h.query_by_label("Update available").is_some());
     }
 }
+
+/// #1829: a running AppImage offers its application menu entry once at startup. Don’t Ask Again
+/// stops the offer, and Help still adds the entry, updates it after a move and removes it.
+#[test]
+fn appimage_menu_entry_is_offered_once_and_managed_from_help() {
+    use crate::menu_entry::{Folders, MenuEntry};
+    let root = tempfile::tempdir().unwrap();
+    let folders = Folders::new(root.path().join("share"), Vec::new());
+    let entry = root.path().join("share/applications/io.tangencylabs.pcbcraft.desktop");
+    let image = root.path().join("Downloads/PCBcraft.AppImage");
+    let mut h = harness();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "no offer outside an AppImage");
+    click(&mut h, "Help");
+    assert!(h.query_by_label("Application Menu Entry…").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.state_mut().menu_entry = MenuEntry::with_target(image.clone(), folders.clone());
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::MenuEntry), "the first launch offers the entry");
+    h.get_by_label("Add PCBcraft to your application menu to start this AppImage from the launcher.");
+    click(&mut h, "Don’t Ask Again");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!h.state().preferences.offer_appimage_menu_entry);
+    assert!(!entry.exists());
+    h.state_mut().menu_entry = MenuEntry::with_target(image.clone(), folders.clone());
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "a declined offer is not repeated");
+
+    choose(&mut h, "Help", "Application Menu Entry…");
+    click(&mut h, "Add to Menu");
+    h.get_by_label("PCBcraft is now in your application menu.");
+    h.get_by_label("PCBcraft is in your application menu and starts this AppImage.");
+    assert!(entry.exists());
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let moved = root.path().join("Apps/PCBcraft.AppImage");
+    h.state_mut().menu_entry = MenuEntry::with_target(moved.clone(), folders.clone());
+    choose(&mut h, "Help", "Application Menu Entry…");
+    h.get_by_label(&format!("The application menu entry starts {}. Update it to start this AppImage.", image.display()));
+    click(&mut h, "Update Menu Entry");
+    h.get_by_label("PCBcraft is in your application menu and starts this AppImage.");
+    assert_eq!(crate::menu_entry::status(&folders, &moved), crate::menu_entry::Status::Current);
+    click(&mut h, "Remove from Menu");
+    h.get_by_label("PCBcraft was removed from your application menu.");
+    assert!(!entry.exists());
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// #1829: the startup offer waits while a library picker or library folder job runs, so it never
+/// opens over that operation, and opens once the job is done.
+#[test]
+fn appimage_menu_entry_offer_waits_for_library_jobs() {
+    use crate::menu_entry::{Folders, MenuEntry};
+    let root = tempfile::tempdir().unwrap();
+    let folders = Folders::new(root.path().join("share"), Vec::new());
+    let image = root.path().join("PCBcraft.AppImage");
+
+    let mut h = harness();
+    h.run();
+    let release_picker = h.state_mut().library_editors.hold_picker();
+    h.state_mut().menu_entry = MenuEntry::with_target(image.clone(), folders.clone());
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "no offer over a library picker");
+    release_picker();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::MenuEntry), "the offer opens after the picker");
+
+    let mut h = harness();
+    h.run();
+    let generation = h.state().session.libraries().generation();
+    let release_refresh = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
+    h.state_mut().menu_entry = MenuEntry::with_target(image, folders);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "no offer over a library folder job");
+    release_refresh();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::MenuEntry), "the offer opens after the folder job");
+}
+
+/// #1829: a library deletion inspection runs in its own slot; the startup offer waits for it too,
+/// so the deletion's confirmation is not refused because a dialog is already open.
+#[test]
+fn appimage_menu_entry_offer_waits_for_library_deletion() {
+    use crate::menu_entry::{Folders, MenuEntry};
+    let root = tempfile::tempdir().unwrap();
+    let mut h = harness();
+    h.run();
+    let release = h.state_mut().library_sources.hold_mutation_for_test();
+    h.state_mut().menu_entry = MenuEntry::with_target(root.path().join("PCBcraft.AppImage"), Folders::new(root.path().join("share"), Vec::new()));
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "no offer over a library deletion");
+    release();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::MenuEntry), "the offer opens after the deletion");
+}

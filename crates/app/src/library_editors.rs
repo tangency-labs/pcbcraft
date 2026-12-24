@@ -1409,6 +1409,7 @@ impl PcbApp {
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
         let update = self.update_version_owned();
+        let menu_entry = self.menu_entry_available();
         let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
         // The quick actions show the same keymap entries the dispatch below consumes.
@@ -1541,7 +1542,7 @@ impl PcbApp {
                 }
                 strip = draw_views(ui);
             },
-            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
+            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), menu_entry, &preferences_shortcut, &assistant_shortcut),
         );
         if let Some(action) = strip {
             self.strip_action(ui.ctx(), action);

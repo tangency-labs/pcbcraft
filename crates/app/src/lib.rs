@@ -105,6 +105,8 @@ mod live_control;
 mod live_editor;
 mod manufacturing;
 mod matching_group_editor;
+#[cfg(not(target_arch = "wasm32"))]
+mod menu_entry;
 mod model_frame;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
@@ -251,7 +253,8 @@ fn status_path(path: &str) -> String {
 
 /// The Help rows, in SolidCraft's order. Returns the row picked this frame.
 /// Connect AI assistants is desktop only: the browser can't host a local connection.
-fn help_menu(ui: &mut Ui) -> Option<Help> {
+/// Application Menu Entry shows only when `menu_entry` says PCBcraft runs from an AppImage.
+fn help_menu(ui: &mut Ui, menu_entry: bool) -> Option<Help> {
     let mut pick = None;
     if MenuItem::new("About PCBCraft").icon(MenuIcon::Help).show(ui) {
         pick = Some(Help::About);
@@ -268,10 +271,15 @@ fn help_menu(ui: &mut Ui) -> Option<Help> {
         if MenuItem::new("Check for Updates…").named("help:check_updates").show(ui) {
             pick = Some(Help::CheckUpdates);
         }
+        if menu_entry && MenuItem::new("Application Menu Entry…").named("help:menu_entry").show(ui) {
+            pick = Some(Help::MenuEntry);
+        }
         if MenuItem::new("Connect AI assistants…").icon(MenuIcon::Assistant).show(ui) {
             pick = Some(Help::Connect);
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = menu_entry;
     pick
 }
 
@@ -294,11 +302,13 @@ fn display_version() -> String {
 
 /// Draw the same right-side utilities in every workspace. Wide windows show the version and
 /// issue-report action, and narrow windows keep the update offer accessible as an icon.
+/// `menu_entry` adds the AppImage's Application Menu Entry row to Help.
 fn utilities(
     ui: &mut Ui,
     width: f32,
     assistant: Option<(bool, pcbcraft_chrome::assistant::Status)>,
     update: Option<&str>,
+    menu_entry: bool,
     preferences_shortcut: &str,
     assistant_shortcut: &str,
 ) -> Utilities {
@@ -311,7 +321,7 @@ fn utilities(
         }
     }
     if width >= COMPACT_APP_BAR
-        && let Some(pick) = menu::help(ui, help_menu).flatten()
+        && let Some(pick) = menu::help(ui, |ui| help_menu(ui, menu_entry)).flatten()
     {
         picked.help = Some(pick);
     }
@@ -350,6 +360,8 @@ enum Help {
     CheckUpdates,
     #[cfg(not(target_arch = "wasm32"))]
     UpdateAvailable,
+    #[cfg(not(target_arch = "wasm32"))]
+    MenuEntry,
     #[cfg(not(target_arch = "wasm32"))]
     Connect,
 }
@@ -567,6 +579,9 @@ enum Dialog {
     About,
     #[cfg(not(target_arch = "wasm32"))]
     Updates,
+    /// Add, update or remove the running AppImage's application menu entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    MenuEntry,
 }
 
 impl Dialog {
@@ -674,6 +689,9 @@ pub struct PcbApp {
     bom_file: Option<assembly_export::FileJob>,
     #[cfg(not(target_arch = "wasm32"))]
     updater: desktop_update::Updater,
+    /// The running Linux AppImage's optional application menu entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    menu_entry: menu_entry::MenuEntry,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -914,6 +932,8 @@ impl PcbApp {
             },
             #[cfg(not(target_arch = "wasm32"))]
             recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            menu_entry: menu_entry::MenuEntry::detect(),
             #[cfg(target_arch = "wasm32")]
             recovery: recovery_offer::Startup::start(browser_recovery::web::store().ok(), &cc.egui_ctx),
             #[cfg(target_arch = "wasm32")]
@@ -1710,6 +1730,11 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Help::UpdateAvailable => self.dialog = Dialog::Updates,
             #[cfg(not(target_arch = "wasm32"))]
+            Help::MenuEntry => {
+                self.menu_entry.open(false);
+                self.dialog = Dialog::MenuEntry;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Help::Connect => self.dialog = Dialog::LocalMcp { error: None, copied: false },
         }
     }
@@ -1819,6 +1844,7 @@ impl PcbApp {
         let mut home = false;
         let assistant = self.assistant_toolbar();
         let update = self.update_version_owned();
+        let menu_entry = self.menu_entry_available();
         let preferences_shortcut = self.keymap.display_or_empty(keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(keymap::ASSISTANT_TOGGLE);
         let draw_views = self.view_controls();
@@ -1850,7 +1876,7 @@ impl PcbApp {
                 }
             },
             |ui| strip = draw_views(ui),
-            |ui, width| picked = utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
+            |ui, width| picked = utilities(ui, width, assistant, update.as_deref(), menu_entry, &preferences_shortcut, &assistant_shortcut),
         );
         if let Some(action) = strip {
             self.strip_action(ui.ctx(), action);
@@ -1859,6 +1885,14 @@ impl PcbApp {
         if home {
             self.show_home();
         }
+    }
+
+    /// Whether Help offers the application menu entry: only a running Linux AppImage can add itself.
+    fn menu_entry_available(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.menu_entry.available();
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 
     /// Snapshot the offer before the app bar borrows the app for its file actions.
@@ -4258,6 +4292,16 @@ impl PcbApp {
                     self.dialog = Dialog::Updates;
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::MenuEntry => {
+                let (closed, offer) = self.menu_entry.show(ctx);
+                if offer == menu_entry::Offer::Stop {
+                    self.preferences.offer_appimage_menu_entry = false;
+                }
+                if !closed {
+                    self.dialog = Dialog::MenuEntry;
+                }
+            }
             Dialog::About => {
                 let mut close = false;
                 let mut reporting = false;
@@ -4620,6 +4664,26 @@ impl PcbApp {
         self.begin_startup_live_mcp(ctx);
         self.finish_waiting(ctx);
         self.poll_startup_recovery(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.offer_menu_entry();
+    }
+
+    /// Offer the AppImage's application menu entry once per run, after any recovery offer and
+    /// only when no dialog, project or library file job, or waiting edit is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn offer_menu_entry(&mut self) {
+        if self.recovery.settled()
+            && !self.close_allowed
+            && !self.files.busy()
+            && !self.library_sources.busy()
+            && !self.library_mutation_busy()
+            && !self.library_editors.busy()
+            && self.waiting.is_none()
+            && matches!(self.dialog, Dialog::None)
+            && self.menu_entry.take_startup_offer(self.preferences.offer_appimage_menu_entry)
+        {
+            self.dialog = Dialog::MenuEntry;
+        }
     }
 
     /// Native timers, admitted background jobs and live requests run without painting, so a

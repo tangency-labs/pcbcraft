@@ -50,6 +50,26 @@ app ID `io.tangencylabs.pcbcraft`, the desktop entry's name, so task managers
 show that icon and pin the installed launcher. To use the tarball, extract it and run
 `./pcbcraft` from the extracted directory.
 
+The first time you open the AppImage, PCBcraft offers to add itself to your
+application menu. **Add to Menu** writes
+`io.tangencylabs.pcbcraft.desktop` to your user's applications folder
+(`~/.local/share/applications` unless `XDG_DATA_HOME` is set) and a copy of
+the icon beside your PCBcraft data. No administrator rights are needed. The
+entry starts the AppImage from its current location, so it keeps working after
+you close PCBcraft or log out. A menu entry cannot start an AppImage whose
+path contains `=` or `%`: rename the folder or file first. **Not Now** asks
+again the next time.
+**Don’t Ask Again** stops the offer.
+
+To add, update or remove the entry later, choose
+**Help → Application Menu Entry…**. After you move or rename the AppImage, open
+it from its new location and click **Update Menu Entry**. Until then the menu
+hides the entry. **Remove from Menu** deletes the entry and its icon copy, and
+PCBcraft no longer offers it at startup. PCBcraft changes only the entry it
+wrote. When a DEB or RPM package or another tool, such as AppImageLauncher,
+already adds PCBcraft to the menu, PCBcraft shows that entry and leaves it
+unchanged.
+
 The title bar, browser favicon and packaged icons use the approved PCBcraft
 green/gold board-stack logo. The macOS bundle includes its ICNS. Artwork sources
 and regeneration instructions are in [the branding guide](../../assets/branding/README.md).
