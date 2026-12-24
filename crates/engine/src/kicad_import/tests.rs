@@ -763,6 +763,8 @@ fn shared_pin_units(items: &[&str]) -> String {
     file(&[unit(0.0, 1), unit(25.4, 2), items.concat()].concat())
 }
 
+/// Local labels, global labels and a power symbol against a label each refuse, naming the part, the
+/// pin and both nets.
 #[test]
 fn units_wiring_a_shared_pin_to_differently_named_nets_are_refused() {
     let ground = place("power:GND", "#PWR01", 0.0, -5.08, 0, "");
@@ -805,6 +807,8 @@ fn named_nets_joined_through_an_unnamed_net_are_refused() {
     assert!(error.contains("pin 5 joins the net `V1` to the net `V2`"), "{error}");
 }
 
+/// A shared pin stays one connection when its units' nets have one name, however it is spelled, when
+/// the file's wires already join them, and when at most one is named.
 #[test]
 fn units_wiring_a_shared_pin_to_one_named_net_still_import() {
     let resistors = [place("T:R", "R1", 0.0, -8.89, 180, ""), place("T:R", "R2", 25.4, -8.89, 180, "")].concat();
@@ -826,6 +830,36 @@ fn units_wiring_a_shared_pin_to_one_named_net_still_import() {
     let settings = json!({"text_variables":{"RAIL":"V1"}});
     let found = nets(&import_with_settings(&shared_pin_units(&[&resistors, labels]), "Shared", Some(&settings)).unwrap().project);
     assert!(found.contains(&joined), "{found:?}");
+}
+
+/// The pin's copies are on `V1` and `V2`, which only a wire elsewhere joins, between labels whose
+/// variables may spell those names. Without that wire the same labels leave the nets apart.
+#[test]
+fn shared_pins_follow_nets_joined_through_variable_names() {
+    let settings = json!({"text_variables":{"RAIL_A":"V1","RAIL_B":"V2"}});
+    let resistors = [place("T:R", "R1", 0.0, -8.89, 180, ""), place("T:R", "R2", 25.4, -8.89, 180, "")].concat();
+    for kind in ["label", "global_label"] {
+        // The names on U1's two copies, then on the two ends of the wire.
+        for names in [["V1", "V2", "${RAIL_A}", "${RAIL_B}"], ["V1", "V2", "V1", "${RAIL_B}"], ["${RAIL_A}", "${RAIL_B}", "V1", "V2"]] {
+            let at = ["0 -5.08", "25.4 -5.08", "50.8 20.32", "76.2 20.32"];
+            let labels: String = names.iter().zip(at).map(|(name, at)| format!(r#"({kind} "{name}" (at {at} 0))"#)).collect();
+            let apart = shared_pin_units(&[&resistors, &labels]);
+            let joined = shared_pin_units(&[&resistors, &labels, &wire(&[(50.8, 20.32), (76.2, 20.32)])]);
+            // The same file on its own and as a hierarchy of one sheet.
+            let attempts = |text: &str| {
+                let sheets = hierarchy::load("root.kicad_sch", |_, _| Ok(text.to_owned())).unwrap();
+                [import_with_settings(text, "Aliases", Some(&settings)), hierarchy::import_with_settings(&sheets, "Aliases", Some(&settings))]
+            };
+            for result in attempts(&apart) {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("U1 pin 5 joins the net `V1` to the net `V2`"), "{kind} {names:?}: {error}");
+            }
+            for result in attempts(&joined) {
+                let found = nets(&result.unwrap_or_else(|error| panic!("{kind} {names:?}: {error}")).project);
+                assert!(found.contains(&net(&["R1.1", "R2.1", "U1.5"])), "{kind} {names:?}: {found:?}");
+            }
+        }
+    }
 }
 
 #[test]

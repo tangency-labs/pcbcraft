@@ -418,8 +418,7 @@ fn repeated_annotation_fallback_keeps_one_multi_unit_part_per_occurrence() {
 }
 
 /// U1's units sit on the root and the child sheet, sharing pin 5 at (40, 60) on each. `parent` and
-/// `child` are what each copy touches. KiCad 10.0.9 netlists of such files agree, but for the two power
-/// symbols of one name on different sheets, which weren't exported.
+/// `child` are what each copy touches. KiCad 10.0.9 netlists of such files agree.
 #[test]
 fn shared_pins_compare_net_names_across_sheets() {
     const LIBRARY: &str = r##"(lib_symbols
@@ -467,8 +466,65 @@ fn shared_pins_compare_net_names_across_sheets() {
         // The port joins `V1` on the root to `SIG` in the child.
         (format!("{to_port} {}", label("label", "V1")), from_port.into()),
         (label("label", "V1"), String::new()),
+        // `V1` and `V2` meet through `VCC`, a global label on the root and a power symbol in the child.
+        (label("global_label", "V1") + &label("global_label", "VCC"), label("global_label", "V2") + &vcc(2)),
+        // Both of U2's units are in the child, one wired to port `SIG` and one on a `SIG` power symbol.
+        (
+            String::new(),
+            [(60, 1), (80, 2)]
+                .map(|(x, unit)| format!(r#"(symbol (lib_id "Fixture:Dual") (at {x} 60 0) (unit {unit}) (property "Reference" "U2"))"#))
+                .concat()
+                + "(wire (pts (xy 30 40) (xy 60 40) (xy 60 60)))"
+                + &vcc(2).replace("(at 40 60 0)", "(at 80 60 0)").replace(r#""Value" "VCC""#, r#""Value" "SIG""#),
+        ),
     ] {
         assert_eq!(attempt(&parent, &child), Ok(()), "{parent} / {child}");
+    }
+}
+
+/// On the first sheet a marker named `SIG` joins the port `SIG` without a wire. The second sheet's port
+/// and the root's local label of that name stay apart, as in KiCad 10.0.9's netlists.
+#[test]
+fn markers_join_the_port_of_their_name_on_their_own_sheet_only() {
+    const LIBRARY: &str = r##"(generator_version "10.0") (lib_symbols
+        (symbol "Fixture:Tap" (property "Reference" "X")
+            (symbol "Tap_1_1" (pin passive line (at 0 0 0) (length 2.54) (number "1"))))
+        (symbol "power:SIG" (power) (property "Reference" "#PWR")
+            (symbol "SIG_1_1" (pin power_in line (at 0 0 0) (length 0) (name "SIG") (number "1")))))"##;
+    let tap = |number: u32, x: u32, y: u32| format!(r#"(symbol (lib_id "Fixture:Tap") (at {x} {y} 0) (unit 1) (property "Reference" "X{number}"))"#);
+    let sheet = |id: &str, name: &str, y: u32| {
+        format!(
+            r#"(sheet (uuid "{id}") (at 10 {y}) (size 25 25) (property "Sheetname" "{name}") (property "Sheetfile" "{name}.kicad_sch")
+              (pin "SIG" input (at 10 {0} 180))) (wire (pts (xy 5 {0}) (xy 10 {0})))"#,
+            y + 5
+        )
+    };
+    let root = [sheet(A, "first", 20), sheet(B, "second", 60), tap(1, 5, 25), tap(2, 5, 65), tap(3, 60, 100)].concat();
+    let root = project(&format!(r#"{LIBRARY} {root} (label "SIG" (at 60 100 0))"#));
+    let port = r#"(hierarchical_label "SIG" (shape input) (at 30 40 0)) (wire (pts (xy 30 40) (xy 40 40)))"#;
+    let second = format!("(kicad_sch {LIBRARY} {port} {})", tap(4, 40, 40));
+    for marker in [
+        r##"(symbol (lib_id "power:SIG") (at 60 60 0) (unit 1) (property "Reference" "#PWR01") (property "Value" "SIG"))"##,
+        r#"(global_label "SIG" (at 60 60 0))"#,
+        r#"(label "SIG" (at 60 60 0))"#,
+    ] {
+        let first = format!("(kicad_sch {LIBRARY} {port} {} {} {marker})", tap(5, 40, 40), tap(6, 60, 60));
+        let sheets = load("root.kicad_sch", |file, _| {
+            Ok(match file {
+                "root.kicad_sch" => root.clone(),
+                "first.kicad_sch" => first.clone(),
+                _ => second.clone(),
+            })
+        })
+        .unwrap();
+        let project = import(&sheets, "Port names").unwrap_or_else(|error| panic!("{marker}: {error}")).project;
+        let reference = |symbol| project.reference(project.all_symbols().find(|placed| placed.ordinal == symbol).unwrap());
+        let nets = &project.electrical_connectivity().nets;
+        let found: BTreeSet<BTreeSet<String>> =
+            nets.iter().map(|net| net.iter().map(|pin| reference(pin.symbol)).filter(|name| name.starts_with('X')).collect()).collect();
+        for expected in [&["X1", "X5", "X6"][..], &["X2", "X4"], &["X3"]] {
+            assert!(found.contains(&expected.iter().map(|name| (*name).to_owned()).collect()), "{marker}: {found:?}");
+        }
     }
 }
 
