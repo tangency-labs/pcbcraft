@@ -62,8 +62,10 @@ export function parseArgs(argv) {
         else if (flag === '--board') {
             const [name, file] = value().split(/=(.*)/s, 2);
             if (!name || !file) fail('--board takes NAME=ARTIFACT.json');
-            // The name keys the staged copy and the report entry: a second use would hide a board.
-            if (options.boards.some(board => board.name === name)) fail(`board name ${name} is given twice`);
+            // The name becomes a file name in the temporary and screenshot folders and keys the
+            // report entry: it must stay inside them and must not alias another board.
+            if (!/^[a-z0-9][a-z0-9_-]*$/i.test(name)) fail(`${name}: board names use letters, digits, - and _`);
+            if (options.boards.some(board => board.name.toLowerCase() === name.toLowerCase())) fail(`board name ${name} is given twice`);
             options.boards.push({name, file});
         } else fail(`unknown argument ${flag}`);
     }
@@ -178,12 +180,14 @@ export async function serve(dist) {
 }
 
 /// One DevTools connection with flat sessions: `send` resolves with the reply or rejects with
-/// the browser's error, and `once` waits for an event of a session. After the connection
-/// closes every command, pending or new, rejects.
+/// the browser's error, and `once` waits for an event of a session. A command without a reply
+/// within `timeoutMs` rejects, and after the connection closes every command, pending or
+/// new, rejects.
 export class Devtools {
-    #socket; #next = 1; #pending = new Map(); #listeners = []; #closed = false;
-    static async connect(url, Socket = WebSocket) {
+    #socket; #next = 1; #pending = new Map(); #listeners = []; #closed = false; #timeoutMs;
+    static async connect(url, Socket = WebSocket, timeoutMs = 120000) {
         const devtools = new Devtools();
+        devtools.#timeoutMs = timeoutMs;
         devtools.#socket = new Socket(url);
         await new Promise((resolve, reject) => {
             devtools.#socket.onopen = resolve;
@@ -193,6 +197,7 @@ export class Devtools {
             const message = JSON.parse(data);
             const waiting = devtools.#pending.get(message.id);
             if (waiting) {
+                clearTimeout(waiting.timer);
                 devtools.#pending.delete(message.id);
                 if (message.error) waiting.reject(new Error(`${waiting.method}: ${message.error.message}`));
                 else waiting.resolve(message.result);
@@ -202,7 +207,10 @@ export class Devtools {
         };
         devtools.#socket.onclose = () => {
             devtools.#closed = true;
-            for (const waiting of devtools.#pending.values()) waiting.reject(new Error('Chrome closed the connection'));
+            for (const waiting of devtools.#pending.values()) {
+                clearTimeout(waiting.timer);
+                waiting.reject(new Error('Chrome closed the connection'));
+            }
             devtools.#pending.clear();
         };
         return devtools;
@@ -213,7 +221,11 @@ export class Devtools {
         if (this.#closed) return Promise.reject(new Error(`${method}: Chrome closed the connection`));
         const id = this.#next++;
         return new Promise((resolve, reject) => {
-            this.#pending.set(id, {resolve, reject, method});
+            const timer = setTimeout(() => {
+                this.#pending.delete(id);
+                reject(new Error(`${method}: no reply from Chrome in ${this.#timeoutMs} ms`));
+            }, this.#timeoutMs);
+            this.#pending.set(id, {resolve, reject, method, timer});
             this.#socket.send(JSON.stringify({id, method, params, sessionId}));
         });
     }
@@ -595,7 +607,7 @@ async function main() {
         launching = launch(options.chrome, options.chromeArgs, path.join(scratch, 'profile'), options.timeoutMs, abort.signal);
         browser = await launching;
         try {
-            devtools = await Devtools.connect(browser.address);
+            devtools = await Devtools.connect(browser.address, WebSocket, options.timeoutMs);
             version = await devtools.send('Browser.getVersion');
             // Interleave the limits inside each repetition so drift in a shared machine's load
             // spreads over every configuration.

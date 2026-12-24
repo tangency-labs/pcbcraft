@@ -46,6 +46,11 @@ test('arguments are checked before a run starts', () => {
     assert.throws(() => parseArgs([...base, '--trials', '0']), /--trials/);
     assert.throws(() => parseArgs([...base, '--board', 'nofile']), /NAME=ARTIFACT/);
     assert.throws(() => parseArgs([...base, '--board', 'distinct=b.json']), /board name distinct is given twice/);
+    assert.throws(() => parseArgs([...base, '--board', 'Distinct=b.json']), /board name Distinct is given twice/);
+    for (const name of ['../up', 'a/b', '.hidden', 'a b']) {
+        assert.throws(() => parseArgs([...base, '--board', `${name}=b.json`]), /board names use letters, digits/, name);
+    }
+    assert.deepEqual(parseArgs([...base, '--board', 'repeated-small_2=b.json']).boards.at(-1).name, 'repeated-small_2');
     assert.throws(() => parseArgs([...base, '--fast']), /unknown argument/);
 });
 
@@ -129,6 +134,18 @@ test('a closed DevTools connection rejects pending and later commands at once', 
     await assert.rejects(pending, /Chrome closed the connection/);
     await assert.rejects(devtools.send('Target.disposeBrowserContext'), /Chrome closed the connection/);
     assert.deepEqual(sent, ['Browser.getVersion']);
+});
+
+test('a DevTools command without a reply fails at its deadline', async () => {
+    class Socket {
+        constructor() { queueMicrotask(() => this.onopen()); }
+        send() {}
+        close() {}
+    }
+    const devtools = await Devtools.connect('ws://devtools.invalid/', Socket, 50);
+    const started = Date.now();
+    await assert.rejects(devtools.send('Runtime.evaluate'), /Runtime.evaluate: no reply from Chrome in 50 ms/);
+    assert.ok(Date.now() - started < 2000);
 });
 
 test('memory sampling covers the action that starts a build and always stops', async () => {
