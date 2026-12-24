@@ -198,6 +198,27 @@ test('memory sampling covers the action that starts a build and always stops', a
     await stopped();
 });
 
+test('memory read only after the request gives a peak but no baseline', async () => {
+    const editor = new Editor(null, 'session', {timeoutMs: 5000}, {...CLICKS});
+    let reports = 0, pss = null, requested = 0;
+    editor.memory = async () => pss;
+    editor.mouse = async () => {};
+    editor.evaluate = async expression => {
+        if (expression.includes('reports.length >')) return reports > 0;
+        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, frames: [0, 16]};
+    };
+    const result = await editor.build(0, 1, async () => {
+        await sleep(100);
+        requested = performance.timeOrigin + performance.now();
+        await sleep(100);
+        pss = 120;
+        await sleep(250);
+        reports = 1;
+        return 4;
+    }, {orbit: true});
+    assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb], [null, 120, null]);
+});
+
 /// Run the script against a stand-in Chrome. Returns its exit, what it printed and what is
 /// left in its temporary folder.
 async function runWithChrome(t, env, extra = [], signal = null) {

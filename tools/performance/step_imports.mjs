@@ -450,8 +450,8 @@ export class Editor {
     /// number `index` arrives, dragging the view in circles meanwhile when `orbit` is set.
     /// The baseline is the lowest sample taken up to the page's request for the board (both
     /// clocks are wall time): memory from the previous step can still be freed while the
-    /// action runs. The sampler stops on every path. Returns the report with frame and memory
-    /// figures.
+    /// action runs. With no reading up to the request it stays null. The sampler stops on every
+    /// path. Returns the report with frame and memory figures.
     async build(index, chromePid, action, {orbit = false} = {}) {
         const now = () => performance.timeOrigin + performance.now();
         const samples = [{at: now(), pss: await this.memory(chromePid)}];
@@ -489,7 +489,7 @@ export class Editor {
             request_epoch: performance.timeOrigin + __stepImports.requests[${index}], frames: __stepImports.frames})`);
         const {report, request} = state;
         const known = samples.filter(sample => sample.pss !== null);
-        const before = known.filter((sample, i) => i === 0 || sample.at <= state.request_epoch).map(sample => sample.pss);
+        const before = samples.filter((sample, i) => (i === 0 || sample.at <= state.request_epoch) && sample.pss !== null).map(sample => sample.pss);
         const baseline = before.length ? Math.min(...before) : null;
         const peak = known.length ? Math.max(...known.map(sample => sample.pss)) : null;
         const frames = summarize(frameIntervals(state.frames, request, report.at));
