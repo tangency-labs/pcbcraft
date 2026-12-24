@@ -420,8 +420,9 @@ Footprint Editor's Library menu or Library ribbon tab (or run
 
 **Edit copy** records the exact source library, footprint ID and revision in the
 `forked_footprint` field of the draft. Preview and Apply reject that draft if the
-instance now uses another footprint, even at the current project revision. The
-draft stays open. Renaming the instance does not invalidate the copy. Reopening
+instance now uses another footprint, even at the current project revision. They
+also reject a draft without `forked_footprint`, such as one that was not started
+with **Edit copy**. The draft stays open. Renaming the instance does not invalidate the copy. Reopening
 the project, even from an identical saved copy, requires a new **Edit copy**.
 If this draft has an unconfirmed external publication, use **Publish** again to
 verify the captured revision before applying the draft to the part instance.

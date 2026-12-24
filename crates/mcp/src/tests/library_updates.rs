@@ -464,7 +464,8 @@ fn local_footprint_preview_and_apply_return_change_record_with_inspect_false() {
         }),
     );
     assert_ne!(place["isError"], true, "{place}");
-    let mut draft = Item::new(Kind::Footprint).unwrap();
+    let placed = Session::default().libraries().footprint("basic-components", "resistor-0603", 4).unwrap();
+    let mut draft = Item::from_footprint(&placed).unwrap();
     for primitive in draft.objects.values_mut() {
         if let Primitive::Pad { pad } = primitive
             && pad.number == "1"

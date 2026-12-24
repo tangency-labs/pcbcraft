@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 
 /// Validate and optionally apply a project-local footprint variant to one part instance.
+/// The draft's `forked_footprint` origin must be the footprint the instance uses now; a draft
+/// without one is refused, as its geometry may come from any footprint.
 /// Native part instances with an orderable MPN must clear that selection first; accepted
 /// native parts derive a project-local part revision that preserves symbol, category,
 /// fixed parameters, mappings and unrelated packages.
@@ -65,12 +67,19 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         return Err(CommandError::InvalidParams("Placed footprint definition disagrees with the pinned package choice.".into()));
     }
 
-    if let Some(origin) = &item.forked_footprint
-        && (origin.library != pinned.library || origin.id != pinned.id || origin.revision != pinned.revision)
-    {
-        return Err(CommandError::InvalidParams(
-            "This footprint draft is stale because the part instance's footprint changed; fork the current footprint again.".into(),
-        ));
+    match &item.forked_footprint {
+        None => {
+            return Err(CommandError::InvalidParams(
+                "This footprint draft has no fork origin; start a new Edit copy from the placed footprint before applying a Project-only footprint variant."
+                    .into(),
+            ));
+        }
+        Some(origin) if origin.library != pinned.library || origin.id != pinned.id || origin.revision != pinned.revision => {
+            return Err(CommandError::InvalidParams(
+                "This footprint draft is stale because the part instance's footprint changed; fork the current footprint again.".into(),
+            ));
+        }
+        Some(_) => {}
     }
 
     let old_pads: BTreeSet<&str> = pinned.pads.iter().map(|pad| pad.number.as_str()).collect();

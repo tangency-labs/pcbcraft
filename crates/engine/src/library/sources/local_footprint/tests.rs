@@ -338,6 +338,26 @@ fn pad_identity_changes_wrong_kind_and_stale_revision_are_refused() {
     assert_eq!(session.revision(), rev);
 }
 
+/// A draft with no fork origin is refused by both commands, even when its pads match the placed
+/// footprint, so another footprint's geometry can't be applied unnoticed (#1956). The same draft
+/// with its origin applies.
+#[test]
+fn a_draft_without_a_fork_origin_is_refused() {
+    let (mut session, _, first, _) = two_connector_board(false);
+    let before = session.snapshot().unwrap();
+    let rev = session.revision();
+    let draft = serde_json::to_value(forked_widened_footprint(&session, &first, 200_000)).unwrap();
+    let mut detached = draft.clone();
+    assert!(detached.as_object_mut().unwrap().remove("forked_footprint").is_some());
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &json!({"part_instance":first,"item":detached,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("no fork origin")), "{command}: {err:?}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    session.execute(APPLY_LOCAL_FOOTPRINT, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(session.revision(), rev + 1);
+}
+
 /// Symbol-only instances receive a local footprint without deriving a native part, roundtrip offline, and undo cleanly.
 #[test]
 fn symbol_only_instance_local_footprint_applies_and_undoes() {
