@@ -231,8 +231,10 @@ def package_appimage(work, artifacts, resources, portable, packager, version):
     shutil.copy2(ROOT / "packaging/linux/AppRun", appdir / "AppRun")
     (appdir / "AppRun").chmod(0o755)
     image = artifacts / f"{portable.name}.AppImage"
-    command(packager, "pack", appdir, image)
     env = dict(os.environ, TMPDIR=str(work))
+    # The packer carries no type marker: a launcher's image selector would start that image instead of packing.
+    env.pop("TARGET_APPIMAGE", None)
+    command(packager, "pack", appdir, image, env=env)
     actual = command(image, "--cli", "--version", env=env, capture=True).strip()
     if actual != f"pcbcraft-cli {version}":
         raise ValueError(f"Expected AppImage CLI version {version}, got {actual}")

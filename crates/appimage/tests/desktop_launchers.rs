@@ -24,7 +24,18 @@ fn pack(work: &Path) -> PathBuf {
     let image = work.join("sample.AppImage");
     let packed = Command::new(PACKAGER).arg("pack").arg(&appdir).arg(&image).output().unwrap();
     assert!(packed.status.success(), "{}", String::from_utf8_lossy(&packed.stderr));
-    image
+    fs::canonicalize(image).unwrap()
+}
+
+/// Copy the runtime of `image` with the type marker cleared, as AppImageLauncher does.
+fn runtime_copy(work: &Path, image: &Path) -> PathBuf {
+    let bytes = fs::read(image).unwrap();
+    let mut runtime = bytes[..payload_offset(&bytes)].to_vec();
+    runtime[8..11].fill(0);
+    let copy = work.join("runtime-copy");
+    fs::write(&copy, runtime).unwrap();
+    fs::set_permissions(&copy, Permissions::from_mode(0o755)).unwrap();
+    copy
 }
 
 /// The payload starts after the ELF section table, where AppImage tools look for it.
@@ -76,11 +87,7 @@ fn a_runtime_copy_starts_the_image_named_by_the_launcher() {
     let work = tempfile::tempdir().unwrap();
     let image = pack(work.path());
     let bytes = fs::read(&image).unwrap();
-    let mut runtime = bytes[..payload_offset(&bytes)].to_vec();
-    runtime[8..11].fill(0);
-    let copy = work.path().join("runtime-copy");
-    fs::write(&copy, runtime).unwrap();
-    fs::set_permissions(&copy, Permissions::from_mode(0o755)).unwrap();
+    let copy = runtime_copy(work.path(), &image);
 
     let output = run(&copy, work.path(), Some(&image), &["--cli", "--version"]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -88,19 +95,37 @@ fn a_runtime_copy_starts_the_image_named_by_the_launcher() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
 
     let offset = run(&copy, work.path(), Some(&image), &["--appimage-offset"]);
+    assert!(offset.status.success(), "{}", String::from_utf8_lossy(&offset.stderr));
     assert_eq!(String::from_utf8_lossy(&offset.stdout).trim(), payload_offset(&bytes).to_string());
+}
+
+/// A launcher may name the image through a link or a relative path. The application still
+/// receives the absolute path of the image file, which in-place update needs to replace it.
+#[test]
+fn a_runtime_copy_reports_the_absolute_path_of_the_image_file() {
+    let work = tempfile::tempdir().unwrap();
+    let image = pack(work.path());
+    let copy = runtime_copy(work.path(), &image);
+    std::os::unix::fs::symlink(&image, work.path().join("link.AppImage")).unwrap();
+    let expected = format!("{}|--version|{}", image.display(), "notice ".repeat(4096));
+    for spelling in ["sample.AppImage", "link.AppImage"] {
+        let started = Command::new(&copy)
+            .arg("--version")
+            .current_dir(work.path())
+            .env("TMPDIR", work.path())
+            .env("TARGET_APPIMAGE", spelling)
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "{spelling}: {}", String::from_utf8_lossy(&started.stderr));
+        assert_eq!(String::from_utf8_lossy(&started.stdout), expected, "{spelling}");
+    }
 }
 
 #[test]
 fn a_runtime_copy_refuses_a_target_that_is_not_an_appimage() {
     let work = tempfile::tempdir().unwrap();
     let image = pack(work.path());
-    let bytes = fs::read(&image).unwrap();
-    let mut runtime = bytes[..payload_offset(&bytes)].to_vec();
-    runtime[8..11].fill(0);
-    let copy = work.path().join("runtime-copy");
-    fs::write(&copy, runtime).unwrap();
-    fs::set_permissions(&copy, Permissions::from_mode(0o755)).unwrap();
+    let copy = runtime_copy(work.path(), &image);
 
     let output = run(&copy, work.path(), Some(&copy), &[]);
     assert!(!output.status.success());

@@ -33,7 +33,8 @@ pub(super) fn run() -> Result<u8> {
         if header[8..11] != *MARKER {
             return Err(format!("{TARGET} does not name an AppImage: {}", target.display()).into());
         }
-        exe = target;
+        // The application gets the absolute path of the image file, as from a direct start.
+        exe = fs::canonicalize(&target)?;
     }
     let offset = payload_offset(&header)?;
     if &header[8..11] == MARKER {
