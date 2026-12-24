@@ -144,7 +144,9 @@ export reports an error and leaves the complete file in place.
   subtracting the page origin, as the writer rounds them. Two symbol pins that land at one
   exported position without being on one native net are refused for the same reason; pins that
   already share a native net stay exportable.
-- Reported and left out: visible pin names and numbers, inversion bubbles and clock marks of
+- `Add into BOM` and `Convert to PCB` are `no` for a part excluded from the BOM or the board, and
+  `yes` otherwise.
+- Reported and left out: do-not-populate marks, visible pin names and numbers, inversion bubbles and clock marks of
   integrated pin appearances, sheet frame and title block, sheet drawings, junction dots, no-connect
   markers, custom field layouts, and pin electrical types EasyEDA cannot distinguish (tri-state,
   open collector and open emitter are written as `BI`; passive, power and no-connect pins as

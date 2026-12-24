@@ -659,13 +659,18 @@ fn write_page(
         let reference =
             part_instance.map_or_else(|| format!("{}?", symbol.definition.reference_prefix), |part| symbol.display_reference(part.reference()));
         let value = part_instance.map(|part| part.display_value().into_owned()).unwrap_or_default();
+        let flags = part_instance.map(|part| part.metadata.attributes.clone()).unwrap_or_default();
+        let yes_unless = |excluded: bool| if excluded { "no" } else { "yes" };
+        if flags.do_not_populate {
+            report.note("do-not-populate marks");
+        }
         let attrs = [
             ("Symbol", entry.uuid.as_str(), None, false),
             ("Device", entry.device.as_str(), None, false),
             ("Designator", reference.as_str(), Some((x, y - 10.0)), true),
             ("Name", value.as_str(), None, false),
-            ("Add into BOM", "yes", None, false),
-            ("Convert to PCB", "yes", None, false),
+            ("Add into BOM", yes_unless(flags.exclude_from_bom), None, false),
+            ("Convert to PCB", yes_unless(flags.exclude_from_board), None, false),
         ];
         for (k, (key, text, at, visible)) in attrs.into_iter().enumerate() {
             let attr = uid(&format!("{id}:attr:{k}"));

@@ -290,3 +290,17 @@ fn via_filling_and_capping_are_refused() {
         assert!(project.boards().next().unwrap().easyeda_pro().is_ok(), "{protection:?}");
     }
 }
+
+/// A tenting requirement has no place in the file, so the findings name it.
+#[test]
+fn omitted_via_tenting_is_reported() {
+    let imported = import_standalone("Tented", SOURCE).unwrap();
+    let reported = |project: &crate::Project| {
+        let export = project.boards().next().unwrap().easyeda_pro().unwrap();
+        export.findings.iter().any(|finding| finding["kind"] == "via_protection" && finding["count"] == 1)
+    };
+    let mut project = (*imported.project).clone();
+    assert!(!reported(&project));
+    std::sync::Arc::make_mut(&mut project.board).via_protection = Some(super::ViaProtection::Tented);
+    assert!(reported(&project));
+}

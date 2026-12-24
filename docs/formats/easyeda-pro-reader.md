@@ -49,8 +49,12 @@ not committed.
   central directory before any data is opened, so an unrelated member (such as a
   preview image) with an unsupported compression method does not fail the import.
 - Optional boolean fields (`plated`, `locked`, `isMirror`, `closed` and the like) read
-  as false when absent or `null`; a present value that is not a JSON boolean is an
-  error, so `"plated":"true"` is refused instead of becoming an unplated hole.
+  as false when absent or `null`, and accept the `0` and `1` that the format reference
+  shows. Any other value is an error, so `"plated":"true"` never becomes an unplated hole.
+- An item record in a board (a pad, track, via, drawing, component, attribute and the like)
+  that can't be decoded is left out and named in the report; the rest is still read. The same
+  holds for a pad, region or non-copper drawing in a footprint. A bad layer, stackup, rule or
+  board-outline record refuses the import, and a bad copper drawing leaves out its footprint.
 
 ## Supported conversion
 
@@ -70,7 +74,8 @@ retain their counter-clockwise positive convention.
   become native board-local pad assignments, including visible component text.
 - **Pads**: EasyEDA `ELLIPSE`/`RECT`/`OVAL` lands on top or multi-layer pads,
   round plated through-holes, plated slots, non-plated round holes/slots, pad
-  rotations, mask and paste expansions, solder-mask openings, paste omissions,
+  rotations (a slot runs along the longer side of its hole), mask and paste expansions,
+  solder-mask openings, paste omissions,
   thermal connection overrides and unused inner layers. Footprint pad ids are kept
   for `PAD_NET` resolution even when an invalid or duplicate source pad number is
   renamed to a native physical pad identity.
@@ -138,8 +143,9 @@ hands over only the finished project.
 - **Named wires**: a wire group's `NET` name is kept through a power or net port that
   carries the same name, is connected to the wire's own net and that placement keeps (a
   quarter-turn, not mirrored-and-turned, with a name the native value accepts). Any run of the
-  wire that no such port reaches (other than for automatic names starting with `$`) gets a local
-  net label with that name, one per run. A port of that name on a different net does not count.
+  wire that no such port reaches (other than for automatic names starting with `$`) gets a net
+  label with that name, one per run: a global one when another page or a port uses the name too,
+  else a local one. A port of that name on a different net does not count as carrying it.
   A name EasyEDA wrote as a zero-length wire on a pin is labeled at that point. A label is
   skipped, and the name listed as `left out:`, when the sheet already has 256 net labels, the
   native label command refuses the name, or the run has no usable point; the net then stays
@@ -152,9 +158,11 @@ hands over only the finished project.
   parts at one point connect without a wire. Where rounding to native units would change a
   contact (join or separate pins of different parts, or change which wire ends a pin touches),
   the whole page is left out: its sheet is imported empty and the report names the page and
-  the point, so no changed connection reaches the circuit.
+  the point, so no changed connection reaches the circuit. Power and net ports of one net name
+  may round together or apart, because their name joins them anyway.
 
-Left out and reported: sheet frames and title blocks (symbols with no pins), page text,
+Left out and reported: no-connect marks (the row does not say which pin), sheet frames and
+title blocks (symbols with no pins), page text,
 graphics, images and other page records, symbol primitives with no counterpart, and text
 that is multi-line or longer than 128 characters. Each of these is also left out, listed as
 `left out: ...`, while the rest imports: each diagonal wire piece (the page's other wires are
@@ -233,8 +241,10 @@ Also converted instead of refused:
 - **Multi-layer (layer 12) fills** are holes through the board: each closed contour is drawn on
   the outline layer, where the native outline reads a contour inside the board as a cutout.
   A rotated rectangle contour is left out.
-- **Wire names** that no power or net port carries become local net labels, one per run of the
-  wire, when they can be placed (see Named wires above for what skips one).
+- **Wire names** that no power or net port carries become net labels. EasyEDA joins equal names
+  across the whole project, so a name used on several pages, or also by a port, becomes a global
+  label; any other name becomes a local one. There is one label per run of the wire, when they
+  can be placed (see Named wires above for what skips one).
 
 The desktop import shows a progress bar once conversion starts, counting components placed
 and wire routes drawn. Only failures that cannot be
@@ -259,6 +269,8 @@ Also left out, because the native format cannot hold them exactly. Each appears 
 - a fractional pad or placement rotation (whole degrees only; slot axes keep
   millidegree precision);
 - layer-12 (slot/cutout) lines, arcs and polylines, as for fills;
+- a silkscreen fill, or a footprint mask or paste fill, with a contour inside another: a
+  native fill is one contour, so its hole would be filled in;
 - a cubic curve in the board outline (circular arcs stay exact; cubic edges on
   decorative layers become chords within 10 µm and are reported);
 - a `PAD_NET` row with a net for a component that does not exist;

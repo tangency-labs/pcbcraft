@@ -401,13 +401,15 @@ mod tests {
         assert_eq!(rows[0].id, "b");
     }
 
-    /// A present boolean field with a non-boolean value is refused, not read as false.
+    /// A present boolean field is `true`, `false`, 0 or 1; anything else is refused, not read as false.
     #[test]
     fn mistyped_boolean_fields_are_errors() {
-        let map: serde_json::Map<String, Value> = serde_json::from_str(r#"{"plated":"true","locked":null}"#).unwrap();
+        let map: serde_json::Map<String, Value> = serde_json::from_str(r#"{"plated":"true","locked":null,"on":1,"off":0,"two":2}"#).unwrap();
         assert!(pcb::optional_bool(&map, "plated").is_err());
         assert!(!pcb::optional_bool(&map, "locked").unwrap());
         assert!(!pcb::optional_bool(&map, "absent").unwrap());
+        assert!(pcb::optional_bool(&map, "on").unwrap() && !pcb::optional_bool(&map, "off").unwrap());
+        assert!(pcb::optional_bool(&map, "two").is_err());
     }
 
     /// A line with an empty inner payload removes an earlier atom; a larger ticket wins.
@@ -689,6 +691,7 @@ mod tests {
         assert_eq!(project.documents.len(), 1);
     }
 
+    /// A bad item record is named and skipped; it never reads as a valid item.
     #[test]
     fn board_records_reject_fractional_and_missing_fields() {
         let doc = |body: &str| {
@@ -698,11 +701,25 @@ mod tests {
                 format_args!(r#"{{"type":"LINE","ticket":2,"id":"l"}}||{body}|"#)
             );
             let project = read_epru(&text).unwrap();
-            pcb::board_document(&project.documents[0])
+            let board = pcb::board_document(&project.documents[0]).unwrap();
+            (board.primitives.lines.len(), board.skipped.len())
         };
-        assert!(doc(r#"{"layerId":1,"netName":"S","startX":0,"startY":0,"endX":1,"endY":0,"width":1}"#).is_ok());
-        assert!(doc(r#"{"layerId":1.5,"netName":"S","startX":0,"startY":0,"endX":1,"endY":0,"width":1}"#).is_err());
-        assert!(doc(r#"{"layerId":1,"netName":"S","startX":0,"startY":0,"endX":1,"width":1}"#).is_err());
-        assert!(doc(r#"[1,2]"#).is_err());
+        assert!(doc(r#"{"layerId":1,"netName":"S","startX":0,"startY":0,"endX":1,"endY":0,"width":1}"#) == (1, 0));
+        assert!(doc(r#"{"layerId":1.5,"netName":"S","startX":0,"startY":0,"endX":1,"endY":0,"width":1}"#) == (0, 1));
+        assert!(doc(r#"{"layerId":1,"netName":"S","startX":0,"startY":0,"endX":1,"width":1}"#) == (0, 1));
+        assert!(doc(r#"[1,2]"#) == (0, 1));
+    }
+
+    /// A footprint keeps its other items past a bad pad, but not past a bad copper drawing.
+    #[test]
+    fn a_bad_footprint_record_is_skipped_unless_it_is_copper() {
+        let doc = |record: &str| {
+            let head = r#"{"type":"DOCHEAD","ticket":1}||{"docType":"FOOTPRINT","uuid":"0123456789abcdef"}|"#;
+            pcb::footprint_document(&read_epru(&format!("{head}\n{record}\n")).unwrap().documents[0])
+        };
+        assert_eq!(doc(r#"{"type":"PAD","ticket":2,"id":"p"}||{"layerId":1}|"#).unwrap().skipped.len(), 1);
+        assert_eq!(doc(r#"{"type":"LINE","ticket":2,"id":"l"}||{"layerId":3}|"#).unwrap().skipped.len(), 1);
+        assert!(doc(r#"{"type":"LINE","ticket":2,"id":"l"}||{"layerId":1}|"#).is_err());
+        assert!(doc(r#"{"type":"LINE","ticket":2,"id":"l"}||{}|"#).is_err());
     }
 }

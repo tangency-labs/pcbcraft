@@ -458,3 +458,23 @@ fn the_export_command_round_trips_through_both_import_inputs() {
         assert!(crate::Session::default().apply(crate::easyeda_import::IMPORT, &params).is_err(), "{params}");
     }
 }
+
+/// A part kept off the BOM or the board says so in the file, and a do-not-populate mark is reported.
+#[test]
+fn part_attributes_are_written_or_reported() {
+    let mut session = fixture();
+    let id = session.project().unwrap().symbols()[0].id();
+    let written = |session: &Session, key: &str, value: &str| {
+        let exported = export_schematic(session.project().unwrap(), "Demo").unwrap();
+        let rows = read(&exported).documents.into_iter().flat_map(|doc| doc.rows);
+        rows.filter(|row| row.kind == "ATTR" && row.body["key"] == key && row.body["value"] == value).count()
+    };
+    assert_eq!((written(&session, "Add into BOM", "no"), written(&session, "Convert to PCB", "no")), (0, 0));
+    use crate::schematic::fields::{Attributes, Metadata};
+    let attributes = Attributes { do_not_populate: true, exclude_from_bom: true, exclude_from_board: true, ..Attributes::default() };
+    let metadata = Metadata { attributes, ..Metadata::default() };
+    apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol": id, "reference": "R1", "value": "R", "metadata": metadata}));
+    assert_eq!((written(&session, "Add into BOM", "no"), written(&session, "Convert to PCB", "no")), (1, 1));
+    let exported = export_schematic(session.project().unwrap(), "Demo").unwrap();
+    assert!(exported.report.notes().any(|(note, count)| note == "do-not-populate marks" && count == 1));
+}

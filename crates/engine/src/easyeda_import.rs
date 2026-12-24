@@ -359,6 +359,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
         match pcb::footprint_document(document) {
             Ok(footprint) => {
                 note_unsupported_footprint_records(document, &footprint.title, &mut imported.report);
+                for reason in &footprint.skipped {
+                    refusals.skip(format!("footprint {:?}: {reason}", footprint.title));
+                }
                 if footprints.contains_key(&footprint.uuid) || ambiguous_footprints.contains(&footprint.uuid) {
                     refusals.skip(format!("footprint document {}: duplicate footprint UUID {:?}", document.uuid, footprint.uuid));
                     ambiguous_footprints.insert(footprint.uuid.clone());
@@ -386,6 +389,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
         }
     }
 
+    for reason in &board_doc.skipped {
+        refusals.skip(format!("board {reason}"));
+    }
     note_unsupported_board_records(first, &mut imported.report);
     if !board_doc.pours.is_empty() {
         imported.report.add("EasyEDA copper pour outlines left out; tracks, vias and pad nets retained", board_doc.pours.len());
@@ -1109,6 +1115,10 @@ fn convert(mut imported: Imported, source: &EasyedaProject, progress: &Progress)
         if drawing_items.exceeded {
             continue;
         }
+        if geometry::has_holes(&fill.path.0) {
+            imported.report.note("board silkscreen fills with holes left out; a native fill is one contour");
+            continue;
+        }
         for (sub_index, path) in fill.path.0.iter().enumerate() {
             if drawing_items.exceeded {
                 break;
@@ -1597,12 +1607,16 @@ enum Layer4Item {
 impl FootprintLayer4 {
     /// Collect footprint primitives authored on layer 4 so each placement can draw them on the
     /// board side opposite the component's mounting face.
-    fn from_footprint(footprint: &FootprintDocument) -> Self {
+    fn from_footprint(footprint: &FootprintDocument, report: &mut Report) -> Self {
         let mut items = Vec::new();
         for poly in footprint.primitives.polys.iter().filter(|poly| poly.layer == 4) {
             items.push(Layer4Item::Path { path: poly.path.clone(), width: poly.width, filled: false });
         }
         for fill in footprint.primitives.fills.iter().filter(|fill| fill.layer == 4) {
+            if geometry::has_holes(&fill.path.0) {
+                report.note("footprint opposite-side silkscreen fills with holes left out; a native fill is one contour");
+                continue;
+            }
             for path in &fill.path.0 {
                 items.push(Layer4Item::Path { path: path.clone(), width: fill.width, filled: true });
             }
@@ -1785,6 +1799,13 @@ struct ConvertedPad {
     extra_slots: Vec<board::slot::MechanicalSlot>,
 }
 
+/// The native angle of a pad's slot, whose length runs along x at angle zero. EasyEDA gives a hole's
+/// width and height like a pad's, so a slot that is taller than wide runs along y.
+fn slot_angle(pad: &Pad, hole: &pcbcraft_easyeda::pcb::HoleDef) -> Result<u32, String> {
+    let upright = if hole.height > hole.width { 90.0 } else { 0.0 };
+    geometry::angle_mdeg(pad.angle + pad.relative_angle + upright)
+}
+
 /// Convert one EasyEDA pad to a native physical land with holes and process apertures.
 fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<ConvertedPad, String> {
     if !pad.special_pad.is_empty() {
@@ -1845,7 +1866,7 @@ fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<Converte
                     if !pad.plated {
                         let length = geometry::length_nm(hole.width.max(hole.height))?;
                         let width = geometry::length_nm(hole.width.min(hole.height))?;
-                        let angle = geometry::angle_mdeg(pad.angle + pad.relative_angle)?;
+                        let angle = slot_angle(pad, hole)?;
                         extra_slots.push(board::slot::MechanicalSlot {
                             center,
                             width_nm: width,
@@ -1859,7 +1880,7 @@ fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<Converte
                     } else {
                         let length = geometry::length_nm(hole.width.max(hole.height))?;
                         let width = geometry::length_nm(hole.width.min(hole.height))?;
-                        let angle = geometry::angle_mdeg(pad.angle + pad.relative_angle)?;
+                        let angle = slot_angle(pad, hole)?;
                         plated_slot = Some(PlatedSlot::new(width, length, angle).map_err(|error| error.to_string())?);
                         copper = CopperBinding::AllCopper;
                     }
@@ -2253,7 +2274,7 @@ fn build_footprint_definition(
     if !source.primitives.regions.is_empty() {
         report.add(&format!("footprint {title:?}: regions left out"), source.primitives.regions.len());
     }
-    let mut layer4 = FootprintLayer4::from_footprint(source);
+    let mut layer4 = FootprintLayer4::from_footprint(source, report);
     // Convert supported footprint primitives layer by layer.
     let mut unsupported_layers = BTreeMap::<u32, usize>::new();
     let note_layer = |layer: u32, name: &str, count: usize, report: &mut Report| {
@@ -2318,6 +2339,9 @@ fn build_footprint_definition(
     }
     for fill in &source.primitives.fills {
         match fill.layer {
+            3 | 5..=8 if fill.fill_style == "SOLID" && geometry::has_holes(&fill.path.0) => {
+                report.note(&format!("footprint {title:?}: layer {} fills with holes left out; a native fill is one contour", fill.layer));
+            }
             3 | 7 | 8 | 5 | 6 | 48 => {
                 for path in &fill.path.0 {
                     let graphic = match footprint_graphic_from_path(path, fill.width, fill.fill_style == "SOLID", report) {
@@ -3586,5 +3610,67 @@ mod tests {
             with_record(r#"{"type":"POLY","ticket":13,"id":"curvy"}||{"layerId":3,"netName":"","width":10,"path":[0,0,"C",10,0,20,10,30,10]}|"#);
         let imported = import_standalone("Curvy", &text).unwrap();
         assert!(format!("{:?}", imported.report).contains("straight chords"), "{:?}", imported.report);
+    }
+
+    /// A slot's length runs along the longer side of its hole, plated or not.
+    #[test]
+    fn a_slot_taller_than_wide_runs_along_y() {
+        let slot = |width: u32, height: u32, plated: bool| {
+            let record = format!(
+                r#"{{"type":"PAD","ticket":70,"id":"slot"}}||{{"layerId":12,"num":"9","centerX":70,"centerY":25,"padAngle":0,"hole":{{"holeType":"SLOT","width":{width},"height":{height}}},"defaultPad":{{"padType":"OVAL","width":{},"height":{}}},"plated":{plated}}}|"#,
+                width + 20,
+                height + 20
+            );
+            let imported = import_standalone("Slot", &with_record(&record)).unwrap();
+            let definitions = imported.project.board.definitions.values();
+            let angles: Vec<u32> = definitions
+                .flat_map(|definition| {
+                    let plated = definition.pads.iter().filter_map(|pad| pad.plated_slot.as_ref()).map(|slot| slot.dimensions().2);
+                    plated.chain(definition.mechanical_slots.iter().map(|slot| slot.rotation_mdeg)).collect::<Vec<_>>()
+                })
+                .collect();
+            angles
+        };
+        for plated in [false, true] {
+            assert_eq!(slot(60, 20, plated), [0], "plated {plated}");
+            assert_eq!(slot(20, 60, plated), [90_000], "plated {plated}");
+        }
+    }
+
+    /// One bad item record is named and left out; the board around it still imports.
+    #[test]
+    fn a_malformed_item_record_is_left_out_and_the_board_imports() {
+        for (kind, body) in [
+            ("REGION", r#"{"layerId":1,"path":["R",0,0,1,1,0,0]}"#),
+            ("DIMENSION", r#"{"layerId":3}"#),
+            ("PAD", r#"{"layerId":1,"num":"9","centerX":5,"centerY":5,"defaultPad":{"padType":"NGON","width":5,"height":5}}"#),
+        ] {
+            let imported = import_standalone("Bad", &with_record(&format!(r#"{{"type":"{kind}","ticket":70,"id":"bad"}}||{body}|"#))).unwrap();
+            assert_eq!(imported.project.boards().next().unwrap().tracks().len(), 1);
+            assert!(imported.report.notes().any(|(note, _)| note.contains(&format!("left out: board {kind} record bad"))), "{kind}");
+        }
+    }
+
+    /// The circle direction flag and numeric flags of the format reference are read.
+    #[test]
+    fn documented_circle_and_numeric_flags_are_read() {
+        let record = r#"{"type":"POLY","ticket":70,"id":"c"}||{"layerId":3,"width":5,"locked":1,"path":["CIRCLE",50,25,5,1]}|"#;
+        let report = outcome(import_standalone("Circle", &with_record(record)));
+        assert!(!report.contains("record c") && !report.contains("polyline c"), "{report}");
+    }
+
+    /// A fill's hole is never filled in; pieces that lie apart are still drawn.
+    #[test]
+    fn a_silkscreen_fill_with_a_hole_is_left_out() {
+        let filled = |second: &str| {
+            let record = format!(
+                r#"{{"type":"FILL","ticket":70,"id":"f"}}||{{"layerId":3,"width":0,"path":[[10,10,"L",40,10,40,40,10,40,10,10],{second}]}}|"#
+            );
+            let imported = import_standalone("Fill", &with_record(&record)).unwrap();
+            let count = imported.project.boards().next().unwrap().drawings().iter().filter(|drawing| drawing.filled).count();
+            (count, outcome(Ok(imported)).contains("fills with holes left out"))
+        };
+        assert_eq!(filled(r#"[20,20,"L",30,20,30,30,20,30,20,20]"#), (0, true));
+        assert_eq!(filled(r#"[60,20,"L",70,20,70,30,60,30,60,20]"#), (2, false));
     }
 }

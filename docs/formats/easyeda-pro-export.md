@@ -102,7 +102,8 @@ exportable board.
 Footprint documents are keyed by library, definition and revision, so placements pinned to
 different revisions get separate documents.
 
-Findings list open outline paths, copper zones that do not change connectivity, copper pour
+Findings list open outline paths, vias with an explicit open or tented solder-mask requirement
+(`via_protection`; the file does not carry it), copper zones that do not change connectivity, copper pour
 keepouts, each with a count, a `too_large_to_reimport` finding when the file exceeds
 the 64 MiB a standalone EasyEDA file import reads, and a `too_many_documents_to_reimport` finding when the file holds more than
 4096 documents (the board plus one per footprint), the most the standalone reader accepts. Two findings are always present:

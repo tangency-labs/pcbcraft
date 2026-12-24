@@ -331,6 +331,8 @@ pub struct BoardDocument {
     pub dimensions: Vec<Dimension>,
     pub outline: Vec<ComplexPath>,
     pub primitives: Primitives,
+    /// Items whose record could not be decoded, each with its kind, id and reason.
+    pub skipped: Vec<String>,
 }
 
 /// A decoded footprint document.
@@ -339,6 +341,8 @@ pub struct FootprintDocument {
     pub uuid: String,
     pub title: String,
     pub primitives: Primitives,
+    /// Items whose record could not be decoded, each with its kind, id and reason.
+    pub skipped: Vec<String>,
 }
 
 /// A decoded device metadata document.
@@ -386,12 +390,15 @@ pub(crate) fn string(map: &Map<String, Value>, key: &str) -> Result<String, Erro
     map.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| Error::InvalidRecord(format!("`{key}` must be a string")))
 }
 
-/// The boolean under `key`; absent or null reads as false, a non-boolean value is an error.
+/// The boolean under `key`, also accepted as the `0`/`1` the format reference shows; absent or
+/// null reads as false, any other value is an error.
 pub(crate) fn optional_bool(map: &Map<String, Value>, key: &str) -> Result<bool, Error> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
-        _ => Err(Error::InvalidRecord(format!("`{key}` must be a boolean or null"))),
+        Some(value) if value.as_u64() == Some(0) => Ok(false),
+        Some(value) if value.as_u64() == Some(1) => Ok(true),
+        _ => Err(Error::InvalidRecord(format!("`{key}` must be a boolean, 0, 1 or null"))),
     }
 }
 
@@ -482,8 +489,9 @@ pub fn parse_single_path(value: &Value) -> Result<SinglePath, Error> {
                 })
             }
             "CIRCLE" => {
-                if values.len() != 4 {
-                    return Err(Error::InvalidRecord("circle path needs 4 elements".into()));
+                // The format reference adds a direction flag, which a closed circle does not need.
+                if !matches!(values.len(), 4 | 5) {
+                    return Err(Error::InvalidRecord("circle path needs 4 or 5 elements".into()));
                 }
                 Ok(SinglePath::Circle {
                     center: point(number(&values[1], "circle x")?, number(&values[2], "circle y")?),
@@ -947,9 +955,19 @@ fn parse_meta_title(document: &Document) -> String {
     document.rows.iter().find(|row| row.kind == "META").and_then(|row| row.body.get("title")).and_then(Value::as_str).unwrap_or_default().to_owned()
 }
 
+/// Store a decoded item, or note why its record can't be decoded so the others are still read.
+fn keep<T>(row: &Row, decoded: Result<T, Error>, items: &mut Vec<T>, skipped: &mut Vec<String>) {
+    match decoded {
+        Ok(item) => items.push(item),
+        Err(error) => skipped.push(format!("{} record {}: {error}", row.kind, row.id)),
+    }
+}
+
 /// Decode the PCB document rows used by the importer.
 ///
-/// Unsupported primitive kinds remain available through the source [`Document`].
+/// One item whose record can't be decoded is named in [`BoardDocument::skipped`] and the rest are
+/// read. A layer, stackup, rule or board-outline record affects the whole board, so a bad one is
+/// an error. Unsupported primitive kinds remain available through the source [`Document`].
 pub fn board_document(document: &Document) -> Result<BoardDocument, Error> {
     let mut board = BoardDocument {
         title: parse_meta_title(document),
@@ -965,23 +983,25 @@ pub fn board_document(document: &Document) -> Result<BoardDocument, Error> {
         dimensions: Vec::new(),
         outline: Vec::new(),
         primitives: Primitives::default(),
+        skipped: Vec::new(),
     };
+    let skipped = &mut board.skipped;
     for row in &document.rows {
         match row.kind.as_str() {
-            "PAD" => board.primitives.pads.push(parse_pad(row)?),
-            "LINE" => board.primitives.lines.push(parse_line(row)?),
-            "ARC" => board.primitives.arcs.push(parse_arc(row)?),
-            "POLY" => board.primitives.polys.push(parse_poly(row)?),
-            "FILL" => board.primitives.fills.push(parse_fill(row)?),
-            "STRING" => board.primitives.texts.push(parse_text(row)?),
-            "REGION" => board.primitives.regions.push(parse_region(row)?),
-            "DIMENSION" => board.dimensions.push(parse_dimension(row)?),
-            "VIA" => board.vias.push(parse_via(row)?),
-            "POUR" => board.pours.push(parse_pour(row)?),
-            "POURED" => board.poured.push(parse_poured(row)?),
-            "COMPONENT" => board.components.push(parse_component(row)?),
-            "ATTR" => board.attrs.push(parse_attr(row)?),
-            "PAD_NET" => board.pad_nets.push(parse_pad_net(row)?),
+            "PAD" => keep(row, parse_pad(row), &mut board.primitives.pads, skipped),
+            "LINE" => keep(row, parse_line(row), &mut board.primitives.lines, skipped),
+            "ARC" => keep(row, parse_arc(row), &mut board.primitives.arcs, skipped),
+            "POLY" => keep(row, parse_poly(row), &mut board.primitives.polys, skipped),
+            "FILL" => keep(row, parse_fill(row), &mut board.primitives.fills, skipped),
+            "STRING" => keep(row, parse_text(row), &mut board.primitives.texts, skipped),
+            "REGION" => keep(row, parse_region(row), &mut board.primitives.regions, skipped),
+            "DIMENSION" => keep(row, parse_dimension(row), &mut board.dimensions, skipped),
+            "VIA" => keep(row, parse_via(row), &mut board.vias, skipped),
+            "POUR" => keep(row, parse_pour(row), &mut board.pours, skipped),
+            "POURED" => keep(row, parse_poured(row), &mut board.poured, skipped),
+            "COMPONENT" => keep(row, parse_component(row), &mut board.components, skipped),
+            "ATTR" => keep(row, parse_attr(row), &mut board.attrs, skipped),
+            "PAD_NET" => keep(row, parse_pad_net(row), &mut board.pad_nets, skipped),
             "LAYER" => {
                 if let Some(layer) = parse_layer(row)? {
                     board.layers.insert(layer.code, layer);
@@ -1004,21 +1024,32 @@ pub fn board_document(document: &Document) -> Result<BoardDocument, Error> {
 }
 
 /// Decode a footprint document's drawing primitives.
+///
+/// A pad, region or non-copper drawing whose record can't be decoded is named in
+/// [`FootprintDocument::skipped`]. A bad record that is on copper, or whose layer can't be read, is
+/// an error, because the footprint would silently lose copper.
 pub fn footprint_document(document: &Document) -> Result<FootprintDocument, Error> {
     let mut primitives = Primitives::default();
+    let mut skipped = Vec::new();
+    // Drawings on these layers are conductive.
+    let copper = |row: &Row| row.body.get("layerId").and_then(Value::as_u64).is_none_or(|layer| matches!(layer, 1 | 2 | 12 | 15..=46));
     for row in &document.rows {
+        let before = skipped.len();
         match row.kind.as_str() {
-            "PAD" => primitives.pads.push(parse_pad(row)?),
-            "LINE" => primitives.lines.push(parse_line(row)?),
-            "ARC" => primitives.arcs.push(parse_arc(row)?),
-            "POLY" => primitives.polys.push(parse_poly(row)?),
-            "FILL" => primitives.fills.push(parse_fill(row)?),
-            "STRING" => primitives.texts.push(parse_text(row)?),
-            "REGION" => primitives.regions.push(parse_region(row)?),
+            "PAD" => keep(row, parse_pad(row), &mut primitives.pads, &mut skipped),
+            "LINE" => keep(row, parse_line(row), &mut primitives.lines, &mut skipped),
+            "ARC" => keep(row, parse_arc(row), &mut primitives.arcs, &mut skipped),
+            "POLY" => keep(row, parse_poly(row), &mut primitives.polys, &mut skipped),
+            "FILL" => keep(row, parse_fill(row), &mut primitives.fills, &mut skipped),
+            "STRING" => keep(row, parse_text(row), &mut primitives.texts, &mut skipped),
+            "REGION" => keep(row, parse_region(row), &mut primitives.regions, &mut skipped),
             _ => {}
         }
+        if skipped.len() > before && !matches!(row.kind.as_str(), "PAD" | "REGION") && copper(row) {
+            return Err(Error::InvalidRecord(skipped.swap_remove(before)));
+        }
     }
-    Ok(FootprintDocument { uuid: document.uuid.clone(), title: parse_meta_title(document), primitives })
+    Ok(FootprintDocument { uuid: document.uuid.clone(), title: parse_meta_title(document), primitives, skipped })
 }
 
 /// Decode a device document's metadata and attributes.

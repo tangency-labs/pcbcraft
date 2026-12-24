@@ -618,9 +618,14 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
             page.texts.clear();
         }
     }
-    // A wire's name with no port to carry it becomes a local net label on that wire, so the
-    // net keeps its name.
+    // A wire's name with no port to carry it becomes a net label on that wire, so the net keeps
+    // its name.
     let port_sets: Vec<BTreeSet<(String, Point)>> = pages.iter().map(|page| page_ports(page, &converted, &by_part, &symbols)).collect();
+    let shared = shared_names(&pages, &port_sets);
+    // The file's mark doesn't say which pin it is for, so it is counted rather than guessed.
+    let marked = |component: &&PageComponent| component.attrs.get("NO_CONNECT").is_some_and(|mark| mark.trim().eq_ignore_ascii_case("yes"));
+    let marks = pages.iter().flat_map(|page| &page.components).filter(marked).count();
+    report.add("EasyEDA no-connect marks left out; add them to the unconnected pins", marks);
     let layouts = pages.iter().map(|page| page_layout(page, &converted, &by_part, &symbols)).collect::<Result<Vec<_>, _>>()?;
     for (page, layout) in pages.iter().zip(&layouts) {
         if !layout.holds {
@@ -668,11 +673,22 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
     }
     for (index, page) in pages.iter().enumerate() {
         builder.sheet = targets[index];
-        wire_page(&mut builder, page, &placed[index], shifts[index], &port_sets[index], &mut refusals, &mut report)?;
+        wire_page(&mut builder, page, &placed[index], shifts[index], (&port_sets[index], &shared), &mut refusals, &mut report)?;
     }
     refusals.check(super::SCHEMATIC_REFUSED, &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
     Ok(Imported { project, report })
+}
+
+/// The components with a pin at one point, each with its net name when it is a power port.
+type Owners = BTreeMap<usize, Option<String>>;
+
+/// Whether pins of `owners` meeting or parting can change a net: there are several, and they are
+/// not all power ports of one net name.
+fn contact_matters(owners: &Owners) -> bool {
+    let mut nets = owners.values();
+    let first = nets.next();
+    owners.len() > 1 && (first.is_some_and(Option::is_none) || nets.any(|net| Some(net) != first))
 }
 
 /// The contacts on `page` that rounding to native units would change, as report reasons.
@@ -680,7 +696,8 @@ pub(super) fn import(name: &str, source: &EasyedaProject, progress: &super::Prog
 /// Pins of placeable components are positioned as `place_components` places them (rounded
 /// origin plus rounded local offset) and as the source puts them (rounded absolute position,
 /// as wire ends are). A difference in which wire ends a pin touches, or in which pins of
-/// different components meet, is a reason; a page with none can be imported exactly.
+/// different components meet, is a reason; a page with none can be imported exactly. Power ports
+/// of one net name may meet or part freely, since the name joins them wherever they are.
 fn unsafe_contacts(
     page: &PageDocument,
     converted: &BTreeMap<VariantKey, Converted>,
@@ -699,8 +716,8 @@ fn unsafe_contacts(
     }
     let at = |p: &Point| format!("({:.2}, {:.2}) mm", p.x_nm as f64 / 1e6, p.y_nm as f64 / 1e6);
     let mut reasons = Vec::new();
-    let mut native_sources: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<usize>)> = BTreeMap::new();
-    let mut source_natives: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<usize>)> = BTreeMap::new();
+    let mut native_sources: BTreeMap<Point, (BTreeSet<Point>, Owners)> = BTreeMap::new();
+    let mut source_natives: BTreeMap<Point, (BTreeSet<Point>, Owners)> = BTreeMap::new();
     for (index, component) in page.components.iter().enumerate() {
         let Some(uuid) = symbol_uuid(component, by_part) else { continue };
         let part = part_of(symbols, &uuid, component);
@@ -709,7 +726,8 @@ fn unsafe_contacts(
         if rotation.fract() != 0.0 || ![0.0, 90.0, 180.0, 270.0].contains(&rotation) || (component.mirror && (rotation as i64) % 180 != 0) {
             continue;
         }
-        if symbol.power && !net_name(component, part).is_some_and(|net| crate::schematic::check_value(&net).is_ok()) {
+        let net = net_name(component, part).filter(|_| symbol.power);
+        if symbol.power && !net.as_deref().is_some_and(|net| crate::schematic::check_value(net).is_ok()) {
             continue;
         }
         let turns = rotation as i64;
@@ -725,19 +743,19 @@ fn unsafe_contacts(
             }
             let entry = native_sources.entry(native).or_default();
             entry.0.insert(source);
-            entry.1.insert(index);
+            entry.1.insert(index, net.clone());
             let entry = source_natives.entry(source).or_default();
             entry.0.insert(native);
-            entry.1.insert(index);
+            entry.1.insert(index, net.clone());
         }
     }
     for (point, (sources, components)) in &native_sources {
-        if sources.len() > 1 && components.len() > 1 {
+        if sources.len() > 1 && contact_matters(components) {
             reasons.push(format!("rounding would join pins of different parts at {}", at(point)));
         }
     }
     for (point, (natives, components)) in &source_natives {
-        if natives.len() > 1 && components.len() > 1 {
+        if natives.len() > 1 && contact_matters(components) {
             reasons.push(format!("rounding would separate pins of different parts that meet at {}", at(point)));
         }
     }
@@ -779,6 +797,22 @@ fn page_ports(
         }
     }
     ports
+}
+
+/// The wire names that must join beyond one page's own wires. An EasyEDA net name is one net across
+/// the whole project, so a name on wires of several pages, or also on a power or net port, needs a
+/// global label; any other name stays local to its sheet.
+fn shared_names(pages: &[PageDocument], ports: &[BTreeSet<(String, Point)>]) -> BTreeSet<String> {
+    let mut shared: BTreeSet<String> = ports.iter().flatten().map(|(name, _)| name.clone()).collect();
+    let mut first_page = BTreeMap::<&str, usize>::new();
+    for (index, page) in pages.iter().enumerate() {
+        for net in page.wires.iter().filter_map(|wire| wire.net.as_deref()).map(str::trim).filter(|net| !net.is_empty()) {
+            if *first_page.entry(net).or_insert(index) != index {
+                shared.insert(net.to_owned());
+            }
+        }
+    }
+    shared
 }
 
 /// The root of `x` in a disjoint-set forest, halving the path as it goes.
@@ -1340,7 +1374,7 @@ fn wire_page(
     page: &PageDocument,
     placed: &[Placed],
     shift: (i64, i64),
-    ports: &BTreeSet<(String, Point)>,
+    (ports, shared): (&BTreeSet<(String, Point)>, &BTreeSet<String>),
     refusals: &mut Refusals,
     report: &mut Report,
 ) -> Result<(), CommandError> {
@@ -1485,11 +1519,12 @@ fn wire_page(
             }
         }
     }
-    place_wire_name_labels(builder, page, shift, &names, refusals, report);
+    place_wire_name_labels(builder, page, shift, (&names, shared), refusals, report);
     Ok(())
 }
 
-/// Place a local net label for each wire run whose name no port carries.
+/// Place a net label for each wire run whose name no port carries: global when the name is in
+/// `shared`, else local.
 ///
 /// Each of `names` is `(wire id, net name, anchors)`: `anchors` holds one source-space point per
 /// run of the wire that no port reaches, or the stub point of a name EasyEDA wrote as a
@@ -1501,12 +1536,14 @@ fn place_wire_name_labels(
     builder: &mut Builder,
     page: &PageDocument,
     shift: (i64, i64),
-    names: &[LostName],
+    (names, shared): (&[LostName], &BTreeSet<String>),
     refusals: &mut Refusals,
     report: &mut Report,
 ) {
     let mut placed = 0usize;
+    let mut global = 0usize;
     for (wire_id, net, anchors) in names {
+        let joins = shared.contains(net.as_str());
         let clipped: String = net.chars().take(64).collect();
         // One label for each run of the wire that no port names. A name EasyEDA wrote as a
         // zero-length wire on a pin has no run: its point is where the label goes, and the label
@@ -1524,7 +1561,7 @@ fn place_wire_name_labels(
                 Some(at) if placed < crate::net_labels::MAX_LABELS => builder
                     .apply(
                         crate::net_labels::ADD,
-                        json!({"name": net.trim(), "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "rotation": 0}),
+                        json!({"name": net.trim(), "style": if joins { "global" } else { "local" }, "x_nm": at.x_nm, "y_nm": at.y_nm, "rotation": 0}),
                         "placing a net label",
                     )
                     .map_err(|error| error.to_string()),
@@ -1532,12 +1569,16 @@ fn place_wire_name_labels(
                 None => Err("the wire has no end to put the label on".to_owned()),
             };
             match outcome {
-                Ok(()) => placed += 1,
+                Ok(()) => {
+                    placed += 1;
+                    global += usize::from(joins);
+                }
                 Err(why) => refusals.skip(format!("page {:?}: wire {wire_id} is named {clipped:?}; the name is left out: {why}", page.title)),
             }
         }
     }
-    report.add("EasyEDA wire names placed as local net labels", placed);
+    report.add("EasyEDA wire names placed as local net labels", placed - global);
+    report.add("EasyEDA wire names used elsewhere in the project placed as global net labels", global);
 }
 
 #[cfg(test)]
@@ -1949,6 +1990,35 @@ mod tests {
         assert!(joined(&imported).iter().any(|net| net.len() >= 2), "{:?}", joined(&imported));
     }
 
+    /// Two ports of one net may round together, since their name joins them anyway; ports of
+    /// different nets may not.
+    #[test]
+    fn rounding_may_join_power_ports_of_one_net_only() {
+        let ports = |other: &str| {
+            let extra = format!(
+                concat!(
+                    r#"{{"type":"COMPONENT","ticket":70,"id":"g2"}}||{{"partId":"GND.1","x":300,"y":300,"rotation":0,"isMirror":false}}|"#,
+                    "\n",
+                    r#"{{"type":"ATTR","ticket":71,"id":"g2s"}}||{{"parentId":"g2","key":"Symbol","value":"sym-gnd"}}|"#,
+                    "\n",
+                    r#"{{"type":"COMPONENT","ticket":72,"id":"g3"}}||{{"partId":"GND.1","x":300,"y":300.000001,"rotation":0,"isMirror":false}}|"#,
+                    "\n",
+                    r#"{{"type":"ATTR","ticket":73,"id":"g3s"}}||{{"parentId":"g3","key":"Symbol","value":"sym-gnd"}}|"#,
+                    "\n",
+                    r#"{{"type":"ATTR","ticket":74,"id":"g3n"}}||{{"parentId":"g3","key":"Global Net Name","value":"{}"}}|"#,
+                    "\n",
+                ),
+                other
+            );
+            // The pin's offset rounds away on its own but not when added to the second port's.
+            page(&extra).replace(r#""partId":"GND.1","x":0,"y":0,"length""#, r#""partId":"GND.1","x":0,"y":0.000001,"length""#)
+        };
+        let imported = import_standalone("Demo", &ports("GND")).unwrap();
+        assert_eq!(imported.project.symbols().len(), 5, "both extra ports are placed");
+        assert!(nets(&imported).contains(&["R1.2", "R2.1"].map(str::to_owned).into()));
+        assert_page_left_out(&ports("VCC"), "rounding would join pins");
+    }
+
     #[test]
     fn a_duplicate_symbol_uuid_is_refused() {
         let text = page("").replacen(
@@ -2001,7 +2071,7 @@ mod tests {
         let report = outcome(import_standalone("Demo", &named("w1", 42, "SIG")));
         assert!(report.contains("wire names placed as local net labels (1x)") && !report.contains("left out: page"), "{report}");
         let report = outcome(import_standalone("Demo", &named("w1", 42, "GND")));
-        assert!(report.contains("wire names placed as local net labels (1x)"), "a GND port on another net must not count: {report}");
+        assert!(report.contains("placed as global net labels (1x)"), "a GND port on another run joins by name only: {report}");
         import_standalone("Demo", &named("w2", 44, "GND")).unwrap();
         import_standalone("Demo", &named("w1", 42, "$1N5")).unwrap();
     }
@@ -2216,5 +2286,53 @@ mod tests {
         assert_eq!(imported.project.sheets().len(), 1);
         let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
         assert!(notes.iter().any(|note| note.contains("schematic pages left out")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_no_connect_mark_is_reported() {
+        let marked = |value: &str| {
+            let row = format!(r#"{{"type":"ATTR","ticket":70,"id":"nc"}}||{{"parentId":"c1","key":"NO_CONNECT","value":"{value}"}}|"#);
+            outcome(import_standalone("Demo", &page(&format!("{row}\n")))).contains("no-connect marks left out")
+        };
+        assert!(marked("yes") && !marked("no"));
+    }
+
+    /// EasyEDA joins wires of one name across pages, so the import must too, and the result
+    /// exports again.
+    #[test]
+    fn a_wire_name_on_two_pages_is_one_net() {
+        let second = |name: &str| {
+            page(&format!(
+                concat!(
+                    r#"{{"type":"ATTR","ticket":50,"id":"n1"}}||{{"parentId":"w1","key":"NET","value":"SDA"}}|"#,
+                    "\n",
+                    r#"{{"type":"DOCHEAD","ticket":60}}||{{"docType":"SCH_PAGE","uuid":"page-2"}}|"#,
+                    "\n",
+                    r#"{{"type":"META","ticket":61,"id":"META"}}||{{"title":"Second"}}|"#,
+                    "\n",
+                    r#"{{"type":"COMPONENT","ticket":62,"id":"d1"}}||{{"partId":"R.1","x":100,"y":100,"rotation":0,"isMirror":false}}|"#,
+                    "\n",
+                    r#"{{"type":"ATTR","ticket":63,"id":"d1d"}}||{{"parentId":"d1","key":"Designator","value":"R3"}}|"#,
+                    "\n",
+                    r#"{{"type":"COMPONENT","ticket":64,"id":"d2"}}||{{"partId":"R.1","x":160,"y":100,"rotation":0,"isMirror":false}}|"#,
+                    "\n",
+                    r#"{{"type":"ATTR","ticket":65,"id":"d2d"}}||{{"parentId":"d2","key":"Designator","value":"R4"}}|"#,
+                    "\n",
+                    r#"{{"type":"WIRE","ticket":66,"id":"w9"}}||{{}}|"#,
+                    "\n",
+                    r#"{{"type":"LINE","ticket":67,"id":"l9"}}||{{"lineGroup":"w9","startX":120,"startY":100,"endX":140,"endY":100}}|"#,
+                    "\n",
+                    r#"{{"type":"ATTR","ticket":68,"id":"n9"}}||{{"parentId":"w9","key":"NET","value":"{}"}}|"#,
+                    "\n",
+                ),
+                name
+            ))
+        };
+        let set = |pins: &[&str]| pins.iter().map(|pin| (*pin).to_owned()).collect::<BTreeSet<_>>();
+        let joined = import_standalone("Demo", &second("SDA")).unwrap();
+        assert!(nets(&joined).contains(&set(&["R1.2", "R2.1", "R3.2", "R4.1"])), "{:?}", nets(&joined));
+        crate::easyeda_export::export_schematic(&joined.project, "Demo").unwrap();
+        let apart = import_standalone("Demo", &second("SCL")).unwrap();
+        assert!(nets(&apart).contains(&set(&["R1.2", "R2.1"])) && nets(&apart).contains(&set(&["R3.2", "R4.1"])));
     }
 }

@@ -401,6 +401,8 @@ impl BoardView<'_> {
 
         left_out(&mut findings, "zone", self.zones().len(), "copper zones");
         left_out(&mut findings, "pour_keepout", self.pour_keepouts().len(), "copper pour keepouts");
+        let protected = self.vias().iter().filter(|via| self.via_protection(via).is_some()).count();
+        left_out(&mut findings, "via_protection", protected, "via solder-mask requirements (open or tented)");
         left_out(&mut findings, "teardrop", self.teardrops().len(), "teardrops");
         findings.push(
             json!({"kind": "stackup", "message": "Copper and dielectric thicknesses and materials are not exported; EasyEDA applies its defaults."}),

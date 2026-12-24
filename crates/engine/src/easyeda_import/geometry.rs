@@ -157,6 +157,38 @@ pub(super) fn circle_center(start: SourcePoint, end: SourcePoint, sweep_degrees:
     point(SourcePoint { x: arc.center.0, y: arc.center.1 })
 }
 
+/// Most contours of one fill compared with each other when looking for holes.
+const MAX_FILL_CONTOURS: usize = 256;
+
+/// Whether one contour of a fill lies inside another, which makes it a hole: EasyEDA writes the
+/// outer frame first and its holes after it. A native fill is a single contour, so drawing such a
+/// fill contour by contour would fill the holes. Contours that lie apart are separate pieces. A
+/// fill with too many contours to compare counts as having holes.
+pub(super) fn has_holes(paths: &[SinglePath]) -> bool {
+    if paths.len() < 2 {
+        return false;
+    }
+    if paths.len() > MAX_FILL_CONTOURS {
+        return true;
+    }
+    let contours: Vec<Vec<Point>> = paths.iter().filter_map(|path| flatten(path, true).ok()).map(|flat| flat.points).collect();
+    let inside = |at: Point, contour: &[Point]| {
+        let mut odd = false;
+        for (index, a) in contour.iter().enumerate() {
+            let b = contour[(index + 1) % contour.len()];
+            if (a.y_nm > at.y_nm) != (b.y_nm > at.y_nm) {
+                let x = a.x_nm as f64 + (at.y_nm - a.y_nm) as f64 / (b.y_nm - a.y_nm) as f64 * (b.x_nm - a.x_nm) as f64;
+                odd ^= (at.x_nm as f64) < x;
+            }
+        }
+        odd
+    };
+    contours
+        .iter()
+        .enumerate()
+        .any(|(i, inner)| inner.first().is_some_and(|&at| contours.iter().enumerate().any(|(j, outer)| i != j && inside(at, outer))))
+}
+
 /// Flatten one source path into native points, using chords for arcs within 10 µm and cubic
 /// curves. A path whose endpoints coincide is returned closed without a repeated last point.
 pub(super) fn flatten(path: &SinglePath, force_closed: bool) -> Result<FlattenedPath, String> {
