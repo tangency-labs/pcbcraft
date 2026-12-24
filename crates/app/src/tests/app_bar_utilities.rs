@@ -167,15 +167,46 @@ fn appimage_menu_entry_is_offered_once_and_managed_from_help() {
     assert!(matches!(h.state().dialog, Dialog::None));
 
     let moved = root.path().join("Apps/PCBcraft.AppImage");
-    h.state_mut().menu_entry = MenuEntry::with_target(moved.clone(), folders);
+    h.state_mut().menu_entry = MenuEntry::with_target(moved.clone(), folders.clone());
     choose(&mut h, "Help", "Application Menu Entry…");
     h.get_by_label(&format!("The application menu entry starts {}. Update it to start this AppImage.", image.display()));
     click(&mut h, "Update Menu Entry");
     h.get_by_label("PCBcraft is in your application menu and starts this AppImage.");
-    assert!(std::fs::read_to_string(&entry).unwrap().contains(&format!("TryExec={}\n", moved.display())));
+    assert_eq!(crate::menu_entry::status(&folders, &moved), crate::menu_entry::Status::Current);
     click(&mut h, "Remove from Menu");
     h.get_by_label("PCBcraft was removed from your application menu.");
     assert!(!entry.exists());
     click(&mut h, "Close");
     assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// #1829: the startup offer waits while a library picker or library folder job runs, so it never
+/// opens over that operation, and opens once the job is done.
+#[test]
+fn appimage_menu_entry_offer_waits_for_library_jobs() {
+    use crate::menu_entry::{Folders, MenuEntry};
+    let root = tempfile::tempdir().unwrap();
+    let folders = Folders::new(root.path().join("share"), Vec::new());
+    let image = root.path().join("PCBcraft.AppImage");
+
+    let mut h = harness();
+    h.run();
+    let release_picker = h.state_mut().library_editors.hold_picker();
+    h.state_mut().menu_entry = MenuEntry::with_target(image.clone(), folders.clone());
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "no offer over a library picker");
+    release_picker();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::MenuEntry), "the offer opens after the picker");
+
+    let mut h = harness();
+    h.run();
+    let generation = h.state().session.libraries().generation();
+    let release_refresh = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
+    h.state_mut().menu_entry = MenuEntry::with_target(image, folders);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "no offer over a library folder job");
+    release_refresh();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::MenuEntry), "the offer opens after the folder job");
 }

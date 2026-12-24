@@ -4669,12 +4669,14 @@ impl PcbApp {
     }
 
     /// Offer the AppImage's application menu entry once per run, after any recovery offer and
-    /// only when no dialog, file job or waiting edit is open.
+    /// only when no dialog, project or library file job, or waiting edit is open.
     #[cfg(not(target_arch = "wasm32"))]
     fn offer_menu_entry(&mut self) {
         if self.recovery.settled()
             && !self.close_allowed
             && !self.files.busy()
+            && !self.library_sources.busy()
+            && !self.library_editors.busy()
             && self.waiting.is_none()
             && matches!(self.dialog, Dialog::None)
             && self.menu_entry.take_startup_offer(self.preferences.offer_appimage_menu_entry)

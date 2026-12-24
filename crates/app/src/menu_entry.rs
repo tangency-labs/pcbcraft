@@ -83,8 +83,8 @@ pub(crate) enum Status {
 
 /// Classify the menu for `image`. PCBcraft's own entry wins, so it can always be updated or
 /// removed. Otherwise a package entry with the same name, or a user entry that names PCBcraft's
-/// window class (as AppImage integration tools write), counts as foreign. An unreadable entry at
-/// PCBcraft's file name is foreign too: it is never overwritten.
+/// window class (as AppImage integration tools write), counts as foreign. An unreadable entry or a
+/// dangling link at PCBcraft's file name is foreign too: it is never overwritten.
 pub(crate) fn status(folders: &Folders, image: &Path) -> Status {
     let own = folders.entry();
     match fs::read_to_string(&own) {
@@ -96,6 +96,7 @@ pub(crate) fn status(folders: &Folders, image: &Path) -> Status {
         }
         Ok(_) => return Status::Foreign(own),
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Status::Foreign(own),
+        Err(_) if fs::symlink_metadata(&own).is_ok() => return Status::Foreign(own),
         Err(_) => {}
     }
     if let Some(package) = folders.data_dirs.iter().map(|dir| dir.join("applications").join(ENTRY_FILE)).find(|path| path.exists()) {
@@ -121,18 +122,20 @@ pub(crate) fn install(folders: &Folders, image: &Path) -> Result<(), String> {
     write_replacing(&folders.entry(), text.as_bytes())
 }
 
-/// Remove PCBcraft's entry and its icon copy. Any other entry is left in place.
-pub(crate) fn remove(folders: &Folders) -> Result<(), String> {
+/// Remove PCBcraft's entry and its icon copy. Any other entry is left in place. Once the entry is
+/// gone the removal succeeds; an icon copy that cannot be deleted is named in the returned message.
+pub(crate) fn remove(folders: &Folders) -> Result<String, String> {
     let entry = folders.entry();
     let text = fs::read_to_string(&entry).map_err(|error| format!("Could not read {}: {error}", entry.display()))?;
     if !is_own(&text) {
         return Err(format!("{} belongs to a package or another tool, so PCBcraft left it unchanged.", entry.display()));
     }
     fs::remove_file(&entry).map_err(|error| format!("Could not remove {}: {error}", entry.display()))?;
-    match fs::remove_file(folders.icon()) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(format!("Could not remove the menu icon: {error}")),
-        _ => Ok(()),
-    }
+    let removed = "PCBcraft was removed from your application menu.";
+    Ok(match fs::remove_file(folders.icon()) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => format!("{removed} Could not remove the menu icon: {error}"),
+        _ => removed.to_owned(),
+    })
 }
 
 /// Whether an entry carries PCBcraft's marker line.
@@ -142,9 +145,11 @@ fn is_own(text: &str) -> bool {
 
 /// The packaged entry with `Exec`, `TryExec` and `Icon` pointing at this image and the icon copy,
 /// plus the marker. `TryExec` hides the entry if the image is moved or deleted. Paths that are not
-/// UTF-8 or that hold control characters cannot be written into an entry and are refused.
+/// UTF-8 or that hold control characters cannot be written into an entry and are refused. An image
+/// path with `=` or `%` is refused too: the specification forbids `=` in the program path, and
+/// GLib looks the program up before it turns `%%` back into `%`, so the entry would not load.
 fn entry_text(folders: &Folders, image: &Path) -> Result<String, String> {
-    let image = entry_path(image)?;
+    let image = entry_path(image).and_then(|text| if text.contains(['=', '%']) { Err(unwritable(image)) } else { Ok(text) })?;
     let icon_path = folders.icon();
     let icon = entry_path(&icon_path)?;
     let mut text = String::with_capacity(TEMPLATE.len() + 2 * image.len() + icon.len() + MARKER.len());
@@ -165,9 +170,12 @@ fn entry_text(folders: &Folders, image: &Path) -> Result<String, String> {
 
 /// A path as entry text: UTF-8 with no control characters.
 fn entry_path(path: &Path) -> Result<&str, String> {
-    path.to_str()
-        .filter(|text| !text.chars().any(char::is_control))
-        .ok_or_else(|| format!("{} cannot be written into a menu entry. Rename the folder or file and try again.", path.display()))
+    path.to_str().filter(|text| !text.chars().any(char::is_control)).ok_or_else(|| unwritable(path))
+}
+
+/// The refusal for a path that cannot be written into a working entry.
+fn unwritable(path: &Path) -> String {
+    format!("{} cannot be written into a menu entry. Rename the folder or file and try again.", path.display())
 }
 
 /// Quote one `Exec` argument as the Desktop Entry specification requires: double quotes, a
@@ -365,7 +373,7 @@ impl MenuEntry {
                 if removed.is_ok() {
                     offer = Offer::Stop;
                 }
-                self.message = Some(removed.map(|()| "PCBcraft was removed from your application menu.".to_owned()));
+                self.message = Some(removed);
             }
             None => {}
         }
@@ -402,10 +410,11 @@ mod tests {
         assert_eq!(status(&folders, &image), Status::Missing);
         install(&folders, &image).unwrap();
         let text = fs::read_to_string(folders.entry()).unwrap();
+        // Windows temporary folders hold backslashes, which the entry escapes.
         let image_text = image.to_str().unwrap();
-        assert!(text.contains(&format!("\nExec=\"{image_text}\" %f\n")), "{text}");
-        assert!(text.contains(&format!("\nTryExec={image_text}\n")), "{text}");
-        assert!(text.contains(&format!("\nIcon={}\n", folders.icon().display())), "{text}");
+        assert!(text.contains(&format!("\nExec={} %f\n", escape_value(&quote_argument(image_text)))), "{text}");
+        assert_eq!(try_exec(&text), Some(image.clone()), "{text}");
+        assert!(text.contains(&format!("\nIcon={}\n", escape_value(folders.icon().to_str().unwrap()))), "{text}");
         assert!(text.contains("\nStartupWMClass=io.tangencylabs.pcbcraft\n"), "{text}");
         assert!(text.contains("\nName=PCBcraft\n") && text.ends_with("X-PCBcraft-AppImage=true\n"), "{text}");
         assert_eq!(text.matches("Exec=").count(), 2, "one Exec and one TryExec: {text}");
@@ -424,6 +433,55 @@ mod tests {
         let error = install(&folders(root.path()), Path::new("/opt/line\nbreak.AppImage")).unwrap_err();
         assert!(error.contains("cannot be written into a menu entry"), "{error}");
         assert!(!folders(root.path()).entry().exists());
+    }
+
+    /// The specification forbids `=` in the program path, and GLib looks the program up before it
+    /// turns `%%` back into `%`, so such an image path is refused and nothing is written.
+    #[test]
+    fn an_image_path_with_equals_or_percent_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = folders(root.path());
+        for image in ["/opt/a=b/PCBcraft.AppImage", "/opt/100%/PCBcraft.AppImage"] {
+            let error = install(&folders, Path::new(image)).unwrap_err();
+            assert!(error.contains("cannot be written into a menu entry"), "{image}: {error}");
+            assert!(!folders.entry().exists() && !folders.icon().exists(), "{image}");
+        }
+    }
+
+    /// A dangling link at PCBcraft's file name belongs to someone else: it is neither replaced nor
+    /// removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_at_the_entry_name_is_left_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = folders(root.path());
+        let target = root.path().join("elsewhere/io.tangencylabs.pcbcraft.desktop");
+        fs::create_dir_all(folders.applications()).unwrap();
+        std::os::unix::fs::symlink(&target, folders.entry()).unwrap();
+        let image = root.path().join("PCBcraft.AppImage");
+        assert_eq!(status(&folders, &image), Status::Foreign(folders.entry()));
+        assert!(install(&folders, &image).unwrap_err().contains("left it unchanged"));
+        assert!(remove(&folders).is_err());
+        assert_eq!(fs::read_link(folders.entry()).unwrap(), target);
+    }
+
+    /// When only the icon copy cannot be deleted, the entry is still gone: removal reports success
+    /// with the icon problem, so the startup offer stops.
+    #[cfg(unix)]
+    #[test]
+    fn removal_succeeds_when_only_the_icon_copy_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let folders = folders(root.path());
+        let image = root.path().join("PCBcraft.AppImage");
+        install(&folders, &image).unwrap();
+        let icons = folders.icon().parent().unwrap().to_path_buf();
+        fs::set_permissions(&icons, fs::Permissions::from_mode(0o555)).unwrap();
+        let removed = remove(&folders);
+        fs::set_permissions(&icons, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(removed.is_ok() && format!("{removed:?}").contains("menu icon"), "{removed:?}");
+        assert!(!folders.entry().exists());
+        assert_eq!(status(&folders, &image), Status::Missing);
     }
 
     /// Moving the image makes the entry outdated; updating it points the entry at the new path.

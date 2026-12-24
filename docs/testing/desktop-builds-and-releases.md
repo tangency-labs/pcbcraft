@@ -56,7 +56,9 @@ application menu. **Add to Menu** writes
 (`~/.local/share/applications` unless `XDG_DATA_HOME` is set) and a copy of
 the icon beside your PCBcraft data. No administrator rights are needed. The
 entry starts the AppImage from its current location, so it keeps working after
-you close PCBcraft or log out. **Not Now** asks again the next time.
+you close PCBcraft or log out. A menu entry cannot start an AppImage whose
+path contains `=` or `%`: rename the folder or file first. **Not Now** asks
+again the next time.
 **Don’t Ask Again** stops the offer.
 
 To add, update or remove the entry later, choose
