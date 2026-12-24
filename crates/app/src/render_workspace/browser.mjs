@@ -1,13 +1,36 @@
 // The editor serializes preview jobs. Keep a worker warm for layer changes,
 // then release its WebAssembly memory and local component mesh cache on idle.
-let worker, idle, retained = false;
-export function hasSnapshot() { return retained; }
+let worker, idle, retained = false, checked = 0;
+// The editor asks this just before it packs a snapshot, so a probe can time the packing.
+export function hasSnapshot() {
+    checked = performance.now();
+    return retained;
+}
+
+// STEP imports in flight: two unless a diagnostic page sets
+// `globalThis.pcbcraftBoardProbe = {imports, report}` with a limit from 1 to 8.
+// The editor's look-ahead and the import lanes follow the same number.
+export function stepImports(value) {
+    const limit = Math.trunc(Number(value));
+    return limit >= 1 ? Math.min(limit, 8) : 2;
+}
 
 // Start shader setup after the editor has had a chance to paint the loading pane.
 export function warmBoard(callback) {
     if (window.requestIdleCallback) window.requestIdleCallback(callback, {timeout: 120});
     else requestAnimationFrame(() => setTimeout(callback, 0));
 }
+// The size and FNV-1a hash of a packed scene, and whether placements were left out at
+// the triangle budget. Two builds that show the same components give the same values.
+function fingerprint(mesh) {
+    let scene_hash = 0x811c9dc5, scene_bytes = 0;
+    for (const part of mesh.slice(1)) {
+        scene_bytes += part.length;
+        for (const byte of part) scene_hash = Math.imul(scene_hash ^ byte, 0x01000193) >>> 0;
+    }
+    return {scene_bytes, scene_hash, skipped: mesh[0][7] !== 0};
+}
+
 function stop() {
     worker?.terminate();
     worker = undefined;
@@ -22,9 +45,8 @@ function createWorker() {
     if (!glue) throw new Error('Board preview module is unavailable.');
     const step = new URL('pcbcraft-step.js', glue.href);
     const source = `import { initSync, pcbcraft_board_preview } from ${JSON.stringify(glue.href)};
-        import { readStep } from ${JSON.stringify(import.meta.url)};
+        import { importStats, readStep } from ${JSON.stringify(import.meta.url)};
         let ready = false;
-        const read = (hash, bytes) => readStep(${JSON.stringify(step.href)}, hash, bytes);
         function publish(mesh) {
             self.postMessage({partial: mesh}, [mesh[1].buffer, mesh[3].buffer]);
         }
@@ -32,8 +54,10 @@ function createWorker() {
             try {
                 if (!ready) initSync({module: data.module});
                 ready = true;
-                const mesh = await pcbcraft_board_preview(data.project, data.options, publish, read);
-                self.postMessage({mesh}, [mesh[1].buffer, mesh[3].buffer]);
+                const read = (hash, bytes) => readStep(${JSON.stringify(step.href)}, hash, bytes, data.imports);
+                importStats();
+                const mesh = await pcbcraft_board_preview(data.project, data.options, publish, read, data.imports);
+                self.postMessage({mesh, steps: importStats()}, [mesh[1].buffer, mesh[3].buffer]);
             } catch (e) { self.postMessage({error: String(e)}); }
         };`;
     const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
@@ -44,20 +68,34 @@ function createWorker() {
 export async function buildBoard(module, project, options, publish) {
     clearTimeout(idle);
     worker ??= createWorker();
-    let timer, bare;
+    const probe = globalThis.pcbcraftBoardProbe;
+    let imports = 2;
+    // A diagnostic must never cost the user the board: an unreadable limit means the default.
+    try { imports = stepImports(probe?.imports); } catch {}
+    const started = performance.now(), packing_ms = started - checked, project_bytes = project.length;
+    let timer, bare, first_ms;
     try {
         return await new Promise((resolve, reject) => {
             timer = setTimeout(() => reject('Board preview timed out.'), 60000);
             worker.onmessage = ({data}) => {
                 if (data.partial) {
+                    first_ms ??= performance.now() - started;
                     bare = data.partial;
                     publish(bare);
-                } else if (data.mesh) { retained = true; resolve(data.mesh); }
-                else reject(data.error);
+                } else if (data.mesh) {
+                    retained = true;
+                    const populated_ms = performance.now() - started;
+                    // A diagnostic must never cost the user the board.
+                    try {
+                        probe?.report?.({imports, project_bytes, packing_ms, first_ms: first_ms ?? populated_ms, populated_ms,
+                            steps: data.steps, ...fingerprint(data.mesh)});
+                    } catch {}
+                    resolve(data.mesh);
+                } else reject(data.error);
             };
             worker.onerror = event => reject(event.message || 'Board preview worker failed.');
             worker.onmessageerror = () => reject('Unreadable board preview.');
-            worker.postMessage({module, project, options}, [project.buffer]);
+            worker.postMessage({module, project, options, imports}, [project.buffer]);
         });
     } catch (error) {
         // A kernel trap must never poison another request or discard a usable board.
@@ -131,10 +169,19 @@ async function remember(key, data) {
     };
 }
 
-// The board worker queues at most two independent models in placement order.
-// Each import has its own kernel instance so a trap cannot affect the board.
-const lanes = [{}, {}];
-let compiled;
+// The board worker queues at most two independent models in placement order,
+// or the probe's limit. Each import has its own kernel instance so a trap
+// cannot affect the board. A lane starts its worker on first use.
+const lanes = Array.from({length: 8}, () => ({}));
+let compiled, active = 0, stats = {cached: 0, started: 0, peak: 0};
+
+// Imports since the last reset: cache hits, kernel runs, the most running at once
+// and those still running. A preview that has finished must report none active.
+export function importStats(reset = true) {
+    const counts = {...stats, active};
+    if (reset) stats = {cached: 0, started: 0, peak: 0};
+    return counts;
+}
 async function compileStep(url) {
     const response = await fetch(new URL('pcbcraft-step_bg.wasm', url));
     if (!response.ok) throw new Error('STEP module unavailable');
@@ -163,20 +210,23 @@ function createLane(url) {
     finally { URL.revokeObjectURL(blob); }
 }
 
-async function importModel(url, bytes) {
+async function importModel(url, bytes, limit) {
     // Share the compiled code, but keep kernel memory isolated for each import lane.
     const module = await (compiled ??= compileStep(url).catch(error => {
         compiled = undefined;
         throw error;
     }));
     // Recheck after waking because several queued imports may see the same release.
+    const open = lanes.slice(0, stepImports(limit));
     let lane;
-    while (!(lane = lanes.find(l => !l.busy))) {
-        await Promise.race(lanes.map(l => l.busy));
+    while (!(lane = open.find(l => !l.busy))) {
+        await Promise.race(open.map(l => l.busy));
     }
     const worker = lane.worker ??= createLane(url);
     let release;
     lane.busy = new Promise(resolve => { release = resolve; });
+    stats.started++;
+    stats.peak = Math.max(stats.peak, ++active);
     try {
         return await new Promise((resolve, reject) => {
             worker.onmessage = event => event.data === false ? reject() : resolve(event.data);
@@ -189,15 +239,16 @@ async function importModel(url, bytes) {
         return null;
     } finally {
         worker.onmessage = worker.onerror = worker.onmessageerror = null;
+        active--;
         lane.busy = undefined;
         release();
     }
 }
 
-export async function readStep(url, hash, bytes) {
+export async function readStep(url, hash, bytes, limit) {
     const hit = await cached(hash).catch(() => null);
-    if (hit) return hit;
-    const data = await importModel(url, bytes).catch(() => null);
+    if (hit) { stats.cached++; return hit; }
+    const data = await importModel(url, bytes, limit).catch(() => null);
     if (data) remember(hash, data).catch(() => {});
     return data;
 }

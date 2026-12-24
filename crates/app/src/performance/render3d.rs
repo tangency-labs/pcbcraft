@@ -17,8 +17,9 @@ use pcbcraft_engine::{
     },
     persistence::encode_packed,
 };
+use pcbcraft_geometry::Body;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 /// The populated board the done-test names: 1,500 parts on an eight-layer 300 × 250 mm board.
 const RECIPE: &str = "populated-3d-v1";
@@ -26,6 +27,13 @@ const RECIPE: &str = "populated-3d-v1";
 const SMALL_RECIPE: &str = "populated-3d-small-v1";
 const PARTS: usize = 1_500;
 const SMALL_PARTS: usize = 16;
+/// Twelve parts, each with its own generated STEP model: more distinct imports than the
+/// browser viewer's largest import limit, for measuring that limit.
+const DISTINCT_RECIPE: &str = "distinct-3d-v1";
+const DISTINCT_PARTS: usize = 12;
+/// Pins per row and column of a generated model. Each pin is its own solid, so one import is
+/// long enough to time.
+const DISTINCT_PINS: [i64; 2] = [16, 8];
 const SCHEMA: &str = "pcbcraft-performance-3d/1";
 const MAX_ITERATIONS: usize = 200;
 const SEED: u64 = 237_240;
@@ -57,24 +65,61 @@ const PART: &str = include_str!("../../../../examples/native-parts/parts/resisto
 
 /// A package of the example resistor bound to one STEP model. Offsets center each solid on
 /// its footprint origin and rest it on the board face.
+#[derive(Clone)]
 struct Model {
-    package: &'static str,
-    id: &'static str,
-    name: &'static str,
-    step: &'static [u8],
+    package: Cow<'static, str>,
+    id: Cow<'static, str>,
+    name: Cow<'static, str>,
+    step: Cow<'static, [u8]>,
     offset_nm: [i64; 3],
 }
 
 const MODELS: [Model; 2] = [
-    Model { package: "0603", id: "box", name: "Box", step: BOX, offset_nm: [-10_000_000, -12_500_000, 0] },
-    Model { package: "0603-tall", id: "cylinder", name: "Cylinder", step: CYLINDER, offset_nm: [-10_000_000, 3_000_000, -1_000_000] },
+    Model {
+        package: Cow::Borrowed("0603"),
+        id: Cow::Borrowed("box"),
+        name: Cow::Borrowed("Box"),
+        step: Cow::Borrowed(BOX),
+        offset_nm: [-10_000_000, -12_500_000, 0],
+    },
+    Model {
+        package: Cow::Borrowed("0603-tall"),
+        id: Cow::Borrowed("cylinder"),
+        name: Cow::Borrowed("Cylinder"),
+        step: Cow::Borrowed(CYLINDER),
+        offset_nm: [-10_000_000, 3_000_000, -1_000_000],
+    },
 ];
+
+/// Write one STEP pin field per part through the geometry kernel. Pin height grows with the
+/// model's index, so every file has its own content hash and none shares a cached mesh.
+fn distinct_models() -> Result<Vec<Model>> {
+    let [columns, rows] = DISTINCT_PINS;
+    (0..DISTINCT_PARTS as i64)
+        .map(|index| {
+            let mut pins = Vec::new();
+            for column in 0..columns {
+                for row in 0..rows {
+                    let origin = [(2 * column - columns) * 500_000, (2 * row - rows) * 500_000, 0];
+                    let size = [600_000, 600_000, 6_000_000 + index * 500_000];
+                    pins.push(Body::cuboid(format!("pin-{column}-{row}"), origin, size).map_err(|e| e.to_string())?);
+                }
+            }
+            let id = format!("pins-{index}");
+            let step = pcbcraft_geometry::write_step(&id, &pins).map_err(|e| e.to_string())?;
+            // The pin field ends 0.2 mm short of its origin on both axes; the offset centers it.
+            let offset_nm = [200_000, 200_000, 0];
+            Ok(Model { package: id.clone().into(), id: id.into(), name: format!("Pins {index}").into(), step: step.into(), offset_nm })
+        })
+        .collect()
+}
 
 /// The number of parts a populated 3D recipe places, or `None` for any other recipe.
 pub(super) fn parts(recipe: &str) -> Option<usize> {
     match recipe {
         RECIPE => Some(PARTS),
         SMALL_RECIPE => Some(SMALL_PARTS),
+        DISTINCT_RECIPE => Some(DISTINCT_PARTS),
         _ => None,
     }
 }
@@ -83,14 +128,16 @@ pub(super) fn parts(recipe: &str) -> Option<usize> {
 /// copper layers, a declared finished thickness, an outline with a slot and four plated holes,
 /// inner-layer tracks, and parts using two STEP-bound packages, placed in pairs
 /// on alternate sides. The models are embedded and the library removed, so the saved project
-/// draws without any installed library.
+/// draws without any installed library. `distinct-3d-v1` builds the same board with twelve
+/// parts, each bound to its own generated model.
 pub(super) fn generate_populated(recipe: &str, generator_revision: &str) -> Result<Artifact> {
     let count = parts(recipe).ok_or_else(|| format!("{recipe} is not a populated 3D recipe"))?;
-    build_populated(recipe, count, &MODELS, generator_revision)
+    let models = if recipe == DISTINCT_RECIPE { distinct_models()? } else { MODELS.to_vec() };
+    build_populated(recipe, count, models, generator_revision)
 }
 
 /// Assemble a populated fixture using `fixture_models`, embed them, and remove the temporary library.
-fn build_populated(recipe: &str, count: usize, fixture_models: &'static [Model], generator_revision: &str) -> Result<Artifact> {
+fn build_populated(recipe: &str, count: usize, fixture_models: Vec<Model>, generator_revision: &str) -> Result<Artifact> {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true,"name":recipe})).map_err(|e| e.to_string())?;
     fixture::apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers": COPPER_LAYERS}))?;
@@ -100,12 +147,14 @@ fn build_populated(recipe: &str, count: usize, fixture_models: &'static [Model],
     fixture::apply(&mut session, SET_BOARD_SETUP, json!({"setup": setup}))?;
     let board = session.project().and_then(|project| project.board_target()).ok_or("missing board")?;
     draw_board(&mut session, board)?;
-    let definition_digest = install_library(&mut session, fixture_models)?;
+    let definition_digest = install_library(&mut session, &fixture_models)?;
+    // The distinct models are wider than one footprint column: give each part three.
+    let stride = if recipe == DISTINCT_RECIPE { 3 } else { 1 };
     for index in 0..count {
-        let (column, row) = (index % COLUMNS, index / COLUMNS);
+        let (column, row) = (index * stride % COLUMNS, index * stride / COLUMNS);
         // Keep the curved solids in the first 16 placements. Repeating hundreds of
         // tessellated cylinders can exhaust the viewer's million-triangle budget.
-        let package = if index < SMALL_PARTS { fixture_models[index % fixture_models.len()].package } else { fixture_models[0].package };
+        let package = if index < SMALL_PARTS { &fixture_models[index % fixture_models.len()].package } else { &fixture_models[0].package };
         fixture::apply(
             &mut session,
             "schematic.place_part",
@@ -178,27 +227,32 @@ fn draw_board(session: &mut Session, board: BoardTarget) -> Result<()> {
 }
 
 /// Install the example library with the resistor bound to `models`, and return the digest
-/// that pins the bound part.
-fn install_library(session: &mut Session, models: &'static [Model]) -> Result<String> {
+/// that pins the bound part. A model's package that the example part lacks is added as a
+/// copy of its 0603 package.
+fn install_library(session: &mut Session, models: &[Model]) -> Result<String> {
     let mut documents: sources::Documents = LIBRARY_DOCUMENTS.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect();
     let mut part: Value = serde_json::from_str(PART).map_err(|e| e.to_string())?;
     part["format"] = json!(BOUND_PART_FORMAT);
-    let mut tall = part["packages"]["0603"].clone();
-    tall["name"] = json!("0603-tall");
-    part["packages"]["0603-tall"] = tall;
     for model in models {
+        let package = model.package.as_ref();
+        if part["packages"].get(package).is_none() {
+            let mut copy = part["packages"]["0603"].clone();
+            copy["name"] = json!(package);
+            part["packages"][package] = copy;
+        }
         let [x_nm, y_nm, z_nm] = model.offset_nm;
-        part["packages"][model.package]["model"] = json!({"kind":"library","definition":{"library":LIBRARY,"id":model.id,"revision":1},
+        part["packages"][package]["model"] = json!({"kind":"library","definition":{"library":LIBRARY,"id":model.id,"revision":1},
             "alignment":{"offset":{"x_nm":x_nm,"y_nm":y_nm,"z_nm":z_nm}}});
         documents.insert(
             format!("models/{}.json", model.id),
             json!({"format":"pcbcraft-model/1","library":LIBRARY,"id":model.id,"revision":1,"name":model.name,"license":"CC0-1.0",
             "source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
-            "geometry":{"kind":"step","sha256":digest(model.step),"size_bytes":model.step.len()}})
+            "geometry":{"kind":"step","sha256":digest(&model.step),"size_bytes":model.step.len()}})
             .to_string(),
         );
     }
     documents.insert("parts/resistor.json".into(), part.to_string());
+    let models = models.to_vec();
     let source = NativeSource::load(&documents)?.with_model_reader(move |record| {
         models.iter().find(|model| model.id == record.id).map(|model| model.step.to_vec()).ok_or_else(|| format!("no fixture STEP for {}", record.id))
     });
@@ -484,11 +538,10 @@ mod tests {
     /// Distinct embedded model records that share STEP bytes and source frame produce one disk cache entry.
     #[test]
     fn shared_step_geometry_requires_one_cached_tessellation_per_key() {
-        const SHARED: [Model; 2] = [
-            Model { package: "0603", id: "box-a", name: "Box A", step: BOX, offset_nm: [-10_000_000, -12_500_000, 0] },
-            Model { package: "0603-tall", id: "box-b", name: "Box B", step: BOX, offset_nm: [-10_000_000, -12_500_000, 0] },
-        ];
-        let artifact = serde_json::to_string(&build_populated("shared-step-test", 4, &SHARED, "test").unwrap()).unwrap();
+        let shared = [("0603", "box-a", "Box A"), ("0603-tall", "box-b", "Box B")]
+            .map(|(package, id, name)| Model { package: package.into(), id: id.into(), name: name.into(), ..MODELS[0].clone() })
+            .to_vec();
+        let artifact = serde_json::to_string(&build_populated("shared-step-test", 4, shared, "test").unwrap()).unwrap();
         let report = run(&artifact, environment(), 1).unwrap();
         assert_eq!(report["geometry"]["embedded_models"], 2);
         assert_eq!(report["geometry"]["observed"]["cached_tessellations"], 1);
@@ -506,6 +559,23 @@ mod tests {
         assert!(run(reference, environment(), 1).unwrap_err().contains("placed component models"));
         assert!(generate_populated("populated-3d-v0", "test").is_err());
         assert_eq!((parts(RECIPE), parts(SMALL_RECIPE), parts("reference-v1")), (Some(PARTS), Some(SMALL_PARTS), None));
+    }
+
+    /// The distinct board gives every part its own embedded model, so a first load in the
+    /// browser has twelve different files to import.
+    #[test]
+    fn distinct_recipe_embeds_a_different_model_for_every_part() {
+        let artifact = load_artifact(&crate::performance::generate(DISTINCT_RECIPE, "test").unwrap()).unwrap();
+        let project = decode_packed(&artifact.project).unwrap().project;
+        let board = project.board_view(artifact.board).unwrap();
+        assert_eq!(board.footprints().count(), DISTINCT_PARTS);
+        let models = project.placed_models();
+        assert!(models.iter().all(|model| model.is_embedded() && model.placements.len() == 1));
+        let hashes: std::collections::BTreeSet<_> = models.iter().map(|model| model.record.geometry.sha256.clone()).collect();
+        assert_eq!((models.len(), hashes.len()), (DISTINCT_PARTS, DISTINCT_PARTS));
+        let report = run(&serde_json::to_string(&artifact).unwrap(), environment(), 1).unwrap();
+        assert_eq!(report["geometry"]["observed"]["skipped_placements"], 0);
+        assert_eq!(report["geometry"]["observed"]["cached_tessellations"], DISTINCT_PARTS);
     }
 
     /// The full board takes several minutes to generate in a debug build.

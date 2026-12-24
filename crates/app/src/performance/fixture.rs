@@ -31,7 +31,7 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
         "envelope-v1" => (super::envelope::DISCRETE_PARTS, 0, 0, 0),
         _ => {
             return Err(
-                "recipe must be reference-v1, dense-v1, capacity-v1, board-limits-v1, channels-v1, hierarchy-v1, schematic-limits-v1, bga-v1, envelope-v1, populated-3d-v1 or populated-3d-small-v1"
+                "recipe must be reference-v1, dense-v1, capacity-v1, board-limits-v1, channels-v1, hierarchy-v1, schematic-limits-v1, bga-v1, envelope-v1, populated-3d-v1, populated-3d-small-v1 or distinct-3d-v1"
                     .into(),
             );
         }
