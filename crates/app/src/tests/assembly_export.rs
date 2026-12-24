@@ -368,6 +368,204 @@ fn variant_matrix_navigation_and_preview_are_read_only() {
     assert!(variants(&h).iter().all(|build| build.population.is_empty()));
 }
 
+/// A project with eight builds and thirty more parts, so the Variants matrix has more columns
+/// and rows than its dialog shows at once, with the table open from the schematic. Returns the
+/// variant IDs in column order.
+fn wide_variants_table<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
+    let mut h = live_harness();
+    for index in 0..30_i64 {
+        edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm": (index % 10 + 2) * 10_000_000, "y_nm": (index / 10 + 2) * 10_000_000}));
+    }
+    let ids: Vec<String> = (1..=8).map(|index| format!("00000000-0000-0000-0000-0000000001{index:02}")).collect();
+    for (index, id) in ids.iter().enumerate() {
+        edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant": id, "name": format!("Build {}", index + 1)}));
+    }
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    (h, ids)
+}
+
+/// Where the Variants dialog was drawn in the latest pass.
+fn variants_card(h: &Harness<'_, PcbApp>) -> egui::Rect {
+    pcbcraft_chrome::shell::dialog_rect(&h.ctx, "variants").expect("the Variants dialog is drawn")
+}
+
+/// The sorting heading of a Variants table column.
+fn heading(h: &Harness<'_, PcbApp>, label: &str) -> egui::Rect {
+    h.get_by_role_and_label(egui::Role::Button, label).rect()
+}
+
+/// Whether two rectangles are the same to within a point.
+fn near(a: egui::Rect, b: egui::Rect) -> bool {
+    (a.min - b.min).abs().max_elem() < 1. && (a.max - b.max).abs().max_elem() < 1.
+}
+
+/// Press at `from`, move by `by` with one frame per pointer move, as a real drag gives, and
+/// release there.
+fn drag_by(h: &mut Harness<'_, PcbApp>, from: egui::Pos2, by: egui::Vec2) {
+    h.hover_at(from);
+    h.run();
+    h.drag_at(from);
+    h.run();
+    for step in 1..=8 {
+        h.hover_at(from + by * (step as f32 / 8.));
+        h.step();
+    }
+    h.drop_at(from + by);
+    h.run();
+}
+
+/// Dragging the right, bottom or left edge of the Variants dialog, or a bottom corner, resizes
+/// it while the opposite edge stays where it was, and the table takes the whole size change:
+/// the controls under it stay inside the dialog.
+#[test]
+fn variants_dialog_resizes_from_its_edges_and_gives_the_room_to_the_table() {
+    let (mut h, _) = wide_variants_table();
+    let rows = |h: &Harness<'_, PcbApp>| h.get_by_label("Export matrix CSV").rect().top() - heading(h, "Reference").bottom();
+    let (open, open_rows) = (variants_card(&h), rows(&h));
+
+    drag_by(&mut h, open.right_bottom() - egui::vec2(1., 1.), egui::vec2(-160., -120.));
+    let small = variants_card(&h);
+    assert!((small.size() - (open.size() - egui::vec2(160., 120.))).abs().max_elem() < 2., "{open:?} {small:?}");
+    assert!((small.left_top() - open.left_top()).abs().max_elem() < 2., "the opposite corner stays: {open:?} {small:?}");
+    assert!((open_rows - rows(&h) - 120.).abs() < 2., "the table gives up the height: {open_rows} {}", rows(&h));
+
+    drag_by(&mut h, egui::pos2(small.left(), small.center().y), egui::vec2(-90., 0.));
+    let wide = variants_card(&h);
+    assert!((wide.width() - small.width() - 90.).abs() < 2. && (wide.right() - small.right()).abs() < 2., "{small:?} {wide:?}");
+
+    drag_by(&mut h, egui::pos2(wide.center().x, wide.bottom()), egui::vec2(0., 70.));
+    let tall = variants_card(&h);
+    assert!((tall.height() - wide.height() - 70.).abs() < 2. && (tall.top() - wide.top()).abs() < 2., "{wide:?} {tall:?}");
+    assert!((rows(&h) - (open_rows - 50.)).abs() < 2., "the table takes the added height: {open_rows} {}", rows(&h));
+    for label in ["Mark fitted", "Export matrix CSV"] {
+        assert!(tall.contains_rect(h.get_by_label(label).rect()), "{label} stays inside the dialog");
+    }
+    assert!(h.ctx.content_rect().contains_rect(tall));
+    assert!(h.state().message.is_none());
+}
+
+/// With more rows and builds than fit, the headings stay above the scrolling rows, Reference
+/// stays at the left edge, and choosing the variant to edit brings its column into view.
+#[test]
+fn variants_table_keeps_headings_reference_and_the_edited_build_in_view() {
+    let (mut h, ids) = wide_variants_table();
+    let first = first_component(&h).1;
+    let reference = heading(&h, "Reference");
+    let row = h.get_by_label(&first).rect();
+    h.hover_at(reference.center_bottom() + egui::vec2(0., 60.));
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., -12.),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    });
+    h.run();
+    assert!(h.query_by_label(&first).is_none_or(|node| node.rect().top() < row.top()), "the rows scroll");
+    assert!(near(heading(&h, "Reference"), reference), "the headings stay while the rows scroll: {reference:?} {:?}", heading(&h, "Reference"));
+
+    let choose = |h: &mut Harness<'_, PcbApp>, id: &str| {
+        live_click(h, "dialog:variants:variant");
+        live_click(h, &format!("dialog:variants:variant:{id}"));
+    };
+    choose(&mut h, &ids[7]);
+    let card = variants_card(&h);
+    let (pinned, chosen) = (heading(&h, "Reference"), heading(&h, "Build 8 (editing)"));
+    assert!(near(pinned, reference), "Reference stays at the left edge: {reference:?} {pinned:?}");
+    assert!(chosen.left() >= pinned.right() && chosen.right() <= card.right(), "the edited build is in view: {pinned:?} {chosen:?} {card:?}");
+    choose(&mut h, &ids[0]);
+    let (pinned, chosen) = (heading(&h, "Reference"), heading(&h, "Build 1 (editing)"));
+    assert!(near(pinned, reference), "{reference:?} {pinned:?}");
+    assert!(chosen.left() >= pinned.right() && chosen.right() <= card.right(), "{pinned:?} {chosen:?} {card:?}");
+}
+
+/// Widening the dialog until every column fits shows them all again: the table does not stay
+/// scrolled to the build that was brought into view while the dialog was narrower.
+#[test]
+fn variants_table_shows_every_column_once_the_dialog_is_wide_enough() {
+    let mut h = live_harness();
+    let (lite, full) = ("00000000-0000-0000-0000-000000000084", "00000000-0000-0000-0000-000000000085");
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":lite,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":full,"name":"Full"}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    live_click(&mut h, "dialog:variants:variant");
+    live_click(&mut h, &format!("dialog:variants:variant:{full}"));
+    assert!(heading(&h, "Value").left() < heading(&h, "Reference").right(), "five columns need more than the opening width");
+
+    let card = variants_card(&h);
+    drag_by(&mut h, egui::pos2(card.right(), card.center().y), egui::vec2(260., 0.));
+    let card = variants_card(&h);
+    let headings = ["Reference", "Value", "Base", "Lite", "Full (editing)"].map(|label| heading(&h, label));
+    for pair in headings.windows(2) {
+        assert!(pair[0].right() <= pair[1].left() + 1., "every column has its own place: {headings:?}");
+    }
+    assert!(headings[0].left() >= card.left() && headings[4].right() <= card.right(), "{headings:?} {card:?}");
+}
+
+/// The variant to edit and the schematic preview are two named choices with their own live
+/// targets, and the table marks the column each one names. Changing either leaves the project,
+/// every export and the BOM table's own build and placement choices as they were, and an edit
+/// goes to the variant being edited, not the previewed one.
+#[test]
+fn variants_edit_and_preview_choices_are_separate_and_leave_export_choices_alone() {
+    let mut h = live_harness();
+    let (component, reference) = first_component(&h);
+    let (lite, full) = ("00000000-0000-0000-0000-000000000084", "00000000-0000-0000-0000-000000000085");
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":lite,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":full,"name":"Full"}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":lite,"population":{component.as_str():false}}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, &format!("dialog:bom:build:{lite}"));
+    live_click(&mut h, "dialog:bom:close");
+    // What neither choice may change: the BOM table's own choices and the project. With no
+    // dialog open, live MCP also exports every build's BOM and placement ZIP.
+    let choices = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (format!("{:?}", app.bom_table), app.session.revision(), encode_documents(app.session.snapshot().unwrap()).unwrap())
+    };
+    let outputs = |h: &mut Harness<'_, PcbApp>| {
+        [Value::Null, json!(lite), json!(full)].map(|variant| {
+            let bom = h.state().session.export_bom(&json!({"format":"csv","variant":variant})).unwrap();
+            (bom.bytes, variant_archive(h, variant))
+        })
+    };
+    let before = (choices(&h), outputs(&mut h));
+
+    live_click(&mut h, "toolbar:Reports:Variants");
+    for label in ["Edit variant", "Preview on schematic"] {
+        assert!(h.query_all_by_label(label).next().is_some(), "{label}");
+    }
+    live_click(&mut h, "dialog:variants:variant");
+    live_click(&mut h, &format!("dialog:variants:variant:{full}"));
+    assert!(h.state().views.active.schematic.variant_preview.is_empty(), "choosing the variant to edit leaves the preview on Base");
+    live_click(&mut h, "dialog:variants:preview");
+    live_click(&mut h, &format!("dialog:variants:preview:{lite}"));
+    assert_eq!(h.state().views.active.schematic.variant_preview, lite);
+    assert!(heading(&h, "Full (editing)").is_positive() && heading(&h, "Lite (preview)").is_positive());
+    assert_eq!(choices(&h), before.0);
+
+    click(&mut h, &reference);
+    click(&mut h, "Mark not fitted");
+    let edited = variants(&h);
+    assert_eq!(edited[1].population.values().copied().collect::<Vec<_>>(), vec![false], "the edit goes to the variant being edited");
+    assert_eq!(edited[0].population.len(), 1, "the previewed variant keeps its own choices");
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    live_click(&mut h, "dialog:variants:close");
+    // The edit and its undo moved the revision on; the choices, documents and files are as before.
+    let ((bom_choices, _, documents), files) = before;
+    let after = choices(&h);
+    assert_eq!((after.0, after.2, outputs(&mut h)), (bom_choices, documents, files));
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:assembly");
+    assert!(captured(&h).0.ends_with("-Lite-assembly.zip"), "the BOM table keeps its build");
+}
+
 /// The BOM table's Build choice is Base by default, else the chosen variant, whose assembly ZIP
 /// holds the same files live MCP returns for it.
 #[test]

@@ -9,6 +9,11 @@
 //! position depends only on the card itself. The host still draws the backdrop and owns focus,
 //! Escape and input shielding, and every widget keeps its real screen position for automation
 //! targets.
+//!
+//! A resizable dialog adds drag grips on the card's left, right and bottom edges and its bottom
+//! corners. The adapter does not size the card itself: it hands the growth a grip asked for to
+//! the content, which owns its size limits, and keeps the edge opposite the grip where it was
+//! when the card's measured size follows.
 use egui::emath::GuiRounding;
 use egui::{Context, Frame, Id, ModalResponse, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use solidcraft_ui_kit::{self as kit, Container, Surface};
@@ -24,6 +29,53 @@ struct Placement {
     blocked: bool,
     /// Where the card was drawn in the latest pass; `None` until it has been drawn.
     card: Option<Rect>,
+    /// Growth the resize grips asked for and the content has not been given yet.
+    growth: Vec2,
+    /// The frame whose grip drag was last added to `growth`, and the frame the content was last
+    /// given growth in. Each happens once per frame, so a pass that is discarded and run again
+    /// neither counts one pointer move twice nor drops the growth of that frame.
+    grown: Option<u64>,
+    given: Option<u64>,
+    /// Which way a size change moves the card's centre, per axis: `1` keeps the left or top edge
+    /// in place (a right or bottom grip), `-1` keeps the right edge (a left grip).
+    anchor: Vec2,
+}
+
+/// The resize grips of a card: a name for live targets, the edge each one moves (`-1` left, `1`
+/// right or bottom, `0` neither) and its pointer cursor.
+const GRIPS: [(&str, Vec2, egui::CursorIcon); 5] = [
+    ("left", vec2(-1.0, 0.0), egui::CursorIcon::ResizeHorizontal),
+    ("right", vec2(1.0, 0.0), egui::CursorIcon::ResizeHorizontal),
+    ("bottom", vec2(0.0, 1.0), egui::CursorIcon::ResizeVertical),
+    ("bottom_left", vec2(-1.0, 1.0), egui::CursorIcon::ResizeNeSw),
+    ("bottom_right", vec2(1.0, 1.0), egui::CursorIcon::ResizeNwSe),
+];
+
+/// The pointer area of the grip that moves `edge` of `card`: a band `reach` points to each side
+/// of an edge, between the corners, or a square of twice that around a bottom corner. The side
+/// bands start below the top corners, which stay with the title bar.
+fn grip_rect(card: Rect, edge: Vec2, reach: f32) -> Rect {
+    let corner = 2.0 * reach;
+    let depth = if edge.x != 0.0 && edge.y != 0.0 { corner } else { reach };
+    let x = if edge.x < 0.0 {
+        card.left() - reach..=card.left() + depth
+    } else if edge.x > 0.0 {
+        card.right() - depth..=card.right() + reach
+    } else {
+        card.left() + corner..=card.right() - corner
+    };
+    let y = if edge.y > 0.0 { card.bottom() - depth..=card.bottom() + reach } else { card.top() + corner..=card.bottom() - corner };
+    Rect::from_x_y_ranges(x, y)
+}
+
+/// Mark the bottom-right corner of a resizable `card` with three short diagonal strokes.
+fn paint_corner_mark(ui: &Ui, card: Rect) {
+    let t = crate::Tokens::get();
+    let corner = card.right_bottom() - Vec2::splat(t.space_4);
+    for step in 1..=3 {
+        let reach = t.space_4 * step as f32;
+        ui.painter().line_segment([corner - vec2(reach, 0.0), corner - vec2(0.0, reach)], egui::Stroke::new(1.0, t.text_dim));
+    }
 }
 
 /// Clamp a card on one axis of the `lo..hi` viewport span.
@@ -81,11 +133,34 @@ fn outside_strips(bounds: Rect, card: Rect) -> impl Iterator<Item = Rect> {
 /// the card is reported as `backdrop_response`, so callers that dismiss on backdrop clicks behave
 /// as before.
 pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(&mut Ui) -> T) -> ModalResponse<T> {
+    show_resizable(ctx, id, frame, None, |ui, _| content(ui))
+}
+
+/// [`show`], and with `grips` the user can also resize the card by dragging its left, right or
+/// bottom edge or a bottom corner. The top edge stays with the title bar, which moves the card.
+///
+/// `grips` is the prefix of the grips' live targets: `{grips}:left`, `:right`, `:bottom`,
+/// `:bottom_left` and `:bottom_right`. `content` receives the growth in points the grips asked
+/// for since the previous frame, zero in most passes and negative to shrink, and decides how far
+/// its own limits let the card follow; this adapter never sizes the card itself. When the
+/// measured card then changes size, the edge opposite the dragged grip stays where it was, within
+/// the viewport. Growth reaches the content one frame after the drag that asked for it, and a
+/// pass that is discarded and run again in the same frame neither repeats nor drops it.
+pub(crate) fn show_resizable<T>(
+    ctx: &Context,
+    id: Id,
+    frame: Frame,
+    grips: Option<&str>,
+    content: impl FnOnce(&mut Ui, Vec2) -> T,
+) -> ModalResponse<T> {
     let key = id.with("movable_modal");
     let viewport = ctx.content_rect();
     let pixels = ctx.pixels_per_point();
     let mut placement = ctx.data(|data| data.get_temp::<Placement>(key)).unwrap_or_default();
     let mut outside_click = None;
+    let frame_nr = ctx.cumulative_frame_nr();
+    let growth = if placement.given == Some(frame_nr) { Vec2::ZERO } else { std::mem::take(&mut placement.growth) };
+    placement.given = Some(frame_nr);
     let mut modal = Container::new(ctx, Surface::Window).modal(id).frame(Frame::NONE).show(ctx, |ui| {
         let card_min = match placement.size {
             Some(size) => {
@@ -118,7 +193,7 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
         let size = placement.size.unwrap_or_else(|| ui.max_rect().size());
         let mut card_ui =
             ui.new_child(UiBuilder::new().id_salt("movable_modal_card").max_rect(Rect::from_min_size(card_min, size)).layout(*ui.layout()));
-        let shown = Container::show_backing(&mut card_ui, frame, content);
+        let shown = Container::show_backing(&mut card_ui, frame, |ui| content(ui, growth));
         let card = shown.response.rect;
         // Spanning the viewport pins the host's centred area to the viewport origin.
         let bounds = viewport.union(card);
@@ -129,11 +204,34 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
                 outside_click = Some(response);
             }
         }
+        // Registered after the content and the outside strips, so a grip wins the pointer on the
+        // card's border from both of them.
+        if let Some(handle) = grips {
+            let reach = crate::Tokens::get().space_4;
+            paint_corner_mark(ui, card);
+            for (name, edge, cursor) in GRIPS {
+                let rect = grip_rect(card, edge, reach);
+                let grip = ui.interact(rect, key.with(("resize", name)), Sense::DRAG).on_hover_cursor(cursor);
+                crate::automation::region(ui, format!("{handle}:{name}"), rect, true);
+                if grip.dragged() {
+                    ctx.set_cursor_icon(cursor);
+                    if placement.grown != Some(frame_nr) {
+                        placement.growth += vec2(edge.x * grip.drag_delta().x, edge.y * grip.drag_delta().y);
+                        placement.grown = Some(frame_nr);
+                    }
+                    placement.anchor = edge;
+                }
+            }
+        }
         placement.card = Some(card);
         let measured = card.size();
         // At fractional zoom, subtracting the card's edges can vary with its snapped position.
         // Re-centering for that measurement noise can move it back and keep repainting.
         if placement.size.is_none_or(|previous| ((measured - previous).abs() * pixels).max_elem() >= 0.5) {
+            // A resize keeps the edge opposite its grip: the centre moves by half the change.
+            if let Some(previous) = placement.size.filter(|_| growth != Vec2::ZERO) {
+                placement.offset += placement.anchor * (measured - previous) / 2.0;
+            }
             placement.size = Some(measured);
             ctx.request_discard("movable dialog size changed");
             ctx.request_repaint();
@@ -185,6 +283,23 @@ mod tests {
         assert_eq!(wide.min.x, 0.0);
         let (_, offset) = layout(viewport(), vec2(f32::NAN, 200.0), vec2(f32::NAN, f32::INFINITY));
         assert_eq!(offset, Vec2::ZERO);
+    }
+
+    /// Each grip straddles the edge it moves, the bottom corners belong to the corner grips, and
+    /// the top corners are left to the title bar.
+    #[test]
+    fn grips_cover_the_side_and_bottom_edges_without_overlapping() {
+        let card = Rect::from_min_size(pos2(100.0, 100.0), vec2(400.0, 300.0));
+        let rects: Vec<Rect> = GRIPS.iter().map(|(_, edge, _)| grip_rect(card, *edge, 4.0)).collect();
+        for (index, rect) in rects.iter().enumerate() {
+            assert!(rect.is_positive(), "{rect:?}");
+            assert!(rects.iter().skip(index + 1).all(|other| !other.intersects(rect.shrink(0.1))), "{rects:?}");
+            assert!(rect.top() >= card.top() + 8.0, "the top corners stay with the title bar: {rect:?}");
+        }
+        let grip = |name: &str| rects[GRIPS.iter().position(|(grip, ..)| *grip == name).unwrap()];
+        assert!(grip("left").contains(pos2(card.left(), card.center().y)) && grip("right").contains(pos2(card.right(), card.center().y)));
+        assert!(grip("bottom").contains(pos2(card.center().x, card.bottom())));
+        assert!(grip("bottom_left").contains(card.left_bottom()) && grip("bottom_right").contains(card.right_bottom()));
     }
 
     /// What one pass of the test dialog reports.

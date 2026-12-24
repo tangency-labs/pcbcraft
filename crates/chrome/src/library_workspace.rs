@@ -470,54 +470,171 @@ pub fn sortable_table_with_cells(
             kit::Column::new(label, *weight).flex().min_content_width(heading + t.space_4 + t.space_14)
         })
         .collect();
+    let labels: Vec<_> = headers.iter().map(|(label, _)| *label).collect();
     let mut clicked = None;
     egui::ScrollArea::vertical().id_salt((id, "vertical")).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
         kit::table_custom(ui, id, &columns, empty, |ui, table| {
-            table.headers(ui, |ui, column| {
-                let mut order = match sort.0 {
-                    Some((sorted, order)) if sorted == column => order,
-                    _ => kit::Sort::Listed,
-                };
-                if kit::sort_header(ui, headers[column].0, &mut order).clicked() {
-                    *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
-                }
-                true
-            });
+            sort_headings(ui, table, &labels, sort, |_, _| {});
             for (index, entry) in rows.iter().enumerate() {
-                let mut fold = false;
-                let response = table.row_visible(ui, &entry.key, entry.selected, active_row == Some(index), |row| {
-                    for (column, cell) in entry.cells.iter().enumerate() {
-                        row.cell(|ui| {
-                            crate::theme::selected_row_text(ui, entry.selected);
-                            if column == 0 {
-                                if entry.nested {
-                                    ui.add_space(t.space_16);
-                                }
-                                if let Some(open) = entry.branch {
-                                    let (_, rect) = ui.allocate_space(vec2(t.space_16, t.control_height));
-                                    fold = kit::panel_disclosure_button_at(
-                                        ui,
-                                        rect,
-                                        open,
-                                        &format!("{} {}", if open { "Collapse" } else { "Expand" }, cell),
-                                    )
-                                    .clicked();
-                                }
-                            }
-                            if draw(ui, index, column) {
-                                return;
-                            }
-                            let text = if entry.branch.is_some() { RichText::new(cell).strong() } else { RichText::new(cell) };
-                            ui.add(egui::Label::new(text).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(cell);
-                        });
-                    }
-                });
-                if response.clicked() || fold {
+                if sortable_row(ui, table, entry, active_row == Some(index), |ui, column| draw(ui, index, column)) {
                     clicked = Some(index);
                 }
             }
         });
     });
+    clicked
+}
+
+/// Draw a sortable table's headings. A click steps that column through A to Z, Z to A and the
+/// listed order, and resets the other columns. `seen` gets each heading's `Ui`, whose
+/// `max_rect` is the heading's cell, and its column.
+fn sort_headings(ui: &mut Ui, table: &kit::Table<'_>, labels: &[&str], sort: &mut ColumnSort, mut seen: impl FnMut(&Ui, usize)) {
+    table.headers(ui, |ui, column| {
+        let mut order = match sort.0 {
+            Some((sorted, order)) if sorted == column => order,
+            _ => kit::Sort::Listed,
+        };
+        if let Some(label) = labels.get(column)
+            && kit::sort_header(ui, label, &mut order).clicked()
+        {
+            *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
+        }
+        seen(ui, column);
+        true
+    });
+}
+
+/// Draw one row of a sortable table: a truncated label per cell with its full text on hover,
+/// unless `draw` returns true after drawing that column's cell itself. A branch row shows its
+/// disclosure button in the first cell and a nested row is indented. An off-screen row keeps
+/// its space without building cells unless `force` is set. Returns whether the row or its
+/// disclosure button was clicked.
+fn sortable_row(ui: &mut Ui, table: &mut kit::Table<'_>, entry: &TableEntry, force: bool, mut draw: impl FnMut(&mut Ui, usize) -> bool) -> bool {
+    let t = solidcraft_theme::Tokens::get();
+    let mut fold = false;
+    let response = table.row_visible(ui, &entry.key, entry.selected, force, |row| {
+        for (column, cell) in entry.cells.iter().enumerate() {
+            row.cell(|ui| {
+                crate::theme::selected_row_text(ui, entry.selected);
+                if column == 0 {
+                    if entry.nested {
+                        ui.add_space(t.space_16);
+                    }
+                    if let Some(open) = entry.branch {
+                        let (_, rect) = ui.allocate_space(vec2(t.space_16, t.control_height));
+                        fold = kit::panel_disclosure_button_at(ui, rect, open, &format!("{} {}", if open { "Collapse" } else { "Expand" }, cell))
+                            .clicked();
+                    }
+                }
+                if draw(ui, column) {
+                    return;
+                }
+                let text = if entry.branch.is_some() { RichText::new(cell).strong() } else { RichText::new(cell) };
+                ui.add(egui::Label::new(text).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(cell);
+            });
+        }
+    });
+    response.clicked() || fold
+}
+
+/// What a [`pinned_sortable_table`] keeps in view, and its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pinned {
+    /// How many leading columns stay at the left edge while the others scroll sideways. The
+    /// shared table stops holding them while they would cover more than half of its width.
+    pub columns: usize,
+    /// A column to scroll into view beside the held ones. Set it for the frame that asks; a
+    /// column that is already in view does not move.
+    pub reveal: Option<usize>,
+    /// Height of the whole table in points, its frame and headings included.
+    pub height: f32,
+}
+
+/// A [`sortable_table`] for a matrix with more columns and rows than its frame shows. The table
+/// is `pinned.height` tall whatever its rows need, so a host can give it the room a resized
+/// dialog has left. The headings stay above the rows while those scroll down, the first
+/// `pinned.columns` columns stay at the left edge while the others scroll sideways, and
+/// `pinned.reveal` brings one column into view. Each heading comes with the least width its
+/// column keeps, in points; a column is never narrower than its heading. Returns the display
+/// index of a clicked row.
+///
+/// The shared table scrolls sideways itself and holds frozen columns, but it draws headings and
+/// rows in one list, so a scroll area around it would take the headings away with the rows. Here
+/// the rows scroll down inside the table instead, in a frame as wide as the visible columns, so
+/// their scrollbar stays in view however far the table is scrolled sideways.
+pub fn pinned_sortable_table(
+    ui: &mut Ui,
+    id: &str,
+    headers: &[(&str, f32)],
+    sort: &mut ColumnSort,
+    rows: &[TableEntry],
+    empty: &str,
+    pinned: Pinned,
+) -> Option<usize> {
+    let t = solidcraft_theme::Tokens::get();
+    let font = kit::type_face::semibold(t.font_small);
+    let columns: Vec<_> = headers
+        .iter()
+        .enumerate()
+        .map(|(index, (label, least))| {
+            let heading = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), t.form_dim).size().x.ceil() + t.space_4 + t.space_14;
+            let column = kit::Column::new(label, 1.).flex().min_content_width(heading.max(*least));
+            if index < pinned.columns { column.frozen() } else { column }
+        })
+        .collect();
+    let labels: Vec<_> = headers.iter().map(|(label, _)| *label).collect();
+    // What the frame, the headings and a sideways scrollbar took of the height in the last pass.
+    let around_id = ui.make_persistent_id((id, "pinned_table_around_rows"));
+    let around = ui.data(|data| data.get_temp::<f32>(around_id)).unwrap_or(t.control_height + 2. * t.space_12);
+    let rows_height = (pinned.height - around).max(t.control_height);
+    let top = ui.cursor().top();
+    let mut clicked = None;
+    kit::table_custom(ui, id, &columns, empty, |ui, table| {
+        let mut held = egui::Rangef::NOTHING;
+        sort_headings(ui, table, &labels, sort, |ui, column| {
+            let cell = ui.max_rect();
+            if column < pinned.columns {
+                held = egui::Rangef::new(held.min.min(cell.left()), held.max.max(cell.right()));
+            } else if pinned.reveal == Some(column) {
+                // The held columns cover the left of the view: ask for room beside them too.
+                let cover = if held.span() > 0. { held.span() + t.space_8 } else { 0. };
+                ui.scroll_to_rect(cell.with_min_x(cell.left() - cover), None);
+            }
+        });
+        if rows.is_empty() {
+            return;
+        }
+        // The visible columns, in screen points: this `Ui` is the content of the shared table's
+        // sideways scroll area, which clips to its viewport.
+        let view_left = ui.clip_rect().left();
+        let view_width = (ui.min_rect().width() - table.overflow()).max(0.);
+        let content_left = ui.cursor().left();
+        // Never past the table's own right edge: a frame beyond it would widen the scrolled
+        // content and so keep a stale sideways offset once the table has room for every column.
+        let right = (view_left + view_width).min(content_left + ui.min_rect().width());
+        let frame = egui::Rect::from_min_max(egui::pos2(view_left, ui.cursor().top()), egui::pos2(right, ui.cursor().top() + rows_height));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(frame), |ui| {
+            egui::ScrollArea::vertical().id_salt((id, "pinned_rows")).max_height(rows_height).auto_shrink([false, false]).show(ui, |ui| {
+                crate::workspace::describe_scroll_viewport(ui);
+                // Rows are laid out from the table's own left edge, as the headings are, so the
+                // shared table places frozen and scrolled cells the same way in both.
+                let origin = egui::Rect::from_min_size(egui::pos2(content_left, ui.cursor().top()), vec2(view_width, 0.));
+                let mut content = ui.new_child(egui::UiBuilder::new().max_rect(origin));
+                content.spacing_mut().item_spacing.y = 0.;
+                for (index, entry) in rows.iter().enumerate() {
+                    if sortable_row(&mut content, table, entry, false, |_, _| false) {
+                        clicked = Some(index);
+                    }
+                }
+                ui.allocate_space(vec2(ui.available_width(), content.min_rect().height()));
+            });
+        });
+    });
+    let drawn = ui.cursor().top() - top - ui.spacing().item_spacing.y;
+    if !rows.is_empty() && (drawn - rows_height - around).abs() >= 0.5 {
+        ui.data_mut(|data| data.insert_temp(around_id, drawn - rows_height));
+        ui.ctx().request_repaint();
+    }
     clicked
 }
 
