@@ -1023,10 +1023,10 @@ node tools/performance/step_imports.mjs --chrome /path/to/chrome --dist dist/web
 The script needs Node 22 or later and no packages. It serves `dist/web` on a
 loopback port (only files whose real path is inside that folder), starts Chrome
 headless with an empty profile and drives the editor with real input events at
-1280 × 800. `--timeout-ms` also bounds Chrome's startup and each DevTools
-command; on every way out,
-`SIGINT` and `SIGTERM` included, the script stops Chrome, closes the port and
-removes its temporary folder. Each `--board` needs its own name of letters,
+1280 × 800. `--timeout-ms` also bounds Chrome's startup, the DevTools connection and each
+DevTools command; on every way out,
+`SIGINT` and `SIGTERM` included, the script stops Chrome, closes the port and its
+open connections, and removes its temporary folder. Each `--board` needs its own name of letters,
 digits, `-` and `_`. While it runs,
 Chrome's DevTools port is open on loopback without authentication, as with any
 DevTools automation: run it on a machine whose local users you trust. Pass `--chrome-arg=...` for flags

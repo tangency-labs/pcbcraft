@@ -162,8 +162,9 @@ async function servedFile(root, url) {
 }
 
 /// Serve the packaged build from memory-free disk reads on a loopback port chosen by the system.
-/// Every failure, a malformed or outside path included, answers 404.
-export async function serve(dist) {
+/// Every failure, a malformed or outside path included, answers 404. A failure to listen
+/// rejects. `close` drops open connections, so no client can hold back the cleanup.
+export async function serve(dist, host = '127.0.0.1') {
     const root = await realpath(dist);
     const server = createServer(async (request, response) => {
         try {
@@ -175,14 +176,17 @@ export async function serve(dist) {
             response.writeHead(404).end();
         }
     });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    return {url: `http://127.0.0.1:${server.address().port}/`, close: () => new Promise(resolve => server.close(resolve))};
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, host, resolve));
+    return {url: `http://${host}:${server.address().port}/`, close: () => new Promise(resolve => {
+        server.close(resolve);
+        server.closeAllConnections();
+    })};
 }
 
 /// One DevTools connection with flat sessions: `send` resolves with the reply or rejects with
-/// the browser's error, and `once` waits for an event of a session. A command without a reply
-/// within `timeoutMs` rejects, and after the connection closes every command, pending or
-/// new, rejects.
+/// the browser's error, and `once` waits for an event of a session. A connection that does not
+/// open within `timeoutMs`, or a command without a reply within it, rejects, and after the
+/// connection closes every command, pending or new, rejects.
 export class Devtools {
     #socket; #next = 1; #pending = new Map(); #listeners = []; #closed = false; #timeoutMs;
     static async connect(url, Socket = WebSocket, timeoutMs = 120000) {
@@ -190,8 +194,12 @@ export class Devtools {
         devtools.#timeoutMs = timeoutMs;
         devtools.#socket = new Socket(url);
         await new Promise((resolve, reject) => {
-            devtools.#socket.onopen = resolve;
-            devtools.#socket.onerror = () => reject(new Error('could not connect to Chrome'));
+            const timer = setTimeout(() => {
+                devtools.#socket.close();
+                reject(new Error(`could not connect to Chrome in ${timeoutMs} ms`));
+            }, timeoutMs);
+            devtools.#socket.onopen = () => { clearTimeout(timer); resolve(); };
+            devtools.#socket.onerror = () => { clearTimeout(timer); reject(new Error('could not connect to Chrome')); };
         });
         devtools.#socket.onmessage = ({data}) => {
             const message = JSON.parse(data);

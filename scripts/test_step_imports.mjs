@@ -2,7 +2,7 @@
 // benchmark concludes from its samples, so a wrong report cannot look like a clean one.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -118,6 +118,42 @@ test('the server sends only files inside the build and survives a malformed requ
     assert.deepEqual(await get('%E0%A4%A'), [404, '']);
     assert.deepEqual(await get('index.html%00'), [404, '']);
     assert.deepEqual(await get('index.html'), [200, 'page']);
+});
+
+test('a server that cannot listen rejects, and closing it does not wait for an unfinished response', async t => {
+    const top = await scratch(t);
+    const dist = path.join(top, 'web');
+    await mkdir(dist);
+    // 192.0.2.1 is a documentation address that no machine owns, so binding to it fails.
+    await assert.rejects(serve(dist, '192.0.2.1'), /EADDRNOTAVAIL|EINVAL/);
+
+    // Reading a pipe with no writer never finishes, so this request never gets its answer.
+    const pipe = path.join(dist, 'pipe');
+    await new Promise((resolve, reject) => spawn('mkfifo', [pipe]).on('exit', code => code ? reject(new Error(`mkfifo ${code}`)) : resolve()));
+    const server = await serve(dist);
+    const hung = fetch(server.url + 'pipe').catch(() => null);
+    await sleep(200);
+    const started = Date.now();
+    try {
+        await server.close();
+        assert.ok(Date.now() - started < 2000, `close took ${Date.now() - started} ms`);
+    } finally {
+        // Give the blocked read its end of file, so nothing is left waiting.
+        await (await open(pipe, 'w')).close();
+    }
+    await hung;
+});
+
+test('a DevTools connection that never opens fails at the deadline and closes its socket', async () => {
+    let closed = 0;
+    class Socket {
+        send() {}
+        close() { closed++; }
+    }
+    const started = Date.now();
+    await assert.rejects(Devtools.connect('ws://devtools.invalid/', Socket, 50), /could not connect to Chrome in 50 ms/);
+    assert.ok(Date.now() - started < 2000);
+    assert.equal(closed, 1);
 });
 
 test('a closed DevTools connection rejects pending and later commands at once', async () => {
