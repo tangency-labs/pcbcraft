@@ -528,6 +528,54 @@ fn markers_join_the_port_of_their_name_on_their_own_sheet_only() {
     }
 }
 
+/// X1 and X2 are separate parts on two sheets, one on a global label `VCC` and one on a power symbol of
+/// that name. X3's marker, on a third sheet, names a net of its own there. KiCad 10.0.9's netlists agree.
+#[test]
+fn a_global_label_joins_the_power_symbol_of_its_name_on_another_sheet() {
+    const LIBRARY: &str = r##"(generator_version "10.0") (lib_symbols
+        (symbol "Fixture:Tap" (property "Reference" "X")
+            (symbol "Tap_1_1" (pin passive line (at 0 0 0) (length 2.54) (number "1"))))
+        (symbol "power:VCC" (power) (property "Reference" "#PWR")
+            (symbol "VCC_1_1" (pin power_in line (at 0 0 0) (length 0) (name "VCC") (number "1"))))
+        (symbol "Fixture:Local" (power local) (property "Reference" "#PWR")
+            (symbol "Local_1_1" (pin power_in line (at 0 0 0) (length 0) (name "VCC") (number "1")))))"##;
+    let symbol = |lib: &str, reference: &str| {
+        format!(r#"(symbol (lib_id "{lib}") (at 60 60 0) (unit 1) (property "Reference" "{reference}") (property "Value" "VCC"))"#)
+    };
+    let attempt = |markers: [&str; 3]| {
+        let [root, second, third] = [0, 1, 2].map(|i| format!("{LIBRARY} {} {}", symbol("Fixture:Tap", &format!("X{}", i + 1)), markers[i]));
+        let blocks = [block(A, "second.kicad_sch"), block(B, "third.kicad_sch").replace("(at 10 20)", "(at 10 70)")].concat();
+        let root = project(&format!("{root} {blocks}"));
+        let sheets = load("root.kicad_sch", |file, _| {
+            Ok(match file {
+                "root.kicad_sch" => root.clone(),
+                "second.kicad_sch" => format!("(kicad_sch {second})"),
+                _ => format!("(kicad_sch {third})"),
+            })
+        })
+        .unwrap();
+        import(&sheets, "Global names")
+    };
+    let global = r#"(global_label "VCC" (at 60 60 0))"#;
+    let power = symbol("power:VCC", "#PWR01");
+    let local_power = symbol("Fixture:Local", "#PWR02");
+    for [root, second] in [[global, &power], [&power, global]] {
+        for third in [r#"(label "VCC" (at 60 60 0))"#, &local_power] {
+            let project = attempt([root, second, third]).unwrap_or_else(|error| panic!("{root} / {second} / {third}: {error}")).project;
+            let graph = project.electrical_connectivity();
+            let net = |part: &str| {
+                let placed = project.all_symbols().find(|symbol| project.reference(symbol) == part).unwrap();
+                graph.net_index_for(placed.terminals()[0]).unwrap()
+            };
+            assert_eq!(net("X1"), net("X2"), "{root} / {second} / {third}");
+            assert_ne!(net("X1"), net("X3"), "{root} / {second} / {third}");
+        }
+    }
+    // Both kinds on one sheet are still refused.
+    let error = attempt([global, &[global, &power].concat(), ""]).unwrap_err().to_string();
+    assert!(error.contains("the name `VCC` is used by a global label and a power symbol"), "{error}");
+}
+
 #[test]
 fn joining_power_flags_are_refused_with_only_hierarchical_contacts() {
     const FLAG: &str = r##"(lib_symbols

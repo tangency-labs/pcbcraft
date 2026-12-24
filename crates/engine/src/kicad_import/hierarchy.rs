@@ -782,8 +782,8 @@ pub(super) enum Contact {
         reference: String,
     },
     Interface(u64),
+    /// The net of every global label and power symbol of this name, on any sheet.
     Global(String),
-    Power(String),
     /// A name that stays on its sheet, by the sheet's position in the project.
     Local(usize, String),
 }
@@ -820,7 +820,7 @@ pub(super) fn source_nets(
                 // On its own sheet a power symbol of either kind joins labels and ports of its name.
                 contacts.pins.push((on_sheet(name.to_owned()), *point));
                 if !schematic.lib_symbols.get(&symbol.lib_symbol).is_some_and(|lib| lib.power_local) {
-                    contacts.pins.push((Contact::Power(name.to_owned()), *point));
+                    contacts.pins.push((Contact::Global(name.to_owned()), *point));
                 }
             }
             contacts.pins.push((key, *point));
@@ -884,16 +884,16 @@ fn joined(groups: impl IntoIterator<Item = BTreeSet<Contact>>) -> Vec<BTreeSet<C
 /// part and pin with both nets. KiCad keeps those nets apart, but the pin is one pad on the
 /// board and one native terminal, so importing would merge them and drop a name.
 ///
-/// `source` is every sheet's [`source_nets`]. Its groups with a name in common are one net, a
-/// global label and a power symbol of one name included, and two nets may share a pin unless
-/// both are named. Nets are joined pin by pin, so two names that meet only through unnamed nets
-/// are refused too, at the pin that brings them together. `project` must already hold the
-/// file's text variables: names are compared as those spell them, before any net is joined.
+/// `source` is every sheet's [`source_nets`]. Its groups with a name in common are one net, and
+/// two nets may share a pin unless both are named. Nets are joined pin by pin, so two names that
+/// meet only through unnamed nets are refused too, at the pin that brings them together.
+/// `project` must already hold the file's text variables: names are compared as those spell
+/// them, before any net is joined.
 pub(super) fn check_shared_pins(source: &SheetNets, project: &Project) -> Result<(), super::Refusals> {
     let resolved = |name: &str| project.resolved_net_name(name).into_owned();
     let nets = joined(source.iter().map(|net| {
         let contacts = net.iter().map(|contact| match contact {
-            Contact::Global(name) | Contact::Power(name) => Contact::Global(resolved(name)),
+            Contact::Global(name) => Contact::Global(resolved(name)),
             Contact::Local(sheet, name) => Contact::Local(*sheet, resolved(name)),
             other => other.clone(),
         });
@@ -906,7 +906,7 @@ pub(super) fn check_shared_pins(source: &SheetNets, project: &Project) -> Result
         let mut named = None;
         for contact in net {
             match contact {
-                Contact::Global(name) | Contact::Power(name) => named = named.or(Some((None, name.as_str()))),
+                Contact::Global(name) => named = named.or(Some((None, name.as_str()))),
                 Contact::Local(sheet, name) => named = named.or(Some((Some(*sheet), name.as_str()))),
                 Contact::Copy { component, number, reference, .. } => {
                     pins.entry((*component, number)).or_insert_with(|| (reference, BTreeSet::new())).1.insert(index);
