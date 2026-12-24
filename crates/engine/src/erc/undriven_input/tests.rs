@@ -369,7 +369,11 @@ fn a_capacitor_or_a_floating_far_end_drives_no_input() {
     let supply = place_bundled(&mut session, "power", "3v3", 101_600_000, 0);
     connect(&mut session, &far, "1", &second, "1");
     connect(&mut session, &second, "2", &supply, "1");
-    assert_eq!(undriven(&session), 1, "only the input next to the supplied resistor is held");
+    // Only the input next to the supplied resistor is held, so the first one placed is left.
+    let project = session.project().unwrap();
+    let findings = project.check_undriven_inputs(session.revision()).findings;
+    let reported: Vec<_> = findings.iter().flat_map(|finding| &finding.receivers).map(|pin| pin.target.part.clone()).collect();
+    assert_eq!(reported, [project.symbols()[0].component_id()]);
 }
 
 /// Passive-only nets, connector+power_in nets and bidirectional-only nets stay quiet by default.
