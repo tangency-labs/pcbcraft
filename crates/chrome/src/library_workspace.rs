@@ -474,7 +474,7 @@ pub fn sortable_table_with_cells(
     let mut clicked = None;
     egui::ScrollArea::vertical().id_salt((id, "vertical")).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
         kit::table_custom(ui, id, &columns, empty, |ui, table| {
-            sort_headings(ui, table, &labels, sort, |_, _| {});
+            sort_headings(ui, table, &labels, &[], sort, |_, _| {});
             for (index, entry) in rows.iter().enumerate() {
                 if sortable_row(ui, table, entry, active_row == Some(index), |ui, column| draw(ui, index, column)) {
                     clicked = Some(index);
@@ -485,19 +485,60 @@ pub fn sortable_table_with_cells(
     clicked
 }
 
+/// The width a sortable heading keeps for `label` and its sort chevron, in points.
+fn heading_width(ui: &Ui, label: &str) -> f32 {
+    let t = solidcraft_theme::Tokens::get();
+    ui.painter().layout_no_wrap(label.to_owned(), kit::type_face::semibold(t.font_small), t.form_dim).size().x.ceil() + t.space_4 + t.space_14
+}
+
+/// The width of the state badge reading `text` beside a heading, in points, as the shared
+/// toolkit sizes it.
+fn badge_width(ui: &Ui, text: &str) -> f32 {
+    let t = solidcraft_theme::Tokens::get();
+    ui.painter().layout_no_wrap(text.to_owned(), kit::type_face::semibold(t.font_small), t.form_dim).size().x + t.space_16
+}
+
+/// Draw a sorting heading with a state badge after it, and return whether the heading was
+/// clicked. The heading keeps the room of its own text and chevron at the left of the cell and
+/// stays the column's name; the badge is a separate label reading `state`, so a column whose
+/// name ends like a state never reads as one that has it.
+fn marked_heading(ui: &mut Ui, label: &str, state: &str, order: &mut kit::Sort) -> bool {
+    let t = solidcraft_theme::Tokens::get();
+    let cell = ui.max_rect();
+    let name_right = (cell.left() + heading_width(ui, label)).min(cell.right() - badge_width(ui, state) - t.space_4).max(cell.left());
+    let name = cell.with_max_x(name_right);
+    let clicked = ui.scope_builder(egui::UiBuilder::new().max_rect(name), |ui| kit::sort_header(ui, label, order).clicked()).inner;
+    let beside = egui::Rect::from_min_max(egui::pos2(name_right + t.space_4, cell.top()), cell.max);
+    let mut badge = ui.new_child(egui::UiBuilder::new().max_rect(beside).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    kit::settings_state_badge(&mut badge, state, kit::SettingsBadgeTone::Accent);
+    clicked
+}
+
 /// Draw a sortable table's headings. A click steps that column through A to Z, Z to A and the
-/// listed order, and resets the other columns. `seen` gets each heading's `Ui`, whose
-/// `max_rect` is the heading's cell, and its column.
-fn sort_headings(ui: &mut Ui, table: &kit::Table<'_>, labels: &[&str], sort: &mut ColumnSort, mut seen: impl FnMut(&Ui, usize)) {
+/// listed order, and resets the other columns. A column listed in `marks` gets that text as a
+/// state badge after its heading (see [`marked_heading`]). `seen` gets each heading's `Ui`,
+/// whose `max_rect` is the heading's cell, and its column.
+fn sort_headings(
+    ui: &mut Ui,
+    table: &kit::Table<'_>,
+    labels: &[&str],
+    marks: &[(usize, &str)],
+    sort: &mut ColumnSort,
+    mut seen: impl FnMut(&Ui, usize),
+) {
     table.headers(ui, |ui, column| {
         let mut order = match sort.0 {
             Some((sorted, order)) if sorted == column => order,
             _ => kit::Sort::Listed,
         };
-        if let Some(label) = labels.get(column)
-            && kit::sort_header(ui, label, &mut order).clicked()
-        {
-            *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
+        if let Some(label) = labels.get(column) {
+            let clicked = match marks.iter().find(|(marked, _)| *marked == column) {
+                Some((_, state)) => marked_heading(ui, label, state, &mut order),
+                None => kit::sort_header(ui, label, &mut order).clicked(),
+            };
+            if clicked {
+                *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
+            }
         }
         seen(ui, column);
         true
@@ -539,7 +580,7 @@ fn sortable_row(ui: &mut Ui, table: &mut kit::Table<'_>, entry: &TableEntry, for
 
 /// What a [`pinned_sortable_table`] keeps in view, and its size.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pinned {
+pub struct Pinned<'a> {
     /// How many leading columns stay at the left edge while the others scroll sideways. The
     /// shared table stops holding them while they would cover more than half of its width.
     pub columns: usize,
@@ -548,15 +589,19 @@ pub struct Pinned {
     pub reveal: Option<usize>,
     /// Height of the whole table in points, its frame and headings included.
     pub height: f32,
+    /// State badges, each a column and its text. A badge is drawn after that column's heading
+    /// as a separate label, never as part of the heading's name, and the column keeps room
+    /// for it.
+    pub marks: &'a [(usize, &'a str)],
 }
 
 /// A [`sortable_table`] for a matrix with more columns and rows than its frame shows. The table
-/// is `pinned.height` tall whatever its rows need, so a host can give it the room a resized
-/// dialog has left. The headings stay above the rows while those scroll down, the first
-/// `pinned.columns` columns stay at the left edge while the others scroll sideways, and
+/// is `pinned.height` tall whatever its rows need, also with no rows, so a host can give it the
+/// room a resized dialog has left. The headings stay above the rows while those scroll down, the
+/// first `pinned.columns` columns stay at the left edge while the others scroll sideways, and
 /// `pinned.reveal` brings one column into view. Each heading comes with the least width its
-/// column keeps, in points; a column is never narrower than its heading. Returns the display
-/// index of a clicked row.
+/// column keeps, in points; a column is never narrower than its heading and its
+/// `pinned.marks` badge. Returns the display index of a clicked row.
 ///
 /// The shared table scrolls sideways itself and holds frozen columns, but it draws headings and
 /// rows in one list, so a scroll area around it would take the headings away with the rows. Here
@@ -569,16 +614,15 @@ pub fn pinned_sortable_table(
     sort: &mut ColumnSort,
     rows: &[TableEntry],
     empty: &str,
-    pinned: Pinned,
+    pinned: Pinned<'_>,
 ) -> Option<usize> {
     let t = solidcraft_theme::Tokens::get();
-    let font = kit::type_face::semibold(t.font_small);
     let columns: Vec<_> = headers
         .iter()
         .enumerate()
         .map(|(index, (label, least))| {
-            let heading = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), t.form_dim).size().x.ceil() + t.space_4 + t.space_14;
-            let column = kit::Column::new(label, 1.).flex().min_content_width(heading.max(*least));
+            let badge = pinned.marks.iter().find(|(marked, _)| *marked == index).map_or(0., |(_, state)| badge_width(ui, state) + t.space_4);
+            let column = kit::Column::new(label, 1.).flex().min_content_width((heading_width(ui, label) + badge).max(*least));
             if index < pinned.columns { column.frozen() } else { column }
         })
         .collect();
@@ -591,7 +635,7 @@ pub fn pinned_sortable_table(
     let mut clicked = None;
     kit::table_custom(ui, id, &columns, empty, |ui, table| {
         let mut held = egui::Rangef::NOTHING;
-        sort_headings(ui, table, &labels, sort, |ui, column| {
+        sort_headings(ui, table, &labels, pinned.marks, sort, |ui, column| {
             let cell = ui.max_rect();
             if column < pinned.columns {
                 held = egui::Rangef::new(held.min.min(cell.left()), held.max.max(cell.right()));
@@ -631,6 +675,14 @@ pub fn pinned_sortable_table(
         });
     });
     let drawn = ui.cursor().top() - top - ui.spacing().item_spacing.y;
+    if rows.is_empty() {
+        // The shared table draws only its headings and the empty note: keep the rest of the
+        // height, so what the host draws under the table stays where it is with rows.
+        let rest = pinned.height - drawn - ui.spacing().item_spacing.y;
+        if rest > 0. {
+            ui.allocate_space(vec2(0., rest));
+        }
+    }
     if !rows.is_empty() && (drawn - rows_height - around).abs() >= 0.5 {
         ui.data_mut(|data| data.insert_temp(around_id, drawn - rows_height));
         ui.ctx().request_repaint();
@@ -1075,6 +1127,26 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "unexpected horizontal scrollbar behavior at {mismatches:?}");
+    }
+
+    /// A pinned table with no rows is still as tall as its host asked, so what the host draws
+    /// under it stays where it is with rows.
+    #[test]
+    fn empty_pinned_table_keeps_its_height() {
+        let ctx = Context::default();
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+        let mut taken = 0.0;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                let top = ui.cursor().top();
+                let pinned = Pinned { columns: 1, reveal: None, height: 300.0, marks: &[] };
+                let headers = [("Reference", 110.0), ("Value", 180.0)];
+                pinned_sortable_table(ui, "empty_pinned", &headers, &mut ColumnSort::default(), &[], "No components", pinned);
+                taken = ui.cursor().top() - top - ui.spacing().item_spacing.y;
+            });
+            output.textures_delta.clear();
+        }
+        assert!((taken - 300.0_f32).abs() < 1.0, "an empty table is as tall as asked: {taken}");
     }
 
     /// Dragging a Parts Library header divider widens that column, another column set keeps its

@@ -395,6 +395,16 @@ fn heading(h: &Harness<'_, PcbApp>, label: &str) -> egui::Rect {
     h.get_by_role_and_label(egui::Role::Button, label).rect()
 }
 
+/// The state badge beside a Variants table heading: `editing`, `preview` or both.
+fn state_badge(h: &Harness<'_, PcbApp>, text: &str) -> egui::Rect {
+    h.get_by_role_and_label(egui::Role::Label, text).rect()
+}
+
+/// Whether a state badge sits directly after the heading `name`, in that heading's column.
+fn beside(badge: egui::Rect, name: egui::Rect) -> bool {
+    badge.left() >= name.right() && badge.left() - name.right() < 8. && badge.center().y > name.top() && badge.center().y < name.bottom()
+}
+
 /// Whether two rectangles are the same to within a point.
 fn near(a: egui::Rect, b: egui::Rect) -> bool {
     (a.min - b.min).abs().max_elem() < 1. && (a.max - b.max).abs().max_elem() < 1.
@@ -472,13 +482,18 @@ fn variants_table_keeps_headings_reference_and_the_edited_build_in_view() {
     };
     choose(&mut h, &ids[7]);
     let card = variants_card(&h);
-    let (pinned, chosen) = (heading(&h, "Reference"), heading(&h, "Build 8 (editing)"));
+    let (pinned, chosen, badge) = (heading(&h, "Reference"), heading(&h, "Build 8"), state_badge(&h, "editing"));
     assert!(near(pinned, reference), "Reference stays at the left edge: {reference:?} {pinned:?}");
-    assert!(chosen.left() >= pinned.right() && chosen.right() <= card.right(), "the edited build is in view: {pinned:?} {chosen:?} {card:?}");
+    assert!(beside(badge, chosen), "the badge is on the edited build: {chosen:?} {badge:?}");
+    assert!(
+        chosen.left() >= pinned.right() && badge.right() <= card.right(),
+        "the edited build is in view: {pinned:?} {chosen:?} {badge:?} {card:?}"
+    );
     choose(&mut h, &ids[0]);
-    let (pinned, chosen) = (heading(&h, "Reference"), heading(&h, "Build 1 (editing)"));
+    let (pinned, chosen, badge) = (heading(&h, "Reference"), heading(&h, "Build 1"), state_badge(&h, "editing"));
     assert!(near(pinned, reference), "{reference:?} {pinned:?}");
-    assert!(chosen.left() >= pinned.right() && chosen.right() <= card.right(), "{pinned:?} {chosen:?} {card:?}");
+    assert!(beside(badge, chosen), "{chosen:?} {badge:?}");
+    assert!(chosen.left() >= pinned.right() && badge.right() <= card.right(), "{pinned:?} {chosen:?} {badge:?} {card:?}");
 }
 
 /// Widening the dialog until every column fits shows them all again: the table does not stay
@@ -498,15 +513,58 @@ fn variants_table_shows_every_column_once_the_dialog_is_wide_enough() {
     let card = variants_card(&h);
     drag_by(&mut h, egui::pos2(card.right(), card.center().y), egui::vec2(260., 0.));
     let card = variants_card(&h);
-    let headings = ["Reference", "Value", "Base", "Lite", "Full (editing)"].map(|label| heading(&h, label));
+    let headings = ["Reference", "Value", "Base", "Lite", "Full"].map(|label| heading(&h, label));
     for pair in headings.windows(2) {
         assert!(pair[0].right() <= pair[1].left() + 1., "every column has its own place: {headings:?}");
     }
-    assert!(headings[0].left() >= card.left() && headings[4].right() <= card.right(), "{headings:?} {card:?}");
+    let badge = state_badge(&h, "editing");
+    assert!(beside(badge, headings[4]), "{headings:?} {badge:?}");
+    assert!(headings[0].left() >= card.left() && badge.right() <= card.right(), "{headings:?} {badge:?} {card:?}");
+}
+
+/// A build's state is a badge beside its heading, never part of its name: a build whose name
+/// ends like a state keeps a heading of its own beside the build that is being edited.
+#[test]
+fn variants_headings_keep_a_build_name_apart_from_its_editing_state() {
+    let mut h = live_harness();
+    let (lite, twin) = ("00000000-0000-0000-0000-000000000084", "00000000-0000-0000-0000-000000000085");
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":lite,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":twin,"name":"Lite (editing)"}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    // Lite is the first variant, so it is the one the dialog opens on for editing.
+    let headings = |h: &Harness<'_, PcbApp>, label: &str| h.query_all_by_role_and_label(egui::Role::Button, label).count();
+    assert_eq!((headings(&h, "Lite"), headings(&h, "Lite (editing)")), (1, 1), "each build keeps the heading of its own name");
+    assert!(beside(state_badge(&h, "editing"), heading(&h, "Lite")), "the badge is in the column of the build being edited");
+    assert!(state_badge(&h, "editing").right() <= heading(&h, "Lite (editing)").left() + 1., "and not in the other build's column");
+}
+
+/// Choosing the variant to edit brings its whole heading into view, state badge included, also
+/// when the badge makes that column wider than it was before the choice.
+#[test]
+fn variants_table_brings_the_edited_heading_into_view_with_its_state_badge() {
+    let mut h = live_harness();
+    let ids: Vec<String> = (1..=8).map(|index| format!("00000000-0000-0000-0000-0000000002{index:02}")).collect();
+    for (index, id) in ids.iter().enumerate() {
+        let name = if index == 0 { "A".to_owned() } else { format!("Build with a long name {}", index + 1) };
+        edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant": id, "name": name}));
+    }
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    live_click(&mut h, "dialog:variants:variant");
+    live_click(&mut h, &format!("dialog:variants:variant:{}", ids[7]));
+    let card = variants_card(&h);
+    let (pinned, chosen, badge) = (heading(&h, "Reference"), heading(&h, "Build with a long name 8"), state_badge(&h, "editing"));
+    assert!(beside(badge, chosen), "{chosen:?} {badge:?}");
+    // The dialog body has a margin of 16 points and the table frame one of 12 inside it.
+    assert!(
+        chosen.left() >= pinned.right() && badge.right() <= card.right() - 28.,
+        "the heading and its badge are in view: {pinned:?} {chosen:?} {badge:?} {card:?}"
+    );
 }
 
 /// The variant to edit and the schematic preview are two named choices with their own live
-/// targets, and the table marks the column each one names. Changing either leaves the project,
+/// targets, and the table puts a state badge on the column each one names. Changing either leaves the project,
 /// every export and the BOM table's own build and placement choices as they were, and an edit
 /// goes to the variant being edited, not the previewed one.
 #[test]
@@ -546,7 +604,8 @@ fn variants_edit_and_preview_choices_are_separate_and_leave_export_choices_alone
     live_click(&mut h, "dialog:variants:preview");
     live_click(&mut h, &format!("dialog:variants:preview:{lite}"));
     assert_eq!(h.state().views.active.schematic.variant_preview, lite);
-    assert!(heading(&h, "Full (editing)").is_positive() && heading(&h, "Lite (preview)").is_positive());
+    assert!(beside(state_badge(&h, "editing"), heading(&h, "Full")), "the edited build has the editing badge");
+    assert!(beside(state_badge(&h, "preview"), heading(&h, "Lite")), "the previewed build has the preview badge");
     assert_eq!(choices(&h), before.0);
 
     click(&mut h, &reference);

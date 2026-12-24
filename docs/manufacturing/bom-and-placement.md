@@ -203,16 +203,18 @@ for the session. When the matrix still has more rows or builds than fit, the
 headings stay above the scrolling rows and **Reference** stays at the left edge while
 the other columns scroll sideways.
 
-The dialog has two separate build choices, and the table marks the column each one
-names:
+The dialog has two separate build choices, and the table puts a badge beside the
+heading of the column each one names. The badge is apart from the build's name, so a
+build called `Lite (editing)` still reads as its own name:
 
-- **Edit variant** is the variant your edits go to. Its column reads **(editing)** and
-  scrolls into view when you choose it. Type a name and choose **Create variant** or
+- **Edit variant** is the variant your edits go to. Its column has the **editing** badge
+  and scrolls into view when you choose it. Type a name and choose **Create variant** or
   **Rename variant**, or **Delete variant**. Select rows (Shift and Ctrl/Command select
   several) and choose **Mark fitted**, **Mark not fitted** or **Follow Base**. Each of
   these that changes the project is one undo step.
 - **Preview on schematic**, in the schematic, marks not-fitted parts and substitutes of
-  one build on that canvas. Its column reads **(preview)**. The build name stays on the
+  one build on that canvas. Its column has the **preview** badge (**editing, preview**
+  when it is also the variant you edit). The build name stays on the
   canvas until you choose **Base**. Preview is not saved.
 
 Neither choice sets the other, and neither changes the BOM table's **Build**, its

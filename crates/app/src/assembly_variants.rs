@@ -4,8 +4,9 @@
 //!
 //! The dialog resizes from its edges and gives the room to the table, whose headings and
 //! Reference column stay in view. Two separate choices name a build: the variant the edits go
-//! to, and, in the schematic, the build previewed on the canvas. Neither one changes the
-//! project or the BOM table's own build and placement choices.
+//! to, and, in the schematic, the build previewed on the canvas. A badge beside a build's
+//! heading says which one it is. Neither choice changes the project or the BOM table's own
+//! build and placement choices.
 use crate::{Dialog, PcbApp};
 use pcbcraft_chrome::{
     controls,
@@ -32,14 +33,16 @@ const COLUMN_WIDTH: f32 = 180.;
 /// The dialog body's opening size and the smallest size it can be dragged to, in points.
 const SIZE: shell::DialogSize = shell::DialogSize { default: egui::vec2(720., 560.), min: egui::vec2(480., 380.) };
 
-/// A build column's heading: its name, marked when it is the variant being edited, the build
-/// previewed on the schematic, or both, so the table shows what each choice names.
-fn heading(name: &str, editing: bool, preview: bool) -> String {
+/// What the state badge of a build column reads: whether the build is the variant being
+/// edited, the build previewed on the schematic, or both, and `None` for any other build. The
+/// table draws it beside the heading, apart from the build's name, so a build whose name ends
+/// like a state never reads as the build that has it.
+fn state(editing: bool, preview: bool) -> Option<&'static str> {
     match (editing, preview) {
-        (true, true) => format!("{name} (editing, preview)"),
-        (true, false) => format!("{name} (editing)"),
-        (false, true) => format!("{name} (preview)"),
-        (false, false) => name.to_owned(),
+        (true, true) => Some("editing, preview"),
+        (true, false) => Some("editing"),
+        (false, true) => Some("preview"),
+        (false, false) => None,
     }
 }
 
@@ -93,7 +96,8 @@ impl PcbApp {
 
     /// Draw the table: one row per part with its Base and variant population, and the edits.
     /// The table takes the height the resizable dialog leaves under and above its controls, and
-    /// choosing the variant to edit scrolls that variant's column into view.
+    /// choosing the variant to edit scrolls that variant's column into view in the pass after
+    /// the choice, when the headings show its state badge.
     pub(super) fn variants_dialog(&mut self, ctx: &egui::Context, mut table: Box<Table>) {
         let Some(project) = self.session.snapshot() else { return };
         let variants: Vec<_> = project.assembly_variants().iter().collect();
@@ -104,18 +108,22 @@ impl PcbApp {
         let matrix = project.variant_matrix();
         let schematic = self.views.active.workspace == crate::Workspace::Schematic;
         let previewed = if schematic { self.views.active.schematic.variant_preview.as_str() } else { "" };
-        let headers: Vec<String> = matrix
+        // The variant the badges below are built for; a choice made in this pass changes it.
+        let badged = table.variant.clone();
+        let marks: Vec<(usize, &str)> = variants
+            .iter()
+            .enumerate()
+            .filter_map(|(index, variant)| {
+                let id = variant.id.to_string();
+                state(id == table.variant, !previewed.is_empty() && id == previewed).map(|text| (index + BUILD_COLUMN, text))
+            })
+            .collect();
+        let headers: Vec<_> = matrix
             .header
             .iter()
             .enumerate()
-            .map(|(column, name)| {
-                let build = column.checked_sub(BUILD_COLUMN).and_then(|index| variants.get(index)).map(|variant| variant.id.to_string());
-                let names = |id: &str| !id.is_empty() && build.as_deref() == Some(id);
-                heading(name, names(&table.variant), names(previewed))
-            })
+            .map(|(column, name)| (name.as_str(), if column == 0 { REFERENCE_WIDTH } else { COLUMN_WIDTH }))
             .collect();
-        let headers: Vec<_> =
-            headers.iter().enumerate().map(|(column, name)| (name.as_str(), if column == 0 { REFERENCE_WIDTH } else { COLUMN_WIDTH })).collect();
         let mut shown = matrix.rows;
         table.sort.apply(&mut shown, |(_, cells), column| cells.get(column).map_or("", String::as_str));
         let keys: Vec<_> = shown.iter().map(|(key, _)| key.as_str()).collect();
@@ -172,7 +180,7 @@ impl PcbApp {
                         &options,
                         crate::dialog_target!("variants", "variant"),
                     )
-                    .on_hover_text("The variant that Rename, Delete and the Mark buttons change. The table marks its column and keeps it in view.");
+                    .on_hover_text("The variant that Rename, Delete and the Mark buttons change. The table puts an editing badge on its column and keeps it in view.");
                 }
             });
             ui.horizontal(|ui| {
@@ -184,18 +192,23 @@ impl PcbApp {
                 rename = controls::enabled_button(ui, named && variant.is_some(), "Rename variant").clicked();
                 delete = controls::enabled_button(ui, variant.is_some(), "Delete variant").clicked();
             });
-            // A variant chosen or created since the last pass gets its column scrolled into view.
+            // A variant chosen or created since the last pass gets its column scrolled into view,
+            // once the headings carry its badge: the badge can widen the column, so a pass whose
+            // headings were built before the choice would bring too little of it into view.
             let column = variants.iter().position(|variant| variant.id.to_string() == table.variant).map(|index| index + BUILD_COLUMN);
-            let reveal = column.filter(|_| table.shown != table.variant);
+            let reveal = column.filter(|_| table.shown != table.variant && badged == table.variant);
             if reveal.is_some() {
                 table.shown.clone_from(&table.variant);
+            }
+            if badged != table.variant {
+                ui.ctx().request_repaint();
             }
             // The table gets what the controls under it leave; their height is the last pass's.
             let t = pcbcraft_chrome::Tokens::get();
             let under_id = ui.make_persistent_id("variants_under_table");
             let under = ui.data(|data| data.get_temp::<f32>(under_id)).unwrap_or(3. * t.control_height + 2. * t.space_8);
             let height = (ui.available_height() - under - ui.spacing().item_spacing.y).max(4. * t.control_height);
-            let pinned = Pinned { columns: 1, reveal, height };
+            let pinned = Pinned { columns: 1, reveal, height, marks: &marks };
             if let Some(index) = tables::pinned_sortable_table(ui, "variants_table", &headers, &mut table.sort, &entries, "No components", pinned) {
                 clicked = Some((index, ui.input(|i| i.modifiers)));
             }

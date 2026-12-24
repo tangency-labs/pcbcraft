@@ -145,7 +145,8 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
 /// its own limits let the card follow; this adapter never sizes the card itself. When the
 /// measured card then changes size, the edge opposite the dragged grip stays where it was, within
 /// the viewport. Growth reaches the content one frame after the drag that asked for it, and a
-/// pass that is discarded and run again in the same frame neither repeats nor drops it.
+/// pass that is discarded and run again in the same frame neither repeats nor drops it. Growth
+/// still waiting when the dialog closes is dropped, so the dialog reopens at the size it had.
 pub(crate) fn show_resizable<T>(
     ctx: &Context,
     id: Id,
@@ -159,6 +160,11 @@ pub(crate) fn show_resizable<T>(
     let mut placement = ctx.data(|data| data.get_temp::<Placement>(key)).unwrap_or_default();
     let mut outside_click = None;
     let frame_nr = ctx.cumulative_frame_nr();
+    // Growth is given on the frame after its drag. A dialog that was not shown then was closed
+    // in between: it reopens at the size it had, without the growth it never got.
+    if placement.given.is_some_and(|last| last + 1 < frame_nr) {
+        placement.growth = Vec2::ZERO;
+    }
     let growth = if placement.given == Some(frame_nr) { Vec2::ZERO } else { std::mem::take(&mut placement.growth) };
     placement.given = Some(frame_nr);
     let mut modal = Container::new(ctx, Surface::Window).modal(id).frame(Frame::NONE).show(ctx, |ui| {
@@ -347,6 +353,47 @@ mod tests {
         let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         pass(ctx, size, vec![egui::Event::PointerMoved(at), button(true)]);
         pass(ctx, size, vec![button(false)])
+    }
+
+    /// One frame of a bare resizable card. With `shown` false nothing is drawn, as while its
+    /// dialog is closed. Returns the growth the content was given.
+    fn resizable_pass(ctx: &Context, events: Vec<egui::Event>, shown: bool) -> Vec2 {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))), events, ..Default::default() };
+        let mut given = Vec2::ZERO;
+        let mut output = ctx.run_ui(input, |ui| {
+            crate::begin_frame();
+            if shown {
+                show_resizable(ui.ctx(), Id::unique("movable_modal_resize_test"), Frame::NONE, Some("test:resize"), |ui, growth| {
+                    given += growth;
+                    ui.allocate_space(vec2(300.0, 200.0));
+                });
+            }
+        });
+        output.textures_delta.clear();
+        given
+    }
+
+    /// A grip drag reaches the content one frame later. When the dialog closes in between, the
+    /// growth of that last frame is dropped: the reopened dialog does not change size.
+    #[test]
+    fn growth_from_a_grip_drag_is_dropped_when_the_dialog_closes_before_it_is_given() {
+        crate::install_text();
+        let ctx = Context::default();
+        for _ in 0..3 {
+            resizable_pass(&ctx, Vec::new(), true);
+        }
+        let card = card_rect(&ctx, Id::unique("movable_modal_resize_test")).expect("the card is drawn");
+        let grip = pos2(card.right(), card.center().y);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        resizable_pass(&ctx, vec![egui::Event::PointerMoved(grip), button(grip, true)], true);
+        resizable_pass(&ctx, vec![egui::Event::PointerMoved(grip + vec2(20.0, 0.0))], true);
+        let live = resizable_pass(&ctx, vec![egui::Event::PointerMoved(grip + vec2(50.0, 0.0))], true);
+        assert!(live.x > 0.0 && live.y == 0.0, "an open dialog is given the drag of the frame before: {live:?}");
+        // The drag of the last frame is still waiting when the dialog closes.
+        resizable_pass(&ctx, vec![button(grip + vec2(50.0, 0.0), false), egui::Event::PointerGone], false);
+        resizable_pass(&ctx, Vec::new(), false);
+        let reopened = resizable_pass(&ctx, Vec::new(), true);
+        assert_eq!(reopened, Vec2::ZERO, "a reopened dialog starts with no growth");
     }
 
     /// Dragging the title moves the whole dialog and stops at the window edge. Dragging from the
