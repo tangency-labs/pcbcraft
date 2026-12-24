@@ -2137,6 +2137,10 @@ fn alternate_pin_functions_and_the_chosen_one_import() {
     assert_eq!(function(&unnamed.project, "U1", "1"), ("ALT_1".into(), Output));
     let pin = &unnamed.project.symbols()[0].unit_definition().pins()[0];
     assert!(pin.name.is_none() && pin.appearance.as_ref().unwrap().show_name);
+    // A no-connect mark on the pin belongs to the chosen function's type, so the check accepts it.
+    let marked = import(&format!("{} (no_connect (at 45.72 50.8)))", text.strip_suffix(')').unwrap()), "Mcu").unwrap();
+    let markers = marked.project.check_no_connects(0).markers;
+    assert_eq!(markers.iter().map(|marker| (marker.electrical_type, marker.issues.len())).collect::<Vec<_>>(), [(Output, 0)]);
     // KiCad keeps the pin's own function for a choice its symbol doesn't declare, or one that
     // repeats the pin's own name.
     for (declared, choice) in [(declared, "NOPE"), (r#"(alternate "I" output line)"#, "I")] {
@@ -2174,6 +2178,33 @@ fn alternate_pin_functions_left_out_are_reported() {
             "{notes:?}"
         );
     }
+}
+
+/// A project holds 4,096 choices: the part that would pass it keeps its pins' own functions, and the
+/// report names it.
+#[test]
+fn a_part_past_the_projects_chosen_functions_is_named() {
+    let pins: String = (0..1024)
+        .map(|n| {
+            let (x, y) = (f64::from(n % 32) * 2.54, f64::from(n / 32) * -2.54);
+            format!(r#"(pin passive line (at {x} {y} 0) (length 1.27) (name "P") (number "{}") (alternate "ALT" output line))"#, n + 1)
+        })
+        .collect();
+    let choices: String = (1..=1024).map(|n| format!(r#"(pin "{n}" (alternate "ALT"))"#)).collect();
+    let parts: String = (1..=5)
+        .map(|n| {
+            format!(r#"(symbol (lib_id "L:Big") (at {} 101.6 0) (unit 1) (property "Reference" "U{n}") (property "Value" "Big") {choices})"#, n * 127)
+        })
+        .collect();
+    let text = format!(
+        r#"(kicad_sch (version 20250114) (uuid "aaaaaaaa-0000-4000-8000-000000000000")
+        (lib_symbols (symbol "L:Big" (property "Reference" "U") (symbol "Big_1_1" {pins}))) {parts})"#
+    );
+    let imported = import(&text, "Big").unwrap();
+    assert_eq!(function(&imported.project, "U4", "1024").0, "ALT");
+    assert_eq!(function(&imported.project, "U5", "1").0, "P");
+    let notes: Vec<_> = imported.report.notes().collect();
+    assert_eq!(notes, [("alternate functions chosen for pins of U5 left out, past a project's 4,096", 1024)]);
 }
 
 /// KiCad joins a hidden pin set to a power input function to a net by name, so the file refuses.

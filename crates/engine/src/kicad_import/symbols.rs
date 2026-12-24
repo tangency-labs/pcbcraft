@@ -355,6 +355,13 @@ pub(super) fn convert(
                 terminal["alternates"] = functions.iter().map(|(name, kind)| json!({"name": name, "electrical_type": kind})).collect();
             }
         }
+        // A pin without a name of its own still shows the function a part chooses.
+        let units = document["units"].as_array_mut().into_iter().flatten();
+        for pin in units.filter_map(|unit| unit["pins"].as_array_mut()).flatten() {
+            if pin["terminal"].as_str().is_some_and(|number| functions.contains_key(number)) {
+                pin["appearance"]["show_name"] = json!(!symbol.pin_names_hidden);
+            }
+        }
         // A symbol that fits only without them still imports.
         let with_alternates = document.to_string();
         if with_alternates.len() <= MAX_FILE_BYTES {
@@ -494,8 +501,7 @@ fn appearance(pin: &Pin, at: (i64, i64), symbol: &LibSymbol, reach: &Reach, repo
         "orientation": orientation,
         "length_nm": pin.length_nm,
         "style": style,
-        // A pin without a name of its own still shows the alternate function a part chooses.
-        "show_name": !symbol.pin_names_hidden && !(pin.name.is_empty() && pin.alternates.is_empty()),
+        "show_name": !symbol.pin_names_hidden && !pin.name.is_empty(),
         "show_number": !symbol.pin_numbers_hidden,
         "name_height_nm": name_height,
         "number_height_nm": number_height,

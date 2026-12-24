@@ -856,7 +856,8 @@ fn refuse_hidden_power_functions<'a, 's>(
 /// `project` with each part `placed` on this sheet set to the alternate pin functions its symbols
 /// choose. A function the native part doesn't hold under that name and type keeps the pin's own,
 /// and the report names it. A part has one function per pin, so where its units show a shared pin
-/// differently, the first placed unit's is kept.
+/// differently, the first placed unit's is kept. A no-connect mark on a pin takes the type of the
+/// function chosen for it, as if set after the choice.
 fn select_functions<'a>(
     project: Arc<Project>,
     schematic: &Schematic,
@@ -911,13 +912,22 @@ fn select_functions<'a>(
         return project;
     }
     let mut next = Project::clone(&project);
-    let selections = Arc::make_mut(&mut next.pin_functions);
     for (component, choices) in chosen {
+        let Some(part) = project.components.get(&component) else { continue };
         let count = choices.len();
+        let selections = Arc::make_mut(&mut next.pin_functions);
         let mut all = selections.owner(component).cloned().unwrap_or_default();
         all.extend(choices);
         if selections.replace(component, all).is_err() {
-            report.add("chosen alternate pin functions of parts past a project's 4,096 left out", count);
+            report.add(&format!("alternate functions chosen for pins of {} left out, past a project's 4,096", part.reference()), count);
+            continue;
+        }
+        let pins = part.definition.pins().iter().filter(|pin| part.no_connects.contains_key(&pin.number));
+        let marked: Vec<_> = pins.map(|pin| (pin.number.clone(), next.effective_pin(part, pin).1)).collect();
+        if !marked.is_empty()
+            && let Some(part) = Arc::make_mut(&mut next.components).get_mut(&component)
+        {
+            part.no_connects.extend(marked);
         }
     }
     Arc::new(next)

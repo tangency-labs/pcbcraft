@@ -299,14 +299,15 @@ fn annotated_units_on_different_sheets_share_a_component_and_reserve_future_refe
 
 /// Units of one part on two sheets each set their own pins' functions (#1921). Where the sheets hold
 /// different copies of the symbol, the part keeps the first copy, and a function only the second
-/// declares is left out and reported rather than refusing the file.
+/// declares is left out and reported rather than refusing the file, also for pins without a name.
 #[test]
 fn units_on_different_sheets_choose_alternate_pin_functions() {
-    let lib = |alternate: &str| {
+    let lib = |names: [&str; 2], alternate: &str| {
+        let [first, second] = names;
         format!(
             r#"(lib_symbols (symbol "Fixture:Pair" (property "Reference" "U")
-            (symbol "Pair_1_1" (pin input line (at 0 0 0) (length 2.54) (name "I") (number "1") {alternate}))
-            (symbol "Pair_2_1" (pin input line (at 0 0 0) (length 2.54) (name "J") (number "2") {alternate}))))"#
+            (symbol "Pair_1_1" (pin input line (at 0 0 0) (length 2.54) (name "{first}") (number "1") {alternate}))
+            (symbol "Pair_2_1" (pin input line (at 0 0 0) (length 2.54) (name "{second}") (number "2") {alternate}))))"#
         )
     };
     let alternate = r#"(alternate "ALT" output line)"#;
@@ -316,15 +317,20 @@ fn units_on_different_sheets_choose_alternate_pin_functions() {
             (pin "1" (alternate "ALT")) (pin "2" (alternate "ALT")))"#
         )
     };
-    for (first, expected, left_out) in [(alternate, ["ALT", "ALT"], 0), ("", ["I", "J"], 1)] {
-        let root = project(&format!("{} {} {}", lib(first), placed(1), block(A, "child.kicad_sch")));
-        let child = format!("(kicad_sch {} {})", lib(alternate), placed(2));
+    for (names, first, expected, left_out) in [
+        (["I", "J"], alternate, ["ALT", "ALT"], 0),
+        (["I", "J"], "", ["I", "J"], 1),
+        (["", ""], alternate, ["ALT", "ALT"], 0),
+        (["", ""], "", ["", ""], 1),
+    ] {
+        let root = project(&format!("{} {} {}", lib(names, first), placed(1), block(A, "child.kicad_sch")));
+        let child = format!("(kicad_sch {} {})", lib(names, alternate), placed(2));
         let sheets = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.clone() })).unwrap();
         let imported = import(&sheets, "Shared units").unwrap();
         let reopened = crate::persistence::decode_documents(&crate::persistence::encode_documents(imported.project).unwrap()).unwrap();
         assert_eq!(reopened.components.len(), 1);
         let part = reopened.components.values().next().unwrap();
-        let names: Vec<_> = part.definition.pins().iter().map(|pin| reopened.effective_pin(part, pin).0.unwrap()).collect();
+        let names: Vec<_> = part.definition.pins().iter().map(|pin| reopened.effective_pin(part, pin).0.unwrap_or_default()).collect();
         assert_eq!(names, expected);
         let notes = imported.report.notes().filter(|(note, _)| note.contains("chosen for U1 pin 2 left out")).count();
         assert_eq!(notes, left_out, "{:?}", imported.report);
