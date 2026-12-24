@@ -11,6 +11,7 @@ use pcbcraft_engine::board::{
 };
 pub(crate) mod pour_inspector;
 pub(super) mod properties;
+mod reference_settings;
 use properties::{copper_properties, footprint_transform};
 
 /// One transient flag per host, consumed at the end of its Properties pass.
@@ -573,6 +574,13 @@ impl PcbApp {
                         }
                         items => property(ui, "Selected footprints", &items.len().to_string()),
                     });
+                    if selected.len() > 1 {
+                        // Several footprints share one reference text form; each edit is one command.
+                        let enabled = settings_enabled && !state.editing_footprint() && input.is_some();
+                        ui.add_enabled_ui(enabled, |ui| {
+                            copper_edit = reference_settings::show(ui, &selected, unit, view_id, revision);
+                        });
+                    }
                     if let [footprint] = selected.as_slice() {
                         let enabled = settings_enabled && !state.editing_footprint();
                         let source = (unit, view_id, revision);

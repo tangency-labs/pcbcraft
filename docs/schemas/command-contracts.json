@@ -30081,6 +30081,223 @@
         "type": "object"
       }
     },
+    "pcb.set_footprint_reference_settings": {
+      "params": {
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "set"
+            ]
+          },
+          {
+            "required": [
+              "reset"
+            ]
+          }
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "visible"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "visible"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            },
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "font"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "font"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            },
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "size"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "height_nm"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "stroke_width_nm"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            },
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "rotation"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "rotation"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            },
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "align"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "align"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprints": {
+            "items": {
+              "pattern": "^footprint-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "reset": {
+            "items": {
+              "enum": [
+                "visible",
+                "font",
+                "size",
+                "rotation",
+                "align"
+              ],
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "set": {
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "align": {
+                "enum": [
+                  "start",
+                  "middle",
+                  "end"
+                ],
+                "type": "string"
+              },
+              "font": {
+                "enum": [
+                  "pcbcraft-technical-1",
+                  "pcbcraft-stroke-1"
+                ],
+                "type": "string"
+              },
+              "height_nm": {
+                "maximum": 10000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "rotation": {
+                "maximum": 359,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "stroke_width_nm": {
+                "maximum": 5000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "visible": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "footprints",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_footprint_reference_text": {
       "params": {
         "additionalProperties": false,

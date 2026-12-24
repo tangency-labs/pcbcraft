@@ -384,7 +384,11 @@
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
   editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
   `pcb.tidy_footprint_references` move default references clear of pads, other references and
-  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
+  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)). With several footprints
+  selected, Properties and `pcb.set_footprint_reference_settings` change or reset visibility,
+  font, height, stroke width, rotation and alignment on all of them in one undo step, keeping
+  each position and custom text
+  ([Edit the reference text of several footprints](../pcb/bulk-reference-text.md)).
 - [Preview one proposed shared reference from a placed footprint](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
   in PCB Properties or live/headless MCP, without changing the schematic or printed text.
   Selectable Apply, positional renumbering, other fields and board-driven pin or gate swapping
