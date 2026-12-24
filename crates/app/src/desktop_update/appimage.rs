@@ -49,6 +49,12 @@ impl Target {
         (inode == format!("{}:{}", target.original.device, target.original.inode)).then_some(target)
     }
 
+    /// The image's absolute path, with its folder resolved.
+    #[cfg(not(test))]
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Accept only regular, executable type 2 AppImages at the replacement path.
     fn inspect(path: PathBuf) -> Result<Self, String> {
         let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;

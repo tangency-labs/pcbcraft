@@ -227,6 +227,10 @@ pub struct Preferences {
     /// Check for stable releases at startup and periodically in official desktop packages.
     #[cfg(not(target_arch = "wasm32"))]
     pub check_updates_automatically: bool,
+    /// Offer to add a running Linux AppImage to the application menu at startup. Don’t Ask Again
+    /// and removing the entry turn it off; Help still opens the menu entry dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub offer_appimage_menu_entry: bool,
     /// Show the smoothed frame-rate overlay in the bottom-right corner of the main workspace.
     pub show_frame_rate: bool,
     /// Expand the frame-time graph, histogram and renderer info above the frame-rate readout.
@@ -276,6 +280,8 @@ impl Default for Preferences {
             save_to_project_minutes: 0,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            offer_appimage_menu_entry: true,
             show_frame_rate: false,
             frame_rate_details: false,
             open_manufacturing_after_export: true,
@@ -1947,6 +1953,8 @@ mod tests {
             save_to_project_minutes: 1,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            offer_appimage_menu_entry: false,
             show_frame_rate: true,
             frame_rate_details: true,
             open_manufacturing_after_export: false,
@@ -1965,6 +1973,9 @@ mod tests {
         assert_eq!(Preferences::parse(&removing.to_text()), removing);
         #[cfg(not(target_arch = "wasm32"))]
         assert!(Preferences::parse("{}").check_updates_automatically);
+        // Settings saved before the AppImage menu offer still offer it once.
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(Preferences::parse("{}").offer_appimage_menu_entry);
         // Settings saved before units existed show mils, as the grid did then.
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").units, Unit::Mil);
         // Settings saved before paper keep the grid outside it, as the canvas did then.
@@ -2370,6 +2381,8 @@ mod tests {
             save_to_project_minutes: 10,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            offer_appimage_menu_entry: false,
             show_frame_rate: true,
             frame_rate_details: true,
             open_manufacturing_after_export: false,
@@ -2410,6 +2423,9 @@ mod tests {
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
                 open_manufacturing_after_export: false,
+                // No page reset brings back a declined AppImage menu offer.
+                #[cfg(not(target_arch = "wasm32"))]
+                offer_appimage_menu_entry: false,
                 ..Preferences::default()
             }
         );
@@ -2423,6 +2439,8 @@ mod tests {
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
                 open_manufacturing_after_export: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                offer_appimage_menu_entry: false,
                 ..Preferences::default()
             }
         );

@@ -140,6 +140,13 @@ pub(super) struct Startup {
 }
 
 impl Startup {
+    /// Whether the startup recovery offer has run or has nothing to show, so another startup
+    /// offer can open without hiding it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn settled(&self) -> bool {
+        self.auto_offer == AutoOffer::Done
+    }
+
     /// Start the initial scan without delaying Home or touching the project's normal file jobs.
     pub(super) fn start(dir: Option<backend::Store>, ctx: &egui::Context) -> Self {
         let mut startup = Self { dir, ..Self::default() };
