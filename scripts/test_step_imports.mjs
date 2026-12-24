@@ -45,6 +45,7 @@ test('arguments are checked before a run starts', () => {
     assert.throws(() => parseArgs([...base, '--imports', '2,9']), /1 to 8/);
     assert.throws(() => parseArgs([...base, '--trials', '0']), /--trials/);
     assert.throws(() => parseArgs([...base, '--board', 'nofile']), /NAME=ARTIFACT/);
+    assert.throws(() => parseArgs([...base, '--board', 'distinct=b.json']), /board name distinct is given twice/);
     assert.throws(() => parseArgs([...base, '--fast']), /unknown argument/);
 });
 
@@ -133,22 +134,27 @@ test('a closed DevTools connection rejects pending and later commands at once', 
 test('memory sampling covers the action that starts a build and always stops', async () => {
     const editor = new Editor(null, 'session', {timeoutMs: 5000}, {...CLICKS});
     const events = [];
-    let reports = 0, pss = 100;
+    let reports = 0, pss = 100, requested = 0;
     editor.memory = async () => { events.push('sample'); return pss; };
     editor.mouse = async type => { events.push(type); };
     editor.evaluate = async expression => {
         if (expression.includes('reports.length >')) return reports > 0;
-        return {report: {at: 50, populated_ms: 30}, request: 10, frames: [0, 16, 32, 48]};
+        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, frames: [0, 16, 32, 48]};
     };
     // Memory left over from opening the project is freed while the action runs; the baseline is
-    // the lowest value until the viewer asks for the board, and a later dip does not lower it.
+    // the lowest value until the page asks for the board. A dip after that request, while the
+    // action still polls for it, does not lower the baseline.
     const action = async () => {
         events.push('action');
         pss = 80;
         await sleep(250);
         pss = 300;
-        setTimeout(() => { pss = 50; }, 250);
-        setTimeout(() => { reports = 1; }, 400);
+        requested = performance.timeOrigin + performance.now();
+        await sleep(250);
+        pss = 50;
+        await sleep(250);
+        pss = 300;
+        reports = 1;
         return 4;
     };
     const result = await editor.build(0, 1, action, {orbit: true});
@@ -177,7 +183,7 @@ test('memory sampling covers the action that starts a build and always stops', a
 
 /// Run the script against a stand-in Chrome. Returns its exit, what it printed and what is
 /// left in its temporary folder.
-async function runWithChrome(t, env, extra = []) {
+async function runWithChrome(t, env, extra = [], signal = null) {
     const top = await scratch(t);
     const tmp = path.join(top, 'tmp'), dist = path.join(top, 'web'), out = path.join(top, 'out.json');
     await mkdir(tmp);
@@ -192,6 +198,12 @@ async function runWithChrome(t, env, extra = []) {
         child.stderr.on('data', chunk => { log += chunk; });
         const timer = setTimeout(() => child.kill('SIGKILL'), 20000);
         child.on('exit', (code, signal) => { clearTimeout(timer); resolve({code, signal, log}); });
+        // Signal the run once the stand-in Chrome has started and the run waits on it.
+        if (signal) (async () => {
+            while (!(await readFile(path.join(top, 'pid'), 'utf8').catch(() => ''))) await sleep(25);
+            await sleep(500);
+            child.kill(signal);
+        })();
     });
     const pid = Number(await readFile(path.join(top, 'pid'), 'utf8'));
     let running = true;
@@ -222,4 +234,15 @@ test('a Chrome that exits after it printed its address still lets the run clean 
     assert.deepEqual([run.code, run.signal, run.running, run.left], [1, null, false, []], run.log);
     assert.match(run.report.failure, /could not connect to Chrome/);
     assert.deepEqual(run.report.boards.map(board => board.models), [12]);
+});
+
+test('a run stopped by a signal stops Chrome and removes its files', async t => {
+    const sockets = [];
+    const devtools = createServer(socket => { sockets.push(socket); });
+    await new Promise(resolve => devtools.listen(0, '127.0.0.1', resolve));
+    t.after(() => { for (const socket of sockets) socket.destroy(); devtools.close(); });
+    const env = {FAKE_ADDRESS: `ws://127.0.0.1:${devtools.address().port}/devtools/browser/x`, FAKE_HANG: '1'};
+    const run = await runWithChrome(t, env, [], 'SIGTERM');
+    assert.deepEqual([run.code, run.signal, run.running, run.left], [143, null, false, []], run.log);
+    assert.match(run.log, /RUN STOPPED: SIGTERM/);
 });

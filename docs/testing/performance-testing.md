@@ -1023,8 +1023,11 @@ node tools/performance/step_imports.mjs --chrome /path/to/chrome --dist dist/web
 The script needs Node 22 or later and no packages. It serves `dist/web` on a
 loopback port (only files whose real path is inside that folder), starts Chrome
 headless with an empty profile and drives the editor with real input events at
-1280 × 800. `--timeout-ms` also bounds Chrome's startup; on every way out the
-script stops Chrome, closes the port and removes its temporary folder. Pass `--chrome-arg=...` for flags
+1280 × 800. `--timeout-ms` also bounds Chrome's startup; on every way out,
+`SIGINT` and `SIGTERM` included, the script stops Chrome, closes the port and
+removes its temporary folder. Each `--board` needs its own name. While it runs,
+Chrome's DevTools port is open on loopback without authentication, as with any
+DevTools automation: run it on a machine whose local users you trust. Pass `--chrome-arg=...` for flags
 the machine needs, and record them: they are saved in the report. Every trial
 uses a new browser context, and the limits take turns inside each repetition
 so that drift in the machine's load reaches all of them.
@@ -1040,8 +1043,8 @@ key press that opens the pane to the viewer's request, the intervals between
 animation frames during the build, and Chrome's memory. Memory is the
 proportional set size of the browser and all its child processes, read from
 `/proc` every 100 ms from before the click or key press that starts the phase
-until its report arrives: the lowest value until the viewer asks for the board
-(memory from the previous step is still being freed), the peak and the
+until its report arrives: the lowest value up to the page's request for the
+board (memory from the previous step is still being freed), the peak and the
 difference.
 It is recorded on Linux only. The summary table gives the median and the range
 of each value; the raw trials stay in the JSON report.

@@ -62,6 +62,8 @@ export function parseArgs(argv) {
         else if (flag === '--board') {
             const [name, file] = value().split(/=(.*)/s, 2);
             if (!name || !file) fail('--board takes NAME=ARTIFACT.json');
+            // The name keys the staged copy and the report entry: a second use would hide a board.
+            if (options.boards.some(board => board.name === name)) fail(`board name ${name} is given twice`);
             options.boards.push({name, file});
         } else fail(`unknown argument ${flag}`);
     }
@@ -234,12 +236,17 @@ export class Devtools {
 /// `stop`, which ends Chrome and resolves once it has exited, even if it already had. When
 /// Chrome exits or stays silent for `timeoutMs` before it prints the address, it is stopped
 /// and the promise rejects.
-export async function launch(chrome, extra, profile, timeoutMs = 30000) {
+/// `signal` aborts the launch and stops Chrome at any time.
+export async function launch(chrome, extra, profile, timeoutMs = 30000, signal = undefined) {
     const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
         `--window-size=${VIEWPORT.width},${VIEWPORT.height}`, '--force-device-scale-factor=1', ...extra];
-    const child = spawn(chrome, args, {stdio: ['ignore', 'ignore', 'pipe']});
-    // Made at spawn, so a later wait cannot miss an exit that has already happened.
-    const exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve); });
+    const child = spawn(chrome, args, {stdio: ['ignore', 'ignore', 'pipe'], signal});
+    // Made at spawn, so a later wait cannot miss an exit that has already happened. An error
+    // ends the wait only when no process was started (an abort still waits for the exit).
+    const exited = new Promise(resolve => {
+        child.once('exit', resolve);
+        child.once('error', () => { if (child.pid === undefined) resolve(); });
+    });
     const stop = async () => {
         if (child.exitCode === null && child.signalCode === null) child.kill();
         await exited;
@@ -429,26 +436,24 @@ export class Editor {
     /// Sample process memory from before `action` (the step that makes the viewer ask for a
     /// board; it returns the page time to measure the request from, or null) until report
     /// number `index` arrives, dragging the view in circles meanwhile when `orbit` is set.
-    /// The baseline is the lowest sample until the viewer has asked for the board: memory
-    /// from the previous step can still be freed while the action runs. The sampler stops on
-    /// every path. Returns the report with frame and memory figures.
+    /// The baseline is the lowest sample taken up to the page's request for the board (both
+    /// clocks are wall time): memory from the previous step can still be freed while the
+    /// action runs. The sampler stops on every path. Returns the report with frame and memory
+    /// figures.
     async build(index, chromePid, action, {orbit = false} = {}) {
-        let baseline = await this.memory(chromePid);
-        let peak = baseline, sampling = true, requested = false, pressed = null;
+        const now = () => performance.timeOrigin + performance.now();
+        const samples = [{at: now(), pss: await this.memory(chromePid)}];
+        let sampling = true, pressed = null;
         const sampler = (async () => {
             while (sampling) {
-                const now = await this.memory(chromePid);
-                if (now !== null) {
-                    peak = Math.max(peak ?? 0, now);
-                    if (!requested) baseline = baseline === null ? now : Math.min(baseline, now);
-                }
+                const at = now();
+                samples.push({at, pss: await this.memory(chromePid)});
                 await sleep(100);
             }
         })();
         let clicked;
         try {
             clicked = await action();
-            requested = true;
             const deadline = Date.now() + this.options.timeoutMs;
             if (orbit) {
                 const [x, y] = this.clicks.orbit;
@@ -468,12 +473,17 @@ export class Editor {
                 await sampler;
             }
         }
-        const state = await this.evaluate(`({report: __stepImports.reports[${index}], request: __stepImports.requests[${index}], frames: __stepImports.frames})`);
+        const state = await this.evaluate(`({report: __stepImports.reports[${index}], request: __stepImports.requests[${index}],
+            request_epoch: performance.timeOrigin + __stepImports.requests[${index}], frames: __stepImports.frames})`);
         const {report, request} = state;
+        const known = samples.filter(sample => sample.pss !== null);
+        const before = known.filter((sample, i) => i === 0 || sample.at <= state.request_epoch).map(sample => sample.pss);
+        const baseline = before.length ? Math.min(...before) : null;
+        const peak = known.length ? Math.max(...known.map(sample => sample.pss)) : null;
         const frames = summarize(frameIntervals(state.frames, request, report.at));
         return {...report, at: undefined, click_to_request_ms: clicked == null ? null : request - clicked, orbit,
             frames: frames?.n ?? 0, frame_p95_ms: frames?.p95 ?? null, frame_max_ms: frames?.max ?? null,
-            baseline_pss_mb: baseline, peak_pss_mb: peak, added_pss_mb: peak === null ? null : peak - baseline};
+            baseline_pss_mb: baseline, peak_pss_mb: peak, added_pss_mb: peak === null || baseline === null ? null : peak - baseline};
     }
 }
 
@@ -563,14 +573,27 @@ async function main() {
     const clicks = {...CLICKS, ...(options.clicks ? JSON.parse(await readFile(options.clicks, 'utf8')) : {})};
     const scratch = await mkdtemp(path.join(os.tmpdir(), 'pcbcraft-step-imports-'));
     const trials = [];
-    let fixtures, server, browser, devtools, version, failure;
+    let fixtures, server, browser, launching, devtools, version, failure;
+    // A signal stops Chrome, even while it starts, removes the temporary folder and ends the
+    // command without a report.
+    const abort = new AbortController();
+    const interrupt = async signal => {
+        abort.abort();
+        await launching?.then(started => started.stop(), () => {});
+        await rm(scratch, {recursive: true, force: true, maxRetries: 5});
+        console.error(`RUN STOPPED: ${signal}`);
+        process.exit(128 + os.constants.signals[signal]);
+    };
+    process.once('SIGINT', interrupt);
+    process.once('SIGTERM', interrupt);
     // A failure while setting up stops the command (exit 2) after the cleanup below; a
     // failure during the trials is recorded in the report.
     try {
         if (options.screenshots) await mkdir(options.screenshots, {recursive: true});
         fixtures = await boards(options, scratch);
         server = await serve(options.dist);
-        browser = await launch(options.chrome, options.chromeArgs, path.join(scratch, 'profile'), options.timeoutMs);
+        launching = launch(options.chrome, options.chromeArgs, path.join(scratch, 'profile'), options.timeoutMs, abort.signal);
+        browser = await launching;
         try {
             devtools = await Devtools.connect(browser.address);
             version = await devtools.send('Browser.getVersion');
@@ -593,6 +616,8 @@ async function main() {
         await browser?.stop();
         await server?.close();
         await rm(scratch, {recursive: true, force: true, maxRetries: 5});
+        process.off('SIGINT', interrupt);
+        process.off('SIGTERM', interrupt);
     }
     const build = {};
     for (const name of (await readdir(options.dist)).filter(name => /\.(wasm|js)$/.test(name)).sort()) {
