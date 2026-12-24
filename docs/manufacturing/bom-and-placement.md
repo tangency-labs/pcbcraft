@@ -197,14 +197,34 @@ and footprints in open views. **Export matrix CSV** writes all columns and rows 
 the BOM's natural reference order (R2 before R10), regardless of table sorting, using
 the BOM's CSV quoting rules.
 
-In the schematic, choose **Schematic preview** to mark not-fitted parts and
-substitutes on that canvas. The build name stays on the canvas until you choose
-**Base**. Preview is not saved and does not set the BOM or placement build.
+Drag the left, right or bottom edge of the dialog, or a bottom corner, to resize it;
+the title bar moves it. The table takes the room the dialog gains, and the size is kept
+for the session. When the matrix still has more rows or builds than fit, the
+headings stay above the scrolling rows and **Reference** stays at the left edge while
+the other columns scroll sideways.
 
-Choose **Variant** to target population edits. Type a name and choose **Create
-variant** or **Rename variant**, or **Delete variant**. Select rows (Shift and
-Ctrl/Command select several) and choose **Mark fitted**, **Mark not fitted** or
-**Follow Base**. Each of these that changes the project is one undo step.
+The dialog has two separate build choices, and the table puts a badge beside the
+heading of the column each one names. The badge is apart from the build's name, so a
+build called `Lite (editing)` still reads as its own name:
+
+- **Edit variant** is the variant your edits go to. Its column has the **editing** badge
+  and scrolls into view when you choose it. Type a name and choose **Create variant** or
+  **Rename variant**, or **Delete variant**. Select rows (Shift and Ctrl/Command select
+  several) and choose **Mark fitted**, **Mark not fitted** or **Follow Base**. Each of
+  these that changes the project is one undo step.
+- **Preview on schematic**, in the schematic, marks not-fitted parts and substitutes of
+  one build on that canvas. Its column has the **preview** badge (**editing, preview**
+  when it is also the variant you edit). The build name stays on the
+  canvas until you choose **Base**. Preview is not saved.
+
+Neither choice sets the other, and neither changes the BOM table's **Build**, its
+placement columns or any export.
+
+For live UI automation the dialog publishes `dialog:variants:variant` (and
+`dialog:variants:variant:<UUID>`), `dialog:variants:preview` (and
+`dialog:variants:preview:<UUID>`), the resize grips
+`dialog:variants:resize:left|right|bottom|bottom_left|bottom_right` (drag them with
+`ui.drag`) and `dialog:variants:close`.
 
 In the BOM table, choose the variant as the **Build**. Base is chosen the first time the
 table opens; reopened in the same session, the table keeps the build chosen last. In a variant's table and files, a part the variant does not fit is handled as a
