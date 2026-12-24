@@ -2778,6 +2778,10 @@ impl Command {
         if self.id == board::zones::SET_ZONE {
             schema["not"] = board::zones::set_layer_selector();
         }
+        if self.id == SET_FOOTPRINT_REFERENCE_SETTINGS {
+            // At least one of set and reset, and no setting in both; the handler refuses the same requests.
+            (schema["anyOf"], schema["not"]) = board::reference::bulk::Settings::request_rules();
+        }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
         }

@@ -16,9 +16,6 @@ mod tests;
 /// Change or reset visibility, font, size, rotation and alignment on several footprints, in one undo step.
 pub const SET_REFERENCE_SETTINGS: &str = "pcb.set_footprint_reference_settings";
 
-/// The most refused footprints one message lists before it counts the rest.
-const MAX_NAMED: usize = 16;
-
 /// Values to set on every addressed footprint. An absent value leaves that setting alone.
 /// Height and stroke width are separate here; a footprint keeps its own other half of the pair.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -92,6 +89,26 @@ impl Settings {
             "uniqueItems": true,
             "items": {"type": "string", "enum": ["visible", "font", "size", "rotation", "align"]}
         })
+    }
+
+    /// The cross-field rules of a request, as the `anyOf` and `not` members of the published
+    /// parameter schema: at least one of `set` and `reset`, and no setting in both. A height or a
+    /// stroke width in `set` collides with `size` in `reset`. The handler refuses the same requests.
+    pub(crate) fn request_rules() -> (Value, Value) {
+        let overlaps: Vec<Value> = [
+            (Setting::Visible, &["visible"][..]),
+            (Setting::Font, &["font"]),
+            (Setting::Size, &["height_nm", "stroke_width_nm"]),
+            (Setting::Rotation, &["rotation"]),
+            (Setting::Align, &["align"]),
+        ]
+        .into_iter()
+        .map(|(setting, values)| {
+            let set: Vec<Value> = values.iter().map(|value| json!({"required":[value]})).collect();
+            json!({"required":["set","reset"],"properties":{"set":{"anyOf":set},"reset":{"contains":{"const":setting.name()}}}})
+        })
+        .collect();
+        (json!([{"required":["set"]},{"required":["reset"]}]), json!({"anyOf": overlaps}))
     }
 
     /// Decode a `set` value and reject an empty one, an unknown or null setting and any value
@@ -190,22 +207,17 @@ fn requested(params: &Value) -> Result<(Settings, BTreeSet<Setting>), String> {
     Ok((set, reset))
 }
 
-/// Join refused footprints into one message, listing at most [`MAX_NAMED`] and counting the rest.
-fn named(mut entries: Vec<String>) -> String {
-    let more = entries.len().saturating_sub(MAX_NAMED);
-    entries.truncate(MAX_NAMED);
-    let mut message = entries.join("; ");
-    if more > 0 {
-        message.push_str(&format!("; and {more} more"));
-    }
-    message
+/// Join every refused footprint into one message. None is cut or counted, so a caller can fix or
+/// deselect each of them before it repeats the edit; the request's footprint limit bounds the text.
+fn named(entries: Vec<String>) -> String {
+    entries.join("; ")
 }
 
 impl Session {
     /// Change or reset shared reference text settings on every addressed footprint as one undo step.
     /// Positions and custom printed words are never changed. A stale revision, an unknown board or
     /// footprint, an invalid request, or a footprint that cannot take the result refuses the whole
-    /// edit; the refusal names each footprint and its reason. A request that changes nothing is
+    /// edit; the refusal names every such footprint and its reason. A request that changes nothing is
     /// accepted without an undo step.
     pub(crate) fn set_footprint_reference_settings(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;

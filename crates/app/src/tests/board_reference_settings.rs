@@ -108,6 +108,17 @@ fn properties_edit_reference_settings_of_several_footprints() {
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 
+    // Escape drops a typed height: no edit, the selection stays and the field shows Mixed again.
+    let revision = h.state().session.revision();
+    click(&mut h, target("height"));
+    input(&mut h, "ui.text", json!({"window":0,"text":"3"}));
+    assert_eq!(h.get_by_label("Reference height").value().as_deref(), Some("3"));
+    input(&mut h, "ui.key", json!({"window":0,"key":"Escape"}));
+    assert_eq!((h.state().session.revision(), h.state().message.clone()), (revision, None), "Escape applied the typed height");
+    assert_eq!((local(&h, &first), local(&h, &second)), (old_first.clone(), old_second.clone()));
+    assert_eq!(h.state().views.active.board.selection.len(), 2);
+    assert_eq!(h.get_by_label("Reference height").value().as_deref(), Some(""));
+
     // A typed height replaces "Mixed" on both; each footprint keeps its own stroke width.
     enter(&mut h, target("height"), "2");
     assert_eq!(h.state().message, None);

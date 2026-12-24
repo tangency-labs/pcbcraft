@@ -208,3 +208,63 @@ fn discovery_lists_the_settings_and_resets() {
     assert_eq!(schema["properties"]["font"], Text::schema()["properties"]["font"]);
     assert_eq!(Settings::reset_schema()["items"]["enum"], json!(["visible", "font", "size", "rotation", "align"]));
 }
+
+/// A refusal names every footprint, however many there are: each unknown ID, and each footprint
+/// that cannot take the result together with its reason. Nothing is cut or counted.
+#[test]
+fn a_refusal_names_every_footprint_however_many() {
+    let mut session = routed_fixture();
+    let ids = ids(&session);
+    for id in &ids {
+        single(&mut session, id, json!({"size":{"height_nm":1_000_000,"stroke_width_nm":400_000}}), None);
+    }
+    let (before, revision) = (saved(&session), session.revision());
+
+    let unknown: Vec<String> = (1..=19).map(|index| format!("footprint-{}", 900_000 + index)).collect();
+    let refusal = bulk(&mut session, &unknown, json!({"set":{"visible":false}})).unwrap_err().to_string();
+    for id in &unknown {
+        assert!(refusal.contains(id.as_str()), "{id} is missing: {refusal}");
+    }
+    assert!(!refusal.contains("more"), "{refusal}");
+
+    let refusal = bulk(&mut session, &ids, json!({"set":{"height_nm":500_000}})).unwrap_err().to_string();
+    for id in &ids {
+        let reference = view(&session).footprint(id).unwrap().reference.into_owned();
+        assert!(refusal.contains(&format!("{reference} ({id}): Text height must be positive")), "{id} is missing: {refusal}");
+    }
+    assert_eq!((saved(&session), session.revision()), (before, revision));
+
+    let entries: Vec<String> = (1..=17).map(|index| format!("R{index} (footprint-{index}): reason {index}")).collect();
+    let message = named(entries.clone());
+    for entry in &entries {
+        assert!(message.contains(entry.as_str()), "{entry} is missing: {message}");
+    }
+    assert!(!message.contains("more"), "{message}");
+}
+
+/// The published schema states the rules the handler enforces: an edit needs `set` or `reset`,
+/// and no setting may be in both. Height or stroke width in `set` collides with `size` in `reset`.
+/// The committed snapshot says the same.
+#[test]
+fn the_schema_requires_an_edit_and_keeps_set_and_reset_apart() {
+    let params = crate::command(SET_REFERENCE_SETTINGS).unwrap().to_json()["params"].clone();
+    assert_eq!(params["anyOf"], json!([{"required":["set"]},{"required":["reset"]}]));
+    let overlaps = params["not"]["anyOf"].as_array().cloned().unwrap_or_default();
+    assert!(overlaps.iter().all(|rule| rule["required"] == json!(["set", "reset"])));
+    let pairs: Vec<(Value, Value)> =
+        overlaps.iter().map(|rule| (rule["properties"]["reset"]["contains"]["const"].clone(), rule["properties"]["set"]["anyOf"].clone())).collect();
+    let one = |name: &str| json!([{"required":[name]}]);
+    assert_eq!(
+        pairs,
+        [
+            (json!("visible"), one("visible")),
+            (json!("font"), one("font")),
+            (json!("size"), json!([{"required":["height_nm"]},{"required":["stroke_width_nm"]}])),
+            (json!("rotation"), one("rotation")),
+            (json!("align"), one("align")),
+        ]
+    );
+    let snapshot: Value = serde_json::from_str(include_str!("../../../../../../docs/schemas/command-contracts.json")).unwrap();
+    let contract = &snapshot["commands"][SET_REFERENCE_SETTINGS]["params"];
+    assert_eq!((&contract["anyOf"], &contract["not"]), (&params["anyOf"], &params["not"]));
+}

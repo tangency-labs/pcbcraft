@@ -30084,6 +30084,137 @@
     "pcb.set_footprint_reference_settings": {
       "params": {
         "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "set"
+            ]
+          },
+          {
+            "required": [
+              "reset"
+            ]
+          }
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "visible"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "visible"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            },
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "font"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "font"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            },
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "size"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "height_nm"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "stroke_width_nm"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            },
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "rotation"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "rotation"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            },
+            {
+              "properties": {
+                "reset": {
+                  "contains": {
+                    "const": "align"
+                  }
+                },
+                "set": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "align"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "set",
+                "reset"
+              ]
+            }
+          ]
+        },
         "properties": {
           "board": {
             "format": "uuid",

@@ -130,6 +130,11 @@ fn committed<T>(
         }
         // egui drops focus on Escape before the board's shortcuts run; keep Escape for the field.
         let escaped = response.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if response.has_focus() && !escaped {
+            // Without this lock egui takes the focus on Escape before the field sees the key, and the board clears the selection.
+            let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() };
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
+        }
         if escaped {
             response.surrender_focus();
             draft = fresh();

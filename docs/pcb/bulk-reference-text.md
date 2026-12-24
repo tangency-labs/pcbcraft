@@ -44,7 +44,9 @@ The edit applies to every selected footprint or to none. If one of them cannot
 take the result, nothing changes and the message names each such footprint with
 its reason, for example a stroke width that is more than half the new height,
 or a placement without a native footprint definition. Fix or deselect the named
-footprints and repeat the edit.
+footprints and repeat the edit. The message names every one of them, however
+many there are. The status bar cuts a long message to its width; hold the
+pointer over it to read all of it.
 
 A footprint whose definition has no silkscreen reference lettering stays
 without printed reference text when you change its font, size, rotation or
@@ -60,14 +62,33 @@ the `footprints` list, `expected_revision` and at least one of:
 - `reset`: the settings to return to their inherited value, from `visible`,
   `font`, `size`, `rotation` and `align`.
 
-A setting cannot be in both. A stale revision, an unknown footprint or a
-footprint that cannot take the result refuses the whole request; the refusal
-lists the footprints. A request that changes nothing adds no undo step.
+A setting cannot be in both, and a height or stroke width in `set` cannot be
+combined with `size` in `reset`. The command schema states both rules.
+
+An unknown footprint, or a footprint that cannot take the result, refuses the
+whole request. The refusal names every such footprint: each unknown ID, or each
+footprint with its reason. None is left out or counted.
+
+A stale `expected_revision` is a different refusal. It is checked before the
+footprints, so it names none of them; it reports the current revision. Inspect
+the board again and repeat the request with that revision.
+
+A request that changes nothing adds no undo step.
 
 ```json
 {"footprints": ["footprint-3", "footprint-4"], "set": {"height_nm": 800000}, "reset": ["font"], "expected_revision": 12}
 ```
 
 The Properties rows and their options are live targets named
-`reference_settings:{view}:{setting}`, with `:reset` for a row's Reset and
-`reference_settings:{view}:reset_all`.
+`reference_settings:{view}:{setting}`, where the setting is `visible`, `font`,
+`height`, `stroke_width`, `rotation` or `align`. A dropdown option adds
+`:{choice}`.
+
+| Reset | Live target |
+| --- | --- |
+| Visibility, Font, Rotation, Alignment | `reference_settings:{view}:{setting}:reset` |
+| Height and stroke width, on the Height row | `reference_settings:{view}:size:reset` |
+| Reset all | `reference_settings:{view}:reset_all` |
+
+Height and stroke width reset as one pair, so there is no `height:reset`
+target, and the Stroke row has no Reset of its own.

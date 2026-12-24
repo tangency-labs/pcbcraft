@@ -5035,7 +5035,7 @@ export interface CommandSignatures {
       "y_nm": number;
     };
   }): unknown;
-  "pcb.set_footprint_reference_settings"(options: {
+  "pcb.set_footprint_reference_settings"(options: ({
     "board"?: string;
     "expected_revision": number;
     "footprints": Array<string>;
@@ -5048,7 +5048,11 @@ export interface CommandSignatures {
       "stroke_width_nm"?: number;
       "visible"?: boolean;
     };
-  }): unknown;
+  } & ({
+    "set": unknown;
+  } | {
+    "reset": unknown;
+  }))): unknown;
   "pcb.set_footprint_reference_text"(options: {
     "appearance": ({
       "align"?: ("start" | "middle" | "end");
