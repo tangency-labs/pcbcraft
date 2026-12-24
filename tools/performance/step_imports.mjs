@@ -279,7 +279,11 @@ export async function launch(chrome, extra, profile, timeoutMs = 30000, signal =
         if (child.exitCode === null && child.signalCode === null) child.kill();
         if (await within(STOP_GRACE_MS)) return;
         child.kill('SIGKILL');
-        if (!(await within(STOP_GRACE_MS))) console.error(`Chrome (process ${child.pid}) did not exit after SIGKILL; stop it by hand.`);
+        if (await within(STOP_GRACE_MS)) return;
+        console.error(`Chrome (process ${child.pid}) did not exit after SIGKILL; stop it by hand.`);
+        // Let the run exit without it.
+        child.stderr.destroy();
+        child.unref();
     };
     let timer;
     try {
