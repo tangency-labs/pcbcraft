@@ -25,9 +25,9 @@ pub mod hierarchy;
 mod notes;
 pub mod project_settings;
 pub mod symbol_library;
-mod symbols;
+pub(crate) mod symbols;
 mod text_variables;
-mod wiring;
+pub(crate) mod wiring;
 
 #[cfg(test)]
 mod tests;
@@ -1406,7 +1406,7 @@ fn newest<T>(items: &[T], ordinal: impl Fn(&T) -> u64, before: u64) -> Option<&T
 }
 
 /// The loader's message for one file, from `library.list_sources`.
-fn diagnostic(list: &Value, file: &str) -> Option<String> {
+pub(crate) fn diagnostic(list: &Value, file: &str) -> Option<String> {
     let mut found = None;
     let mut visit = |value: &Value| {
         if value.get("file").and_then(Value::as_str) == Some(file) {

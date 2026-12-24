@@ -2327,6 +2327,29 @@ fixture is built through PCBcraft authoring/library/project commands. No externa
 EDA implementation, artwork, dependency or native format was added; curved board
 drawing authoring reuses the model merged in #1097.
 
+## EasyEDA Pro board reader and import
+
+`crates/easyeda` and `crates/engine/src/easyeda_import.rs` implement the EasyEDA Pro
+`.epru` reader and native board conversion from the public EasyEDA Pro format
+reference and JSON schemas at <https://prodocs.easyeda.com/en/format/> and from
+black-box inspection of a user-supplied `.epro2`/`.epru` sample. No EasyEDA
+implementation source, headers, tests or source-derived fixtures were read or
+copied. The `.epru` sample is not embedded in the repository. The `zip` crate is
+already used by PCBcraft under its MIT/Apache-2.0 license; no new third-party code
+was added for this reader beyond that dependency registration. The schematic import
+(`crates/easyeda/src/sch.rs`, `crates/engine/src/easyeda_import/schematic.rs`) follows the
+same sources, studied black-box on two user-supplied multi-page `.epro2` projects that are
+not committed; it reuses PCBcraft's own KiCad-import wire planning and symbol helpers.
+
+## EasyEDA Pro schematic export
+
+`crates/engine/src/easyeda_export.rs` writes EasyEDA Pro `.epru`/`.epro2` schematic
+documents from the public format reference at <https://prodocs.easyeda.com/en/format/>
+and black-box inspection of user-supplied `.epro2` files (record shapes, units, axes and
+pin rotation). No EasyEDA or other EDA implementation source, headers, tests or
+source-derived fixtures were read or copied, the samples are not committed, and all test
+fixtures are synthetic. No new dependencies were added.
+
 ## Shared Craft plugin host
 
 `craft-plugin` and `craft-plugin-wasm` are consumed from

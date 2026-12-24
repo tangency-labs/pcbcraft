@@ -23,6 +23,8 @@ pub(crate) enum Then {
     OpenExample(&'static str),
     #[cfg(not(target_arch = "wasm32"))]
     ImportKiCad,
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportEasyEDA,
     /// Pick a project to start a new one from.
     #[cfg(not(target_arch = "wasm32"))]
     NewFromTemplate,
@@ -176,6 +178,20 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Drop a KiCad or EasyEDA "Loading" dialog once no file job runs. The job's own result
+    /// replaces the dialog; an abandoned or cancelled job leaves none, and this runs on the
+    /// unpainted tick so a minimized window does not keep refusing commands behind it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear_idle_import_loading(&mut self) {
+        let loading = matches!(
+            self.dialog,
+            Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) | Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Loading)
+        );
+        if loading && !self.files.busy() {
+            self.dialog = Dialog::None;
+        }
+    }
+
     /// Close at once while a save still runs, as the person chose in the Close Project wait. The
     /// process ends with the worker: an archive is replaced atomically and a folder save's journal
     /// completes or rolls back on the next open, so the project on disk is the earlier or the
@@ -209,6 +225,8 @@ impl PcbApp {
             Then::OpenExample(id) => self.begin_example_open(id, ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::ImportKiCad => self.pick_kicad_source(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Then::ImportEasyEDA => self.pick_easyeda_source(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::NewFromTemplate => self.pick_template(ctx),
             #[cfg(not(target_arch = "wasm32"))]

@@ -222,6 +222,16 @@ impl Connectivity {
         self.by_terminal.get(&terminal).copied()
     }
 
+    /// The row index of the net holding a wire endpoint, as [`Self::net_index_for`] does for a
+    /// terminal.
+    pub(crate) fn net_index_of(&self, end: WireEndpoint) -> Option<usize> {
+        match end {
+            WireEndpoint::Terminal(terminal) => self.net_index_for(terminal),
+            WireEndpoint::Junction(id) => self.junctions.iter().position(|junctions| junctions.contains(&id)),
+            other => self.interfaces.iter().position(|interfaces| interfaces.contains(&other)),
+        }
+    }
+
     /// Find the connected group for a terminal without walking the schematic.
     pub fn net_for(&self, terminal: Terminal) -> Option<&[Terminal]> {
         self.by_terminal.get(&terminal).map(|&index| self.nets[index].as_slice())

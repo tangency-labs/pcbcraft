@@ -110,6 +110,8 @@ supported versions and deferred work before extending a format or consumer.
 | Length-matching groups | [Board-scoped groups, commands and storage](formats/matching-groups.md) · [evaluation against routed lengths](formats/matching-groups.md#evaluating-groups) · [Matching groups window](pcb/net-class-editor.md#matching-groups) |
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) · [Symbol libraries](libraries/kicad-symbol-libraries.md): reader and per-symbol conversion, without UI |
 | Altium interchange | [Import one ASCII schematic](altium-import.md) · [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders, inventory, single-sheet net membership, loss reporting and a synthetic size benchmark |
+| EasyEDA Pro interchange | [Overview](formats/easyeda-pro-interchange.md) · [EasyEDA Pro board and schematic reader and import](formats/easyeda-pro-reader.md): `.epru`/`.epro2` framing, supported board/footprint and schematic conversion, reported omissions and refusals · [Board export](formats/easyeda-pro-export.md): `pcb.export_easyeda_pro` and `pcbcraft-cli export-easyeda` |
+| EasyEDA Pro schematic export | [Schematic export, observed format and unverified areas](formats/easyeda-pro-schematic-export.md) |
 | Specctra interchange | [DSN export for external autorouters](formats/specctra-dsn-export.md) |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
 | Schematic document output | [Schematic PDF](manufacturing/schematic-pdf.md) |

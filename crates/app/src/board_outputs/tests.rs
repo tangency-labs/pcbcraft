@@ -6,6 +6,29 @@ fn capture(text: &str) -> Result<Archive, String> {
     Archive::new(&[pcbcraft_engine::board::fabrication::Output { name: "board.gbr".into(), contents: text.into() }])
 }
 
+/// A save aimed inside the open folder project writes nothing, and the project still opens.
+#[test]
+fn a_destination_inside_the_project_folder_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Project");
+    let mut session = pcbcraft_engine::Session::default();
+    session.apply("project.new", &serde_json::json!({})).unwrap();
+    let documents = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    pcbcraft_storage::save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+    for name in ["out.epru", "sheets/out.epru"] {
+        let path = root.join(name);
+        assert!(publish_outside(&path, b"rows", Some(&root), None).is_err(), "{name}");
+        // A project opened after the save started is protected too.
+        let current = std::sync::RwLock::new(Some(root.clone()));
+        assert!(publish_outside(&path, b"rows", None, Some(&current)).is_err(), "{name}");
+        assert!(!path.exists(), "{name}");
+    }
+    pcbcraft_storage::preview(&root).unwrap();
+    let outside = dir.path().join("out.epru");
+    publish_outside(&outside, b"rows", Some(&root), None).unwrap();
+    assert_eq!(fs::read(outside).unwrap(), b"rows");
+}
+
 /// Compare after rename: a case alias still names the new file, a separate hard link does not.
 #[test]
 fn destination_identity_follows_the_published_entry() {

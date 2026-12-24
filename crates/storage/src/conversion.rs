@@ -54,6 +54,13 @@ pub fn convert(source: &Path, destination: &Path, encoding: Encoding) -> Result<
 /// destinations Windows reads as a device are refused on that platform.
 /// The project's layout is prepared as the editor's first Save prepares it, so opening the
 /// result and saving it unchanged rewrites nothing.
+///
+/// Failure can leave the destination behind. Folder publication creates the destination folder
+/// before staging its save journal, so an interruption can leave a reserved folder that needs
+/// recovery or is empty, and a later failure can leave a committed journal a normal open
+/// replays. Packed publication installs the archive before syncing its parent folder, so a
+/// sync failure can return an error after the archive is visible. Any such destination blocks a
+/// same-path retry; callers should open or verify it, or choose a new unused destination.
 pub fn create(project: Arc<Project>, destination: &Path, encoding: Encoding) -> Result<(), String> {
     let destination = canonical_destination(destination)?;
     refuse_existing(&destination, "Choose an unused destination; existing files and folders are never replaced.")?;

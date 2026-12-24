@@ -146,6 +146,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::dxf::EXPORT_DXF
             | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::easyeda_export::EXPORT_EASYEDA_PRO
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::CHECK_OUTPUT_ORIGINS
@@ -167,6 +168,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::SHEET_OVERVIEW
             | crate::page_references::LIST
             | crate::schematic_pdf::EXPORT_PDF
+            | crate::easyeda_export::EXPORT_SCHEMATIC
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET

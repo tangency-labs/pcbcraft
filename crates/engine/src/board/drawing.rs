@@ -33,7 +33,7 @@ pub(crate) const MAX_POINTS: usize = 256;
 pub(crate) const MAX_TOTAL_POINTS: usize = 4096;
 pub(crate) const MAX_FILLED_POINTS: usize = 2048;
 pub(crate) const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
-const MAX_TOTAL_TEXT_CHARS: usize = 4096;
+pub(crate) const MAX_TOTAL_TEXT_CHARS: usize = 4096;
 const MAX_TOTAL_CODE_BYTES: usize = 8192;
 
 /// One circular-arc edge on a drawing, replacing the straight segment from `points[edge]` to
