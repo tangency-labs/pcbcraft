@@ -5,7 +5,7 @@
 
 use std::{
     fs::{self, Permissions},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -14,12 +14,17 @@ const PACKAGER: &str = env!("CARGO_BIN_EXE_pcbcraft-appimage");
 /// The SquashFS compression ID of zlib, the one method every SquashFS reader must support.
 const ZLIB: u16 = 1;
 
-/// Build an AppDir whose AppRun reports how it was started, and pack it into `image`.
+/// Build an AppDir whose AppRun reports how it was started, and pack it into `image`. The
+/// identity that the runtime offers for an in-place update goes to standard error.
 fn pack(work: &Path) -> PathBuf {
     let appdir = work.join("Sample.AppDir");
     fs::create_dir_all(appdir.join("usr/share")).unwrap();
     fs::write(appdir.join("usr/share/notice.txt"), "notice ".repeat(4096)).unwrap();
-    fs::write(appdir.join("AppRun"), "#!/bin/sh\nprintf '%s|%s|' \"$APPIMAGE\" \"$*\"\ncat \"$APPDIR/usr/share/notice.txt\"\n").unwrap();
+    fs::write(
+        appdir.join("AppRun"),
+        "#!/bin/sh\nprintf '%s|%s|' \"$APPIMAGE\" \"$*\"\ncat \"$APPDIR/usr/share/notice.txt\"\nprintf '%s' \"$PCBCRAFT_APPIMAGE_INODE\" >&2\n",
+    )
+    .unwrap();
     fs::set_permissions(appdir.join("AppRun"), Permissions::from_mode(0o755)).unwrap();
     let image = work.join("sample.AppImage");
     let packed = Command::new(PACKAGER).arg("pack").arg(&appdir).arg(&image).output().unwrap();
@@ -46,10 +51,11 @@ fn payload_offset(image: &[u8]) -> usize {
     usize::try_from(section_offset + entry_size * count).unwrap()
 }
 
-/// Run `program` with its temporary files kept inside the test folder.
+/// Run `program` with its temporary files kept inside the test folder, and with an update
+/// identity left over from another session.
 fn run(program: &Path, work: &Path, target: Option<&Path>, args: &[&str]) -> Output {
     let mut command = Command::new(program);
-    command.args(args).env("TMPDIR", work).env_remove("TARGET_APPIMAGE");
+    command.args(args).env("TMPDIR", work).env_remove("TARGET_APPIMAGE").env("PCBCRAFT_APPIMAGE_INODE", "stale");
     if let Some(target) = target {
         command.env("TARGET_APPIMAGE", target);
     }
@@ -73,6 +79,9 @@ fn the_image_starts_its_own_payload() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let expected = format!("{}|--cli --version|{}", image.display(), "notice ".repeat(4096));
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    // A started image names its own file for an in-place update.
+    let metadata = fs::metadata(&image).unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stderr), format!("{}:{}", metadata.dev(), metadata.ino()));
 
     // An image that carries its own marker ignores a variable left over from another launch.
     let output = run(&image, work.path(), Some(&work.path().join("missing.AppImage")), &["--cli", "--version"]);
@@ -93,6 +102,8 @@ fn a_runtime_copy_starts_the_image_named_by_the_launcher() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let expected = format!("{}|--cli --version|{}", image.display(), "notice ".repeat(4096));
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    // The copy does not run the image as its own program, so it offers no in-place update of it.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 
     let offset = run(&copy, work.path(), Some(&image), &["--appimage-offset"]);
     assert!(offset.status.success(), "{}", String::from_utf8_lossy(&offset.stderr));

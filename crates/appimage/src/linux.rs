@@ -26,6 +26,7 @@ pub(super) fn run() -> Result<u8> {
     let mut exe = std::env::current_exe()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let target = std::env::var_os(TARGET).filter(|path| !path.is_empty()).map(PathBuf::from);
+    let mut own = true;
     if let Some(target) = target
         && header[8..11] != *MARKER
     {
@@ -35,6 +36,7 @@ pub(super) fn run() -> Result<u8> {
         }
         // The application gets the absolute path of the image file, as from a direct start.
         exe = fs::canonicalize(&target)?;
+        own = false;
     }
     let offset = payload_offset(&header)?;
     if &header[8..11] == MARKER {
@@ -52,8 +54,8 @@ pub(super) fn run() -> Result<u8> {
                 }
                 Ok(0)
             }
-            [first, rest @ ..] if first == "--appimage-extract-and-run" => launch(image, offset, &exe, rest),
-            _ => launch(image, offset, &exe, &args),
+            [first, rest @ ..] if first == "--appimage-extract-and-run" => launch(image, offset, &exe, rest, own),
+            _ => launch(image, offset, &exe, &args, own),
         }
     } else if let [command, appdir, output] = args.as_slice()
         && command == "pack"
@@ -161,16 +163,19 @@ fn unpack(image: File, offset: u64, into: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Keep the AppDir alive until the editor exits and identify the actual image inode to the updater.
-fn launch(image: File, offset: u64, exe: &Path, args: &[impl AsRef<OsStr>]) -> Result<u8> {
+/// Keep the AppDir alive until the editor exits. Identify the image inode to the updater only
+/// when the image runs as this program (`own`): Linux refuses writes to the file of a running
+/// program, and gives no such hold on an image that a launcher names.
+fn launch(image: File, offset: u64, exe: &Path, args: &[impl AsRef<OsStr>], own: bool) -> Result<u8> {
+    const INODE: &str = "PCBCRAFT_APPIMAGE_INODE";
     let metadata = image.metadata()?;
     let unpacked = tempfile::Builder::new().prefix("pcbcraft-appimage-").tempdir()?;
     unpack(image, offset, unpacked.path())?;
-    let status = Command::new(unpacked.path().join("AppRun"))
-        .args(args)
-        .env("APPIMAGE", exe)
-        .env("APPDIR", unpacked.path())
-        .env("PCBCRAFT_APPIMAGE_INODE", format!("{}:{}", metadata.dev(), metadata.ino()))
-        .status()?;
+    let mut command = Command::new(unpacked.path().join("AppRun"));
+    command.args(args).env("APPIMAGE", exe).env("APPDIR", unpacked.path()).env_remove(INODE);
+    if own {
+        command.env(INODE, format!("{}:{}", metadata.dev(), metadata.ino()));
+    }
+    let status = command.status()?;
     Ok(status.code().or_else(|| status.signal().map(|signal| 128 + signal)).and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
 }
