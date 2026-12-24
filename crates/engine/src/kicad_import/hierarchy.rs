@@ -678,9 +678,10 @@ pub fn import_with_progress(
     if let [root] = occurrences
         && root.source.sheets.is_empty()
     {
-        let (mut imported, _) = super::import_sheet((*root.source).clone(), name, None, &[], &mut super::PlacementState::default(), progress)
+        let (mut imported, nets) = super::import_sheet((*root.source).clone(), name, None, &[], &mut super::PlacementState::default(), progress)
             .map_err(super::Blocked::into_error)?;
         super::text_variables::finish(&mut imported, settings)?;
+        check_shared_pins(&nets, &imported.project).map_err(|refusals| refusals.into_error(super::SCHEMATIC_REFUSED, &imported.report))?;
         return Ok(imported);
     }
     let structure = build_sheet_structure(occurrences, name).map_err(|error| {
@@ -696,7 +697,7 @@ pub fn import_with_progress(
     let mut project = Arc::new(structure);
     let sheets = project.sheets().map(|sheet| sheet.target).collect::<Vec<_>>();
     let mut report = Report::default();
-    let mut source = Vec::new();
+    let mut source = SheetNets::new();
     let mut placement = super::PlacementState {
         reserved: occurrences
             .iter()
@@ -759,18 +760,32 @@ pub fn import_with_progress(
         refusals.skip_check("connections between sheets");
         return Err(refusals.into_error(super::SCHEMATIC_REFUSED, &report));
     }
+    check_shared_pins(&source, &project).map_err(|refusals| refusals.into_error(super::SCHEMATIC_REFUSED, &report))?;
     verify_nets(source, &project)?;
     let mut imported = Imported { project, report };
     super::text_variables::finish(&mut imported, settings)?;
     Ok(imported)
 }
 
+/// One thing a KiCad net reaches or is named by. Equal contacts are always on one net.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Contact {
+    /// A part's pin, by native component and pin number.
     Terminal(u64, String),
+    /// One placed unit's copy of a part's pin. Units can wire their copies of a pin they share
+    /// apart, so copies of one pin are only equal within a unit.
+    Copy {
+        symbol: u64,
+        component: u64,
+        number: String,
+        /// The part's reference in the file.
+        reference: String,
+    },
     Interface(u64),
+    /// The net of every global label and power symbol of this name, on any sheet.
     Global(String),
-    Power(String),
+    /// A name that stays on its sheet, by the sheet's position in the project.
+    Local(usize, String),
 }
 
 /// Resolve KiCad's wired components separately on each source sheet. Explicit interface IDs and
@@ -779,6 +794,9 @@ pub(super) enum Contact {
 /// `segments` must be the authored wiring, without the stubs of `moved`; a sheet pin that
 /// [`enlarge_sheet_symbols`] moved is resolved at its authored position. The result is then the
 /// partition the KiCad source defines, which the imported wiring, stubs included, must match.
+///
+/// Each group also holds the names its net has on this sheet. Pins are [`Contact::Copy`], so
+/// units that wire a shared pin apart stay in separate groups for [`check_shared_pins`].
 pub(super) fn source_nets(
     schematic: &Schematic,
     segments: &[wiring::Segment],
@@ -789,23 +807,20 @@ pub(super) fn source_nets(
     moved: &[MovedPin],
 ) -> Result<SheetNets, CommandError> {
     let mut contacts = wiring::Contacts { pins: Vec::new(), labels: Vec::new(), power: Vec::new() };
+    let on_sheet = |name: String| Contact::Local(sheet.sheet_index, name);
     let mut cuts: BTreeSet<_> = schematic.junctions.iter().map(|marker| marker.at).collect();
     for part in placed {
         let symbol = &schematic.symbols[part.source];
         let power = converted.get(symbol.lib_symbol.as_str()).and_then(|converted| converted.power_terminal.as_deref());
         for (number, point) in &part.pins {
-            let key = Contact::Terminal(part.component, number.clone());
+            let key = Contact::Copy { symbol: part.symbol, component: part.component, number: number.clone(), reference: symbol.reference.clone() };
             if power == Some(number.as_str())
                 && let Some(name) = symbol.property("Value")
             {
-                let local = schematic.lib_symbols.get(&symbol.lib_symbol).is_some_and(|lib| lib.power_local);
-                if local {
-                    contacts.labels.push(("local", name.to_owned(), *point));
-                } else {
-                    contacts.pins.push((Contact::Power(name.to_owned()), *point));
-                    if super::has_local_label(schematic, name) {
-                        contacts.labels.push(("local", name.to_owned(), *point));
-                    }
+                // On its own sheet a power symbol of either kind joins labels and ports of its name.
+                contacts.pins.push((on_sheet(name.to_owned()), *point));
+                if !schematic.lib_symbols.get(&symbol.lib_symbol).is_some_and(|lib| lib.power_local) {
+                    contacts.pins.push((Contact::Global(name.to_owned()), *point));
                 }
             }
             contacts.pins.push((key, *point));
@@ -815,7 +830,7 @@ pub(super) fn source_nets(
         if label.kind == LabelKind::Global {
             contacts.pins.push((Contact::Global(label.name.clone()), label.at));
         }
-        contacts.labels.push(("local", label.name.clone(), label.at));
+        contacts.pins.push((on_sheet(label.name.clone()), label.at));
         cuts.insert(label.at);
     }
     for (end, point) in sheet.hierarchy_endpoints() {
@@ -832,15 +847,16 @@ pub(super) fn source_nets(
             .find(|label| label.name == *name)
             .ok_or_else(|| CommandError::InvalidParams(format!("Missing native port for {name:?}.")))?;
         contacts.pins.push((Contact::Interface(label.id), *point));
-        contacts.labels.push(("local", name.clone(), *point));
+        contacts.pins.push((on_sheet(name.clone()), *point));
     }
     cuts.extend(contacts.pins.iter().map(|(_, point)| *point));
     Ok(wiring::kicad_nets(&wiring::split(segments, &cuts), &contacts))
 }
 
-fn verify_nets(source: Vec<BTreeSet<Contact>>, project: &Project) -> Result<(), CommandError> {
+/// Merge the groups that share a contact, such as a port or a global name on several sheets.
+fn joined(groups: impl IntoIterator<Item = BTreeSet<Contact>>) -> Vec<BTreeSet<Contact>> {
     let mut neighbors = BTreeMap::<Contact, Vec<Contact>>::new();
-    for group in source {
+    for group in groups {
         if let Some(first) = group.first().cloned() {
             neighbors.entry(first.clone()).or_default();
             for contact in group.into_iter().skip(1) {
@@ -849,18 +865,101 @@ fn verify_nets(source: Vec<BTreeSet<Contact>>, project: &Project) -> Result<(), 
             }
         }
     }
-    let mut expected = BTreeSet::new();
+    let mut out = Vec::new();
     while let Some(first) = neighbors.first_key_value().map(|(key, _)| key.clone()) {
         let mut pending = vec![first];
         let mut group = BTreeSet::new();
         while let Some(key) = pending.pop() {
             if let Some(next) = neighbors.remove(&key) {
-                if matches!(key, Contact::Terminal(..) | Contact::Interface(_)) {
-                    group.insert(key);
-                }
+                group.insert(key);
                 pending.extend(next);
             }
         }
+        out.push(group);
+    }
+    out
+}
+
+/// Refuse a file whose units wire a pin they share to differently named nets, naming each such
+/// part and pin with both nets. KiCad keeps those nets apart, but the pin is one pad on the
+/// board and one native terminal, so importing would merge them and drop a name.
+///
+/// `source` is every sheet's [`source_nets`]. Its groups with a name in common are one net, and
+/// two nets may share a pin unless both are named. Nets are joined pin by pin, so two names that
+/// meet only through unnamed nets are refused too, at the pin that brings them together.
+/// `project` must already hold the file's text variables: names are compared as those spell
+/// them, before any net is joined.
+pub(super) fn check_shared_pins(source: &SheetNets, project: &Project) -> Result<(), super::Refusals> {
+    let resolved = |name: &str| project.resolved_net_name(name).into_owned();
+    let nets = joined(source.iter().map(|net| {
+        let contacts = net.iter().map(|contact| match contact {
+            Contact::Global(name) => Contact::Global(resolved(name)),
+            Contact::Local(sheet, name) => Contact::Local(*sheet, resolved(name)),
+            other => other.clone(),
+        });
+        contacts.collect()
+    }));
+    // One name of each net, with the sheet it stays on. Different nets never share a name here.
+    let mut names: Vec<Option<(Option<usize>, &str)>> = Vec::new();
+    let mut pins = BTreeMap::<(u64, &str), (&str, BTreeSet<usize>)>::new();
+    for (index, net) in nets.iter().enumerate() {
+        let mut named = None;
+        for contact in net {
+            match contact {
+                Contact::Global(name) => named = named.or(Some((None, name.as_str()))),
+                Contact::Local(sheet, name) => named = named.or(Some((Some(*sheet), name.as_str()))),
+                Contact::Copy { component, number, reference, .. } => {
+                    pins.entry((*component, number)).or_insert_with(|| (reference, BTreeSet::new())).1.insert(index);
+                }
+                Contact::Terminal(..) | Contact::Interface(_) => {}
+            }
+        }
+        names.push(named);
+    }
+    let shown = |(sheet, name): (Option<usize>, &str)| match sheet.and_then(|index| project.sheets.get(index)) {
+        Some(sheet) if project.sheets.len() > 1 => format!("`{name}` on sheet {}", sheet.sheet_name),
+        _ => format!("`{name}`"),
+    };
+    let mut refusals = super::Refusals::default();
+    let mut sets = wiring::Sets((0..nets.len()).collect());
+    for ((_, number), (reference, on)) in pins {
+        let mut on = on.into_iter();
+        let Some(first) = on.next() else { continue };
+        for other in on {
+            let (from, to) = (sets.find(other), sets.find(first));
+            if from == to {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (names[to], names[from]) {
+                let (a, b) = (a.min(b), a.max(b));
+                refusals.add(format!(
+                    "{reference} pin {number} joins the net {} to the net {}: units of {reference} share the pin but wire it to different nets",
+                    shown(a),
+                    shown(b)
+                ));
+                continue;
+            }
+            names[to] = names[to].or(names[from]);
+            sets.join(from, to);
+        }
+    }
+    if refusals.is_empty() { Ok(()) } else { Err(refusals) }
+}
+
+/// Check that the native hierarchy connects exactly the pins and ports the sources do, with
+/// every unit's copy of a shared pin as one pin.
+fn verify_nets(source: SheetNets, project: &Project) -> Result<(), CommandError> {
+    let copies: Vec<_> = source
+        .iter()
+        .flatten()
+        .filter_map(|contact| match contact {
+            Contact::Copy { component, number, .. } => Some(BTreeSet::from([contact.clone(), Contact::Terminal(*component, number.clone())])),
+            _ => None,
+        })
+        .collect();
+    let mut expected = BTreeSet::new();
+    for mut group in joined(source.into_iter().chain(copies)) {
+        group.retain(|contact| matches!(contact, Contact::Terminal(..) | Contact::Interface(_)));
         if !group.is_empty() {
             expected.insert(group);
         }

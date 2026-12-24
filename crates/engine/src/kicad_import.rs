@@ -321,15 +321,17 @@ pub fn import_with_settings(text: &str, name: &str, settings: Option<&Value>) ->
     let schematic =
         pcbcraft_kicad::read_schematic(text).map_err(|e| CommandError::InvalidParams(format!("The KiCad schematic can't be read: {e}")))?;
     text_variables::validate_source(&schematic, settings, true)?;
-    let (mut imported, _) = import_sheet(schematic, name, None, &[], &mut PlacementState::default(), &mut |_| {}).map_err(Blocked::into_error)?;
+    let (mut imported, nets) = import_sheet(schematic, name, None, &[], &mut PlacementState::default(), &mut |_| {}).map_err(Blocked::into_error)?;
     text_variables::finish(&mut imported, settings)?;
+    hierarchy::check_shared_pins(&nets, &imported.project).map_err(|refusals| refusals.into_error(SCHEMATIC_REFUSED, &imported.report))?;
     Ok(imported)
 }
 
 type SheetNets = BTreeSet<BTreeSet<hierarchy::Contact>>;
 
 /// Import one sheet: as a new project, or into `scope`'s project at its sheet when part of a
-/// hierarchy, returning the project and, in a hierarchy, the sheet's nets as KiCad joins them.
+/// hierarchy, returning the project and the sheet's nets as KiCad joins them. The caller still
+/// has to run [`hierarchy::check_shared_pins`] on those nets.
 ///
 /// Every reason the file can't be imported exactly is gathered before anything is built and
 /// returned together as [`Blocked::Refused`], with what the import had left out or changed by
@@ -539,7 +541,7 @@ fn import_sheet(
         hierarchy::source_nets(&schematic, authored, &placed, &converted, &sheet, &interface_labels, moved)?
     } else {
         check_nets(&schematic, &segments, &placed, &converted, &project)?;
-        BTreeSet::new()
+        hierarchy::source_nets(&schematic, &segments, &placed, &converted, &project, &[], &[])?
     };
     Ok((Imported { project, report }, groups))
 }

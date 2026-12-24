@@ -417,6 +417,165 @@ fn repeated_annotation_fallback_keeps_one_multi_unit_part_per_occurrence() {
     }
 }
 
+/// U1's units sit on the root and the child sheet, sharing pin 5 at (40, 60) on each. `parent` and
+/// `child` are what each copy touches. KiCad 10.0.9 netlists of such files agree.
+#[test]
+fn shared_pins_compare_net_names_across_sheets() {
+    const LIBRARY: &str = r##"(lib_symbols
+        (symbol "Fixture:Dual" (property "Reference" "U")
+            (symbol "Dual_0_1" (pin passive line (at 0 0 0) (length 2.54) (number "5")))
+            (symbol "Dual_1_1" (pin passive line (at 5.08 0 0) (length 2.54) (number "1")))
+            (symbol "Dual_2_1" (pin passive line (at 5.08 0 0) (length 2.54) (number "2"))))
+        (symbol "power:VCC" (power) (property "Reference" "#PWR")
+            (symbol "VCC_1_1" (pin power_in line (at 0 0 0) (length 0) (name "VCC") (number "1")))))"##;
+    let unit = |unit| format!(r#"(symbol (lib_id "Fixture:Dual") (at 40 60 0) (unit {unit}) (property "Reference" "U1"))"#);
+    let attempt = |parent: &str, child: &str| {
+        let root = project(&format!(
+            r#"(generator_version "10.0") {LIBRARY} (sheet (uuid "{A}") (at 10 20) (size 25 25)
+              (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch") (pin "SIG" input (at 10 25 180)))
+            {} {parent}"#,
+            unit(1)
+        ));
+        let child =
+            format!(r#"(kicad_sch (generator_version "10.0") {LIBRARY} (hierarchical_label "SIG" (shape input) (at 30 40 0)) {} {child})"#, unit(2));
+        let sheets = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.clone() })).unwrap();
+        import(&sheets, "Shared pin").map(|_| ()).map_err(|error| error.to_string())
+    };
+    let vcc = |number: u32| {
+        format!(r##"(symbol (lib_id "power:VCC") (at 40 60 0) (unit 1) (property "Reference" "#PWR0{number}") (property "Value" "VCC"))"##)
+    };
+    let to_port = r#"(wire (pts (xy 40 60) (xy 5 60) (xy 5 25) (xy 10 25)))"#;
+    let from_port = r#"(wire (pts (xy 30 40) (xy 30 60) (xy 40 60)))"#;
+    let label = |kind: &str, name: &str| format!(r#"({kind} "{name}" (at 40 60 0))"#);
+
+    for (parent, child, names) in [
+        (label("global_label", "V1"), label("global_label", "V2"), "`V1` to the net `V2`"),
+        (vcc(1), label("label", "V2"), "`VCC` to the net `V2` on sheet Child"),
+        // The port names the root's net, which has no label of its own.
+        (to_port.into(), label("label", "V2"), "`SIG` on sheet Child to the net `V2` on sheet Child"),
+        // A local label names a net of its own on each sheet.
+        (label("label", "V1"), label("label", "V1"), "`V1` on sheet Main to the net `V1` on sheet Child"),
+    ] {
+        let error = attempt(&parent, &child).unwrap_err();
+        assert!(error.contains("U1 pin 5 joins the net ") && error.contains(names), "{names}: {error}");
+    }
+    for (parent, child) in [
+        (label("global_label", "VCC"), label("global_label", "VCC")),
+        (vcc(1), vcc(2)),
+        (label("global_label", "VCC"), vcc(2)),
+        // The port joins `V1` on the root to `SIG` in the child.
+        (format!("{to_port} {}", label("label", "V1")), from_port.into()),
+        (label("label", "V1"), String::new()),
+        // `V1` and `V2` meet through `VCC`, a global label on the root and a power symbol in the child.
+        (label("global_label", "V1") + &label("global_label", "VCC"), label("global_label", "V2") + &vcc(2)),
+        // Both of U2's units are in the child, one wired to port `SIG` and one on a `SIG` power symbol.
+        (
+            String::new(),
+            [(60, 1), (80, 2)]
+                .map(|(x, unit)| format!(r#"(symbol (lib_id "Fixture:Dual") (at {x} 60 0) (unit {unit}) (property "Reference" "U2"))"#))
+                .concat()
+                + "(wire (pts (xy 30 40) (xy 60 40) (xy 60 60)))"
+                + &vcc(2).replace("(at 40 60 0)", "(at 80 60 0)").replace(r#""Value" "VCC""#, r#""Value" "SIG""#),
+        ),
+    ] {
+        assert_eq!(attempt(&parent, &child), Ok(()), "{parent} / {child}");
+    }
+}
+
+/// On the first sheet a marker named `SIG` joins the port `SIG` without a wire. The second sheet's port
+/// and the root's local label of that name stay apart, as in KiCad 10.0.9's netlists.
+#[test]
+fn markers_join_the_port_of_their_name_on_their_own_sheet_only() {
+    const LIBRARY: &str = r##"(generator_version "10.0") (lib_symbols
+        (symbol "Fixture:Tap" (property "Reference" "X")
+            (symbol "Tap_1_1" (pin passive line (at 0 0 0) (length 2.54) (number "1"))))
+        (symbol "power:SIG" (power) (property "Reference" "#PWR")
+            (symbol "SIG_1_1" (pin power_in line (at 0 0 0) (length 0) (name "SIG") (number "1")))))"##;
+    let tap = |number: u32, x: u32, y: u32| format!(r#"(symbol (lib_id "Fixture:Tap") (at {x} {y} 0) (unit 1) (property "Reference" "X{number}"))"#);
+    let sheet = |id: &str, name: &str, y: u32| {
+        format!(
+            r#"(sheet (uuid "{id}") (at 10 {y}) (size 25 25) (property "Sheetname" "{name}") (property "Sheetfile" "{name}.kicad_sch")
+              (pin "SIG" input (at 10 {0} 180))) (wire (pts (xy 5 {0}) (xy 10 {0})))"#,
+            y + 5
+        )
+    };
+    let root = [sheet(A, "first", 20), sheet(B, "second", 60), tap(1, 5, 25), tap(2, 5, 65), tap(3, 60, 100)].concat();
+    let root = project(&format!(r#"{LIBRARY} {root} (label "SIG" (at 60 100 0))"#));
+    let port = r#"(hierarchical_label "SIG" (shape input) (at 30 40 0)) (wire (pts (xy 30 40) (xy 40 40)))"#;
+    let second = format!("(kicad_sch {LIBRARY} {port} {})", tap(4, 40, 40));
+    for marker in [
+        r##"(symbol (lib_id "power:SIG") (at 60 60 0) (unit 1) (property "Reference" "#PWR01") (property "Value" "SIG"))"##,
+        r#"(global_label "SIG" (at 60 60 0))"#,
+        r#"(label "SIG" (at 60 60 0))"#,
+    ] {
+        let first = format!("(kicad_sch {LIBRARY} {port} {} {} {marker})", tap(5, 40, 40), tap(6, 60, 60));
+        let sheets = load("root.kicad_sch", |file, _| {
+            Ok(match file {
+                "root.kicad_sch" => root.clone(),
+                "first.kicad_sch" => first.clone(),
+                _ => second.clone(),
+            })
+        })
+        .unwrap();
+        let project = import(&sheets, "Port names").unwrap_or_else(|error| panic!("{marker}: {error}")).project;
+        let reference = |symbol| project.reference(project.all_symbols().find(|placed| placed.ordinal == symbol).unwrap());
+        let nets = &project.electrical_connectivity().nets;
+        let found: BTreeSet<BTreeSet<String>> =
+            nets.iter().map(|net| net.iter().map(|pin| reference(pin.symbol)).filter(|name| name.starts_with('X')).collect()).collect();
+        for expected in [&["X1", "X5", "X6"][..], &["X2", "X4"], &["X3"]] {
+            assert!(found.contains(&expected.iter().map(|name| (*name).to_owned()).collect()), "{marker}: {found:?}");
+        }
+    }
+}
+
+/// X1 and X2 are separate parts on two sheets, one on a global label `VCC` and one on a power symbol of
+/// that name. X3's marker, on a third sheet, names a net of its own there. KiCad 10.0.9's netlists agree.
+#[test]
+fn a_global_label_joins_the_power_symbol_of_its_name_on_another_sheet() {
+    const LIBRARY: &str = r##"(generator_version "10.0") (lib_symbols
+        (symbol "Fixture:Tap" (property "Reference" "X")
+            (symbol "Tap_1_1" (pin passive line (at 0 0 0) (length 2.54) (number "1"))))
+        (symbol "power:VCC" (power) (property "Reference" "#PWR")
+            (symbol "VCC_1_1" (pin power_in line (at 0 0 0) (length 0) (name "VCC") (number "1"))))
+        (symbol "Fixture:Local" (power local) (property "Reference" "#PWR")
+            (symbol "Local_1_1" (pin power_in line (at 0 0 0) (length 0) (name "VCC") (number "1")))))"##;
+    let symbol = |lib: &str, reference: &str| {
+        format!(r#"(symbol (lib_id "{lib}") (at 60 60 0) (unit 1) (property "Reference" "{reference}") (property "Value" "VCC"))"#)
+    };
+    let attempt = |markers: [&str; 3]| {
+        let [root, second, third] = [0, 1, 2].map(|i| format!("{LIBRARY} {} {}", symbol("Fixture:Tap", &format!("X{}", i + 1)), markers[i]));
+        let blocks = [block(A, "second.kicad_sch"), block(B, "third.kicad_sch").replace("(at 10 20)", "(at 10 70)")].concat();
+        let root = project(&format!("{root} {blocks}"));
+        let sheets = load("root.kicad_sch", |file, _| {
+            Ok(match file {
+                "root.kicad_sch" => root.clone(),
+                "second.kicad_sch" => format!("(kicad_sch {second})"),
+                _ => format!("(kicad_sch {third})"),
+            })
+        })
+        .unwrap();
+        import(&sheets, "Global names")
+    };
+    let global = r#"(global_label "VCC" (at 60 60 0))"#;
+    let power = symbol("power:VCC", "#PWR01");
+    let local_power = symbol("Fixture:Local", "#PWR02");
+    for [root, second] in [[global, &power], [&power, global]] {
+        for third in [r#"(label "VCC" (at 60 60 0))"#, &local_power] {
+            let project = attempt([root, second, third]).unwrap_or_else(|error| panic!("{root} / {second} / {third}: {error}")).project;
+            let graph = project.electrical_connectivity();
+            let net = |part: &str| {
+                let placed = project.all_symbols().find(|symbol| project.reference(symbol) == part).unwrap();
+                graph.net_index_for(placed.terminals()[0]).unwrap()
+            };
+            assert_eq!(net("X1"), net("X2"), "{root} / {second} / {third}");
+            assert_ne!(net("X1"), net("X3"), "{root} / {second} / {third}");
+        }
+    }
+    // Both kinds on one sheet are still refused.
+    let error = attempt([global, &[global, &power].concat(), ""]).unwrap_err().to_string();
+    assert!(error.contains("the name `VCC` is used by a global label and a power symbol"), "{error}");
+}
+
 #[test]
 fn joining_power_flags_are_refused_with_only_hierarchical_contacts() {
     const FLAG: &str = r##"(lib_symbols
@@ -498,7 +657,7 @@ fn coincident_symbol_pins_and_hierarchy_ports_are_refused_on_either_side() {
     let imported = import(&sheets, "Separate endpoints").unwrap();
     let part = imported.project.all_symbols().next().unwrap();
     let port = imported.project.sheets[1].labels[0].id;
-    let claims_join = vec![BTreeSet::from([Contact::Terminal(part.component, "1".into()), Contact::Interface(port)])];
+    let claims_join = BTreeSet::from([BTreeSet::from([Contact::Terminal(part.component, "1".into()), Contact::Interface(port)])]);
     let error = verify_nets(claims_join, &imported.project).unwrap_err().to_string();
     assert!(error.contains("terminal or port connections") && error.contains("port Child / IN"), "{error}");
 }
