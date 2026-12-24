@@ -9,7 +9,7 @@
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createServer} from 'node:http';
-import {mkdtemp, mkdir, readFile, readdir, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -24,6 +24,18 @@ const TYPES = {'.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/jav
 // of the 3D view to drag. `--clicks FILE` replaces any of them after a layout change; the
 // run stops with a screenshot when a step has no effect.
 export const CLICKS = {open: [1035, 220], workspace: [52, 110], render_row: 6, layer: [1245, 403], orbit: [640, 480]};
+
+// Distinct STEP models each board recipe embeds (crates/app/src/performance/render3d.rs). A
+// cold load must import this many and a warm load must find this many in the cache; the
+// count a run observes is recorded beside it and never replaces it.
+const MODELS = {'distinct-3d-v1': 12, 'populated-3d-v1': 2, 'populated-3d-small-v1': 2};
+
+/// The number of distinct STEP models a board recipe embeds. Fails for a recipe without a
+/// known count, so a run cannot check imports against what it happened to observe.
+export function expectedModels(recipe) {
+    if (!Object.hasOwn(MODELS, recipe)) fail(`${recipe} has no known STEP model count`);
+    return MODELS[recipe];
+}
 
 const USAGE = `usage: step_imports.mjs --chrome PATH --dist DIR --board NAME=ARTIFACT.json [--board ...]
     --machine LABEL --out REPORT.json [--imports 2,4,8] [--trials 5] [--markdown FILE]
@@ -136,14 +148,22 @@ export function markdown(report) {
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
+/// The file a request names, after links are followed. Throws for a malformed path and for
+/// any file that is not inside `root` (itself a resolved real path).
+async function servedFile(root, url) {
+    const name = decodeURIComponent(new URL(url, 'http://localhost').pathname);
+    const file = await realpath(path.join(root, name.endsWith('/') ? name + 'index.html' : name));
+    if (!file.startsWith(root + path.sep)) throw new Error('outside the build');
+    return file;
+}
+
 /// Serve the packaged build from memory-free disk reads on a loopback port chosen by the system.
+/// Every failure, a malformed or outside path included, answers 404.
 export async function serve(dist) {
-    const root = path.resolve(dist);
+    const root = await realpath(dist);
     const server = createServer(async (request, response) => {
-        const name = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
-        const file = path.join(root, name.endsWith('/') ? name + 'index.html' : name);
         try {
-            if (!file.startsWith(root)) throw new Error('outside the build');
+            const file = await servedFile(root, request.url);
             const body = await readFile(file);
             response.writeHead(200, {'Content-Type': TYPES[path.extname(file)] ?? 'application/octet-stream', 'Cache-Control': 'max-age=3600'});
             response.end(body);
@@ -156,12 +176,13 @@ export async function serve(dist) {
 }
 
 /// One DevTools connection with flat sessions: `send` resolves with the reply or rejects with
-/// the browser's error, and `on` listens for events of a session.
+/// the browser's error, and `once` waits for an event of a session. After the connection
+/// closes every command, pending or new, rejects.
 export class Devtools {
-    #socket; #next = 1; #pending = new Map(); #listeners = [];
-    static async connect(url) {
+    #socket; #next = 1; #pending = new Map(); #listeners = []; #closed = false;
+    static async connect(url, Socket = WebSocket) {
         const devtools = new Devtools();
-        devtools.#socket = new WebSocket(url);
+        devtools.#socket = new Socket(url);
         await new Promise((resolve, reject) => {
             devtools.#socket.onopen = resolve;
             devtools.#socket.onerror = () => reject(new Error('could not connect to Chrome'));
@@ -178,11 +199,16 @@ export class Devtools {
             }
         };
         devtools.#socket.onclose = () => {
+            devtools.#closed = true;
             for (const waiting of devtools.#pending.values()) waiting.reject(new Error('Chrome closed the connection'));
+            devtools.#pending.clear();
         };
         return devtools;
     }
+    /// Send one command; rejects at once when the connection has closed, since a closed
+    /// socket drops the message and no reply would ever settle it.
     send(method, params = {}, sessionId) {
+        if (this.#closed) return Promise.reject(new Error(`${method}: Chrome closed the connection`));
         const id = this.#next++;
         return new Promise((resolve, reject) => {
             this.#pending.set(id, {resolve, reject, method});
@@ -204,22 +230,40 @@ export class Devtools {
     }
 }
 
-/// Start Chrome with its own empty profile and return the DevTools address it prints.
-export async function launch(chrome, extra, profile) {
+/// Start Chrome with its own empty profile and return the DevTools address it prints, with
+/// `stop`, which ends Chrome and resolves once it has exited, even if it already had. When
+/// Chrome exits or stays silent for `timeoutMs` before it prints the address, it is stopped
+/// and the promise rejects.
+export async function launch(chrome, extra, profile, timeoutMs = 30000) {
     const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
         `--window-size=${VIEWPORT.width},${VIEWPORT.height}`, '--force-device-scale-factor=1', ...extra];
     const child = spawn(chrome, args, {stdio: ['ignore', 'ignore', 'pipe']});
-    const address = await new Promise((resolve, reject) => {
-        let log = '';
-        const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${log.slice(-400)}`)), 30000);
-        child.stderr.on('data', chunk => {
-            log += chunk;
-            const found = log.match(/DevTools listening on (ws:\/\/\S+)/);
-            if (found) { clearTimeout(timer); resolve(found[1]); }
+    // Made at spawn, so a later wait cannot miss an exit that has already happened.
+    const exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve); });
+    const stop = async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await exited;
+    };
+    let timer;
+    try {
+        const address = await new Promise((resolve, reject) => {
+            let log = '';
+            timer = setTimeout(() => reject(new Error(`Chrome did not start: ${log.slice(-400)}`)), timeoutMs);
+            child.stderr.on('data', chunk => {
+                log += chunk;
+                const found = log.match(/DevTools listening on (ws:\/\/\S+)/);
+                if (found) resolve(found[1]);
+            });
+            child.once('exit', code => reject(new Error(`Chrome exited with ${code}: ${log.slice(-400)}`)));
+            child.once('error', error => reject(new Error(`Chrome did not start: ${error.message}`)));
         });
-        child.on('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited with ${code}: ${log.slice(-400)}`)); });
-    });
-    return {child, address, args};
+        return {child, address, args, stop};
+    } catch (error) {
+        await stop();
+        throw error;
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 /// Sum the proportional resident memory of Chrome and every process below it, in MiB.
@@ -257,10 +301,24 @@ export const PAGE_PROBE = limit => `(() => {
     requestAnimationFrame(frame);
 })();`;
 
+// True once the viewer's mesh cache holds at least `count` committed entries. Opening the
+// database never creates it: an upgrade is aborted, so the viewer still sets it up itself.
+export const CACHED_AT_LEAST = count => `new Promise(resolve => {
+    const request = indexedDB.open('pcbcraft-step-10um-v1');
+    request.onupgradeneeded = () => request.transaction.abort();
+    request.onerror = request.onblocked = () => resolve(false);
+    request.onsuccess = () => {
+        const db = request.result;
+        const counted = db.transaction('sizes').objectStore('sizes').count();
+        counted.onsuccess = () => { db.close(); resolve(counted.result >= ${count}); };
+        counted.onerror = () => { db.close(); resolve(false); };
+    };
+})`;
+
 /// One page of the editor in its own browser context, driven with real input events.
 export class Editor {
     constructor(devtools, session, options, clicks) {
-        Object.assign(this, {devtools, session, options, clicks});
+        Object.assign(this, {devtools, session, options, clicks, memory: treePssMb});
     }
     send(method, params) {
         return this.devtools.send(method, params, this.session);
@@ -305,10 +363,12 @@ export class Editor {
         }
         throw new Error(`${what}; check --clicks`);
     }
-    /// Click the top copper layer's eye until the viewer asks for a new board.
+    /// Click the top copper layer's eye until the viewer asks for a new board. Returns null:
+    /// there is no key press to time the request from.
     async toggleLayer() {
         const before = await this.evaluate('__stepImports.requests.length');
         await this.clickUntil(this.clicks.layer, async () => await this.evaluate('__stepImports.requests.length') > before, 'the layer did not change');
+        return null;
     }
     async key(key, code, virtual, modifiers = 0) {
         const event = {key, code, windowsVirtualKeyCode: virtual, nativeVirtualKeyCode: virtual, modifiers};
@@ -366,36 +426,46 @@ export class Editor {
         }
         throw new Error('the 3D render pane did not start; check --clicks');
     }
-    /// Wait for report number `index`, dragging the view in circles meanwhile when `orbit` is
-    /// set, and sampling process memory. Returns the report with frame and memory figures.
-    async build(index, chromePid, {orbit = false, clicked = null} = {}) {
-        const baseline = await treePssMb(chromePid);
-        let peak = baseline, sampling = true;
+    /// Sample process memory from before `action` (the step that makes the viewer ask for a
+    /// board; it returns the page time to measure the request from, or null) until report
+    /// number `index` arrives, dragging the view in circles meanwhile when `orbit` is set.
+    /// The sampler stops on every path. Returns the report with frame and memory figures.
+    async build(index, chromePid, action, {orbit = false} = {}) {
+        const baseline = await this.memory(chromePid);
+        let peak = baseline, sampling = true, pressed = null;
         const sampler = (async () => {
             while (sampling) {
-                const now = await treePssMb(chromePid);
+                const now = await this.memory(chromePid);
                 if (now !== null) peak = Math.max(peak ?? 0, now);
                 await sleep(100);
             }
         })();
-        const [x, y] = this.clicks.orbit;
-        if (orbit) await this.mouse('mousePressed', [x, y], 1);
-        const deadline = Date.now() + this.options.timeoutMs;
+        let clicked;
         try {
+            clicked = await action();
+            const deadline = Date.now() + this.options.timeoutMs;
+            if (orbit) {
+                const [x, y] = this.clicks.orbit;
+                pressed = [x, y];
+                await this.mouse('mousePressed', pressed, 1);
+            }
             for (let step = 0; !(await this.evaluate(`__stepImports.reports.length > ${index}`)); step++) {
                 if (Date.now() > deadline) throw new Error('timed out waiting for the populated board');
-                if (orbit) await this.mouse('mouseMoved', [x + 120 * Math.sin(step / 10), y + 40 * Math.cos(step / 10)], 1);
+                if (pressed) await this.mouse('mouseMoved', [pressed[0] + 120 * Math.sin(step / 10), pressed[1] + 40 * Math.cos(step / 10)], 1);
                 await sleep(16);
             }
         } finally {
-            if (orbit) await this.mouse('mouseReleased', [x, y]);
             sampling = false;
-            await sampler;
+            try {
+                if (pressed) await this.mouse('mouseReleased', pressed);
+            } finally {
+                await sampler;
+            }
         }
         const state = await this.evaluate(`({report: __stepImports.reports[${index}], request: __stepImports.requests[${index}], frames: __stepImports.frames})`);
         const {report, request} = state;
         const frames = summarize(frameIntervals(state.frames, request, report.at));
-        return {...report, at: undefined, click_to_request_ms: clicked === null ? null : request - clicked, orbit,
+        return {...report, at: undefined, click_to_request_ms: clicked == null ? null : request - clicked, orbit,
             frames: frames?.n ?? 0, frame_p95_ms: frames?.p95 ?? null, frame_max_ms: frames?.max ?? null,
             baseline_pss_mb: baseline, peak_pss_mb: peak, added_pss_mb: peak === null ? null : peak - baseline};
     }
@@ -422,21 +492,22 @@ async function trial(devtools, browser, options, clicks, base, board, limit, num
         try {
             await editor.load(base, limit);
             await editor.open(board.pc);
-            phases.cold = await editor.build(0, pid, {orbit: true, clicked: await editor.render()});
+            phases.cold = await editor.build(0, pid, () => editor.render(), {orbit: true});
             await sleep(500);
             await shot('cold');
-            await editor.toggleLayer();
-            phases.layer_off = await editor.build(1, pid);
+            phases.layer_off = await editor.build(1, pid, () => editor.toggleLayer());
             await sleep(500);
             await shot('layer-off');
-            await editor.toggleLayer();
-            phases.layer_on = await editor.build(2, pid);
+            phases.layer_on = await editor.build(2, pid, () => editor.toggleLayer());
+            // A finished preview does not wait for its cache writes: the reload must find
+            // every model committed, or the warm phase would measure imports.
+            await editor.until(CACHED_AT_LEAST(board.models), 'the mesh cache to hold every model');
             await editor.send('Page.reload');
             await editor.until(`document.readyState === 'complete' && globalThis.__stepImports?.reports.length === 0 && !document.getElementById('pcbcraft_loading')`,
                 'the editor to restart');
             await sleep(500);
             await editor.open(board.pc);
-            phases.warm = await editor.build(0, pid, {orbit: true, clicked: await editor.render()});
+            phases.warm = await editor.build(0, pid, () => editor.render(), {orbit: true});
             await sleep(500);
             await shot('warm');
         } catch (error) {
@@ -458,16 +529,18 @@ async function trial(devtools, browser, options, clicks, base, board, limit, num
     }
 }
 
-/// Write each artifact's embedded project as the `.pc` archive the editor opens.
-async function boards(options, scratch) {
+/// Write each artifact's embedded project as the `.pc` archive the editor opens, and take
+/// the model count each board must import from its recipe.
+export async function boards(options, scratch) {
     const result = [];
     for (const {name, file} of options.boards) {
         const text = await readFile(file, 'utf8');
         const artifact = JSON.parse(text);
         if (artifact.schema !== 'pcbcraft-performance-fixture/1' || !Array.isArray(artifact.project)) fail(`${file} is not a performance fixture`);
+        const models = expectedModels(artifact.recipe);
         const pc = path.join(scratch, `${name}.pc`);
         await writeFile(pc, Buffer.from(artifact.project));
-        result.push({name, pc, recipe: artifact.recipe, generator_revision: artifact.generator_revision, artifact_sha256: sha256(text), project_sha256: artifact.project_sha256});
+        result.push({name, pc, models, recipe: artifact.recipe, generator_revision: artifact.generator_revision, artifact_sha256: sha256(text), project_sha256: artifact.project_sha256});
     }
     return result;
 }
@@ -483,42 +556,43 @@ async function main() {
     }
     const clicks = {...CLICKS, ...(options.clicks ? JSON.parse(await readFile(options.clicks, 'utf8')) : {})};
     const scratch = await mkdtemp(path.join(os.tmpdir(), 'pcbcraft-step-imports-'));
-    if (options.screenshots) await mkdir(options.screenshots, {recursive: true});
-    const fixtures = await boards(options, scratch);
-    const server = await serve(options.dist);
-    const browser = await launch(options.chrome, options.chromeArgs, path.join(scratch, 'profile'));
     const trials = [];
-    let devtools, version, failure;
+    let fixtures, server, browser, devtools, version, failure;
+    // A failure while setting up stops the command (exit 2) after the cleanup below; a
+    // failure during the trials is recorded in the report.
     try {
-        devtools = await Devtools.connect(browser.address);
-        version = await devtools.send('Browser.getVersion');
-        // Interleave the limits inside each repetition so drift in a shared machine's load
-        // spreads over every configuration.
-        for (const board of fixtures) {
-            for (let number = 1; number <= options.trials; number++) {
-                for (const limit of options.imports) {
-                    console.error(`${board.name}: limit ${limit}, trial ${number} of ${options.trials}`);
-                    trials.push(await trial(devtools, browser, options, clicks, server.url, board, limit, number));
+        if (options.screenshots) await mkdir(options.screenshots, {recursive: true});
+        fixtures = await boards(options, scratch);
+        server = await serve(options.dist);
+        browser = await launch(options.chrome, options.chromeArgs, path.join(scratch, 'profile'), options.timeoutMs);
+        try {
+            devtools = await Devtools.connect(browser.address);
+            version = await devtools.send('Browser.getVersion');
+            // Interleave the limits inside each repetition so drift in a shared machine's load
+            // spreads over every configuration.
+            for (const board of fixtures) {
+                for (let number = 1; number <= options.trials; number++) {
+                    for (const limit of options.imports) {
+                        console.error(`${board.name}: limit ${limit}, trial ${number} of ${options.trials}`);
+                        trials.push(await trial(devtools, browser, options, clicks, server.url, board, limit, number));
+                    }
                 }
             }
+        } catch (error) {
+            failure = String(error?.message ?? error);
         }
-    } catch (error) {
-        failure = String(error?.message ?? error);
     } finally {
         devtools?.close();
         // Chrome still writes its profile while it stops: wait for it before removing the folder.
-        const stopped = new Promise(resolve => browser.child.once('exit', resolve));
-        browser.child.kill();
-        await stopped;
-        await server.close();
+        await browser?.stop();
+        await server?.close();
         await rm(scratch, {recursive: true, force: true, maxRetries: 5});
     }
     const build = {};
     for (const name of (await readdir(options.dist)).filter(name => /\.(wasm|js)$/.test(name)).sort()) {
         build[name] = sha256(await readFile(path.join(options.dist, name)));
     }
-    const models = Object.fromEntries(fixtures.map(board => [board.name,
-        trials.find(t => t.board === board.name)?.phases.cold?.steps?.started ?? 0]));
+    const models = Object.fromEntries(fixtures.map(board => [board.name, board.models]));
     const report = {
         schema: SCHEMA,
         machine: options.machine,
@@ -526,7 +600,8 @@ async function main() {
         chrome: {product: version?.product, revision: version?.revision, user_agent: version?.userAgent, arguments: browser.args.filter(arg => !arg.startsWith('--user-data-dir'))},
         viewport: VIEWPORT,
         build,
-        boards: fixtures.map(({pc, ...board}) => ({...board, models: models[board.name]})),
+        boards: fixtures.map(({pc, ...board}) => ({...board,
+            observed_models: trials.find(t => t.board === board.name)?.phases.cold?.steps?.started ?? null})),
         requested: {imports: options.imports, trials: options.trials},
         failure: failure ?? null,
         problems: check(trials, models),

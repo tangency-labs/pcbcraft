@@ -195,4 +195,14 @@ test('a probe chooses the import limit and receives timings and import counts', 
     assert.equal(current.posted.imports, 2);
     current.onmessage({data: {mesh: ['guarded'], steps}});
     assert.deepEqual(await guarded, ['guarded']);
+
+    // A limit that cannot be read or converted still gets the board, at the default limit.
+    for (const probe of [{get imports() { throw new Error('getter failed'); }}, {imports: Symbol('limit')}]) {
+        globalThis.pcbcraftBoardProbe = probe;
+        current.posted = undefined;
+        const unreadable = buildBoard(null, new Uint8Array([]), '{}', () => {});
+        assert.equal(current.posted?.imports, 2);
+        current.onmessage({data: {mesh: ['unreadable'], steps}});
+        assert.deepEqual(await unreadable, ['unreadable']);
+    }
 });

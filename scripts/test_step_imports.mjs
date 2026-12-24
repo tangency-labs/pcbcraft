@@ -1,8 +1,27 @@
 // The browser run itself needs Chrome and a packaged build. These tests cover what the
 // benchmark concludes from its samples, so a wrong report cannot look like a clean one.
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {createServer} from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import {check, frameIntervals, markdown, parseArgs, summarize, summary} from '../tools/performance/step_imports.mjs';
+import {fileURLToPath} from 'node:url';
+import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, markdown, parseArgs, serve, summarize, summary}
+    from '../tools/performance/step_imports.mjs';
+
+const SCRIPT = fileURLToPath(new URL('../tools/performance/step_imports.mjs', import.meta.url));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const scratch = async t => {
+    const top = await mkdtemp(path.join(os.tmpdir(), 'step-imports-test-'));
+    t.after(() => rm(top, {recursive: true, force: true}));
+    return top;
+};
+const fixture = (top, recipe = 'distinct-3d-v1') => {
+    const file = path.join(top, `${recipe}.json`);
+    return writeFile(file, JSON.stringify({schema: 'pcbcraft-performance-fixture/1', recipe, project: [1, 2]})).then(() => file);
+};
 
 const load = (imports, extra = {}) => ({imports, populated_ms: 100, first_ms: 10, packing_ms: 1, click_to_request_ms: 5, frame_p95_ms: 20,
     frame_max_ms: 30, peak_pss_mb: 500, added_pss_mb: 50, scene_bytes: 64, scene_hash: 7, skipped: false,
@@ -54,4 +73,150 @@ test('a run that shows other components, leaves an import running or misses the 
     assert.match(problems({warm: load(4, {steps: {cached: 11, started: 1, peak: 1, active: 0}})})[0], /11 cached and 1 imported, expected 12 and 0/);
     assert.match(problems({layer_on: load(4, {skipped: true})})[0], /skipped at the triangle budget/);
     assert.match(problems({layer_on: load(2)})[0], /viewer ran with limit 2/);
+});
+
+test('model counts come from the recipe, not from what a run imported', async t => {
+    assert.deepEqual(['distinct-3d-v1', 'populated-3d-v1', 'populated-3d-small-v1'].map(expectedModels), [12, 2, 2]);
+    assert.throws(() => expectedModels('dense-v1'), /dense-v1 has no known STEP model count/);
+    const top = await scratch(t);
+    const options = {boards: [{name: 'distinct', file: await fixture(top)}]};
+    const [board] = await boards(options, top);
+    assert.equal(board.models, 12);
+    assert.deepEqual([...await readFile(board.pc)], [1, 2]);
+    options.boards = [{name: 'dense', file: await fixture(top, 'dense-v1')}];
+    await assert.rejects(boards(options, top), /no known STEP model count/);
+    // A run that imports 11 of the 12 models every time fails although it is consistent.
+    const short = load(2, {steps: {cached: 0, started: 11, peak: 2, active: 0}});
+    assert.match(check([{board: 'distinct', imports: 2, trial: 1, phases: {cold: short}}], {distinct: board.models})[0],
+        /0 cached and 11 imported, expected 0 and 12/);
+});
+
+test('the server sends only files inside the build and survives a malformed request', async t => {
+    const top = await scratch(t);
+    const dist = path.join(top, 'web');
+    await mkdir(path.join(top, 'web-old'), {recursive: true});
+    await mkdir(dist);
+    await writeFile(path.join(dist, 'index.html'), 'page');
+    await writeFile(path.join(top, 'web-old', 'secret.txt'), 'sibling');
+    await writeFile(path.join(top, 'outside.txt'), 'outside');
+    await symlink(path.join(top, 'outside.txt'), path.join(dist, 'link.txt'));
+    const server = await serve(dist);
+    t.after(server.close);
+    const get = async name => {
+        const response = await fetch(server.url + name);
+        return [response.status, await response.text()];
+    };
+    assert.deepEqual(await get(''), [200, 'page']);
+    assert.deepEqual(await get('..%2fweb-old/secret.txt'), [404, '']);
+    assert.deepEqual(await get('link.txt'), [404, '']);
+    assert.deepEqual(await get('%E0%A4%A'), [404, '']);
+    assert.deepEqual(await get('index.html%00'), [404, '']);
+    assert.deepEqual(await get('index.html'), [200, 'page']);
+});
+
+test('a closed DevTools connection rejects pending and later commands at once', async () => {
+    let socket;
+    const sent = [];
+    class Socket {
+        constructor() { socket = this; queueMicrotask(() => this.onopen()); }
+        send(text) { sent.push(JSON.parse(text).method); }
+        close() {}
+    }
+    const devtools = await Devtools.connect('ws://devtools.invalid/', Socket);
+    const pending = devtools.send('Browser.getVersion');
+    socket.onclose();
+    await assert.rejects(pending, /Chrome closed the connection/);
+    await assert.rejects(devtools.send('Target.disposeBrowserContext'), /Chrome closed the connection/);
+    assert.deepEqual(sent, ['Browser.getVersion']);
+});
+
+test('memory sampling covers the action that starts a build and always stops', async () => {
+    const editor = new Editor(null, 'session', {timeoutMs: 5000}, {...CLICKS});
+    const events = [];
+    let reports = 0, pss = 100;
+    editor.memory = async () => { events.push('sample'); return pss; };
+    editor.mouse = async type => { events.push(type); };
+    editor.evaluate = async expression => {
+        if (expression.includes('reports.length >')) return reports > 0;
+        return {report: {at: 50, populated_ms: 30}, request: 10, frames: [0, 16, 32, 48]};
+    };
+    const action = async () => {
+        events.push('action');
+        pss = 300;
+        reports = 1;
+        await sleep(250);
+        pss = 150;
+        return 4;
+    };
+    const result = await editor.build(0, 1, action, {orbit: true});
+    assert.equal(events[0], 'sample');
+    assert.ok(events.indexOf('action') > 0, events.join());
+    assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb, result.click_to_request_ms], [100, 300, 200, 6]);
+    assert.deepEqual([result.populated_ms, result.frames, result.orbit], [30, 2, true]);
+    const stopped = async () => {
+        const count = events.filter(event => event === 'sample').length;
+        await sleep(300);
+        assert.equal(events.filter(event => event === 'sample').length, count, 'the sampler kept running');
+    };
+    await stopped();
+
+    // An orbit point that cannot be read, or a release the page refuses, still stops the sampler.
+    reports = 0;
+    editor.clicks = {...CLICKS, orbit: null};
+    await assert.rejects(editor.build(0, 1, async () => null, {orbit: true}), TypeError);
+    await stopped();
+    editor.clicks = {...CLICKS};
+    editor.mouse = async type => { if (type === 'mouseReleased') throw new Error('release refused'); };
+    reports = 1;
+    await assert.rejects(editor.build(0, 1, async () => null, {orbit: true}), /release refused/);
+    await stopped();
+});
+
+/// Run the script against a stand-in Chrome. Returns its exit, what it printed and what is
+/// left in its temporary folder.
+async function runWithChrome(t, env, extra = []) {
+    const top = await scratch(t);
+    const tmp = path.join(top, 'tmp'), dist = path.join(top, 'web'), out = path.join(top, 'out.json');
+    await mkdir(tmp);
+    await mkdir(dist);
+    const chrome = path.join(top, 'chrome');
+    await writeFile(chrome, ['#!/bin/sh', 'echo $$ > "$FAKE_PID"', '[ -n "$FAKE_ADDRESS" ] && echo "DevTools listening on $FAKE_ADDRESS" >&2',
+        '[ -n "$FAKE_HANG" ] && exec sleep 60', 'exit 3', ''].join('\n'), {mode: 0o755});
+    const args = [SCRIPT, '--chrome', chrome, '--dist', dist, '--board', `distinct=${await fixture(top)}`, '--machine', 'test', '--out', out, ...extra];
+    const exit = await new Promise(resolve => {
+        const child = spawn(process.execPath, args, {env: {...process.env, TMPDIR: tmp, FAKE_PID: path.join(top, 'pid'), ...env}, stdio: ['ignore', 'ignore', 'pipe']});
+        let log = '';
+        child.stderr.on('data', chunk => { log += chunk; });
+        const timer = setTimeout(() => child.kill('SIGKILL'), 20000);
+        child.on('exit', (code, signal) => { clearTimeout(timer); resolve({code, signal, log}); });
+    });
+    const pid = Number(await readFile(path.join(top, 'pid'), 'utf8'));
+    let running = true;
+    try { process.kill(pid, 0); } catch { running = false; }
+    const report = await readFile(out, 'utf8').then(JSON.parse, () => null);
+    return {...exit, running, left: await readdir(tmp), report};
+}
+
+test('a Chrome that exits before it is ready leaves nothing running or on disk', async t => {
+    const run = await runWithChrome(t, {});
+    assert.deepEqual([run.code, run.signal, run.running, run.left], [2, null, false, []], run.log);
+    assert.match(run.log, /Chrome exited with 3/);
+});
+
+test('a Chrome that never becomes ready is stopped at the timeout', async t => {
+    const run = await runWithChrome(t, {FAKE_HANG: '1'}, ['--timeout-ms', '1000']);
+    assert.deepEqual([run.code, run.signal, run.running, run.left], [2, null, false, []], run.log);
+    assert.match(run.log, /Chrome did not start/);
+});
+
+test('a Chrome that exits after it printed its address still lets the run clean up and report', async t => {
+    // Accept the connection and drop it later, so Chrome has already exited when it fails.
+    const sockets = [];
+    const devtools = createServer(socket => { sockets.push(socket); setTimeout(() => socket.destroy(), 500); });
+    await new Promise(resolve => devtools.listen(0, '127.0.0.1', resolve));
+    t.after(() => { for (const socket of sockets) socket.destroy(); devtools.close(); });
+    const run = await runWithChrome(t, {FAKE_ADDRESS: `ws://127.0.0.1:${devtools.address().port}/devtools/browser/x`});
+    assert.deepEqual([run.code, run.signal, run.running, run.left], [1, null, false, []], run.log);
+    assert.match(run.report.failure, /could not connect to Chrome/);
+    assert.deepEqual(run.report.boards.map(board => board.models), [12]);
 });

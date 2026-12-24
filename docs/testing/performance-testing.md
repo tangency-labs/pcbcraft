@@ -1021,8 +1021,10 @@ node tools/performance/step_imports.mjs --chrome /path/to/chrome --dist dist/web
 ```
 
 The script needs Node 22 or later and no packages. It serves `dist/web` on a
-loopback port, starts Chrome headless with an empty profile and drives the
-editor with real input events at 1280 × 800. Pass `--chrome-arg=...` for flags
+loopback port (only files whose real path is inside that folder), starts Chrome
+headless with an empty profile and drives the editor with real input events at
+1280 × 800. `--timeout-ms` also bounds Chrome's startup; on every way out the
+script stops Chrome, closes the port and removes its temporary folder. Pass `--chrome-arg=...` for flags
 the machine needs, and record them: they are saved in the report. Every trial
 uses a new browser context, and the limits take turns inside each repetition
 so that drift in the machine's load reaches all of them.
@@ -1031,21 +1033,25 @@ so that drift in the machine's load reaches all of them.
 | --- | --- |
 | `cold` | Opens the board from the start page and chooses **3D render** with an empty mesh cache, dragging the view in circles until the board is populated |
 | `layer_off`, `layer_on` | Hides the top copper layer in the **Layers** card, then shows it again; the worker reuses its snapshot and meshes |
-| `warm` | Reloads the page, opens the board again and chooses **3D render**; the meshes come from IndexedDB |
+| `warm` | Waits until IndexedDB holds a mesh for every model, reloads the page, opens the board again and chooses **3D render**; the meshes come from IndexedDB |
 
 For each phase the report keeps the probe's values and adds the time from the
 key press that opens the pane to the viewer's request, the intervals between
 animation frames during the build, and Chrome's memory. Memory is the
 proportional set size of the browser and all its child processes, read from
-`/proc` every 100 ms: the value before the phase, the peak and the difference.
+`/proc` every 100 ms from before the click or key press that starts the phase
+until its report arrives: the value before the phase, the peak and the
+difference.
 It is recorded on Linux only. The summary table gives the median and the range
 of each value; the raw trials stay in the JSON report.
 
 The run fails, with a sentence for each case, when two configurations of a
 board pack different scenes, a placement is skipped at the triangle budget, an
 import is still running when a preview completes, a cold load does not import
-every model, a warm load imports any, or the peak exceeds the limit. Timings
-from a failed run are not evidence.
+every model, a warm load imports any, or the peak exceeds the limit. The number
+of models comes from the board's recipe (12 for `distinct-3d-v1`, 2 for the
+repeated-placement boards), not from the run; the report keeps the count the
+first cold load imported beside it. Timings from a failed run are not evidence.
 
 Read the results with these limits in mind:
 

@@ -69,7 +69,9 @@ export async function buildBoard(module, project, options, publish) {
     clearTimeout(idle);
     worker ??= createWorker();
     const probe = globalThis.pcbcraftBoardProbe;
-    const imports = stepImports(probe?.imports);
+    let imports = 2;
+    // A diagnostic must never cost the user the board: an unreadable limit means the default.
+    try { imports = stepImports(probe?.imports); } catch {}
     const started = performance.now(), packing_ms = started - checked, project_bytes = project.length;
     let timer, bare, first_ms;
     try {
