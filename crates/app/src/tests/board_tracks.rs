@@ -6459,6 +6459,34 @@ fn properties_summarize_the_board_when_nothing_is_selected() {
     assert!(in_row(&h, "Unrouted", "0"), "the next frame uses the new connectivity revision");
 }
 
+/// The PCB canvas heading names the board and leaves the footprint count to Properties, which
+/// shows it beside the canvas. A schematic heading keeps its sheet position.
+#[test]
+fn board_heading_leaves_the_footprint_count_to_properties() {
+    let mut h = routable();
+    h.run();
+    let painted = |h: &Harness<'_, PcbApp>| -> Vec<String> {
+        h.output().shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
+    };
+    let path = h.state().views.active.sheet_path(&h.state().session).unwrap();
+    let texts = painted(&h);
+    assert!(texts.contains(&path), "the board path stays in the heading: {texts:?}");
+    let count = h.query_all_by_label("Footprints").any(|label| {
+        let row = label.rect();
+        h.query_all_by_label("2").any(|value| (value.rect().center().y - row.center().y).abs() < 2. && value.rect().left() > row.right())
+    });
+    assert!(count, "Properties shows the footprint count");
+    assert!(!texts.iter().any(|text| text.ends_with("footprints")), "the heading doesn't repeat the count: {texts:?}");
+    let view = h.state().views.active.id();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(view, crate::editor_view::Workspace::Schematic, &app.session);
+    }
+    h.run();
+    let texts = painted(&h);
+    assert!(texts.iter().any(|text| text == "1 / 1"), "a schematic heading keeps the sheet position: {texts:?}");
+}
+
 /// Independent track and via filters apply to clicking, marquee and connected selection.
 #[test]
 fn vias_filter_separately_from_tracks() {

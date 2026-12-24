@@ -1488,6 +1488,7 @@ pub fn info_strip(ui: &mut egui::Ui, icon: ToolIcon, text: &str) -> egui::Respon
 /// With `backing`, each text gets a rounded patch of that colour first, so grid marks and
 /// drawing beneath never run through it; pass the canvas fill the ink was chosen for.
 /// Without it, the text is painted straight onto the canvas, for views without a grid.
+/// An empty `count` paints nothing on the right and leaves the title the whole width between the panels.
 #[allow(clippy::too_many_arguments)]
 pub fn canvas_heading(
     p: &egui::Painter,
@@ -1507,7 +1508,9 @@ pub fn canvas_heading(
     let right = if right_panel.y_range().contains(y) { right_panel.left() - FLOATING_GAP } else { canvas.right() - FLOATING_GAP };
     let count_galley = p.layout_no_wrap(count.to_owned(), FontId::proportional(t.font_body), ink[1]);
     let count_width = count_galley.size().x;
-    let width = (right - count_width - t.space_24 - left).max(0.0);
+    // The gap keeps the title off the count; with no count the title takes that width too.
+    let gap = if count.is_empty() { 0.0 } else { t.space_24 };
+    let width = (right - count_width - gap - left).max(0.0);
     let galley = elided(p, title, FontId::proportional(t.font_button + 1.0), ink[0], width);
     let back = |rect: Rect| {
         if let Some(fill) = backing.filter(|_| rect.width() > 0.0) {
@@ -2414,6 +2417,37 @@ mod heading_tests {
         }
         let (fills, texts) = heading_shapes(None);
         assert_eq!((fills.len(), texts.len()), (0, 2));
+    }
+
+    /// Paint a heading on a canvas `slack` points wider than its title and count laid end to
+    /// end, and return whether the title was cut short.
+    fn title_is_elided(count: &str, slack: f32) -> bool {
+        const TITLE: &str = "Untitled › Main";
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let t = Tokens::get();
+        let mut texts = 0.0;
+        let mut measure = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let width = |text: &str, size: f32| ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::WHITE).size().x;
+            texts = width(TITLE, t.font_button + 1.0) + width(count, t.font_body);
+        });
+        measure.textures_delta.clear();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(texts + 2.0 * FLOATING_GAP + slack, 400.));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
+            canvas_heading(&painter, screen, Rect::NOTHING, Rect::NOTHING, TITLE, count, [Color32::WHITE; 2], None);
+        });
+        output.textures_delta.clear();
+        output.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Text(text) if text.galley.elided))
+    }
+
+    /// The gap before the count is held only when there is a count: a heading without one gives
+    /// its whole width to the title, and a heading with one still keeps the two apart.
+    #[test]
+    fn heading_without_a_count_gives_the_gap_to_the_title() {
+        let slack = Tokens::get().space_24 / 2.0;
+        assert!(!title_is_elided("", slack), "the title fits once no gap is held for an empty count");
+        assert!(title_is_elided("1 / 2", slack), "the gap before a count stays");
     }
 }
 
