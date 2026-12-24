@@ -58,7 +58,9 @@ together in one folder, for example in Git.
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
 **Parts Catalog** at the Power library, including GND, VCC, VCC (bar), +3V3 and
 +5V. The two VCC choices have different drawings and the same initial Value.
-Edit **Value** before placement to name the global rail. Power uses the same
+Edit **Value** before placement to name the global rail. You can also
+[make your own power symbol](libraries/properties-and-library-editors.md#make-a-power-symbol)
+in the Symbol Editor. Power uses the same
 component properties, independent fields and G/M/R tools as other symbols;
 **G** keeps connections while **M** leaves existing wiring in place.
 
