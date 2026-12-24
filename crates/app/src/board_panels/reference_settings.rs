@@ -188,7 +188,8 @@ pub(super) fn show(
 ) -> Option<(&'static str, Value)> {
     let handle = format!("reference_settings:{}", view.0);
     let ids: Vec<&str> = footprints.iter().map(|footprint| footprint.id.as_str()).collect();
-    let salt = (view, revision, &ids);
+    // The unit is part of a draft's identity: a mixed field shows the same empty text in every unit.
+    let salt = (view, revision, format!("{unit:?}"), &ids);
     let (mut set, mut reset) = (None, None);
     let target = |setting: &str| format!("{handle}:{setting}");
     let resets = |name: &'static str, setting: &str, any: bool| Some((name, format!("{handle}:{setting}:reset"), any));

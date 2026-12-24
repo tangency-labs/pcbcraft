@@ -52,6 +52,13 @@ A footprint whose definition has no silkscreen reference lettering stays
 without printed reference text when you change its font, size, rotation or
 alignment. It gets printed text only when you set **Visibility** to Shown.
 
+## Boards with via teardrops
+
+A board with via teardrops refuses this edit, like the single-footprint
+reference text edit and the other board edits that cannot account for
+teardrops yet. Nothing changes, and the message says that teardrops are not
+supported by the operation. See [teardrop records](teardrop-records.md).
+
 ## Agents
 
 `pcb.set_footprint_reference_settings` is the same edit. It takes the board,
@@ -66,8 +73,10 @@ A setting cannot be in both, and a height or stroke width in `set` cannot be
 combined with `size` in `reset`. The command schema states both rules.
 
 An unknown footprint, or a footprint that cannot take the result, refuses the
-whole request. The refusal names every such footprint: each unknown ID, or each
-footprint with its reason. None is left out or counted.
+whole request. One refusal names every such footprint: each unknown ID, and each
+footprint that cannot take the result with its reason. None is left out or
+counted. When the request has an unknown ID the code is `not_found`, and the
+message lists the footprints that cannot take the result after the unknown IDs.
 
 A stale `expected_revision` is a different refusal. It is checked before the
 footprints, so it names none of them; it reports the current revision. Inspect

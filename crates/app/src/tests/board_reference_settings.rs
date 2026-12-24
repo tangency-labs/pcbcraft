@@ -119,6 +119,17 @@ fn properties_edit_reference_settings_of_several_footprints() {
     assert_eq!(h.state().views.active.board.selection.len(), 2);
     assert_eq!(h.get_by_label("Reference height").value().as_deref(), Some(""));
 
+    // A display unit change drops a typed length, so "0.1" typed as millimetres is never read as mils.
+    click(&mut h, target("height"));
+    input(&mut h, "ui.text", json!({"window":0,"text":"0.1"}));
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mil;
+    h.run();
+    input(&mut h, "ui.key", json!({"window":0,"key":"Enter"}));
+    assert_eq!((h.state().session.revision(), h.state().message.clone()), (revision, None), "a length typed in millimetres was read in mils");
+    assert_eq!((local(&h, &first), local(&h, &second)), (old_first.clone(), old_second.clone()));
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
+    h.run();
+
     // A typed height replaces "Mixed" on both; each footprint keeps its own stroke width.
     enter(&mut h, target("height"), "2");
     assert_eq!(h.state().message, None);

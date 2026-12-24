@@ -268,3 +268,24 @@ fn the_schema_requires_an_edit_and_keeps_set_and_reset_apart() {
     let contract = &snapshot["commands"][SET_REFERENCE_SETTINGS]["params"];
     assert_eq!((&contract["anyOf"], &contract["not"]), (&params["anyOf"], &params["not"]));
 }
+
+/// A request with an unknown ID and a footprint that cannot take the result names both in one
+/// refusal, so the caller does not find the second problem only after fixing the first.
+#[test]
+fn a_refusal_names_unknown_and_invalid_footprints_together() {
+    let mut session = routed_fixture();
+    let ids = ids(&session);
+    single(&mut session, &ids[0], json!({"size":{"height_nm":1_000_000,"stroke_width_nm":400_000}}), None);
+    let reference = view(&session).footprint(&ids[0]).unwrap().reference.into_owned();
+    let (before, revision) = (saved(&session), session.revision());
+    let mut mixed = ids.clone();
+    mixed.push("footprint-999999".into());
+
+    let error = bulk(&mut session, &mixed, json!({"set":{"height_nm":500_000}})).unwrap_err();
+    assert!(matches!(error, CommandError::NotFound(_)), "{error:?}");
+    let refusal = error.to_string();
+    assert!(refusal.contains("unknown footprint ID: footprint-999999"), "{refusal}");
+    assert!(refusal.contains(&format!("{reference} ({}): Text height must be positive", ids[0])), "{refusal}");
+    assert!(!refusal.contains(&format!("({})", ids[1])), "{refusal}");
+    assert_eq!((saved(&session), session.revision()), (before, revision));
+}

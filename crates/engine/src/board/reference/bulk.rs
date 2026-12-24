@@ -217,7 +217,7 @@ impl Session {
     /// Change or reset shared reference text settings on every addressed footprint as one undo step.
     /// Positions and custom printed words are never changed. A stale revision, an unknown board or
     /// footprint, an invalid request, or a footprint that cannot take the result refuses the whole
-    /// edit; the refusal names every such footprint and its reason. A request that changes nothing is
+    /// edit; one refusal names every unknown ID and every such footprint with its reason. A request that changes nothing is
     /// accepted without an undo step.
     pub(crate) fn set_footprint_reference_settings(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -241,9 +241,6 @@ impl Session {
                 None => unknown.push(id.as_str().map_or_else(|| id.to_string(), str::to_owned)),
             }
         }
-        if !unknown.is_empty() {
-            return Err(CommandError::NotFound(format!("unknown footprint ID: {}", named(unknown))));
-        }
         let style = project.board.silkscreen.unwrap_or_default();
         let inherited = Size { height_nm: style.text_height_nm, stroke_width_nm: style.stroke_width_nm };
         let mut edited = Vec::new();
@@ -265,17 +262,21 @@ impl Session {
                 None => edited.push((index, footprint)),
             }
         }
-        if !refused.is_empty() {
-            let board = project.board_view(target);
-            let entries = refused
-                .into_iter()
-                .map(|(id, problem)| {
-                    let id = format!("footprint-{id}");
-                    let reference =
-                        board.and_then(|board| board.footprint(&id)).map(|footprint| footprint.reference.into_owned()).unwrap_or_default();
-                    format!("{reference} ({id}): {problem}")
-                })
-                .collect();
+        let board = project.board_view(target);
+        let entries: Vec<String> = refused
+            .into_iter()
+            .map(|(id, problem)| {
+                let id = format!("footprint-{id}");
+                let reference = board.and_then(|board| board.footprint(&id)).map(|footprint| footprint.reference.into_owned()).unwrap_or_default();
+                format!("{reference} ({id}): {problem}")
+            })
+            .collect();
+        // Unknown IDs and footprints that cannot take the result go into one refusal, so it is the whole list.
+        if !unknown.is_empty() {
+            let also = if entries.is_empty() { String::new() } else { format!(". These footprints cannot take the result: {}", named(entries)) };
+            return Err(CommandError::NotFound(format!("unknown footprint ID: {}{also}", named(unknown))));
+        }
+        if !entries.is_empty() {
             return Err(CommandError::InvalidParams(format!("No reference settings were changed. {}", named(entries))));
         }
         if edited.is_empty() {
