@@ -252,8 +252,12 @@ export class Devtools {
     }
 }
 
+const STOP_GRACE_MS = 5000;
+
 /// Start Chrome with its own empty profile and return the DevTools address it prints, with
-/// `stop`, which ends Chrome and resolves once it has exited, even if it already had. When
+/// `stop`, which ends Chrome and resolves once it has exited, even if it already had. A Chrome
+/// that ignores SIGTERM for `STOP_GRACE_MS` gets SIGKILL; if it still runs after another
+/// grace period, `stop` says so and returns, so the cleanup goes on. When
 /// Chrome exits or stays silent for `timeoutMs` before it prints the address, it is stopped
 /// and the promise rejects.
 /// `signal` aborts the launch and stops Chrome at any time.
@@ -267,9 +271,15 @@ export async function launch(chrome, extra, profile, timeoutMs = 30000, signal =
         child.once('exit', resolve);
         child.once('error', () => { if (child.pid === undefined) resolve(); });
     });
+    const within = ms => new Promise(resolve => {
+        const timer = setTimeout(resolve, ms, false);
+        exited.then(() => { clearTimeout(timer); resolve(true); });
+    });
     const stop = async () => {
         if (child.exitCode === null && child.signalCode === null) child.kill();
-        await exited;
+        if (await within(STOP_GRACE_MS)) return;
+        child.kill('SIGKILL');
+        if (!(await within(STOP_GRACE_MS))) console.error(`Chrome (process ${child.pid}) did not exit after SIGKILL; stop it by hand.`);
     };
     let timer;
     try {

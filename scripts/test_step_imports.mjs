@@ -2,8 +2,8 @@
 // benchmark concludes from its samples, so a wrong report cannot look like a clean one.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
-import {createServer} from 'node:net';
+import {mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {connect, createServer} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -127,21 +127,16 @@ test('a server that cannot listen rejects, and closing it does not wait for an u
     // 192.0.2.1 is a documentation address that no machine owns, so binding to it fails.
     await assert.rejects(serve(dist, '192.0.2.1'), /EADDRNOTAVAIL|EINVAL/);
 
-    // Reading a pipe with no writer never finishes, so this request never gets its answer.
-    const pipe = path.join(dist, 'pipe');
-    await new Promise((resolve, reject) => spawn('mkfifo', [pipe]).on('exit', code => code ? reject(new Error(`mkfifo ${code}`)) : resolve()));
+    // A request whose body never finishes keeps its connection busy after the answer is sent.
+    await writeFile(path.join(dist, 'index.html'), 'page');
     const server = await serve(dist);
-    const hung = fetch(server.url + 'pipe').catch(() => null);
-    await sleep(200);
+    const client = connect(Number(new URL(server.url).port), '127.0.0.1');
+    t.after(() => client.destroy());
+    client.write('POST /index.html HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\nx');
+    await new Promise(resolve => client.once('data', resolve));
     const started = Date.now();
-    try {
-        await server.close();
-        assert.ok(Date.now() - started < 2000, `close took ${Date.now() - started} ms`);
-    } finally {
-        // Give the blocked read its end of file, so nothing is left waiting.
-        await (await open(pipe, 'w')).close();
-    }
-    await hung;
+    await server.close();
+    assert.ok(Date.now() - started < 2000, `close took ${Date.now() - started} ms`);
 });
 
 test('a DevTools connection that never opens fails at the deadline and closes its socket', async () => {
@@ -264,7 +259,7 @@ async function runWithChrome(t, env, extra = [], signal = null) {
     await mkdir(dist);
     const chrome = path.join(top, 'chrome');
     await writeFile(chrome, ['#!/bin/sh', 'echo $$ > "$FAKE_PID"', '[ -n "$FAKE_ADDRESS" ] && echo "DevTools listening on $FAKE_ADDRESS" >&2',
-        '[ -n "$FAKE_HANG" ] && exec sleep 60', 'exit 3', ''].join('\n'), {mode: 0o755});
+        '[ -n "$FAKE_IGNORE_TERM" ] && trap "" TERM', '[ -n "$FAKE_HANG" ] && exec sleep 60', 'exit 3', ''].join('\n'), {mode: 0o755});
     const args = [SCRIPT, '--chrome', chrome, '--dist', dist, '--board', `distinct=${await fixture(top)}`, '--machine', 'test', '--out', out, ...extra];
     const exit = await new Promise(resolve => {
         const child = spawn(process.execPath, args, {env: {...process.env, TMPDIR: tmp, FAKE_PID: path.join(top, 'pid'), ...env}, stdio: ['ignore', 'ignore', 'pipe']});
@@ -296,6 +291,13 @@ test('a Chrome that never becomes ready is stopped at the timeout', async t => {
     const run = await runWithChrome(t, {FAKE_HANG: '1'}, ['--timeout-ms', '1000']);
     assert.deepEqual([run.code, run.signal, run.running, run.left], [2, null, false, []], run.log);
     assert.match(run.log, /Chrome did not start/);
+});
+
+test('a Chrome that ignores SIGTERM is killed after a grace period', async t => {
+    const started = Date.now();
+    const run = await runWithChrome(t, {FAKE_HANG: '1', FAKE_IGNORE_TERM: '1'}, ['--timeout-ms', '1000']);
+    assert.deepEqual([run.code, run.signal, run.running, run.left], [2, null, false, []], run.log);
+    assert.ok(Date.now() - started < 15000, `took ${Date.now() - started} ms`);
 });
 
 test('a Chrome that exits after it printed its address still lets the run clean up and report', async t => {

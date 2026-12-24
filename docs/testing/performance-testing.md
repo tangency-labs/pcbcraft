@@ -1025,8 +1025,9 @@ loopback port (only files whose real path is inside that folder), starts Chrome
 headless with an empty profile and drives the editor with real input events at
 1280 × 800. `--timeout-ms` also bounds Chrome's startup, the DevTools connection and each
 DevTools command; on every way out,
-`SIGINT` and `SIGTERM` included, the script stops Chrome, closes the port and its
-open connections, and removes its temporary folder. Each `--board` needs its own name of letters,
+`SIGINT` and `SIGTERM` included, the script stops Chrome (with `SIGKILL` when it
+ignores `SIGTERM` for 5 s), closes the port and its open connections, and removes
+its temporary folder. Each `--board` needs its own name of letters,
 digits, `-` and `_`. While it runs,
 Chrome's DevTools port is open on loopback without authentication, as with any
 DevTools automation: run it on a machine whose local users you trust. Pass `--chrome-arg=...` for flags
