@@ -89,6 +89,7 @@ before treating an older plan as implemented behavior.
 | Place a footprint by a dimension's value | [Placement dimensions](pcb/placement-dimensions.md) |
 | Find copies of a placed block | [Match repeated blocks](pcb/match-repeated-blocks.md) |
 | Move reference text off neighbouring pads | [Tidy reference text](pcb/tidy-reference-text.md) |
+| Resize, restyle or hide the reference text of several footprints | [Edit the reference text of several footprints](pcb/bulk-reference-text.md) |
 | Check retained reference copper under a track | [Reference copper check](pcb/reference-copper-check.md) · [Board reference planes](pcb/reference-planes.md) |
 | Import SVG or DXF artwork or a board outline | [Artwork import](pcb/artwork-import.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |

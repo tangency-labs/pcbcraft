@@ -1092,6 +1092,7 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.set_drawing", Edit, json!({"drawing":drawing,"points":[a,b,c],"closed":true,"expected_revision":null})),
             ("pcb.set_footprint_reference_offset", Edit, json!({"footprint":footprint,"offset":{"x_nm":500_000,"y_nm":0},"expected_revision":null})),
             ("pcb.set_footprint_reference_text", Edit, json!({"footprint":footprint,"appearance":{"visible":false},"expected_revision":null})),
+            ("pcb.set_footprint_reference_settings", Edit, json!({"footprints":[footprint],"set":{"height_nm":800_000},"expected_revision":null})),
             (
                 "pcb.set_footprint_transform",
                 EditWith(&["dragged_tracks", "courtyard_overlaps"]),

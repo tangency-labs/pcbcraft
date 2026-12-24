@@ -323,6 +323,10 @@ enum ParamKind {
     UnconnectedPads,
     FieldLayouts,
     ReferenceText,
+    /// Reference text settings to set on several footprints.
+    ReferenceSettings,
+    /// Reference text settings to return to their inherited values on several footprints.
+    ReferenceResets,
     TextLayout,
     NetLabelStyle,
     PasteLabelStyle,
@@ -888,6 +892,8 @@ impl ParamKind {
                 json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"object","additionalProperties":false,"required":["kind","library","id","revision"],"properties":{"kind":{"enum":["part","manufacturer_part"]},"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}}})
             }
             Self::ReferenceText => board::reference::Text::schema(),
+            Self::ReferenceSettings => board::reference::bulk::Settings::schema(),
+            Self::ReferenceResets => board::reference::bulk::Settings::reset_schema(),
             Self::FieldLayouts => schematic::fields::layouts_schema(),
             Self::TextLayout => schematic::fields::layouts_schema()["additionalProperties"].clone(),
             Self::DefinitionRevision => json!({"type":"integer","minimum":1,"maximum":u32::MAX}),
@@ -1629,6 +1635,12 @@ impl ParamKind {
                 .filter(|text| text.as_ref().is_none_or(|text| text.validate().is_ok()))
                 .map(|_| ())
                 .ok_or("must be null or a nonempty local silkscreen appearance"),
+            Self::ReferenceSettings => {
+                board::reference::bulk::Settings::parse(value).map(|_| ()).map_err(|_| "must contain at least one valid reference text setting")
+            }
+            Self::ReferenceResets => {
+                board::reference::bulk::Settings::parse_reset(value).map(|_| ()).map_err(|_| "must list each reference text setting to reset once")
+            }
             Self::FieldLayouts => serde_json::from_value::<schematic::fields::Layouts>(value.clone())
                 .ok()
                 .filter(|m| m.len() <= 66)
@@ -2944,6 +2956,8 @@ pub const SET_FOOTPRINT_TRANSFORM: &str = "pcb.set_footprint_transform";
 pub const SET_FOOTPRINT_REFERENCE_OFFSET: &str = "pcb.set_footprint_reference_offset";
 /// Edit a placement's printed text and appearance independently of its component reference.
 pub const SET_FOOTPRINT_REFERENCE_TEXT: &str = board::reference::SET_REFERENCE_TEXT;
+/// Change or reset shared reference text settings of several footprints in one undo step.
+pub const SET_FOOTPRINT_REFERENCE_SETTINGS: &str = board::reference::bulk::SET_REFERENCE_SETTINGS;
 /// Move default references of the addressed footprints clear of pads, other references and the board edge.
 pub const TIDY_FOOTPRINT_REFERENCES: &str = board::reference::placement::TIDY_REFERENCES;
 /// Remove board placements while retaining components and physical package assignments.
@@ -4726,6 +4740,28 @@ const CATALOG: &[Command] = &[
                 name: "offset",
                 summary: "Additional local displacement in nanometers; omission preserves its position",
                 kind: ParamKind::Point,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: SET_FOOTPRINT_REFERENCE_SETTINGS,
+        title: "Edit Reference Text of Several Footprints",
+        summary: "Change or reset shared reference text settings on every addressed footprint: visibility, font, text height, stroke width, rotation and alignment. Only the settings named in set or reset change; give at least one, and never the same setting in both. Each footprint keeps its other settings, its reference position and its custom printed text. If any footprint cannot take the result, nothing changes and the refusal names each one. One undo step.",
+        params: &[
+            BOARD,
+            Param { required: true, name: "footprints", summary: "Unique placed footprint IDs from board inspection", kind: ParamKind::FootprintIds },
+            Param {
+                required: false,
+                name: "set",
+                summary: "Settings to set on every footprint. A height or stroke width given alone keeps each footprint's other size value",
+                kind: ParamKind::ReferenceSettings,
+            },
+            Param {
+                required: false,
+                name: "reset",
+                summary: "Settings to return to the board or library value; size resets height and stroke width together",
+                kind: ParamKind::ReferenceResets,
             },
             EXPECTED_REVISION,
         ],
@@ -9900,6 +9936,7 @@ impl Session {
             | ARRANGE_ON_CIRCLE
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
+            | SET_FOOTPRINT_REFERENCE_SETTINGS
             | TIDY_FOOTPRINT_REFERENCES
             | DELETE_FOOTPRINTS
             | SET_RULES
@@ -11553,6 +11590,7 @@ impl Session {
                 | ARRANGE_ON_CIRCLE
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
+                | SET_FOOTPRINT_REFERENCE_SETTINGS
                 | TIDY_FOOTPRINT_REFERENCES
                 | DELETE_FOOTPRINTS
                 | INITIALIZE_BOARD_SETUP
@@ -11809,6 +11847,7 @@ impl Session {
                 | ARRANGE_ON_CIRCLE
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
+                | SET_FOOTPRINT_REFERENCE_SETTINGS
                 | TIDY_FOOTPRINT_REFERENCES
                 | DELETE_FOOTPRINTS
                 | SET_RULES
@@ -12167,6 +12206,7 @@ impl Session {
             }
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
+            SET_FOOTPRINT_REFERENCE_SETTINGS => self.set_footprint_reference_settings(params)?,
             TIDY_FOOTPRINT_REFERENCES => self.tidy_footprint_references(params)?,
             DELETE_FOOTPRINTS => self.delete_footprints(params)?,
             INITIALIZE_BOARD_SETUP => self.initialize_board_setup(params)?,
