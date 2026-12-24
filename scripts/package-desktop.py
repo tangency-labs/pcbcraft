@@ -221,12 +221,20 @@ def package_appimage(work, artifacts, resources, portable, packager, version):
     # The desktop entry's Icon= names this file; AppImage tools look for it beside the entry.
     icon = ROOT / "crates/app/assets/icon/io.tangencylabs.pcbcraft.svg"
     shutil.copy2(icon, appdir / icon.name)
-    shutil.copy2(ROOT / "crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png", appdir / ".DirIcon")
+    bitmap = ROOT / "crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png"
+    shutil.copy2(bitmap, appdir / ".DirIcon")
+    # Desktop integration tools install the menu icon from the AppDir's icon theme folders.
+    for folder, source, name in (("scalable", icon, icon.name), ("256x256", bitmap, "io.tangencylabs.pcbcraft.png")):
+        themed = appdir / "usr/share/icons/hicolor" / folder / "apps"
+        themed.mkdir(parents=True)
+        shutil.copy2(source, themed / name)
     shutil.copy2(ROOT / "packaging/linux/AppRun", appdir / "AppRun")
     (appdir / "AppRun").chmod(0o755)
     image = artifacts / f"{portable.name}.AppImage"
-    command(packager, "pack", appdir, image)
     env = dict(os.environ, TMPDIR=str(work))
+    # The packer carries no type marker: a launcher's image selector would start that image instead of packing.
+    env.pop("TARGET_APPIMAGE", None)
+    command(packager, "pack", appdir, image, env=env)
     actual = command(image, "--cli", "--version", env=env, capture=True).strip()
     if actual != f"pcbcraft-cli {version}":
         raise ValueError(f"Expected AppImage CLI version {version}, got {actual}")

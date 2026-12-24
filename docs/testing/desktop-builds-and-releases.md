@@ -41,6 +41,8 @@ On Linux x86-64, make the AppImage executable with
 AppImage extracts to a private temporary directory while PCBcraft runs and
 uses the host’s Linux graphics libraries. Pass `--cli` to run the included CLI,
 for example `./pcbcraft-<version>-linux-x86_64.AppImage --cli --version`.
+The image is a type 2 AppImage with a zlib-compressed SquashFS payload, so
+AppImageLauncher and similar tools can add its menu entry and icon and start it.
 
 Install the Linux RPM on Fedora with `sudo dnf install ./<downloaded-file>.rpm`
 or the DEB on Debian or Ubuntu with `sudo apt install ./<downloaded-file>.deb`.
@@ -77,7 +79,8 @@ the check won’t offer an older stable build or a second build of the same vers
 
 For a running Linux AppImage, **Install AppImage Update** replaces the verified
 image in the same location. Save your work, quit PCBcraft and reopen the image
-to run the new version. For DEB and RPM, save the matching package and install
+to run the new version. An image started through AppImageLauncher or a similar
+tool offers **Download AppImage…** instead. For DEB and RPM, save the matching package and install
 it through the package manager. The Windows ZIP and Linux tarball downloads
 can be extracted into a new folder. On macOS, PCBcraft opens the verified disk
 image so you can replace the application after quitting.

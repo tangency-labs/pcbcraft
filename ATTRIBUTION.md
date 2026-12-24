@@ -2295,7 +2295,7 @@ SolidCraft contributors). PCBcraft implements the workflow independently
 against its own release assets and desktop shell.
 
 The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com/wcampbell0x2a/backhand/tree/bf678c7f923799a57d972cf695daf69d8c6ddafb)
-(MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
+(MIT OR Apache-2.0) for the SquashFS payload, with its gzip feature enabled.
 The AppImage includes the runtime and app dependency notices in
 `usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.
 
