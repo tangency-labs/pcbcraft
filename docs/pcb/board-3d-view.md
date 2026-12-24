@@ -19,6 +19,8 @@ IndexedDB for repeat visits. The cache uses the embedded file's content
 hash, so a changed model gets a new mesh. Clearing site data removes the
 cache. If browser storage is unavailable, the viewer still builds meshes
 from embedded files. Up to two workers process missing meshes in parallel.
+To measure other limits on your own machine, see
+[Browser STEP import limit](../testing/performance-testing.md#browser-step-import-limit).
 
 The browser skips external links, individual files over 16 MiB and models
 exceeding the preview triangle budget. If the STEP worker fails, the bare

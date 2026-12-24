@@ -118,8 +118,16 @@ fn pack(mesh: &Mesh) -> Array {
 
 /// Build four-array frames from a new or cached worker snapshot. Return decoding, fill,
 /// geometry or callback failures to JavaScript and retain the snapshot after success.
+/// `imports` is how many STEP models may be in flight through `load`: two when it is absent,
+/// and at most eight.
 #[wasm_bindgen]
-pub async fn pcbcraft_board_preview(bytes: Vec<u8>, options: String, publish: Function, load: Function) -> Result<Array, JsValue> {
+pub async fn pcbcraft_board_preview(
+    bytes: Vec<u8>,
+    options: String,
+    publish: Function,
+    load: Function,
+    imports: Option<u32>,
+) -> Result<Array, JsValue> {
     let (request, colors): (Request, Colors) = serde_json::from_str(&options).map_err(|e| e.to_string())?;
     let mut snapshot = if bytes.is_empty() {
         LAST.take().ok_or("Missing board worker snapshot.")?
@@ -139,11 +147,14 @@ pub async fn pcbcraft_board_preview(bytes: Vec<u8>, options: String, publish: Fu
         *generation = request.fill_generation;
     }
     let mesh = build_progressive(input, request, cache, None)?;
-    let result = populate(input, request, mesh, cache.as_ref(), publish, load).await?;
+    let result = populate(input, request, mesh, cache.as_ref(), publish, load, imports).await?;
     LAST.set(Some(snapshot));
     Ok(result)
 }
 
+/// Publish the bare board, then return it with its components. A board without visible
+/// components or placed models is returned as it is, without a partial frame. At most `imports`
+/// models are read at once.
 async fn populate(
     input: &SceneInput,
     request: Request,
@@ -151,6 +162,7 @@ async fn populate(
     cache: Option<&gpu::PreviewCache>,
     publish: Function,
     read: Function,
+    imports: Option<u32>,
 ) -> Result<Array, JsValue> {
     if !request.visibility.components || input.project.board_target() != Some(request.target) {
         return Ok(pack(&mesh));
@@ -162,6 +174,6 @@ async fn populate(
     publish.call1(&JsValue::UNDEFINED, &pack(&mesh))?;
 
     let stock = &cache.ok_or("Missing board stock")?.stock;
-    let bodies = Bodies::embedded(models, stock, mesh.thickness.nm(), &read).await?;
+    let bodies = Bodies::embedded(models, stock, mesh.thickness.nm(), &read, imports).await?;
     Ok(pack(&pack_scene(mesh.bounds, mesh.thickness, mesh.scene, Some(&bodies), mesh.net_applied)))
 }

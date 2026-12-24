@@ -1,0 +1,549 @@
+#!/usr/bin/env node
+// Measure the browser 3D viewer with 2, 4 and 8 STEP imports in flight (#1796).
+//
+// The script serves a packaged web build, starts the given Chrome through the DevTools
+// protocol, opens a saved board in the real editor and reads the viewer's own probe
+// (`globalThis.pcbcraftBoardProbe`, see crates/app/src/render_workspace/browser.mjs).
+// It needs Node 22 or later and no packages. Process memory is read from /proc, so it is
+// recorded on Linux only. docs/testing/performance-testing.md has the full procedure.
+import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {createServer} from 'node:http';
+import {mkdtemp, mkdir, readFile, readdir, rm, writeFile} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+export const SCHEMA = 'pcbcraft-step-imports/1';
+const VIEWPORT = {width: 1280, height: 800};
+const TYPES = {'.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm',
+    '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json'};
+// Where the editor draws its controls in a 1280 x 800 page: the Open Project card of the
+// start page, the ribbon's workspace tile, how many rows below the first the workspace
+// list shows 3D render, the eye of the top copper layer in the 3D Layers card, and a point
+// of the 3D view to drag. `--clicks FILE` replaces any of them after a layout change; the
+// run stops with a screenshot when a step has no effect.
+export const CLICKS = {open: [1035, 220], workspace: [52, 110], render_row: 6, layer: [1245, 403], orbit: [640, 480]};
+
+const USAGE = `usage: step_imports.mjs --chrome PATH --dist DIR --board NAME=ARTIFACT.json [--board ...]
+    --machine LABEL --out REPORT.json [--imports 2,4,8] [--trials 5] [--markdown FILE]
+    [--screenshots DIR] [--clicks FILE.json] [--timeout-ms 120000] [--chrome-arg=ARG ...]`;
+
+/// Read the command line. Every trial count and import limit is checked here, so a long run
+/// cannot fail late on a typing mistake.
+export function parseArgs(argv) {
+    const options = {boards: [], imports: [2, 4, 8], trials: 5, chromeArgs: [], timeoutMs: 120000};
+    for (let i = 0; i < argv.length; i++) {
+        const [flag, inline] = argv[i].split(/=(.*)/s, 2);
+        const value = () => inline ?? argv[++i] ?? fail(`${flag} needs a value`);
+        if (flag === '--chrome') options.chrome = value();
+        else if (flag === '--dist') options.dist = value();
+        else if (flag === '--machine') options.machine = value();
+        else if (flag === '--out') options.out = value();
+        else if (flag === '--markdown') options.markdown = value();
+        else if (flag === '--screenshots') options.screenshots = value();
+        else if (flag === '--clicks') options.clicks = value();
+        else if (flag === '--chrome-arg') options.chromeArgs.push(value());
+        else if (flag === '--timeout-ms') options.timeoutMs = Number(value());
+        else if (flag === '--trials') options.trials = Number(value());
+        else if (flag === '--imports') options.imports = value().split(',').map(Number);
+        else if (flag === '--board') {
+            const [name, file] = value().split(/=(.*)/s, 2);
+            if (!name || !file) fail('--board takes NAME=ARTIFACT.json');
+            options.boards.push({name, file});
+        } else fail(`unknown argument ${flag}`);
+    }
+    for (const key of ['chrome', 'dist', 'machine', 'out']) if (!options[key]?.trim()) fail(`--${key} is required`);
+    if (!options.boards.length) fail('at least one --board is required');
+    if (!Number.isInteger(options.trials) || options.trials < 1 || options.trials > 50) fail('--trials must be 1 to 50');
+    if (!options.imports.length || options.imports.some(n => !Number.isInteger(n) || n < 1 || n > 8)) fail('--imports takes limits from 1 to 8');
+    if (!(options.timeoutMs >= 1000)) fail('--timeout-ms must be at least 1000');
+    return options;
+}
+
+function fail(message) {
+    throw new Error(message);
+}
+
+/// Nearest-rank summary of raw samples, which stay in the report beside it.
+export function summarize(samples) {
+    const sorted = samples.filter(Number.isFinite).sort((a, b) => a - b);
+    if (!sorted.length) return null;
+    const rank = q => sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)];
+    return {n: sorted.length, min: sorted[0], median: rank(0.5), p95: rank(0.95), max: sorted.at(-1)};
+}
+
+/// The times between animation frames that fall inside one preview build.
+export function frameIntervals(frames, from, to) {
+    const inside = frames.filter(at => at >= from && at <= to);
+    return inside.slice(1).map((at, i) => at - inside[i]);
+}
+
+/// What every configuration must agree on before its timings mean anything: the same packed
+/// scene, nothing skipped at the triangle budget, no import still running, and the import
+/// counts each phase expects. Returns one sentence for each violation.
+export function check(trials, models) {
+    const problems = [];
+    const scenes = new Map();
+    for (const trial of trials) {
+        for (const [phase, load] of Object.entries(trial.phases)) {
+            const where = `${trial.board}, limit ${trial.imports}, trial ${trial.trial}, ${phase}`;
+            if (load.steps?.active !== 0) problems.push(`${where}: ${load.steps?.active} imports still running`);
+            if (load.skipped) problems.push(`${where}: placements skipped at the triangle budget`);
+            if (load.imports !== trial.imports) problems.push(`${where}: viewer ran with limit ${load.imports}`);
+            const count = models[trial.board];
+            const expected = {cold: [0, count], warm: [count, 0]}[phase] ?? [0, 0];
+            if (load.steps && (load.steps.cached !== expected[0] || load.steps.started !== expected[1])) {
+                problems.push(`${where}: ${load.steps.cached} cached and ${load.steps.started} imported, expected ${expected.join(' and ')}`);
+            }
+            if (phase === 'cold' && load.steps?.peak > trial.imports) problems.push(`${where}: peak ${load.steps.peak} exceeds the limit`);
+            const key = `${trial.board} ${phase === 'layer_off' ? 'layer_off' : 'full'}`;
+            const scene = `${load.scene_bytes}:${load.scene_hash}`;
+            if (!scenes.has(key)) scenes.set(key, {scene, where});
+            else if (scenes.get(key).scene !== scene) problems.push(`${where}: scene ${scene} differs from ${scenes.get(key).scene} (${scenes.get(key).where})`);
+        }
+    }
+    return problems;
+}
+
+const METRICS = ['click_to_request_ms', 'packing_ms', 'first_ms', 'populated_ms', 'frame_p95_ms', 'frame_max_ms', 'peak_pss_mb', 'added_pss_mb'];
+
+/// Group the raw trials by board, import limit and phase.
+export function summary(trials) {
+    const rows = [];
+    const groups = Map.groupBy(trials.flatMap(trial => Object.entries(trial.phases).map(([phase, load]) => ({trial, phase, load}))),
+        ({trial, phase}) => `${trial.board}|${trial.imports}|${phase}`);
+    for (const [key, group] of groups) {
+        const [board, imports, phase] = key.split('|');
+        const row = {board, imports: Number(imports), phase, peak_imports: Math.max(...group.map(({load}) => load.steps?.peak ?? 0))};
+        for (const metric of METRICS) row[metric] = summarize(group.map(({load}) => load[metric]));
+        rows.push(row);
+    }
+    return rows;
+}
+
+/// The summary as a Markdown table: median, with the range in brackets.
+export function markdown(report) {
+    const cell = s => s ? `${s.median.toFixed(1)} (${s.min.toFixed(1)}-${s.max.toFixed(1)})` : 'n/a';
+    const lines = ['| Board | Limit | Phase | Peak imports | Request (ms) | Packing (ms) | First board (ms) | Populated (ms) | Frame p95 (ms) | Frame max (ms) | Peak PSS (MiB) | Added PSS (MiB) |',
+        '| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'];
+    for (const row of report.summary) {
+        lines.push(`| ${row.board} | ${row.imports} | ${row.phase} | ${row.peak_imports} | ${METRICS.map(metric => cell(row[metric])).join(' | ')} |`);
+    }
+    return lines.join('\n') + '\n';
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+/// Serve the packaged build from memory-free disk reads on a loopback port chosen by the system.
+export async function serve(dist) {
+    const root = path.resolve(dist);
+    const server = createServer(async (request, response) => {
+        const name = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
+        const file = path.join(root, name.endsWith('/') ? name + 'index.html' : name);
+        try {
+            if (!file.startsWith(root)) throw new Error('outside the build');
+            const body = await readFile(file);
+            response.writeHead(200, {'Content-Type': TYPES[path.extname(file)] ?? 'application/octet-stream', 'Cache-Control': 'max-age=3600'});
+            response.end(body);
+        } catch {
+            response.writeHead(404).end();
+        }
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    return {url: `http://127.0.0.1:${server.address().port}/`, close: () => new Promise(resolve => server.close(resolve))};
+}
+
+/// One DevTools connection with flat sessions: `send` resolves with the reply or rejects with
+/// the browser's error, and `on` listens for events of a session.
+export class Devtools {
+    #socket; #next = 1; #pending = new Map(); #listeners = [];
+    static async connect(url) {
+        const devtools = new Devtools();
+        devtools.#socket = new WebSocket(url);
+        await new Promise((resolve, reject) => {
+            devtools.#socket.onopen = resolve;
+            devtools.#socket.onerror = () => reject(new Error('could not connect to Chrome'));
+        });
+        devtools.#socket.onmessage = ({data}) => {
+            const message = JSON.parse(data);
+            const waiting = devtools.#pending.get(message.id);
+            if (waiting) {
+                devtools.#pending.delete(message.id);
+                if (message.error) waiting.reject(new Error(`${waiting.method}: ${message.error.message}`));
+                else waiting.resolve(message.result);
+            } else for (const listener of devtools.#listeners) {
+                if (listener.method === message.method && listener.session === message.sessionId) listener.handle(message.params);
+            }
+        };
+        devtools.#socket.onclose = () => {
+            for (const waiting of devtools.#pending.values()) waiting.reject(new Error('Chrome closed the connection'));
+        };
+        return devtools;
+    }
+    send(method, params = {}, sessionId) {
+        const id = this.#next++;
+        return new Promise((resolve, reject) => {
+            this.#pending.set(id, {resolve, reject, method});
+            this.#socket.send(JSON.stringify({id, method, params, sessionId}));
+        });
+    }
+    /// Resolve with the next `method` event of a session.
+    once(method, session) {
+        return new Promise(resolve => {
+            const listener = {method, session, handle: params => {
+                this.#listeners.splice(this.#listeners.indexOf(listener), 1);
+                resolve(params);
+            }};
+            this.#listeners.push(listener);
+        });
+    }
+    close() {
+        this.#socket.close();
+    }
+}
+
+/// Start Chrome with its own empty profile and return the DevTools address it prints.
+export async function launch(chrome, extra, profile) {
+    const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+        `--window-size=${VIEWPORT.width},${VIEWPORT.height}`, '--force-device-scale-factor=1', ...extra];
+    const child = spawn(chrome, args, {stdio: ['ignore', 'ignore', 'pipe']});
+    const address = await new Promise((resolve, reject) => {
+        let log = '';
+        const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${log.slice(-400)}`)), 30000);
+        child.stderr.on('data', chunk => {
+            log += chunk;
+            const found = log.match(/DevTools listening on (ws:\/\/\S+)/);
+            if (found) { clearTimeout(timer); resolve(found[1]); }
+        });
+        child.on('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited with ${code}: ${log.slice(-400)}`)); });
+    });
+    return {child, address, args};
+}
+
+/// Sum the proportional resident memory of Chrome and every process below it, in MiB.
+/// Returns null where /proc is unavailable.
+async function treePssMb(root) {
+    try {
+        const parents = new Map();
+        for (const entry of await readdir('/proc')) {
+            if (!/^\d+$/.test(entry)) continue;
+            const stat = await readFile(`/proc/${entry}/stat`, 'utf8').catch(() => null);
+            if (stat) parents.set(Number(entry), Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]));
+        }
+        const tree = [root];
+        for (const pid of tree) for (const [child, parent] of parents) if (parent === pid) tree.push(child);
+        let kb = 0;
+        for (const pid of tree) {
+            const rollup = await readFile(`/proc/${pid}/smaps_rollup`, 'utf8').catch(() => '');
+            kb += Number(rollup.match(/^Pss:\s+(\d+) kB/m)?.[1] ?? 0);
+        }
+        return kb / 1024;
+    } catch {
+        return null;
+    }
+}
+
+// Installed before the page's own scripts. Reading `imports` is how the viewer starts a
+// build, so the getter records when each request begins.
+export const PAGE_PROBE = limit => `(() => {
+    const state = globalThis.__stepImports = {requests: [], reports: [], frames: []};
+    globalThis.pcbcraftBoardProbe = {
+        get imports() { state.requests.push(performance.now()); return ${limit}; },
+        report(report) { state.reports.push({...report, at: performance.now()}); },
+    };
+    const frame = at => { state.frames.push(at); if (state.frames.length > 100000) state.frames.shift(); requestAnimationFrame(frame); };
+    requestAnimationFrame(frame);
+})();`;
+
+/// One page of the editor in its own browser context, driven with real input events.
+export class Editor {
+    constructor(devtools, session, options, clicks) {
+        Object.assign(this, {devtools, session, options, clicks});
+    }
+    send(method, params) {
+        return this.devtools.send(method, params, this.session);
+    }
+    async evaluate(expression) {
+        const {result, exceptionDetails} = await this.send('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true});
+        if (exceptionDetails) throw new Error(`page script failed: ${exceptionDetails.text}`);
+        return result.value;
+    }
+    /// Poll the page until `expression` is truthy, or stop the run with `what`.
+    async until(expression, what, timeout = this.options.timeoutMs) {
+        const deadline = Date.now() + timeout;
+        for (;;) {
+            const value = await this.evaluate(expression);
+            if (value) return value;
+            if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+            await sleep(25);
+        }
+    }
+    async mouse(type, [x, y], buttons = 0) {
+        await this.send('Input.dispatchMouseEvent', {type, x, y, button: buttons || type !== 'mouseMoved' ? 'left' : 'none', buttons, clickCount: type === 'mouseMoved' ? 0 : 1});
+    }
+    /// Click with a pause after each event: the editor reads input once per frame, and a
+    /// press that arrives with the move can be taken for a hover.
+    async click(point) {
+        await this.mouse('mouseMoved', [point[0] - 20, point[1]]);
+        await sleep(150);
+        await this.mouse('mouseMoved', point);
+        await sleep(150);
+        await this.mouse('mousePressed', point, 1);
+        await sleep(150);
+        await this.mouse('mouseReleased', point);
+    }
+    /// Click `point` until `done` reports its effect, at most five times: a busy editor can
+    /// miss a click. Stops the run with `what` when no click has an effect.
+    async clickUntil(point, done, what) {
+        for (let attempt = 0; attempt < 5; attempt++) {
+            await this.click(point);
+            for (const deadline = Date.now() + 4000; Date.now() < deadline; await sleep(25)) {
+                if (await done()) return;
+            }
+        }
+        throw new Error(`${what}; check --clicks`);
+    }
+    /// Click the top copper layer's eye until the viewer asks for a new board.
+    async toggleLayer() {
+        const before = await this.evaluate('__stepImports.requests.length');
+        await this.clickUntil(this.clicks.layer, async () => await this.evaluate('__stepImports.requests.length') > before, 'the layer did not change');
+    }
+    async key(key, code, virtual, modifiers = 0) {
+        const event = {key, code, windowsVirtualKeyCode: virtual, nativeVirtualKeyCode: virtual, modifiers};
+        await this.send('Input.dispatchKeyEvent', {type: 'rawKeyDown', ...event});
+        await this.send('Input.dispatchKeyEvent', {type: 'keyUp', ...event});
+    }
+    async load(url, limit) {
+        await this.send('Page.addScriptToEvaluateOnNewDocument', {source: PAGE_PROBE(limit)});
+        await this.send('Page.navigate', {url});
+        await this.until(`document.readyState === 'complete' && !document.getElementById('pcbcraft_loading')`, 'the editor to start');
+        await sleep(500);
+    }
+    /// The pixels around the workspace tile, which the start page draws differently.
+    async tile() {
+        const [x, y] = this.clicks.workspace;
+        const clip = {x: x - 40, y: y - 60, width: 80, height: 100, scale: 1};
+        return (await this.send('Page.captureScreenshot', {format: 'png', clip})).data;
+    }
+    /// Choose the board on the start page's Open Project card: the page's file input is
+    /// answered with `file`. Returns once the editor shows the project and has settled.
+    async open(file) {
+        const start = await this.tile();
+        let chooser;
+        this.devtools.once('Page.fileChooserOpened', this.session).then(opened => { chooser = opened; });
+        await this.clickUntil(this.clicks.open, () => chooser, 'the Open Project card did not show a file chooser');
+        await this.send('DOM.setFileInputFiles', {files: [file], backendNodeId: chooser.backendNodeId});
+        const deadline = Date.now() + this.options.timeoutMs;
+        for (let last = start, same = 0; same < 3;) {
+            if (Date.now() > deadline) throw new Error('the project did not open');
+            await sleep(250);
+            const now = await this.tile();
+            same = now !== start && now === last ? same + 1 : 0;
+            last = now;
+        }
+    }
+    /// Choose 3D render in the workspace list with the keyboard, again if the list did not
+    /// open. Returns the page time of the key press that starts the pane, once the viewer has
+    /// asked its worker for the board.
+    async render() {
+        const before = await this.evaluate('__stepImports.requests.length');
+        for (let attempt = 0; attempt < 5; attempt++) {
+            await sleep(1000);
+            await this.click(this.clicks.workspace);
+            await sleep(600);
+            for (let row = 0; row < this.clicks.render_row; row++) {
+                await this.key('ArrowDown', 'ArrowDown', 40);
+                await sleep(80);
+            }
+            const pressed = await this.evaluate('performance.now()');
+            await this.key('Enter', 'Enter', 13);
+            for (const deadline = Date.now() + 5000; Date.now() < deadline; await sleep(25)) {
+                if (await this.evaluate('__stepImports.requests.length') > before) return pressed;
+            }
+            await this.key('Escape', 'Escape', 27);
+        }
+        throw new Error('the 3D render pane did not start; check --clicks');
+    }
+    /// Wait for report number `index`, dragging the view in circles meanwhile when `orbit` is
+    /// set, and sampling process memory. Returns the report with frame and memory figures.
+    async build(index, chromePid, {orbit = false, clicked = null} = {}) {
+        const baseline = await treePssMb(chromePid);
+        let peak = baseline, sampling = true;
+        const sampler = (async () => {
+            while (sampling) {
+                const now = await treePssMb(chromePid);
+                if (now !== null) peak = Math.max(peak ?? 0, now);
+                await sleep(100);
+            }
+        })();
+        const [x, y] = this.clicks.orbit;
+        if (orbit) await this.mouse('mousePressed', [x, y], 1);
+        const deadline = Date.now() + this.options.timeoutMs;
+        try {
+            for (let step = 0; !(await this.evaluate(`__stepImports.reports.length > ${index}`)); step++) {
+                if (Date.now() > deadline) throw new Error('timed out waiting for the populated board');
+                if (orbit) await this.mouse('mouseMoved', [x + 120 * Math.sin(step / 10), y + 40 * Math.cos(step / 10)], 1);
+                await sleep(16);
+            }
+        } finally {
+            if (orbit) await this.mouse('mouseReleased', [x, y]);
+            sampling = false;
+            await sampler;
+        }
+        const state = await this.evaluate(`({report: __stepImports.reports[${index}], request: __stepImports.requests[${index}], frames: __stepImports.frames})`);
+        const {report, request} = state;
+        const frames = summarize(frameIntervals(state.frames, request, report.at));
+        return {...report, at: undefined, click_to_request_ms: clicked === null ? null : request - clicked, orbit,
+            frames: frames?.n ?? 0, frame_p95_ms: frames?.p95 ?? null, frame_max_ms: frames?.max ?? null,
+            baseline_pss_mb: baseline, peak_pss_mb: peak, added_pss_mb: peak === null ? null : peak - baseline};
+    }
+}
+
+/// Run one trial in a new browser context: a cold load with an empty mesh cache, the top
+/// copper layer switched off and on again, then a reload that finds the cached meshes.
+async function trial(devtools, browser, options, clicks, base, board, limit, number) {
+    const {browserContextId} = await devtools.send('Target.createBrowserContext');
+    try {
+        const {targetId} = await devtools.send('Target.createTarget', {url: 'about:blank', browserContextId});
+        const {sessionId} = await devtools.send('Target.attachToTarget', {targetId, flatten: true});
+        const editor = new Editor(devtools, sessionId, options, clicks);
+        for (const domain of ['Page', 'Runtime', 'DOM']) await editor.send(`${domain}.enable`);
+        await editor.send('Emulation.setDeviceMetricsOverride', {...VIEWPORT, deviceScaleFactor: 1, mobile: false});
+        await editor.send('Page.setInterceptFileChooserDialog', {enabled: true});
+        const phases = {};
+        const pid = browser.child.pid;
+        const shot = async name => {
+            if (!options.screenshots || number !== 1) return;
+            const {data} = await editor.send('Page.captureScreenshot', {format: 'png'});
+            await writeFile(path.join(options.screenshots, `${board.name}-limit${limit}-${name}.png`), Buffer.from(data, 'base64'));
+        };
+        try {
+            await editor.load(base, limit);
+            await editor.open(board.pc);
+            phases.cold = await editor.build(0, pid, {orbit: true, clicked: await editor.render()});
+            await sleep(500);
+            await shot('cold');
+            await editor.toggleLayer();
+            phases.layer_off = await editor.build(1, pid);
+            await sleep(500);
+            await shot('layer-off');
+            await editor.toggleLayer();
+            phases.layer_on = await editor.build(2, pid);
+            await editor.send('Page.reload');
+            await editor.until(`document.readyState === 'complete' && globalThis.__stepImports?.reports.length === 0 && !document.getElementById('pcbcraft_loading')`,
+                'the editor to restart');
+            await sleep(500);
+            await editor.open(board.pc);
+            phases.warm = await editor.build(0, pid, {orbit: true, clicked: await editor.render()});
+            await sleep(500);
+            await shot('warm');
+        } catch (error) {
+            if (options.screenshots) {
+                const {data} = await editor.send('Page.captureScreenshot', {format: 'png'});
+                await writeFile(path.join(options.screenshots, `failed-${board.name}-limit${limit}-trial${number}.png`), Buffer.from(data, 'base64'));
+            }
+            throw error;
+        }
+        const page = await editor.evaluate(`(() => {
+            const gl = document.createElement('canvas').getContext('webgl2');
+            const info = gl?.getExtension('WEBGL_debug_renderer_info');
+            return {threads: navigator.hardwareConcurrency, memory_gb: navigator.deviceMemory ?? null, webgpu: 'gpu' in navigator,
+                renderer: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : null};
+        })()`);
+        return {board: board.name, imports: limit, trial: number, load_average: os.loadavg()[0], page, phases};
+    } finally {
+        await devtools.send('Target.disposeBrowserContext', {browserContextId});
+    }
+}
+
+/// Write each artifact's embedded project as the `.pc` archive the editor opens.
+async function boards(options, scratch) {
+    const result = [];
+    for (const {name, file} of options.boards) {
+        const text = await readFile(file, 'utf8');
+        const artifact = JSON.parse(text);
+        if (artifact.schema !== 'pcbcraft-performance-fixture/1' || !Array.isArray(artifact.project)) fail(`${file} is not a performance fixture`);
+        const pc = path.join(scratch, `${name}.pc`);
+        await writeFile(pc, Buffer.from(artifact.project));
+        result.push({name, pc, recipe: artifact.recipe, generator_revision: artifact.generator_revision, artifact_sha256: sha256(text), project_sha256: artifact.project_sha256});
+    }
+    return result;
+}
+
+async function main() {
+    let options;
+    try {
+        options = parseArgs(process.argv.slice(2));
+    } catch (error) {
+        console.error(`${error.message}\n${USAGE}`);
+        process.exitCode = 2;
+        return;
+    }
+    const clicks = {...CLICKS, ...(options.clicks ? JSON.parse(await readFile(options.clicks, 'utf8')) : {})};
+    const scratch = await mkdtemp(path.join(os.tmpdir(), 'pcbcraft-step-imports-'));
+    if (options.screenshots) await mkdir(options.screenshots, {recursive: true});
+    const fixtures = await boards(options, scratch);
+    const server = await serve(options.dist);
+    const browser = await launch(options.chrome, options.chromeArgs, path.join(scratch, 'profile'));
+    const trials = [];
+    let devtools, version, failure;
+    try {
+        devtools = await Devtools.connect(browser.address);
+        version = await devtools.send('Browser.getVersion');
+        // Interleave the limits inside each repetition so drift in a shared machine's load
+        // spreads over every configuration.
+        for (const board of fixtures) {
+            for (let number = 1; number <= options.trials; number++) {
+                for (const limit of options.imports) {
+                    console.error(`${board.name}: limit ${limit}, trial ${number} of ${options.trials}`);
+                    trials.push(await trial(devtools, browser, options, clicks, server.url, board, limit, number));
+                }
+            }
+        }
+    } catch (error) {
+        failure = String(error?.message ?? error);
+    } finally {
+        devtools?.close();
+        // Chrome still writes its profile while it stops: wait for it before removing the folder.
+        const stopped = new Promise(resolve => browser.child.once('exit', resolve));
+        browser.child.kill();
+        await stopped;
+        await server.close();
+        await rm(scratch, {recursive: true, force: true, maxRetries: 5});
+    }
+    const build = {};
+    for (const name of (await readdir(options.dist)).filter(name => /\.(wasm|js)$/.test(name)).sort()) {
+        build[name] = sha256(await readFile(path.join(options.dist, name)));
+    }
+    const models = Object.fromEntries(fixtures.map(board => [board.name,
+        trials.find(t => t.board === board.name)?.phases.cold?.steps?.started ?? 0]));
+    const report = {
+        schema: SCHEMA,
+        machine: options.machine,
+        host: {cpu: os.cpus()[0]?.model, threads: os.cpus().length, memory_gb: Math.round(os.totalmem() / 2 ** 30), os: `${os.type()} ${os.release()} ${os.arch()}`, node: process.version},
+        chrome: {product: version?.product, revision: version?.revision, user_agent: version?.userAgent, arguments: browser.args.filter(arg => !arg.startsWith('--user-data-dir'))},
+        viewport: VIEWPORT,
+        build,
+        boards: fixtures.map(({pc, ...board}) => ({...board, models: models[board.name]})),
+        requested: {imports: options.imports, trials: options.trials},
+        failure: failure ?? null,
+        problems: check(trials, models),
+        summary: summary(trials),
+        trials,
+    };
+    await writeFile(options.out, JSON.stringify(report, null, 1) + '\n');
+    if (options.markdown) await writeFile(options.markdown, markdown(report));
+    process.stdout.write(markdown(report));
+    for (const problem of report.problems) console.error(`FAILED CHECK: ${problem}`);
+    if (failure) console.error(`RUN STOPPED: ${failure}`);
+    process.exitCode = failure || report.problems.length ? 1 : 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    main().catch(error => {
+        console.error(error.message);
+        process.exitCode = 2;
+    });
+}
