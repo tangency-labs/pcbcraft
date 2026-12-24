@@ -210,3 +210,20 @@ fn appimage_menu_entry_offer_waits_for_library_jobs() {
     h.run();
     assert!(matches!(h.state().dialog, Dialog::MenuEntry), "the offer opens after the folder job");
 }
+
+/// #1829: a library deletion inspection runs in its own slot; the startup offer waits for it too,
+/// so the deletion's confirmation is not refused because a dialog is already open.
+#[test]
+fn appimage_menu_entry_offer_waits_for_library_deletion() {
+    use crate::menu_entry::{Folders, MenuEntry};
+    let root = tempfile::tempdir().unwrap();
+    let mut h = harness();
+    h.run();
+    let release = h.state_mut().library_sources.hold_mutation_for_test();
+    h.state_mut().menu_entry = MenuEntry::with_target(root.path().join("PCBcraft.AppImage"), Folders::new(root.path().join("share"), Vec::new()));
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "no offer over a library deletion");
+    release();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::MenuEntry), "the offer opens after the deletion");
+}

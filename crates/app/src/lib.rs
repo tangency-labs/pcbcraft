@@ -4676,6 +4676,7 @@ impl PcbApp {
             && !self.close_allowed
             && !self.files.busy()
             && !self.library_sources.busy()
+            && !self.library_mutation_busy()
             && !self.library_editors.busy()
             && self.waiting.is_none()
             && matches!(self.dialog, Dialog::None)

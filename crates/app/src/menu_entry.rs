@@ -123,7 +123,8 @@ pub(crate) fn install(folders: &Folders, image: &Path) -> Result<(), String> {
 }
 
 /// Remove PCBcraft's entry and its icon copy. Any other entry is left in place. Once the entry is
-/// gone the removal succeeds; an icon copy that cannot be deleted is named in the returned message.
+/// gone the removal succeeds; an icon copy that cannot be deleted is named in the returned message,
+/// so the user can delete it by hand.
 pub(crate) fn remove(folders: &Folders) -> Result<String, String> {
     let entry = folders.entry();
     let text = fs::read_to_string(&entry).map_err(|error| format!("Could not read {}: {error}", entry.display()))?;
@@ -132,8 +133,9 @@ pub(crate) fn remove(folders: &Folders) -> Result<String, String> {
     }
     fs::remove_file(&entry).map_err(|error| format!("Could not remove {}: {error}", entry.display()))?;
     let removed = "PCBcraft was removed from your application menu.";
-    Ok(match fs::remove_file(folders.icon()) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => format!("{removed} Could not remove the menu icon: {error}"),
+    let icon = folders.icon();
+    Ok(match fs::remove_file(&icon) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => format!("{removed} Could not remove the menu icon {}: {error}", icon.display()),
         _ => removed.to_owned(),
     })
 }
@@ -466,20 +468,19 @@ mod tests {
     }
 
     /// When only the icon copy cannot be deleted, the entry is still gone: removal reports success
-    /// with the icon problem, so the startup offer stops.
-    #[cfg(unix)]
+    /// and names the icon left behind, so the startup offer stops and the user knows what to delete.
+    /// A folder at the icon's path makes the deletion fail for every user, root included.
     #[test]
     fn removal_succeeds_when_only_the_icon_copy_stays() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let folders = folders(root.path());
         let image = root.path().join("PCBcraft.AppImage");
         install(&folders, &image).unwrap();
-        let icons = folders.icon().parent().unwrap().to_path_buf();
-        fs::set_permissions(&icons, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::remove_file(folders.icon()).unwrap();
+        fs::create_dir(folders.icon()).unwrap();
         let removed = remove(&folders);
-        fs::set_permissions(&icons, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(removed.is_ok() && format!("{removed:?}").contains("menu icon"), "{removed:?}");
+        let icon = folders.icon().display().to_string();
+        assert!(removed.as_ref().is_ok_and(|message| message.contains("menu icon") && message.contains(&icon)), "{removed:?}");
         assert!(!folders.entry().exists());
         assert_eq!(status(&folders, &image), Status::Missing);
     }
