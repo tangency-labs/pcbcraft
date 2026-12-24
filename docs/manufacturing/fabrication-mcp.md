@@ -90,7 +90,8 @@ index, output-frame `center` and winding `direction`. The `min` and `max`
 corners include the extrema of those curves; `width_nm` and `height_nm` are the
 overall dimensions, and `width_mm` and `height_mm` give them in millimeters
 rounded to 0.01 mm. Neither operation writes files or changes the project or
-revision; `execute` does not build or return a ZIP.
+revision. Without `format`, `execute` returns the file text and does not build a ZIP;
+with `format: "zip"` it returns [the archive](#get-the-fabrication-zip).
 
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
@@ -214,7 +215,11 @@ frame, token and base64 included, so it holds an archive of less than 49,152 byt
 larger request is refused with `connection_failed` before any check runs, and a retry
 gives the same refusal. Check a larger archive in a headless session opened on the saved
 project, or save it and review it with [**Open ZIP**](#review-a-fabrication-zip) in
-Manufacturing.
+Manufacturing. The size is not the only limit of the origin check: in both hosts
+`pcb.check_output_origins` reads a `package` of at most 80 coordinate members and refuses
+a larger one as `invalid_params`. A board with many blind or buried via spans writes one
+drill file for each span and can pass that count; then pass up to 64 of its origin records
+as `outputs` instead, which checks those records and not every member of the archive.
 
 This call asks for the archive of the example project, in a session started with
 `pcbcraft-cli mcp --read-only --project examples/dual-led.pc`:
