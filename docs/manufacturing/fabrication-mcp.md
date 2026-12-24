@@ -90,7 +90,8 @@ index, output-frame `center` and winding `direction`. The `min` and `max`
 corners include the extrema of those curves; `width_nm` and `height_nm` are the
 overall dimensions, and `width_mm` and `height_mm` give them in millimeters
 rounded to 0.01 mm. Neither operation writes files or changes the project or
-revision; `execute` does not build or return a ZIP.
+revision. Without `format`, `execute` returns the file text and does not build a ZIP;
+with `format: "zip"` it returns [the archive](#get-the-fabrication-zip).
 
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
@@ -170,6 +171,80 @@ no longer reported. Member records are independent of the ZIP filename. They
 support byte checks. Source identity and design-check freshness are reported in
 `fabrication.run` for saved `recipe` runs and remain unavailable on default or
 inline-`configuration` runs. See [desktop/browser publication limits](../editor-guide.md).
+
+## Get the fabrication ZIP
+
+Pass `format: "zip"` to `pcb.export_fabrication` to receive the package as one archive
+instead of the file list. It comes from the builder **Output Setup** saves with: the same
+member names and the same embedded `manifest.json`. A default or `configuration` export
+is the same archive, byte for byte, for the same board revision, configuration and
+`variant`. A saved `recipe` export is a capture with its own time, written to
+`.CreationDate` in every Gerber, so two exports of one recipe at one revision differ in
+those members and in their manifest digests. Only one capture gives identical contents
+and manifest records. No dialog opens and nothing is written on the
+machine that runs PCBcraft. The export stays a read command, in the open editor and in a
+headless session, and `inspect: false` keeps the result.
+
+The reply holds `revision` and `fabrication.file`:
+
+| Field | Content |
+| --- | --- |
+| `name` | The suggested filename: `<stem>-fabrication.zip`, where the stem is the `file_stem` of the configuration or recipe, else the project name |
+| `encoding` | Always `base64`: standard base64 with padding (RFC 4648 section 4) |
+| `contents` | The archive in that encoding |
+| `size_bytes` | The size of the decoded archive |
+| `sha256` | The lowercase hexadecimal SHA-256 of the decoded archive |
+
+A saved `recipe` export also returns `fabrication.run`, the
+[run record](#generate-fabrication-files) of the capture that built this archive: its
+`generator_version` and `files` records are those of the archive's `manifest.json`, and
+its `captured_at_utc` is the creation date in the Gerbers. Keep it with the ZIP. A later
+export is another capture, and its record does not describe this archive.
+
+`zip` is the only format. Without `format` the reply is the file list described above,
+unchanged. An archive larger than 8 MiB (8,388,608 bytes) before encoding is refused as
+`cap_exceeded` with its size, and nothing is returned; omit `format` to get the files as
+text, or select fewer outputs with a `configuration`. The limit is the same in both
+hosts. An archive at the limit is at most 11,184,812 characters of base64, which fits the
+editor's 16 MiB reply. It is also the size the `package` parameter of
+[`pcb.check_fabrication_connectivity`](#check-connectivity-against-the-schematic) and
+[`pcb.check_output_origins`](#check-output-origins) accepts. A headless session takes
+`contents` back as it is. The open editor does not take back every archive it returns: a
+[live request](../mcp.md#live-mcp-in-the-desktop-editor) must fit one 64 KiB (65,536-byte)
+frame, token and base64 included, so it holds an archive of less than 49,152 bytes. A
+larger request is refused with `connection_failed` before any check runs, and a retry
+gives the same refusal. Check a larger archive in a headless session opened on the saved
+project, or save it and review it with [**Open ZIP**](#review-a-fabrication-zip) in
+Manufacturing. The size is not the only limit of the origin check: in both hosts
+`pcb.check_output_origins` reads a `package` of at most 80 coordinate members and refuses
+a larger one as `invalid_params`. A board with many blind or buried via spans writes one
+drill file for each span and can pass that count; then pass up to 64 of its origin records
+as `outputs` instead, which checks those records and not every member of the archive.
+
+This call asks for the archive of the example project, in a session started with
+`pcbcraft-cli mcp --read-only --project examples/dual-led.pc`:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{
+  "command":"pcb.export_fabrication","params":{"format":"zip"},"inspect":false}}}
+```
+
+The text of the reply, with `contents` shortened:
+
+```json
+{"fabrication":{"file":{"contents":"UEsDBBQAAAAIAAAAIQCvAcR2...","encoding":"base64","name":"Dual_LED___transistor_flasher-fabrication.zip","sha256":"2e53520343ed4fb8ab3688327864edc7b14c4fd22871546596dbdff782e62847","size_bytes":18147}},"revision":144}
+```
+
+Decode `contents` and write the bytes to `name`. With the reply text saved as
+`reply.json`:
+
+```sh
+python3 -c 'import base64, json; f = json.load(open("reply.json"))["fabrication"]["file"]; open(f["name"], "wb").write(base64.b64decode(f["contents"]))'
+```
+
+The saved file opens in Manufacturing with
+[**Open ZIP**](#review-a-fabrication-zip). To check the members, compare each
+one's size and SHA-256 with its record in `manifest.json`.
 
 ## Inspect a pad's openings
 

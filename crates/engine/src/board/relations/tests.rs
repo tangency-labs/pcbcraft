@@ -2158,6 +2158,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("variant").is_some());
                 assert!(props.remove("recipe").is_some());
+                // The optional archive reply (#1726).
+                assert_eq!(props.remove("format"), Some(json!({"type": "string", "enum": ["zip"]})));
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
                 assert_eq!(configuration.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));

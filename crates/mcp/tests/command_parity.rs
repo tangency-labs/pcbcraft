@@ -1718,10 +1718,9 @@ fn command_parity_stale_edit_preserves_state() {
     assert_eq!(before, pair.inspect());
 }
 
-/// Headless and live dispatchers expose the same `pcb.export_fabrication` variant contract and
-/// return identical outputs and refusals for Base, named variants, and unknown variant IDs.
-#[test]
-fn command_parity_export_fabrication_variant() {
+/// A two-layer board with a closed outline, a placement origin, one placed 0402 resistor and
+/// a variant that leaves it unfitted. Returns the session, the board ID and the variant ID.
+fn export_fixture() -> (Session, Value, &'static str) {
     let mut s = Session::default();
     s.execute("project.new", &json!({"create_board":true})).unwrap();
     let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
@@ -1747,7 +1746,60 @@ fn command_parity_export_fabrication_variant() {
     let variant = "01234567-89ab-4cde-8fab-012345678901";
     seed(&mut s, "project.create_variant", json!({"variant":variant,"name":"Unfitted"}));
     seed(&mut s, "project.set_variant_population", json!({"variant":variant,"population":{component.as_str().unwrap():false}}));
+    (s, board, variant)
+}
 
+/// `format: "zip"` gives the same reply through the headless and the live dispatcher for both
+/// export commands, for Base and for a variant: the bytes and the name of the archive the
+/// desktop app saves, as base64. A call without `format` keeps its file list, other formats
+/// and a dry run are refused alike, and no call edits the project.
+#[test]
+fn command_parity_export_zip_archives() {
+    use base64::Engine as _;
+    let (s, board, variant) = export_fixture();
+    let project = s.project().unwrap();
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    for (command, key) in [("pcb.export_fabrication", "fabrication"), ("pcb.export_assembly", "assembly")] {
+        let plain = pair.same_reply("engine.execute", json!({"command":command,"params":{"board":board},"inspect":false}));
+        assert!(plain[key]["files"].is_array() && plain[key].get("file").is_none(), "{plain}");
+        for build in [Value::Null, json!(variant)] {
+            let params = json!({"board":board,"variant":build});
+            let mut zipped = params.clone();
+            zipped["format"] = json!("zip");
+            let reply = pair.same_reply("engine.execute", json!({"command":command,"params":zipped,"inspect":false}));
+            assert_eq!(reply["revision"], plain["revision"]);
+            let file = &reply[key]["file"];
+            assert_eq!(file["encoding"], "base64", "{reply}");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(file["contents"].as_str().unwrap()).unwrap();
+            let chosen = project.assembly_variants().iter().find(|saved| build == json!(saved.id));
+            let (name, saved) = if key == "fabrication" {
+                (engine::board::fabrication::archive_name(&project.name), s.export_fabrication_archive(&params))
+            } else {
+                (engine::board::assembly::archive_name(project, chosen), s.export_assembly_archive(&params))
+            };
+            assert_eq!(file["name"], name);
+            assert_eq!(bytes, saved.unwrap().bytes(), "{command} {build}");
+        }
+        let mut refused = vec![json!({"board":board,"format":"tar"})];
+        if key == "assembly" {
+            refused.push(json!({"board":board,"format":"zip","dry_run":true}));
+        }
+        for params in refused {
+            let (headless, live) = pair.call("engine.execute", json!({"command":command,"params":params,"inspect":false}));
+            let headless = headless.unwrap_err();
+            assert_eq!(headless, live.unwrap_err());
+            assert_eq!(headless.code(), ErrorCode::InvalidParams.as_str());
+        }
+    }
+    assert_eq!(before, pair.inspect());
+}
+
+/// Headless and live dispatchers expose the same `pcb.export_fabrication` variant contract and
+/// return identical outputs and refusals for Base, named variants, and unknown variant IDs.
+#[test]
+fn command_parity_export_fabrication_variant() {
+    let (s, board, variant) = export_fixture();
     let mut pair = Pair::open(&s);
     let (headless_cmds, live_cmds) = pair.replies("engine.commands", &json!({}));
     let find_fab = |list: &Value| list.as_array().unwrap().iter().find(|cmd| cmd["id"] == "pcb.export_fabrication").unwrap().clone();

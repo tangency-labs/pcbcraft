@@ -435,6 +435,37 @@ header and first 5 placed parts produced by the placement file serializer, `show
 byte-for-byte prefix of the written placement CSV. It is a read command: read-only
 sessions may run it, and `inspect: false` keeps the result.
 
+Pass `format: "zip"` to receive the three files as one archive instead: the ZIP the BOM
+table's **Export assembly ZIP** saves for the same board revision, `variant`, `recipe` and
+columns, with the same member names and contents and the same `manifest.json`. No dialog
+opens and nothing is written on the machine that runs PCBcraft. `execute` then returns
+`revision` and `assembly.file`: the suggested `name` (`<stem>-assembly.zip`, with the
+stem of the member files), `encoding` (always `base64`, standard with padding),
+`contents`, and the `size_bytes` and lowercase hexadecimal `sha256` of the decoded
+archive. `zip` is the only format, and it is refused together with `dry_run: true`. An
+archive over 8 MiB (8,388,608 bytes) before encoding is refused as `cap_exceeded`; the
+limit and the encoding are those of the
+[fabrication ZIP](fabrication-mcp.md#get-the-fabrication-zip), in the open editor and in
+a headless session.
+
+This call asks for the archive of the example project, in a session started with
+`pcbcraft-cli mcp --read-only --project examples/dual-led.pc`:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{
+  "command":"pcb.export_assembly","params":{"format":"zip"},"inspect":false}}}
+```
+
+The text of the reply, with `contents` shortened:
+
+```json
+{"assembly":{"file":{"contents":"UEsDBBQAAAAIAAAAIQAy2AB8...","encoding":"base64","name":"Dual_LED___transistor_flasher-assembly.zip","sha256":"806281013d5b245855e3cec6db0fdaef4386bcbf635e141b2d4b9daa6cd22729","size_bytes":1934}},"revision":144}
+```
+
+Decode `contents` and write the bytes to `name`. The archive holds `<stem>-BOM.csv`,
+`<stem>-BOM_Grouped.csv`, `<stem>-Placement.csv` and `manifest.json`, which records each
+file's size and SHA-256.
+
 | Command | Does |
 | --- | --- |
 | `project.create_variant` | Adds an empty variant with the given `variant` ID and `name` to the project |
