@@ -21,6 +21,9 @@ const POWER_EXCLUSIONS: [&str; 3] = ["exclude_from_board", "exclude_from_bom", "
 /// The reference prefix of the bundled Power symbols, so a power symbol uses up no part number.
 const POWER_PREFIX: &str = "PWR";
 
+/// Typed numbers by field path: the text the field started with and the current text.
+type Numbers = BTreeMap<String, (String, String)>;
+
 /// The draft settings that change with **Power symbol**: the role with its pin, the
 /// [`POWER_EXCLUSIONS`], and the reference, which bundled Power symbols hide.
 #[derive(Debug)]
@@ -30,6 +33,9 @@ struct RoleSettings {
     /// `None` when the symbol stores no text settings for its reference, which is then visible.
     reference_visible: Option<bool>,
     reference_prefix: Value,
+    /// The reference text settings and their typed numbers that only this role stores. They leave
+    /// the draft while the other role is on, and return with this one.
+    parked_reference: Option<(Value, Numbers)>,
 }
 
 /// A symbol pin offered as the power pin. Pins that several units share are listed once.
@@ -68,7 +74,7 @@ pub(super) struct Draft {
     kind: Kind,
     value: Value,
     original: Value,
-    numbers: BTreeMap<String, (String, String)>,
+    numbers: Numbers,
     /// The assembly label defaults (body centre, no rotation, default size) when the draft was
     /// taken, ignoring stored custom settings: a newly enabled or re-enabled custom setting
     /// starts from its current default, never from the override it replaces.
@@ -375,7 +381,7 @@ impl Draft {
     /// [`RoleSettings`]. The draft keeps the settings of the role it leaves, so switching back
     /// before Apply restores them, including edits that were not applied.
     fn set_power(&mut self, power: bool) {
-        let left = self.role_settings();
+        let mut left = self.role_settings();
         let next = self.other_role.take().unwrap_or_else(|| {
             if power {
                 RoleSettings {
@@ -383,6 +389,7 @@ impl Draft {
                     exclusions: [true; 3],
                     reference_visible: Some(false),
                     reference_prefix: json!(POWER_PREFIX),
+                    parked_reference: None,
                 }
             } else {
                 RoleSettings {
@@ -390,10 +397,10 @@ impl Draft {
                     exclusions: [false; 3],
                     reference_visible: left.reference_visible.map(|_| true),
                     reference_prefix: if left.reference_prefix == POWER_PREFIX { json!("U") } else { left.reference_prefix.clone() },
+                    parked_reference: None,
                 }
             }
         });
-        self.other_role = Some(left);
         self.value["reference_prefix"] = next.reference_prefix;
         let settings = &mut self.value["symbol_settings"];
         settings["behavior"] = next.behavior;
@@ -407,13 +414,21 @@ impl Draft {
         }
         if let Some(layouts) = defaults["field_layout"].as_object_mut() {
             if let Some(visible) = next.reference_visible {
-                layouts.entry("reference").or_insert_with(|| json!(pcbcraft_engine::schematic::fields::Layout::default()))["visible"] =
-                    json!(visible);
-            } else {
-                layouts.remove("reference");
-                self.numbers.retain(|path, _| !path.starts_with(&format!("{FIELD_LAYOUT}.reference.")));
+                let layout = layouts.entry("reference").or_insert_with(|| {
+                    let (layout, numbers) =
+                        next.parked_reference.unwrap_or_else(|| (json!(pcbcraft_engine::schematic::fields::Layout::default()), BTreeMap::new()));
+                    self.numbers.extend(numbers);
+                    layout
+                });
+                layout["visible"] = json!(visible);
+            } else if let Some(layout) = layouts.remove("reference") {
+                let prefix = format!("{FIELD_LAYOUT}.reference.");
+                let (parked, kept) = std::mem::take(&mut self.numbers).into_iter().partition(|(path, _)| path.starts_with(&prefix));
+                self.numbers = kept;
+                left.parked_reference = Some((layout, parked));
             }
         }
+        self.other_role = Some(left);
         if self.original["symbol_settings"]["defaults"].is_null() && *defaults == empty {
             *defaults = Value::Null;
         }
@@ -427,6 +442,7 @@ impl Draft {
             exclusions: POWER_EXCLUSIONS.map(|key| settings["defaults"]["metadata"]["attributes"][key] == true),
             reference_visible: settings["defaults"]["field_layout"]["reference"]["visible"].as_bool(),
             reference_prefix: self.value["reference_prefix"].clone(),
+            parked_reference: None,
         }
     }
 
@@ -1247,6 +1263,26 @@ mod power_symbol_tests {
         assert_eq!((settings.exclusions, settings.reference_prefix), ([false, true, false], json!("J")));
         click(&mut h, "Power symbol");
         assert_eq!(h.state().role_settings().behavior["terminal"], "2");
+    }
+
+    /// Reference text settings that only the power role stores, typed numbers included, return
+    /// with that role; meanwhile the ordinary symbol stores none and has nothing to apply.
+    #[test]
+    fn switching_roles_keeps_unapplied_reference_edits() {
+        let item = Item::new(Kind::Symbol).unwrap();
+        let path = format!("{FIELD_LAYOUT}.reference.height_nm");
+        let mut h = harness(&item);
+        click(&mut h, "Power symbol");
+        let draft = h.state_mut();
+        draft.value["symbol_settings"]["defaults"]["field_layout"]["reference"]["show_name"] = json!(true);
+        draft.numbers.insert(path.clone(), ("1.27".into(), "2.5".into()));
+        click(&mut h, "Power symbol");
+        assert!(!h.state().dirty() && !h.state().numbers.contains_key(&path));
+        click(&mut h, "Power symbol");
+        let power = applied(item, h.state());
+        let layout = &power.defaults.as_ref().unwrap().field_layout["reference"];
+        assert!(layout.show_name && !layout.visible);
+        assert_eq!(layout.height_nm, 2_500_000);
     }
 
     /// Changing one's mind before Apply leaves nothing to apply, from either starting role.
