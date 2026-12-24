@@ -429,20 +429,26 @@ export class Editor {
     /// Sample process memory from before `action` (the step that makes the viewer ask for a
     /// board; it returns the page time to measure the request from, or null) until report
     /// number `index` arrives, dragging the view in circles meanwhile when `orbit` is set.
-    /// The sampler stops on every path. Returns the report with frame and memory figures.
+    /// The baseline is the lowest sample until the viewer has asked for the board: memory
+    /// from the previous step can still be freed while the action runs. The sampler stops on
+    /// every path. Returns the report with frame and memory figures.
     async build(index, chromePid, action, {orbit = false} = {}) {
-        const baseline = await this.memory(chromePid);
-        let peak = baseline, sampling = true, pressed = null;
+        let baseline = await this.memory(chromePid);
+        let peak = baseline, sampling = true, requested = false, pressed = null;
         const sampler = (async () => {
             while (sampling) {
                 const now = await this.memory(chromePid);
-                if (now !== null) peak = Math.max(peak ?? 0, now);
+                if (now !== null) {
+                    peak = Math.max(peak ?? 0, now);
+                    if (!requested) baseline = baseline === null ? now : Math.min(baseline, now);
+                }
                 await sleep(100);
             }
         })();
         let clicked;
         try {
             clicked = await action();
+            requested = true;
             const deadline = Date.now() + this.options.timeoutMs;
             if (orbit) {
                 const [x, y] = this.clicks.orbit;

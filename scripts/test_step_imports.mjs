@@ -140,18 +140,21 @@ test('memory sampling covers the action that starts a build and always stops', a
         if (expression.includes('reports.length >')) return reports > 0;
         return {report: {at: 50, populated_ms: 30}, request: 10, frames: [0, 16, 32, 48]};
     };
+    // Memory left over from opening the project is freed while the action runs; the baseline is
+    // the lowest value until the viewer asks for the board, and a later dip does not lower it.
     const action = async () => {
         events.push('action');
-        pss = 300;
-        reports = 1;
+        pss = 80;
         await sleep(250);
-        pss = 150;
+        pss = 300;
+        setTimeout(() => { pss = 50; }, 250);
+        setTimeout(() => { reports = 1; }, 400);
         return 4;
     };
     const result = await editor.build(0, 1, action, {orbit: true});
     assert.equal(events[0], 'sample');
     assert.ok(events.indexOf('action') > 0, events.join());
-    assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb, result.click_to_request_ms], [100, 300, 200, 6]);
+    assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb, result.click_to_request_ms], [80, 300, 220, 6]);
     assert.deepEqual([result.populated_ms, result.frames, result.orbit], [30, 2, true]);
     const stopped = async () => {
         const count = events.filter(event => event === 'sample').length;

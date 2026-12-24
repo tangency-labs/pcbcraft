@@ -1040,7 +1040,8 @@ key press that opens the pane to the viewer's request, the intervals between
 animation frames during the build, and Chrome's memory. Memory is the
 proportional set size of the browser and all its child processes, read from
 `/proc` every 100 ms from before the click or key press that starts the phase
-until its report arrives: the value before the phase, the peak and the
+until its report arrives: the lowest value until the viewer asks for the board
+(memory from the previous step is still being freed), the peak and the
 difference.
 It is recorded on Linux only. The summary table gives the median and the range
 of each value; the raw trials stay in the JSON report.
