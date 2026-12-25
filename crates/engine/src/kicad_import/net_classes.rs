@@ -16,7 +16,7 @@ mod tests;
 use super::{Report, exact_mm};
 use crate::board::rules::Values;
 use crate::net_classes::{Catalog, Definition, MAX_CLASSES, Property, Rules, validate_name};
-use crate::nets::{Anchor, ClassBinding, MAX_RECORDS};
+use crate::nets::{Anchor, ClassBinding};
 use crate::{CommandError, Project};
 use patterns::Pattern;
 use serde_json::Value;
@@ -69,15 +69,13 @@ type Classes<'a> = BTreeMap<&'a str, Class>;
 ///
 /// `nets` maps each KiCad net name on the board to a pad of that net; `None` means there is no
 /// board, so the classes are created and the assignments reported. Call it once the board's
-/// default rules and copper are final. `zones` holds a pad of each net a copper zone still has to
-/// be saved on: when the project can't hold those nets and the assigned ones, the assignments are
-/// left out. IDs depend on the project and the class name, so other edits to the source keep them
-/// (#1110). Whatever can't be carried over is named in `report`, and never fails the import.
+/// default rules and copper are final. IDs depend on the project and the class name, so other edits
+/// to the source keep them (#1110). Whatever can't be carried over is named in `report`, and never
+/// fails the import.
 pub(super) fn import(
     project: &mut Project,
     settings: &Value,
     nets: Option<&BTreeMap<&str, Anchor>>,
-    zones: BTreeSet<Anchor>,
     report: &mut Report,
 ) -> Result<(), CommandError> {
     let settings = &settings["net_settings"];
@@ -102,7 +100,7 @@ pub(super) fn import(
     let mut bindings = BTreeMap::new();
     if let Some(nets) = nets {
         let assigned = assignments(settings, &classes, nets, MAX_STEPS, report);
-        let nets = saved_nets(&mut candidate, nets, assigned, zones, MAX_RECORDS, report);
+        let nets = saved_nets(&mut candidate, nets, assigned, report);
         let mut combined = BTreeMap::new();
         for (net, names) in nets {
             let ordered = in_priority_order(&names, &classes);
@@ -314,39 +312,18 @@ fn assignments<'a>(
     assigned
 }
 
-/// Whether `project` can hold at most `limit` saved nets once those of `anchors` are saved. Only a
-/// project that may not is tried out, because several anchors can share one net.
-fn has_room(project: &Project, anchors: BTreeSet<Anchor>, limit: usize) -> bool {
-    if project.net_registry.records.len() + anchors.len() <= limit {
-        return true;
-    }
-    let mut trial = project.clone();
-    trial.promote_imported_net_anchors(anchors).is_ok() && trial.net_registry.records.len() <= limit
-}
-
 /// Give every assigned net a saved identity in `project` and return the classes by that
-/// identity. A lone pad on an unnamed net has none and is counted in `report`. When these and the
-/// nets in `zones` come to more than the `limit` a project holds, `report` says why and no net is
-/// returned.
+/// identity, which the schematic's own import has given every net but a lone pad on an unnamed one.
+/// Those pads are counted in `report`. When the project can't hold the identities, `report` says why
+/// and no net is returned.
 fn saved_nets<'a>(
     project: &mut Project,
     nets: &BTreeMap<&'a str, Anchor>,
     assigned: BTreeMap<&'a str, BTreeSet<&'a str>>,
-    zones: BTreeSet<Anchor>,
-    limit: usize,
     report: &mut Report,
 ) -> BTreeMap<Uuid, BTreeSet<&'a str>> {
     let anchors: BTreeSet<_> = assigned.keys().filter_map(|net| nets.get(net).cloned()).collect();
     if anchors.is_empty() {
-        return BTreeMap::new();
-    }
-    if !has_room(project, zones.into_iter().chain(anchors.iter().cloned()).collect(), limit) {
-        report.add(
-            &format!(
-                "KiCad net class assignments left out: with the nets of the copper zones they need more than the {limit} saved nets a project holds"
-            ),
-            assigned.len(),
-        );
         return BTreeMap::new();
     }
     let saved = match project.promote_imported_net_anchors(anchors) {

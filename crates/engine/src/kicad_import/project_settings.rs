@@ -70,7 +70,7 @@ pub fn apply_board_defaults(imported: &mut Imported, settings: &Value) -> Result
 /// Create the named net classes of a project that has no board to assign them on.
 fn import_net_classes(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
     let mut project = (*imported.project).clone();
-    super::net_classes::import(&mut project, settings, None, Default::default(), &mut imported.report)?;
+    super::net_classes::import(&mut project, settings, None, &mut imported.report)?;
     imported.project = std::sync::Arc::new(project);
     Ok(())
 }

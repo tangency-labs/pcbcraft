@@ -1,14 +1,14 @@
 //! Named net classes from the project file, through the ordinary schematic and board import.
 
 use super::super::{Imported, Report, board, import as import_schematic, project_settings};
-use super::{assignments, read_classes, saved_nets};
+use super::{assignments, read_classes};
 use crate::Project;
 use crate::board::drc::Kind;
 use crate::net_classes::Property;
 use crate::nets::Anchor;
 use crate::persistence::{decode_packed, encode_packed};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// A schematic with one net per entry of `nets`, each joining two one-pin parts: `J1` and `J2`
@@ -268,24 +268,18 @@ fn saved_anchors() -> Vec<Anchor> {
         .collect()
 }
 
-/// Class nets leave room for the nets of the zones. A pad of a net that is counted already doesn't
-/// count again, and without room every assignment is left out and reported.
+/// The schematic's import has saved every net a class can be on, so assigning classes takes none of
+/// the room that copper zones need for theirs.
 #[test]
-fn class_nets_leave_room_for_the_zones() {
-    let project = import(&["NET_A", "NET_B"], 2.0, &settings(&[class("Hi", 1.0, 0)], &[])).project;
-    assert!(project.net_registry.records.is_empty());
-    let [net_a, net_b] = saved_anchors().try_into().unwrap();
-    let other = project.components.iter().find(|(id, part)| **id != net_a.object && ["J1", "J2"].contains(&part.reference())).unwrap();
-    let same_net = Anchor { object: *other.0, ..net_a.clone() };
-    let nets = BTreeMap::from([("NET_A", net_a)]);
-    for (zone, limit, fits) in [(same_net, 1, true), (net_b.clone(), 1, false), (net_b, 2, true)] {
-        let assigned = BTreeMap::from([("NET_A", BTreeSet::from(["Hi"]))]);
-        let (mut candidate, mut report) = ((*project).clone(), Report::default());
-        let saved = saved_nets(&mut candidate, &nets, assigned, BTreeSet::from([zone]), limit, &mut report);
-        assert_eq!(saved.len(), usize::from(fits), "{limit}");
-        assert_eq!(candidate.net_registry.records.len(), usize::from(fits), "only the class's own net is saved");
-        assert_eq!(report.notes().any(|(note, _)| note.contains("nets of the copper zones")), !fits, "{limit}");
-    }
+fn assigning_classes_saves_no_further_nets() {
+    let saved = |patterns: &[(&str, &str)]| {
+        let project = import(&["NET_A", "NET_B"], 2.0, &settings(&[class("Hi", 1.0, 0)], patterns)).project;
+        project.net_registry.records.iter().map(|record| (record.id, record.class_bindings.len())).collect::<Vec<_>>()
+    };
+    let (without, with) = (saved(&[]), saved(&[("Hi", "NET_*")]));
+    assert!(without.len() == 2 && without.iter().all(|(_, classes)| *classes == 0), "{without:?}");
+    assert!(with.iter().all(|(_, classes)| *classes == 1), "{with:?}");
+    assert!(with.iter().map(|(id, _)| id).eq(without.iter().map(|(id, _)| id)), "{with:?} {without:?}");
 }
 
 /// Without a board there are no KiCad net names to assign, so only the classes are created.
