@@ -468,7 +468,7 @@ fn validate_holes_topology(points: &[Point], holes: &[Vec<Point>]) -> Result<pcb
     for hole in holes {
         let start = hole[0];
         if outer.contains([start.x_nm, start.y_nm]).map_err(|e| e.to_string())? != Some(true) {
-            return Err("Zone holes must be strictly inside the exterior.".into());
+            return Err(if crosses(points, hole) { HOLES_CROSS } else { "Zone holes must be strictly inside the exterior." }.into());
         }
     }
     let paths = std::iter::once(points)
@@ -512,12 +512,24 @@ fn point_count(zone: &Zone) -> usize {
     zone.points.len() + zone.holes.iter().map(Vec::len).sum::<usize>()
 }
 
+/// The refusal for zone holes that cross or touch each other or the zone edge.
+const HOLES_CROSS: &str = "Zone holes cannot cross or touch each other or the zone edge.";
+
+/// Whether an edge of `hole` crosses or touches an edge of the exterior `points`, so a hole
+/// that starts outside the zone is told apart from one lying wholly outside it. Only used on
+/// the refusal path, so it compares every pair of edges.
+fn crosses(points: &[Point], hole: &[Point]) -> bool {
+    let edges = |ring: &[Point]| (0..ring.len()).map(|i| (ring[i], ring[(i + 1) % ring.len()])).collect::<Vec<_>>();
+    let (outer, inner) = (edges(points), edges(hole));
+    outer.iter().any(|&(a, b)| inner.iter().any(|&(c, d)| intersects(a, b, c, d)))
+}
+
 /// Word a planar-outline refusal for zone holes. Each ring was validated on its own
 /// before assembly, so an invalid-parameter refusal here means that rings cross or
 /// touch one another; any other failure keeps the geometry reason without its code.
 fn hole_refusal(error: pcbcraft_geometry::GeometryError) -> String {
     if error.code() == pcbcraft_geometry::ErrorCode::InvalidParams {
-        "Zone holes cannot cross or touch each other or the zone edge.".into()
+        HOLES_CROSS.into()
     } else {
         format!("Zone holes could not be built: {}", error.message())
     }
