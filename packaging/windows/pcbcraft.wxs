@@ -30,6 +30,8 @@
     <Property Id="REINSTALLMODE" Value="amus" />
     <!-- Never restart the computer by itself. A file in use is replaced at the next restart. -->
     <Property Id="REBOOT" Value="ReallySuppress" />
+    <!-- Nor close a running PCBcraft: a silent update otherwise shuts it down, with any unsaved work. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <Icon Id="PcbcraftIcon.exe" SourceFile="$(var.IconPath)" />
