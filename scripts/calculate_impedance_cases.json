@@ -147,7 +147,7 @@
     }
   },
   {
-    "status": "unsupported",
+    "status": "estimated",
     "params": {
       "mode": "forward", "width_nm": 100000,
       "cross_section": {
@@ -177,7 +177,7 @@
     }
   },
   {
-    "status": "unsupported",
+    "status": "estimated",
     "params": {
       "mode": "forward", "width_nm": 100000,
       "cross_section": {

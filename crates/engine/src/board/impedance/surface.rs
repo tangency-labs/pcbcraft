@@ -2,8 +2,8 @@
 //! [`microstrip`] model and inside the same scope as `pcb.estimate_impedance`.
 
 use super::{
-    CalculationMode, CalculationStatus, CoverState, CrossSection, ImpedanceSolver, MethodBlock, SolverOutput, Topology, Trial, ValidityRange,
-    command,
+    CalculationMode, CalculationStatus, CoverState, CrossSection, ImpedanceSolver, LAMINATE_TO_COVER_RULE, MethodBlock, SolverOutput, Topology,
+    Trial, ValidityRange, command,
     microstrip::{self, Cover, SCOPE, Section},
     stripline::{Refusal, width_for_target},
 };
@@ -35,7 +35,7 @@ impl ImpedanceSolver for SurfaceMicrostrip {
                 in_range: None,
             },
             accuracy: None,
-            cover_rule: String::new(),
+            cover_rule: LAMINATE_TO_COVER_RULE.into(),
             not_checked: vec!["Loss, dispersion, roughness, etch, nearby copper, plane edges and reference continuity".into()],
         }
     }
@@ -61,8 +61,13 @@ impl ImpedanceSolver for SurfaceMicrostrip {
     }
 }
 
-/// The evaluated width and its estimate for either supported mode.
+/// The evaluated width and its estimate for either supported mode. Refuses another topology, a
+/// section outside the scope, a target no width in the scope reaches, and one that no whole
+/// nanometer meets within 0.1%.
 fn solve_width(section: &CrossSection, trial: &Trial) -> Result<(i64, microstrip::Estimate), Refusal> {
+    if section.topology != Topology::SurfaceMicrostrip {
+        return Err(Refusal::NotApplicable("stack geometry does not match the surface microstrip model"));
+    }
     let [span] = section.reference_spans.as_slice() else {
         return Err(Refusal::NotApplicable("surface microstrip requires one reference span"));
     };

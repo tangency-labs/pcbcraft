@@ -129,7 +129,7 @@ fn stripline_matches_independent_reference_vectors() -> TestResult {
 #[test]
 fn narrow_stripline_stays_near_an_independent_field_solution() -> TestResult {
     let rows: Vec<_> = include_str!("fixtures/narrow_stripline_reference.csv").lines().skip(1).collect();
-    assert_eq!(rows.len(), 11);
+    assert_eq!(rows.len(), 13);
     for row in rows {
         let cols: Vec<_> = row.split(',').collect();
         let [front, back, t, dk, width, field, formula] = cols.as_slice() else { return Err("invalid narrow stripline vector".into()) };
@@ -141,7 +141,7 @@ fn narrow_stripline_stays_near_an_independent_field_solution() -> TestResult {
         assert_eq!((result.status, result.method.validity.in_range), (CalculationStatus::Estimated, Some(true)), "{row}: {result:?}");
         let actual = result.estimate.and_then(|estimate| estimate.z0_ohms).ok_or("missing narrow stripline estimate")?;
         assert!((actual - formula).abs() <= formula * 1e-9, "{row}: {actual}");
-        let documented = if front == back { 0.014 } else { 0.025 };
+        let documented = if front == back { 0.015 } else { 0.025 };
         assert!((actual / field - 1.0).abs() <= documented, "{row}: {actual}");
     }
     Ok(())

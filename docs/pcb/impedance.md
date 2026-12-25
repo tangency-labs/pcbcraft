@@ -11,8 +11,8 @@ To find the width for a target impedance, use `inverse_width` in
 [`pcb.calculate_impedance`](board-materials.md#outer-layer-microstrip), which runs the same model.
 
 This is a closed-form estimate with a stated scope, not a field solver.
-Stripline, differential pairs, coplanar lines and field solving are not covered
-yet ([#257](https://github.com/tangency-labs/pcbcraft/issues/257)).
+This command does not cover stripline, differential pairs, coplanar lines or field
+solving yet ([#257](https://github.com/tangency-labs/pcbcraft/issues/257)).
 
 ## Request
 

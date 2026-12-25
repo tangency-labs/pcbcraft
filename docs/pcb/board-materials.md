@@ -83,7 +83,7 @@ and far/near height at most 2. Outside this envelope or the reachable target ran
 width missing the target by more than 0.1% also returns no estimate, but is in range.
 This residual is not an accuracy guarantee. Cohn's centred accuracy statement does not
 bound offset error. Against an independent 2-D boundary-element solution at `t/B` from
-0.0005 to 0.25, the largest deviation was 1.4% centred and 2.5% offset, both below
+0.0005 to 0.25, the largest deviation was under 1.5% centred and 2.5% offset, both below
 `W/B = 0.35`; the offset one is at a far/near height of 2 with thin copper. At `W/B` 0.35
 and above it was 1.2% and 1.1%. These are samples, not a bound. Neither
 geometry has a guaranteed numeric error limit; the result

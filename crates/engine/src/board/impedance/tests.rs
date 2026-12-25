@@ -687,7 +687,8 @@ fn command_checks_impedance_layer_and_span_relationships() {
 }
 
 /// Execute the same requests as the Draft 2020-12 discovery test. Without a stackup, a valid
-/// layer request reports missing input; a confirmed section needs no stackup, but has no model.
+/// layer request reports missing input; a confirmed section needs no stackup, and is estimated
+/// when a model covers it.
 /// Invalid requests must instead fail with the offending field, even without a stackup.
 #[test]
 fn command_matches_impedance_schema_examples() {
@@ -701,7 +702,7 @@ fn command_matches_impedance_schema_examples() {
         } else {
             let report = &result.unwrap()["impedance"];
             assert_eq!(report["status"], case["status"], "{case}");
-            assert!(report.get("estimate").is_none(), "{case}");
+            assert_eq!(report.get("estimate").is_some(), case["status"] == "estimated", "{case}");
             assert_eq!(report.get("cross_section"), case["params"].get("cross_section"), "{case}");
         }
     }

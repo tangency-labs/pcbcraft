@@ -26,7 +26,7 @@ impl ImpedanceSolver for Stripline {
             formula: Some("Cohn wide strip, with Bahl–Garg effective width We/B = W/B − (0.35 − W/B)² / (1 + 12 t/B) below W/B = 0.35; for offset traces take the harmonic mean of the two reflected centred impedances".into()),
             sources: vec![COHN.into(), NARROW.into(), OFFSET.into()],
             scope: None,
-            sampled_deviation: Some("Against an independent 2-D boundary-element solution at t/B from 0.0005 to 0.25, the largest deviation was 1.4% centred and 2.5% offset, both at W/B below 0.35. This is a sample, not a bound.".into()),
+            sampled_deviation: Some("Against an independent 2-D boundary-element solution at t/B from 0.0005 to 0.25, the largest deviation was under 1.5% centred and 2.5% offset, both at W/B below 0.35. This is a sample, not a bound.".into()),
             assumptions: vec!["Uniform isotropic dielectric, lossless TEM propagation and ideal parallel reference planes".into()],
             error_limits: None,
             supported_structures: vec![Topology::SymmetricStripline, Topology::AsymmetricStripline],
@@ -45,6 +45,8 @@ impl ImpedanceSolver for Stripline {
         }
     }
 
+    /// Estimate the trial width, or the whole-nanometer width that meets the target. A section or
+    /// target outside the model's range is refused with a reason and no number.
     fn solve(&self, section: &CrossSection, trial: &Trial) -> SolverOutput {
         match Geometry::from_section(section).and_then(|geometry| geometry.evaluate(trial)) {
             Ok((width, impedance)) => SolverOutput {
