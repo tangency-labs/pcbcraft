@@ -5937,6 +5937,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::Flag,
             },
             Param {
+                name: "strict_45",
+                required: false,
+                summary: "In shove or shove_vias mode, refuse the drag when a dragged or pushed track would gain a square or sharper corner",
+                kind: ParamKind::Flag,
+            },
+            Param {
                 name: "tracks",
                 required: true,
                 summary: "Each track UUID with its start, end and optional intermediate bends for a connected drag",

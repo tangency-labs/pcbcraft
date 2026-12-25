@@ -455,6 +455,8 @@ impl Session {
     }
 
     /// Check scope before stale revisions or resolving a preparation context.
+    /// `strict_45: true` needs `mode` `shove` or `shove_vias`; any other or missing mode is
+    /// `InvalidParams`.
     fn admit_copper_edit(&self, command: &str, params: &Value) -> Result<(&'static str, BoardTarget), CommandError> {
         self.authorize_command(command)?;
         self.refuse_stale(command, params)?;
@@ -471,6 +473,9 @@ impl Session {
         }
         if params["allow_clearance_violations"].as_bool() == Some(true) && params["mode"].as_str() != Some("highlight") {
             return Err(CommandError::InvalidParams("Allowing clearance violations requires Highlight collisions mode.".into()));
+        }
+        if params["strict_45"].as_bool() == Some(true) && !matches!(params["mode"].as_str(), Some("shove" | "shove_vias")) {
+            return Err(CommandError::InvalidParams("Strict 45° bends require a Shove drag.".into()));
         }
         if (command == RESHAPE_TRACKS && params.get("mode").is_some() || params["via_moves"].as_array().is_some_and(|moves| !moves.is_empty()))
             && params.get("expected_revision").is_none()
@@ -1304,6 +1309,9 @@ impl CopperEditJob {
     }
     /// Advance one bounded stage of connected-drag planning before constructing the private edit.
     /// Dropping the job discards the search, including any partial displacements.
+    /// With `strict_45`, a reached plan is refused when a requested or displaced track would
+    /// gain a square or sharper corner. An interactive shove cursor receives that track as
+    /// the blocker, so it searches back to the last shape without one.
     fn advance_drag(&mut self, budget: usize) -> Result<bool, CommandError> {
         if self.drag.is_none() {
             let query = match self.context.replacement_source.try_lock() {
@@ -1323,6 +1331,20 @@ impl CopperEditJob {
                 return Err(CommandError::CopperCollision { blockers: BTreeSet::from([blocker]) });
             }
             return Err(CommandError::InvalidParams(format!("Segment drag refused ({:?}).", plan.outcome)));
+        }
+        if self.params["strict_45"].as_bool() == Some(true) {
+            let source = &self.context.source;
+            let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+            let requested: Vec<Ends> = param(&self.params, "tracks")?;
+            let mut changed: Vec<_> = requested.iter().map(|row| replacements::Replacement { track: row.track, points: row.points() }).collect();
+            changed.extend(plan.replacements.iter().cloned());
+            if let Some(track) = crate::board::movement::gained_square_corner(view.tracks(), &changed) {
+                return Err(if self.cursor.is_some() {
+                    CommandError::CopperCollision { blockers: BTreeSet::from([track.to_string()]) }
+                } else {
+                    CommandError::InvalidParams(format!("Strict 45° drag refused: track {track} would gain a square corner."))
+                });
+            }
         }
         self.displacements = Some(replacements::Changes { tracks: plan.replacements, vias: plan.via_moves });
         Ok(false)

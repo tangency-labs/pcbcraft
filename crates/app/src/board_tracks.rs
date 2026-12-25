@@ -309,6 +309,8 @@ pub(super) struct State {
     mode: Mode,
     merge_same_net: bool,
     pub(super) drag_policy: DragPolicy,
+    /// Keep 45° bends in a Shove drag. A drag captures the choice when it starts.
+    pub(super) strict_45: bool,
     preview_target: Option<(Point, bool)>,
     /// The end pad's centre that the previewed free point lies level with.
     lined_up: Option<Point>,
@@ -404,6 +406,7 @@ impl Default for State {
             mode: Mode::default(),
             merge_same_net: false,
             drag_policy: DragPolicy::Route(Mode::Highlight),
+            strict_45: false,
             preview_target: None,
             lined_up: None,
             last_preview: None,
@@ -2274,8 +2277,9 @@ pub(super) fn interact(
             if !connected_group {
                 state.selected = BTreeSet::from([track]);
             }
+            let strict_45 = state.strict_45 && matches!(state.drag_policy, DragPolicy::Route(Mode::Shove | Mode::ShoveVias));
             let geometry = match pcbcraft_engine::board::movement::TrackDrag::capture(view, &state.selected, track) {
-                Ok(geometry) => geometry,
+                Ok(geometry) => geometry.with_strict_45(strict_45),
                 Err(error) => {
                     out.error = Some(error.to_string());
                     out.consumed = true;
@@ -2462,6 +2466,9 @@ pub(super) fn interact(
                     params["allow_copper_collisions"] = json!(true);
                 } else if segment.mode == Mode::Highlight {
                     params["allow_clearance_violations"] = json!(true);
+                }
+                if segment.geometry.strict_45() {
+                    params["strict_45"] = json!(true);
                 }
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);
                 if commit {

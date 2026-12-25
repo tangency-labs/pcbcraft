@@ -161,6 +161,7 @@ pub struct TrackDrag {
     members: Vec<(Track, Vec<Track>, [bool; 2])>,
     corners: Vec<SlideCorner>,
     clearance_nm: i64,
+    strict_45: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -172,6 +173,19 @@ struct SlideCorner {
 }
 
 impl TrackDrag {
+    /// Choose strict 45° geometry for this gesture. When set, a single octilinear segment
+    /// between two free legs slides along them and never squares a corner; see [`Self::paths_at`].
+    /// Off by default, which keeps the ordinary drag geometry.
+    pub fn with_strict_45(mut self, strict: bool) -> Self {
+        self.strict_45 = strict;
+        self
+    }
+
+    /// Whether this gesture asked for strict 45° geometry.
+    pub fn strict_45(&self) -> bool {
+        self.strict_45
+    }
+
     /// The narrowest selected track bounds Stop's probe spacing.
     pub(in crate::board) fn minimum_width_nm(&self) -> i64 {
         self.members.iter().map(|(track, _, _)| track.width_nm).min().unwrap_or(1)
@@ -190,9 +204,19 @@ impl TrackDrag {
     /// translated pickup on its span. Compound selections retain their endpoint motion
     /// and can add a return on an unselected octilinear boundary leg.
     /// A landing outside the board coordinate range is rejected.
+    /// With strict 45° geometry, a single octilinear segment between two free legs follows
+    /// only the pointer's movement across it: its ends slide along the legs, a closing span
+    /// keeps one track width between 45° pairs, and the shape stops changing before a leg is
+    /// used up. Other selections keep the geometry above.
     pub fn paths_at(&self, offset: (i64, i64), slide: bool, pickup: Point) -> Result<Vec<Replacement>, CommandError> {
         if offset == (0, 0) {
             return Ok(Vec::new());
+        }
+        if self.strict_45
+            && let [(primary, neighbors, anchors)] = self.members.as_slice()
+            && let Some(paths) = super::strict::paths(primary, neighbors, *anchors, offset, self.clearance_nm)
+        {
+            return Ok(paths);
         }
         if let [(track, _, [true, true])] = self.members.as_slice() {
             return Ok(anchored_path(track, offset, pickup, self.clearance_nm)?
@@ -320,7 +344,7 @@ impl TrackDrag {
                 corners.push(SlideCorner { joint, run, other, ends: [(track.id, end), (neighbor.id, neighbor.end == joint)] });
             }
         }
-        Ok(Self { members, corners, clearance_nm: view.effective_rules().values.clearance_nm })
+        Ok(Self { members, corners, clearance_nm: view.effective_rules().values.clearance_nm, strict_45: false })
     }
 
     /// Both sides of the selected run have stationary legs that can preserve

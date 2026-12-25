@@ -1485,6 +1485,38 @@ fn named_router_settings_keep_routing_and_dragging_independent() {
     }
 }
 
+/// Keep 45° bends belongs to Shove drags. It is off and absent by default, and its named
+/// target switches it without editing the project.
+#[test]
+fn named_router_settings_offer_strict_45_for_shove_drags() {
+    use crate::board_tracks::DragPolicy;
+    use pcbcraft_engine::board::route::Mode;
+    let mut h = ready_board();
+    h.set_size(egui::vec2(1600., 950.));
+    h.run();
+    click_handle(&mut h, "tab:Layout");
+    click_handle(&mut h, "toolbar:Route:Router Settings");
+    let revision = h.state().session.revision();
+    assert!(!h.state().views.active.board.tracks.strict_45);
+    assert_eq!(h.query_all_by_label("Keep 45° bends").count(), 0);
+
+    for (choice, policy) in [("shove", Mode::Shove), ("shove_vias", Mode::ShoveVias)] {
+        click_handle(&mut h, "router:track_drag_policy");
+        click_handle(&mut h, &format!("router:track_drag_policy:{choice}"));
+        assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Route(policy));
+        let before = h.state().views.active.board.tracks.strict_45;
+        click_handle(&mut h, "router:track_drag:strict_45");
+        assert_eq!(h.state().views.active.board.tracks.strict_45, !before);
+    }
+    click_handle(&mut h, "router:track_drag:strict_45");
+    assert!(h.state().views.active.board.tracks.strict_45);
+
+    click_handle(&mut h, "router:track_drag_policy");
+    click_handle(&mut h, "router:track_drag_policy:walkaround");
+    assert_eq!(h.query_all_by_label("Keep 45° bends").count(), 0);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// Exercise view-scoped filter and physical-layer targets through ordinary editor input.
 #[test]
 fn named_board_layers_and_filters_work_at_both_widths_and_themes() {

@@ -4395,6 +4395,7 @@ export interface CommandSignatures {
     "board"?: string;
     "expected_revision": number;
     "mode"?: ("shove" | "shove_vias" | "walkaround" | "highlight");
+    "strict_45"?: boolean;
     "tracks": Array<{
       "bends"?: Array<{
         "x_nm": number;

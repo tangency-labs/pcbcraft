@@ -11,7 +11,9 @@ use uuid::Uuid;
 mod nudge;
 pub use nudge::{ContactPreview, TrackDrag};
 mod segment;
+mod strict;
 pub use segment::{dragged_ends, track_projection};
+pub(in crate::board) use strict::gained_square_corner;
 
 /// Translate selected footprints, graphics, zones, tracks, arcs and vias in one revision-checked edit.
 pub const MOVE_ITEMS: &str = "pcb.move_items";
