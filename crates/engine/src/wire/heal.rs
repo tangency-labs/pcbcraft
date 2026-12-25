@@ -1518,10 +1518,11 @@ impl Project {
         if edit.touched.is_empty() && edit.project.wires.len() == self.wires.len() {
             return Ok(self.clone());
         }
+        let touched = edit.touched.clone();
         let mut next = edit.finish(auto_heal)?;
         if before.symbols.iter().flat_map(|s| s.terminals()).eq(next.symbols.iter().flat_map(|s| s.terminals()))
             && before.wires.iter().map(|w| (w.ordinal, w.endpoints)).eq(next.wires.iter().map(|w| (w.ordinal, w.endpoints)))
-            && !moved_route_meets_marker(before, &next)
+            && !moved_route_meets_marker(before, &next, &touched)
         {
             next.sheet_mut().connectivity = before.connectivity.clone();
         }
@@ -1639,16 +1640,17 @@ impl crate::Session {
 #[cfg(test)]
 mod tests;
 
-/// Whether a wire whose route `next` changed passes a wire marker, such as a net label, before
-/// or after the edit. A marker joins a route wherever the route lies, not through its endpoints,
-/// so the graph of `before` cannot be reused for such an edit even when every wire keeps its
-/// ends. `before` and `next` must hold the same wires in the same order.
-fn moved_route_meets_marker(before: &Project, next: &Project) -> bool {
+/// Whether a `touched` wire, by ordinal, whose route `next` changed passes a wire marker, such
+/// as a net label, before or after the edit. A marker joins a route wherever the route lies, not
+/// through its endpoints, so the graph of `before` cannot be reused for such an edit even when
+/// every wire keeps its ends. Only the touched wires are routed, so a drag frame does not route
+/// the whole sheet. `before` and `next` must hold the same wires in the same order.
+fn moved_route_meets_marker(before: &Project, next: &Project, touched: &BTreeSet<u64>) -> bool {
     let markers: Vec<Point> = next.wire_markers().map(|(_, _, at, _)| at).collect();
-    if markers.is_empty() {
+    if markers.is_empty() || touched.is_empty() {
         return false;
     }
-    before.wires.iter().zip(next.wires.iter()).any(|(old, new)| {
+    before.wires.iter().zip(next.wires.iter()).filter(|(old, _)| touched.contains(&old.ordinal)).any(|(old, new)| {
         let (was, now) = (before.wire_path(old), next.wire_path(new));
         was != now && markers.iter().any(|&at| super::path_contains_point(&was, at) || super::path_contains_point(&now, at))
     })
