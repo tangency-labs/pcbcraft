@@ -10,7 +10,7 @@
 //! Explicit attachment is a separate edit: it reshapes a junction's routes to an existing
 //! endpoint or wire interior and normalizes the resulting graph.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use serde_json::Value;
 
@@ -270,9 +270,15 @@ impl Session {
         // Junction and free-end moves connect as before.
         if matches!(edit, Reshape::Segment { .. } | Reshape::Corner { .. }) {
             if connections.is_empty() {
-                refuse_joined_nets(project, &next)?;
+                refuse_joined_nets(project, &next, None)?;
             } else if let Ok(unrequested) = reshaped.healed_holding(project, self.revision(), super::auto_heal(params), &connections) {
-                refuse_joined_nets(project, &unrequested)?;
+                refuse_joined_nets(project, &unrequested, None)?;
+                // A net the move itself put on a requested end's wire would be joined through
+                // the requested contacts too, which nobody asked for.
+                let stray = stray_nets(project, &unrequested, &connections);
+                if !stray.is_empty() {
+                    refuse_joined_nets(project, &next, Some(&stray))?;
+                }
             }
         }
         // A bus entry connects a wire ending on it, so a marked end may not be moved onto one.
@@ -288,12 +294,32 @@ impl Session {
     }
 }
 
+/// The nets of `before` that `unrequested`, the move without its connection requests, puts on
+/// the net of one of the requested free `ends`, other than the net that end's wire was on
+/// before. The requested contacts would join each of them to whatever those ends reach.
+fn stray_nets(before: &Project, unrequested: &Project, ends: &[u64]) -> BTreeSet<usize> {
+    let (old, new) = (before.connectivity(), unrequested.connectivity());
+    let mut stray = BTreeSet::new();
+    for &id in ends {
+        let end = WireEndpoint::Junction(id);
+        let Some(net) = new.net_index_for_endpoint(end) else { continue };
+        let own = old.net_index_for_endpoint(end);
+        for index in (0..old.nets.len()).filter(|&index| Some(index) != own) {
+            if old.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_))).any(|end| new.net_index_for_endpoint(end) == Some(net)) {
+                stray.insert(index);
+            }
+        }
+    }
+    stray
+}
+
 /// Refuse `next` when it puts two different nets of `before` on one net. A net is compared by
 /// its pins and its other stable endpoints, such as net labels and hierarchy pins, so a named
 /// net with no pins on this sheet counts; a loose unnamed wire, which has only junctions, is
-/// free to join. Each joined pair is listed once, named by its net name or, for an unnamed net,
-/// by its first pin, in the same `joins_nets` error that other edits report.
-fn refuse_joined_nets(before: &Project, next: &Project) -> Result<(), CommandError> {
+/// free to join. With `only`, a join counts only when one of its nets is in that set. Each
+/// joined pair is listed once, named by its net name or, for an unnamed net, by its first pin,
+/// in the same `joins_nets` error that other edits report.
+fn refuse_joined_nets(before: &Project, next: &Project, only: Option<&BTreeSet<usize>>) -> Result<(), CommandError> {
     let (old, new) = (before.connectivity(), next.connectivity());
     let label = |index: usize| {
         old.borrowed_net_name(index)
@@ -307,7 +333,8 @@ fn refuse_joined_nets(before: &Project, next: &Project) -> Result<(), CommandErr
         for end in old.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_))) {
             let Some(merged) = new.net_index_for_endpoint(end) else { continue };
             let first = *owner.entry(merged).or_insert(index);
-            if first != index && !joins.contains(&[first, index]) {
+            let counted = only.is_none_or(|nets| nets.contains(&first) || nets.contains(&index));
+            if first != index && counted && !joins.contains(&[first, index]) {
                 joins.push([first, index]);
             }
         }

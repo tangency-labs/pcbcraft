@@ -331,3 +331,32 @@ fn requested_ends_may_land_on_other_nets_pins() {
     let [r1, r3] = [0, 2].map(|index| graph.net_index_for(project.symbols()[index].terminals()[1]));
     assert!(r1.is_some() && r1 == r3, "R1 pin 2 and R3 pin 2 share a net");
 }
+
+/// Requested ends do not license a join the drag itself makes: when the loose wire also comes to
+/// overlap R4's wire on its way to R1's and R3's pins, the requested contacts would join R4 to
+/// them as well, so the drag is refused and the project is unchanged (#1959).
+#[test]
+fn requested_ends_do_not_carry_an_overlap_join() {
+    let (mut session, symbols) = one_wired_net();
+    run(&mut session, DRAW_WIRE, json!({"from": {"symbol": symbols[2], "terminal": "2"}, "to": at(12, 20), "bends": []})).unwrap();
+    run(&mut session, PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": 0, "y_nm": 10 * GRID_NM})).unwrap();
+    let r4 = session.project().unwrap().symbols().last().unwrap().id();
+    run(&mut session, DRAW_WIRE, json!({"from": {"symbol": r4, "terminal": "2"}, "to": at(4, 15), "bends": []})).unwrap();
+    run(&mut session, DRAW_WIRE, json!({"from": at(40, 0), "to": at(40, 20), "bends": []})).unwrap();
+    let project = session.project().unwrap();
+    let wire = project.wires().last().unwrap();
+    let ends: Vec<_> = wire
+        .endpoints()
+        .into_iter()
+        .filter_map(|end| match end {
+            WireEndpoint::Junction(id) => Some(format!("junction-{id}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends.len(), 2);
+    let snapshot = session.snapshot().unwrap();
+    let params = json!({"wire": wire.id(), "at": at(40, 10), "to": at(4, 10), "connect_ends": ends});
+    let error = run(&mut session, crate::MOVE_WIRE_SEGMENT, params).unwrap_err();
+    assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error}");
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+}
