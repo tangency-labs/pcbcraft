@@ -3484,6 +3484,11 @@ export interface CommandSignatures {
     "rotation"?: number;
     "side"?: ("front" | "back");
   }): unknown;
+  "pcb.placement_forces"(options: {
+    "board"?: string;
+    "footprints"?: Array<string>;
+    "limit"?: number;
+  }): unknown;
   "pcb.placement_report"(options: {
     "board"?: string;
     "footprints"?: Array<string>;
@@ -6488,6 +6493,7 @@ export interface CommandSignatures {
   "schematic.move_sheet"(options: {
     "expected_revision": number;
     "id": string;
+    "join_nets"?: boolean;
     "sheet"?: string;
     "x_nm": number;
     "y_nm": number;
@@ -6495,6 +6501,7 @@ export interface CommandSignatures {
   "schematic.move_sheet_pin"(options: {
     "expected_revision": number;
     "id": string;
+    "join_nets"?: boolean;
     "pin": string;
     "sheet"?: string;
     "x_nm": number;
@@ -6816,6 +6823,7 @@ export interface CommandSignatures {
     "expected_revision": number;
     "height_nm": number;
     "id": string;
+    "join_nets"?: boolean;
     "sheet"?: string;
     "width_nm": number;
     "x_nm": number;
@@ -7470,6 +7478,11 @@ export interface CommandSignatures {
   "view.set_dim_inactive_layers"(options: {
     "dim": boolean;
     "view": number;
+  }): unknown;
+  /** Window command. */
+  "view.set_force_vectors"(options: {
+    "view": number;
+    "visible": boolean;
   }): unknown;
   /** Window command. */
   "view.set_grid"(options: {

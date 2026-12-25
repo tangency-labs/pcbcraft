@@ -296,6 +296,9 @@
   nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
+- `pcb.placement_forces` suggests, for each placed footprint, the move that makes its
+  airwires shortest, read-only; **Layers → Force vectors** draws the same moves as arrows. See
+  [Force vectors](../pcb/board-ratsnest.md#force-vectors).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
   against a requested current and allowed temperature rise with the published IPC-2221
   relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays

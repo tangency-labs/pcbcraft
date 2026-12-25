@@ -3557,6 +3557,7 @@ const CATALOG: &[Command] = &[
             Param { required: true, name: "width_nm", summary: "Sheet width in nanometers", kind: ParamKind::SheetExtent },
             Param { required: true, name: "height_nm", summary: "Sheet height in nanometers", kind: ParamKind::SheetExtent },
             EXPECTED_REVISION,
+            JOIN_NETS,
         ],
     },
     Command {
@@ -3580,7 +3581,7 @@ const CATALOG: &[Command] = &[
         id: hierarchy::MOVE_SHEET,
         title: "Move Sheet Symbol",
         summary: "Move a sheet symbol and its connected pins. Undoable.",
-        params: &[HIERARCHY_OBJECT, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
+        params: &[HIERARCHY_OBJECT, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION, JOIN_NETS],
     },
     Command {
         id: hierarchy::MOVE_SHEET_PIN,
@@ -3607,6 +3608,7 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::Coordinate,
             },
             EXPECTED_REVISION,
+            JOIN_NETS,
         ],
     },
     Command {
@@ -7039,6 +7041,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::placement_forces::PLACEMENT_FORCES,
+        title: "Placement Forces",
+        summary: "Suggest where to move each footprint without editing. For each placed footprint with connections to other parts, the move that makes their total straight length shortest with rotation and side unchanged, its target origin, and the total length before and after, longest move first. Ignores courtyards and other parts.",
+        params: &[
+            BOARD,
+            Param {
+                name: "footprints",
+                required: false,
+                summary: "Only these placed footprints; omit for every footprint on the board",
+                kind: ParamKind::FootprintIds,
+            },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "Most footprints to list, 1 to 1000; default 20",
+                kind: ParamKind::PlacementReportLimit,
+            },
+        ],
+    },
+    Command {
         id: board::placement_report::PLACEMENT_REPORT,
         title: "Placement Report",
         summary: "Report ratsnest length and crossings without editing. Includes total airwire length and count, crossings overall and per net pair, lengths per net and footprint, the longest airwires with their pads, and the distance from each capacitor pad on a supply net to the nearest same-net pad of each IC, for comparing placements before routing.",
@@ -9943,6 +9965,7 @@ impl Session {
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_forces::PLACEMENT_FORCES
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
             | board::mass::BOARD_MASS
@@ -10613,6 +10636,10 @@ impl Session {
         if id == board::statistics::STATISTICS {
             self.validate_project_command(id, params)?;
             return self.statistics_query(params);
+        }
+        if id == board::placement_forces::PLACEMENT_FORCES {
+            self.validate_project_command(id, params)?;
+            return self.placement_forces_query(params);
         }
         if id == board::mass::BOARD_MASS {
             self.validate_project_command(id, params)?;
@@ -11577,6 +11604,7 @@ impl Session {
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
+                | board::placement_forces::PLACEMENT_FORCES
                 | board::placement_report::PLACEMENT_REPORT
                 | board::statistics::STATISTICS
                 | board::mass::BOARD_MASS
@@ -12281,6 +12309,9 @@ impl Session {
             board::statistics::STATISTICS => {
                 self.statistics_query(params)?;
             }
+            board::placement_forces::PLACEMENT_FORCES => {
+                self.placement_forces_query(params)?;
+            }
             board::mass::BOARD_MASS => {
                 self.board_mass_query(params)?;
             }
@@ -12561,7 +12592,8 @@ impl Session {
     }
 
     /// Turn a symbol a quarter turn counterclockwise, retaining exact naming contacts.
-    /// Explicit wire endpoints follow their pins without rewriting authored route bends.
+    /// Explicit wire endpoints follow their pins without rewriting authored route bends, except
+    /// that a wire passing a fixed label or power pin keeps its old route to it.
     fn rotate_symbol(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -12581,8 +12613,9 @@ impl Session {
 
     /// Reflect a symbol about its center across one screen axis. The transform composes with the
     /// current quarter-turn rotation and retains exact naming contacts; explicit wire endpoints
-    /// follow their terminal identities without rewriting authored route bends. Applying the same
-    /// axis twice restores the original pose.
+    /// follow their terminal identities without rewriting authored route bends, except that a
+    /// wire passing a fixed label or power pin keeps its old route to it. Applying the same axis
+    /// twice restores the original pose.
     fn mirror_symbol(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -13725,6 +13758,14 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             board::land_pattern::generate::validate_request_value(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::AnnotationOptions) {
             annotation::options::parse(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::AuthoringItem) {
+            // Say why the item does not decode, as saving the same item does (#1955).
+            param.kind.validate(value).map_err(|shape| {
+                serde_json::to_vec(value)
+                    .ok()
+                    .and_then(|bytes| authoring::Item::decode(&bytes).err())
+                    .map_or_else(|| shape.to_owned(), |reason| format!("{shape}: {reason}"))
+            })
         } else if matches!(param.kind, ParamKind::PartMetadata) {
             // Name the broken field rule rather than only saying the metadata is invalid.
             param.kind.validate(value).map_err(|shape| {
