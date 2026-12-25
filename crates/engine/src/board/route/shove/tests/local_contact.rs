@@ -117,6 +117,20 @@ fn displaced_runs_of_one_net_stay_apart() {
     }
 }
 
+/// The cheap test that skips an earlier displaced leg never skips one inside the clearance:
+/// boxes count as apart only when one axis alone already separates them by that much.
+#[test]
+fn only_boxes_a_full_clearance_apart_skip_the_exact_gap() {
+    let leg = |from: Point, to: Point| Contour::capsule(from, to, 100_000.).bounds();
+    let (a, right, above) = (leg(nm(0, 0), nm(1_000_000, 0)), leg(nm(1_400_000, 0), nm(2_000_000, 0)), leg(nm(0, 500_000), nm(1_000_000, 500_000)));
+    // 200 um between the boxes along x, 300 um along y.
+    assert!(apart(&a, &right, 200_000.) && apart(&right, &a, 200_000.));
+    assert!(!apart(&a, &right, 200_001.) && !apart(&right, &a, 200_001.));
+    assert!(apart(&a, &above, 300_000.) && apart(&above, &a, 300_000.));
+    assert!(!apart(&a, &above, 300_001.) && !apart(&above, &a, 300_001.));
+    assert!(!apart(&a, &a, 0.));
+}
+
 /// Reached plans from fixed pseudo-random starts and ends, on both layers and in both shove
 /// modes, all place unchanged. Enough of them displace copper for the check to mean something.
 #[test]

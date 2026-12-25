@@ -364,15 +364,27 @@ fn compare_pushes(query: &ClearanceQuery, pushes: &BTreeMap<usize, Push>, a: &us
         .then(a.cmp(b))
 }
 
+/// One final leg of a displaced run: its source member, its bounds and its contour.
+type PlacedLeg = (usize, [f64; 4], Contour);
+
+/// Earlier displaced legs compared between two yields of the planning job.
+const PLACED_BATCH: usize = 64;
+
+/// Whether two contour bounds are separated along one axis by at least `clearance`. The
+/// contours are then at least that far apart, so the exact gap need not be computed.
+fn apart(a: &[f64; 4], b: &[f64; 4], clearance: f64) -> bool {
+    b[0] - a[2] >= clearance || a[0] - b[2] >= clearance || b[1] - a[3] >= clearance || a[1] - b[3] >= clearance
+}
+
 /// Every leg of one displaced run as it will be placed, with its source member: a replaced
 /// track's new legs and an unchanged member's own segment.
-fn final_legs(chains: &Chains, chain: &chains::Chain, parts: &[Replacement]) -> Vec<(usize, Contour)> {
+fn final_legs(chains: &Chains, chain: &chains::Chain, parts: &[Replacement]) -> Vec<PlacedLeg> {
     let mut legs = Vec::new();
     for &(member, _) in &chain.members {
         let track = &chains.tracks[&member];
         let ends = [track.start, track.end];
         let points = parts.iter().find(|part| part.track == track.id).map_or(ends.as_slice(), |part| part.points.as_slice());
-        legs.extend(points.windows(2).map(|leg| (member, Contour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.))));
+        legs.extend(points.windows(2).map(|leg| Contour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.)).map(|leg| (member, leg.bounds(), leg)));
     }
     legs
 }
@@ -884,14 +896,16 @@ impl<'a> Search<'a> {
     /// along its whole new path, while placement accepts that copper within clearance only
     /// near the contact its own source track already had. A leg is checked against stationary
     /// copper and against `placed`, the final legs of runs displaced earlier in this plan.
-    /// Each leg probe charges the gesture budget. Returns `false` with `blocker` naming the
+    /// Each leg probe charges the gesture budget. Earlier legs whose bounds lie a full clearance
+    /// away are skipped without an exact gap, and the job yields after every `PLACED_BATCH` of
+    /// them, so a wide cascade stays responsive. Returns `false` with `blocker` naming the
     /// copper a leg would newly meet, or with `blocker` unchanged when the budget ran out.
     async fn keeps_local_contacts(
         &self,
         chain: &chains::Chain,
         parts: &[Replacement],
         replaced: &BTreeSet<usize>,
-        placed: &[(usize, Contour)],
+        placed: &[PlacedLeg],
         blocker: &mut Option<String>,
     ) -> Result<bool, CommandError> {
         let (query, chains) = (self.query, self.chains);
@@ -918,10 +932,17 @@ impl<'a> Search<'a> {
                         return Ok(false);
                     }
                 }
-                for (moved, shape) in placed {
+                let reach = contour.bounds();
+                for (earlier, (moved, bounds, shape)) in placed.iter().enumerate() {
+                    if earlier % PLACED_BATCH == PLACED_BATCH - 1 {
+                        super::search::yield_unit().await;
+                    }
                     let other = &query.objects()[*moved];
+                    if !other.layers.contains(&track.layer) {
+                        continue;
+                    }
                     let clearance = query.membership_clearance(nets, &other.intended_nets) as f64;
-                    if other.layers.contains(&track.layer)
+                    if !apart(&reach, bounds, clearance)
                         && contour.gap(shape) < clearance
                         && !keeps_local_contact(chains, query.objects(), member, *moved, &contour, shape, clearance)
                     {
@@ -963,7 +984,7 @@ impl<'a> Search<'a> {
         let mut refinement_remaining = self.budget / REFINEMENT_BUDGET_DIVISOR;
         let mut replacements = Vec::new();
         // Final legs of every run displaced so far, by source member.
-        let mut placed: Vec<(usize, Contour)> = Vec::new();
+        let mut placed: Vec<PlacedLeg> = Vec::new();
         let mut legal = segment_count <= MAX_TRACKS
             && Propagation {
                 chains,
