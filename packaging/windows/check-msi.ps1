@@ -41,7 +41,8 @@ function Assert-Installed {
 
 Invoke-Msi '/i' 'install'
 Assert-Installed
-Invoke-Msi '/i' 'reinstall'
+Remove-Item (Join-Path $Dir 'pcbcraft-cli.exe')
+Invoke-Msi '/famus' 'reinstall'
 Assert-Installed
 Invoke-Msi '/x' 'uninstall'
 if (Test-Path $Dir) { throw "uninstalling left $Dir behind: $((Get-ChildItem $Dir).Name -join ', ')" }
