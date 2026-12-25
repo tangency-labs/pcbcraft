@@ -468,14 +468,14 @@ fn validate_holes_topology(points: &[Point], holes: &[Vec<Point>]) -> Result<pcb
     for hole in holes {
         let start = hole[0];
         if outer.contains([start.x_nm, start.y_nm]).map_err(|e| e.to_string())? != Some(true) {
-            return Err("Zone holes must be strictly inside the exterior.".into());
+            return Err(if crosses(points, hole) { HOLES_CROSS } else { "Zone holes must be strictly inside the exterior." }.into());
         }
     }
     let paths = std::iter::once(points)
         .chain(holes.iter().map(Vec::as_slice))
         .map(|ring| OutlinePath { points: ring.iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(), closed: true })
         .collect::<Vec<_>>();
-    let material = planar_outline(&paths).map_err(|e| format!("Invalid zone holes: {e}"))?;
+    let material = planar_outline(&paths).map_err(|error| hole_refusal(points, holes, error))?;
     let boundaries = material.boundaries().map_err(|e| e.to_string())?;
     if boundaries.len() != 1 || boundaries[0].holes.len() != holes.len() {
         return Err("Zone holes must be separate and cannot enclose one another.".into());
@@ -510,6 +510,37 @@ pub(super) fn validate_addition_capacity(existing: &[Zone], points: usize, layer
 /// Count every authored vertex, including the hole rings.
 fn point_count(zone: &Zone) -> usize {
     zone.points.len() + zone.holes.iter().map(Vec::len).sum::<usize>()
+}
+
+/// The refusal for zone holes that cross or touch each other or the zone edge.
+const HOLES_CROSS: &str = "Zone holes cannot cross or touch each other or the zone edge.";
+
+/// Whether an edge of `hole` crosses or touches an edge of the exterior `points`, so a hole
+/// that starts outside the zone is told apart from one lying wholly outside it. Only used on
+/// the refusal path, so it compares every pair of edges.
+fn crosses(points: &[Point], hole: &[Point]) -> bool {
+    let (outer, inner) = (edges(points), edges(hole));
+    outer.iter().any(|&(a, b)| inner.iter().any(|&(c, d)| intersects(a, b, c, d)))
+}
+
+/// The closed edges of a ring, from each vertex to the next.
+fn edges(ring: &[Point]) -> Vec<(Point, Point)> {
+    (0..ring.len()).map(|i| (ring[i], ring[(i + 1) % ring.len()])).collect()
+}
+
+/// Word a planar-outline refusal for zone holes. Each ring was validated on its own before
+/// assembly, so when two rings cross or touch, that is the reason given; any other failure,
+/// such as a hole whose area is too small for the geometry kernel to orient, keeps the
+/// geometry reason without its code. Only runs on the refusal path, so it compares every pair
+/// of edges of different rings.
+fn hole_refusal(points: &[Point], holes: &[Vec<Point>], error: pcbcraft_geometry::GeometryError) -> String {
+    let rings: Vec<&[Point]> = std::iter::once(points).chain(holes.iter().map(Vec::as_slice)).collect();
+    let crossing = (0..rings.len()).any(|i| (i + 1..rings.len()).any(|j| crosses(rings[i], rings[j])));
+    if error.code() == pcbcraft_geometry::ErrorCode::InvalidParams && crossing {
+        HOLES_CROSS.into()
+    } else {
+        format!("Zone holes could not be built: {}", error.message())
+    }
 }
 
 /// Validate all authored records against this physical board; inactive net identities remain inspectable.
