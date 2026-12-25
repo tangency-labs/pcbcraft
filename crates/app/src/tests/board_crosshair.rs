@@ -1,6 +1,6 @@
 //! The full-window crosshair is a display preference of the PCB canvas: two thin lines through
 //! the snapped pointer position, from edge to edge of the view.
-use super::board_tracks::{at, routable};
+use super::board_tracks::{at, layer_named, routable};
 use super::*;
 use pcbcraft_engine::schematic::Point;
 
@@ -125,6 +125,32 @@ fn full_window_crosshair_spans_the_canvas_at_the_snapped_point() {
     h.run();
     assert!(no_crosshair(&h));
     assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Before the first click of a route the lines pass through the point that click would start
+/// from. With Bottom active that is the contact of a pad with copper on Top only, not the pointer
+/// beside it. With Top hidden the click starts freely, and the lines stay on the pointer.
+#[test]
+fn full_window_crosshair_follows_a_route_start_on_another_layer() {
+    let mut h = routable();
+    set_preferences(&mut h, json!({"board_crosshair":"full_window"}));
+    let (top, bottom) = (layer_named(&h, "Top"), layer_named(&h, "Bottom"));
+    h.state_mut().views.active.board.active_layer = Some(bottom);
+    h.state_mut().views.active.camera.set_snap_enabled(false);
+    let contact =
+        h.state().session.project().unwrap().boards().next().unwrap().footprints().flat_map(|footprint| footprint.pads).next().unwrap().center;
+    h.key_press(Key::X);
+    h.run();
+    let beside = at(&h, contact) + egui::vec2(5.0, 3.0);
+    h.hover_at(beside);
+    h.run();
+    assert!(crosses_at(&h, at(&h, contact)), "the lines pass through the Top pad contact a click starts from");
+
+    h.state_mut().views.active.board.hidden_layers.insert(top);
+    h.hover_at(beside);
+    h.run();
+    let free = h.state().views.active.camera.unsnapped(beside, h.get_by_label("PCB canvas").rect());
+    assert!(crosses_at(&h, at(&h, free)), "a hidden layer offers no start, so the lines stay on the pointer");
 }
 
 /// Open Preferences and the PCB crosshair dropdown, check its live targets, and pick `option`.

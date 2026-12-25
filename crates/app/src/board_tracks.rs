@@ -3436,7 +3436,8 @@ fn draft_pointer(response: &Response) -> Option<Pos2> {
 /// The pair tool shows the tracks of its last validated request instead, dimmed while a newer one
 /// is pending or was refused (see [`pair::paint`]).
 /// Returns the board point marked as the click target while the single-track or via tool draws
-/// its cursor, so an overlay can follow it. The pair, bundle and radius tools, an open menu and a
+/// its cursor, so an overlay can follow it. Before the first click that is the contact of a pad
+/// with copper only on another layer not in `hidden`, when a click would start the route there. The pair, bundle and radius tools, an open menu and a
 /// pointer outside the canvas return `None`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_draft(
@@ -3446,6 +3447,7 @@ pub(super) fn paint_draft(
     view: BoardView<'_>,
     state: &mut State,
     active: Option<&str>,
+    hidden: &BTreeSet<String>,
     appearance: &Appearance,
     hatch_unconfirmed_previews: bool,
 ) -> Option<Point> {
@@ -3492,7 +3494,12 @@ pub(super) fn paint_draft(
             let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
             let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, state.draft.is_none());
             let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
-            (at, contact.is_some())
+            // Before the first click a pad with copper only on another visible layer is where
+            // the route starts, so the marker shows that contact. A refused start keeps the free point.
+            let pad_start = (state.draft.is_none() && contact.is_none())
+                .then(|| other_layer_pad_start(pointer, camera, rect, view, &layer, hidden).ok().flatten())
+                .flatten();
+            pad_start.map_or((at, contact.is_some()), |(_, at, _)| (at, true))
         });
         (pointer, at, contacted)
     });

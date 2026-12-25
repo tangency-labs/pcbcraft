@@ -1444,6 +1444,7 @@ pub(super) fn show(
                 project,
                 &mut state.tracks,
                 state.active_layer.as_deref(),
+                &state.hidden_layers,
                 appearance,
                 hatch_unconfirmed_previews,
             )
