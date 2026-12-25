@@ -176,6 +176,8 @@ mod tests {
         header
     }
 
+    /// An x86-64 header read by an x86-64 runtime, and an AArch64 header read by an AArch64 runtime,
+    /// both give the offset just past the section table.
     #[test]
     fn each_supported_processor_finds_the_payload_after_its_own_section_table() {
         for machine in [X86_64, AARCH64] {
@@ -183,6 +185,8 @@ mod tests {
         }
     }
 
+    /// An x86-64 header read by an AArch64 runtime, and an AArch64 header read by an x86-64 runtime,
+    /// are both refused with the processor error.
     #[test]
     fn a_runtime_built_for_another_processor_is_refused() {
         for (found, built_for) in [(X86_64, AARCH64), (AARCH64, X86_64)] {
