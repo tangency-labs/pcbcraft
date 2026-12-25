@@ -45,7 +45,8 @@ No electrical value, supplier property or manufacturing qualification is inferre
 [solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
 The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shares
 the [report envelope](impedance.md#report), not every estimate field, and can
-resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline)
+resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline),
+[outer-layer microstrip](#outer-layer-microstrip)
 and [edge-coupled stripline](#edge-coupled-stripline).
 `edge_coupled_microstrip` remains unsupported until follow-up work builds on the
 single-ended microstrip model (#1235); other impedance calculations and
@@ -69,13 +70,39 @@ The lossless TEM model uses [Cohn's centred stripline](https://doi.org/10.1109/T
 and, for offset traces, the [two half-capacitance approximation](https://www.aavico.com/academy/toolkits/stripline-impedance):
 the harmonic mean of the two centred impedances. For each dielectric height `h` and
 positive finished copper thickness `t`, the reflected spacing is `B = 2h + t`.
-Both sides must satisfy `0.35 ≤ W/B ≤ 2` and `t/B ≤ 0.25`, with `1 ≤ Dk ≤ 128`
+Below `W/B = 0.35` the strip's two edges interact, so the model uses the narrower effective
+width `We/B = W/B − (0.35 − W/B)² / (1 + 12 t/B)` of I. J. Bahl and R. Garg, "A Designer's
+Guide to Stripline Circuits", Microwaves, January 1978, pp. 90–96, as restated in
+[Steer, section 3.7](https://eng.libretexts.org/Bookshelves/Electrical_Engineering/Electronics/Microwave_and_RF_Design_II_-_Transmission_Lines_(Steer)/03:_Planar_Transmission_Lines/3.07:_Stripline).
+The two forms meet at 0.35 without a step. For example, 50 Ω at Dk 4.2 between planes
+150,000 nm away needs a width of about 100,600 nm in 35,000 nm copper, where `W/B` is 0.30.
+
+Both sides must satisfy `0.05 ≤ W/B ≤ 2` and `t/B ≤ 0.25`, with `1 ≤ Dk ≤ 128`
 and far/near height at most 2. Outside this envelope or the reachable target range,
 `status` is `unsupported` and `method.validity.in_range` is false. A whole-nanometer
 width missing the target by more than 0.1% also returns no estimate, but is in range.
 This residual is not an accuracy guarantee. Cohn's centred accuracy statement does not
-bound offset error. Neither geometry has a guaranteed numeric error limit; the result
+bound offset error. Against an independent 2-D boundary-element solution at `t/B` from
+0.0005 to 0.25, the largest deviation was 1.4% centred and 2.5% offset, both below
+`W/B = 0.35`; the offset one is at a far/near height of 2 with thin copper. At `W/B` 0.35
+and above it was 1.2% and 1.1%. These are samples, not a bound. Neither
+geometry has a guaranteed numeric error limit; the result
 is an unverified estimate, not a field solution or proof of plane continuity.
+
+## Outer-layer microstrip
+
+For `surface_microstrip`, `pcb.calculate_impedance` uses the model of
+[`pcb.estimate_impedance`](impedance.md#method), inside the same
+[validated scope](impedance.md#validated-scope). `forward` takes `width_nm`, and
+`inverse_width` returns the whole-nanometer width for a `target_z0_milliohm`. Both return
+`estimate.z0_ohms`, `estimate.effective_dk` and `estimate.delay_ps_per_mm`, the figures
+`pcb.estimate_impedance` gives for that width. The cover comes from the request, the side's
+solder mask or `uncoated`.
+
+A section outside the scope, a target no width in it reaches, and a stackup request whose
+reference layer has only hatched zones return `unsupported` with `method.validity.in_range`
+false. As for stripline, a target missed by more than 0.1% at whole nanometers returns no
+estimate but is in range. A confirmed `cross_section` does not say whether its plane is hatched.
 
 ## Edge-coupled stripline
 

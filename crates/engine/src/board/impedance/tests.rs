@@ -2,6 +2,7 @@
 
 mod edge_coupled;
 mod stripline;
+mod surface;
 
 use super::*;
 use crate::{
@@ -267,8 +268,7 @@ fn ambiguous_dk_reports_require_explicit_selector_and_explicit_match_populates_p
     assert_eq!(ambiguous["impedance"]["missing_inputs"][0]["kind"], "ambiguous_dielectric_report");
     assert!(ambiguous["impedance"].get("estimate").is_none());
 
-    // Selecting 10 GHz uniquely resolves Dk 4.05 and populates full provenance; base interface
-    // returns unsupported (no closed-form model registered yet) with no guessed number.
+    // Selecting 10 GHz uniquely resolves Dk 4.05 and populates full provenance with the estimate.
     let resolved = fixture
         .session
         .execute(
@@ -285,11 +285,11 @@ fn ambiguous_dk_reports_require_explicit_selector_and_explicit_match_populates_p
         )
         .unwrap();
     let imp = &resolved["impedance"];
-    assert_eq!(imp["status"], "unsupported");
+    assert_eq!(imp["status"], "estimated");
     assert_eq!(imp["unverified"], true);
     assert_eq!(imp["label"], UNVERIFIED_LABEL);
-    assert!(imp.get("estimate").is_none());
-    assert!(imp["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty()));
+    assert!(imp["estimate"]["z0_ohms"].is_f64());
+    assert_eq!(imp["reasons"], json!([]));
     assert_eq!(imp["inputs"]["substrate_dk"]["dk_millionths"], 4_050_000);
     assert_eq!(imp["inputs"]["substrate_dk"]["source"], "stackup");
     assert_eq!(imp["inputs"]["copper_thickness_nm"]["value"], 35_000);
@@ -516,7 +516,7 @@ fn forward_request(signal_layer: Uuid, reference_layers: Vec<Uuid>, topology: To
 fn requested_model_is_separate_on_unresolved_and_unsupported_results() {
     let mut session = complete_stack(2);
     let layers = copper_layers(session.project().unwrap().board_setup().unwrap());
-    let mut request = forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip);
+    let mut request = forward_request(layers[0], vec![layers[1]], Topology::EdgeCoupledMicrostrip);
     request.model = Some("Hammerstad-Jensen 1980".to_owned());
     let mut params = serde_json::to_value(request).unwrap();
     for (selector, status) in [(json!({"frequency_hz": 1}), "missing_input"), (json!({"report_index": 0}), "unsupported")] {
@@ -1023,7 +1023,7 @@ fn selector_rejects_zero_frequency_and_explicit_null_members() {
     assert_eq!(reply["impedance"]["missing_inputs"][0]["kind"], "missing_dielectric_report");
     params["selector"]["frequency_hz"] = json!(1_000_000_000);
     let reply = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
-    assert_eq!(reply["impedance"]["status"], "unsupported");
+    assert_eq!(reply["impedance"]["status"], "estimated");
 }
 
 /// A surface microstrip cross-section built by hand, with a cover given in the request.
@@ -1236,19 +1236,19 @@ fn command_round_trips_the_cross_section_read_only() {
     let params = serde_json::to_value(forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip)).unwrap();
     let first = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
     let section = first["impedance"]["cross_section"].clone();
-    assert_eq!(first["impedance"]["status"], "unsupported");
+    assert_eq!(first["impedance"]["status"], "estimated");
     assert_eq!(first["impedance"]["section_source"], "board_stackup");
     assert_eq!(section["cover"]["coated"]["height_source"], "stackup_mask");
 
     let trial = json!({"cross_section": section, "mode": "forward", "width_nm": 250_000, "model": "caller preference"});
     let again = session.execute(CALCULATE_IMPEDANCE, &trial).unwrap();
     let result = &again["impedance"];
-    assert_eq!(result["status"], "unsupported");
+    assert_eq!(result["status"], "estimated");
     assert_eq!(result["section_source"], "request");
     assert_eq!(result["cross_section"], section);
     assert_eq!(result["trial"], json!({"mode": "forward", "width_nm": 250_000}));
     assert_eq!(result["requested_model"], "caller preference");
-    assert_eq!(result["method"]["name"], UNREGISTERED_METHOD);
+    assert_eq!(result["method"]["name"], microstrip::METHOD);
     assert_eq!(result["inputs"]["copper_thickness_nm"], json!({"value": 35_000, "source": "request"}));
     assert_eq!(result["inputs"]["height_nm"], json!({"value": 120_000, "source": "request"}));
     assert_eq!(result["inputs"]["substrate_dk"], json!({"dk_millionths": 4_200_000, "source": "request"}));
@@ -1425,10 +1425,10 @@ fn calculate_impedance_and_estimate_impedance_share_result_contract() {
     assert_eq!(calc["board"]["board"], json!(board));
     assert_eq!(est["status"], "estimated");
     assert_eq!(est["reasons"], json!([]));
-    assert_eq!(calc["status"], "unsupported");
-    assert!(calc["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty()));
+    assert_eq!(calc["status"], "estimated");
+    assert_eq!(calc["reasons"], json!([]));
     assert!(est["estimate"]["z0_ohms"].is_f64());
-    assert!(calc.get("estimate").is_none());
+    assert_eq!(calc["estimate"]["z0_ohms"], est["estimate"]["z0_ohms"]);
 
     // With a plugged-in solver, `calculate_impedance` also uses `status: "estimated"`,
     // `reasons: []`, and `estimate.z0_ohms`.

@@ -31,6 +31,31 @@ use super::ImpedanceInterval;
 /// Stable name of this method in command reports; raised when the formula changes.
 pub const METHOD: &str = "hammerstad_jensen_1980_coated_v1";
 
+/// The formula, as both impedance commands report it.
+pub(super) const FORMULA: &str = "Z0 = Z01(ur) / sqrt(eps_eff(ur)), Hammerstad-Jensen with thickness-corrected width; a cover adds (cover_dk - 1)(1 - q)(1 - exp(-1.55 (t + c) / h)) to eps_eff";
+
+/// Published sources and comparison grids, as both impedance commands report them.
+pub(super) const SOURCES: [&str; 4] = [
+    "E. Hammerstad and O. Jensen, Accurate Models for Microstrip Computer-Aided Design, IEEE MTT-S International Microwave Symposium Digest, 1980, pp. 407-409, doi:10.1109/MWSYM.1980.1124303",
+    "IPC-2141 embedded-microstrip permittivity factor 1 - exp(-1.55 b/h), the cover decay rate",
+    "Coated-microstrip interpolation and 2-D FEM comparison grid, tangency-labs/pcbcraft#257 (Warmbird/pcbcraft data branch, commit 878bb70f)",
+    "Thick-copper 2-D FEM comparison grid at t/h 0.2 to 0.4, tangency-labs/pcbcraft#1657 (ed1pl1/pcbcraft data branch, commit 823ef5a9)",
+];
+
+/// The sampled deviation, as both impedance commands report it.
+pub(super) const SAMPLED_DEVIATION: &str = "Over the 648 in-scope points of the #257 and #1657 grids, the largest deviation from the 2-D FEM reference was +2.45% coated and 0.22% uncoated. This is a sample, not a bound; no error bound is applied by default.";
+
+/// What the method takes for granted, as both impedance commands report it.
+pub(super) const ASSUMPTIONS: [&str; 4] = [
+    "quasi-static: frequency-independent, without dispersion or loss",
+    "a single rectangular trace of the drawn width over an unbroken reference plane, without nearby copper",
+    "a homogeneous, isotropic substrate",
+    "a cover is a planar layer whose top lies its thickness above the copper and which fills the space beside the trace",
+];
+
+/// Why a trace over a hatched plane has no estimate.
+pub(super) const HATCHED_REFERENCE: &str = "the copper layer below the trace has a hatched zone; this method needs an unbroken reference plane";
+
 /// Vacuum wave impedance in ohms (CODATA 2022).
 const VACUUM_IMPEDANCE_OHM: f64 = 376.730_313_412;
 

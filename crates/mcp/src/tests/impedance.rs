@@ -3,7 +3,7 @@
 use pcbcraft_engine::{
     INITIALIZE_BOARD_SETUP, Session, SessionScope,
     board::{
-        impedance::{CALCULATE_IMPEDANCE, UNREGISTERED_METHOD, UNVERIFIED_LABEL},
+        impedance::{CALCULATE_IMPEDANCE, UNVERIFIED_LABEL, microstrip},
         setup::Stratum,
     },
 };
@@ -83,7 +83,7 @@ fn headless_and_live_mcp_expose_matching_impedance_query() {
     assert_eq!(headless_reply["impedance"]["status"], "missing_input");
     assert_eq!(headless_reply["impedance"]["unverified"], true);
     assert_eq!(headless_reply["impedance"]["label"], UNVERIFIED_LABEL);
-    assert_eq!(headless_reply["impedance"]["method"]["name"], UNREGISTERED_METHOD);
+    assert_eq!(headless_reply["impedance"]["method"]["name"], microstrip::METHOD);
     assert_eq!(headless_reply["impedance"]["requested_model"], "Hammerstad-Jensen 1980");
     assert!(headless_reply["impedance"].get("estimate").is_none());
     assert!(headless_reply["impedance"]["reasons"].as_array().is_some_and(|reasons| !reasons.is_empty()));

@@ -7,6 +7,9 @@ matching needs to compare paths in time. It reads the board's stackup and
 changes nothing. The report is identical headless and live and is kept with
 `inspect: false`.
 
+To find the width for a target impedance, use `inverse_width` in
+[`pcb.calculate_impedance`](board-materials.md#outer-layer-microstrip), which runs the same model.
+
 This is a closed-form estimate with a stated scope, not a field solver.
 Stripline, differential pairs, coplanar lines and field solving are not covered
 yet ([#257](https://github.com/tangency-labs/pcbcraft/issues/257)).
