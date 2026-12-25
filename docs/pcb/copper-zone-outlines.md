@@ -137,8 +137,10 @@ Curved closed Board Outlines, including curved cut-outs, are filled: each arc
 is replaced by chords that stay within 1 µm of the true curve, and fill keeps
 the board-edge clearance plus that 1 µm from the chords, so the clearance holds
 from the authored curve. For edge rules below 1 µm, including zero, the chords
-stay within 498 nm and the board material is inset by 500 nm before applying
-that clearance, so the approximation adds no stock outside the board.
+stay within 498 nm and fill keeps a further 500 nm from them, so the
+approximation adds no stock outside the board. That 500 nm is removed together
+with the clearance in one step, which keeps the pour outline in lines and arcs
+around round cut-outs.
 A cut-out is a void of the board, and fill keeps the same clearance around it.
 Before a curved-board pour becomes available, each retained island is checked
 against the original lines and circular arcs, including the edges of cut-outs
