@@ -191,6 +191,9 @@ cargo build --locked -p pcbcraft -p pcbcraft-cli
 cargo run --locked -p pcbcraft
 ```
 
+Linux on AArch64 has no published download yet. It builds from source with the same commands;
+see [Linux on AArch64](docs/testing/desktop-builds-and-releases.md#linux-on-aarch64) for its packages.
+
 The [quickstart](docs/quickstart.md) covers opening a project, schematic editing
 and saving, with PCB tools described in the [editor guide](docs/editor-guide.md).
 The [sensor node example](examples/README.md) includes a small MCU, an I²C sensor,
