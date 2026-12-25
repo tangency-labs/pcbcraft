@@ -906,21 +906,30 @@ fn port_direction_uses_the_selected_alternate_pin_function() {
     assert_eq!(port_direction(&mut s), json!("output"));
 }
 
-/// Junctions on any sheet with a single wire, as ERC's dangling-wire rule sees them.
-fn free_junctions(s: &Session) -> usize {
+/// Where each junction with a single wire lies, by sheet name and position. ERC's dangling-wire
+/// rule also exempts such an end on a named contact; this counts every one, which is stricter.
+fn free_junctions(s: &Session) -> std::collections::BTreeSet<(String, i64, i64)> {
     let project = s.project().unwrap();
     project
         .sheets()
-        .map(|sheet| {
+        .flat_map(|sheet| {
             let view = project.for_sheet(sheet.target).unwrap();
-            view.junctions.keys().filter(|id| view.wire_end_degree(**id) == 1).count()
+            let free: Vec<_> = view
+                .junctions
+                .keys()
+                .filter(|id| view.wire_end_degree(**id) == 1)
+                .filter_map(|id| view.endpoint_position(WireEndpoint::Junction(*id)))
+                .map(|at| (sheet.name.to_owned(), at.x_nm, at.y_nm))
+                .collect();
+            free
         })
-        .sum()
+        .collect()
 }
 
 /// Moving a connector and two capacitors of the `dual-led` example to a new sheet leaves no
 /// wire on the parent ending where a moved pin was: the sheet pin is wired to each point a cut
-/// wire left from, so no junction is left with a single wire, and merging back keeps it so (#1971).
+/// wire left from, so the single-wire junctions are exactly those before the split, and merging
+/// back keeps them so (#1971).
 #[test]
 fn split_leaves_no_dangling_stub_where_a_moved_pin_was() {
     let mut s = Session::default();
