@@ -29,7 +29,7 @@ pub(super) struct Pattern {
 /// One way for a name to match.
 enum Form {
     Exact(String),
-    Wildcard(Glob),
+    Wildcard(Box<Glob>),
     Expression(Expression),
 }
 
@@ -109,7 +109,7 @@ impl Pattern {
         } else if text.chars().count() > MAX_PATTERN_CHARS {
             self.unread = true;
         } else {
-            self.forms.push(Form::Wildcard(Glob::new(text)));
+            self.forms.push(Form::Wildcard(Box::new(Glob::new(text))));
             match Expression::read(text) {
                 Ok(expression) => self.forms.push(Form::Expression(expression)),
                 Err(Unusable::Never) => {}
