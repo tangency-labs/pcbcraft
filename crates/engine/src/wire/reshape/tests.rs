@@ -360,3 +360,22 @@ fn requested_ends_do_not_carry_an_overlap_join() {
     assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error}");
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
+
+/// Sliding R1–R2's leg onto a second label of R3's net SIG joins the two nets through that
+/// label, although every wire keeps its ends. The check must see the moved route on the label,
+/// not a graph kept from before the move, so the slide is refused (#1959).
+#[test]
+fn sliding_a_leg_onto_a_label_is_refused_with_a_warm_graph() {
+    let (mut session, symbols) = one_wired_net();
+    run(&mut session, DRAW_WIRE, json!({"from": {"symbol": symbols[2], "terminal": "2"}, "to": at(12, 20), "bends": []})).unwrap();
+    for (x, y) in [(8, 20), (10, 10)] {
+        run(&mut session, crate::net_labels::ADD, json!({"name": "SIG", "style": "local", "x_nm": x * GRID_NM, "y_nm": y * GRID_NM})).unwrap();
+    }
+    // Build the graph before the slide, as a live session already has.
+    assert!(!session.project().unwrap().connectivity().nets.is_empty());
+    let leg = session.project().unwrap().wires()[0].id();
+    let snapshot = session.snapshot().unwrap();
+    let error = run(&mut session, crate::MOVE_WIRE_SEGMENT, json!({"wire": leg, "at": at(10, 0), "to": at(10, 10)})).unwrap_err();
+    assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error}");
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+}
