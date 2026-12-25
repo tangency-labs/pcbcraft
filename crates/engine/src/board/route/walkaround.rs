@@ -721,11 +721,14 @@ impl<'a> Walker<'a> {
             let short = self.shortcut(&simplify(&points), flipped).await?;
             self.unfold(&short).await?
         } else {
-            let (nearest, last) = unfold::nearest_prefix(&first_try.unwrap_or(points), to);
+            let walked = first_try.unwrap_or(points);
+            let unfolded = self.unfold(&unfold::nearest_prefix(&walked, to).0).await?;
+            // A cut can pass nearer to the target than the walk did, so the end is taken again and
+            // the obstacle looked up where the walk came nearest to that end.
+            let path = unfold::nearest_prefix(&unfolded, to).0;
+            let last = path.last().map_or(0, |&end| unfold::nearest_prefix(&walked, end).1);
             blocker = stops.iter().rev().find(|(start, _)| *start <= last).and_then(|stop| stop.1);
-            let unfolded = self.unfold(&nearest).await?;
-            // A cut can pass nearer to the target than the end did.
-            unfold::nearest_prefix(&unfolded, to).0
+            path
         };
         let mut confirmed = self.confirm(points).await?;
         confirmed.reached &= reached && confirmed.points.last() == Some(&to);

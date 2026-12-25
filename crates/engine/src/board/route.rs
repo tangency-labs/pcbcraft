@@ -132,7 +132,9 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub narrowed: Option<NarrowedLeg>,
     pub outcome: Outcome,
-    /// Query address of the copper that stopped a blocked route, absent for the board edge.
+    /// Query address of the copper that stopped a blocked route, absent for the board edge. For
+    /// walkaround it is the copper the route was going round or toward where its points end; the
+    /// walk itself may have stopped later, at other copper.
     pub blocker: Option<String>,
     /// Source addresses of the existing obstacles touched by a Highlight proposal.
     #[serde(skip)]

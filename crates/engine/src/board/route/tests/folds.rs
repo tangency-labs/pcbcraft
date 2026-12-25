@@ -44,10 +44,13 @@ fn a_blocked_route_does_not_retrace_its_legs() {
     assert_eq!(planned.adjusted_target, Some(last_legal));
     assert_eq!(last_legal.y_nm, request.head.y_nm);
     assert!(last_legal.x_nm > request.head.x_nm && last_legal.x_nm < request.target.x_nm, "{planned:?}");
-    // It names the copper beside its end, not what stopped the walk on the far side of the board.
+    // It names the copper just ahead of its end, not what stopped the walk on the far side of the
+    // board: 10 µm further on, the route would break clearance to it.
     let blocker = planned.blocker.clone().unwrap();
     let clearance = view(&s).effective_rules().values.clearance_nm as f64;
-    assert!(gap_to(&s, &planned, &blocker) < clearance * 2., "{planned:?}");
+    let ahead = Plan { points: vec![last_legal, p(last_legal.x_nm + 10_000, last_legal.y_nm)], ..planned.clone() };
+    assert!(gap_to(&s, &planned, &blocker) >= clearance, "{planned:?}");
+    assert!(gap_to(&s, &ahead, &blocker) < clearance, "{planned:?}");
     commit_and_agree(&mut s, &planned, request.layer, request.width_nm);
 }
 
@@ -74,11 +77,13 @@ fn planned_routes_are_simple_paths() {
         assert_eq!(planned.outcome == Outcome::Reached, reached, "{from:?} {to:?}: {planned:?}");
         assert_posture(&planned, posture);
         assert_simple(&planned.points);
-        let away = |q: &Point| ((q.x_nm - request.target.x_nm) as f64).hypot((q.y_nm - request.target.y_nm) as f64);
+        let away = |a: Point, b: Point| segment_distance(request.target, request.target, a, b);
         if let Outcome::Blocked { last_legal } = planned.outcome {
             assert_eq!(planned.points.last(), Some(&last_legal));
             assert_eq!(planned.adjusted_target, Some(last_legal));
-            assert!(planned.points.iter().all(|q| away(&last_legal) <= away(q)), "{from:?} {to:?}: {planned:?}");
+            // No point along any leg is nearer, but for rounding the end to whole nanometres.
+            let end = away(last_legal, last_legal);
+            assert!(planned.points.windows(2).all(|leg| end <= away(leg[0], leg[1]) + 1.), "{from:?} {to:?}: {planned:?}");
         }
         let mut committed = Session::default();
         committed.open_snapshot(s.snapshot().unwrap());
