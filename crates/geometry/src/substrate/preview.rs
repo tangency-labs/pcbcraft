@@ -13,23 +13,23 @@ const MIN_CIRCLE_VERTICES: usize = 12;
 /// A round drill or a straight slot: a tool path from `ends[0]` to `ends[1]` (equal for a
 /// drill) swept by a tool of `radius` nanometres.
 #[derive(Clone, Copy)]
-struct Opening {
-    ends: [BoardPoint; 2],
-    radius: f64,
+pub(crate) struct Opening {
+    pub(crate) ends: [BoardPoint; 2],
+    pub(crate) radius: f64,
 }
 
 impl Opening {
-    fn path(self) -> [[f64; 2]; 2] {
+    pub(crate) fn path(self) -> [[f64; 2]; 2] {
         self.ends.map(|end| end.0.map(|v| v as f64))
     }
 
     /// The smallest X the swept tool reaches.
-    fn min_x(self) -> f64 {
+    pub(crate) fn min_x(self) -> f64 {
         self.ends[0].0[0].min(self.ends[1].0[0]) as f64 - self.radius
     }
 
     /// The width of the swept tool's envelope along X.
-    fn extent_x(self) -> f64 {
+    pub(crate) fn extent_x(self) -> f64 {
         (self.ends[0].0[0] - self.ends[1].0[0]).abs() as f64 + 2.0 * self.radius
     }
 }
@@ -75,7 +75,7 @@ fn separate_owners(regions: &[Region], openings: &[Opening]) -> Option<Vec<usize
 
 /// The distance between two closed segments; either may be a single point. Crossing
 /// segments are zero apart.
-fn path_distance(first: [[f64; 2]; 2], second: [[f64; 2]; 2]) -> f64 {
+pub(crate) fn path_distance(first: [[f64; 2]; 2], second: [[f64; 2]; 2]) -> f64 {
     let turn = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2], [px, py]: [f64; 2]| (bx - ax) * (py - ay) - (by - ay) * (px - ax);
     let [a, b] = first;
     let [c, d] = second;
