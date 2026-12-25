@@ -163,6 +163,7 @@ jobs:
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.deb" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.rpm" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64-cli.tar.gz" \
+            "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64.msi" \
             "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64.zip" \
             "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64-cli.zip" \
             "packages/pcbcraft-release-macos-aarch64/pcbcraft-$RELEASE_VERSION-macos-aarch64.dmg" \

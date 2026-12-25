@@ -8,7 +8,7 @@ release workflows reuse the same packaging jobs.
 | Target | Package |
 | --- | --- |
 | Linux x86-64 | AppImage, RPM, DEB, and portable tarball with the editor and CLI, built on Ubuntu 22.04 |
-| Windows x64 | Portable ZIP with `pcbcraft.exe` and `pcbcraft-cli.exe`, built with MSVC |
+| Windows x64 | MSI installer and portable ZIP with `pcbcraft.exe` and `pcbcraft-cli.exe`, built with MSVC |
 | macOS Apple silicon | DMG with `PCBCraft.app` and its bundled CLI |
 
 The desktop package shares one engine between the editor and CLI. Keep
@@ -50,6 +50,16 @@ app ID `io.tangencylabs.pcbcraft`, the desktop entry's name, so task managers
 show that icon and pin the installed launcher. To use the tarball, extract it and run
 `./pcbcraft` from the extracted directory.
 
+On Windows, open the MSI to install PCBcraft for all users in
+`Program Files\PCBcraft`. It needs an administrator, adds a Start menu shortcut
+and puts `pcbcraft` and `pcbcraft-cli` on the system `PATH`. A newer MSI replaces
+the installed version in the same folder, and **Settings > Apps** removes it.
+`msiexec /i <file>.msi /qn` installs silently. Nightlies and release candidates
+install under their release's number, so any package of that version replaces
+another. The MSI is unsigned, so SmartScreen may warn as it does for the ZIP.
+Packaging installs the MSI on its runner, runs the installed CLI, reinstalls
+it and checks that uninstalling leaves nothing behind.
+
 The title bar, browser favicon and packaged icons use the approved PCBcraft
 green/gold board-stack logo. The macOS bundle includes its ICNS. Artwork sources
 and regeneration instructions are in [the branding guide](../../assets/branding/README.md).
@@ -78,7 +88,8 @@ the check won’t offer an older stable build or a second build of the same vers
 For a running Linux AppImage, **Install AppImage Update** replaces the verified
 image in the same location. Save your work, quit PCBcraft and reopen the image
 to run the new version. For DEB and RPM, save the matching package and install
-it through the package manager. The Windows ZIP and Linux tarball downloads
+it through the package manager. On Windows, save the installer, quit PCBcraft
+and open it to update an installed copy. The Windows ZIP and Linux tarball downloads
 can be extracted into a new folder. On macOS, PCBcraft opens the verified disk
 image so you can replace the application after quitting.
 
@@ -121,7 +132,9 @@ editor in `target/debug/pcbcraft.exe`. Check startup both without arguments
 optimizations can hide excess stack use in the debug startup path.
 
 Run on the target platform with Rust, Cargo, and Python 3.11 or newer. Linux
-also needs `readelf` and `strip` from binutils and nFPM. macOS needs the Xcode command-line
+also needs `readelf` and `strip` from binutils and nFPM. Windows needs WiX 5
+(`dotnet tool install --global wix --version 5.0.2`, then
+`wix extension add -g WixToolset.UI.wixext/5.0.2`). macOS needs the Xcode command-line
 tools. Set the macOS deployment target to
 match [the bundle packaging script](../../packaging/macos/package.sh) before
 building on macOS.
@@ -138,7 +151,7 @@ a new output directory for each run.
 
 ## Qualify the downloads
 
-On each target, verify the checksum, then install the RPM or DEB, extract the
+On each target, verify the checksum, then install the RPM, DEB or MSI, extract the
 ZIP or tarball, or mount the DMG. Launch the editor and open a local project
 offline. You can use `examples/sensor-node.pc` from the source checkout. Save
 an edit to a separate path and reopen it. Make another edit and confirm that
