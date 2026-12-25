@@ -606,7 +606,13 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
             if project.endpoint_position(boundary.outside_end) != Some(label.at) {
                 copy.bends = None;
             }
-            wires.push(copy);
+            // Several cut wires can leave one pin for the same port, such as a power symbol
+            // wired in two directions. Once one of them joins that pin to the label, another
+            // would only repeat the connection as a duplicate wire, so it is left out.
+            let [a, b] = copy.endpoints;
+            if !wires.iter().any(|kept: &Wire| kept.endpoints == [a, b] || kept.endpoints == [b, a]) {
+                wires.push(copy);
+            }
         }
     }
     child.wires = Arc::new(wires);
