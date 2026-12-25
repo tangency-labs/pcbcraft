@@ -148,7 +148,7 @@ pub(super) fn import<'a>(
 /// Match source net membership against imported copper islands. Disconnected routes can exist in
 /// the source, or connect via zones that have yet to be imported. Retain explicit via intent
 /// when a source terminal identifies the net, and report islands with no recovered intent.
-/// A disagreement names the pad whose copper from `added` the routing touches, if any.
+/// A disagreement names the routing record that touches copper from `added`, and its pad, if any.
 fn verify_contacts<'a>(
     project: &mut Project,
     routes: &[(&Route, Uuid, Option<SourceNet<'a>>)],
@@ -177,9 +177,11 @@ fn verify_contacts<'a>(
             let touched = routes
                 .iter()
                 .filter(|(_, other, _)| copper.island_for(other) == Some(island))
-                .find_map(|&(other, _, net)| added.touched_by(other, net, layers));
+                .find_map(|&(other, _, net)| Some((other, added.touched_by(other, net, layers)?)));
             return Err(match touched {
-                Some(pad) => routing_error(route, &format!("{why}: the import adds copper to {pad}, where KiCad leaves out the unused land")),
+                Some((other, pad)) => {
+                    routing_error(other, &format!("{why}: the import adds copper to {pad}, where KiCad leaves out the unused land"))
+                }
                 None => routing_error(route, why),
             });
         }

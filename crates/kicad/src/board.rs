@@ -203,7 +203,7 @@ pub struct Pad {
 pub struct UnusedLands {
     /// Whether the first and last copper layers keep theirs regardless.
     pub keep_ends: bool,
-    /// Layers that keep theirs because a zone connects there, as written.
+    /// Layers that keep theirs because a zone connects there, as written; the first 64.
     pub zone_layers: Vec<String>,
 }
 
@@ -871,7 +871,12 @@ fn read_unused_lands(node: &Node<'_>) -> Option<UnusedLands> {
     let keep_ends = on("keep_end_layers");
     (keep_ends || on("remove_unused_layers") || on("remove_unused_layer")).then(|| UnusedLands {
         keep_ends,
-        zone_layers: node.all("zone_layer_connections").flat_map(|layers| layers.args().iter().filter_map(Node::word)).map(str::to_owned).collect(),
+        zone_layers: node
+            .all("zone_layer_connections")
+            .flat_map(|layers| layers.args().iter().filter_map(Node::word))
+            .take(64)
+            .map(str::to_owned)
+            .collect(),
     })
 }
 
