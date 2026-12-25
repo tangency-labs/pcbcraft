@@ -10494,3 +10494,57 @@ fn render_workspace_cross_probes_four_layer_net_without_editing() {
     assert_eq!(state["render"]["inspection"]["layers"][layer.to_string()], 50);
     assert_eq!(h.state().session.revision(), revision);
 }
+
+/// With Keep 45° bends on, a Shove drag picked up near one end of a trough slides both ends
+/// along the diagonal legs instead of squaring the near one. The click places the copper the
+/// editor displays.
+#[test]
+fn strict_shove_drag_slides_the_span_along_its_legs() {
+    use pcbcraft_engine::board::route::Mode;
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (far_left, left, right, far_right) = (p(0, -2_540_000), p(2_540_000, -5_080_000), p(10_160_000, -5_080_000), p(12_700_000, -2_540_000));
+    let left_leg = add_track(&mut h, far_left, left);
+    let span = add_track(&mut h, left, right);
+    let right_leg = add_track(&mut h, right, far_right);
+    let settings = &mut h.state_mut().views.active.board.tracks;
+    settings.drag_policy = crate::board_tracks::DragPolicy::Route(Mode::Shove);
+    settings.strict_45 = true;
+    let revision = h.state().session.revision();
+    let pickup = p(3_048_000, -5_080_000);
+    let target = p(pickup.x_nm, -6_350_000);
+    h.hover_at(at(&h, pickup));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    h.hover_at(at(&h, target));
+    for _ in 0..400 {
+        h.step();
+        if !h.state().views.active.board.tracks.displayed_drag_paths().is_empty() {
+            break;
+        }
+    }
+    let slid = |paths: &[pcbcraft_engine::board::track::replacements::Replacement]| {
+        let path = |id| paths.iter().find(|path| path.track == id).map(|path| path.points.clone()).unwrap_or_default();
+        let (grabbed, left_path, right_path) = (path(span), path(left_leg), path(right_leg));
+        let [start, end] = grabbed.as_slice() else { panic!("expected a straight span in {paths:?}") };
+        assert_eq!(start.y_nm, end.y_nm);
+        assert!((start.y_nm - target.y_nm).abs() < 20_000, "{start:?}");
+        assert_eq!(left_path, [far_left, *start]);
+        assert_eq!(right_path, [*end, far_right]);
+        assert_eq!(start.x_nm - far_left.x_nm, far_left.y_nm - start.y_nm);
+        assert_eq!(far_right.x_nm - end.x_nm, far_right.y_nm - end.y_nm);
+        assert!(start.x_nm > pickup.x_nm, "the span should shorten past the pickup: {start:?}");
+    };
+    let shown = h.state().views.active.board.tracks.displayed_drag_paths().to_vec();
+    slid(&shown);
+    assert_eq!(h.state().session.revision(), revision);
+    click_route(&mut h, target);
+    h.run_steps(240);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let placed = tracks(&h);
+    for path in &shown {
+        let track = placed.iter().find(|track| track.id == path.track).unwrap();
+        assert_eq!(vec![track.start, track.end], path.points);
+    }
+}

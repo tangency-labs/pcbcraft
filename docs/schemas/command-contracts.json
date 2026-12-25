@@ -23729,6 +23729,9 @@
             ],
             "type": "string"
           },
+          "strict_45": {
+            "type": "boolean"
+          },
           "tracks": {
             "items": {
               "additionalProperties": false,

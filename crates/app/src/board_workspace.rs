@@ -647,6 +647,7 @@ impl PcbApp {
         let (original, original_merge) = state.tracks.policy();
         let (mut mode, mut merge) = (original, original_merge);
         let mut drag_mode = state.tracks.drag_policy;
+        let mut strict_45 = state.tracks.strict_45;
         let mut close = false;
         let (rect, toggle, header_close) =
             panel.show_dismissible(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
@@ -723,6 +724,11 @@ impl PcbApp {
                         ],
                         "router:track_drag_policy",
                     );
+                    if matches!(drag_mode, DragPolicy::Route(Mode::Shove | Mode::ShoveVias)) {
+                        let strict_toggle = settings::checkbox(ui, "Keep 45° bends", "Keep 45° bends", &mut strict_45);
+                        pcbcraft_chrome::automation::publish(ui, &strict_toggle, "router:track_drag:strict_45");
+                        strict_toggle.on_hover_text("Slide the grabbed segment along its neighbors and stop before a square corner.");
+                    }
                 })
                 .response
                 .on_disabled_hover_text("Finish or cancel the current edit to change router policy.");
@@ -738,6 +744,7 @@ impl PcbApp {
                 state.tracks.select_same_net_merge(merge);
             }
             state.tracks.drag_policy = drag_mode;
+            state.tracks.strict_45 = strict_45;
         }
         state.router_settings_collapsed ^= toggle;
         if close || header_close {

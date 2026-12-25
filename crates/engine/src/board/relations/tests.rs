@@ -2342,6 +2342,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             board::route::PLAN_ROUTE => {
                 assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
             }
+            // Optional strict 45° bends for a connected Shove drag (#1981).
+            board::track::RESHAPE_TRACKS => {
+                assert_eq!(props.remove("strict_45"), Some(json!({"type": "boolean"})), "{name}");
+            }
             // Sheet pins that land on another net ask first, as part pins do (#1903).
             crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
                 assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");

@@ -363,6 +363,22 @@ edit before changing its policy.
   the next pointer position. If fixed copper limits the move, the obstacle
   highlights. Release there to place the displayed bend.
 
+With **Shove** or **Shove through vias** selected, **Keep 45° bends** appears
+below the drag policy. It is off by default. Turn it on to drag a horizontal,
+vertical or 45° segment that joins one unlocked track at each end without
+squaring a corner. Only the pointer's movement across the segment counts. Both
+ends slide along the adjoining tracks, so the segment can shorten, wherever you
+picked it up, until its ends are one track width plus the board clearance
+apart. If you keep dragging, the segment keeps that length and each adjoining
+track gains a pair of 45° bends to reach it.
+The drag stops at the last valid shape before an adjoining track would be used
+up. It also stops there when the grabbed track or a track it pushes would need
+a new square corner, and that track highlights. Release to place the displayed
+shape, then pick up another segment to continue. A square corner that is
+already in the route can slide along its track. A segment that ends on a pad
+or via, has a branch or belongs to a group selection keeps the ordinary drag
+geometry and stops in the same way.
+
 Release a held drag on the canvas or click to finish a **D** drag. Holding Ctrl
 at release bypasses the grid and measures the move from the original pointer
 position. When a lock or fixed connection prevents placement, the drag
@@ -546,6 +562,9 @@ segments being dragged in `tracks`, starting with the selected segment. An optio
 `bends` array lists intermediate points in order from `start` to `end`.
 The command plans the neighboring displacements during its normal copper
 preparation and validates them before publication.
+With `mode: "shove"` or `"shove_vias"`, `strict_45: true` refuses the reshape
+when a submitted or displaced track would have more square or sharper corners
+than before. The refusal names the track and leaves the board unchanged.
 With `mode: "highlight"`, `allow_clearance_violations: true` places the
 requested reshape when copper clearance is the only violation. To also allow
 overlapping copper, including shorts, set `allow_copper_collisions: true`. Both
