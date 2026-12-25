@@ -1,0 +1,187 @@
+//! Net-class board-edge clearance as zone fill and its DRC apply it: the class rule on the
+//! zone's own net, the board rule for every other zone, and copper poured before the rule.
+use super::tests::{add_closed_curved_drawing, fixture};
+use super::*;
+use crate::{
+    Session,
+    board::{
+        setup::LayerPurpose,
+        track::tests::view,
+        zones::{ADD_ZONE, Options},
+    },
+    net_classes,
+    nets::{ClassTarget, SET_CLASSES},
+};
+use serde_json::json;
+
+/// The class rule of these tests, above the fixture board's 0.3 mm edge rule.
+const CLASS_EDGE_NM: i64 = 1_000_000;
+/// Fill may stop this much beyond its rule: the numerical reserve and a retried offset.
+const SLACK_NM: f64 = 5_000.0;
+
+/// Create a class whose only rule is this board-edge clearance and return its stable ID.
+fn edge_class(s: &mut Session, name: &str, edge_clearance_nm: i64) -> Uuid {
+    s.apply(net_classes::CREATE, &json!({"name":name,"rules":{"edge_clearance_nm":edge_clearance_nm},"expected_revision":s.revision()})).unwrap();
+    s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id
+}
+
+/// Bind the saved net of `zone` to exactly `classes`, as the schematic Rules page does.
+fn assign(s: &mut Session, zone: Uuid, classes: &[Uuid]) {
+    let project = s.project().unwrap();
+    let net = view(s).zones().iter().find(|candidate| candidate.id == zone).unwrap().net;
+    let target = json!(ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net });
+    s.apply(SET_CLASSES, &json!({"target":target,"classes":classes,"expected_revision":s.revision()})).unwrap();
+}
+
+/// Smallest distance from the zone's poured copper to the fixture's rectangular Board Outline,
+/// which runs from (-5, -5) mm to (25, 35) mm.
+fn edge_gap_nm(fill: &Fill, zone: Uuid) -> f64 {
+    fill.zones
+        .iter()
+        .filter(|filled| filled.id == zone)
+        .flat_map(|filled| &filled.islands)
+        .map(|island| {
+            let [left, top, right, bottom] = island.region.bounds_nm().unwrap();
+            (left + 5e6).min(top + 5e6).min(25e6 - right).min(35e6 - bottom)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The copper of `zone` comes as near the board edge as `rule_nm` allows and no nearer.
+#[track_caller]
+fn assert_edge_gap(fill: &Fill, zone: Uuid, rule_nm: i64) {
+    let gap = edge_gap_nm(fill, zone);
+    assert!(gap >= rule_nm as f64 && gap < rule_nm as f64 + SLACK_NM, "copper is {gap} nm from the board edge, rule {rule_nm} nm");
+}
+
+/// Board-edge findings of the zone check for `zone` under `rules`.
+fn edge_findings(s: &Session, zone: Uuid, rules: super::super::rules::Values) -> usize {
+    let v = view(s);
+    diagnostics(v, &BoardGeometry::new(v), rules).iter().filter(|problem| problem.zone == zone && problem.kind == ProblemKind::BoardEdge).count()
+}
+
+/// A second zone on a foreign net, above the fixture zone, reaching the top and right board edges.
+fn add_foreign_zone(s: &mut Session) -> Uuid {
+    let (net, layer) = (view(s).zones()[0].net, view(s).zones()[0].layers[0]);
+    let geometry = BoardGeometry::new(view(s));
+    let other = obstacles(view(s), &geometry).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
+    let target = view(s).net_class_target_for_copper(&other.object.name).unwrap().unwrap();
+    let points = [[8_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 15_000_000], [8_000_000, 15_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_ZONE,&json!({"target":target,"layer":layer,"points":points,"options":Options{priority:1,connection:Connection::Solid,..Options::default()},"expected_revision":s.revision()})).unwrap();
+    view(s).zones().iter().find(|zone| zone.net != net).unwrap().id
+}
+
+/// Without a class edge rule the fill keeps the board rule. A class on the zone's net moves the
+/// copper itself back to the class rule, and removing the class brings the board rule back.
+#[test]
+fn class_edge_clearance_moves_the_zone_fill_back_from_the_board_edge() {
+    let mut s = fixture(Connection::Solid, 0);
+    let zone = view(&s).zones()[0].id;
+    let board_rule = view(&s).effective_rules().values.edge_clearance_nm;
+    assert!(board_rule < CLASS_EDGE_NM);
+    assert_edge_gap(&compute(view(&s)).unwrap(), zone, board_rule);
+
+    let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+    assign(&mut s, zone, &[class]);
+    let v = view(&s);
+    let fill = compute(v).unwrap();
+    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+    assert_edge_gap(&fill, zone, CLASS_EDGE_NM);
+    // Every island, not only the bounds of the pour, lies inside the board moved in by the rule.
+    let allowed = board_region(v).unwrap().offset(-CLASS_EDGE_NM).unwrap();
+    assert!(!fill.zones[0].islands.is_empty());
+    for island in &fill.zones[0].islands {
+        assert!(clip(&island.region, &allowed, Operation::Difference).unwrap().is_empty());
+    }
+    assert_eq!(edge_findings(&s, zone, v.effective_rules().values), 0);
+
+    assign(&mut s, zone, &[]);
+    assert_edge_gap(&compute(view(&s)).unwrap(), zone, board_rule);
+}
+
+/// The class rule is a minimum: a class value below the board rule leaves the board rule in force.
+#[test]
+fn class_edge_clearance_below_the_board_rule_keeps_the_board_rule() {
+    let mut s = fixture(Connection::Solid, 0);
+    let zone = view(&s).zones()[0].id;
+    let board_rule = view(&s).effective_rules().values.edge_clearance_nm;
+    let class = edge_class(&mut s, "Loose", board_rule / 3);
+    assign(&mut s, zone, &[class]);
+    assert_edge_gap(&compute(view(&s)).unwrap(), zone, board_rule);
+    assert_eq!(edge_findings(&s, zone, view(&s).effective_rules().values), 0);
+}
+
+/// Two zones on one board each keep their own net's rule: the classed net the class rule, the
+/// other net the board rule. DRC at a rule between the two reports only the zone below it.
+#[test]
+fn mixed_zones_each_keep_their_own_edge_clearance() {
+    let mut s = fixture(Connection::Solid, 0);
+    let classed = view(&s).zones()[0].id;
+    let plain = add_foreign_zone(&mut s);
+    let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+    assign(&mut s, classed, &[class]);
+    let v = view(&s);
+    let rules = v.effective_rules().values;
+    let fill = compute(v).unwrap();
+    assert_edge_gap(&fill, classed, CLASS_EDGE_NM);
+    assert_edge_gap(&fill, plain, rules.edge_clearance_nm);
+    assert_eq!((edge_findings(&s, classed, rules), edge_findings(&s, plain, rules)), (0, 0));
+
+    let between = super::super::rules::Values { edge_clearance_nm: 600_000, ..rules };
+    assert_eq!(edge_findings(&s, classed, between), 0, "the classed zone already keeps 1 mm");
+    assert!(edge_findings(&s, plain, between) > 0, "the plain zone was poured at the 0.3 mm board rule");
+}
+
+/// Copper poured before the class rule existed is nearer the edge than the rule allows. Checking
+/// that fill against the current board reports the zone; the refilled copper passes.
+#[test]
+fn drc_reports_copper_poured_before_the_class_edge_rule() {
+    let mut s = fixture(Connection::Solid, 0);
+    let zone = view(&s).zones()[0].id;
+    let poured = compute(view(&s)).unwrap();
+    let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+    assign(&mut s, zone, &[class]);
+    let v = view(&s);
+    let (geometry, rules) = (BoardGeometry::new(v), v.effective_rules().values);
+    let stale = diagnostics_for_fill(v, &geometry, rules, &poured);
+    assert!(stale.iter().any(|problem| problem.zone == zone && problem.kind == ProblemKind::BoardEdge), "{stale:?}");
+    let current = diagnostics_for_fill(v, &geometry, rules, &compute(v).unwrap());
+    assert!(current.iter().all(|problem| problem.kind != ProblemKind::BoardEdge), "{current:?}");
+}
+
+/// Around a circular cut-out the classed zone keeps the class rule from the original arc.
+#[test]
+fn class_edge_clearance_holds_around_a_curved_cutout() {
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+    let zone = view(&s).zones()[0].id;
+    let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+    assign(&mut s, zone, &[class]);
+    let v = view(&s);
+    let fill = compute(v).unwrap();
+    let outline = v.outline_edges();
+    assert!(!fill.zones[0].islands.is_empty());
+    for island in &fill.zones[0].islands {
+        assert!(outline.clears_copper(&island.region, CLASS_EDGE_NM).unwrap());
+    }
+    assert_eq!(edge_findings(&s, zone, v.effective_rules().values), 0);
+}
+
+/// The browser worker pours the same class-rule copper as the native fill.
+#[test]
+fn worker_fill_keeps_the_class_edge_clearance() {
+    let mut s = fixture(Connection::Solid, 0);
+    let zone = view(&s).zones()[0].id;
+    let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+    assign(&mut s, zone, &[class]);
+    let native = compute(view(&s)).unwrap();
+    let mut job = s.prepare_zone_fill(view(&s).target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let accepted = job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap();
+    assert_edge_gap(&accepted, zone, CLASS_EDGE_NM);
+    let bytes = |fill: &Fill| -> Vec<Vec<u8>> {
+        fill.zones.iter().flat_map(|zone| &zone.islands).map(|island| island.region.worker_bytes().unwrap()).collect()
+    };
+    assert_eq!(bytes(&accepted), bytes(&native));
+}

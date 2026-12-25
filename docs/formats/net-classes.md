@@ -34,7 +34,7 @@ calculations in this vocabulary. Empty rule sets are valid classifications.
 | --- | --- | --- |
 | `clearance_nm` | Copper belonging to different intended nets; pairwise minimum spacing | Largest applicable minimum |
 | `min_track_width_nm` | Routed tracks; zero disables this minimum | Largest applicable minimum |
-| `edge_clearance_nm` | Copper versus the addressed board outline | Largest applicable minimum |
+| `edge_clearance_nm` | Copper versus the addressed board outline, including the fill of zones on the net | Largest applicable minimum |
 | `min_annular_ring_nm` | Radial copper around a routed via drill | Largest applicable minimum |
 | `min_via_diameter_nm` | Routed via outer diameter lower bound | Largest applicable minimum |
 | `max_via_diameter_nm` | Routed via outer diameter upper bound | Smallest applicable maximum |

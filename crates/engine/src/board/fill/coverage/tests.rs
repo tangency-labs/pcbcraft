@@ -40,6 +40,7 @@ fn zone(id: u128, layer: Uuid, net: Uuid, material: Regions, contacts: Vec<usize
         dropped: 0,
         removed: Vec::new(),
         clearance_nm: 200_002,
+        edge_clearance_nm: 300_000,
     }
 }
 

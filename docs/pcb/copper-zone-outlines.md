@@ -167,6 +167,13 @@ for fill and DRC; Gerber pour export refuses a curved board whose closed Board
 Outline drawings meet or cross because the Profile file keeps the individual
 loops.
 
+A [net class](../formats/net-classes.md) on the zone's net can ask for more room
+with `edge_clearance_nm`. Fill then keeps the larger of the board rule and the
+class rule from the Board Outline, its cut-outs and open paths for that zone;
+zones on other nets keep the board rule. DRC holds each zone's copper to the
+same value and reports copper poured with less as a board-edge finding. Refill
+the zones after changing the class rule or its assignment.
+
 Foreign and unknown copper is cleared by the larger applicable board, object
 class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
