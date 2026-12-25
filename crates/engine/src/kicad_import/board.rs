@@ -29,6 +29,7 @@ mod reference_images;
 mod routing;
 mod silkscreen;
 mod stackup;
+mod unused_lands;
 mod zones;
 
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
@@ -1029,6 +1030,8 @@ fn convert(
         &mut refusals,
         silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut record_ids, &mut imported.report),
     )?;
+    let added = unused_lands::AddedLands::find(&source.footprints, &source.routes, &source.net_names, &copper);
+    added.report(&copper, &mut imported.report);
     let routed = routing::import(
         &mut project,
         &copper,
@@ -1039,6 +1042,7 @@ fn convert(
         &mut imported.report,
         &mut refusals,
         source.refused_routes,
+        &added,
         &mut record_ids,
         progress,
     );

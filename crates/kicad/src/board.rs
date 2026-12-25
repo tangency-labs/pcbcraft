@@ -188,12 +188,23 @@ pub struct Pad {
     pub roundrect_ratio: Option<f64>,
     pub drill: Option<Drill>,
     pub machining: machining::PostMachining,
+    /// Set when the source leaves out this pad's copper on layers where nothing connects.
+    pub unused_lands: Option<UnusedLands>,
     pub net: Option<PadNet>,
     /// Additional per-layer geometry, distinct from the authored default land and drill.
     pub padstack: Option<PadStack>,
     /// Aperture overrides belonging to this pad.
     pub process_clearances: ProcessClearances,
     pub pad_process: PadProcess,
+}
+
+/// How a pad's copper is left out of the layers where nothing connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedLands {
+    /// Whether the first and last copper layers keep theirs regardless.
+    pub keep_ends: bool,
+    /// Layers that keep theirs because a zone connects there, as written.
+    pub zone_layers: Vec<String>,
 }
 
 /// A land with explicitly modified sides or corner treatments.
@@ -544,9 +555,6 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes, refused: &mu
         if parsed.altered_shape && parsed.custom.is_none() && parsed.straight_corners.is_none() {
             notes.add("custom or altered pad shape geometry left out");
         }
-        if has_manufacturing_settings(pad) {
-            notes.add("additional pad manufacturing settings left out");
-        }
         if pad.all("property").any(|property| single_word(property) == Some("pad_prop_castellated")) {
             notes.add("castellated pad designation left out");
         }
@@ -844,12 +852,26 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     Some(Artwork { layer, stroke_nm, filled, shape })
 }
 
-/// Identify unsupported settings such as unused copper removal, thermal rules and machining.
-/// Mask margin, paste margin and paste ratio are read separately and produce no omission note here.
+/// Identify unsupported settings written on a footprint: unused copper removal and machining.
+/// A pad's own are read with the pad, and mask and paste settings produce no omission note here.
 fn has_manufacturing_settings(node: &Node<'_>) -> bool {
     node.args().iter().any(|item| {
-        matches!(item.head(), Some("remove_unused_layers" | "remove_unused_layer" | "keep_end_layers"))
-            || node.head() != Some("pad") && matches!(item.head(), Some("front_post_machining" | "back_post_machining"))
+        matches!(
+            item.head(),
+            Some("remove_unused_layers" | "remove_unused_layer" | "keep_end_layers" | "front_post_machining" | "back_post_machining")
+        )
+    })
+}
+
+/// Read a pad's unused copper removal, or `None` when it keeps its copper on every layer. Either
+/// setting is on when written without a value, as older files do, or with `yes`. KiCad 10.0.8
+/// plots a pad that only keeps its end layers as one that leaves out the others.
+fn read_unused_lands(node: &Node<'_>) -> Option<UnusedLands> {
+    let on = |name| node.child(name).is_some_and(|setting| setting.args().is_empty() || single_word(setting) == Some("yes"));
+    let keep_ends = on("keep_end_layers");
+    (keep_ends || on("remove_unused_layers") || on("remove_unused_layer")).then(|| UnusedLands {
+        keep_ends,
+        zone_layers: node.all("zone_layer_connections").flat_map(|layers| layers.args().iter().filter_map(Node::word)).map(str::to_owned).collect(),
     })
 }
 
@@ -902,6 +924,7 @@ fn read_pad(node: &Node<'_>, record: usize) -> Result<Pad, &'static str> {
         roundrect_ratio,
         drill,
         machining,
+        unused_lands: read_unused_lands(node),
         net,
         padstack,
         process_clearances,
