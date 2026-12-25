@@ -1053,6 +1053,20 @@ fn convert(
             0
         }
     };
+    // Before the zones, whose refill is compared with KiCad's and keeps each class's clearance.
+    if let Some(settings) = settings
+        && refusals.is_empty()
+        && !parts_unknown
+    {
+        let nets: BTreeMap<_, _> = source_nets
+            .iter()
+            .filter_map(|(net, terminals)| match net {
+                SourceNet::Name(name) => Some((*name, terminal_anchor(&project, terminals.first()?)?)),
+                SourceNet::Code(_) => None,
+            })
+            .collect();
+        super::net_classes::import(&mut project, settings, Some(&nets), &mut imported.report)?;
+    }
     if standalone {
         imported.report.add("standalone copper zones left out; tracks, arcs, vias and pad assignments retained", source.zones.len());
     } else if refusals.is_empty() && !parts_unknown {
@@ -1078,16 +1092,6 @@ fn convert(
     // Nothing is returned while anything blocks, so no partly built board leaves this function.
     if !refusals.is_empty() {
         return Err(refusals.into_error(BOARD_REFUSED, &imported.report));
-    }
-    if let Some(settings) = settings {
-        let nets = source_nets
-            .iter()
-            .filter_map(|(net, terminals)| match net {
-                SourceNet::Name(name) => Some((*name, terminal_anchor(&project, terminals.first()?)?)),
-                SourceNet::Code(_) => None,
-            })
-            .collect();
-        super::net_classes::import(&mut project, settings, Some(&nets), &mut imported.report)?;
     }
     imported.report.note("other board drawings left out");
     imported.project = Arc::new(project);

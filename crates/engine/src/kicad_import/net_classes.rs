@@ -39,8 +39,9 @@ const FIELDS: [(&str, &str, Property); 4] = [
 /// Class values with no native counterpart on a net class.
 const UNSUPPORTED: [&str; 5] = ["diff_pair_width", "diff_pair_gap", "diff_pair_via_gap", "microvia_diameter", "microvia_drill"];
 
-/// The most pattern-to-net comparisons one import makes, so a crafted project file can't hold it.
-const MAX_COMPARISONS: usize = 4_000_000;
+/// The most pattern steps times nets one import compares ([`Pattern::cost`]), so a crafted project
+/// file can't hold it. A thousand 40-character patterns on 2,000 nets stay below it.
+const MAX_COMPARISONS: usize = 100_000_000;
 
 /// The oldest `net_settings` version that orders classes by their `priority`. Earlier files
 /// use the order the classes are written in.
@@ -75,7 +76,7 @@ pub(super) fn import(
 ) -> Result<(), CommandError> {
     let settings = &settings["net_settings"];
     let board = project.board_target().and_then(|target| project.board_view(target)).map(|view| view.effective_rules().values);
-    let limits = board.unwrap_or_default();
+    let limits = board.as_ref();
     let classes = read_classes(settings, board.as_ref(), report);
     if classes.is_empty() {
         return Ok(());
@@ -85,7 +86,11 @@ pub(super) fn import(
     for (&name, class) in &classes {
         let id = class_id(project, &[name])?;
         ids.insert(name, id);
-        definitions.push(definition(id, name.to_owned(), within_limits(&class.rules, &limits)));
+        let rules = within_limits(&class.rules, limits);
+        if class.rules.keys().any(|property| !rules.contains_key(property)) {
+            report.note(&format!("KiCad net class {name:?}: via size left out, as no via the board allows has room for its drill"));
+        }
+        definitions.push(definition(id, name.to_owned(), rules));
     }
     let mut candidate = crate::nets::promotion_project(project)?;
     let mut bindings = BTreeMap::new();
@@ -95,7 +100,7 @@ pub(super) fn import(
         let mut combined = BTreeMap::new();
         for (net, names) in nets {
             let ordered = in_priority_order(&names, &classes);
-            let bound: Vec<Uuid> = if agrees(&ordered, &limits) {
+            let bound: Vec<Uuid> = if agrees(&ordered, limits) {
                 names.iter().filter_map(|name| ids.get(name).copied()).collect()
             } else if let Some(&id) = combined.get(&names) {
                 vec![id]
@@ -104,12 +109,12 @@ pub(super) fn import(
                 let id = class_id(project, &ordered_names)?;
                 let title = super::symbols::clip(&ordered_names.join(" + "), 200).unwrap_or_else(|| "Combined".into());
                 report.note(&format!("nets in several KiCad net classes given one combined class {title:?} with the values KiCad uses"));
-                definitions.push(definition(id, title, within_limits(&effective(&ordered), &limits)));
+                definitions.push(definition(id, title, within_limits(&effective(&ordered), limits)));
                 combined.insert(names, id);
                 vec![id]
             } else {
                 report.note(&format!(
-                    "net in several KiCad net classes keeps the strictest of their clearances, because a project holds at most {MAX_CLASSES} classes"
+                    "net in several KiCad net classes keeps them separate, because a project holds at most {MAX_CLASSES}: the largest clearance applies and their routing sizes can conflict"
                 ));
                 names.iter().filter_map(|name| ids.get(name).copied()).collect()
             };
@@ -157,11 +162,17 @@ fn class_id(project: &Project, names: &[&str]) -> Result<Uuid, CommandError> {
     crate::fresh_id()
 }
 
+/// A source text as the report quotes it, cut to the native name limit.
+fn shown(text: &str) -> String {
+    text.chars().take(200).collect()
+}
+
 /// Whether the project assigns any net to a class.
 fn has_assignments(settings: &Value) -> bool {
     settings["netclass_assignments"].as_object().is_some_and(|items| !items.is_empty())
         || settings["netclass_patterns"].as_array().is_some_and(|items| !items.is_empty())
-        || class_entries(settings).any(|(_, entry)| entry["nets"].as_array().is_some_and(|nets| !nets.is_empty()))
+        || version(settings) <= NET_LIST_VERSION
+            && class_entries(settings).any(|(_, entry)| entry["nets"].as_array().is_some_and(|nets| !nets.is_empty()))
 }
 
 /// Every written class but `Default`, with its name.
@@ -184,13 +195,14 @@ fn version(settings: &Value) -> u64 {
 fn read_classes<'a>(settings: &'a Value, board: Option<&Values>, report: &mut Report) -> Classes<'a> {
     let written_order = version(settings) < PRIORITY_VERSION;
     let mut classes = Classes::new();
-    let mut unsupported = BTreeSet::new();
-    for (index, (name, entry)) in class_entries(settings).enumerate() {
+    let mut unsupported = 0;
+    let last: BTreeMap<_, _> = class_entries(settings).enumerate().map(|(index, (name, entry))| (name, (index, entry))).collect();
+    for (name, (index, entry)) in last {
         if let Err(reason) = validate_name(name) {
-            report.note(&format!("KiCad net class {name:?} left out: {reason}"));
+            report.note(&format!("KiCad net class {:?} left out: {reason}", shown(name)));
             continue;
         }
-        if classes.len() == MAX_CLASSES && !classes.contains_key(name) {
+        if classes.len() == MAX_CLASSES {
             report.note(&format!("KiCad net class {name:?} left out: a project holds at most {MAX_CLASSES} classes"));
             continue;
         }
@@ -217,13 +229,13 @@ fn read_classes<'a>(settings: &'a Value, board: Option<&Values>, report: &mut Re
             ));
         }
         if UNSUPPORTED.iter().any(|field| !entry[*field].is_null()) {
-            unsupported.insert(name);
+            unsupported += 1;
         }
-        // KiCad 10 puts a class without a priority ahead of priority 0.
+        // KiCad 10 ranks a class without a priority as -1.
         let rank = if written_order { index as i64 } else { entry["priority"].as_i64().unwrap_or(-1) };
         classes.insert(name, Class { rank, rules });
     }
-    report.add("KiCad net class differential-pair and microvia sizes left out", unsupported.len());
+    report.add("KiCad net class differential-pair and microvia sizes left out", unsupported);
     classes
 }
 
@@ -259,6 +271,11 @@ fn assignments<'a>(
     let mut comparisons = 0usize;
     for entry in settings["netclass_patterns"].as_array().into_iter().flatten() {
         let (Some(class), Some(text)) = (entry["netclass"].as_str().and_then(known), entry["pattern"].as_str()) else { continue };
+        let too_many = format!("KiCad net class {class:?}: patterns left out because the project has too many to compare with its nets");
+        if comparisons > MAX_COMPARISONS && !Pattern::is_plain(text) {
+            report.note(&too_many);
+            continue;
+        }
         let pattern = Pattern::read(text);
         let mut found = false;
         if let Some(name) = pattern.exact() {
@@ -267,7 +284,7 @@ fn assignments<'a>(
         } else {
             comparisons = comparisons.saturating_add(pattern.cost().saturating_mul(nets.len()));
             if comparisons > MAX_COMPARISONS {
-                report.note(&format!("KiCad net class {class:?}: patterns left out because the project has too many to compare with its nets"));
+                report.note(&too_many);
                 continue;
             }
             for &net in nets.keys().filter(|net| pattern.matches(net)) {
@@ -275,9 +292,10 @@ fn assignments<'a>(
                 assign(net, class);
             }
         }
-        if pattern.unread && !found {
+        if pattern.unread_member || pattern.unread && !found {
             report.note(&format!(
-                "KiCad net class {class:?}: pattern {text:?} uses an expression the import can't read, so its nets were not assigned"
+                "KiCad net class {class:?}: pattern {:?} uses an expression the import can't read, so nets may be missing from the class",
+                shown(text)
             ));
         }
     }
@@ -336,7 +354,7 @@ fn effective(ordered: &[(&str, &Class)]) -> Rules {
 }
 
 /// Whether giving a net all of `ordered` as separate native classes means what KiCad means.
-fn agrees(ordered: &[(&str, &Class)], limits: &Values) -> bool {
+fn agrees(ordered: &[(&str, &Class)], limits: Option<&Values>) -> bool {
     let mut together = Rules::new();
     for (_, class) in ordered {
         for (property, value) in within_limits(&class.rules, limits) {
@@ -354,7 +372,7 @@ fn agrees(ordered: &[(&str, &Class)], limits: &Values) -> bool {
     // Clearances below the board default make no difference.
     for rules in [&mut together, &mut wanted] {
         if let Some(clearance) = rules.get_mut(&Property::ClearanceNm) {
-            *clearance = (*clearance).max(limits.clearance_nm);
+            *clearance = (*clearance).max(limits.map_or(0, |limits| limits.clearance_nm));
         }
     }
     together == wanted
@@ -363,9 +381,16 @@ fn agrees(ordered: &[(&str, &Class)], limits: &Values) -> bool {
 /// Raise preferred sizes to the board's minimums, as the board defaults are, and complete the via
 /// pair when the board's own preferred size no longer fits the class's. A drill too large for any
 /// via the board allows leaves the via sizes to the board. The clearance stays as written, since
-/// the board default applies beside it.
-fn within_limits(rules: &Rules, limits: &Values) -> Rules {
+/// the board default applies beside it. Without a board, sizes stay as written too, except that a
+/// via is kept larger than its own drill.
+fn within_limits(rules: &Rules, limits: Option<&Values>) -> Rules {
     let mut native = rules.clone();
+    let Some(limits) = limits else {
+        if let (Some(&drill), Some(diameter)) = (rules.get(&Property::PreferredViaDrillNm), native.get_mut(&Property::PreferredViaDiameterNm)) {
+            *diameter = (*diameter).max(drill + 1);
+        }
+        return native;
+    };
     if let Some(width) = native.get_mut(&Property::PreferredTrackWidthNm) {
         *width = (*width).max(limits.min_track_width_nm);
     }

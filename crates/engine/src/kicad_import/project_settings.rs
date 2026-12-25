@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 /// Apply supported project defaults to a converted board and report unconverted settings.
 /// An out-of-range setting leaves the imported geometry available with its native defaults.
+/// Net classes are created here only for a project without a board.
 pub fn apply(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
     apply_variables(imported, settings)?;
     apply_board_defaults(imported, settings)

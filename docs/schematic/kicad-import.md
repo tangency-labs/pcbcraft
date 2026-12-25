@@ -69,7 +69,7 @@ touch, so the saved files differ only where the board does
 | Tracks, arcs, vias and zones with a KiCad ID | That KiCad ID changes; older 8-digit IDs count too |
 | Other tracks, arcs, vias and zones; board drawings | That record's own content changes. Identical records are told apart by their order |
 | Nets saved for zones, vias and net classes | The pad that identifies the net changes |
-| Net classes | The project ID or the class name changes |
+| Net classes | The project ID or the class name changes; a combined class follows the names it combines and their order |
 | Footprint library pin | Any imported footprint, or the bytes (SHA-256) of a resolved 3D model, changes. Moving a footprint or track does not change it |
 
 A standalone board import derives its project ID from the whole board text, so
@@ -256,7 +256,8 @@ board's own minimums are raised to them. `Default` becomes the board's default r
 Nets are matched by their KiCad names on the board, from the exact assignments and the
 patterns in the project file. A pattern works as a `*`/`?` wildcard, as a regular expression
 and as a bus name such as `D[0..7]`. The report names a pattern that uses an expression the
-import can't read, such as a group in parentheses, when it matched no net another way.
+import can't read, such as a group in parentheses, when it matched no net another way or
+stands beside other bus members.
 Without a board, the classes are created and the report says their nets weren't assigned.
 
 KiCad orders the classes of one net by priority and takes each value from the first class

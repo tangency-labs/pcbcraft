@@ -8,8 +8,8 @@
 
 use crate::glob::{Glob, MAX_PATTERN_CHARS};
 
-/// The most members one bus name in a pattern may stand for.
-const MAX_MEMBERS: u64 = 1024;
+/// The most bus members one pattern may stand for.
+const MAX_MEMBERS: usize = 1024;
 
 /// The characters that give a pattern a meaning beyond its own text.
 const SPECIAL: &[char] = &['*', '?', '.', '[', ']', '(', ')', '|', '^', '$', '\\', '+', '{', '}'];
@@ -17,9 +17,13 @@ const SPECIAL: &[char] = &['*', '?', '.', '[', ']', '(', ')', '|', '^', '$', '\\
 /// One compiled net class pattern.
 pub(super) struct Pattern {
     forms: Vec<Form>,
+    /// How many names and bus members `forms` was built from, at most [`MAX_MEMBERS`].
+    members: usize,
     /// Whether part of the pattern has a meaning this reader doesn't know, so it may cover more
     /// nets than [`matches`](Self::matches) finds.
     pub(super) unread: bool,
+    /// Whether the unread part is a bus member, which other members' matches say nothing about.
+    pub(super) unread_member: bool,
 }
 
 /// One way for a name to match.
@@ -32,30 +36,44 @@ enum Form {
 impl Pattern {
     /// Compile `text`. Never fails: what can't be read sets [`unread`](Self::unread).
     pub(super) fn read(text: &str) -> Self {
-        let mut pattern = Self { forms: Vec::new(), unread: false };
+        let mut pattern = Self { forms: Vec::new(), members: 0, unread: false, unread_member: false };
         match text.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
             Some(members) if !members.contains(['{', '}']) => {
                 pattern.forms.push(Form::Exact(text.to_owned()));
                 for member in members.split_whitespace() {
+                    if pattern.members == MAX_MEMBERS {
+                        pattern.unread = true;
+                        break;
+                    }
                     pattern.add_name(member);
                 }
+                pattern.unread_member = pattern.unread;
             }
             _ => pattern.add_name(text),
         }
         pattern
     }
 
+    /// Whether `text` can only stand for itself, so reading it costs nothing.
+    pub(super) fn is_plain(text: &str) -> bool {
+        !text.contains(SPECIAL)
+    }
+
     /// The only name the pattern covers, when it has no wildcard, expression or bus members.
     pub(super) fn exact(&self) -> Option<&str> {
         match self.forms.as_slice() {
-            [Form::Exact(name)] => Some(name),
+            [Form::Exact(name)] if !self.unread => Some(name),
             _ => None,
         }
     }
 
-    /// How many separate comparisons one call of [`matches`](Self::matches) may make.
+    /// Roughly how many steps [`matches`](Self::matches) may take for each character of a name.
     pub(super) fn cost(&self) -> usize {
-        self.forms.len()
+        let steps = |form: &Form| match form {
+            Form::Exact(_) | Form::Wildcard(_) => 1,
+            Form::Expression(expression) => expression.alternatives.iter().map(|alternative| alternative.pieces.len() + 1).sum(),
+        };
+        self.forms.iter().map(steps).sum()
     }
 
     /// Whether the pattern covers the net `name`.
@@ -72,8 +90,10 @@ impl Pattern {
         let Some((prefix, from, to)) = vector(text) else { return self.add_text(text) };
         self.forms.push(Form::Exact(text.to_owned()));
         let (low, high) = (from.min(to), from.max(to));
-        if high - low >= MAX_MEMBERS {
+        let fits = usize::try_from(high - low).is_ok_and(|more| more < MAX_MEMBERS - self.members);
+        if !fits || text.chars().count() > MAX_PATTERN_CHARS {
             self.unread = true;
+            self.unread_member = true;
             return;
         }
         for member in low..=high {
@@ -83,7 +103,8 @@ impl Pattern {
 
     /// Add the wildcard and expression readings of `text`, or the text alone when it has neither.
     fn add_text(&mut self, text: &str) {
-        if !text.contains(SPECIAL) {
+        self.members += 1;
+        if Self::is_plain(text) {
             self.forms.push(Form::Exact(text.to_owned()));
         } else if text.chars().count() > MAX_PATTERN_CHARS {
             self.unread = true;
@@ -129,6 +150,8 @@ struct Alternative {
     pieces: Vec<Piece>,
     /// Whether it must reach the end of the name rather than match a beginning of it.
     whole: bool,
+    /// Whether a `^` or `$` stands where a name has no start or end, so nothing matches.
+    never: bool,
 }
 
 /// One character test and how often it may apply.
@@ -180,21 +203,25 @@ impl Expression {
         let mut current = Alternative::default();
         // Whether the last piece can still take a repeat, and whether it just took one.
         let (mut repeatable, mut repeated) = (false, false);
+        let mut ended = false;
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
             let one = match c {
                 '|' => {
                     alternatives.push(std::mem::take(&mut current));
+                    (repeatable, repeated, ended) = (false, false, false);
+                    continue;
+                }
+                '^' => {
+                    current.never |= !current.pieces.is_empty();
                     (repeatable, repeated) = (false, false);
                     continue;
                 }
-                '^' if current.pieces.is_empty() => continue,
-                '$' if matches!(chars.peek(), None | Some('|')) => {
+                '$' => {
                     current.whole = true;
+                    (repeatable, repeated, ended) = (false, false, true);
                     continue;
                 }
-                // An anchor elsewhere can't match inside a name.
-                '^' | '$' => return Err(Unusable::Never),
                 '*' | '+' | '?' if repeatable => {
                     let Some(piece) = current.pieces.last_mut() else { return Err(Unusable::Never) };
                     piece.optional = c != '+';
@@ -222,6 +249,7 @@ impl Expression {
                 '[' => read_set(&mut chars)?,
                 c => One::Char(c),
             };
+            current.never |= ended;
             current.pieces.push(Piece { one, optional: false, repeats: false });
             (repeatable, repeated) = (true, false);
         }
@@ -278,16 +306,23 @@ fn read_set(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<One,
 impl Alternative {
     /// Whether the pieces match `name`: all of it when `whole`, otherwise a beginning of it.
     fn matches(&self, name: &str) -> bool {
+        if self.never {
+            return false;
+        }
         let end = self.pieces.len();
         // `at[i]` says the pieces before `i` can have taken the name so far.
         let mut at = vec![false; end + 1];
         at[0] = true;
         self.skip_optional(&mut at);
+        let mut next = vec![false; end + 1];
         for c in name.chars() {
             if at[end] && !self.whole {
                 return true;
             }
-            let mut next = vec![false; end + 1];
+            if !at.contains(&true) {
+                return false;
+            }
+            next.fill(false);
             for (index, piece) in self.pieces.iter().enumerate() {
                 if at[index] && piece.one.takes(c) {
                     next[index + 1] = true;
@@ -295,7 +330,7 @@ impl Alternative {
                 }
             }
             self.skip_optional(&mut next);
-            at = next;
+            std::mem::swap(&mut at, &mut next);
         }
         at[end]
     }
@@ -356,6 +391,10 @@ mod tests {
             ("FOO|NET", "NET_A", false),
             ("FOO|ET_A", "NET_A", false),
             ("NET$|FOO", "NET_A", false),
+            // An anchor inside a name stops only its own alternative.
+            ("A$B|NET_A", "NET_A", true),
+            ("NET_A|A^B", "NET_A", true),
+            ("NET_A$$", "NET_A", true),
             // A repeat count reads as a bus group, so it covers nothing.
             ("D\\d{2}", "D12", false),
             // Punctuation still matches itself.
@@ -396,6 +435,8 @@ mod tests {
             ("[[:alpha:]]+", true),
             ("D[0..5000]", true),
             ("D[0..18446744073709551615]", true),
+            ("{D[0..1000] E[0..1000]}", true),
+            ("{D[0..500] E[0..500]}", false),
             ("NET_A", false),
             ("+3V3", false),
             ("*_P", false),
@@ -406,6 +447,12 @@ mod tests {
             assert_eq!(Pattern::read(pattern).unread, unread, "{pattern}");
         }
         assert!(Pattern::read(&"?".repeat(201)).unread);
+        let crowded = Pattern::read(&format!("{{{}}}", "D[0..1023] X ".repeat(1000)));
+        assert!(crowded.unread && crowded.cost() < 3000, "{}", crowded.cost());
+        let long = Pattern::read(&format!("{}[0..9]", "a".repeat(1000)));
+        assert!(long.unread_member && long.exact().is_none());
+        assert!(Pattern::read("{(A|B)_* GOOD}").unread_member);
+        assert!(!Pattern::read("Net-(J1-Pad1)").unread_member);
         assert_eq!(Pattern::read("/sheet/CLK").exact(), Some("/sheet/CLK"));
         assert_eq!(Pattern::read("CLK*").exact(), None);
     }

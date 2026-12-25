@@ -178,7 +178,10 @@ fn unsupported_class_content_is_reported() {
     let mut paired = class("Pair", 0.4, 0);
     paired["diff_pair_gap"] = json!(0.2);
     let huge = json!({"name": "Huge", "clearance": 1e9, "via_diameter": 0.6, "via_drill": 0.6, "priority": 0});
-    let classes = [paired, class("Fine", 0.1, 0), class(" Untrimmed", 0.5, 0), huge];
+    let deep = json!({"name": "Deep", "via_diameter": 10.0, "via_drill": 9.9, "priority": 0});
+    // KiCad reads the last of two classes with one name, so the first one's gaps don't matter.
+    let replaced = json!({"name": "Twice", "clearance": 0.01, "track_width": 1e9});
+    let classes = [paired, class("Fine", 0.1, 0), class(" Untrimmed", 0.5, 0), huge, deep, replaced, class("Twice", 0.5, 0)];
     let imported = import(&["NET_A", "NET_B"], 0.15, &settings(&classes, &[("Fine", "NET_*"), ("Pair", "(X|NET)_A")]));
     for note in [
         "KiCad net class differential-pair and microvia sizes left out",
@@ -186,14 +189,17 @@ fn unsupported_class_content_is_reported() {
         "KiCad net class \" Untrimmed\" left out",
         "KiCad net class \"Huge\": clearance outside native limits left out",
         "KiCad net class \"Pair\": pattern \"(X|NET)_A\" uses an expression the import can't read",
+        "KiCad net class \"Deep\": via size left out",
     ] {
         assert!(has_note(&imported, note), "{note}: {:?}", imported.report);
     }
+    assert!(!has_note(&imported, "Twice"), "{:?}", imported.report);
     let huge = imported.project.net_classes().definitions.iter().find(|class| class.name == "Huge").unwrap();
     assert_eq!(huge.rules.get(&Property::ClearanceNm), None);
     // The via keeps copper around its drill, as the board's own default sizes do.
     assert!(huge.rules[&Property::PreferredViaDiameterNm] > huge.rules[&Property::PreferredViaDrillNm]);
-    assert!(clearance_findings(&imported.project).iter().all(|message| message.contains("0.200 mm rule")));
+    let findings = clearance_findings(&imported.project);
+    assert!(!findings.is_empty() && findings.iter().all(|message| message.contains("0.200 mm rule")), "{findings:?}");
 }
 
 /// The same source gives the same project, and a board edit keeps the class IDs (#1110).
@@ -202,6 +208,7 @@ fn class_ids_follow_the_class_and_not_the_board() {
     let settings = settings(&[class("Hi", 0.5, 0), class("Lo", 1.0, 1)], &[("Hi", "NET_A"), ("Lo", "NET_*")]);
     let nets = ["NET_A", "NET_B"];
     let first = import(&nets, 0.6, &settings).project;
+    assert_eq!(classes_on(&first, "J1"), ["Hi + Lo"]);
     assert_eq!(encode_packed(first.clone()).unwrap(), encode_packed(import(&nets, 0.6, &settings).project).unwrap());
     let moved = import(&nets, 0.7, &settings).project;
     assert_eq!(moved.net_classes(), first.net_classes());
