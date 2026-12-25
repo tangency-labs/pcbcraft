@@ -63,6 +63,9 @@ pub(super) struct Edit {
     /// Wires visited by endpoint rewrites in `merge` and `merge_within`, so tests can bound
     /// that work independently of the comparison budget.
     rewrites: usize,
+    /// Free ends that `contacts` leaves off any pin they land on, so a move can be checked
+    /// without the connections its caller asked for.
+    held: BTreeSet<u64>,
 }
 
 /// Which wires of the project before an edit each wire of its candidate descends from. A wire
@@ -450,8 +453,11 @@ impl Edit {
         if let Some(connections) = connections {
             connections.review(landing)?;
         }
-        let moved_ends: Vec<_> =
-            super::junction_changes(&before.junctions, &self.project.junctions).into_iter().filter_map(|(id, at)| Some((id, at?))).collect();
+        let moved_ends: Vec<_> = super::junction_changes(&before.junctions, &self.project.junctions)
+            .into_iter()
+            .filter(|(id, _)| !self.held.contains(id))
+            .filter_map(|(id, at)| Some((id, at?)))
+            .collect();
         self.connect_pins(moved_ends)?;
         Ok(())
     }
@@ -773,6 +779,7 @@ impl Edit {
             touched: BTreeSet::new(),
             lineage: Lineage::default(),
             rewrites: 0,
+            held: BTreeSet::new(),
         }
     }
 
@@ -1464,11 +1471,33 @@ impl Project {
         healing: impl Into<Healing>,
         connect_ends: &[u64],
     ) -> Result<Project, CommandError> {
-        let Healing { auto_heal, landing } = healing.into();
         if connect_ends.len() > 2 || (connect_ends.len() == 2 && connect_ends[0] == connect_ends[1]) {
             return Err(CommandError::InvalidParams("choose at most two distinct free ends".into()));
         }
+        self.healed_candidate(before, revision, healing.into(), connect_ends, &[])
+    }
+
+    /// Normalize changed routes as [`Project::healed`] does, but leave the free ends in `held`
+    /// off any pin they land on, so the result shows what the move does without connections
+    /// asked for at those ends.
+    pub(crate) fn healed_holding(&self, before: &Project, revision: u64, healing: impl Into<Healing>, held: &[u64]) -> Result<Project, CommandError> {
+        self.healed_candidate(before, revision, healing.into(), &[], held)
+    }
+
+    /// Heal the candidate for [`Project::healed_with_connections`] and
+    /// [`Project::healed_holding`]: join `connect_ends` to their contacts and keep the free ends
+    /// in `held` off automatic pin contacts.
+    fn healed_candidate(
+        &self,
+        before: &Project,
+        revision: u64,
+        healing: Healing,
+        connect_ends: &[u64],
+        held: &[u64],
+    ) -> Result<Project, CommandError> {
+        let Healing { auto_heal, landing } = healing;
         let mut edit = Edit::new(self, revision);
+        edit.held.extend(held.iter().copied());
         // Find each earlier route once: a per-wire scan of `before` is quadratic on every drag
         // frame. Wires are kept in ID order; any other order falls back to an index. Only
         // wires that changed or whose ends may have moved are routed and compared.
@@ -1489,9 +1518,11 @@ impl Project {
         if edit.touched.is_empty() && edit.project.wires.len() == self.wires.len() {
             return Ok(self.clone());
         }
+        let touched = edit.touched.clone();
         let mut next = edit.finish(auto_heal)?;
         if before.symbols.iter().flat_map(|s| s.terminals()).eq(next.symbols.iter().flat_map(|s| s.terminals()))
             && before.wires.iter().map(|w| (w.ordinal, w.endpoints)).eq(next.wires.iter().map(|w| (w.ordinal, w.endpoints)))
+            && !moved_route_meets_marker(before, &next, &touched)
         {
             next.sheet_mut().connectivity = before.connectivity.clone();
         }
@@ -1608,3 +1639,19 @@ impl crate::Session {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether a `touched` wire, by ordinal, whose route `next` changed passes a wire marker, such
+/// as a net label, before or after the edit. A marker joins a route wherever the route lies, not
+/// through its endpoints, so the graph of `before` cannot be reused for such an edit even when
+/// every wire keeps its ends. Only the touched wires are routed, so a drag frame does not route
+/// the whole sheet. `before` and `next` must hold the same wires in the same order.
+fn moved_route_meets_marker(before: &Project, next: &Project, touched: &BTreeSet<u64>) -> bool {
+    let markers: Vec<Point> = next.wire_markers().map(|(_, _, at, _)| at).collect();
+    if markers.is_empty() || touched.is_empty() {
+        return false;
+    }
+    before.wires.iter().zip(next.wires.iter()).filter(|(old, _)| touched.contains(&old.ordinal)).any(|(old, new)| {
+        let (was, now) = (before.wire_path(old), next.wire_path(new));
+        was != now && markers.iter().any(|&at| super::path_contains_point(&was, at) || super::path_contains_point(&now, at))
+    })
+}

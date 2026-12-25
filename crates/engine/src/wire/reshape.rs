@@ -10,7 +10,7 @@
 //! Explicit attachment is a separate edit: it reshapes a junction's routes to an existing
 //! endpoint or wire interior and normalizes the resulting graph.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use serde_json::Value;
 
@@ -261,7 +261,26 @@ impl Session {
                 return Err(CommandError::InvalidParams("connection must name a free end of the moved wire".into()));
             }
         }
-        let next = project.reshaped(edit, to)?.healed_with_connections(project, self.revision(), super::auto_heal(params), &connections)?;
+        let reshaped = project.reshaped(edit, to)?;
+        let next = reshaped.healed_with_connections(project, self.revision(), super::auto_heal(params), &connections)?;
+        // Sliding a leg or corner is not a request to connect: one that heals onto another net's
+        // wire is refused like any other unreviewed join (#1959). Only the free ends asked to
+        // connect may join nets, so the check runs on the same move without those requests,
+        // and those ends are kept off the pins they land on, which they asked to reach.
+        // Junction and free-end moves connect as before.
+        if matches!(edit, Reshape::Segment { .. } | Reshape::Corner { .. }) {
+            if connections.is_empty() {
+                refuse_joined_nets(project, &next, None)?;
+            } else if let Ok(unrequested) = reshaped.healed_holding(project, self.revision(), super::auto_heal(params), &connections) {
+                refuse_joined_nets(project, &unrequested, None)?;
+                // A net the move itself put on a requested end's wire would be joined through
+                // the requested contacts too, which nobody asked for.
+                let stray = stray_nets(project, &unrequested, &connections);
+                if !stray.is_empty() {
+                    refuse_joined_nets(project, &next, Some(&stray))?;
+                }
+            }
+        }
         // A bus entry connects a wire ending on it, so a marked end may not be moved onto one.
         let was_on_entry =
             |target: &crate::no_connect::WireTarget| project.wire_end_marks().any(|(old, at, _)| old == *target && project.on_bus_entry(at));
@@ -273,6 +292,68 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// The nets of `before` that `unrequested`, the move without its connection requests, puts on
+/// the net of one of the requested free `ends`, other than the net that end's wire was on
+/// before. The requested contacts would join each of them to whatever those ends reach. A net
+/// with a contact where a requested end lands, such as a power pin that names the route there
+/// even without the requested connection, is one the request asked for and is not counted.
+fn stray_nets(before: &Project, unrequested: &Project, ends: &[u64]) -> BTreeSet<usize> {
+    let (old, new) = (before.connectivity(), unrequested.connectivity());
+    let landed: BTreeSet<(i64, i64)> =
+        ends.iter().filter_map(|&id| unrequested.endpoint_position(WireEndpoint::Junction(id))).map(|at| (at.x_nm, at.y_nm)).collect();
+    let mut stray = BTreeSet::new();
+    for &id in ends {
+        let end = WireEndpoint::Junction(id);
+        let Some(net) = new.net_index_for_endpoint(end) else { continue };
+        let own = old.net_index_for_endpoint(end);
+        for index in (0..old.nets.len()).filter(|&index| Some(index) != own) {
+            let mut contacts = old.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_)));
+            let requested = old.endpoints(index).filter_map(|end| before.endpoint_position(end)).any(|at| landed.contains(&(at.x_nm, at.y_nm)));
+            if !requested && contacts.any(|end| new.net_index_for_endpoint(end) == Some(net)) {
+                stray.insert(index);
+            }
+        }
+    }
+    stray
+}
+
+/// Refuse `next` when it puts two different nets of `before` on one net. A net is compared by
+/// its pins and its other stable endpoints, such as net labels and hierarchy pins, so a named
+/// net with no pins on this sheet counts; a loose unnamed wire, which has only junctions, is
+/// free to join. With `only`, a join counts only when one of its nets is in that set. Each
+/// joined pair is listed once, named by its net name or, for an unnamed net, by its first pin,
+/// in the same `joins_nets` error that other edits report.
+fn refuse_joined_nets(before: &Project, next: &Project, only: Option<&BTreeSet<usize>>) -> Result<(), CommandError> {
+    let (old, new) = (before.connectivity(), next.connectivity());
+    let label = |index: usize| {
+        old.borrowed_net_name(index)
+            .map(str::to_owned)
+            .or_else(|| old.nets[index].first().map(|pin| crate::schematic::align::pin_name(before, *pin)))
+            .unwrap_or_else(|| "an unnamed net".to_owned())
+    };
+    let mut owner: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut joins: Vec<[usize; 2]> = Vec::new();
+    for index in 0..old.nets.len() {
+        for end in old.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_))) {
+            let Some(merged) = new.net_index_for_endpoint(end) else { continue };
+            let first = *owner.entry(merged).or_insert(index);
+            let counted = only.is_none_or(|nets| nets.contains(&first) || nets.contains(&index));
+            if first != index && counted && !joins.contains(&[first, index]) {
+                joins.push([first, index]);
+            }
+        }
+    }
+    if joins.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<[String; 2]> = joins.iter().map(|pair| pair.map(label)).collect();
+    let text: Vec<String> = pairs.iter().map(|[a, b]| format!("{a} and {b}")).collect();
+    Err(CommandError::JoinsNets {
+        message: format!("This would join nets: {}. Draw a wire between them to connect them on purpose.", text.join("; ")),
+        details: serde_json::json!({"reason": "joins_nets", "merges": pairs.iter().map(|nets| serde_json::json!({"nets": nets})).collect::<Vec<_>>()}),
+    })
 }
 
 #[cfg(test)]
