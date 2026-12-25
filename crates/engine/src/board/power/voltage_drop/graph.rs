@@ -112,6 +112,13 @@ struct Builder {
     /// Track ends inside pad and via lands, joined by [`Builder::resolve_land_contacts`]
     /// once every track-to-track contact is known.
     land_contacts: Vec<LandContact>,
+    /// Whether two straight tracks that overlap only through their width wait for
+    /// [`join_width_contacts`]: set for the route measurements, where such a join would
+    /// skip the drawn copper between the two contact points on one route.
+    defer_width: bool,
+    /// Straight track pairs touching only through their width, as item indices, waiting
+    /// for [`join_width_contacts`].
+    width_contacts: Vec<(usize, usize)>,
     refusals: Vec<String>,
     reasons: Vec<String>,
 }
@@ -945,6 +952,8 @@ pub(crate) fn topology_in(
         parent: Vec::new(),
         splits: BTreeMap::new(),
         land_contacts: Vec::new(),
+        defer_width: zones != ZoneCopper::JoinFilled,
+        width_contacts: Vec::new(),
         refusals: Vec::new(),
         reasons: Vec::new(),
     };
@@ -1021,6 +1030,8 @@ pub(crate) fn topology_in(
             parent: Vec::new(),
             splits: BTreeMap::new(),
             land_contacts: Vec::new(),
+            defer_width: false,
+            width_contacts: Vec::new(),
             refusals: Vec::new(),
             reasons: Vec::new(),
         };
@@ -1083,6 +1094,7 @@ pub(crate) fn topology_in(
             join_pair(&mut builder, geometry, a, b, tracks, arcs)?;
         }
     }
+    join_width_contacts(&mut builder, geometry, tracks, arcs)?;
     // The drop model treats a land as an ideal conductor that shorts copper drawn inside
     // it; the route measurements count that copper as drawn track length.
     builder.resolve_land_contacts(zones != ZoneCopper::JoinFilled);
@@ -1248,6 +1260,98 @@ pub(crate) fn topology_in(
         }
     }
     Ok(Topology { builder, edges, tracks: member_tracks, vias: member_vias, capped: false, zone_touched, stackup })
+}
+
+/// Join the straight track pairs that touch only through their width, for the route
+/// measurements, but only those not yet connected some other way. Two pieces of one route
+/// whose copper overlaps across a short leg, corner cut or jog are already connected along
+/// the route's centreline: joining them as well would turn the copper between the two
+/// contact points into a loop the measurement drops, so the route would measure short. A
+/// track whose end only overlaps another track's side, with nothing else linking them,
+/// still joins there as before.
+///
+/// "Connected" counts the joins made so far, each track's own copper from end to end, each
+/// via's layers and each land with the track ends recorded inside it. Pairs are taken in
+/// the order they were found, and each join made counts for the pairs after it.
+///
+/// # Errors
+///
+/// Fails like [`join_pair`] when a track's identity is unknown.
+fn join_width_contacts(
+    builder: &mut Builder,
+    geometry: &BoardGeometry,
+    tracks: &BTreeMap<Uuid, &Track>,
+    arcs: &BTreeMap<Uuid, &ArcTrack>,
+) -> Result<(), CommandError> {
+    let pending = std::mem::take(&mut builder.width_contacts);
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut reach: Vec<usize> = (0..builder.parent.len()).map(|node| builder.root(node)).collect();
+    fn find(reach: &mut [usize], mut node: usize) -> usize {
+        while reach[node] != node {
+            reach[node] = reach[reach[node]];
+            node = reach[node];
+        }
+        node
+    }
+    fn union(reach: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (find(reach, a), find(reach, b));
+        if a != b {
+            reach[b] = a;
+        }
+    }
+    // A straight track's start node: every member track's ends were allocated up front.
+    let start_node = |builder: &Builder, index: usize| -> Option<usize> {
+        let id = geometry.items[index].name.parse::<Uuid>().ok()?;
+        let track = tracks.get(&id)?;
+        builder.nodes.get(&NodeKey::Point { layer: track.layer, x: track.start.x_nm, y: track.start.y_nm }).copied()
+    };
+    // Each track or arc's own copper joins its ends and every split on it.
+    let mut own: Vec<(usize, usize)> = Vec::new();
+    for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| item.kind == ObjectKind::Track) {
+        let Ok(id) = item.name.parse::<Uuid>() else { continue };
+        let (layer, start, end) = match (tracks.get(&id), arcs.get(&id)) {
+            (Some(track), _) => (track.layer, track.start, track.end),
+            (_, Some(arc)) => (arc.layer, arc.start, arc.end),
+            _ => continue,
+        };
+        let (Some(&first), Some(&last)) = (
+            builder.nodes.get(&NodeKey::Point { layer, x: start.x_nm, y: start.y_nm }),
+            builder.nodes.get(&NodeKey::Point { layer, x: end.x_nm, y: end.y_nm }),
+        ) else {
+            continue;
+        };
+        own.push((first, last));
+        own.extend(builder.splits.get(&index).into_iter().flatten().map(|split| (first, split.node)));
+    }
+    let mut via_layers: BTreeMap<Uuid, usize> = BTreeMap::new();
+    for (key, &node) in &builder.nodes {
+        if let NodeKey::ViaLayer { via, .. } = key {
+            match via_layers.get(via) {
+                Some(&first) => own.push((first, node)),
+                None => {
+                    via_layers.insert(*via, node);
+                }
+            }
+        }
+    }
+    own.extend(builder.land_contacts.iter().flat_map(|contact| contact.ends.iter().map(|&(node, _)| (contact.land, node))));
+    for (a, b) in own {
+        union(&mut reach, a, b);
+    }
+    builder.defer_width = false;
+    for (a, b) in pending {
+        let (Some(first), Some(second)) = (start_node(builder, a), start_node(builder, b)) else { continue };
+        if find(&mut reach, first) == find(&mut reach, second) {
+            continue;
+        }
+        // `reach` holds only centreline, own-copper, via and land connections: two width-only
+        // contacts between the same pieces both join, so competing routes stay visible.
+        join_pair(builder, geometry, a, b, tracks, arcs)?;
+    }
+    builder.defer_width = true;
+    Ok(())
 }
 
 /// The centerline length of one straight track, in nanometres.
@@ -1571,6 +1675,15 @@ fn join_pair(
             builder.land_contacts.push(contact);
             return Ok(());
         }
+    }
+    // Two straight tracks touching only through their width wait until every centreline
+    // contact is known; see [`join_width_contacts`].
+    if builder.defer_width
+        && witness_gap > CENTERLINE_MEET_NM
+        && [left, right].iter().all(|item| item.kind == ObjectKind::Track && item.contour.arc_geometry().is_none())
+    {
+        builder.width_contacts.push((a, b));
+        return Ok(());
     }
     let contact_node = |builder: &mut Builder, item_index: usize| -> Result<Option<usize>, CommandError> {
         let item = &geometry.items[item_index];
