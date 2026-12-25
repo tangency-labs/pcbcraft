@@ -215,3 +215,44 @@ placements by running it before and after a move.
 ```json
 {"command": "pcb.placement_report", "params": {"limit": 5}}
 ```
+
+## Force vectors
+
+Force vectors show where each placed part would make its connections shortest. Turn on
+**Layers → Force vectors**, shown once the board has accepted connectivity, and every
+footprint with an airwire to another part gets an arrow from its origin. The arrow's tip
+is where the footprint's origin would sit if it moved, with its rotation and side kept,
+to make the total straight length of those airwires as short as possible. The choice is
+local to the view and saved with it, like the other Layers overlays. A footprint being
+moved shows its live airwires instead of an arrow. When you move a single footprint,
+stationary parts on its affected nets also hide their arrows until you place it or cancel
+the move. Otherwise their arrows would still use the footprint's old position.
+
+The tip is the geometric median of the offsets from each of the part's pads to the pad
+at the other end of its airwire. When every point along a line between two offsets is
+equally short, as for a part whose two pads join parts straight above and below one
+point, the tip is the point on that line nearest the part, so a part already there gets
+no arrow. Airwires between two pads of the same part keep their length under a move and
+are ignored. `airwire_length_at_target_nm` measures the part's current airwires with the
+part at its tip; after the move the ratsnest is rebuilt and may join the pads differently.
+
+The arrows are advice. They ignore courtyards, keep-outs and other parts, so a tip may
+lie on another part, and they consider one part at a time with the others held still.
+Showing them changes no project data, revision, Undo or saved bytes.
+
+`pcb.placement_forces` returns the same moves for an agent. Its reply's
+`placement_forces` holds `version` (1), `board`, `limit`, `footprint_filter` and
+`footprints` with `rows` and `omitted`. Each row has the `footprint` and its
+`reference`, the origin `position` and `target`, the `vector` (`dx_nm`, `dy_nm`) and its
+`length_nm`, the number of `airwires` with one end on the part, and their total length
+now (`airwire_length_nm`) and at the target (`airwire_length_at_target_nm`). Rows are
+ordered by `length_nm`, longest first, then by footprint ID. A move shorter than 1 µm, or
+one that would not shorten the rounded total, is reported as zero. `footprints` lists
+only those placements, an unknown ID is `not_found`, and `limit` (1 to 1000, default 20)
+caps the rows. Like the placement report it is read-only and refused as `unavailable` on
+a board without accepted connectivity. `view.set_force_vectors` turns the arrows on or
+off in one view.
+
+```json
+{"command": "pcb.placement_forces", "params": {"limit": 5}}
+```

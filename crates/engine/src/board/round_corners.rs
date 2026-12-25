@@ -1286,7 +1286,10 @@ fn check_candidate(
                 let what = if crosses {
                     "would cross the board edge or a cutout".to_owned()
                 } else {
-                    format!("would be {:.0} nm from the board edge or a cutout, below the {required} nm edge clearance", gap.max(0.))
+                    format!(
+                        "would be {} nm from the board edge or a cutout, below the {required} nm edge clearance",
+                        crate::board::gap_text::whole_nm(gap.max(0.))
+                    )
                 };
                 return Err(CommandError::InvalidValue {
                     reason: "corner_edge_clearance",
@@ -1316,7 +1319,12 @@ fn check_candidate(
             let what = if decision.touches {
                 format!("would touch {}", object_name(obstacle))
             } else {
-                format!("would be {:.0} nm from {}, below the {} nm clearance", decision.gap_nm.max(0.), object_name(obstacle), decision.clearance_nm)
+                format!(
+                    "would be {} nm from {}, below the {} nm clearance",
+                    crate::board::gap_text::whole_nm(decision.gap_nm.max(0.)),
+                    object_name(obstacle),
+                    decision.clearance_nm
+                )
             };
             return Err(CommandError::InvalidValue {
                 reason: "corner_clearance",
