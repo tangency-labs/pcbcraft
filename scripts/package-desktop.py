@@ -240,6 +240,14 @@ def package_appimage(work, artifacts, resources, portable, packager, version):
     )
 
 
+def package_msi(artifacts, portable, version):
+    """Package the portable Windows folder as an installer. An MSI version has no pre-release part."""
+    command("wix", "build", "packaging/windows/pcbcraft.wxs", "-arch", "x64", "-ext", "WixToolset.UI.wixext",
+            "-d", f"Version={version.split('-')[0]}", "-d", f"BinDir={portable}",
+            "-d", f"IconPath={ROOT / 'assets/app-icon/pcbcraft.ico'}",
+            "-pdbtype", "none", "-o", artifacts / f"{portable.name}.msi")
+
+
 def package(platform, bin_dir, output):
     """Publish complete artifacts and checksums only after packaging and CLI smoke checks."""
     target = TARGETS[platform]
@@ -283,6 +291,8 @@ def package(platform, bin_dir, output):
             smoke_cli(portable / cli.name, version, work)
             smoke_cancellation(portable / cli.name, work)
             shutil.make_archive(str(artifacts / stem), archive_format, work, stem)
+            if platform == "windows-x64":
+                package_msi(artifacts, portable, version)
             if platform == "linux-x86_64":
                 package_linux(artifacts, resources, portable, version)
                 package_appimage(work, artifacts, resources, portable, bin_dir / "pcbcraft-appimage", version)

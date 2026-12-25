@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PCBcraft MSI (WiX Toolset v5 with its UI extension). Built by scripts/package-desktop.py, which
+  passes Version (numeric), BinDir (the portable folder) and IconPath.
+
+  Installs the portable folder for all users in Program Files\PCBcraft, with a Start menu shortcut
+  and the folder on the system PATH, as the DEB and RPM do. `msiexec /i <msi> /qn` installs silently.
+  Adapted from SolidCraft's assets/platforms/windows/solidcraft.wxs (MIT OR Apache-2.0; see
+  ATTRIBUTION.md).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <!-- Never change the UpgradeCode: it is what lets a new MSI replace every earlier one. -->
+  <Package
+      Name="PCBcraft"
+      Manufacturer="PCBcraft contributors"
+      Version="$(var.Version)"
+      UpgradeCode="BE56B281-19D4-43FC-8F58-4D49133CFFD9"
+      Scope="perMachine"
+      Compressed="yes"
+      Language="1033">
+    <SummaryInformation Description="PCBcraft electronics design" Manufacturer="PCBcraft contributors" />
+    <!-- Nightlies and release candidates share the numeric version of their release, so packages of
+         the same version replace each other. The old version is removed after the new one is in
+         place, so Start menu and taskbar pins survive an update. That relies on every component
+         keeping its GUID and folder. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallExecute"
+        DowngradeErrorMessage="A newer version of PCBcraft is already installed." />
+    <!-- Replace every file ("a"): the programs carry no file version to compare. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <!-- Never restart the computer by itself. A file in use is replaced at the next restart. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <!-- Nor close a running PCBcraft: a silent update otherwise shuts it down, with any unsaved work. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="PcbcraftIcon.exe" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="PcbcraftIcon.exe" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/tangency-labs/pcbcraft" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/tangency-labs/pcbcraft/releases" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/tangency-labs/pcbcraft/issues" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="PCBcraft" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- An update installs where the previous version is. -->
+    <Property Id="PREVIOUSINSTALLFOLDER">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKLM" Key="Software\PCBcraft" Name="InstallDir" Type="raw" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Action="SetPreviousInstallFolder" Value="[PREVIOUSINSTALLFOLDER]"
+        Before="CostInitialize" Sequence="both" Condition="PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER" />
+
+    <Feature Id="Main" Title="PCBcraft" Level="1">
+      <ComponentGroupRef Id="PcbcraftFiles" />
+    </Feature>
+
+    <!-- WixUI_InstallDir without its licence page (MIT OR Apache-2.0: nothing to accept). An update
+         also skips the folder page: its components must stay in the installed folder. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="3" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="4" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+    </UI>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="PcbcraftFiles" Directory="INSTALLFOLDER">
+      <Component Id="PcbcraftApp" Guid="2F7A61EF-800C-4051-A88B-BEFFB27BC9B3">
+        <File Id="PcbcraftExe" Source="$(var.BinDir)\pcbcraft.exe" KeyPath="yes">
+          <!-- Not advertised, and with the program's own embedded icon, so pins survive an update. -->
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="PCBcraft"
+              Description="PCBcraft electronics design" WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+        </File>
+      </Component>
+      <Component Id="PcbcraftRegistration" Guid="F4B62FE3-FB7C-4C2E-91C5-63EB3C9328B6">
+        <RegistryValue Root="HKLM" Key="Software\PCBcraft" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" KeyPath="yes" />
+        <Environment Id="PcbcraftPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" Permanent="no" />
+      </Component>
+      <!-- The CLI, build metadata and every notice, whatever the portable folder holds. -->
+      <Files Include="$(var.BinDir)\**">
+        <Exclude Files="$(var.BinDir)\pcbcraft.exe" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
