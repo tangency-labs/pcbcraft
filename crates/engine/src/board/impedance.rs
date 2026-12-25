@@ -1983,7 +1983,12 @@ impl Session {
                 uncoated: parsed.uncoated.unwrap_or(false),
             };
             let hatched = project.board_view(target).is_some_and(|view| hatched_below(view, &request));
-            calculate_impedance(project.board_setup(), &request, command_solver(request.topology, hatched))?
+            let mut result = calculate_impedance(project.board_setup(), &request, command_solver(request.topology, hatched))?;
+            if hatched && request.topology == Topology::SurfaceMicrostrip {
+                // A section can't say its plane is hatched, so another trial of it would get a number.
+                result.cross_section = None;
+            }
+            result
         };
         result.board = Some(target);
         Ok(json!({

@@ -102,7 +102,9 @@ solder mask or `uncoated`.
 A section outside the scope, a target no width in it reaches, and a stackup request whose
 reference layer has only hatched zones return `unsupported` with `method.validity.in_range`
 false. As for stripline, a target missed by more than 0.1% at whole nanometers returns no
-estimate but is in range. A confirmed `cross_section` does not say whether its plane is hatched.
+estimate but is in range. A `cross_section` can't say whether its plane is hatched, so the
+refusal for a hatched plane returns none to try again, and one returned earlier isn't checked
+for it.
 
 ## Edge-coupled stripline
 

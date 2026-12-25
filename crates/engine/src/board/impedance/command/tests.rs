@@ -257,10 +257,13 @@ fn a_hatched_plane_below_the_trace_is_unsupported() {
     let refused = calculate(&mut s);
     assert_eq!(refused["status"], "unsupported");
     assert!(refused["reasons"][0].as_str().unwrap().contains("hatched") && refused.get("estimate").is_none(), "{refused}");
+    assert!(refused.get("cross_section").is_none(), "another width of the section would be estimated: {refused}");
     zone(&mut s, 80, Options::default());
     let undrawn = estimate(&mut s, undrawn).unwrap();
     assert_eq!(undrawn["status"], "estimated");
-    assert_eq!(calculate(&mut s)["estimate"]["z0_ohms"], undrawn["estimate"]["z0_ohms"]);
+    let calculated = calculate(&mut s);
+    assert_eq!(calculated["estimate"]["z0_ohms"], undrawn["estimate"]["z0_ohms"]);
+    assert!(calculated.get("cross_section").is_some());
     zone(&mut s, 5, hatched);
     let target = json!({"min_milliohm":45_000,"max_milliohm":55_000});
     let report = estimate(&mut s, json!({"track":track,"target":target,"error_bound_millionths":20_000})).unwrap();
