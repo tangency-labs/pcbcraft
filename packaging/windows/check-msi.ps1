@@ -18,7 +18,7 @@ $Version = $Matches[1]
 $Dir = Join-Path $env:ProgramFiles 'PCBcraft'
 $Shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\PCBcraft.lnk'
 $Log = Join-Path ([IO.Path]::GetTempPath()) 'pcbcraft-msi.log'
-if (Test-Path $Dir) { throw "$Dir already exists: run this on a clean machine" }
+if ((Test-Path $Dir) -or (Test-Path 'HKLM:\Software\PCBcraft')) { throw 'PCBcraft is already installed: run this on a clean machine' }
 
 function Invoke-Msi([string] $Action, [string] $What) {
   $p = Start-Process msiexec.exe -ArgumentList $Action, "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$Log`"" -Wait -PassThru
