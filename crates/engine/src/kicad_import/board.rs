@@ -1065,7 +1065,12 @@ fn convert(
                 SourceNet::Code(_) => None,
             })
             .collect();
-        super::net_classes::import(&mut project, settings, Some(&nets), &mut imported.report)?;
+        let zones = source.zones.iter().filter_map(|zone| {
+            let net = source_net(zone.net.as_ref(), &source.net_names).ok().flatten()?;
+            terminal_anchor(&project, source_nets.get(&net)?.first()?)
+        });
+        let zones = zones.collect();
+        super::net_classes::import(&mut project, settings, Some(&nets), zones, &mut imported.report)?;
     }
     if standalone {
         imported.report.add("standalone copper zones left out; tracks, arcs, vias and pad assignments retained", source.zones.len());

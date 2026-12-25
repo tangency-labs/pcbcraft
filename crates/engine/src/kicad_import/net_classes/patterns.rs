@@ -22,8 +22,6 @@ pub(super) struct Pattern {
     /// Whether part of the pattern has a meaning this reader doesn't know, so it may cover more
     /// nets than [`matches`](Self::matches) finds.
     pub(super) unread: bool,
-    /// Whether the unread part is a bus member, which other members' matches say nothing about.
-    pub(super) unread_member: bool,
 }
 
 /// One way for a name to match.
@@ -36,7 +34,7 @@ enum Form {
 impl Pattern {
     /// Compile `text`. Never fails: what can't be read sets [`unread`](Self::unread).
     pub(super) fn read(text: &str) -> Self {
-        let mut pattern = Self { forms: Vec::new(), members: 0, unread: false, unread_member: false };
+        let mut pattern = Self { forms: Vec::new(), members: 0, unread: false };
         match text.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
             Some(members) if !members.contains(['{', '}']) => {
                 pattern.forms.push(Form::Exact(text.to_owned()));
@@ -47,7 +45,6 @@ impl Pattern {
                     }
                     pattern.add_name(member);
                 }
-                pattern.unread_member = pattern.unread;
             }
             _ => pattern.add_name(text),
         }
@@ -69,9 +66,17 @@ impl Pattern {
 
     /// Roughly how many steps [`matches`](Self::matches) may take for each character of a name.
     pub(super) fn cost(&self) -> usize {
+        let piece = |piece: &Piece| match &piece.one {
+            One::Set { ranges, .. } => 1 + ranges.len(),
+            One::Any | One::Char(_) => 1,
+        };
         let steps = |form: &Form| match form {
-            Form::Exact(_) | Form::Wildcard(_) => 1,
-            Form::Expression(expression) => expression.alternatives.iter().map(|alternative| alternative.pieces.len() + 1).sum(),
+            Form::Exact(_) => 1,
+            // One for each 64 positions of the longest pattern.
+            Form::Wildcard(_) => 4,
+            Form::Expression(expression) => {
+                expression.alternatives.iter().map(|alternative| 1 + alternative.pieces.iter().map(piece).sum::<usize>()).sum()
+            }
         };
         self.forms.iter().map(steps).sum()
     }
@@ -93,7 +98,6 @@ impl Pattern {
         let fits = usize::try_from(high - low).is_ok_and(|more| more < MAX_MEMBERS - self.members);
         if !fits || text.chars().count() > MAX_PATTERN_CHARS {
             self.unread = true;
-            self.unread_member = true;
             return;
         }
         for member in low..=high {
@@ -130,15 +134,16 @@ fn vector(text: &str) -> Option<(&str, u64, u64)> {
 /// Why a pattern has no usable regular expression.
 #[derive(Debug, PartialEq, Eq)]
 enum Unusable {
-    /// It isn't one, or can't match any name, so only its wildcard reading counts.
+    /// It isn't a valid one, or can't match any name, so only its wildcard reading counts.
     Never,
-    /// It uses a construct outside this reader's subset, such as a group.
+    /// It uses a construct outside this reader's subset, such as a repeated group.
     Unread,
 }
 
 /// The regular expressions net class patterns are commonly written with: characters, `.`,
-/// `[…]` sets, `\d` `\w` `\s`, the `*` `+` `?` repeats, `^`, `$` and `|`. Every position is
-/// tracked together while a name is read once, so nothing backtracks.
+/// `[…]` sets, `\d` `\w` `\s`, the `*` `+` `?` repeats, `^`, `$`, `|` and plain groups, which only
+/// enclose text, as in `Net-(J1-Pad1)`. Every position is tracked together while a name is read
+/// once, so nothing backtracks.
 #[derive(Debug)]
 struct Expression {
     alternatives: Vec<Alternative>,
@@ -204,9 +209,11 @@ impl Expression {
         // Whether the last piece can still take a repeat, and whether it just took one.
         let (mut repeatable, mut repeated) = (false, false);
         let mut ended = false;
+        let mut open_groups = 0usize;
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
             let one = match c {
+                '|' if open_groups > 0 => return Err(Unusable::Unread),
                 '|' => {
                     alternatives.push(std::mem::take(&mut current));
                     (repeatable, repeated, ended) = (false, false, false);
@@ -236,7 +243,21 @@ impl Expression {
                 }
                 '+' if repeated => return Err(Unusable::Unread),
                 '*' | '+' | '?' => return Err(Unusable::Never),
-                '(' | ')' => return Err(Unusable::Unread),
+                // Look-aheads and other extensions.
+                '(' if matches!(chars.peek(), Some('?' | '*')) => return Err(Unusable::Unread),
+                '(' => {
+                    open_groups += 1;
+                    (repeatable, repeated) = (false, false);
+                    continue;
+                }
+                ')' => {
+                    open_groups = open_groups.checked_sub(1).ok_or(Unusable::Never)?;
+                    if matches!(chars.peek(), Some('*' | '+' | '?')) {
+                        return Err(Unusable::Unread);
+                    }
+                    (repeatable, repeated) = (false, false);
+                    continue;
+                }
                 '.' => One::Any,
                 '\\' => match chars.next() {
                     None => return Err(Unusable::Never),
@@ -252,6 +273,9 @@ impl Expression {
             current.never |= ended;
             current.pieces.push(Piece { one, optional: false, repeats: false });
             (repeatable, repeated) = (true, false);
+        }
+        if open_groups > 0 {
+            return Err(Unusable::Never);
         }
         current.whole = true;
         alternatives.push(current);
@@ -403,6 +427,19 @@ mod tests {
             ("NET$_A", "NET$_A", true),
             ("Net-(J1-Pad1)", "Net-(J1-Pad1)", true),
             ("NET_(", "NET_(", true),
+            // A plain group only encloses its text, so the name without it is covered too.
+            ("Net-(J1-Pad1)", "Net-J1-Pad1", true),
+            ("VDD(1)", "VDD1", true),
+            ("((NET)_)A", "NET_A", true),
+            ("(NET_.)", "NET_A", true),
+            ("()NET_A", "NET_A", true),
+            ("(^NET_A$)", "NET_A", true),
+            ("(NET_A)B?", "NET_A", true),
+            // A group that isn't closed or opened leaves only the wildcard reading.
+            ("NET.(", "NET_(", false),
+            ("NET.)", "NET_)", false),
+            ("(NET_A", "NET_A", false),
+            ("NET_A)", "NET_A", false),
             ("/A{slash}B", "/A{slash}B", true),
             ("/A/B", "/A{slash}B", false),
             // Buses stand for their members.
@@ -431,6 +468,11 @@ mod tests {
         for (pattern, unread) in [
             ("D(?!X).*", true),
             ("(A|B)_.*", true),
+            ("NET_(B)?A", true),
+            ("(NET_A)*", true),
+            ("Net-(J1-Pad1)", false),
+            ("NET_(", false),
+            ("NET_A)", false),
             ("D\\bX", true),
             ("[[:alpha:]]+", true),
             ("D[0..5000]", true),
@@ -450,9 +492,10 @@ mod tests {
         let crowded = Pattern::read(&format!("{{{}}}", "D[0..1023] X ".repeat(1000)));
         assert!(crowded.unread && crowded.cost() < 3000, "{}", crowded.cost());
         let long = Pattern::read(&format!("{}[0..9]", "a".repeat(1000)));
-        assert!(long.unread_member && long.exact().is_none());
-        assert!(Pattern::read("{(A|B)_* GOOD}").unread_member);
-        assert!(!Pattern::read("Net-(J1-Pad1)").unread_member);
+        assert!(long.unread && long.exact().is_none());
+        assert!(Pattern::read("{(A|B)_* GOOD}").unread);
+        // A set costs as much as the ranges it compares.
+        assert!(Pattern::read("[abcdefgh]").cost() > Pattern::read("[a]").cost() + 6);
         assert_eq!(Pattern::read("/sheet/CLK").exact(), Some("/sheet/CLK"));
         assert_eq!(Pattern::read("CLK*").exact(), None);
     }

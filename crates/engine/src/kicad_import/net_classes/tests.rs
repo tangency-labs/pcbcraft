@@ -1,11 +1,13 @@
 //! Named net classes from the project file, through the ordinary schematic and board import.
 
-use super::super::{Imported, board, import as import_schematic, project_settings};
+use super::super::{Imported, Report, board, import as import_schematic, project_settings};
+use super::{assignments, has_room, read_classes};
 use crate::Project;
 use crate::board::drc::Kind;
 use crate::net_classes::Property;
 use crate::persistence::{decode_packed, encode_packed};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// A schematic with one net per entry of `nets`, each joining two one-pin parts: `J1` and `J2`
@@ -213,6 +215,53 @@ fn class_ids_follow_the_class_and_not_the_board() {
     let moved = import(&nets, 0.7, &settings).project;
     assert_eq!(moved.net_classes(), first.net_classes());
     assert_eq!(moved.net_registry, first.net_registry);
+}
+
+/// A pattern in the form of KiCad's own net names covers the net and says nothing. One that isn't
+/// fully read keeps the net it covers and is still named, since it may cover others.
+#[test]
+fn a_partly_read_pattern_is_reported_beside_its_match() {
+    let nets = ["Net-(J1-Pad1)", "NET_A?(B|C)"];
+    let imported = import(&nets, 2.0, &settings(&[class("Wide", 1.0, 0)], &[("Wide", nets[0]), ("Wide", nets[1])]));
+    assert_eq!(classes_on(&imported.project, "J1"), ["Wide"]);
+    assert_eq!(classes_on(&imported.project, "J3"), ["Wide"]);
+    assert!(has_note(&imported, "pattern \"NET_A?(B|C)\" uses an expression the import can't read"), "{:?}", imported.report);
+    assert!(!has_note(&imported, "Pad1"), "{:?}", imported.report);
+}
+
+/// The work counts every character of the net names. What doesn't fit is named, and an exact name
+/// still applies.
+#[test]
+fn patterns_past_the_work_limit_are_left_out() {
+    let long = "N".repeat(150);
+    let project = import(&["NET_A", "NET_B"], 2.0, &settings(&[class("Hi", 1.0, 0)], &[("Hi", "NET_*")])).project;
+    let anchors: Vec<_> = project.net_registry.records.iter().map(|record| record.primary.clone()).collect();
+    let nets = BTreeMap::from([(long.as_str(), anchors[0].clone()), ("B", anchors[1].clone())]);
+    let patterns = settings(&[class("Hi", 1.0, 0)], &[("Hi", "N*"), ("Hi", "*"), ("Hi", "B")]);
+    let mut report = Report::default();
+    let classes = read_classes(&patterns["net_settings"], None, &mut report);
+    // `N*` takes 4 steps as a wildcard and 2 as an expression for each of 153 characters.
+    for (limit, expected, noted) in [(1_000, vec!["B", long.as_str()], true), (900, vec!["B"], true), (10_000, vec!["B", long.as_str()], false)] {
+        let mut report = Report::default();
+        let assigned = assignments(&patterns["net_settings"], &classes, &nets, limit, &mut report);
+        assert_eq!(assigned.keys().copied().collect::<Vec<_>>(), expected, "{limit}");
+        assert_eq!(report.notes().any(|(note, _)| note.contains("too many to compare")), noted, "{limit}");
+    }
+}
+
+/// Nets that zones still need count towards the limit, and a net that is already saved doesn't
+/// count twice.
+#[test]
+fn class_nets_leave_room_for_the_zones() {
+    let nets = ["NET_A", "NET_B"];
+    let isolated = [class("Isolated", 1.0, 0)];
+    let saved = import(&nets, 2.0, &settings(&isolated, &[("Isolated", "NET_*")])).project;
+    let anchors: BTreeSet<_> = saved.net_registry.records.iter().map(|record| record.primary.clone()).collect();
+    assert_eq!(anchors.len(), 2);
+    let unsaved = import(&nets, 2.0, &settings(&isolated, &[])).project;
+    assert!(unsaved.net_registry.records.is_empty());
+    assert!(has_room(&unsaved, anchors.clone(), 2) && !has_room(&unsaved, anchors.clone(), 1));
+    assert!(has_room(&saved, anchors.clone(), 2) && !has_room(&saved, anchors, 1));
 }
 
 /// Without a board there are no KiCad net names to assign, so only the classes are created.

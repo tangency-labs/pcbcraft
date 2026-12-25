@@ -251,20 +251,25 @@ copper layer order is refused. Missing physical dimensions stay unspecified.
 Choosing a `.kicad_pro` imports its named net classes and assigns them to the board's nets,
 so the design check applies each class's clearance. A class keeps its clearance, and its
 track width, via diameter and via drill become the preferred routing sizes. Sizes below the
-board's own minimums are raised to them. `Default` becomes the board's default rules.
+board's own minimums are raised to them. A clearance or size outside PCBcraft's limits is left
+out, so the class doesn't set it, and the report names it. `Default` becomes the board's default
+rules.
 
 Nets are matched by their KiCad names on the board, from the exact assignments and the
 patterns in the project file. A pattern works as a `*`/`?` wildcard, as a regular expression
 and as a bus name such as `D[0..7]`. The report names a pattern that uses an expression the
-import can't read, such as a group in parentheses, when it matched no net another way or
-stands beside other bus members.
+import can't read, such as `(A|B)_.*`, because it may cover more nets than were assigned. It
+also says so when there are too many patterns to compare, or more nets to save than a project
+holds with those of its copper zones.
 Without a board, the classes are created and the report says their nets weren't assigned.
 
 KiCad orders the classes of one net by priority and takes each value from the first class
 that sets it. PCBcraft's classes have no order and the largest clearance applies. When the
 two would differ, the net gets one combined class with the values KiCad uses, named after
 its classes in that order, such as `Hi + Lo`, and the report says so. Later edits to `Hi`
-don't change it.
+don't change it. A project that already holds 256 classes has no room for a combined one, so the
+net keeps its separate classes: the largest clearance applies, their routing sizes can conflict,
+and the report says so.
 
 A class clearance below the board default can't loosen it, so those nets keep the default
 and the report names the class. Differential-pair and microvia sizes are left out. A net
