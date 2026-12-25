@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod arcs;
+mod local_contact;
 
 fn p(x: i64, y: i64) -> Point {
     Point { x_nm: x * 100_000, y_nm: y * 100_000 }
