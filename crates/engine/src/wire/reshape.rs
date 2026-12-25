@@ -296,16 +296,22 @@ impl Session {
 
 /// The nets of `before` that `unrequested`, the move without its connection requests, puts on
 /// the net of one of the requested free `ends`, other than the net that end's wire was on
-/// before. The requested contacts would join each of them to whatever those ends reach.
+/// before. The requested contacts would join each of them to whatever those ends reach. A net
+/// with a contact where a requested end lands, such as a power pin that names the route there
+/// even without the requested connection, is one the request asked for and is not counted.
 fn stray_nets(before: &Project, unrequested: &Project, ends: &[u64]) -> BTreeSet<usize> {
     let (old, new) = (before.connectivity(), unrequested.connectivity());
+    let landed: BTreeSet<(i64, i64)> =
+        ends.iter().filter_map(|&id| unrequested.endpoint_position(WireEndpoint::Junction(id))).map(|at| (at.x_nm, at.y_nm)).collect();
     let mut stray = BTreeSet::new();
     for &id in ends {
         let end = WireEndpoint::Junction(id);
         let Some(net) = new.net_index_for_endpoint(end) else { continue };
         let own = old.net_index_for_endpoint(end);
         for index in (0..old.nets.len()).filter(|&index| Some(index) != own) {
-            if old.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_))).any(|end| new.net_index_for_endpoint(end) == Some(net)) {
+            let mut contacts = old.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_)));
+            let requested = old.endpoints(index).filter_map(|end| before.endpoint_position(end)).any(|at| landed.contains(&(at.x_nm, at.y_nm)));
+            if !requested && contacts.any(|end| new.net_index_for_endpoint(end) == Some(net)) {
                 stray.insert(index);
             }
         }

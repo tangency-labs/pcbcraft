@@ -379,3 +379,44 @@ fn sliding_a_leg_onto_a_label_is_refused_with_a_warm_graph() {
     assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error}");
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
+
+/// A requested end may land on a power pin: dragging a loose wire so that its requested ends
+/// reach R1's pin 2 and a GND marker's pin joins R1–R2 to GND as asked, although the marker
+/// names the route there even without the request (#1959).
+#[test]
+fn requested_ends_may_land_on_a_power_pin() {
+    let (mut session, _) = one_wired_net();
+    let gnd = session.libraries().latest_symbol("power", "gnd").unwrap();
+    let place = |session: &mut Session, at: Point| {
+        let digest = crate::library::sources::symbol_digest(&gnd).unwrap();
+        let params = json!({"library":"power","definition":"gnd","definition_revision":gnd.revision(),"definition_digest":digest,"x_nm":at.x_nm,"y_nm":at.y_nm});
+        run(session, PLACE_SYMBOL, params).unwrap();
+        session.project().unwrap().symbols().last().unwrap().pins()[0]
+    };
+    // Where the marker's pin sits relative to where it is placed.
+    let probe = grid(60, 60);
+    let pin = place(&mut session, probe);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let (dx, dy) = (pin.x_nm - probe.x_nm, pin.y_nm - probe.y_nm);
+    let target = grid(4, 30);
+    let pin = place(&mut session, Point { x_nm: target.x_nm - dx, y_nm: target.y_nm - dy });
+    assert_eq!(pin, target);
+    run(&mut session, DRAW_WIRE, json!({"from": at(40, 0), "to": at(40, 30), "bends": []})).unwrap();
+    let project = session.project().unwrap();
+    let wire = project.wires().last().unwrap();
+    let ends: Vec<_> = wire
+        .endpoints()
+        .into_iter()
+        .filter_map(|end| match end {
+            WireEndpoint::Junction(id) => Some(format!("junction-{id}")),
+            _ => None,
+        })
+        .collect();
+    let params = json!({"wire": wire.id(), "at": at(40, 10), "to": at(4, 10), "connect_ends": ends});
+    run(&mut session, crate::MOVE_WIRE_SEGMENT, params).unwrap();
+    let project = session.project().unwrap();
+    let graph = project.connectivity();
+    let r1 = graph.net_index_for(project.symbols()[0].terminals()[1]);
+    let marker = graph.net_index_for(project.symbols().last().unwrap().terminals()[0]);
+    assert!(r1.is_some() && r1 == marker, "R1 pin 2 joins GND");
+}
