@@ -50,15 +50,19 @@ app ID `io.tangencylabs.pcbcraft`, the desktop entry's name, so task managers
 show that icon and pin the installed launcher. To use the tarball, extract it and run
 `./pcbcraft` from the extracted directory.
 
-On Windows, open the MSI to install PCBcraft for all users in
-`Program Files\PCBcraft`. It needs an administrator, adds a Start menu shortcut
-and puts `pcbcraft` and `pcbcraft-cli` on the system `PATH`. A newer MSI replaces
-the installed version in the same folder, and **Settings > Apps** removes it.
-`msiexec /i <file>.msi /qn` installs silently. Nightlies and release candidates
+On Windows, open the MSI and choose who to install PCBcraft for: only you, in
+`%LocalAppData%\Programs\PCBcraft`, or everyone, in `Program Files\PCBcraft`,
+which needs an administrator. It adds a Start menu shortcut and puts `pcbcraft`
+and `pcbcraft-cli` on your own or the system `PATH`. A newer MSI replaces the
+installed version in the same folder, and **Settings > Apps** removes it.
+`msiexec /i <file>.msi /qn` installs silently for the current user, and with
+`ALLUSERS=1` for everyone; deployment tools that run as the system account need
+that. An update must use the scope of the installed copy: the wizard preselects
+it, and a run in the other scope stops without changing anything. Nightlies and release candidates
 install under their release's number, so any package of that version replaces
 another. The MSI is unsigned, so SmartScreen may warn as it does for the ZIP.
-Packaging installs the MSI on its runner, runs the installed CLI, reinstalls
-it and checks that uninstalling leaves nothing behind.
+Packaging installs the MSI on its runner in each scope, runs the installed CLI,
+reinstalls it and checks that uninstalling leaves nothing behind.
 
 The title bar, browser favicon and packaged icons use the approved PCBcraft
 green/gold board-stack logo. The macOS bundle includes its ICNS. Artwork sources
