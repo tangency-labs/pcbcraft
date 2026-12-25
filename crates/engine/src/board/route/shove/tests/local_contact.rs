@@ -3,7 +3,7 @@
 //! two already had; the planner holds its displacements to that same rule. Every case here
 //! plans on the bundled dual-led example and submits the plan unchanged to `pcb.add_tracks`.
 use super::*;
-use crate::board::route::PLAN_ROUTE;
+use crate::board::{clearance::ObjectKind, route::PLAN_ROUTE};
 
 /// The bundled two-layer example board.
 fn dual_led() -> Session {
@@ -82,13 +82,20 @@ fn a_push_into_new_contact_with_its_own_net_is_blocked_and_names_the_copper() {
     assert_eq!(blocked["outcome"]["kind"], "blocked", "{blocked}");
     assert_eq!(displaced(&blocked), 0, "{blocked}");
     let name = blocked["blocker"].as_str().unwrap_or_else(|| panic!("no blocker: {blocked}"));
-    let query = query(&s);
-    let blocker = query.objects().iter().find(|object| object.name == name).unwrap_or_else(|| panic!("unknown blocker {name}"));
-    assert_eq!(blocker.intended_nets.len(), 1, "{name} is copper of one net");
 
     let merged = plan(&mut s, top, from, to, "shove", "orthogonal", true);
     assert!(reached(&merged), "{merged}");
     assert_eq!(displaced(&merged), 1, "{merged}");
+    // The blocker is the pad in the way, on the one net of the track the push moves: not the
+    // pushed track itself and not copper of another net.
+    let pushed = merged["replacements"][0]["track"].as_str().unwrap_or_else(|| panic!("no pushed track: {merged}"));
+    let query = query(&s);
+    let copper = |name: &str| query.objects().iter().find(|object| object.name == name).unwrap_or_else(|| panic!("unknown copper {name}"));
+    let (blocker, pushed) = (copper(name), copper(pushed));
+    assert_eq!(blocker.kind, ObjectKind::Pad, "{name} is a pad");
+    assert_eq!(pushed.kind, ObjectKind::Track);
+    assert_eq!(pushed.intended_nets.len(), 1, "the pushed track has one net");
+    assert_eq!(blocker.intended_nets, pushed.intended_nets, "{name} is on the pushed track's net");
     place(&mut s, &merged).unwrap_or_else(|error| panic!("{error:?}: {merged}"));
 }
 
