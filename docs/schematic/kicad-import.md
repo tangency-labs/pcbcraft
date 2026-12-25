@@ -211,6 +211,15 @@ require mixed curve support.
 
 The report names footprints whose artwork was left out and lists omitted
 manufacturing settings.
+
+KiCad can leave out a plated pad's copper on layers where nothing connects
+(`remove_unused_layers`). PCBcraft keeps a pad's copper on every layer the pad is on, so the
+import adds it back. The report names those pads, up to 100 in one entry, and the layers.
+Check tracks that run close to those holes: the design check reports any that are now too
+close, and a track of another net that touches the added copper stops the import with the
+pad's name. A board with too much copper near those pads to work this out gets only a count of
+them, and no pad's name when the import stops.
+
 The converter preserves straight tracks, circular tracks and through vias with
 their source positions, sizes and copper layer assignments. Routed copper gets its
 net from the pads it reaches. The import checks those contacts against the KiCad
