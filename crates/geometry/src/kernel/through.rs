@@ -1,7 +1,5 @@
 //! Through openings of the board substrate: join the ones that overlap, cut them and extrude.
 
-use std::collections::VecDeque;
-
 use solidcore_ops::{Body, BooleanOp, prism};
 use solidcore_record::{Loop2, Plane, Region2, Vec2};
 
@@ -136,36 +134,40 @@ fn overlapping(openings: &[Through]) -> Vec<Vec<usize>> {
     let widest = shapes.iter().map(|shape| shape.extent_x()).fold(0.0, f64::max);
     let mut order: Vec<_> = (0..shapes.len()).collect();
     order.sort_by(|&a, &b| shapes[a].min_x().total_cmp(&shapes[b].min_x()));
-    let mut neighbors = vec![Vec::new(); shapes.len()];
+    // Overlapping openings share a root, the first of them in the input. Only the roots are kept,
+    // not the pairs, which can be as many as the square of the openings.
+    let mut parents: Vec<_> = (0..shapes.len()).collect();
     for (visited, &index) in order.iter().enumerate() {
         let shape = shapes[index];
         for &other in order[..visited].iter().rev().take_while(|&&other| shape.min_x() - shapes[other].min_x() <= widest) {
             if path_distance(shape.path(), shapes[other].path()) < shape.radius + shapes[other].radius - OVERLAP_NM {
-                neighbors[index].push(other);
-                neighbors[other].push(index);
+                let (a, b) = (root(&mut parents, index), root(&mut parents, other));
+                parents[a.max(b)] = a.min(b);
             }
         }
     }
-    let mut seen = vec![false; shapes.len()];
-    let mut groups = Vec::new();
-    for start in 0..shapes.len() {
-        if std::mem::replace(&mut seen[start], true) {
-            continue;
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut places = vec![0; shapes.len()];
+    for index in 0..shapes.len() {
+        let first = root(&mut parents, index);
+        if first == index {
+            places[index] = groups.len();
+            groups.push(vec![index]);
+        } else {
+            groups[places[first]].push(index);
         }
-        let mut group = vec![start];
-        let mut queue = VecDeque::from([start]);
-        while let Some(index) = queue.pop_front() {
-            for &next in &neighbors[index] {
-                if !std::mem::replace(&mut seen[next], true) {
-                    group.push(next);
-                    queue.push_back(next);
-                }
-            }
-        }
-        group.sort_unstable();
-        groups.push(group);
     }
     groups
+}
+
+/// The root of `index`, the only member of its group that is its own parent. Shortens the path
+/// it follows, so later look-ups stay fast.
+fn root(parents: &mut [usize], mut index: usize) -> usize {
+    while parents[index] != index {
+        parents[index] = parents[parents[index]];
+        index = parents[index];
+    }
+    index
 }
 
 #[cfg(test)]
