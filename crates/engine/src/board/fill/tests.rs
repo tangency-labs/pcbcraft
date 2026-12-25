@@ -38,6 +38,7 @@ fn pour_center_avoids_concavities_holes_and_removed_copper() {
         islands: vec![Island { region, mesh, contacts: vec![] }],
         dropped: 0,
         removed: vec![],
+        edge_clearance_nm: 0,
         clearance_nm: 0,
     };
     let target = pour_center(&zone, Some(&fill)).unwrap();
@@ -567,7 +568,7 @@ fn curved_silkscreen_does_not_block_zone_fill() {
 }
 
 /// Author the same closed circle on the selected layer to isolate layer purpose in fill.
-fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
+pub(super) fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
     let layer = view(s).layers().into_iter().find(|layer| layer.purpose == purpose).unwrap().id;
     let points = [Point { x_nm: 9_000_000, y_nm: 15_000_000 }, Point { x_nm: 11_000_000, y_nm: 15_000_000 }];
     let center = Point { x_nm: 10_000_000, y_nm: 15_000_000 };

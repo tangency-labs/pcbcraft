@@ -223,6 +223,22 @@ pub(super) fn zone_clearance_rules(view: BoardView<'_>, net: Uuid) -> Result<(i6
     Ok((minimum, classes))
 }
 
+/// Board-edge clearance for the copper of one zone net: the larger of `board_rule_nm` and the
+/// largest `edge_clearance_nm` of the classes bound to that net. Like [`zone_clearance_rules`]
+/// it reads the net registry directly, so a zone net with no projected PCB membership keeps its
+/// class rule. A net without a class edge rule, or with no registry record, gets `board_rule_nm`.
+pub(super) fn zone_edge_clearance_nm(view: BoardView<'_>, net: Uuid, board_rule_nm: i64) -> i64 {
+    let project = view.project();
+    let catalog = project.net_classes();
+    project
+        .net_registry
+        .record(net)
+        .into_iter()
+        .flat_map(|record| record.class_bindings.iter())
+        .filter_map(|binding| catalog.get(binding.class)?.rules.get(&Property::EdgeClearanceNm).copied())
+        .fold(board_rule_nm, i64::max)
+}
+
 /// Deduplicated object policies explain each finding/query without copying complete rule
 /// contributions into every geometric pair. Indices are local to this captured result.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
