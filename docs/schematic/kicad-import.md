@@ -18,7 +18,8 @@ and names every problem it finds, so one attempt shows what to fix (see
 - **Desktop:** choose **File → Import…** or **Import…** on Home. Select **Choose file…**
   to open the picker, which lists KiCad projects, schematics and boards. A root `.kicad_sch` imports
   its schematic hierarchy. A `.kicad_pro` also finds its same-name board
-  and imports supported board limits and default routing sizes. If the
+  and imports supported board limits, default routing sizes and
+  [net classes](#net-classes). If the
   schematic is missing, the picker asks where to find it. A standalone
   `.kicad_pcb` opens directly in PCB Layout. During conversion, the progress
   bar counts items in the current stage. Hierarchical imports also show
@@ -67,7 +68,8 @@ touch, so the saved files differ only where the board does
 | Layers, stackup, materials | The copper layers, physical stackup, finished thickness or use of adhesive layers change |
 | Tracks, arcs, vias and zones with a KiCad ID | That KiCad ID changes; older 8-digit IDs count too |
 | Other tracks, arcs, vias and zones; board drawings | That record's own content changes. Identical records are told apart by their order |
-| Nets saved for zones and vias | The pad that identifies the net changes |
+| Nets saved for zones, vias and net classes | The pad that identifies the net changes |
+| Net classes | The project ID or the class name changes; a combined class follows the names it combines and their order |
 | Footprint library pin | Any imported footprint, or the bytes (SHA-256) of a resolved 3D model, changes. Moving a footprint or track does not change it |
 
 A standalone board import derives its project ID from the whole board text, so
@@ -243,6 +245,34 @@ thicknesses if all are known. It retains matching material and electrical
 values and reports any differences, along with omitted coating details and
 manufacturing options. A detailed stack that conflicts with the
 copper layer order is refused. Missing physical dimensions stay unspecified.
+
+### Net classes
+
+Choosing a `.kicad_pro` imports its named net classes and assigns them to the board's nets,
+so the design check applies each class's clearance. A class keeps its clearance, and its
+track width, via diameter and via drill become the preferred routing sizes. Sizes below the
+board's own minimums are raised to them. A clearance or size outside PCBcraft's limits is left
+out, so the class doesn't set it, and the report names it. `Default` becomes the board's default
+rules.
+
+Nets are matched by their KiCad names on the board, from the exact assignments and the
+patterns in the project file. A pattern works as a `*`/`?` wildcard, as a regular expression
+and as a bus name such as `D[0..7]`. The report names a pattern that uses an expression the
+import can't read, such as `(A|B)_.*`, because it may cover more nets than were assigned. It
+also names the classes whose patterns take too much work to compare with the net names.
+Without a board, the classes are created and the report says their nets weren't assigned.
+
+KiCad orders the classes of one net by priority and takes each value from the first class
+that sets it. PCBcraft's classes have no order and the largest clearance applies. When the
+two would differ, the net gets one combined class with the values KiCad uses, named after
+its classes in that order, such as `Hi + Lo`, and the report says so. Later edits to `Hi`
+don't change it. A project that already holds 256 classes has no room for a combined one, so the
+net keeps its separate classes: the largest clearance applies, their routing sizes can conflict,
+and the report says so.
+
+A class clearance below the board default can't loosen it, so those nets keep the default
+and the report names the class. Differential-pair and microvia sizes are left out. A net
+with a single pad and no name can't hold a class and is counted in the report.
 
 ### Project library
 

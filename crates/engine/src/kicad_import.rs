@@ -22,6 +22,7 @@ pub mod board;
 mod buses;
 mod drawings;
 pub mod hierarchy;
+mod net_classes;
 mod notes;
 pub mod project_settings;
 pub mod symbol_library;
