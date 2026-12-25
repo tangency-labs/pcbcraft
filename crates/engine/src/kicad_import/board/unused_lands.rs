@@ -73,7 +73,7 @@ struct Piece {
 impl<'a> AddedLands<'a> {
     /// Find them on a board with these `copper` layers, ordered front to back. Records far outside
     /// native bounds are passed over, since they refuse the import anyway. A board that needs more
-    /// than [`MAX_STEPS`] gets no layers, only a count of its pads for the report.
+    /// than [`MAX_STEPS`] gets no layers, only a count of the pads that may gain copper.
     pub(super) fn find(footprints: &'a [Footprint], routes: &[Route], names: &'a BTreeMap<u32, String>, copper: &[String]) -> Self {
         Self::find_within(footprints, routes, names, copper, MAX_STEPS)
     }
@@ -138,7 +138,8 @@ impl<'a> AddedLands<'a> {
             }
         }
         if over.get() {
-            return Self { unmeasured: lands.len(), ..Self::default() };
+            // Pads already found to keep all their copper gain none.
+            return Self { unmeasured: lands.iter().filter(|land| !land.layers.is_empty()).count(), ..Self::default() };
         }
         Self { lands, index: Some(index), unmeasured: 0 }
     }
@@ -680,6 +681,19 @@ mod tests {
             found.report(&copper, &mut report);
             let notes: Vec<_> = report.notes().collect();
             assert!(matches!(notes[..], [(note, 1)] if note.contains(expected)), "{layer} {limit}: {notes:?}");
+        }
+        // A pad found to keep all its copper before the work runs out isn't counted. Both pads take a
+        // step, the two tracks that keep J1's lands 50 each, and the last track goes past the limit.
+        let second = format!(
+            r#"(footprint "T:P" (layer "F.Cu") (at 150 150) (property "Reference" "J2")
+            (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu") {REMOVE} (net 1 "A")))"#
+        );
+        let tracks = [("110 110", "120 110", "In1.Cu"), ("110 110", "120 110", "In2.Cu"), ("130 130", "140 130", "In1.Cu")]
+            .map(|(start, end, layer)| track(start, end, layer));
+        let source = pcbcraft_kicad::board::read_board(&board(REMOVE, &(second + &tracks.concat()))).unwrap();
+        for (limit, count) in [(101, 2), (102, 1)] {
+            let found = AddedLands::find_within(&source.footprints, &source.routes, &source.net_names, &copper, limit);
+            assert_eq!(found.unmeasured, count, "{limit}");
         }
         // Naming the pad a track touches takes one step for each and 4 * 4 to measure them.
         let near = r#"(segment (start 100 110.9) (end 120 110.9) (width 0.25) (layer "In1.Cu") (net 2))"#;
