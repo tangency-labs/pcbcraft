@@ -1257,6 +1257,8 @@ pub(super) fn show(
                 paint_line(line, net_id, false, false);
             }
         }
+    } else if state.force_vectors_visible() && ratsnest.is_some() && shown.is_some() {
+        state.live_ratsnest_cache.clear_route();
     } else {
         state.live_ratsnest_cache.clear();
     }
@@ -1438,6 +1440,55 @@ pub(super) fn show(
     crate::board_tracks::paint_collisions(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
     if !pad_outlines.is_empty() {
         p.extend(pad_outlines);
+    }
+    // Force vectors are advice over the placed parts, from each footprint's origin to where its
+    // airwires would be shortest. A footprint being moved shows its live airwires instead.
+    if state.force_vectors_visible()
+        && let Some(ratsnest) = &ratsnest
+    {
+        let draft_footprint = shown.map(|draft| draft.footprint.as_str());
+        let forces = state.placement_forces(project, ratsnest, footprints, draft_footprint);
+        // A single-part draft leaves the accepted ratsnest unchanged. Stationary parts on any
+        // net affected by the draft would otherwise keep stale arrows pointing at the old pose,
+        // unlike those in a group preview.
+        let mut dependents = BTreeSet::new();
+        if let Some(draft) = shown {
+            if let Some(footprint) = footprints.iter().find(|footprint| footprint.id == draft.footprint) {
+                let affected = state.live_ratsnest_cache.move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
+                if !affected.is_empty() {
+                    for line in &ratsnest.lines {
+                        if affected.binary_search(&line.net).is_ok() {
+                            dependents.insert(line.from.footprint.as_str());
+                            dependents.insert(line.to.footprint.as_str());
+                        }
+                    }
+                    let conn = connectivity.as_deref();
+                    for fp in footprints {
+                        if fp.pads.iter().any(|pad| {
+                            let hit = |net| affected.binary_search(&net).is_ok();
+                            pad.net_membership.is_some_and(hit) || conn.and_then(|c| c.pad_membership(&fp.id, &pad.number)).is_some_and(hit)
+                        }) {
+                            dependents.insert(fp.id.as_str());
+                        }
+                    }
+                }
+            } else {
+                state.live_ratsnest_cache.clear_move();
+                for line in &ratsnest.lines {
+                    if line.from.footprint == draft.footprint {
+                        dependents.insert(line.to.footprint.as_str());
+                    } else if line.to.footprint == draft.footprint {
+                        dependents.insert(line.from.footprint.as_str());
+                    }
+                }
+            }
+        }
+        for force in forces.iter() {
+            if force.length_nm == 0 || state.is_moving_footprint(draft_footprint, &force.footprint) || dependents.contains(force.footprint.as_str()) {
+                continue;
+            }
+            board::force_vector(&p, camera.screen(force.position, rect), camera.screen(force.target, rect));
+        }
     }
     // Dimensions follow a moved footprint's shown pose, as its airwires do.
     let moved = shown.and_then(|draft| Some((draft, footprints.iter().find(|footprint| footprint.id == draft.footprint)?)));

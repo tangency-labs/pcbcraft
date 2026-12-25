@@ -78,7 +78,7 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
         super::net_pins::NetScope::WiredOrNamed,
         screen,
         |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(((), false)),
-        |(), kind| is_receiver(kind),
+        |(), pin| is_receiver(pin.electrical_type),
         |(), net| Finding {
             key: net.key,
             rule: RULE_ID,
