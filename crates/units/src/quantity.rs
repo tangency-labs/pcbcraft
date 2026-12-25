@@ -7,7 +7,8 @@ const ENGINEERING_PREFIXES: [(&str, i32); 13] =
     [("a", -18), ("f", -15), ("p", -12), ("n", -9), ("µ", -6), ("m", -3), ("", 0), ("k", 3), ("M", 6), ("G", 9), ("T", 12), ("P", 15), ("E", 18)];
 impl Quantity {
     /// Normalize unit-aware input into an exact base-unit value. Prefixes are case-sensitive;
-    /// omitted units use this quantity, and incompatible units or excess precision are rejected.
+    /// omitted units use this quantity, and incompatible units, excess precision or a negative
+    /// value of an unsigned quantity (see [`Quantity::signed`]) are rejected.
     pub fn parse(self, text: &str) -> Result<CanonicalQuantity, String> {
         if text.len() > 128 {
             return Err("Quantity input exceeds 128 bytes.".into());
@@ -30,7 +31,33 @@ impl Quantity {
                 .ok_or_else(|| format!("Expected {} or a compatible SI-prefixed unit.", self.unit()))?
         };
         let value = normalized_decimal(number, shift)?;
+        if value.starts_with('-') && !self.signed() {
+            return Err(format!("A {} cannot be negative.", self.noun()));
+        }
         CanonicalQuantity::new(value, self.unit())
+    }
+
+    /// Whether input may carry a minus sign. Resistance, capacitance and inductance of a part
+    /// cannot be negative; quantities such as voltage, current or temperature can.
+    pub const fn signed(self) -> bool {
+        !matches!(self, Self::Resistance | Self::Capacitance | Self::Inductance)
+    }
+
+    /// The quantity's name in a sentence, such as "resistance".
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Resistance => "resistance",
+            Self::Capacitance => "capacitance",
+            Self::Inductance => "inductance",
+            Self::Voltage => "voltage",
+            Self::Current => "current",
+            Self::Power => "power",
+            Self::Frequency => "frequency",
+            Self::Time => "time",
+            Self::Length => "length",
+            Self::Temperature => "temperature",
+            Self::Ratio => "ratio",
+        }
     }
 }
 

@@ -119,7 +119,7 @@ fn atto_through_exa_inputs_preserve_precision_and_scientific_notation() {
         (Quantity::Capacitance, "1.001fF", "0.000000000000001001", "1.001 fF"),
         (Quantity::Capacitance, "999.999fF", "0.000000000000999999", "999.999 fF"),
         (Quantity::Capacitance, "1000fF", "0.000000000001", "1 pF"),
-        (Quantity::Capacitance, "-1f", "-0.000000000000001", "-1 fF"),
+        (Quantity::Voltage, "-1f", "-0.000000000000001", "-1 fV"),
         (Quantity::Capacitance, "1F", "1", "1 F"),
         (Quantity::Current, "1A", "1", "1 A"),
         (Quantity::Current, "1aA", "0.000000000000000001", "1 aA"),
@@ -148,4 +148,18 @@ fn atto_through_exa_inputs_preserve_precision_and_scientific_notation() {
     let maximum = CanonicalQuantity::new("999999999999999999999999999999999999", "Hz").unwrap();
     assert_eq!(maximum.display(), "999999999999999999.999999999999999999 EHz");
     assert_eq!(Quantity::Frequency.parse(&maximum.display()).unwrap(), maximum);
+}
+
+/// A part's resistance, capacitance or inductance cannot be negative, so such input is refused;
+/// a negative zero is zero, and signed quantities keep their sign (#1964).
+#[test]
+fn unsigned_quantities_refuse_a_negative_value() {
+    for (quantity, input) in [(Quantity::Resistance, "-5"), (Quantity::Capacitance, "-1k"), (Quantity::Inductance, "-10 µH")] {
+        let refusal = quantity.parse(input).unwrap_err();
+        assert!(refusal.ends_with("cannot be negative."), "{input}: {refusal}");
+    }
+    assert_eq!(Quantity::Resistance.parse("-0 Ω").unwrap().value(), "0");
+    for (quantity, input) in [(Quantity::Voltage, "-5"), (Quantity::Current, "-1 mA"), (Quantity::Temperature, "-40")] {
+        assert!(quantity.parse(input).unwrap().value().starts_with('-'), "{input}");
+    }
 }
