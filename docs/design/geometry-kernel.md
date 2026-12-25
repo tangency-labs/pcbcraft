@@ -113,7 +113,10 @@ Round through pad and via drills are removed at their resolved
 board centres, using drill rather than copper-land diameters. Circular footprint
 non-plated holes are removed at their resolved board centres using their
 finished diameters. The substrate uses the placed profiles of both plated and
-non-plated through slots.
+non-plated through slots. Drills and slots that overlap are joined into one
+opening before they are cut. If the kernel still cannot build the board, it tries
+each group of overlapping holes on its own, and the error gives the positions of
+those it cannot cut.
 
 The solid is in the shared board/1 frame: the origin at board zero, +X along
 board X, +Y along board −Y, and Z = 0 at the finished top surface. The body spans

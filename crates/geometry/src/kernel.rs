@@ -42,11 +42,11 @@ pub(crate) fn cuboid(origin: [f64; 3], size: [f64; 3]) -> Result<KernelBody> {
     guard("cuboid", || solidcore_ops::make_box(origin, size).map(|b| KernelBody(b, Default::default())).map_err(|e| ops_error("cuboid", e)))
 }
 
-/// Extrude the resolved material regions after subtracting the union of round drill profiles
-/// in the same XY plane. Keep the circular boundaries analytic until tessellation.
+/// Extrude the resolved material regions after subtracting the union of the drill and slot
+/// profiles in the same XY plane, with overlapping openings joined first (see [`through`]).
+/// Keep the circular boundaries analytic until tessellation.
 pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots: &[SlotDrill], thickness_nm: i64) -> Result<KernelBody> {
-    use solidcore_ops::{BooleanOp, prism};
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use solidcore_record::{Loop2, Region2, Vec2};
 
     fn xy(BoardPoint([x, y]): BoardPoint) -> Vec2 {
         Vec2 { x: x as f64 / NM_PER_MM as f64, y: y as f64 / NM_PER_MM as f64 }
@@ -68,26 +68,10 @@ pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots:
     guard("build board substrate", || {
         let regions: Vec<_> =
             regions.iter().map(|r| Region2 { outer: polygon(&r.outer, true), holes: r.holes.iter().map(|h| polygon(h, false)).collect() }).collect();
-        let mut drills: Vec<_> = drills
-            .into_iter()
-            .map(|d| Region2 { outer: Loop2::circle(xy(d.center), d.diameter_nm as f64 / (2.0 * NM_PER_MM as f64)), holes: Vec::new() })
-            .collect();
         let slots: BTreeSet<_> = slots.iter().copied().collect();
-        for slot in slots {
-            drills.extend(slot.profile()?.into_profiles());
-        }
-        let remaining = if drills.is_empty() {
-            regions
-        } else {
-            prism::planar_regions_boolean(&regions, &drills, BooleanOp::Subtract, prism::EXTRUDE_TOLERANCE)
-                .map_err(|e| ops_error("subtract board drills", e))?
-        };
-        if remaining.is_empty() {
-            return Err(GeometryError::new(ErrorCode::InvalidParams, "through drills remove all board material"));
-        }
-        prism::extrude_planar_regions(&Plane::XY, &remaining, 0.0, thickness_nm as f64 / NM_PER_MM as f64)
-            .map(|b| KernelBody(b, Default::default()))
-            .map_err(|e| ops_error("extrude board substrate", e))
+        let openings =
+            drills.into_iter().map(through::Through::round).chain(slots.into_iter().map(through::Through::slot)).collect::<Result<Vec<_>>>()?;
+        through::cut(&regions, &openings, thickness_nm).map(|b| KernelBody(b, Default::default()))
     })
 }
 
@@ -292,6 +276,7 @@ const BASE_EXPANSION_WORK: u64 = 10 * MAX_PLACEMENTS;
 /// bounding work amplification linearly in input size, including the pinned walk's link scans.
 const WORK_PER_ENTITY: u64 = 1_000;
 
+mod through;
 mod trims;
 
 /// The named bodies of a STEP text, where its product structure places them, and the solid items
