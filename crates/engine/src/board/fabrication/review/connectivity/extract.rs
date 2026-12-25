@@ -282,16 +282,15 @@ fn convex(points: &[[i64; 2]]) -> bool {
 
 /// The material of one plotted mark, or `None` for a mark with no area, such as a collapsed
 /// region. A stroke with equal ends is a circle; otherwise it is a capsule with round caps. A
-/// strip is a rectangle with square ends.
+/// strip is a rectangle with square ends, its corners rounded to whole nanometres no farther from
+/// the ends than half its width (see [`strip_offset`]).
 fn region(mark: &Mark) -> pcbcraft_geometry::Result<Option<Regions>> {
     let xy = |p: &Point| [p.x_nm, p.y_nm];
     match mark {
         Mark::Stroke { ends: [a, b], diameter_nm } if a == b => Regions::circle(xy(a), *diameter_nm).map(Some),
         Mark::Stroke { ends: [a, b], diameter_nm } => Regions::rounded_core(&[xy(a), xy(b)], *diameter_nm as f64 / 2.).map(Some),
         Mark::Strip { ends: [a, b], width_nm } => {
-            let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
-            let scale = *width_nm as f64 / 2. / dx.hypot(dy);
-            let (nx, ny) = ((-dy * scale).round() as i64, (dx * scale).round() as i64);
+            let [nx, ny] = strip_offset(*a, *b, *width_nm);
             polygon(&[[a.x_nm + nx, a.y_nm + ny], [b.x_nm + nx, b.y_nm + ny], [b.x_nm - nx, b.y_nm - ny], [a.x_nm - nx, a.y_nm - ny]])
         }
         Mark::Rectangle { center, size_nm } => Regions::centered_rectangle(*size_nm)?.place_profile(xy(center)).map(Some).ok_or_else(|| {
@@ -299,6 +298,45 @@ fn region(mark: &Mark) -> pcbcraft_geometry::Result<Option<Regions>> {
         }),
         Mark::Polygon(points) => polygon(&points.iter().map(xy).collect::<Vec<_>>()),
     }
+}
+
+/// The whole-nanometre offset from a strip's centre line to its left side: the perpendicular of
+/// length `width_nm / 2`, rounded to the nearest nanometre and then, if that made it longer than
+/// half the width, shortened one nanometre at a time along its larger component until it is not.
+/// A strip so narrow that shortening would leave no offset at all keeps the rounded offset; if
+/// that is zero too, as for a 1 nm diagonal strip, it takes one nanometre along the larger
+/// component of the perpendicular. A positive width therefore never collapses to absent copper.
+/// The ends must differ.
+///
+/// The strip's corners therefore never lie outside the circles of the same width centred on its
+/// ends. Rounded-rectangle and stroked polygon pads draw exactly those circles at the strip ends,
+/// so a corner rounded outward pokes a fraction of a nanometre past its circle, leaving a stub
+/// edge and a gap between the strip side and the circle that are both below the geometry
+/// tolerance. The layer union can then split the pad from a track it plainly overlaps. A corner
+/// on or inside the circle gives an exact tangency or a clean crossing instead.
+pub(super) fn strip_offset(a: Point, b: Point, width_nm: i64) -> [i64; 2] {
+    let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+    let scale = width_nm as f64 / 2. / dx.hypot(dy);
+    let rounded = [(-dy * scale).round() as i64, (dx * scale).round() as i64];
+    let mut offset = rounded;
+    let limit = i128::from(width_nm).pow(2);
+    // Rounding lengthens the offset by under a nanometre, so this runs at most a few times and
+    // stops by the zero offset at the latest.
+    while 4 * (i128::from(offset[0]).pow(2) + i128::from(offset[1]).pow(2)) > limit {
+        let larger = usize::from(offset[1].abs() > offset[0].abs());
+        offset[larger] -= offset[larger].signum();
+    }
+    if offset != [0, 0] {
+        return offset;
+    }
+    if rounded != [0, 0] || width_nm <= 0 {
+        return rounded;
+    }
+    let perpendicular = [-dy, dx];
+    let larger = usize::from(perpendicular[1].abs() >= perpendicular[0].abs());
+    let mut unit = [0, 0];
+    unit[larger] = perpendicular[larger].signum() as i64;
+    unit
 }
 
 /// A polygon from distinct vertices, or `None` when repeated or collinear vertices leave no area.

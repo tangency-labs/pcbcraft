@@ -1066,6 +1066,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::region::INSPECT_REGION
                 | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
+                | pcbcraft_engine::board::placement_forces::PLACEMENT_FORCES
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::statistics::STATISTICS
                 | pcbcraft_engine::board::mass::BOARD_MASS
