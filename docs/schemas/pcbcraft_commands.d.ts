@@ -335,6 +335,7 @@ export interface CommandSignatures {
   /** Window command. */
   "app.set_preferences"(options: {
     "autosave_minutes"?: (0 | 1 | 5 | 10);
+    "board_crosshair"?: ("small" | "full_window");
     "board_grid_style"?: ("off" | "dots" | "lines");
     "board_grid_visible"?: boolean;
     "builtin_basic_components"?: boolean;

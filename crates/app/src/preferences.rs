@@ -9,6 +9,7 @@ type Overrides = std::collections::BTreeMap<String, Vec<String>>;
 /// and shortcut overrides at open or last Apply, never the live shortcut draft.
 pub(crate) type Rollback = (Preferences, Preferences, Overrides);
 use pcbcraft_chrome::canvas_scheme::{self, CanvasScheme};
+use pcbcraft_chrome::cursor::Crosshair;
 use pcbcraft_chrome::{
     canvas_scheme_picker, grid,
     i18n::{self, LanguageChoice},
@@ -174,6 +175,9 @@ pub struct Preferences {
     /// Display style for every PCB view. Off is the default, including for older saved settings.
     /// Schematic views retain their dot grid; snap spacing stays independent in each view.
     pub board_grid_style: grid::Style,
+    /// How every PCB view marks the pointer: the small cross, or lines across the whole canvas
+    /// through the snapped point. Small is the default, including for older saved settings.
+    pub board_crosshair: Crosshair,
     /// Distinguish unconfirmed click-to-place previews with screen-space diagonal hatching across
     /// PCB Layout, Schematic Editor, and Footprint & Symbol Editors. Off by default.
     pub hatch_unconfirmed_previews: bool,
@@ -260,6 +264,7 @@ impl Default for Preferences {
             schematic_canvas_color_dark: None,
             board_grid_visible: true,
             board_grid_style: grid::Style::Off,
+            board_crosshair: Crosshair::Small,
             hatch_unconfirmed_previews: false,
             schematic_grid_nm: grid::SCHEMATIC_SPACING_DEFAULT_NM,
             board_grid_nm: grid::BOARD_SPACING_DEFAULT_NM,
@@ -1220,6 +1225,7 @@ fn restore_page_defaults(preferences: &mut Preferences, handle: &str) {
             preferences.schematic_canvas_color_dark = defaults.schematic_canvas_color_dark;
             preferences.board_grid_visible = defaults.board_grid_visible;
             preferences.board_grid_style = defaults.board_grid_style;
+            preferences.board_crosshair = defaults.board_crosshair;
             preferences.hatch_unconfirmed_previews = defaults.hatch_unconfirmed_previews;
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
@@ -1436,6 +1442,16 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
                 preferences.set_grid_visible(true, style != grid::Style::Off);
             }
         });
+        settings::row_with_keywords(ui, "PCB crosshair", &["board", "layout", "cursor", "pointer", "full", "window", "align", "alignment"], |ui| {
+            settings::named_choice(
+                ui,
+                "PCB crosshair",
+                &mut preferences.board_crosshair,
+                &[(Crosshair::Small, "small", "Small cross"), (Crosshair::FullWindow, "full_window", "Full window")],
+                "preferences:board_crosshair",
+            );
+        });
+        settings::hint(ui, "Full window draws lines across the PCB canvas through the snapped pointer position, to line up distant objects.");
         settings::row_with_keywords(ui, "Grid opacity", &["transparency", "fade", "dots"], |ui| {
             grid::opacity_control(ui, &mut preferences.grid_opacity_percent);
         });
@@ -1931,6 +1947,7 @@ mod tests {
             schematic_canvas_color_dark: Some([35, 40, 50]),
             board_grid_visible: true,
             board_grid_style: grid::Style::Dots,
+            board_crosshair: Crosshair::FullWindow,
             hatch_unconfirmed_previews: true,
             schematic_grid_nm: 25 * grid::NM_PER_MIL,
             board_grid_nm: 10 * grid::NM_PER_MIL,
@@ -2088,6 +2105,11 @@ mod tests {
         assert_eq!(older.board_grid_style, grid::Style::Off);
         let future = Preferences::parse(r#"{"theme":"Light","board_grid_style":"FutureStyle"}"#);
         assert_eq!((future.theme, future.board_grid_style), (ThemeChoice::Light, grid::Style::Off));
+        // Settings saved before the crosshair choice, or with a later shape, keep the small cross.
+        assert_eq!(older.board_crosshair, Crosshair::Small);
+        let later = Preferences::parse(r#"{"theme":"Light","board_crosshair":"FutureShape"}"#);
+        assert_eq!((later.theme, later.board_crosshair), (ThemeChoice::Light, Crosshair::Small));
+        assert_eq!(Preferences::parse(r#"{"board_crosshair":"FullWindow"}"#).board_crosshair, Crosshair::FullWindow);
         assert_eq!(Preferences::parse(r#"{"panel_style":"Compact"}"#), Preferences::default());
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":101}").grid_opacity_percent, grid::OPACITY_DEFAULT);
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":-1}"), Preferences::default());
@@ -2354,6 +2376,7 @@ mod tests {
             schematic_canvas_color_dark: Some([35, 40, 50]),
             board_grid_visible: false,
             board_grid_style: grid::Style::Lines,
+            board_crosshair: Crosshair::FullWindow,
             hatch_unconfirmed_previews: true,
             schematic_grid_nm: 10 * grid::NM_PER_MIL,
             board_grid_nm: 25 * grid::NM_PER_MIL,

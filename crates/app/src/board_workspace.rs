@@ -1580,6 +1580,7 @@ impl PcbApp {
         let markers = view.board.drc.markers(view.board.target, &self.session);
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
+            crosshair: self.preferences.board_crosshair,
             counterparts: &counterparts,
             #[cfg(not(target_arch = "wasm32"))]
             reference: view

@@ -337,7 +337,7 @@ impl PcbApp {
 #[cfg(not(target_arch = "wasm32"))]
 mod live {
     use egui::Context;
-    use pcbcraft_chrome::{grid, units::Unit, workspace::Placement};
+    use pcbcraft_chrome::{cursor::Crosshair, grid, units::Unit, workspace::Placement};
     use pcbcraft_engine::{
         schematic::{MAX_CENTER_NM, Point},
         selection::Selection,
@@ -894,6 +894,7 @@ mod live {
     const WORKSPACES: &[&str] = &["schematic", "board"];
     const PLACEMENTS: &[&str] = &["here", "beside", "window"];
     const BOARD_GRIDS: &[&str] = &["off", "dots", "lines"];
+    const BOARD_CROSSHAIRS: &[&str] = &["small", "full_window"];
 
     /// Optional, so one call can change any subset; a call with none changes nothing.
     const fn setting(name: &'static str, summary: &'static str, kind: Kind) -> Param {
@@ -2138,6 +2139,11 @@ mod live {
                 setting("schematic_paper_color_dark", "Dark-theme custom sheet color: opaque #RRGGBB or null to follow the theme", Kind::Color),
                 setting("board_grid_visible", "Show the PCB grid; true overrides Off and zero opacity", Kind::Bool),
                 setting("board_grid_style", "How PCB views draw their grid", Kind::Choice(BOARD_GRIDS)),
+                setting(
+                    "board_crosshair",
+                    "How PCB views mark the pointer: small keeps the tool's small cross, full_window adds lines across the canvas through the snapped point",
+                    Kind::Choice(BOARD_CROSSHAIRS),
+                ),
                 setting("selection_follow", "Which views pan to reveal another view's selection", Kind::Choice(FOLLOW)),
                 setting("scroll", "What the mouse wheel does on the canvas", Kind::Choice(SCROLL)),
                 setting("reverse_zoom", "Reverse the wheel's zoom direction", Kind::Bool),
@@ -2397,6 +2403,10 @@ mod live {
                 grid::Style::Dots => "dots",
                 grid::Style::Lines => "lines",
             },
+            "board_crosshair": match preferences.board_crosshair {
+                Crosshair::Small => "small",
+                Crosshair::FullWindow => "full_window",
+            },
             "selection_follow": follow_name(preferences.selection_follow),
             "scroll": match preferences.navigation.scroll { ScrollAction::Zoom => "zoom", ScrollAction::Pan => "pan" },
             "reverse_zoom": preferences.navigation.reverse_zoom,
@@ -2479,6 +2489,9 @@ mod live {
                 "lines" => grid::Style::Lines,
                 _ => grid::Style::Off,
             };
+        }
+        if let Some(shape) = text("board_crosshair") {
+            preferences.board_crosshair = if shape == "full_window" { Crosshair::FullWindow } else { Crosshair::Small };
         }
         if let Some(outside) = params.get("schematic_grid_outside_paper").and_then(Value::as_bool) {
             preferences.schematic_grid_outside_paper = outside;
@@ -4454,7 +4467,7 @@ mod live {
             let update = |preferences: &Preferences, params: &Value| updated_preferences(preferences.clone(), params).unwrap();
             let changed = update(
                 &Preferences::default(),
-                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "keep_wires_on_delete": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
+                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "board_crosshair": "full_window", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "keep_wires_on_delete": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
             assert!(!changed.schematic_grid_outside_paper);
@@ -4462,6 +4475,7 @@ mod live {
             assert!(changed.navigation.middle_drag_zoom && changed.navigation.right_drag_pan);
             let inspected = inspect_preferences(&changed);
             assert_eq!(inspected["panel_style"], "compact");
+            assert_eq!(inspected["board_crosshair"], "full_window");
             assert_eq!(inspected["panel_placement"], "focused_pane");
             assert_eq!(inspected["middle_drag_zoom"], true);
             assert_eq!(inspected["right_drag_pan"], true);

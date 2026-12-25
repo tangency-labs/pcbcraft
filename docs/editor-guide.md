@@ -127,7 +127,7 @@ the project, its unsaved marker and Undo stay as they are.
 
 The app bar shows the project name and an unsaved marker beside **Undo**, **Redo**, and **Save** (**Download** in the
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
-pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, hatched unconfirmed previews, units), Navigation (whether the wheel
+pages for Appearance (theme, interface scale, panel style, PCB grid, PCB crosshair, grid opacity, schematic grid outside paper, hatched unconfirmed previews, units), Navigation (whether the wheel
 zooms or pans, zoom direction, speed and anchor, and how middle- and right-button drag behave), Views (selection following),
 a list of Shortcuts and, on the desktop, the AI page for the Assistant. The
 [schematic keyboard shortcuts](schematic/keyboard-shortcuts.md) page inventories the
@@ -242,6 +242,20 @@ be placed on the canvas around it. **Show grid
 outside paper** (on by default) continues the schematic grid there; turn it off
 for a clean surround. A new schematic starts with its whole sheet fitted into
 the editor viewport.
+
+**Appearance → PCB crosshair** chooses how PCB views mark the pointer. **Small
+cross** is the default and leaves each tool's own cursor as it is. **Full
+window** adds one horizontal and one vertical line across the whole PCB canvas,
+through the snapped pointer position, so a via, pad or part edge can be lined
+up with an object far away on the board. The lines are one point wide, take the
+cursor colour of the canvas scheme, follow the grid point the pointer snaps to
+(the pointer itself with grid snapping off) and, while routing or placing a
+via, the point a click would use. They stay full length through pan, zoom and a
+flipped view, and disappear when the pointer leaves the canvas. The choice is
+remembered between sessions and applies to all PCB views and windows; it
+changes no project data, snapping or Undo. The pair, bundle and corner-radius
+routing tools keep the lines on the grid point. The schematic and the symbol
+and footprint editors do not draw them.
 
 Under **Appearance → Schematic canvas**, **Paper background** defaults to
 **Uniform**: the page is the canvas colour. With **Dark** and **Light** the
