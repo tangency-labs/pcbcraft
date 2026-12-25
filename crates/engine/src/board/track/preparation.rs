@@ -455,6 +455,8 @@ impl Session {
     }
 
     /// Check scope before stale revisions or resolving a preparation context.
+    /// `strict_45: true` needs `mode` `shove` or `shove_vias`; any other or missing mode is
+    /// `InvalidParams`.
     fn admit_copper_edit(&self, command: &str, params: &Value) -> Result<(&'static str, BoardTarget), CommandError> {
         self.authorize_command(command)?;
         self.refuse_stale(command, params)?;

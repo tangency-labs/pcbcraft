@@ -205,8 +205,14 @@ fn reshape_refuses_a_new_square_corner_only_in_strict_mode() {
     let revision = s.revision();
     let refused = s.apply(RESHAPE_TRACKS, &params("shove", true, &s)).unwrap_err();
     assert!(matches!(&refused, CommandError::InvalidParams(reason) if reason.contains("square corner")), "{refused:?}");
-    let refused = s.apply(RESHAPE_TRACKS, &params("highlight", true, &s)).unwrap_err();
-    assert!(matches!(&refused, CommandError::InvalidParams(reason) if reason.contains("Shove")), "{refused:?}");
+    for mode in [Some("highlight"), Some("walkaround"), None] {
+        let mut request = params(mode.unwrap_or("shove"), true, &s);
+        if mode.is_none() {
+            request.as_object_mut().unwrap().remove("mode");
+        }
+        let refused = s.apply(RESHAPE_TRACKS, &request).unwrap_err();
+        assert!(matches!(&refused, CommandError::InvalidParams(reason) if reason.contains("Shove")), "{mode:?}: {refused:?}");
+    }
     assert_eq!(s.revision(), revision);
     s.apply(RESHAPE_TRACKS, &params("shove", false, &s)).unwrap();
     assert_eq!(s.revision(), revision + 1);
@@ -235,6 +241,31 @@ fn pushed_tracks_and_moved_square_corners_are_judged_by_their_corner_count() {
     let slid =
         [Replacement { track: upright, points: vec![mm(30, 60), mm(30, 57)] }, Replacement { track: level, points: vec![mm(30, 57), mm(40, 57)] }];
     assert_eq!(gained_square_corner(board.tracks(), &slid), None);
+}
+
+/// The check compares each track's corner count. Trading one square corner for another keeps
+/// the count, and only a join at another track's end is a corner: an end that lands on the
+/// middle of a track is not.
+#[test]
+fn corner_check_counts_per_track_and_only_joins_at_track_ends() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let add = |s: &mut Session, points: &[Point]| {
+        s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":WIDTH,"points":points,"expected_revision":s.revision()})).unwrap();
+    };
+    add(&mut s, &[mm(30, 50), mm(50, 50)]);
+    add(&mut s, &[mm(30, 60), mm(30, 55), mm(40, 55)]);
+    let board = view(&s);
+    let id = |a, b| board.tracks().iter().find(|t| [t.start, t.end] == [a, b]).unwrap().id;
+    let (rail, level) = (id(mm(30, 50), mm(50, 50)), id(mm(30, 55), mm(40, 55)));
+    let moved = |track, points: Vec<Point>| vec![Replacement { track, points }];
+    // The square join with the upright becomes a 45° bend and a square bend appears at (40, 53).
+    assert_eq!(gained_square_corner(board.tracks(), &moved(level, vec![mm(30, 55), mm(32, 53), mm(40, 53), mm(40, 55)])), None);
+    // A second square bend on the same track is one more than before.
+    assert_eq!(gained_square_corner(board.tracks(), &moved(level, vec![mm(30, 55), mm(30, 53), mm(40, 53), mm(40, 55)])), Some(level));
+    // Square to the level track: on its middle the rail gains nothing, at its end it gains a corner.
+    assert_eq!(gained_square_corner(board.tracks(), &moved(rail, vec![mm(35, 55), mm(35, 45)])), None);
+    assert_eq!(gained_square_corner(board.tracks(), &moved(rail, vec![mm(40, 55), mm(40, 45)])), Some(rail));
 }
 
 /// The interactive gesture retreats from a strict refusal as it does from blocking copper:

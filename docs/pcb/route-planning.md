@@ -366,18 +366,21 @@ edit before changing its policy.
 With **Shove** or **Shove through vias** selected, **Keep 45° bends** appears
 below the drag policy. It is off by default. Turn it on to drag a horizontal,
 vertical or 45° segment that joins one unlocked track at each end without
-squaring a corner. Only the pointer's movement across the segment counts. Both
+squaring a corner. Each adjoining track must meet the segment at 45° or 90°.
+Only the pointer's movement across the segment counts. Both
 ends slide along the adjoining tracks, so the segment can shorten, wherever you
 picked it up, until its ends are one track width plus the board clearance
-apart. If you keep dragging, the segment keeps that length and each adjoining
+apart. A 45° segment stops with its ends that far apart on each axis, so it
+stays about 1.4 times as long. If you keep dragging, the segment keeps that
+length and each adjoining
 track gains a pair of 45° bends to reach it.
 The drag stops at the last valid shape before an adjoining track would be used
 up. It also stops there when the grabbed track or a track it pushes would need
 a new square corner, and that track highlights. Release to place the displayed
 shape, then pick up another segment to continue. A square corner that is
 already in the route can slide along its track. A segment that ends on a pad
-or via, has a branch or belongs to a group selection keeps the ordinary drag
-geometry and stops in the same way.
+or via, has a branch, joins a track at another angle or belongs to a group
+selection keeps the ordinary drag geometry and stops in the same way.
 
 Release a held drag on the canvas or click to finish a **D** drag. Holding Ctrl
 at release bypasses the grid and measures the move from the original pointer
@@ -565,6 +568,13 @@ preparation and validates them before publication.
 With `mode: "shove"` or `"shove_vias"`, `strict_45: true` refuses the reshape
 when a submitted or displaced track would have more square or sharper corners
 than before. The refusal names the track and leaves the board unchanged.
+`strict_45: true` needs an explicit `mode` of `"shove"` or `"shove_vias"`. The
+command refuses it with `"highlight"`, `"walkaround"` or no `mode`.
+The check counts corners for each track: the bends inside its path and the
+turns it makes with other tracks on its layer that end at one of its ends. A
+request that removes one such corner from a track and adds another to it keeps
+the count and is accepted. A track end that lands on the middle of another
+track is not counted.
 With `mode: "highlight"`, `allow_clearance_violations: true` places the
 requested reshape when copper clearance is the only violation. To also allow
 overlapping copper, including shorts, set `allow_copper_collisions: true`. Both
