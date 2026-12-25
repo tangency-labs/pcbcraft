@@ -20,10 +20,13 @@ fn edit(session: &mut Session, command: &str, mut params: Value) -> Result<(), B
 }
 
 /// Write a new demo folder, packed project and ephemeral browser-worker request; refuse to
-/// overwrite an existing destination so generated evidence remains reproducible.
+/// overwrite an existing destination so generated evidence remains reproducible. The optional
+/// row pitch sets how close the zone's pads are in each column: below 1.8 mm their
+/// thermal spokes reach the next pad's gap (#1966).
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let destination = args.next().map(PathBuf::from).ok_or("usage: zone_fill_fixture NEW_OUTPUT_DIRECTORY [FOOTPRINTS [solid|thermal]]")?;
+    let destination =
+        args.next().map(PathBuf::from).ok_or("usage: zone_fill_fixture NEW_OUTPUT_DIRECTORY [FOOTPRINTS [solid|thermal [ROW_PITCH_NM]]]")?;
     let count: i64 = args.next().as_deref().unwrap_or("3").parse()?;
     if !(3..=1024).contains(&count) {
         return Err("the fixture requires 3–1024 footprints".into());
@@ -33,6 +36,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("thermal") | None => Connection::Thermal,
         _ => return Err("expected solid or thermal".into()),
     };
+    let row_pitch: Option<i64> = args.next().map(|value| value.parse()).transpose()?;
+    if row_pitch.is_some_and(|pitch| !(1_000_000..=10_000_000).contains(&pitch)) {
+        return Err("the row pitch must be 1000000–10000000 nm".into());
+    }
     if args.next().is_some() {
         return Err("unexpected fixture argument".into());
     }
@@ -42,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut symbols = Vec::new();
     let columns = count.min(32);
     let pitch = if count == 3 { 8_000_000 } else { 3_000_000 };
+    let row_pitch = row_pitch.unwrap_or(pitch);
     for index in 0..count {
         let (column, row) = (index % columns, index / columns);
         edit(&mut session, PLACE_SYMBOL, json!({"definition":"resistor", "x_nm":column*10_000_000,"y_nm":row*12_000_000}))?;
@@ -49,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         edit(
             &mut session,
             PLACE_FOOTPRINT,
-            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":column*pitch,"y_nm":row*pitch+2_000_000}),
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":column*pitch,"y_nm":row*row_pitch+2_000_000}),
         )?;
         symbols.push(symbol);
     }
@@ -72,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .net_class_target_for_copper(&format!("{}:{}", endpoint.footprint, address["pad"].as_str().ok_or("missing pad")?))?
         .ok_or("missing net target")?;
     let east = (columns - 1) * pitch + 8_000_000;
-    let south = ((count - 1) / columns) * pitch + 8_000_000;
+    let south = ((count - 1) / columns) * row_pitch + 8_000_000;
     let rectangle = |inset| {
         let first = -4_000_000 + inset;
         let (last_x, last_y) = (east - inset, south - inset);

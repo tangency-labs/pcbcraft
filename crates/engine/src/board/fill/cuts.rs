@@ -327,9 +327,13 @@ fn union(regions: &[Regions]) -> Result<Regions, String> {
 /// contribution to stock and excludes foreign material. If reordering these Booleans
 /// fails, retry in the original order with clipped spokes.
 ///
-/// Each candidate names the index of its pad in `bodies`. The second result counts, per
-/// pad, the spokes that reach the fill from that pad (see `reaches`); an index outside
-/// `bodies` is an error, never a silently uncounted spoke.
+/// A spoke that reaches another pad's gap is first cut back by [`own_spoke`], so a gap is
+/// only ever opened where the crossing pad's own gap covers the same place (#1966).
+///
+/// `gaps` and `bodies` hold one region per pad, in the same order, and each candidate names
+/// the index of its pad in them. The second result counts, per pad, the spokes that reach the
+/// fill from that pad (see `reaches`). A missing gap, or an index outside `bodies`, is an
+/// error, never a silently uncounted spoke.
 pub(super) fn thermal_gaps(
     stock: Option<&Regions>,
     foreign: &Cuts,
@@ -339,14 +343,17 @@ pub(super) fn thermal_gaps(
     canceled: Option<&AtomicBool>,
 ) -> Result<(Vec<Regions>, Vec<usize>), String> {
     let gaps = Cuts::new(gaps);
+    if gaps.shapes.len() != bodies.len() {
+        return Err("A thermal pad has no relief gap.".into());
+    }
     let mut spokes = Vec::new();
     for (pad, candidate) in candidates {
         check_cancel(canceled)?;
         let spoke = candidate?;
-        if pad >= bodies.len() {
-            return Err("A thermal spoke has no pad.".into());
+        let body = bodies.get(pad).ok_or("A thermal spoke has no pad.")?;
+        if let Some(spoke) = own_spoke(spoke, pad, body, &gaps, canceled)? {
+            spokes.push((pad, spoke));
         }
-        spokes.push((pad, spoke));
     }
 
     let clip_spoke = |spoke: Regions| {
@@ -406,6 +413,48 @@ pub(super) fn thermal_gaps(
             calculate(true).map_err(|second| format!("{first}; original thermal clipping order: {second}"))
         }
     }
+}
+
+/// Cut one pad's raw spoke back so that it carries no copper into another pad's relief gap.
+/// The spoke keeps its full width inside its own pad's gap, also where a neighbor's gap
+/// overlaps it: otherwise the gaps of closely spaced pads would narrow or cut off every spoke
+/// between them. Beyond its own gap it stops where it enters any other gap. Only the pieces
+/// that touch the pad are kept; `None` means that there are none.
+///
+/// `pad` is the pad's index in `gaps`. A spoke near no other gap is returned unchanged. When
+/// the kernel cannot relate the two gaps' boundaries, the pad's own gap is grown by each
+/// [`TANGENT_RETRY_GROWTH_NM`] step in turn. Cancellation and other errors are returned.
+fn own_spoke(spoke: Regions, pad: usize, body: &Regions, gaps: &Cuts, canceled: Option<&AtomicBool>) -> Result<Option<Regions>, String> {
+    let Some(bounds) = spoke.bounds_nm() else { return Ok(None) };
+    let others: Vec<_> = gaps.candidates(bounds).into_iter().filter(|&index| index != pad).collect();
+    if others.is_empty() {
+        return Ok(Some(spoke));
+    }
+    let trim = |own: &Regions| -> Result<Regions, String> {
+        let mut closed = Vec::with_capacity(others.len());
+        for &index in &others {
+            check_cancel(canceled)?;
+            closed.push(clip(&gaps.shapes[index], own, Operation::Difference)?);
+        }
+        difference(&spoke, &closed)
+    };
+    let own = &gaps.shapes[pad];
+    let mut trimmed = trim(own);
+    for growth in TANGENT_RETRY_GROWTH_NM {
+        if !trimmed.as_ref().is_err_and(|error| near_coincidence_refusal(error)) {
+            break;
+        }
+        check_cancel(canceled)?;
+        trimmed = own.offset_line_arc(growth).map_err(|error| error.to_string()).and_then(|own| trim(&own));
+    }
+    let mut pieces = Vec::new();
+    for piece in trimmed?.islands() {
+        check_cancel(canceled)?;
+        if !clip(&piece, body, Operation::Intersection)?.is_empty() {
+            pieces.push(piece);
+        }
+    }
+    if pieces.is_empty() { Ok(None) } else { union(&pieces).map(Some) }
 }
 
 /// A spoke connects its pad only through one connected piece that touches the pad and
