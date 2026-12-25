@@ -1,0 +1,412 @@
+//! Which net names a KiCad net class pattern covers.
+//!
+//! The rules were found by running KiCad 10.0.8's `kicad-cli pcb drc` on small boards written
+//! for this. A name is covered when the pattern matches it as a `*`/`?` wildcard or as a regular
+//! expression, so `NET_A?` covers `NET_AB` and also `NET_A`. Both are case-sensitive and cover
+//! the whole name. A pattern that is a vector bus name (`D[0..3]`) or an unprefixed bus group
+//! (`{SCL SDA}`) stands for its members, each a pattern of its own.
+
+use crate::glob::{Glob, MAX_PATTERN_CHARS};
+
+/// The most members one bus name in a pattern may stand for.
+const MAX_MEMBERS: u64 = 1024;
+
+/// The characters that give a pattern a meaning beyond its own text.
+const SPECIAL: &[char] = &['*', '?', '.', '[', ']', '(', ')', '|', '^', '$', '\\', '+', '{', '}'];
+
+/// One compiled net class pattern.
+pub(super) struct Pattern {
+    forms: Vec<Form>,
+    /// Whether part of the pattern has a meaning this reader doesn't know, so it may cover more
+    /// nets than [`matches`](Self::matches) finds.
+    pub(super) unread: bool,
+}
+
+/// One way for a name to match.
+enum Form {
+    Exact(String),
+    Wildcard(Glob),
+    Expression(Expression),
+}
+
+impl Pattern {
+    /// Compile `text`. Never fails: what can't be read sets [`unread`](Self::unread).
+    pub(super) fn read(text: &str) -> Self {
+        let mut pattern = Self { forms: Vec::new(), unread: false };
+        match text.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+            Some(members) if !members.contains(['{', '}']) => {
+                pattern.forms.push(Form::Exact(text.to_owned()));
+                for member in members.split_whitespace() {
+                    pattern.add_name(member);
+                }
+            }
+            _ => pattern.add_name(text),
+        }
+        pattern
+    }
+
+    /// The only name the pattern covers, when it has no wildcard, expression or bus members.
+    pub(super) fn exact(&self) -> Option<&str> {
+        match self.forms.as_slice() {
+            [Form::Exact(name)] => Some(name),
+            _ => None,
+        }
+    }
+
+    /// How many separate comparisons one call of [`matches`](Self::matches) may make.
+    pub(super) fn cost(&self) -> usize {
+        self.forms.len()
+    }
+
+    /// Whether the pattern covers the net `name`.
+    pub(super) fn matches(&self, name: &str) -> bool {
+        self.forms.iter().any(|form| match form {
+            Form::Exact(text) => text == name,
+            Form::Wildcard(glob) => glob.matches(name),
+            Form::Expression(expression) => expression.matches(name),
+        })
+    }
+
+    /// Add a pattern that isn't a bus group: a vector's members, or the text itself.
+    fn add_name(&mut self, text: &str) {
+        let Some((prefix, from, to)) = vector(text) else { return self.add_text(text) };
+        self.forms.push(Form::Exact(text.to_owned()));
+        let (low, high) = (from.min(to), from.max(to));
+        if high - low >= MAX_MEMBERS {
+            self.unread = true;
+            return;
+        }
+        for member in low..=high {
+            self.add_text(&format!("{prefix}{member}"));
+        }
+    }
+
+    /// Add the wildcard and expression readings of `text`, or the text alone when it has neither.
+    fn add_text(&mut self, text: &str) {
+        if !text.contains(SPECIAL) {
+            self.forms.push(Form::Exact(text.to_owned()));
+        } else if text.chars().count() > MAX_PATTERN_CHARS {
+            self.unread = true;
+        } else {
+            self.forms.push(Form::Wildcard(Glob::new(text)));
+            match Expression::read(text) {
+                Ok(expression) => self.forms.push(Form::Expression(expression)),
+                Err(Unusable::Never) => {}
+                Err(Unusable::Unread) => self.unread = true,
+            }
+        }
+    }
+}
+
+/// Split a vector bus name such as `D[0..3]` into its prefix and bounds.
+fn vector(text: &str) -> Option<(&str, u64, u64)> {
+    let (prefix, inner) = text.strip_suffix(']')?.rsplit_once('[')?;
+    let (from, to) = inner.split_once("..")?;
+    let bound = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit()).then(|| digits.parse().ok()).flatten();
+    (!prefix.is_empty()).then_some((prefix, bound(from)?, bound(to)?))
+}
+
+/// Why a pattern has no usable regular expression.
+#[derive(Debug, PartialEq, Eq)]
+enum Unusable {
+    /// It isn't one, or can't match any name, so only its wildcard reading counts.
+    Never,
+    /// It uses a construct outside this reader's subset, such as a group.
+    Unread,
+}
+
+/// The regular expressions net class patterns are commonly written with: characters, `.`,
+/// `[…]` sets, `\d` `\w` `\s`, the `*` `+` `?` repeats, `^`, `$` and `|`. Every position is
+/// tracked together while a name is read once, so nothing backtracks.
+#[derive(Debug)]
+struct Expression {
+    alternatives: Vec<Alternative>,
+}
+
+/// One side of a `|`.
+#[derive(Debug, Default)]
+struct Alternative {
+    pieces: Vec<Piece>,
+    /// Whether it must reach the end of the name rather than match a beginning of it.
+    whole: bool,
+}
+
+/// One character test and how often it may apply.
+#[derive(Debug)]
+struct Piece {
+    one: One,
+    optional: bool,
+    repeats: bool,
+}
+
+/// A test of one character.
+#[derive(Debug)]
+enum One {
+    Any,
+    Char(char),
+    Set { negated: bool, ranges: Vec<(char, char)> },
+}
+
+impl One {
+    /// Whether `c` passes the test.
+    fn takes(&self, c: char) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Char(own) => *own == c,
+            Self::Set { negated, ranges } => ranges.iter().any(|&(from, to)| (from..=to).contains(&c)) != *negated,
+        }
+    }
+}
+
+/// The ranges of a `\d`, `\w` or `\s` shorthand.
+fn shorthand(letter: char) -> Option<&'static [(char, char)]> {
+    match letter {
+        'd' => Some(&[('0', '9')]),
+        'w' => Some(&[('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]),
+        's' => Some(&[('\t', '\r'), (' ', ' ')]),
+        _ => None,
+    }
+}
+
+impl Expression {
+    /// Read `text`. KiCad ties a pattern to the start of the name and its last alternative to
+    /// the end, so in `NET|FOO` the first alternative also covers `NET_A`.
+    fn read(text: &str) -> Result<Self, Unusable> {
+        // KiCad takes braces for a bus group, never for a repeat count.
+        if text.contains(['{', '}']) {
+            return Err(Unusable::Never);
+        }
+        let mut alternatives = Vec::new();
+        let mut current = Alternative::default();
+        // Whether the last piece can still take a repeat, and whether it just took one.
+        let (mut repeatable, mut repeated) = (false, false);
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            let one = match c {
+                '|' => {
+                    alternatives.push(std::mem::take(&mut current));
+                    (repeatable, repeated) = (false, false);
+                    continue;
+                }
+                '^' if current.pieces.is_empty() => continue,
+                '$' if matches!(chars.peek(), None | Some('|')) => {
+                    current.whole = true;
+                    continue;
+                }
+                // An anchor elsewhere can't match inside a name.
+                '^' | '$' => return Err(Unusable::Never),
+                '*' | '+' | '?' if repeatable => {
+                    let Some(piece) = current.pieces.last_mut() else { return Err(Unusable::Never) };
+                    piece.optional = c != '+';
+                    piece.repeats = c != '?';
+                    (repeatable, repeated) = (false, true);
+                    continue;
+                }
+                // `*?` takes the same whole names as `*`.
+                '?' if repeated => {
+                    repeated = false;
+                    continue;
+                }
+                '+' if repeated => return Err(Unusable::Unread),
+                '*' | '+' | '?' => return Err(Unusable::Never),
+                '(' | ')' => return Err(Unusable::Unread),
+                '.' => One::Any,
+                '\\' => match chars.next() {
+                    None => return Err(Unusable::Never),
+                    Some(escaped) if !escaped.is_alphanumeric() => One::Char(escaped),
+                    Some(escaped) => match shorthand(escaped.to_ascii_lowercase()) {
+                        Some(ranges) => One::Set { negated: escaped.is_ascii_uppercase(), ranges: ranges.to_vec() },
+                        None => return Err(Unusable::Unread),
+                    },
+                },
+                '[' => read_set(&mut chars)?,
+                c => One::Char(c),
+            };
+            current.pieces.push(Piece { one, optional: false, repeats: false });
+            (repeatable, repeated) = (true, false);
+        }
+        current.whole = true;
+        alternatives.push(current);
+        Ok(Self { alternatives })
+    }
+
+    /// Whether any alternative matches `name`.
+    fn matches(&self, name: &str) -> bool {
+        self.alternatives.iter().any(|alternative| alternative.matches(name))
+    }
+}
+
+/// Read a `[…]` set after its opening bracket. A `]` that comes first stands for itself.
+fn read_set(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<One, Unusable> {
+    let negated = chars.next_if_eq(&'^').is_some();
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    let mut first = true;
+    loop {
+        let from = match chars.next() {
+            None => return Err(Unusable::Never),
+            Some(']') if !first => return Ok(One::Set { negated, ranges }),
+            // `[:alpha:]` and its relatives.
+            Some('[') if matches!(chars.peek(), Some(':' | '.' | '=')) => return Err(Unusable::Unread),
+            Some('\\') => match chars.next() {
+                None => return Err(Unusable::Never),
+                Some(escaped) if !escaped.is_alphanumeric() => escaped,
+                Some(escaped) => {
+                    ranges.extend(shorthand(escaped).ok_or(Unusable::Unread)?);
+                    first = false;
+                    continue;
+                }
+            },
+            Some(c) => c,
+        };
+        first = false;
+        let mut ahead = chars.clone();
+        let to = match (ahead.next(), ahead.next()) {
+            (Some('-'), Some('\\' | '[')) => return Err(Unusable::Unread),
+            (Some('-'), Some(to)) if to != ']' => {
+                *chars = ahead;
+                to
+            }
+            _ => from,
+        };
+        if to < from {
+            return Err(Unusable::Never);
+        }
+        ranges.push((from, to));
+    }
+}
+
+impl Alternative {
+    /// Whether the pieces match `name`: all of it when `whole`, otherwise a beginning of it.
+    fn matches(&self, name: &str) -> bool {
+        let end = self.pieces.len();
+        // `at[i]` says the pieces before `i` can have taken the name so far.
+        let mut at = vec![false; end + 1];
+        at[0] = true;
+        self.skip_optional(&mut at);
+        for c in name.chars() {
+            if at[end] && !self.whole {
+                return true;
+            }
+            let mut next = vec![false; end + 1];
+            for (index, piece) in self.pieces.iter().enumerate() {
+                if at[index] && piece.one.takes(c) {
+                    next[index + 1] = true;
+                    next[index] |= piece.repeats;
+                }
+            }
+            self.skip_optional(&mut next);
+            at = next;
+        }
+        at[end]
+    }
+
+    /// Let every position that is reached step over the optional pieces after it.
+    fn skip_optional(&self, at: &mut [bool]) {
+        for (index, piece) in self.pieces.iter().enumerate() {
+            if at[index] && piece.optional {
+                at[index + 1] = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pattern;
+
+    /// Every case was checked with KiCad 10.0.8's own DRC on a two-net board.
+    #[test]
+    fn patterns_cover_the_nets_kicad_covers() {
+        for (pattern, name, expected) in [
+            ("NET_A", "NET_A", true),
+            ("NET_A", "/NET_A", false),
+            ("NET_A", "/sub/NET_A", false),
+            ("net_a", "NET_A", false),
+            ("NET", "NET_A", false),
+            (" NET_A ", "NET_A", false),
+            ("", "NET_A", false),
+            // Wildcards cross sheet separators.
+            ("NET_A*", "NET_ABC", true),
+            ("*A", "/sub/NET_A", true),
+            ("NET_?", "NET_A", true),
+            // The same text is also a regular expression.
+            ("NET_A?", "NET_A", true),
+            ("NET_AB?", "NET_A", true),
+            ("NET_AB*", "NET_A", true),
+            ("NET.A", "NET_A", true),
+            ("NET_[AC]", "NET_A", true),
+            ("NET_A.*", "NET_ABC", true),
+            ("NET_A.*", "NET_A", true),
+            ("^NET_A$", "NET_A", true),
+            ("^NET", "NET_A", false),
+            ("^NET.*", "NET_A", true),
+            ("ET_[A]", "NET_A", false),
+            ("NET_A+", "NET_AAA", true),
+            ("D\\d+", "D12", true),
+            ("\\w+_A", "NET_A", true),
+            ("D\\.7", "D.7", true),
+            ("D[0-9]", "D7", true),
+            ("D[^0-3]", "D7", true),
+            ("D.*?", "D77", true),
+            // Only the last alternative has to reach the end of the name.
+            ("NET_A|FOO", "NET_A", true),
+            ("NET|NET_A", "NET_A", true),
+            ("NET|FOO", "NET_A", true),
+            ("FOO|NET|BAR", "NET_A", true),
+            ("FOO|NET", "NET_A", false),
+            ("FOO|ET_A", "NET_A", false),
+            ("NET$|FOO", "NET_A", false),
+            // A repeat count reads as a bus group, so it covers nothing.
+            ("D\\d{2}", "D12", false),
+            // Punctuation still matches itself.
+            ("D+", "D+", true),
+            ("A.*", "A.B", true),
+            ("NET$_A", "NET$_A", true),
+            ("Net-(J1-Pad1)", "Net-(J1-Pad1)", true),
+            ("NET_(", "NET_(", true),
+            ("/A{slash}B", "/A{slash}B", true),
+            ("/A/B", "/A{slash}B", false),
+            // Buses stand for their members.
+            ("D[0..3]", "D0", true),
+            ("D[0..3]", "D2", true),
+            ("D[3..0]", "D2", true),
+            ("D[0..3]", "D4", false),
+            ("D[10..13]", "D1", false),
+            ("D[10..13]", "D12", true),
+            ("D[0..3]", "D[0..3]", true),
+            ("D[0..3]_P", "D2_P", false),
+            ("*D[0..3]", "/x/D2", true),
+            ("{SCL SDA}", "SCL", true),
+            ("{SC* SDA}", "SCL", true),
+            ("{A[0..3] CLK}", "A2", true),
+            ("USB{DP DM}", "USB.DP", false),
+            ("USB{DP DM}", "USB{DP DM}", true),
+        ] {
+            assert_eq!(Pattern::read(pattern).matches(name), expected, "{pattern} on {name}");
+        }
+    }
+
+    /// A pattern that may cover more than was found says so; one that is only text doesn't.
+    #[test]
+    fn unread_patterns_are_marked() {
+        for (pattern, unread) in [
+            ("D(?!X).*", true),
+            ("(A|B)_.*", true),
+            ("D\\bX", true),
+            ("[[:alpha:]]+", true),
+            ("D[0..5000]", true),
+            ("D[0..18446744073709551615]", true),
+            ("NET_A", false),
+            ("+3V3", false),
+            ("*_P", false),
+            ("D[", false),
+            ("D[z-a]", false),
+            ("USB{DP DM}", false),
+        ] {
+            assert_eq!(Pattern::read(pattern).unread, unread, "{pattern}");
+        }
+        assert!(Pattern::read(&"?".repeat(201)).unread);
+        assert_eq!(Pattern::read("/sheet/CLK").exact(), Some("/sheet/CLK"));
+        assert_eq!(Pattern::read("CLK*").exact(), None);
+    }
+}

@@ -306,7 +306,8 @@ fn resolve_models(
 /// IDs also follow the layer stack ([`setup_seed`]); records without a KiCad UUID follow their
 /// kind and content ([`record_ids::RecordIds`]); saved nets follow their own pad; and the
 /// footprint library pin follows the converted definitions and model bytes ([`pin_definitions`]).
-/// Any other ID falls back to a stream seeded by the whole source.
+/// Net class IDs follow the project ID and the class name. Any other ID falls back to a stream
+/// seeded by the whole source.
 /// `resolve_model` is called once per distinct path, in source order.
 ///
 /// A footprint's printed silkscreen reference keeps its source position on the board. A visible
@@ -1077,6 +1078,16 @@ fn convert(
     // Nothing is returned while anything blocks, so no partly built board leaves this function.
     if !refusals.is_empty() {
         return Err(refusals.into_error(BOARD_REFUSED, &imported.report));
+    }
+    if let Some(settings) = settings {
+        let nets = source_nets
+            .iter()
+            .filter_map(|(net, terminals)| match net {
+                SourceNet::Name(name) => Some((*name, terminal_anchor(&project, terminals.first()?)?)),
+                SourceNet::Code(_) => None,
+            })
+            .collect();
+        super::net_classes::import(&mut project, settings, Some(&nets), &mut imported.report)?;
     }
     imported.report.note("other board drawings left out");
     imported.project = Arc::new(project);

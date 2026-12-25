@@ -11,24 +11,17 @@ pub fn apply(imported: &mut Imported, settings: &Value) -> Result<(), CommandErr
     apply_board_defaults(imported, settings)
 }
 
-/// Apply board defaults after the schematic has already imported project variables.
+/// Apply board defaults after the schematic has already imported project variables. Without a
+/// board, create the named net classes; a board's import adds them once its nets are known.
 pub fn apply_board_defaults(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
     let design_rules = &settings["board"]["design_settings"]["rules"];
     let net_settings = &settings["net_settings"];
     let default_class = net_settings["classes"].as_array().and_then(|classes| classes.iter().find(|entry| entry["name"] == "Default"));
-    if net_settings["classes"].as_array().is_some_and(|classes| classes.iter().any(|entry| entry["name"] != "Default"))
-        || ["netclass_assignments", "netclass_patterns"].iter().any(|key| {
-            net_settings[*key].as_array().is_some_and(|items| !items.is_empty())
-                || net_settings[*key].as_object().is_some_and(|items| !items.is_empty())
-        })
-    {
-        imported.report.note("KiCad named net classes and assignments left out");
-    }
     let Some(target) = imported.project.board_target() else {
         if !design_rules.is_null() || default_class.is_some() {
             imported.report.note("KiCad board defaults left out because the project has no imported board");
         }
-        return Ok(());
+        return import_net_classes(imported, settings);
     };
     if design_rules.is_null() && default_class.is_none() {
         return Ok(());
@@ -70,6 +63,14 @@ pub fn apply_board_defaults(imported: &mut Imported, settings: &Value) -> Result
         Err(error) => return Err(error),
     }
     imported.report.note("other KiCad project rules and settings left out");
+    Ok(())
+}
+
+/// Create the named net classes of a project that has no board to assign them on.
+fn import_net_classes(imported: &mut Imported, settings: &Value) -> Result<(), CommandError> {
+    let mut project = (*imported.project).clone();
+    super::net_classes::import(&mut project, settings, None, &mut imported.report)?;
+    imported.project = std::sync::Arc::new(project);
     Ok(())
 }
 
