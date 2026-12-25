@@ -16,7 +16,9 @@ use pcbcraft_kicad::board::{
     custom::{Anchor, Geometry, Primitive, Shape},
 };
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    f64::consts::TAU,
     sync::Arc,
 };
 use uuid::Uuid;
@@ -25,13 +27,18 @@ use uuid::Uuid;
 const NAMED_PADS: usize = 100;
 
 /// The most work one import spends on this report, so a crafted board can't hold it: one step for
-/// each pad near a piece of copper, and one for each pair of outline corners a measurement compares.
-/// Naming the pad in a refusal may take as much again.
+/// each piece of copper and each pad near it, one for each pair of outline corners a measurement
+/// compares, and [`drawing_steps`]. Naming the pad in a refusal may take as much again.
 pub(super) const MAX_STEPS: usize = 200_000_000;
 
 /// The straight pieces a rounded corner beside a cut one is measured as. On a 1 mm radius they
 /// stay within 2 um of the arc.
 const ARC_PIECES: u32 = 16;
+
+/// How far the straight pieces of a drawn arc may stay from it, in nanometres, and the most pieces
+/// one arc gets.
+const ARC_TOLERANCE_NM: f64 = 1_000.;
+const MAX_ARC_PIECES: usize = 1_024;
 
 /// Pads that get copper KiCad leaves out.
 #[derive(Default)]
@@ -72,7 +79,7 @@ impl<'a> AddedLands<'a> {
     }
 
     /// [`find`](Self::find) with its own limit on the work.
-    fn find_within(footprints: &'a [Footprint], routes: &[Route], names: &'a BTreeMap<u32, String>, copper: &[String], mut steps: usize) -> Self {
+    fn find_within(footprints: &'a [Footprint], routes: &[Route], names: &'a BTreeMap<u32, String>, copper: &[String], limit: usize) -> Self {
         let mut lands = Vec::new();
         let mut holes = Vec::new();
         for footprint in footprints {
@@ -100,22 +107,38 @@ impl<'a> AddedLands<'a> {
             builder.add(left, top, right, bottom);
         }
         let index = builder.finish::<HilbertSort>();
-        let pads = footprints.iter().flat_map(|footprint| footprint.pads.iter().flat_map(|pad| pad_pieces(footprint.at, pad, copper)));
+        let (steps, over) = (Cell::new(limit), Cell::new(false));
+        let spend = |work: usize| match steps.get().checked_sub(work) {
+            Some(rest) => {
+                steps.set(rest);
+                true
+            }
+            None => {
+                over.set(true);
+                false
+            }
+        };
+        let pads = footprints.iter().flat_map(|footprint| footprint.pads.iter().map(|pad| (footprint.at, pad)));
+        let pads = pads.flat_map(|(at, pad)| if spend(drawing_steps(pad)) { pad_pieces(at, pad, copper) } else { Vec::new() });
         for piece in pads.chain(routes.iter().filter_map(|route| route_piece(route, copper))) {
+            if over.get() || !spend(1) {
+                break;
+            }
             let [left, top, right, bottom] = piece.contour.bounds();
             for found in index.search(left, top, right, bottom) {
                 let (Some(land), Some(hole)) = (lands.get_mut(found as usize), holes.get(found as usize)) else { continue };
                 let shared = land.layers.iter().any(|layer| piece.layers.contains(layer));
                 // The hole and both end lands may be measured.
-                let work = if shared { 1 + 3 * piece.contour.vertices().len() * land.contour.vertices().len() } else { 1 };
-                let Some(rest) = steps.checked_sub(work) else {
-                    return Self { unmeasured: lands.len(), ..Self::default() };
-                };
-                steps = rest;
+                if !spend(if shared { 1 + 3 * piece.contour.vertices().len() * land.contour.vertices().len() } else { 1 }) {
+                    break;
+                }
                 if shared && land.kept_by(&piece, hole, copper) {
                     land.layers.retain(|layer| !piece.layers.contains(layer));
                 }
             }
+        }
+        if over.get() {
+            return Self { unmeasured: lands.len(), ..Self::default() };
         }
         Self { lands, index: Some(index), unmeasured: 0 }
     }
@@ -156,18 +179,19 @@ impl<'a> AddedLands<'a> {
     /// net doesn't count, but two records without one can still join other nets. The work is taken
     /// from `steps`, and once those are used up no pad is found.
     pub(super) fn touched_by(&self, route: &Route, net: Option<SourceNet<'_>>, copper: &[String], steps: &mut usize) -> Option<String> {
-        if *steps == 0 {
-            return None;
-        }
+        let mut spend = |work: usize| {
+            let rest = steps.checked_sub(work);
+            *steps = rest.unwrap_or(0);
+            rest
+        };
+        spend(1)?;
         let piece = route_piece(route, copper)?;
         let [left, top, right, bottom] = piece.contour.bounds();
         for found in self.index.as_ref()?.search(left, top, right, bottom) {
+            spend(1)?;
             let Some(land) = self.lands.get(found as usize).filter(|land| net.is_none() || land.net != net) else { continue };
             let shared: Vec<_> = land.layers.iter().filter(|layer| piece.layers.contains(layer)).collect();
-            *steps = steps.saturating_sub(1 + shared.len() * piece.contour.vertices().len() * land.contour.vertices().len());
-            if *steps == 0 {
-                return None;
-            }
+            spend(shared.len() * piece.contour.vertices().len() * land.contour.vertices().len())?;
             if shared.into_iter().filter_map(|&layer| land.on(layer, copper)).any(|contour| piece.contour.gap(&contour) <= 0.) {
                 return Some(format!("footprint {:?}, pad {:?}", clipped(land.footprint), clipped(&land.pad.number)));
             }
@@ -232,48 +256,88 @@ fn pad_pieces(footprint: Pose, pad: &Pad, copper: &[String]) -> Vec<Piece> {
     if through {
         layers = (0..copper.len()).collect();
     }
-    let drawn = pad.custom.iter().flat_map(|custom| &custom.primitives).flat_map(|primitive| drawn_piece(primitive, center, pad.at.angle_mdeg));
+    // The import refuses any other drawn shape on a plated pad than the circle of its default land.
+    let shapes = pad.custom.iter().filter(|_| !through).flat_map(|custom| &custom.primitives);
+    let drawn = shapes.flat_map(|primitive| drawn_piece(primitive, center, pad.at.angle_mdeg));
     default_land(pad, center).into_iter().chain(drawn).map(|contour| Piece { contour, layers: layers.clone(), through }).collect()
 }
 
-/// The copper of one shape drawn in a custom pad. A shape outside the native limits has none,
-/// since it refuses the import.
+/// The steps it takes to make a pad's pieces: a filled polygon is checked corner against corner.
+fn drawing_steps(pad: &Pad) -> usize {
+    let shapes = pad.custom.iter().flat_map(|custom| &custom.primitives);
+    let steps = shapes.map(|primitive| match &primitive.shape {
+        Shape::Polygon(points) => points.len() * points.len(),
+        Shape::Arc { .. } | Shape::Circle { .. } => MAX_ARC_PIECES,
+        Shape::Line { .. } => 1,
+    });
+    1 + steps.sum::<usize>()
+}
+
+/// The copper of one shape drawn in a custom pad. Arcs and rings are straight pieces within
+/// [`ARC_TOLERANCE_NM`], and an open polygon is its sides.
 fn drawn_piece(primitive: &Primitive, center: Point, angle_mdeg: i32) -> Vec<Contour> {
-    let at = |[x, y]: [i64; 2]| offset(center, [x as f64, y as f64], angle_mdeg);
-    let stroke = |start: Point, end: Point| Contour::capsule(start, end, primitive.stroke_nm as f64 / 2.);
-    let arc = |points: [[i64; 2]; 3]| {
-        let [start, mid, end] = points.map(at);
-        // The identities only have to be valid; this arc is measured and dropped.
-        let id = Uuid::from_u128(1);
-        Contour::circular(&routing::native_arc(id, id, primitive.stroke_nm, [start?, mid?, end?]).ok()?).ok()
-    };
-    match &primitive.shape {
-        Shape::Line { start, end } => {
-            at([start.x_nm, start.y_nm]).zip(at([end.x_nm, end.y_nm])).map(|(start, end)| stroke(start, end)).into_iter().collect()
-        }
-        Shape::Arc { start, mid, end } => arc([start, mid, end].map(|point| [point.x_nm, point.y_nm])).into_iter().collect(),
+    let place = |points: Vec<[f64; 2]>| points.into_iter().map(|point| offset(center, point, angle_mdeg)).collect::<Option<Vec<_>>>();
+    let half = primitive.stroke_nm as f64 / 2.;
+    let stroke = |points: &[Point]| points.windows(2).map(|ends| Contour::capsule(ends[0], ends[1], half)).collect::<Vec<_>>();
+    let flat = |point: &pcbcraft_kicad::Point| [point.x_nm as f64, point.y_nm as f64];
+    let drawn = match &primitive.shape {
+        Shape::Line { start, end } => place(vec![flat(start), flat(end)]).map(|points| stroke(&points)),
+        Shape::Arc { start, mid, end } => place(arc_points(flat(start), flat(mid), flat(end))).map(|points| stroke(&points)),
         Shape::Circle { center: middle, end } => {
-            let (x, y) = (end.x_nm.saturating_sub(middle.x_nm), end.y_nm.saturating_sub(middle.y_nm));
+            let (middle, end) = (flat(middle), flat(end));
+            let radius = (end[0] - middle[0]).hypot(end[1] - middle[1]);
             if primitive.filled {
-                let radius = (x as f64).hypot(y as f64) + primitive.stroke_nm as f64 / 2.;
-                return at([middle.x_nm, middle.y_nm]).map(|middle| Contour::capsule(middle, middle, radius)).into_iter().collect();
+                offset(center, middle, angle_mdeg).map(|middle| vec![Contour::capsule(middle, middle, radius + half)])
+            } else {
+                place(circle_points(middle, radius, 0., TAU)).map(|points| stroke(&points))
             }
-            // Two half circles, through the points a quarter turn away.
-            let on = |x: i64, y: i64| [middle.x_nm.saturating_add(x), middle.y_nm.saturating_add(y)];
-            [arc([on(x, y), on(-y, x), on(-x, -y)]), arc([on(-x, -y), on(y, -x), on(x, y)])].into_iter().flatten().collect()
         }
-        Shape::Polygon(points) => {
-            let Some(points) = points.iter().map(|point| at([point.x_nm, point.y_nm])).collect::<Option<Vec<_>>>() else { return Vec::new() };
-            let mut pieces = Vec::new();
-            if !primitive.filled || primitive.stroke_nm > 0 {
-                pieces.extend(points.iter().zip(points.iter().cycle().skip(1)).map(|(&start, &end)| stroke(start, end)));
-            }
+        Shape::Polygon(points) => place(points.iter().chain(points.first()).map(flat).collect()).map(|mut points| {
+            let mut pieces = if primitive.filled && primitive.stroke_nm <= 0 { Vec::new() } else { stroke(&points) };
+            points.pop();
             if primitive.filled && points.len() > 2 {
                 pieces.push(Contour::polygon(points.into(), 0));
             }
             pieces
-        }
+        }),
+    };
+    drawn.unwrap_or_default()
+}
+
+/// Points on the arc from `start` through `mid` to `end`, or its two ends when it is straight.
+fn arc_points(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
+    let [a, b] = [mid, end].map(|point| [point[0] - start[0], point[1] - start[1]]);
+    let cross = 2. * (a[0] * b[1] - a[1] * b[0]);
+    if cross == 0. {
+        return vec![start, end];
     }
+    let [p, q] = [a, b].map(|side| side[0] * side[0] + side[1] * side[1]);
+    let from_start = [(b[1] * p - a[1] * q) / cross, (a[0] * q - b[0] * p) / cross];
+    let center = [start[0] + from_start[0], start[1] + from_start[1]];
+    let [first, middle, last] = [start, mid, end].map(|point| (point[1] - center[1]).atan2(point[0] - center[0]));
+    // Turning towards +y, unless that passes the end before the middle.
+    let sweep = (last - first).rem_euclid(TAU);
+    let sweep = if (middle - first).rem_euclid(TAU) <= sweep { sweep } else { sweep - TAU };
+    let mut points = circle_points(center, from_start[0].hypot(from_start[1]), first, sweep);
+    // The drawn ends are exact, however far away the centre is.
+    if let [head, .., tail] = points.as_mut_slice() {
+        (*head, *tail) = (start, end);
+    }
+    points
+}
+
+/// Points along a circle from the angle `first` over `sweep`, close enough together for the
+/// straight pieces between them to stay within [`ARC_TOLERANCE_NM`].
+fn circle_points([x, y]: [f64; 2], radius: f64, first: f64, sweep: f64) -> Vec<[f64; 2]> {
+    let step = 2. * (1. - (ARC_TOLERANCE_NM / radius).min(1.)).acos();
+    // The cast saturates, and the clamp takes what isn't a number to one piece.
+    let pieces = ((sweep.abs() / step).ceil() as usize).clamp(1, MAX_ARC_PIECES);
+    (0..=pieces)
+        .map(|piece| {
+            let (sin, cos) = (first + sweep * piece as f64 / pieces as f64).sin_cos();
+            [x + radius * cos, y + radius * sin]
+        })
+        .collect()
 }
 
 /// The copper of a routing record, or `None` for one the import refuses.
@@ -554,34 +618,48 @@ mod tests {
                 assert_eq!(added(&text).is_empty(), kept, "{shape} on {side} at {x}, {y}");
             }
         }
-        // A surface pad's drawn shapes count one by one; each reaches the hole or stops just short.
-        let polygon = |x: f64| format!("(gr_poly (pts (xy {x} -0.1) (xy 0 -0.1) (xy 0 0.1) (xy {x} 0.1)) (width 0) (fill yes))");
-        let line = |x: f64| format!("(gr_line (start 0 0) (end {x} 0) (width 0.2))");
-        let ring = |radius: f64| {
-            format!("(gr_circle (center 0 0) (end {radius} 0) (width 0.1) (fill no)) (gr_line (start 0 0) (end {radius} 0) (width 0.1))")
-        };
-        for (shapes, x, kept) in [
-            (polygon(-2.6), 113, true),
-            (polygon(-2.4), 113, false),
-            (line(-2.45), 113, true),
-            (line(-2.35), 113, false),
-            (ring(2.6), 113, true),
-            // This one runs around the hole.
-            (ring(2.8), 112, false),
-            ("(gr_arc (start 0 0) (mid -1.3 0.4) (end -2.6 0) (width 0.2))".to_owned(), 113, true),
-        ] {
-            let drawn = format!(
-                r#"(footprint "T:Q" (layer "F.Cu") (at {x} 110) (property "Reference" "J2") (pad "1" smd custom (at 0 0) (size 0.4 0.4)
-                (layers "F.Cu") (options (clearance outline) (anchor circle)) (primitives {shapes}) (net 1 "A")))"#
-            );
-            let layers = if kept { "In1.Cu, In2.Cu, B.Cu" } else { "F.Cu, In1.Cu, In2.Cu, B.Cu" };
-            let expected = format!("footprint \"J1\", pad \"1\": copper added on {layers}, where KiCad leaves out the unused land");
-            assert_eq!(added(&board(REMOVE_ALL, &drawn)), [expected], "{shapes}");
-        }
         // A track of another net that meets only the circle, not its small anchor, names the pad.
         let track = r#"(segment (start 100 110.9) (end 120 110.9) (width 0.25) (layer "In1.Cu") (net 2))"#;
         let refused = import_standalone("Lands", &board(REMOVE, track).replace(original, &circle(0, 0.)), &mut |_| None).unwrap_err().to_string();
         assert!(refused.contains("the import adds copper to footprint \"J1\", pad \"1\""), "{refused}");
+    }
+
+    /// The shapes drawn in a surface pad count one by one, each reaching the hole or stopping just
+    /// short. KiCad 10.0.8 was plotted with each, except the last three.
+    #[test]
+    fn drawn_surface_pads_are_measured_as_drawn() {
+        let polygon = |x: f64| format!("(gr_poly (pts (xy {x} -0.1) (xy 0 -0.1) (xy 0 0.1) (xy {x} 0.1)) (width 0) (fill yes))");
+        let line = |x: f64| format!("(gr_line (start 0 0) (end {x} 0) (width 0.2))");
+        let ring = |radius: f64, width: f64| {
+            format!("(gr_circle (center 0 0) (end {radius} 0) (width {width}) (fill no)) (gr_line (start 0 0) (end {radius} 0) (width 0.1))")
+        };
+        let arc = |mid: f64, width: f64| format!("(gr_arc (start 0 0) (mid -1.3 {mid}) (end -2.6 0) (width {width}))");
+        for (shapes, at, side, kept) in [
+            (polygon(-2.6), "113 110", "F.Cu", true),
+            (polygon(-2.4), "113 110", "F.Cu", false),
+            (polygon(-2.6), "110 113", "F.Cu", false),
+            (polygon(-2.6), "110 113 270", "F.Cu", true),
+            (polygon(-2.6), "113 110", "B.Cu", true),
+            (line(-2.45), "113 110", "F.Cu", true),
+            (line(-2.35), "113 110", "F.Cu", false),
+            (ring(2.6, 0.1), "113 110", "F.Cu", true),
+            // This one runs around the hole.
+            (ring(2.8, 0.1), "112 110", "F.Cu", false),
+            (arc(0.4, 0.2), "113 110", "F.Cu", true),
+            // Thinner than a track can be, and an arc whose centre is far off the board.
+            (ring(2.6, 0.005), "113 110", "F.Cu", true),
+            (arc(0.4, 0.005), "113 110", "F.Cu", true),
+            (arc(0.0005, 0.2), "113 110", "F.Cu", true),
+        ] {
+            let (place, angle) = at.split_at(7);
+            let drawn = format!(
+                r#"(footprint "T:Q" (layer "{side}") (at {place}) (property "Reference" "J2") (pad "1" smd custom (at 0 0{angle}) (size 0.4 0.4)
+                (layers "{side}") (options (clearance outline) (anchor circle)) (primitives {shapes}) (net 1 "A")))"#
+            );
+            let layers = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].into_iter().filter(|layer| !kept || *layer != side).collect::<Vec<_>>().join(", ");
+            let expected = format!("footprint \"J1\", pad \"1\": copper added on {layers}, where KiCad leaves out the unused land");
+            assert_eq!(added(&board(REMOVE_ALL, &drawn)), [expected], "{shapes} at {at} on {side}");
+        }
     }
 
     /// A board that needs more work than the limit gets a count of its pads and no layers. Copper on
@@ -589,12 +667,12 @@ mod tests {
     #[test]
     fn too_much_work_is_reported() {
         let copper = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].map(str::to_owned);
-        // Both the track and the pad have four corners: 1 + 3 * 4 * 4.
+        // One step for the pad, one for the track, and as both have four corners 1 + 3 * 4 * 4.
         for (layer, limit, expected) in [
-            ("In1.Cu", 48, "to name where"),
-            ("In1.Cu", 49, "copper added on In2.Cu"),
-            ("F.Cu", 0, "to name where"),
-            ("F.Cu", 1, "copper added on In1.Cu, In2.Cu"),
+            ("In1.Cu", 50, "to name where"),
+            ("In1.Cu", 51, "copper added on In2.Cu"),
+            ("F.Cu", 2, "to name where"),
+            ("F.Cu", 3, "copper added on In1.Cu, In2.Cu"),
         ] {
             let source = pcbcraft_kicad::board::read_board(&board(REMOVE, &track("110 110", "120 110", layer))).unwrap();
             let found = AddedLands::find_within(&source.footprints, &source.routes, &source.net_names, &copper, limit);
@@ -603,7 +681,7 @@ mod tests {
             let notes: Vec<_> = report.notes().collect();
             assert!(matches!(notes[..], [(note, 1)] if note.contains(expected)), "{layer} {limit}: {notes:?}");
         }
-        // Naming the pad a track touches takes 1 + 4 * 4 of its own steps, and one must be left.
+        // Naming the pad a track touches takes one step for each and 4 * 4 to measure them.
         let near = r#"(segment (start 100 110.9) (end 120 110.9) (width 0.25) (layer "In1.Cu") (net 2))"#;
         let source = pcbcraft_kicad::board::read_board(&board(REMOVE, near)).unwrap();
         let found = AddedLands::find(&source.footprints, &source.routes, &source.net_names, &copper);
