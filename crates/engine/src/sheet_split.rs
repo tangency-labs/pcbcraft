@@ -545,7 +545,8 @@ fn unreached(sheet: &SheetEndpoints<'_>, nets: &EndpointNets<'_>, hub: WireEndpo
 /// Apply a plan to the sheet projection it was built on and return the edited project.
 /// Moved objects keep their identities and coordinates. Each port becomes a hierarchical
 /// label on the child, placed where its first cut wire left the selection; the cut wires
-/// of a port end on that label and the parent reaches the matching sheet pin by new wires.
+/// of a port end on that label. On the parent, the matching sheet pin is wired to every point
+/// a cut wire left from, so no wire ends where a moved pin was, and to any member still apart.
 /// Cut wires of global nets are removed, and each side rejoins through its global anchor.
 fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut u64) -> Result<Project, CommandError> {
     let moved = &plan.moved;
@@ -644,11 +645,23 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
     let mut joins = Vec::new();
     for (port, label) in plan.ports.iter().zip(next.sheets.get(inner).map(|sheet| sheet.labels.to_vec()).unwrap_or_default()) {
         let [inside, outside] = &port.members;
-        for (index, sheet_ends, hub, members) in
-            [(inner, &inner_ends, WireEndpoint::Label(label.id), inside), (parent, &parent_ends, WireEndpoint::SheetPin(label.id), outside)]
-        {
-            joins.extend(unreached(sheet_ends, &nets, hub, members).into_iter().map(|end| (index, hub, end)));
-        }
+        joins.extend(
+            unreached(&inner_ends, &nets, WireEndpoint::Label(label.id), inside).into_iter().map(|end| (inner, WireEndpoint::Label(label.id), end)),
+        );
+        // On the parent, the sheet pin takes the place of the moved pin: it is wired to every
+        // point a cut wire of this port left from, so no wire is left ending where the moved
+        // pin was. Members that none of those reach are then joined as before.
+        let hub = WireEndpoint::SheetPin(label.id);
+        let left_from: BTreeSet<WireEndpoint> = plan
+            .cut_wires
+            .iter()
+            .filter(|cut| cut.net == Some(port.net) && parent_ends.contains(cut.outside_end))
+            .map(|cut| cut.outside_end)
+            .collect();
+        let mut members: Vec<WireEndpoint> = left_from.iter().copied().collect();
+        members.extend(outside.iter().copied().filter(|end| !left_from.contains(end)));
+        let rest = unreached(&parent_ends, &nets, hub, &members);
+        joins.extend(left_from.iter().chain(rest.iter().filter(|end| !left_from.contains(end))).map(|end| (parent, hub, *end)));
     }
     for global in &plan.global_nets {
         let [inside, outside] = &global.members;

@@ -906,6 +906,48 @@ fn port_direction_uses_the_selected_alternate_pin_function() {
     assert_eq!(port_direction(&mut s), json!("output"));
 }
 
+/// Where each junction with a single wire lies, by sheet name and position. ERC's dangling-wire
+/// rule also exempts such an end on a named contact; this counts every one, which is stricter.
+fn free_junctions(s: &Session) -> std::collections::BTreeSet<(String, i64, i64)> {
+    let project = s.project().unwrap();
+    project
+        .sheets()
+        .flat_map(|sheet| {
+            let view = project.for_sheet(sheet.target).unwrap();
+            let free: Vec<_> = view
+                .junctions
+                .keys()
+                .filter(|id| view.wire_end_degree(**id) == 1)
+                .filter_map(|id| view.endpoint_position(WireEndpoint::Junction(*id)))
+                .map(|at| (sheet.name.to_owned(), at.x_nm, at.y_nm))
+                .collect();
+            free
+        })
+        .collect()
+}
+
+/// Moving a connector and two capacitors of the `dual-led` example to a new sheet leaves no
+/// wire on the parent ending where a moved pin was: the sheet pin is wired to each point a cut
+/// wire left from, so the single-wire junctions are exactly those before the split, and merging
+/// back keeps them so (#1971).
+#[test]
+fn split_leaves_no_dangling_stub_where_a_moved_pin_was() {
+    let mut s = Session::default();
+    s.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../../examples/dual-led.pc")).unwrap().project);
+    let before = free_junctions(&s);
+    let of = |kind: &str| -> Vec<String> {
+        s.project().unwrap().symbols().iter().filter(|symbol| symbol.definition.id == kind).map(|symbol| symbol.id()).collect()
+    };
+    let (connectors, capacitors) = (of("connector"), of("capacitor"));
+    let root = s.project().unwrap().sheets().next().unwrap().target.id();
+    let items = json!({"symbols":[connectors[0], capacitors[2], capacitors[3]],"wires":[]});
+    apply(&mut s, SPLIT, json!({"items":items,"name":"Input","sheet":root}));
+    assert_eq!(free_junctions(&s), before, "the split leaves a wire ending where a moved pin was");
+    let child = sheet_named(&s, "Input");
+    apply(&mut s, super::merge::MERGE, json!({"sheet":child.id()}));
+    assert_eq!(free_junctions(&s), before, "merging back leaves a wire ending where a moved pin was");
+}
+
 /// The wires a split adds between sheet pins and the parts left outside are stored in the
 /// loader's endpoint order, so save → reopen → save gives the same documents.
 #[test]
