@@ -191,7 +191,13 @@ the narrow strips and near-folded corners that fabrication export refuses
 clearances only slightly closer together than the width, shrinking and growing
 would leave a thinner neck, or two ends that almost touch. The engine cuts such
 a place with a slot 0.1 mm wide, or as wide as the minimum width if that is less,
-so the copper there is either wide enough or clearly separated. An island with no
+so the copper there is either wide enough or clearly separated. Where copper only
+a few micrometres narrower than the width passes the corner of a clearance, with
+wider copper beyond the corner, shrinking and growing would leave two rounded ends
+meeting in a point a few micrometres from that corner, with edges too short or too
+close to write. The engine puts the copper back up to the corner when the rounded
+ends overlap at least as wide as a neck it keeps, so the corner stays as it was
+without the minimum width. An island with no
 part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
 wider copper and inside corners are unchanged. Thermal spokes are never drawn
