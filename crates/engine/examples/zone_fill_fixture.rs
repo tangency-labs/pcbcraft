@@ -21,8 +21,9 @@ fn edit(session: &mut Session, command: &str, mut params: Value) -> Result<(), B
 
 /// Write a new demo folder, packed project and ephemeral browser-worker request; refuse to
 /// overwrite an existing destination so generated evidence remains reproducible. The optional
-/// row pitch sets how close the zone's pads are in each column: below 1.8 mm their
-/// thermal spokes reach the next pad's gap (#1966).
+/// row pitch sets how close the zone's pads are in each column of a board with more than 32
+/// footprints: below 1.8 mm their thermal spokes reach the next pad's gap (#1966), and below
+/// 1.2 mm the gaps overlap.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let destination =

@@ -383,6 +383,7 @@ mod tests {
         Point { x_nm, y_nm }
     }
 
+    /// A round pad 0.36 mm across.
     fn object(x: i64, y: i64) -> Object {
         let at = point(x, y);
         shaped(at, Contour::capsule(at, at, 180_000.5))
@@ -394,6 +395,7 @@ mod tests {
         shaped(point(x, y), Contour::quadrilateral([point(x - w, y - h), point(x + w, y - h), point(x + w, y + h), point(x - w, y + h)]))
     }
 
+    /// A pad with this contour and no net, layers or clearance of its own.
     fn shaped(at: Point, contour: Contour) -> Object {
         Object {
             name: String::new(),
@@ -566,11 +568,25 @@ mod tests {
         }
     }
 
-    /// Two lands of one terminal in the same place share one gap, so neither closes the other's.
+    /// The cut follows the round gap of a round pad: the right pad's west spoke would otherwise
+    /// end 0.34 mm inside it.
     #[test]
-    fn stacked_pads_keep_their_spokes() {
-        let pad = || (rectangle([5_000_000, 3_000_000], [1_000_000, 1_000_000]), 0);
-        assert_eq!(relieved(&[pad(), pad()]).1, [4, 4]);
+    fn a_spoke_stops_at_a_round_gap() {
+        let (copper, counts) = relieved(&[(object(4_250_000, 3_000_000), 45_000), (object(5_750_000, 3_000_000), 0)]);
+        assert_eq!(counts, [4, 4]);
+        assert_eq!(copper.contains([4_800_000, 3_000_000]).unwrap(), Some(false), "inside the left pad's gap");
+        assert_eq!(copper.contains([5_200_000, 3_000_000]).unwrap(), Some(true), "inside the right pad's own gap");
+    }
+
+    /// Pads whose copper meets keep the spokes that leave their own gap: two in the same place
+    /// share one gap, two side by side block each other, and one flush inside a larger pad
+    /// reaches the fill only over the shared edge.
+    #[test]
+    fn touching_pads_keep_their_outward_spokes() {
+        let pad = |x, side| (rectangle([x, 3_000_000], [side, side]), 0);
+        assert_eq!(relieved(&[pad(5_000_000, 1_000_000), pad(5_000_000, 1_000_000)]).1, [4, 4]);
+        assert_eq!(relieved(&[pad(4_500_000, 1_000_000), pad(5_500_000, 1_000_000)]).1, [3, 3]);
+        assert_eq!(relieved(&[pad(5_000_000, 2_000_000), pad(5_700_000, 600_000)]).1, [4, 1]);
     }
 
     #[test]

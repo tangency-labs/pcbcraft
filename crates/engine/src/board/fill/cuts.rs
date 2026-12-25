@@ -423,7 +423,8 @@ pub(super) fn thermal_gaps(
 ///
 /// `pad` is the pad's index in `gaps`. A spoke near no other gap is returned unchanged. When
 /// the kernel cannot relate the two gaps' boundaries, the pad's own gap is grown by each
-/// [`TANGENT_RETRY_GROWTH_NM`] step in turn. Cancellation and other errors are returned.
+/// [`TANGENT_RETRY_GROWTH_NM`] step in turn, so the spoke may then reach that far into the
+/// other gap. Cancellation and other errors are returned.
 fn own_spoke(spoke: Regions, pad: usize, body: &Regions, gaps: &Cuts, canceled: Option<&AtomicBool>) -> Result<Option<Regions>, String> {
     let Some(bounds) = spoke.bounds_nm() else { return Ok(None) };
     let others: Vec<_> = gaps.candidates(bounds).into_iter().filter(|&index| index != pad).collect();
