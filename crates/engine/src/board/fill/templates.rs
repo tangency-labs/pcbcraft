@@ -584,9 +584,34 @@ mod tests {
     #[test]
     fn touching_pads_keep_their_outward_spokes() {
         let pad = |x, side| (rectangle([x, 3_000_000], [side, side]), 0);
-        assert_eq!(relieved(&[pad(5_000_000, 1_000_000), pad(5_000_000, 1_000_000)]).1, [4, 4]);
-        assert_eq!(relieved(&[pad(4_500_000, 1_000_000), pad(5_500_000, 1_000_000)]).1, [3, 3]);
-        assert_eq!(relieved(&[pad(5_000_000, 2_000_000), pad(5_700_000, 600_000)]).1, [4, 1]);
+        // Each layout with its spoke counts, then points in the gaps where a spoke runs and where none does.
+        for (pads, counts, spokes, clear) in [
+            (
+                [pad(5_000_000, 1_000_000), pad(5_000_000, 1_000_000)],
+                [4, 4],
+                [[5_000_000, 3_750_000], [4_250_000, 3_000_000], [5_750_000, 3_000_000]],
+                [5_400_000, 3_750_000],
+            ),
+            (
+                [pad(4_500_000, 1_000_000), pad(5_500_000, 1_000_000)],
+                [3, 3],
+                [[4_500_000, 3_750_000], [5_500_000, 3_750_000], [3_750_000, 3_000_000]],
+                [5_000_000, 3_750_000],
+            ),
+            (
+                [pad(5_000_000, 2_000_000), pad(5_700_000, 600_000)],
+                [4, 1],
+                [[5_000_000, 4_250_000], [3_750_000, 3_000_000], [6_250_000, 3_000_000]],
+                [5_700_000, 4_250_000],
+            ),
+        ] {
+            let (copper, found) = relieved(&pads);
+            assert_eq!(found, counts);
+            for at in spokes {
+                assert_eq!(copper.contains(at).unwrap(), Some(true), "a spoke at {at:?}");
+            }
+            assert_eq!(copper.contains(clear).unwrap(), Some(false), "no copper at {clear:?}");
+        }
     }
 
     #[test]
