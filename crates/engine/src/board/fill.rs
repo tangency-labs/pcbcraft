@@ -337,7 +337,9 @@ pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
 }
 
 /// Resolve closed components and nested cutouts from an already-captured outline, returning the
-/// flattened board material and its maximum chord error (zero for straight outlines).
+/// flattened board material and the distance to keep from its edges beyond a clearance: the
+/// maximum chord error plus the sub-micron stock guard (zero for straight outlines). The guard
+/// is not applied to the returned material, so the caller erodes it once by the whole distance.
 ///
 /// # Errors
 /// Refuses missing closure, unresolved footprint cut-outs, or outlines exceeding the point budget.
@@ -346,7 +348,7 @@ fn board_from_outline(outline: &super::drc::Outline, clearance_nm: i64) -> Resul
     if material.board.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
-    Ok((material.board, material.chord_error_nm))
+    Ok((material.board, material.chord_error_nm + material.guard_nm))
 }
 
 /// Resolve the same closed components and nested cutouts used by DRC and fabrication, with the
@@ -934,6 +936,8 @@ pub(in crate::board) fn compute_cancellable(
                     .get_or_init(|| {
                         // Flattened curved edges can lie up to the chord error outside the true
                         // curve, so keep that much farther away to hold the clearance from it.
+                        // The distance includes any sub-micron guard: one erosion, since the
+                        // kernel cannot erode an already guarded curved board a second time.
                         let edge = edge_clearance_nm + CLEARANCE_RESERVE_NM + chord_error_nm;
                         let inset = keep_away(&board, -edge)?;
                         match outline.open_edge_exclusions(edge_clearance_nm + CLEARANCE_RESERVE_NM)? {

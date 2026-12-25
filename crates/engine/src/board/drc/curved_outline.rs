@@ -41,6 +41,12 @@ pub(in crate::board) struct FlatMaterial {
     /// lie this far on either side of the true edge, so a clearance measured from the flattened
     /// edges must be this much larger to hold from the authored one.
     pub(in crate::board) chord_error_nm: i64,
+    /// Stock still to remove from every edge of `board` before any clearance is applied: zero,
+    /// or 500 nm for a curved outline under an edge rule below 1 µm, where the chords alone
+    /// would leave board inside a round cut-out. Add it to the clearance and erode once: eroding
+    /// `board` by this first leaves hundreds of arcs of this radius, and the planar kernel
+    /// cannot erode that boundary again with lines and arcs.
+    pub(in crate::board) guard_nm: i64,
 }
 
 impl Outline {
@@ -253,9 +259,12 @@ impl Outline {
 
     /// Resolve the board material like [`Outline::closed_material`], also when closed contours,
     /// including cut-outs, have circular-arc edges. Straight outlines give exactly the board
-    /// material of [`Outline::closed_material`] and a chord error of zero. With any curved
-    /// contour, each arc is flattened by [`arc_chords`] and the contours are nested by their true
-    /// arcs, so a cut-out is removed and a contour inside it is board again.
+    /// material of [`Outline::closed_material`], a chord error of zero and no guard. With any
+    /// curved contour, each arc is flattened by [`arc_chords`] and the contours are nested by
+    /// their true arcs, so a cut-out is removed and a contour inside it is board again. When
+    /// `clearance_nm` is below 1 µm the chords stay within 498 nm of the arcs and the result
+    /// names a 500 nm guard instead of applying it: the returned board is the chords themselves,
+    /// and the caller removes the guard together with its clearance in one erosion.
     ///
     /// # Errors
     /// Refuses an outline whose footprint cut-outs do not fit it, an outline that needs more than
@@ -263,13 +272,13 @@ impl Outline {
     pub(in crate::board) fn flattened_material(&self, clearance_nm: i64) -> Result<FlatMaterial, String> {
         if !self.has_curved_contours() {
             let (board, _) = self.closed_material()?;
-            return Ok(FlatMaterial { board, chord_error_nm: 0 });
+            return Ok(FlatMaterial { board, chord_error_nm: 0, guard_nm: 0 });
         }
         self.check_cutouts()?;
         // Spend the point budget before building anything, so a refusal costs no kernel work.
         let mut budget = MAX_OUTLINE_POINTS;
-        // Below the default tolerance use half the budget for chords and half to remove
-        // uncertain stock. This also works at zero clearance, where no finite count of
+        // Below the default tolerance use half the budget for chords and half for a guard that
+        // removes uncertain stock. This also works at zero clearance, where no finite count of
         // inscribed chords alone could keep a circular void clear. Leave 2 nm for the offset.
         let guard = if clearance_nm < OUTLINE_CHORD_ERROR_NM { OUTLINE_CHORD_ERROR_NM / 2 } else { 0 };
         let tolerance = if guard == 0 { OUTLINE_CHORD_ERROR_NM } else { guard - 2 };
@@ -284,11 +293,7 @@ impl Outline {
             .zip(self.component_depths_resolved(unions)?)
             .map(|(parts, depth)| Ok((depth, Regions::union_all(parts).map_err(|error| error.to_string())?)))
             .collect::<Result<Vec<_>, String>>()?;
-        let mut board = even_odd(nested)?;
-        if guard > 0 {
-            board = board.offset_line_arc(-guard).map_err(|error| error.to_string())?;
-        }
-        Ok(FlatMaterial { board, chord_error_nm: OUTLINE_CHORD_ERROR_NM })
+        Ok(FlatMaterial { board: even_odd(nested)?, chord_error_nm: OUTLINE_CHORD_ERROR_NM, guard_nm: guard })
     }
 
     /// Lazily build the exact union for each multi-contour component (`None` for single-contour
