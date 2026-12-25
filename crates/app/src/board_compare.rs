@@ -745,7 +745,12 @@ impl PcbApp {
             ratsnest_nets: view.board.ratsnest_nets.clone(),
             ..Default::default()
         };
-        let overlays = crate::board_canvas::Overlays { compare: view.board.compare.overlay(target), read_only: true, ..Default::default() };
+        let overlays = crate::board_canvas::Overlays {
+            compare: view.board.compare.overlay(target),
+            read_only: true,
+            crosshair: self.preferences.board_crosshair,
+            ..Default::default()
+        };
         let widget = view.widget_id();
         ui.push_id(widget, |ui| {
             shell::canvas(ui, |ui| {

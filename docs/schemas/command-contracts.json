@@ -42659,6 +42659,13 @@
             ],
             "type": "integer"
           },
+          "board_crosshair": {
+            "enum": [
+              "small",
+              "full_window"
+            ],
+            "type": "string"
+          },
           "board_grid_style": {
             "enum": [
               "off",

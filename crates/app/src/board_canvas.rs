@@ -225,6 +225,15 @@ pub(super) struct Overlays<'a> {
     pub(super) compare: Option<crate::board_compare::Overlay>,
     /// The canvas only draws this board, so saved teardrops do not stop it.
     pub(super) read_only: bool,
+    /// The pointer mark chosen in Preferences; the full-window choice adds its lines here.
+    pub(super) crosshair: pcbcraft_chrome::cursor::Crosshair,
+}
+
+/// The board point the full-window crosshair passes through: the click target a routing or via
+/// tool resolved for this frame, else the pointer snapped to the view's grid. With grid snapping
+/// off that is the pointer itself.
+fn crosshair_point(pointer: egui::Pos2, camera: &Camera, rect: Rect, route_target: Option<Point>) -> Point {
+    route_target.unwrap_or_else(|| camera.snap(pointer, rect))
 }
 
 /// Project the engine's outward-rounded AABB through the shared camera. Sorting the projected
@@ -1425,17 +1434,26 @@ pub(super) fn show(
             state.box_drag = None;
         }
     }
-    if route.consumed {
-        crate::board_tracks::paint_draft(
-            &p,
-            &response,
-            camera,
-            project,
-            &mut state.tracks,
-            state.active_layer.as_deref(),
-            appearance,
-            hatch_unconfirmed_previews,
-        );
+    let route_target = route
+        .consumed
+        .then(|| {
+            crate::board_tracks::paint_draft(
+                &p,
+                &response,
+                camera,
+                project,
+                &mut state.tracks,
+                state.active_layer.as_deref(),
+                appearance,
+                hatch_unconfirmed_previews,
+            )
+        })
+        .flatten();
+    // The lines exist only while the pointer is over this canvas, so leaving it leaves nothing.
+    if overlays.crosshair == pcbcraft_chrome::cursor::Crosshair::FullWindow
+        && let Some(pointer) = response.hover_pos().filter(|pointer| rect.contains(*pointer))
+    {
+        pcbcraft_chrome::cursor::full_window(&p, rect, camera.screen(crosshair_point(pointer, camera, rect, route_target), rect));
     }
     crate::board_tracks::paint_collisions(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
     if !pad_outlines.is_empty() {

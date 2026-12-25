@@ -73,6 +73,8 @@
 - Per-view schematic and PCB grid spacing and grid snapping with separate remembered preferences
   and presets, and shared opacity.
 - PCB grid hidden by default, with Off/Dots/Lines in Preferences.
+- Optional full-window PCB crosshair through the snapped pointer position, chosen in Preferences or
+  with `app.set_preferences` (`board_crosshair`); the small cross stays the default.
 - Mil/mm display units with a pointer coordinate readout and unit-aware spacing entry.
 
 ### Remaining scope

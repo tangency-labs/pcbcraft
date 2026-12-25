@@ -555,7 +555,7 @@ impl PcbApp {
             self.preferences.board_grid_style,
             label,
             &[],
-            Default::default(),
+            crate::board_canvas::Overlays { crosshair: self.preferences.board_crosshair, ..Default::default() },
             self.preferences.units,
             &self.keymap,
             None,

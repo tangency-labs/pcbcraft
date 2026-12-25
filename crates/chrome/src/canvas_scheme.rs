@@ -71,7 +71,7 @@ pub struct CanvasScheme {
     pub grid: Color32,
     /// Pad numbers, references, footprint names and other annotation text on the canvas.
     pub text: Color32,
-    /// The routing crosshair.
+    /// The routing crosshair and the full-window crosshair lines.
     pub cursor: Color32,
     /// The origin cross of the footprint editor's canvas, where its grid is anchored.
     pub origin: Color32,

@@ -1,7 +1,28 @@
 //! Original canvas cursors, drawn in logical points for the current interface scale.
 
 use crate::{Tokens, theme};
-use egui::{Color32, Painter, Pos2, Stroke, vec2};
+use egui::{Color32, Painter, Pos2, Rect, Stroke, vec2};
+
+/// How the PCB canvas marks the pointer. Unknown saved choices fall back to the small cross
+/// without discarding unrelated preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Crosshair {
+    /// Two thin lines through the snapped point, across the whole canvas.
+    FullWindow,
+    /// The tool's own small cross, or the system pointer when no tool draws one.
+    #[default]
+    #[serde(other)]
+    Small,
+}
+
+/// Draw the full-window crosshair: one horizontal and one vertical line through `at`, from edge
+/// to edge of `canvas`, in the canvas scheme's cursor colour. The lines are one point wide, so
+/// the geometry under them stays readable. A painter clipped to the canvas keeps them inside it.
+pub fn full_window(painter: &Painter, canvas: Rect, at: Pos2) {
+    let stroke = Stroke::new(1.0, crate::canvas_scheme::active().cursor);
+    painter.hline(canvas.x_range(), at.y, stroke);
+    painter.vline(at.x, canvas.y_range(), stroke);
+}
 
 /// Draw the wiring crosshair at the live `pointer` and mark `target`, where a click lands.
 /// The crosshair follows every pointer movement, so the cursor never waits for the next grid

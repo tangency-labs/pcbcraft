@@ -3435,6 +3435,9 @@ fn draft_pointer(response: &Response) -> Option<Pos2> {
 /// the current reached path and its endpoint via, independently of the retained display preview.
 /// The pair tool shows the tracks of its last validated request instead, dimmed while a newer one
 /// is pending or was refused (see [`pair::paint`]).
+/// Returns the board point marked as the click target while the single-track or via tool draws
+/// its cursor, so an overlay can follow it. The pair, bundle and radius tools, an open menu and a
+/// pointer outside the canvas return `None`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_draft(
     painter: &egui::Painter,
@@ -3445,27 +3448,27 @@ pub(super) fn paint_draft(
     active: Option<&str>,
     appearance: &Appearance,
     hatch_unconfirmed_previews: bool,
-) {
+) -> Option<Point> {
     if state.pair.tool {
         pair::paint(painter, response, camera, view, state, appearance, hatch_unconfirmed_previews);
-        return;
+        return None;
     }
     if state.bundle.tool {
         bundle::paint(painter, response, camera, view, state, active, appearance, hatch_unconfirmed_previews);
-        return;
+        return None;
     }
     if state.radius.active {
         radius::paint(painter, response, camera, view, state, appearance, hatch_unconfirmed_previews);
         if !state.radius.approaching() && state.draft.is_none() {
-            return;
+            return None;
         }
     }
     let rect = response.rect;
     let menu_anchor = menu_anchor(response);
     let pointer = draft_pointer(response);
     if state.via_tool {
-        let Some(pointer) = pointer else { return };
-        let at = camera.screen(copper_target(pointer, camera, rect, view), rect);
+        let target = copper_target(pointer?, camera, rect, view);
+        let at = camera.screen(target, rect);
         pcbcraft_chrome::board::via_with_state(
             painter,
             at,
@@ -3477,12 +3480,12 @@ pub(super) fn paint_draft(
             pcbcraft_chrome::board::PreviewState::commit(hatch_unconfirmed_previews),
         );
         pcbcraft_chrome::board::drawing_target(painter, at);
-        return;
+        return Some(target);
     }
     if pointer.is_none() && !state.route_draft_visible(response) {
-        return;
+        return None;
     }
-    let Some(layer) = state.draft.as_ref().map(|draft| draft.layer.as_str()).or(active.filter(|_| state.tool)) else { return };
+    let layer = state.draft.as_ref().map(|draft| draft.layer.as_str()).or(active.filter(|_| state.tool))?;
     let layer = layer.to_owned();
     let cursor_target = pointer.map(|pointer| {
         let (at, contacted) = state.preview_target.filter(|_| state.draft.is_some()).unwrap_or_else(|| {
@@ -3536,7 +3539,9 @@ pub(super) fn paint_draft(
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(at, rect), contacted);
         state.note.paint(painter, pointer);
+        return Some(at);
     }
+    None
 }
 
 #[cfg(test)]

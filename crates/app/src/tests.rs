@@ -26,6 +26,7 @@ mod decoupling_ties;
 mod app_bar_utilities;
 mod board_arcs;
 mod board_colors;
+mod board_crosshair;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
