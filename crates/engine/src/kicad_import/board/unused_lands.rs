@@ -11,7 +11,10 @@
 use super::{SourceNet, local, routing, source_net};
 use crate::{board::geometry::Contour, kicad_import::Report, schematic::Point};
 use geo_index::rtree::{RTree, RTreeBuilder, RTreeIndex, sort::HilbertSort};
-use pcbcraft_kicad::board::{Footprint, Pad, PadKind, PadStackLand, Pose, Route, RouteGeometry, StraightCorners, custom::Geometry};
+use pcbcraft_kicad::board::{
+    Footprint, Pad, PadKind, PadStackLand, Pose, Route, RouteGeometry, StraightCorners,
+    custom::{Anchor, Geometry, Primitive, Shape},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -23,7 +26,8 @@ const NAMED_PADS: usize = 100;
 
 /// The most work one import spends on this report, so a crafted board can't hold it: one step for
 /// each pad near a piece of copper, and one for each pair of outline corners a measurement compares.
-const MAX_STEPS: usize = 200_000_000;
+/// Naming the pad in a refusal may take as much again.
+pub(super) const MAX_STEPS: usize = 200_000_000;
 
 /// The straight pieces a rounded corner beside a cut one is measured as. On a 1 mm radius they
 /// stay within 2 um of the arc.
@@ -96,7 +100,7 @@ impl<'a> AddedLands<'a> {
             builder.add(left, top, right, bottom);
         }
         let index = builder.finish::<HilbertSort>();
-        let pads = footprints.iter().flat_map(|footprint| footprint.pads.iter().filter_map(|pad| pad_piece(footprint.at, pad, copper)));
+        let pads = footprints.iter().flat_map(|footprint| footprint.pads.iter().flat_map(|pad| pad_pieces(footprint.at, pad, copper)));
         for piece in pads.chain(routes.iter().filter_map(|route| route_piece(route, copper))) {
             let [left, top, right, bottom] = piece.contour.bounds();
             for found in index.search(left, top, right, bottom) {
@@ -149,19 +153,26 @@ impl<'a> AddedLands<'a> {
     }
 
     /// The pad whose added land `route` of `net` touches, worded for a refusal. A pad of the same
-    /// net doesn't count, but two records without one can still join other nets.
-    pub(super) fn touched_by(&self, route: &Route, net: Option<SourceNet<'_>>, copper: &[String]) -> Option<String> {
+    /// net doesn't count, but two records without one can still join other nets. The work is taken
+    /// from `steps`, and once those are used up no pad is found.
+    pub(super) fn touched_by(&self, route: &Route, net: Option<SourceNet<'_>>, copper: &[String], steps: &mut usize) -> Option<String> {
+        if *steps == 0 {
+            return None;
+        }
         let piece = route_piece(route, copper)?;
         let [left, top, right, bottom] = piece.contour.bounds();
-        let near = self.index.as_ref()?.search(left, top, right, bottom);
-        near.into_iter()
-            .filter_map(|found| self.lands.get(found as usize))
-            .filter(|land| net.is_none() || land.net != net)
-            .find(|land| {
-                let shared = land.layers.iter().filter(|layer| piece.layers.contains(layer));
-                shared.filter_map(|&layer| land.on(layer, copper)).any(|contour| piece.contour.gap(&contour) <= 0.)
-            })
-            .map(|land| format!("footprint {:?}, pad {:?}", clipped(land.footprint), clipped(&land.pad.number)))
+        for found in self.index.as_ref()?.search(left, top, right, bottom) {
+            let Some(land) = self.lands.get(found as usize).filter(|land| net.is_none() || land.net != net) else { continue };
+            let shared: Vec<_> = land.layers.iter().filter(|layer| piece.layers.contains(layer)).collect();
+            *steps = steps.saturating_sub(1 + shared.len() * piece.contour.vertices().len() * land.contour.vertices().len());
+            if *steps == 0 {
+                return None;
+            }
+            if shared.into_iter().filter_map(|&layer| land.on(layer, copper)).any(|contour| piece.contour.gap(&contour) <= 0.) {
+                return Some(format!("footprint {:?}, pad {:?}", clipped(land.footprint), clipped(&land.pad.number)));
+            }
+        }
+        None
     }
 }
 
@@ -206,21 +217,63 @@ fn copper_layers(names: &[String], copper: &[String]) -> Vec<usize> {
     copper.iter().enumerate().filter(|(_, layer)| on(layer)).map(|(index, _)| index).collect()
 }
 
-/// The copper of a pad that can keep another pad's land. A pad that leaves out its own unused
-/// lands doesn't, and a non-plated hole has none. A plated one keeps lands on every layer.
-fn pad_piece(footprint: Pose, pad: &Pad, copper: &[String]) -> Option<Piece> {
+/// The copper of a pad that can keep another pad's land, in the pieces it is drawn with. A pad that
+/// leaves out its own unused lands has none here, and neither does a non-plated hole. A plated one
+/// keeps lands on every layer.
+fn pad_pieces(footprint: Pose, pad: &Pad, copper: &[String]) -> Vec<Piece> {
     let through = match pad.kind {
-        PadKind::NonPlated => return None,
-        PadKind::Plated if pad.unused_lands.is_some() => return None,
+        PadKind::NonPlated => return Vec::new(),
+        PadKind::Plated if pad.unused_lands.is_some() => return Vec::new(),
         PadKind::Plated => true,
         PadKind::Surface | PadKind::Connector => false,
     };
-    let layers = copper_layers(&pad.layers, copper);
-    if layers.is_empty() {
-        return None;
+    let mut layers = copper_layers(&pad.layers, copper);
+    let Some(center) = placed(footprint, pad).filter(|_| !layers.is_empty()) else { return Vec::new() };
+    if through {
+        layers = (0..copper.len()).collect();
     }
-    let layers = if through { (0..copper.len()).collect() } else { layers };
-    Some(Piece { contour: default_land(pad, placed(footprint, pad)?)?, layers, through })
+    let drawn = pad.custom.iter().flat_map(|custom| &custom.primitives).flat_map(|primitive| drawn_piece(primitive, center, pad.at.angle_mdeg));
+    default_land(pad, center).into_iter().chain(drawn).map(|contour| Piece { contour, layers: layers.clone(), through }).collect()
+}
+
+/// The copper of one shape drawn in a custom pad. A shape outside the native limits has none,
+/// since it refuses the import.
+fn drawn_piece(primitive: &Primitive, center: Point, angle_mdeg: i32) -> Vec<Contour> {
+    let at = |[x, y]: [i64; 2]| offset(center, [x as f64, y as f64], angle_mdeg);
+    let stroke = |start: Point, end: Point| Contour::capsule(start, end, primitive.stroke_nm as f64 / 2.);
+    let arc = |points: [[i64; 2]; 3]| {
+        let [start, mid, end] = points.map(at);
+        // The identities only have to be valid; this arc is measured and dropped.
+        let id = Uuid::from_u128(1);
+        Contour::circular(&routing::native_arc(id, id, primitive.stroke_nm, [start?, mid?, end?]).ok()?).ok()
+    };
+    match &primitive.shape {
+        Shape::Line { start, end } => {
+            at([start.x_nm, start.y_nm]).zip(at([end.x_nm, end.y_nm])).map(|(start, end)| stroke(start, end)).into_iter().collect()
+        }
+        Shape::Arc { start, mid, end } => arc([start, mid, end].map(|point| [point.x_nm, point.y_nm])).into_iter().collect(),
+        Shape::Circle { center: middle, end } => {
+            let (x, y) = (end.x_nm.saturating_sub(middle.x_nm), end.y_nm.saturating_sub(middle.y_nm));
+            if primitive.filled {
+                let radius = (x as f64).hypot(y as f64) + primitive.stroke_nm as f64 / 2.;
+                return at([middle.x_nm, middle.y_nm]).map(|middle| Contour::capsule(middle, middle, radius)).into_iter().collect();
+            }
+            // Two half circles, through the points a quarter turn away.
+            let on = |x: i64, y: i64| [middle.x_nm.saturating_add(x), middle.y_nm.saturating_add(y)];
+            [arc([on(x, y), on(-y, x), on(-x, -y)]), arc([on(-x, -y), on(y, -x), on(x, y)])].into_iter().flatten().collect()
+        }
+        Shape::Polygon(points) => {
+            let Some(points) = points.iter().map(|point| at([point.x_nm, point.y_nm])).collect::<Option<Vec<_>>>() else { return Vec::new() };
+            let mut pieces = Vec::new();
+            if !primitive.filled || primitive.stroke_nm > 0 {
+                pieces.extend(points.iter().zip(points.iter().cycle().skip(1)).map(|(&start, &end)| stroke(start, end)));
+            }
+            if primitive.filled && points.len() > 2 {
+                pieces.push(Contour::polygon(points.into(), 0));
+            }
+            pieces
+        }
+    }
 }
 
 /// The copper of a routing record, or `None` for one the import refuses.
@@ -273,8 +326,8 @@ fn rounded(center: Point, [width, height]: [i64; 2], angle_mdeg: i32) -> Option<
 }
 
 /// The land a pad has on every layer without a size of its own, with cut corners, a trapezoid's
-/// slant and a custom circle as the import draws them. Any other custom outline, which the import
-/// takes only on a surface pad, is measured as its anchor's rectangle.
+/// slant and a custom circle as the import draws them. Any other custom pad, which the import takes
+/// only on a surface, has its anchor here and the rest in [`drawn_piece`].
 fn default_land(pad: &Pad, center: Point) -> Option<Contour> {
     let angle = pad.at.angle_mdeg;
     if let Some(circle) = pad.custom.as_ref().and_then(Geometry::circle_land)
@@ -282,9 +335,10 @@ fn default_land(pad: &Pad, center: Point) -> Option<Contour> {
     {
         return rounded(offset(center, [moved.x_nm as f64, moved.y_nm as f64], angle)?, [circle.diameter_nm; 2], 0);
     }
+    let shape = if pad.custom.as_ref().is_some_and(|custom| custom.anchor == Anchor::Circle) { "circle" } else { pad.shape.as_str() };
     pad.straight_corners
         .and_then(|corners| cut_land(corners, pad.size_nm, center, angle))
-        .or_else(|| land(&pad.shape, pad.size_nm, pad.roundrect_ratio, center, angle))
+        .or_else(|| land(shape, pad.size_nm, pad.roundrect_ratio, center, angle))
 }
 
 /// A land with slanted sides or cut corners, or `None` when nothing is left of it.
@@ -500,6 +554,30 @@ mod tests {
                 assert_eq!(added(&text).is_empty(), kept, "{shape} on {side} at {x}, {y}");
             }
         }
+        // A surface pad's drawn shapes count one by one; each reaches the hole or stops just short.
+        let polygon = |x: f64| format!("(gr_poly (pts (xy {x} -0.1) (xy 0 -0.1) (xy 0 0.1) (xy {x} 0.1)) (width 0) (fill yes))");
+        let line = |x: f64| format!("(gr_line (start 0 0) (end {x} 0) (width 0.2))");
+        let ring = |radius: f64| {
+            format!("(gr_circle (center 0 0) (end {radius} 0) (width 0.1) (fill no)) (gr_line (start 0 0) (end {radius} 0) (width 0.1))")
+        };
+        for (shapes, x, kept) in [
+            (polygon(-2.6), 113, true),
+            (polygon(-2.4), 113, false),
+            (line(-2.45), 113, true),
+            (line(-2.35), 113, false),
+            (ring(2.6), 113, true),
+            // This one runs around the hole.
+            (ring(2.8), 112, false),
+            ("(gr_arc (start 0 0) (mid -1.3 0.4) (end -2.6 0) (width 0.2))".to_owned(), 113, true),
+        ] {
+            let drawn = format!(
+                r#"(footprint "T:Q" (layer "F.Cu") (at {x} 110) (property "Reference" "J2") (pad "1" smd custom (at 0 0) (size 0.4 0.4)
+                (layers "F.Cu") (options (clearance outline) (anchor circle)) (primitives {shapes}) (net 1 "A")))"#
+            );
+            let layers = if kept { "In1.Cu, In2.Cu, B.Cu" } else { "F.Cu, In1.Cu, In2.Cu, B.Cu" };
+            let expected = format!("footprint \"J1\", pad \"1\": copper added on {layers}, where KiCad leaves out the unused land");
+            assert_eq!(added(&board(REMOVE_ALL, &drawn)), [expected], "{shapes}");
+        }
         // A track of another net that meets only the circle, not its small anchor, names the pad.
         let track = r#"(segment (start 100 110.9) (end 120 110.9) (width 0.25) (layer "In1.Cu") (net 2))"#;
         let refused = import_standalone("Lands", &board(REMOVE, track).replace(original, &circle(0, 0.)), &mut |_| None).unwrap_err().to_string();
@@ -524,6 +602,13 @@ mod tests {
             found.report(&copper, &mut report);
             let notes: Vec<_> = report.notes().collect();
             assert!(matches!(notes[..], [(note, 1)] if note.contains(expected)), "{layer} {limit}: {notes:?}");
+        }
+        // Naming the pad a track touches takes 1 + 4 * 4 of its own steps, and one must be left.
+        let near = r#"(segment (start 100 110.9) (end 120 110.9) (width 0.25) (layer "In1.Cu") (net 2))"#;
+        let source = pcbcraft_kicad::board::read_board(&board(REMOVE, near)).unwrap();
+        let found = AddedLands::find(&source.footprints, &source.routes, &source.net_names, &copper);
+        for (mut steps, named) in [(17, false), (18, true)] {
+            assert_eq!(found.touched_by(&source.routes[0], None, &copper, &mut steps).is_some(), named);
         }
     }
 

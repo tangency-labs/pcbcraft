@@ -174,10 +174,11 @@ fn verify_contacts<'a>(
             || pads.get(&island).is_some_and(|contacts| contacts.len() != 1 || !contacts.contains(&net))
         {
             let why = "connected copper disagrees with KiCad net membership";
+            let mut steps = super::unused_lands::MAX_STEPS;
             let touched = routes
                 .iter()
                 .filter(|(_, other, _)| copper.island_for(other) == Some(island))
-                .find_map(|&(other, _, net)| Some((other, added.touched_by(other, net, layers)?)));
+                .find_map(|&(other, _, net)| Some((other, added.touched_by(other, net, layers, &mut steps)?)));
             return Err(match touched {
                 Some((other, pad)) => {
                     routing_error(other, &format!("{why}: the import adds copper to {pad}, where KiCad leaves out the unused land"))
