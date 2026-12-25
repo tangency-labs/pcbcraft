@@ -168,11 +168,13 @@ Outline drawings meet or cross because the Profile file keeps the individual
 loops.
 
 A [net class](../formats/net-classes.md) on the zone's net can ask for more room
-with `edge_clearance_nm`. Fill then keeps the larger of the board rule and the
-class rule from the Board Outline, its cut-outs and open paths for that zone;
-zones on other nets keep the board rule. DRC holds each zone's copper to the
-same value and reports copper poured with less as a board-edge finding. Refill
-the zones after changing the class rule or its assignment.
+with `edge_clearance_nm`. Fill resolves the clearance for each net on its own:
+every zone keeps the larger of the board rule and the class rules of its own
+net from the Board Outline, its cut-outs and open paths. DRC holds each zone's
+copper to the same value and reports copper that lies nearer the board edge
+than the current value as a board-edge finding. An older pour that already
+keeps that distance is accepted. Refill the zones after changing the class rule
+or its assignment.
 
 Foreign and unknown copper is cleared by the larger applicable board, object
 class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are

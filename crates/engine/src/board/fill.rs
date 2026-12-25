@@ -1212,7 +1212,8 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
 /// Check the fill already captured by the caller. This never reads, claims or populates a
 /// live fill slot, and it keeps a diagnostic failure distinct from absent conductive copper.
 /// Each zone's copper is held to the board-edge clearance of its own net: the requested rule or
-/// the net's larger class rule. Copper poured with less than that is a board-edge finding.
+/// the net's larger class rule. Copper nearer the board edge than that is a board-edge finding;
+/// an older pour that already keeps the distance is accepted.
 pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: &Fill) -> Vec<Problem> {
     let inspect = || -> Result<Vec<Problem>, String> {
         let mut problems = fill.problems.clone();

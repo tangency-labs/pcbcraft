@@ -1,5 +1,5 @@
 //! Net-class board-edge clearance as zone fill and its DRC apply it: the class rule on the
-//! zone's own net, the board rule for every other zone, and copper poured before the rule.
+//! zone's own net, its own net's rule for every other zone, and copper poured before the rule.
 use super::tests::{add_closed_curved_drawing, fixture};
 use super::*;
 use crate::{
@@ -60,14 +60,13 @@ fn edge_findings(s: &Session, zone: Uuid, rules: super::super::rules::Values) ->
     diagnostics(v, &BoardGeometry::new(v), rules).iter().filter(|problem| problem.zone == zone && problem.kind == ProblemKind::BoardEdge).count()
 }
 
-/// A second zone on a foreign net, above the fixture zone, reaching the top and right board edges.
-fn add_foreign_zone(s: &mut Session) -> Uuid {
+/// A second zone on a foreign net, above the fixture zone, with these corners in nanometres.
+fn add_foreign_zone(s: &mut Session, corners: [[i64; 2]; 4]) -> Uuid {
     let (net, layer) = (view(s).zones()[0].net, view(s).zones()[0].layers[0]);
     let geometry = BoardGeometry::new(view(s));
     let other = obstacles(view(s), &geometry).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
     let target = view(s).net_class_target_for_copper(&other.object.name).unwrap().unwrap();
-    let points = [[8_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 15_000_000], [8_000_000, 15_000_000]]
-        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let points = corners.map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     s.apply(ADD_ZONE,&json!({"target":target,"layer":layer,"points":points,"options":Options{priority:1,connection:Connection::Solid,..Options::default()},"expected_revision":s.revision()})).unwrap();
     view(s).zones().iter().find(|zone| zone.net != net).unwrap().id
 }
@@ -118,7 +117,8 @@ fn class_edge_clearance_below_the_board_rule_keeps_the_board_rule() {
 fn mixed_zones_each_keep_their_own_edge_clearance() {
     let mut s = fixture(Connection::Solid, 0);
     let classed = view(&s).zones()[0].id;
-    let plain = add_foreign_zone(&mut s);
+    // Reaches the top and right board edges.
+    let plain = add_foreign_zone(&mut s, [[8_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 15_000_000], [8_000_000, 15_000_000]]);
     let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
     assign(&mut s, classed, &[class]);
     let v = view(&s);
@@ -150,6 +150,24 @@ fn drc_reports_copper_poured_before_the_class_edge_rule() {
     assert!(current.iter().all(|problem| problem.kind != ProblemKind::BoardEdge), "{current:?}");
 }
 
+/// DRC measures the copper, not the rule it was poured with: an older pour that already keeps
+/// the new class rule from every board edge is accepted without a refill.
+#[test]
+fn drc_accepts_an_older_pour_that_already_keeps_the_class_edge_rule() {
+    let mut s = fixture(Connection::Solid, 0);
+    // 3 mm inside the top and right board edges, farther than the 1 mm class rule.
+    let inner = add_foreign_zone(&mut s, [[8_000_000, -2_000_000], [22_000_000, -2_000_000], [22_000_000, 15_000_000], [8_000_000, 15_000_000]]);
+    let poured = compute(view(&s)).unwrap();
+    let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+    assign(&mut s, inner, &[class]);
+    let v = view(&s);
+    let filled = poured.zones.iter().find(|zone| zone.id == inner).unwrap();
+    assert!(!filled.islands.is_empty());
+    assert!(filled.edge_clearance_nm < CLASS_EDGE_NM, "poured at the board rule");
+    let stale = diagnostics_for_fill(v, &BoardGeometry::new(v), v.effective_rules().values, &poured);
+    assert!(stale.iter().all(|problem| problem.zone != inner || problem.kind != ProblemKind::BoardEdge), "{stale:?}");
+}
+
 /// Around a circular cut-out the classed zone keeps the class rule from the original arc.
 #[test]
 fn class_edge_clearance_holds_around_a_curved_cutout() {
@@ -168,7 +186,8 @@ fn class_edge_clearance_holds_around_a_curved_cutout() {
     assert_eq!(edge_findings(&s, zone, v.effective_rules().values), 0);
 }
 
-/// The browser worker pours the same class-rule copper as the native fill.
+/// The browser worker pours the same class-rule copper as the native fill and returns the
+/// clearance it was poured with.
 #[test]
 fn worker_fill_keeps_the_class_edge_clearance() {
     let mut s = fixture(Connection::Solid, 0);
@@ -184,4 +203,7 @@ fn worker_fill_keeps_the_class_edge_clearance() {
         fill.zones.iter().flat_map(|zone| &zone.islands).map(|island| island.region.worker_bytes().unwrap()).collect()
     };
     assert_eq!(bytes(&accepted), bytes(&native));
+    let recorded = |fill: &Fill| -> Vec<i64> { fill.zones.iter().map(|zone| zone.edge_clearance_nm).collect() };
+    assert_eq!(recorded(&native), vec![CLASS_EDGE_NM; native.zones.len()]);
+    assert_eq!(recorded(&accepted), recorded(&native));
 }
