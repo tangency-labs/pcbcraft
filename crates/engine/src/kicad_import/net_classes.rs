@@ -39,10 +39,13 @@ const FIELDS: [(&str, &str, Property); 4] = [
 /// Class values with no native counterpart on a net class.
 const UNSUPPORTED: [&str; 5] = ["diff_pair_width", "diff_pair_gap", "diff_pair_via_gap", "microvia_diameter", "microvia_drill"];
 
-/// The most pattern steps one import takes over all characters of the net names
-/// ([`Pattern::cost`]), so a crafted project file can't hold it. Five hundred 40-character patterns
-/// on 2,000 nets with 12-character names stay below it.
-const MAX_COMPARISONS: usize = 1_000_000_000;
+/// The most steps one import takes to read the patterns and test the net names against them, so a
+/// crafted project file can't hold it. Testing costs [`Pattern::cost`] for each character: five
+/// hundred 40-character patterns on 2,000 nets with 12-character names stay below it.
+const MAX_STEPS: usize = 1_000_000_000;
+
+/// What reading each name, wildcard or expression of a pattern counts as.
+const READ_STEPS: usize = 1_000;
 
 /// The oldest `net_settings` version that orders classes by their `priority`. Earlier files
 /// use the order the classes are written in.
@@ -98,8 +101,8 @@ pub(super) fn import(
     let mut candidate = crate::nets::promotion_project(project)?;
     let mut bindings = BTreeMap::new();
     if let Some(nets) = nets {
-        let assigned = assignments(settings, &classes, nets, MAX_COMPARISONS, report);
-        let nets = saved_nets(&mut candidate, nets, assigned, zones, report);
+        let assigned = assignments(settings, &classes, nets, MAX_STEPS, report);
+        let nets = saved_nets(&mut candidate, nets, assigned, zones, MAX_RECORDS, report);
         let mut combined = BTreeMap::new();
         for (net, names) in nets {
             let ordered = in_priority_order(&names, &classes);
@@ -243,7 +246,8 @@ fn read_classes<'a>(settings: &'a Value, board: Option<&Values>, report: &mut Re
 }
 
 /// The classes each net of the board belongs to, by KiCad net name. Patterns that would take the
-/// work past `limit` steps are left out and named in `report`, as are those not fully read.
+/// work past `limit` steps cover only the names they spell out. Their classes are named in
+/// `report`, and so is every pattern that isn't fully read.
 fn assignments<'a>(
     settings: &'a Value,
     classes: &Classes<'a>,
@@ -274,25 +278,29 @@ fn assignments<'a>(
         }
     }
     let characters: usize = nets.keys().map(|net| net.chars().count() + 1).sum();
-    let mut comparisons = 0usize;
+    let mut steps = 0usize;
     for entry in settings["netclass_patterns"].as_array().into_iter().flatten() {
         let (Some(class), Some(text)) = (entry["netclass"].as_str().and_then(known), entry["pattern"].as_str()) else { continue };
         let too_many = format!("KiCad net class {class:?}: patterns left out because the project has too many to compare with its nets");
-        if comparisons > limit && !Pattern::is_plain(text) {
+        if steps > limit && !Pattern::is_plain(text) {
             report.note(&too_many);
             continue;
         }
         let pattern = Pattern::read(text);
-        if let Some(name) = pattern.exact() {
+        steps = steps.saturating_add(pattern.size().saturating_mul(READ_STEPS));
+        for name in &pattern.names {
             assign(name, class);
-        } else {
-            comparisons = comparisons.saturating_add(pattern.cost().saturating_mul(characters));
-            if comparisons > limit {
+        }
+        if pattern.cost() > 0 {
+            let tested = steps.saturating_add(pattern.cost().saturating_mul(characters));
+            if tested > limit {
+                // A smaller pattern after this one may still fit.
                 report.note(&too_many);
-                continue;
-            }
-            for &net in nets.keys().filter(|net| pattern.matches(net)) {
-                assign(net, class);
+            } else {
+                steps = tested;
+                for &net in nets.keys().filter(|net| pattern.covers(net)) {
+                    assign(net, class);
+                }
             }
         }
         // A net found another way says nothing about the nets the unread part covers.
@@ -317,23 +325,26 @@ fn has_room(project: &Project, anchors: BTreeSet<Anchor>, limit: usize) -> bool 
 }
 
 /// Give every assigned net a saved identity in `project` and return the classes by that
-/// identity. A lone pad on an unnamed net has none and is counted in `report`. When the project
-/// can't hold these identities and those of the nets in `zones`, `report` says why and no net is
+/// identity. A lone pad on an unnamed net has none and is counted in `report`. When these and the
+/// nets in `zones` come to more than the `limit` a project holds, `report` says why and no net is
 /// returned.
 fn saved_nets<'a>(
     project: &mut Project,
     nets: &BTreeMap<&'a str, Anchor>,
     assigned: BTreeMap<&'a str, BTreeSet<&'a str>>,
     zones: BTreeSet<Anchor>,
+    limit: usize,
     report: &mut Report,
 ) -> BTreeMap<Uuid, BTreeSet<&'a str>> {
     let anchors: BTreeSet<_> = assigned.keys().filter_map(|net| nets.get(net).cloned()).collect();
     if anchors.is_empty() {
         return BTreeMap::new();
     }
-    if !has_room(project, zones.into_iter().chain(anchors.iter().cloned()).collect(), MAX_RECORDS) {
+    if !has_room(project, zones.into_iter().chain(anchors.iter().cloned()).collect(), limit) {
         report.add(
-            &format!("KiCad net class assignments left out: with the nets of the copper zones they need more than the {MAX_RECORDS} saved nets a project holds"),
+            &format!(
+                "KiCad net class assignments left out: with the nets of the copper zones they need more than the {limit} saved nets a project holds"
+            ),
             assigned.len(),
         );
         return BTreeMap::new();

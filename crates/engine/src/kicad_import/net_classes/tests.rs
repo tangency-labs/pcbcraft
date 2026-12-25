@@ -1,10 +1,11 @@
 //! Named net classes from the project file, through the ordinary schematic and board import.
 
 use super::super::{Imported, Report, board, import as import_schematic, project_settings};
-use super::{assignments, has_room, read_classes};
+use super::{assignments, read_classes, saved_nets};
 use crate::Project;
 use crate::board::drc::Kind;
 use crate::net_classes::Property;
+use crate::nets::Anchor;
 use crate::persistence::{decode_packed, encode_packed};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -229,19 +230,24 @@ fn a_partly_read_pattern_is_reported_beside_its_match() {
     assert!(!has_note(&imported, "Pad1"), "{:?}", imported.report);
 }
 
-/// The work counts every character of the net names. What doesn't fit is named, and an exact name
-/// still applies.
+/// The work counts reading each pattern and testing every character of the net names. A pattern
+/// that doesn't fit is named, and the smaller ones and exact names after it still apply.
 #[test]
 fn patterns_past_the_work_limit_are_left_out() {
     let long = "N".repeat(150);
-    let project = import(&["NET_A", "NET_B"], 2.0, &settings(&[class("Hi", 1.0, 0)], &[("Hi", "NET_*")])).project;
-    let anchors: Vec<_> = project.net_registry.records.iter().map(|record| record.primary.clone()).collect();
-    let nets = BTreeMap::from([(long.as_str(), anchors[0].clone()), ("B", anchors[1].clone())]);
-    let patterns = settings(&[class("Hi", 1.0, 0)], &[("Hi", "N*"), ("Hi", "*"), ("Hi", "B")]);
+    let anchors = saved_anchors();
+    let nets = BTreeMap::from([(long.as_str(), anchors[0].clone()), ("A", anchors[1].clone()), ("B", anchors[0].clone())]);
+    let patterns = settings(&[class("Hi", 1.0, 0)], &[("Hi", "N+"), ("Hi", "?"), ("Hi", "B")]);
     let mut report = Report::default();
     let classes = read_classes(&patterns["net_settings"], None, &mut report);
-    // `N*` takes 4 steps as a wildcard and 2 as an expression for each of 153 characters.
-    for (limit, expected, noted) in [(1_000, vec!["B", long.as_str()], true), (900, vec!["B"], true), (10_000, vec!["B", long.as_str()], false)] {
+    // For the names' 155 characters, `N+` takes 2,000 steps to read and (4 + 9) * 155 to test, `?`
+    // 1,000 and 4 * 155, and `B` 1,000 to read.
+    for (limit, expected, noted) in [
+        (4_015, vec!["B", long.as_str()], true),
+        (4_014, vec!["A", "B"], true),
+        (3_619, vec!["B"], true),
+        (5_635, vec!["A", "B", long.as_str()], false),
+    ] {
         let mut report = Report::default();
         let assigned = assignments(&patterns["net_settings"], &classes, &nets, limit, &mut report);
         assert_eq!(assigned.keys().copied().collect::<Vec<_>>(), expected, "{limit}");
@@ -249,19 +255,37 @@ fn patterns_past_the_work_limit_are_left_out() {
     }
 }
 
-/// Nets that zones still need count towards the limit, and a net that is already saved doesn't
-/// count twice.
+/// A pad of each of the nets `NET_A` and `NET_B`, as the import saves them.
+fn saved_anchors() -> Vec<Anchor> {
+    let project = import(&["NET_A", "NET_B"], 2.0, &settings(&[class("Hi", 1.0, 0)], &[("Hi", "NET_*")])).project;
+    ["J1", "J3"]
+        .iter()
+        .map(|reference| {
+            let terminals = project.classified_terminals().unwrap();
+            let (_, id) = terminals.iter().find(|((part, _), _)| project.components[part].reference() == *reference).unwrap();
+            project.net_registry.record(*id).unwrap().primary.clone()
+        })
+        .collect()
+}
+
+/// Class nets leave room for the nets of the zones. A pad of a net that is counted already doesn't
+/// count again, and without room every assignment is left out and reported.
 #[test]
 fn class_nets_leave_room_for_the_zones() {
-    let nets = ["NET_A", "NET_B"];
-    let isolated = [class("Isolated", 1.0, 0)];
-    let saved = import(&nets, 2.0, &settings(&isolated, &[("Isolated", "NET_*")])).project;
-    let anchors: BTreeSet<_> = saved.net_registry.records.iter().map(|record| record.primary.clone()).collect();
-    assert_eq!(anchors.len(), 2);
-    let unsaved = import(&nets, 2.0, &settings(&isolated, &[])).project;
-    assert!(unsaved.net_registry.records.is_empty());
-    assert!(has_room(&unsaved, anchors.clone(), 2) && !has_room(&unsaved, anchors.clone(), 1));
-    assert!(has_room(&saved, anchors.clone(), 2) && !has_room(&saved, anchors, 1));
+    let project = import(&["NET_A", "NET_B"], 2.0, &settings(&[class("Hi", 1.0, 0)], &[])).project;
+    assert!(project.net_registry.records.is_empty());
+    let [net_a, net_b] = saved_anchors().try_into().unwrap();
+    let other = project.components.iter().find(|(id, part)| **id != net_a.object && ["J1", "J2"].contains(&part.reference())).unwrap();
+    let same_net = Anchor { object: *other.0, ..net_a.clone() };
+    let nets = BTreeMap::from([("NET_A", net_a)]);
+    for (zone, limit, fits) in [(same_net, 1, true), (net_b.clone(), 1, false), (net_b, 2, true)] {
+        let assigned = BTreeMap::from([("NET_A", BTreeSet::from(["Hi"]))]);
+        let (mut candidate, mut report) = ((*project).clone(), Report::default());
+        let saved = saved_nets(&mut candidate, &nets, assigned, BTreeSet::from([zone]), limit, &mut report);
+        assert_eq!(saved.len(), usize::from(fits), "{limit}");
+        assert_eq!(candidate.net_registry.records.len(), usize::from(fits), "only the class's own net is saved");
+        assert_eq!(report.notes().any(|(note, _)| note.contains("nets of the copper zones")), !fits, "{limit}");
+    }
 }
 
 /// Without a board there are no KiCad net names to assign, so only the classes are created.

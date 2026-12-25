@@ -259,8 +259,9 @@ Nets are matched by their KiCad names on the board, from the exact assignments a
 patterns in the project file. A pattern works as a `*`/`?` wildcard, as a regular expression
 and as a bus name such as `D[0..7]`. The report names a pattern that uses an expression the
 import can't read, such as `(A|B)_.*`, because it may cover more nets than were assigned. It
-also says so when there are too many patterns to compare, or more nets to save than a project
-holds with those of its copper zones.
+also names the classes whose patterns take too much work to compare with the net names. A
+project holds 4,096 saved nets: when the nets with a class and those of the copper zones come to
+more, all class assignments are left out and the report says so.
 Without a board, the classes are created and the report says their nets weren't assigned.
 
 KiCad orders the classes of one net by priority and takes each value from the first class
