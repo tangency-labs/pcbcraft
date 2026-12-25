@@ -1030,12 +1030,7 @@ fn convert(
         &mut refusals,
         silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut record_ids, &mut imported.report),
     )?;
-    // A refused import has no report, and its copper isn't compared with KiCad's nets.
-    let added = if refusals.is_empty() {
-        unused_lands::AddedLands::find(&source.footprints, &source.routes, &source.net_names, &copper)
-    } else {
-        unused_lands::AddedLands::default()
-    };
+    let added = unused_lands::AddedLands::find(&source.footprints, &source.routes, &source.net_names, &copper);
     added.report(&copper, &mut imported.report);
     let routed = routing::import(
         &mut project,

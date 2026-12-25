@@ -5,14 +5,11 @@
 //! a land stays on the layers of any copper that reaches the drilled hole, and on the layers
 //! listed for zones. A pad that always keeps its first and last lands also keeps the others where
 //! a via or through-hole pad touches one of those two. Other copper that only covers the land
-//! beside the hole doesn't keep it, and neither does a pad that leaves out its own lands.
+//! beside the hole doesn't keep it, and neither does a pad that leaves out its own lands. A plated
+//! pad counts as copper on every layer, whichever ones it lists.
 
 use super::{SourceNet, local, routing, source_net};
-use crate::{
-    board::{definition::PadShape, geometry::Contour},
-    kicad_import::Report,
-    schematic::Point,
-};
+use crate::{board::geometry::Contour, kicad_import::Report, schematic::Point};
 use geo_index::rtree::{RTree, RTreeBuilder, RTreeIndex, sort::HilbertSort};
 use pcbcraft_kicad::board::{Footprint, Pad, PadKind, PadStackLand, Pose, Route, RouteGeometry, StraightCorners, custom::Geometry};
 use std::{
@@ -24,12 +21,13 @@ use uuid::Uuid;
 /// The most pads one report entry names; the rest are counted.
 const NAMED_PADS: usize = 100;
 
-/// The most distance measurements one import spends on this report, so a crafted board can't hold
-/// it. One that involves a pad with cut corners counts as [`OUTLINE_COST`], because it takes longer.
-const MAX_MEASUREMENTS: usize = 10_000_000;
+/// The most work one import spends on this report, so a crafted board can't hold it: one step for
+/// each pad near a piece of copper, and one for each pair of outline corners a measurement compares.
+const MAX_STEPS: usize = 200_000_000;
 
-/// What one measurement that involves a pad with cut corners counts as.
-const OUTLINE_COST: usize = 20;
+/// The straight pieces a rounded corner beside a cut one is measured as. On a 1 mm radius they
+/// stay within 2 um of the arc.
+const ARC_PIECES: u32 = 16;
 
 /// Pads that get copper KiCad leaves out.
 #[derive(Default)]
@@ -38,7 +36,7 @@ pub(super) struct AddedLands<'a> {
     lands: Vec<AddedLand<'a>>,
     /// The bounds of `lands` in the same order, absent when there are none.
     index: Option<RTree<f64>>,
-    /// How many pads were not worked out because the board needs too many measurements.
+    /// How many pads were not worked out because the board needs too much work.
     unmeasured: usize,
 }
 
@@ -63,20 +61,14 @@ struct Piece {
 
 impl<'a> AddedLands<'a> {
     /// Find them on a board with these `copper` layers, ordered front to back. Records far outside
-    /// native bounds are passed over, since they refuse the import anyway. A board that needs too
-    /// many measurements gets no layers, only a count of its pads for the report.
+    /// native bounds are passed over, since they refuse the import anyway. A board that needs more
+    /// than [`MAX_STEPS`] gets no layers, only a count of its pads for the report.
     pub(super) fn find(footprints: &'a [Footprint], routes: &[Route], names: &'a BTreeMap<u32, String>, copper: &[String]) -> Self {
-        Self::find_within(footprints, routes, names, copper, MAX_MEASUREMENTS)
+        Self::find_within(footprints, routes, names, copper, MAX_STEPS)
     }
 
-    /// [`find`](Self::find) with its own limit on the measurements.
-    fn find_within(
-        footprints: &'a [Footprint],
-        routes: &[Route],
-        names: &'a BTreeMap<u32, String>,
-        copper: &[String],
-        mut measurements: usize,
-    ) -> Self {
+    /// [`find`](Self::find) with its own limit on the work.
+    fn find_within(footprints: &'a [Footprint], routes: &[Route], names: &'a BTreeMap<u32, String>, copper: &[String], mut steps: usize) -> Self {
         let mut lands = Vec::new();
         let mut holes = Vec::new();
         for footprint in footprints {
@@ -109,13 +101,14 @@ impl<'a> AddedLands<'a> {
             let [left, top, right, bottom] = piece.contour.bounds();
             for found in index.search(left, top, right, bottom) {
                 let (Some(land), Some(hole)) = (lands.get_mut(found as usize), holes.get(found as usize)) else { continue };
-                let outlined = [&land.contour, &piece.contour].iter().any(|contour| contour.resolved_regions().is_some());
-                let cost = if outlined { OUTLINE_COST } else { 1 };
-                let Some(left) = measurements.checked_sub(cost) else {
+                let shared = land.layers.iter().any(|layer| piece.layers.contains(layer));
+                // The hole and both end lands may be measured.
+                let work = if shared { 1 + 3 * piece.contour.vertices().len() * land.contour.vertices().len() } else { 1 };
+                let Some(rest) = steps.checked_sub(work) else {
                     return Self { unmeasured: lands.len(), ..Self::default() };
                 };
-                measurements = left;
-                if land.layers.iter().any(|layer| piece.layers.contains(layer)) && land.kept_by(&piece, hole, copper) {
+                steps = rest;
+                if shared && land.kept_by(&piece, hole, copper) {
                     land.layers.retain(|layer| !piece.layers.contains(layer));
                 }
             }
@@ -123,7 +116,8 @@ impl<'a> AddedLands<'a> {
         Self { lands, index: Some(index), unmeasured: 0 }
     }
 
-    /// Name each footprint's pads and the layers that got copper, one entry per set of layers.
+    /// Name each footprint's pads and the layers that got copper, one entry per set of layers. Pads
+    /// that weren't worked out are only counted.
     pub(super) fn report(&self, copper: &[String], report: &mut Report) {
         report.add(
             "pads whose unused lands KiCad leaves out keep their copper on every layer; the board has too much copper near them to name where",
@@ -213,7 +207,7 @@ fn copper_layers(names: &[String], copper: &[String]) -> Vec<usize> {
 }
 
 /// The copper of a pad that can keep another pad's land. A pad that leaves out its own unused
-/// lands doesn't, and a non-plated hole has none.
+/// lands doesn't, and a non-plated hole has none. A plated one keeps lands on every layer.
 fn pad_piece(footprint: Pose, pad: &Pad, copper: &[String]) -> Option<Piece> {
     let through = match pad.kind {
         PadKind::NonPlated => return None,
@@ -222,7 +216,11 @@ fn pad_piece(footprint: Pose, pad: &Pad, copper: &[String]) -> Option<Piece> {
         PadKind::Surface | PadKind::Connector => false,
     };
     let layers = copper_layers(&pad.layers, copper);
-    if layers.is_empty() { None } else { Some(Piece { contour: default_land(pad, placed(footprint, pad)?)?, layers, through }) }
+    if layers.is_empty() {
+        return None;
+    }
+    let layers = if through { (0..copper.len()).collect() } else { layers };
+    Some(Piece { contour: default_land(pad, placed(footprint, pad)?)?, layers, through })
 }
 
 /// The copper of a routing record, or `None` for one the import refuses.
@@ -289,16 +287,45 @@ fn default_land(pad: &Pad, center: Point) -> Option<Contour> {
         .or_else(|| land(&pad.shape, pad.size_nm, pad.roundrect_ratio, center, angle))
 }
 
-/// A land with cut corners or slanted sides, or `None` when the import has no such outline.
+/// A land with slanted sides or cut corners, or `None` when nothing is left of it.
 fn cut_land(corners: StraightCorners, size_nm: [i64; 2], center: Point, angle_mdeg: i32) -> Option<Contour> {
-    if let Ok(cut) = super::modified_corner_land(corners, size_nm, 0, false) {
-        let outline = cut.shape.analytic_material(size_nm).ok()?;
-        let placed = outline.transform_profile([center.x_nm, center.y_nm], -angle_mdeg, false).ok()?;
-        return Some(Contour::from_regions(Arc::new(placed), center));
+    let [width, height] = size_nm.map(|side| side as f64);
+    let short = width.min(height);
+    let outline = match corners {
+        StraightCorners::Trapezoid { delta_nm } => {
+            let [dx, dy] = delta_nm.map(|delta| delta as f64);
+            [[-width + dy, -height - dx], [width - dy, -height + dx], [width + dy, height - dx], [-width - dy, height + dx]]
+                .map(|corner| corner.map(|part| part / 2.))
+                .to_vec()
+        }
+        StraightCorners::Chamfered { ratio, corners } => cut_corners([width, height], ratio * short, 0., corners),
+        StraightCorners::ChamferedRounded { chamfer_ratio, rounding_ratio, corners } => {
+            cut_corners([width, height], chamfer_ratio * short, rounding_ratio.min(0.5) * short, corners)
+        }
+    };
+    let mut points = outline.into_iter().map(|point| offset(center, point, angle_mdeg)).collect::<Option<Vec<_>>>()?;
+    points.dedup();
+    if points.first() == points.last() {
+        points.pop();
     }
-    let PadShape::Polygon { points, stroke_nm } = super::straight_corner_land(corners, size_nm, 0, false).ok()?.shape else { return None };
-    let turned = points.iter().map(|point| offset(center, [point.x_nm as f64, point.y_nm as f64], angle_mdeg));
-    Some(Contour::polygon(turned.collect::<Option<Vec<_>>>()?.into(), stroke_nm))
+    (points.len() > 2).then(|| Contour::polygon(points.into(), 0))
+}
+
+/// The outline of a rectangle whose `cut` corners lose `chamfer` and whose others have a radius
+/// of `rounding`. Corners run from the top left clockwise, with the top at negative y.
+fn cut_corners([width, height]: [f64; 2], chamfer: f64, rounding: f64, cut: [bool; 4]) -> Vec<[f64; 2]> {
+    // The directions of the two sides that meet at each corner.
+    let sides = [[[-1., 0.], [0., -1.]], [[0., -1.], [1., 0.]], [[1., 0.], [0., 1.]], [[0., 1.], [-1., 0.]]];
+    let mut points = Vec::new();
+    for ([from, to], cut) in sides.into_iter().zip(cut) {
+        let (reach, pieces) = if cut { (chamfer, 1) } else { (rounding, ARC_PIECES) };
+        for piece in 0..=pieces {
+            let (sin, cos) = (std::f64::consts::FRAC_PI_2 * f64::from(piece) / f64::from(pieces)).sin_cos();
+            let part = |half: f64, axis: usize| (from[axis] + to[axis]) * (half - reach) + reach * (cos * from[axis] + sin * to[axis]);
+            points.push([part(width / 2., 0), part(height / 2., 1)]);
+        }
+    }
+    points
 }
 
 /// The land a pad has on the layer of one of its stack entries.
@@ -386,6 +413,7 @@ mod tests {
             (REMOVE.into(), via(111.32), "In1.Cu, In2.Cu"),
             (REMOVE.into(), pad(111.6, plated), ""),
             (REMOVE.into(), pad(111.8, plated), "In1.Cu, In2.Cu"),
+            (REMOVE.into(), pad(111.6, &plated.replace("*.Cu", "In1.Cu")), ""),
             (REMOVE.into(), pad(111.6, &format!("{plated} {REMOVE}")), "In1.Cu, In2.Cu"),
             // With no land that is always there, a via or pad has to reach the hole as well.
             (REMOVE_ALL.into(), via(110.75), ""),
@@ -402,12 +430,14 @@ mod tests {
             (zones(r#""In1.Cu""#), String::new(), "In2.Cu"),
             (zones(r#""F.Cu" "In1.Cu" "In2.Cu""#), String::new(), ""),
         ] {
+            // A second pad that leaves out its own lands has an entry too.
+            let found: Vec<_> = added(&board(&settings, &extra)).into_iter().filter(|note| note.contains("\"J1\"")).collect();
             let expected: Vec<_> = Some(expected)
                 .filter(|layers| !layers.is_empty())
                 .map(|layers| format!("footprint \"J1\", pad \"1\": copper added on {layers}, where KiCad leaves out the unused land"))
                 .into_iter()
                 .collect();
-            assert_eq!(added(&board(&settings, &extra)), expected, "{settings} {extra}");
+            assert_eq!(found, expected, "{settings} {extra}");
         }
     }
 
@@ -423,60 +453,77 @@ mod tests {
         }
     }
 
-    /// Cut corners, slanted sides and custom circles are measured as the import draws them, each
-    /// against a via KiCad 10.0.8 was plotted with. A quarter turn takes the outline with it.
+    /// Cut corners, slanted sides and custom circles are measured as the import draws them, on either
+    /// side of the board and turned with the pad. KiCad 10.0.8 was plotted with each shape, except the
+    /// rounded one.
     #[test]
     fn altered_outlines_are_measured_as_drawn() {
-        let square = "thru_hole rect (at 0 0) (size 2 2) (drill 1)";
-        let cut = |ratio: &str| {
+        let cut = |angle: u32, rounding: f64, corners: &str| {
             format!(
-                "thru_hole roundrect (at 0 0) (size 2 2) (drill 1) (roundrect_rratio 0) (chamfer_ratio {ratio}) (chamfer top_left top_right bottom_left bottom_right)"
+                "thru_hole roundrect (at 0 0 {angle}) (size 2 2) (drill 1) (roundrect_rratio {rounding}) (chamfer_ratio 0.25) (chamfer {corners})"
             )
         };
-        let one_corner = |angle: u32| {
-            format!("thru_hole roundrect (at 0 0 {angle}) (size 2 2) (drill 1) (roundrect_rratio 0) (chamfer_ratio 0.25) (chamfer bottom_right)")
+        let all = "top_left top_right bottom_left bottom_right";
+        let circle = |angle: u32, x: f64| {
+            format!(
+                r#"thru_hole custom (at 0 0 {angle}) (size 0.4 0.4) (drill 0.3) (options (clearance outline) (anchor circle))
+                (primitives (gr_circle (center {x} 0) (end {} 0) (width 0) (fill yes)))"#,
+                x + 1.
+            )
         };
         let slanted = "thru_hole trapezoid (at 0 0) (size 2 2) (rect_delta 0 1) (drill 0.6)";
-        let circle = r#"thru_hole custom (at 0 0) (size 0.4 0.4) (drill 0.3) (options (clearance outline) (anchor circle))
-            (primitives (gr_circle (center 0 0) (end 1 0) (width 0) (fill yes)))"#;
+        let original = "thru_hole circle (at 0 0) (size 2 2) (drill 1)";
         for (shape, [x, y], size, kept) in [
-            (square.to_owned(), [111.15, 111.15], 0.6, true),
-            (cut("0.25"), [111.15, 111.15], 0.6, false),
-            (cut("0.25"), [111.2, 110.], 0.6, true),
-            // This ratio is finer than a native corner holds, so the import draws a polygon.
-            (cut("0.2500003333"), [111.15, 111.15], 0.6, false),
-            (one_corner(0), [111.15, 111.15], 0.6, false),
-            (one_corner(0), [111.15, 108.85], 0.6, true),
-            (one_corner(90), [111.15, 111.15], 0.6, true),
-            (one_corner(90), [111.15, 108.85], 0.6, false),
+            ("thru_hole rect (at 0 0) (size 2 2) (drill 1)".to_owned(), [111.15, 111.15], 0.6, true),
+            (cut(0, 0., all), [111.15, 111.15], 0.6, false),
+            (cut(0, 0., all), [111.2, 110.], 0.6, true),
+            (cut(0, 0., "bottom_right"), [111.15, 111.15], 0.6, false),
+            (cut(0, 0., "bottom_right"), [111.15, 108.85], 0.6, true),
+            (cut(90, 0., "bottom_right"), [111.15, 111.15], 0.6, true),
+            (cut(90, 0., "bottom_right"), [111.15, 108.85], 0.6, false),
+            // A 0.5 mm radius beside the cut corner leaves 0.21 mm of the square's corner bare.
+            (cut(0, 0.25, "bottom_right"), [111.05, 108.95], 0.6, true),
+            (cut(0, 0.25, "bottom_right"), [111.1, 108.9], 0.6, false),
             (slanted.to_owned(), [108.9, 109.], 0.4, false),
             (slanted.to_owned(), [108.9, 111.], 0.4, true),
-            (circle.to_owned(), [111.2, 110.], 0.6, true),
-            (circle.to_owned(), [111.4, 110.], 0.6, false),
+            (circle(0, 0.), [111.2, 110.], 0.6, true),
+            (circle(0, 0.), [111.4, 110.], 0.6, false),
+            (circle(0, 0.5), [111.7, 110.], 0.6, true),
+            (circle(0, 0.5), [109.1, 110.], 0.6, false),
+            (circle(90, 0.5), [110., 108.3], 0.6, true),
+            (circle(90, 0.5), [111.7, 110.], 0.6, false),
         ] {
             let via = format!(r#"(via (at {x} {y}) (size {size}) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))"#);
-            let text = board(REMOVE, &via).replace("thru_hole circle (at 0 0) (size 2 2) (drill 1)", &shape);
-            assert!(text.contains(&shape));
-            assert_eq!(added(&text).is_empty(), kept, "{shape} at {x}, {y}");
+            for side in ["F.Cu", "B.Cu"] {
+                let text = board(REMOVE, &via).replace(original, &shape).replace(r#""T:P" (layer "F.Cu")"#, &format!(r#""T:P" (layer "{side}")"#));
+                assert!(text.contains(&shape) && text.contains(&format!(r#""T:P" (layer "{side}")"#)));
+                assert_eq!(added(&text).is_empty(), kept, "{shape} on {side} at {x}, {y}");
+            }
         }
         // A track of another net that meets only the circle, not its small anchor, names the pad.
         let track = r#"(segment (start 100 110.9) (end 120 110.9) (width 0.25) (layer "In1.Cu") (net 2))"#;
-        let text = board(REMOVE, track).replace("thru_hole circle (at 0 0) (size 2 2) (drill 1)", circle);
-        let refused = import_standalone("Lands", &text, &mut |_| None).unwrap_err().to_string();
+        let refused = import_standalone("Lands", &board(REMOVE, track).replace(original, &circle(0, 0.)), &mut |_| None).unwrap_err().to_string();
         assert!(refused.contains("the import adds copper to footprint \"J1\", pad \"1\""), "{refused}");
     }
 
-    /// A board that needs more measurements than the limit gets a count of its pads and no layers.
+    /// A board that needs more work than the limit gets a count of its pads and no layers. Copper on
+    /// a layer the pad keeps anyway is passed over at one step.
     #[test]
-    fn too_many_measurements_are_reported() {
-        let source = pcbcraft_kicad::board::read_board(&board(REMOVE, &track("110 110", "120 110", "In1.Cu"))).unwrap();
+    fn too_much_work_is_reported() {
         let copper = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].map(str::to_owned);
-        for (limit, expected) in [(0, "to name where"), (1, "copper added on In2.Cu")] {
+        // Both the track and the pad have four corners: 1 + 3 * 4 * 4.
+        for (layer, limit, expected) in [
+            ("In1.Cu", 48, "to name where"),
+            ("In1.Cu", 49, "copper added on In2.Cu"),
+            ("F.Cu", 0, "to name where"),
+            ("F.Cu", 1, "copper added on In1.Cu, In2.Cu"),
+        ] {
+            let source = pcbcraft_kicad::board::read_board(&board(REMOVE, &track("110 110", "120 110", layer))).unwrap();
             let found = AddedLands::find_within(&source.footprints, &source.routes, &source.net_names, &copper, limit);
             let mut report = Report::default();
             found.report(&copper, &mut report);
             let notes: Vec<_> = report.notes().collect();
-            assert!(matches!(notes[..], [(note, 1)] if note.contains(expected)), "{limit}: {notes:?}");
+            assert!(matches!(notes[..], [(note, 1)] if note.contains(expected)), "{layer} {limit}: {notes:?}");
         }
     }
 
