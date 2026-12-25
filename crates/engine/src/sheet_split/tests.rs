@@ -905,3 +905,25 @@ fn port_direction_uses_the_selected_alternate_pin_function() {
     assert_eq!(selected_function(&s).as_deref(), Some("TX"));
     assert_eq!(port_direction(&mut s), json!("output"));
 }
+
+/// The wires a split adds between sheet pins and the parts left outside are stored in the
+/// loader's endpoint order, so save → reopen → save gives the same documents.
+#[test]
+fn split_wires_keep_their_order_through_a_save_and_reopen() {
+    let mut f = fixture();
+    let items = selection(&f);
+    let s = &mut f.session;
+    s.apply(SPLIT, &json!({"items":items,"name":"Filter","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":s.revision()})).unwrap();
+    let project = s.snapshot().unwrap();
+    let joins: Vec<_> = project
+        .sheets
+        .iter()
+        .flat_map(|sheet| sheet.wires.iter())
+        .filter(|wire| wire.bends.is_none() && wire.endpoints.iter().any(|end| matches!(end, WireEndpoint::SheetPin(_))))
+        .collect();
+    assert!(!joins.is_empty(), "the split must join its sheet pins to the parts outside");
+    assert!(joins.iter().all(|wire| wire.endpoints[0] < wire.endpoints[1]));
+    let documents = encode_documents(project).unwrap();
+    let reopened = crate::persistence::decode_documents(&documents).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), documents);
+}
