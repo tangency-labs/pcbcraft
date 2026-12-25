@@ -302,3 +302,32 @@ fn sliding_onto_a_labelled_wire_without_pins_is_refused() {
     assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error}");
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
+
+/// Free ends asked to connect may land on other nets' pins: dragging a loose wire so that its
+/// requested ends reach R1's pin 2, wired to R2, and R3's wired pin 2 joins those nets as asked,
+/// instead of being refused because the same drag without the requests would touch both pins
+/// anyway (#1959).
+#[test]
+fn requested_ends_may_land_on_other_nets_pins() {
+    let (mut session, symbols) = one_wired_net();
+    // R3's pin 2 gets a wire of its own, so it is a net before the drag.
+    run(&mut session, DRAW_WIRE, json!({"from": {"symbol": symbols[2], "terminal": "2"}, "to": at(12, 20), "bends": []})).unwrap();
+    run(&mut session, DRAW_WIRE, json!({"from": at(40, 0), "to": at(40, 20), "bends": []})).unwrap();
+    let project = session.project().unwrap();
+    let wire = project.wires().last().unwrap();
+    let ends: Vec<_> = wire
+        .endpoints()
+        .into_iter()
+        .filter_map(|end| match end {
+            WireEndpoint::Junction(id) => Some(format!("junction-{id}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends.len(), 2);
+    let params = json!({"wire": wire.id(), "at": at(40, 10), "to": at(4, 10), "connect_ends": ends});
+    run(&mut session, crate::MOVE_WIRE_SEGMENT, params).unwrap();
+    let project = session.project().unwrap();
+    let graph = project.connectivity();
+    let [r1, r3] = [0, 2].map(|index| graph.net_index_for(project.symbols()[index].terminals()[1]));
+    assert!(r1.is_some() && r1 == r3, "R1 pin 2 and R3 pin 2 share a net");
+}
