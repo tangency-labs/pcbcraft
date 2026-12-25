@@ -934,6 +934,9 @@ fn split_leaves_no_dangling_stub_where_a_moved_pin_was() {
     let items = json!({"symbols":[connectors[0], capacitors[2], capacitors[3]],"wires":[]});
     apply(&mut s, SPLIT, json!({"items":items,"name":"Input","sheet":root}));
     assert_eq!(free_junctions(&s), before, "the split leaves a wire ending where a moved pin was");
+    let child = sheet_named(&s, "Input");
+    apply(&mut s, super::merge::MERGE, json!({"sheet":child.id()}));
+    assert_eq!(free_junctions(&s), before, "merging back leaves a wire ending where a moved pin was");
 }
 
 /// The wires a split adds between sheet pins and the parts left outside are stored in the
