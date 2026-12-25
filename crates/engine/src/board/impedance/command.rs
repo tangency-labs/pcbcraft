@@ -201,7 +201,7 @@ fn outer(setup: &BoardSetup, side: Side) -> Result<Outer<'_>, CommandError> {
 /// copper reaches the outline or a cutout's edge, so a track running from one cutout to another
 /// across hatched copper counts. A trace without a place counts only when every zone on that
 /// layer is hatched, because it may still be drawn over a solid one.
-fn reference_is_hatched(view: BoardView<'_>, setup: &BoardSetup, side: Side, track: Option<&Track>) -> bool {
+pub(super) fn reference_is_hatched(view: BoardView<'_>, setup: &BoardSetup, side: Side, track: Option<&Track>) -> bool {
     let strata = &setup.stackup().strata;
     let below = match side {
         Side::Front => strata.get(2),
@@ -325,34 +325,29 @@ fn cover(setup: &BoardSetup, side: Side, requested: Option<Option<CoverRequest>>
     }
 }
 
-/// The method description, identical in every report of this version.
-fn method(covered: Option<bool>) -> Value {
+/// The numeric ranges of [`SCOPE`] in report units.
+pub(super) fn scope() -> Value {
     let ratio = |[(a, b), (c, d)]: [(i64, i64); 2]| json!([a as f64 / b as f64, c as f64 / d as f64]);
     let dk = |[low, high]: [u32; 2]| json!([f64::from(low) / 1e6, f64::from(high) / 1e6]);
     json!({
+        "width_to_height": ratio(SCOPE.width_to_height),
+        "thickness_to_height": ratio(SCOPE.thickness_to_height),
+        "cover_to_height": ratio(SCOPE.cover_to_height),
+        "substrate_dk": dk(SCOPE.substrate_dk_millionths),
+        "cover_dk": dk(SCOPE.cover_dk_millionths)
+    })
+}
+
+/// The method description, identical in every report of this version.
+fn method(covered: Option<bool>) -> Value {
+    json!({
         "name": microstrip::METHOD,
         "topology": match covered { Some(true) => json!("coated_microstrip"), Some(false) => json!("surface_microstrip"), None => Value::Null },
-        "formula": "Z0 = Z01(ur) / sqrt(eps_eff(ur)), Hammerstad-Jensen with thickness-corrected width; a cover adds (cover_dk - 1)(1 - q)(1 - exp(-1.55 (t + c) / h)) to eps_eff",
-        "sources": [
-            "E. Hammerstad and O. Jensen, Accurate Models for Microstrip Computer-Aided Design, IEEE MTT-S International Microwave Symposium Digest, 1980, pp. 407-409, doi:10.1109/MWSYM.1980.1124303",
-            "IPC-2141 embedded-microstrip permittivity factor 1 - exp(-1.55 b/h), the cover decay rate",
-            "Coated-microstrip interpolation and 2-D FEM comparison grid, tangency-labs/pcbcraft#257 (Warmbird/pcbcraft data branch, commit 878bb70f)",
-            "Thick-copper 2-D FEM comparison grid at t/h 0.2 to 0.4, tangency-labs/pcbcraft#1657 (ed1pl1/pcbcraft data branch, commit 823ef5a9)"
-        ],
-        "scope": {
-            "width_to_height": ratio(SCOPE.width_to_height),
-            "thickness_to_height": ratio(SCOPE.thickness_to_height),
-            "cover_to_height": ratio(SCOPE.cover_to_height),
-            "substrate_dk": dk(SCOPE.substrate_dk_millionths),
-            "cover_dk": dk(SCOPE.cover_dk_millionths)
-        },
-        "sampled_deviation": "Over the 648 in-scope points of the #257 and #1657 grids, the largest deviation from the 2-D FEM reference was +2.45% coated and 0.22% uncoated. This is a sample, not a bound; no error bound is applied by default.",
-        "assumptions": [
-            "quasi-static: frequency-independent, without dispersion or loss",
-            "a single rectangular trace of the drawn width over an unbroken reference plane, without nearby copper",
-            "a homogeneous, isotropic substrate",
-            "a cover is a planar layer whose top lies its thickness above the copper and which fills the space beside the trace"
-        ]
+        "formula": microstrip::FORMULA,
+        "sources": microstrip::SOURCES,
+        "scope": scope(),
+        "sampled_deviation": microstrip::SAMPLED_DEVIATION,
+        "assumptions": microstrip::ASSUMPTIONS
     })
 }
 
@@ -483,7 +478,7 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
 
     if reference_is_hatched(view, setup, side, track) {
         report["status"] = json!("unsupported");
-        report["reasons"] = json!(["the copper layer below the trace has a hatched zone; this method needs an unbroken reference plane"]);
+        report["reasons"] = json!([microstrip::HATCHED_REFERENCE]);
         report["band"] = json!(undecided(OUT_OF_SCOPE));
         return Ok(report);
     }

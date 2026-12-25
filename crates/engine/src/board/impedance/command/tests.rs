@@ -6,6 +6,7 @@ use super::ESTIMATE_IMPEDANCE;
 use crate::{
     ADD_TRACKS, CONNECT_PINS, CommandError, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, SET_BOARD_SETUP, Session,
     board::{
+        impedance::CALCULATE_IMPEDANCE,
         setup::LayerPurpose,
         zones::{ADD_ZONE, Hatch, Options},
     },
@@ -233,7 +234,7 @@ fn inner_layer_target_gets_the_undecided_band() {
 
 /// A hatched plane below the trace is not the unbroken plane the method needs, so there is no
 /// impedance. A track beside the hatched zone, and an undrawn trace while a solid zone remains,
-/// are still estimated.
+/// are still estimated. The calculation command agrees for the undrawn trace.
 #[test]
 fn a_hatched_plane_below_the_trace_is_unsupported() {
     let (mut s, layers, target) = zone_fixture();
@@ -245,11 +246,24 @@ fn a_hatched_plane_below_the_trace_is_unsupported() {
     };
     let hatched = Options { hatch: Some(Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..Options::default() };
     let undrawn = json!({"side":"front","width_nm":360_000});
+    let calculate = |s: &mut Session| {
+        let params = json!({"signal_layer":layers[0],"reference_layers":[layers[1]],"topology":"surface_microstrip",
+            "mode":"forward","width_nm":360_000,"selector":{"report_index":0}});
+        s.execute(CALCULATE_IMPEDANCE, &params).unwrap()["impedance"].clone()
+    };
     zone(&mut s, 50, hatched.clone());
     assert_eq!(estimate(&mut s, json!({"track":track})).unwrap()["status"], "estimated", "the zone is elsewhere");
     assert_eq!(estimate(&mut s, undrawn.clone()).unwrap()["status"], "unsupported", "the layer has only hatched copper");
+    let refused = calculate(&mut s);
+    assert_eq!(refused["status"], "unsupported");
+    assert!(refused["reasons"][0].as_str().unwrap().contains("hatched") && refused.get("estimate").is_none(), "{refused}");
+    assert!(refused.get("cross_section").is_none(), "another width of the section would be estimated: {refused}");
     zone(&mut s, 80, Options::default());
-    assert_eq!(estimate(&mut s, undrawn).unwrap()["status"], "estimated");
+    let undrawn = estimate(&mut s, undrawn).unwrap();
+    assert_eq!(undrawn["status"], "estimated");
+    let calculated = calculate(&mut s);
+    assert_eq!(calculated["estimate"]["z0_ohms"], undrawn["estimate"]["z0_ohms"]);
+    assert!(calculated.get("cross_section").is_some());
     zone(&mut s, 5, hatched);
     let target = json!({"min_milliohm":45_000,"max_milliohm":55_000});
     let report = estimate(&mut s, json!({"track":track,"target":target,"error_bound_millionths":20_000})).unwrap();

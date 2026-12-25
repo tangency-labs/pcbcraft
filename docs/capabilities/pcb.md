@@ -264,6 +264,7 @@
   embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
   `reasons`, no `estimate` or `cross_section`, and never reach a solver. For single-ended
   [`symmetric_stripline` and `asymmetric_stripline`](../pcb/board-materials.md#single-ended-stripline),
+  and outer-layer [`surface_microstrip`](../pcb/board-materials.md#outer-layer-microstrip),
   use `forward` with `width_nm` or `inverse_width` with `target_z0_milliohm`. For
   [`edge_coupled_stripline`](../pcb/board-materials.md#edge-coupled-stripline), use `forward` with
   `width_nm` and `gap_nm` or `inverse_gap` with `width_nm` and `target_zdiff_milliohm` to obtain

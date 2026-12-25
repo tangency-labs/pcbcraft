@@ -9,11 +9,11 @@
 //! [`calculate_cross_section`], which needs no project. Missing values are named, never defaulted.
 //!
 //! Closed-form models, field solvers and imported values plug into [`ImpedanceSolver`]; this
-//! command uses [`Stripline`] for buried single-ended traces and [`EdgeCoupledStripline`] for
-//! buried edge-coupled differential pairs. Edge-coupled microstrip remains unsupported until
-//! follow-up work builds on [`microstrip`] (`pcb.estimate_impedance`, #1235). [`microstrip`] is
-//! the separate estimate behind `pcb.estimate_impedance`; it states its own scope and applies no
-//! default error bound. Stackup
+//! command uses [`Stripline`] for buried single-ended traces, [`EdgeCoupledStripline`] for
+//! buried edge-coupled differential pairs and [`SurfaceMicrostrip`] for outer single-ended traces.
+//! Edge-coupled microstrip remains unsupported until follow-up work builds on [`microstrip`]
+//! (#1235), the model behind both [`SurfaceMicrostrip`] and `pcb.estimate_impedance`; it states
+//! its own scope and applies no default error bound. Stackup
 //! resolution uses only explicitly authored strata, thicknesses, pinned material dielectric
 //! reports and the recorded solder mask (through [`MASK_RULE`] / [`LAMINATE_TO_COVER_RULE`]). It
 //! does not interpolate frequencies or combine mixed dielectric plies. The band comparison types
@@ -29,7 +29,7 @@ use uuid::Uuid;
 use super::{
     materials::{Construction, DielectricReport, DielectricValueKind, Material, MaterialRef, MeasurementAxis, ReportBasis, Source as MaterialSource},
     setup::{BoardSetup, Side, Stratum, ThicknessBasis},
-    view::BoardTarget,
+    view::{BoardTarget, BoardView},
 };
 use crate::{CommandError, Session, schematic::MAX_CENTER_NM};
 
@@ -40,9 +40,11 @@ mod command;
 mod edge_coupled;
 pub mod microstrip;
 mod stripline;
+mod surface;
 
 pub use edge_coupled::EdgeCoupledStripline;
 pub use stripline::Stripline;
+pub use surface::SurfaceMicrostrip;
 
 pub use command::ESTIMATE_IMPEDANCE;
 pub(crate) use command::{
@@ -771,13 +773,27 @@ pub trait ImpedanceSolver {
     fn solve(&self, section: &CrossSection, trial: &Trial) -> SolverOutput;
 }
 
-/// Select the built-in model without treating the caller's preference as provenance.
-fn command_solver(topology: Topology) -> &'static dyn ImpedanceSolver {
+/// Select the built-in model without treating the caller's preference as provenance. A surface
+/// trace over copper known to be hatched gets a model that refuses it.
+fn command_solver(topology: Topology, hatched_reference: bool) -> &'static dyn ImpedanceSolver {
     match topology {
+        Topology::SurfaceMicrostrip if hatched_reference => &SurfaceMicrostrip { hatched_reference: true },
+        Topology::SurfaceMicrostrip => &SurfaceMicrostrip { hatched_reference: false },
         Topology::SymmetricStripline | Topology::AsymmetricStripline => &Stripline,
         Topology::EdgeCoupledStripline => &EdgeCoupledStripline,
         _ => &UnimplementedModelSolver,
     }
+}
+
+/// Whether a surface request's trace lies over a layer where every zone is hatched.
+fn hatched_below(view: BoardView<'_>, request: &ImpedanceRequest) -> bool {
+    let Some(setup) = view.setup().filter(|_| request.topology.is_surface()) else { return false };
+    let side = match copper_stratum_index(setup, request.signal_layer) {
+        Some(0) => Side::Front,
+        Some(index) if index + 1 == setup.stackup().strata.len() => Side::Back,
+        _ => return false,
+    };
+    command::reference_is_hatched(view, setup, side, None)
 }
 
 /// Fallback solver: no method is registered, so every result is `unsupported`.
@@ -1946,7 +1962,7 @@ impl Session {
                     "{name} cannot be combined with cross_section, which already fixes the stack inputs"
                 )));
             }
-            let mut result = calculate_cross_section(&section, &trial, command_solver(section.topology))?;
+            let mut result = calculate_cross_section(&section, &trial, command_solver(section.topology, false))?;
             result.requested_model = parsed.model;
             result
         } else {
@@ -1966,7 +1982,13 @@ impl Session {
                 cover_dk_millionths: parsed.cover_dk_millionths,
                 uncoated: parsed.uncoated.unwrap_or(false),
             };
-            calculate_impedance(project.board_setup(), &request, command_solver(request.topology))?
+            let hatched = project.board_view(target).is_some_and(|view| hatched_below(view, &request));
+            let mut result = calculate_impedance(project.board_setup(), &request, command_solver(request.topology, hatched))?;
+            if hatched && request.topology == Topology::SurfaceMicrostrip {
+                // A section can't say its plane is hatched, so another trial of it would get a number.
+                result.cross_section = None;
+            }
+            result
         };
         result.board = Some(target);
         Ok(json!({
