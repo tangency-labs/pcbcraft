@@ -171,7 +171,12 @@ Foreign and unknown copper is cleared by the larger applicable board, object
 class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
 Thermal connections use up to four board-axis spokes, retaining only spokes that
-reach the remaining material. Solid connects pads directly; None leaves gaps.
+reach the remaining material. Beyond its own pad's gap, a spoke ends where it enters
+another pad's thermal gap, so it leaves no stub there and does not connect to that
+pad. Inside its own pad's gap a spoke keeps its full width, also where the gap of a
+closely spaced pad overlaps it. A pad whose smaller gap lies wholly inside a
+neighbor's gap can therefore still be crossed by that neighbor's spoke. Solid
+connects pads directly; None leaves gaps.
 A spoke counts toward its pad only when one unbroken piece of it touches the pad
 and reaches past the thermal gap into copper that survives minimum-area removal.
 A pad that one spoke reaches still joins the zone, and DRC reports it as
