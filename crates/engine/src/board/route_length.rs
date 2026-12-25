@@ -284,11 +284,16 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     steps.reverse();
     let mut path_position: BTreeMap<usize, usize> = BTreeMap::new();
     path_position.insert(source, 0);
+    let step_barrels = step_barrels(topology, &edges, &steps);
     let mut offsets = vec![0.];
     for (position, &(index, before)) in steps.iter().enumerate() {
-        let (from, to, _) = edges[index];
+        let (from, to, original) = edges[index];
         path_position.insert(if from == before { to } else { from }, position + 1);
-        offsets.push(offsets[position] + weight(index));
+        let step = match topology.edges[original].kind {
+            EdgeKind::ViaBarrel => step_barrels[position].unwrap_or(0) as f64,
+            _ => topology.edges[original].length_nm,
+        };
+        offsets.push(offsets[position] + step);
     }
     let last = steps.len();
     let on_path: BTreeSet<usize> = steps.iter().map(|(index, _)| *index).collect();
@@ -308,7 +313,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
                 continue;
             }
             let mut length_nm = 0.;
-            let mut barrel_nm = Some(0_i64);
+            let mut barrel_spans: BTreeMap<Uuid, (Uuid, Uuid)> = BTreeMap::new();
             let mut objects: Vec<Uuid> = Vec::new();
             let mut reached_pads: Vec<String> = Vec::new();
             let mut reconnects = false;
@@ -318,7 +323,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
                 let (from, to, original) = edges[index];
                 let edge = &topology.edges[original];
                 match edge.kind {
-                    EdgeKind::ViaBarrel => barrel_nm = add_height(barrel_nm, edge.height_nm),
+                    EdgeKind::ViaBarrel => widen_span(&mut barrel_spans, topology, edge.object, edge.layer, edge.barrel_to.unwrap_or(edge.layer)),
                     _ => length_nm += edge.length_nm,
                 }
                 if !objects.contains(&edge.object) {
@@ -339,6 +344,8 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
                 }
             }
             parallel |= reconnects;
+            let barrel_nm =
+                barrel_spans.values().try_fold(0_i64, |total, (upper, lower)| topology.stackup.distance(*upper, *lower).map(|height| total + height));
             // Every branch joins the zone check: two end-pad branches touching one
             // pour connect the pads around the path, though they are not stubs.
             stub_objects.extend(objects.iter().map(Uuid::to_string));
@@ -395,22 +402,23 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
             }));
         }
     };
-    for &(index, before) in &steps {
+    for (position, &(index, before)) in steps.iter().enumerate() {
         let (from, _, original) = edges[index];
         let edge = &topology.edges[original];
         match edge.kind {
             EdgeKind::ViaBarrel => {
                 let lower = edge.barrel_to.unwrap_or(edge.layer);
                 let (enter, exit) = if from == before { (edge.layer, lower) } else { (lower, edge.layer) };
-                barrel_nm = add_height(barrel_nm, edge.height_nm);
+                let step = step_barrels[position];
+                barrel_nm = add_height(barrel_nm, step);
                 match &mut crossing {
                     Some((via, _, current_exit, height)) if *via == edge.object => {
                         *current_exit = exit;
-                        *height = add_height(*height, edge.height_nm);
+                        *height = add_height(*height, step);
                     }
                     _ => {
                         flush(&mut crossing, &mut vias);
-                        crossing = Some((edge.object, enter, exit, edge.height_nm));
+                        crossing = Some((edge.object, enter, exit, step));
                     }
                 }
             }
@@ -456,6 +464,51 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
 pub(super) fn cap_path_objects(path: &mut Value) {
     if let Some(objects) = path.get_mut("objects").and_then(Value::as_array_mut) {
         objects.truncate(MAX_PATH_OBJECTS);
+    }
+}
+
+/// The barrel height each path step adds, `Some(0)` for track and arc steps.
+///
+/// Consecutive barrel steps through one via form a run, measured from the layer
+/// the path enters the via on: each step adds the run's stackup distance to its
+/// exit layer less the distance already counted. A run therefore totals the
+/// distance between its entry and exit layers, including the copper of inner
+/// layers the via also contacts, whatever other copper touches it there. A step
+/// is `None` once the run's distance is unknown.
+fn step_barrels(topology: &Topology, edges: &[PathEdge], steps: &[(usize, usize)]) -> Vec<Option<i64>> {
+    let mut run: Option<(Uuid, Uuid, Option<i64>)> = None;
+    steps
+        .iter()
+        .map(|&(index, before)| {
+            let (from, _, original) = edges[index];
+            let edge = &topology.edges[original];
+            if edge.kind != EdgeKind::ViaBarrel {
+                run = None;
+                return Some(0);
+            }
+            let lower = edge.barrel_to.unwrap_or(edge.layer);
+            let (enter, exit) = if from == before { (edge.layer, lower) } else { (lower, edge.layer) };
+            let (entry, counted) = match run {
+                Some((via, entry, counted)) if via == edge.object => (entry, counted),
+                _ => (enter, Some(0)),
+            };
+            let reached = topology.stackup.distance(entry, exit);
+            run = Some((edge.object, entry, reached));
+            reached.zip(counted).map(|(reached, counted)| reached - counted)
+        })
+        .collect()
+}
+
+/// Widen a via's span within one stub to cover a barrel edge from `upper` to
+/// `lower`, keeping the outermost layers by copper position.
+fn widen_span(spans: &mut BTreeMap<Uuid, (Uuid, Uuid)>, topology: &Topology, via: Uuid, upper: Uuid, lower: Uuid) {
+    let position = |layer: Uuid| topology.stackup.copper_position(layer).unwrap_or(usize::MAX);
+    let span = spans.entry(via).or_insert((upper, lower));
+    if position(upper) < position(span.0) {
+        span.0 = upper;
+    }
+    if position(lower) > position(span.1) {
+        span.1 = lower;
     }
 }
 

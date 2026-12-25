@@ -65,6 +65,23 @@ pub fn airwire_with_color(p: &Painter, from: Pos2, to: Pos2, color: Option<Color
     p.line_segment([from, to], Stroke::new(1., airwire_color(color)));
 }
 
+/// Paint a force vector: an arrow from a footprint's origin to where its connections would be
+/// shortest, in the canvas scheme's ratsnest colour. Arrows shorter than a pixel are not drawn.
+pub fn force_vector(p: &Painter, from: Pos2, to: Pos2) {
+    let along = to - from;
+    let length = along.length();
+    if !length.is_finite() || length < 1. {
+        return;
+    }
+    let color = canvas_scheme::active().ratsnest;
+    let direction = along / length;
+    let head = length.min(10.);
+    let base = to - direction * head;
+    let side = direction.rot90() * (head * 0.4);
+    p.line_segment([from, base], Stroke::new(1.5, color));
+    p.add(Shape::convex_polygon(vec![to, base + side, base - side], color, Stroke::NONE));
+}
+
 /// Emphasize an existing unrouted connection belonging to the selected reference's component.
 pub fn selected_airwire(p: &Painter, from: Pos2, to: Pos2) {
     p.line_segment([from, to], Stroke::new(1.5, canvas_scheme::active().selection));
