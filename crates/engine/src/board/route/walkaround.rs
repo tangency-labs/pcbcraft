@@ -3,13 +3,15 @@
 //! cheaper sense, until the posture elbow to the target no longer enters the hull. Copper met
 //! while following a hull joins it. Every kept leg is confirmed by the exact clearance probe and
 //! the board-outline predicates that DRC uses; where no way round exists the head stops at the
-//! last legal point. A final pass replaces runs of corners with elbows where they are clear.
+//! last legal point. Final passes replace runs of corners with elbows where they are clear, end
+//! a blocked route at its nearest point to the target and leave no leg doubling back.
 mod alternatives;
 mod approach;
 mod follow;
 mod neck_down;
 mod portals;
 mod tidy;
+mod unfold;
 
 use super::{
     Outcome, Plan, Request,
@@ -616,7 +618,8 @@ impl<'a> Walker<'a> {
     /// Walk from `from` toward `to`, going round blocking hulls, then shorten and re-confirm.
     /// Each obstacle is gone round on the preferred side first. Should the walk then block,
     /// it resumes from the most recent obstacle's other side, at most [`MAX_RETRIES`] times;
-    /// when every try blocks, the first try's legal prefix and blocker are reported.
+    /// when every try blocks, the first try's blocker and legal prefix are reported, up to the
+    /// prefix's nearest point to `to`. Either way the result has no loop or retraced leg.
     async fn walk(&mut self, from: Point, to: Point, flipped: bool) -> Result<Walked, Stop> {
         let mut points = vec![from];
         let (mut cur, mut flip, mut reached, mut blocker) = (from, flipped, false, None);
@@ -714,7 +717,10 @@ impl<'a> Walker<'a> {
         let mut points = simplify(&points);
         if reached {
             points = self.shortcut(&points, flipped).await?;
+        } else {
+            points = unfold::nearest_prefix(&points, to);
         }
+        let points = self.unfold(&points).await?;
         let mut confirmed = self.confirm(points).await?;
         confirmed.reached &= reached && confirmed.points.last() == Some(&to);
         if !confirmed.reached && confirmed.blocker.is_none() {
