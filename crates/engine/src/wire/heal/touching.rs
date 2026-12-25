@@ -212,26 +212,11 @@ impl Connections {
         let landed = WireEndpoint::Terminal(pin);
         let Some(a) = before.net_index_for_endpoint(end) else { return };
         let Some(b) = before.net_index_for_endpoint(landed) else {
-            if self.before.terminal_symbol(pin).is_none() {
-                if let Some(b) = self.added_net(a, pin) {
-                    let nets = [net_label(&self.before, a), net_label(self.added(), b)];
-                    self.note(nets, WireEndpoint::Terminal(pin), at);
-                } else {
-                    // Pairs of established nets the pin joins: with `a` when it is one, otherwise
-                    // among the nets at its other appearances, so a single one is still free.
-                    let others: Vec<usize> = self.other_established_nets(a, pin, at).into_iter().collect();
-                    let pairs: Vec<[usize; 2]> = if established_net(&self.before, a) {
-                        others.iter().map(|&b| [a, b]).collect()
-                    } else {
-                        others.iter().enumerate().flat_map(|(i, &x)| others[i + 1..].iter().map(move |&y| [x, y])).collect()
-                    };
-                    for pair in pairs {
-                        let nets = pair.map(|index| net_label(&self.before, index));
-                        if !self.merges.iter().any(|merge| merge.nets == [nets[1].clone(), nets[0].clone()]) {
-                            self.note(nets, WireEndpoint::Terminal(pin), at);
-                        }
-                    }
-                }
+            if self.before.terminal_symbol(pin).is_none()
+                && let Some(b) = self.added_net(a, pin)
+            {
+                let nets = [net_label(&self.before, a), net_label(self.added(), b)];
+                self.note(nets, WireEndpoint::Terminal(pin), at);
             }
             return;
         };
@@ -242,42 +227,6 @@ impl Connections {
         }
         let nets = [a, b].map(|index| net_label(&self.before, index));
         self.note(nets, WireEndpoint::Terminal(pin), at);
-    }
-
-    /// The established nets of `before`, other than `a`, that the new `pin` reaches at the other
-    /// points where it is drawn, each once and in net order. A new part can draw one pin at several points, as the units of
-    /// a multi-unit part draw a shared supply pin, so that pin can touch a name or pin of a
-    /// different net at each point and join them without a wire of its own. Only pins and net
-    /// labels of `before` at those other points count, so a part's own name joining a net is left
-    /// alone, as for any new part.
-    fn other_established_nets(&self, a: usize, pin: Terminal, at: Point) -> BTreeSet<usize> {
-        let before = self.before.borrowed_electrical_connectivity();
-        // The units of one part draw a shared pin as terminals of the same number.
-        let Some(component) = self.project.terminal_symbol(pin).map(|symbol| symbol.component) else { return BTreeSet::new() };
-        let elsewhere: BTreeSet<(i64, i64)> = self
-            .project
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.component == component)
-            .flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()))
-            .filter(|&(drawn, point)| drawn.number() == pin.number() && point != at)
-            .map(|(_, point)| (point.x_nm, point.y_nm))
-            .collect();
-        if elsewhere.is_empty() {
-            return BTreeSet::new();
-        }
-        let pins = self
-            .before
-            .symbols
-            .iter()
-            .flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()))
-            .map(|(old, point)| (WireEndpoint::Terminal(old), point));
-        let labels = self.before.net_labels().iter().map(|label| (WireEndpoint::NetLabel(label.id), label.at));
-        pins.chain(labels)
-            .filter(|(_, point)| elsewhere.contains(&(point.x_nm, point.y_nm)))
-            .filter_map(|(end, _)| before.net_index_for_endpoint(end))
-            .filter(|&other| other != a && established_net(&self.before, other))
-            .collect()
     }
 
     /// Add a merge to the review, once per point and pair of nets.
@@ -378,6 +327,79 @@ impl Connections {
         }
     }
 
+    /// Note the joins a new part's shared pins make in `result`, the edit after its pins were
+    /// linked. A pin that several units draw is one pin, so every established net of `before`
+    /// that one of its appearances touches in `result`, through a pin, net label, hierarchical
+    /// label or sheet pin at that point, is joined with the others, and with a wired net the
+    /// paste brought along to any appearance unless the two share a name. A part's own name
+    /// joining a net, as a new GND marker does, is left alone.
+    fn note_shared_pins(&mut self, result: &Project) {
+        let (old, after) = (self.before.borrowed_electrical_connectivity(), result.borrowed_electrical_connectivity());
+        let kept: BTreeSet<u64> = self.before.symbols.iter().map(|symbol| symbol.ordinal).collect();
+        // Appearances of each new pin, grouped by the pin's first appearance.
+        let mut shared: Vec<(WireEndpoint, Vec<(Terminal, Point)>)> = Vec::new();
+        let mut joins: Vec<([Option<String>; 2], WireEndpoint, Point)> = Vec::new();
+        for symbol in self.project.symbols.iter().filter(|symbol| !kept.contains(&symbol.ordinal)) {
+            for (pin, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
+                let first = self.logical(WireEndpoint::Terminal(pin));
+                match shared.iter_mut().find(|(drawn, _)| *drawn == first) {
+                    Some((_, appearances)) => appearances.push((pin, at)),
+                    None => shared.push((first, vec![(pin, at)])),
+                }
+            }
+        }
+        let stationary: Vec<(WireEndpoint, Point)> = self
+            .before
+            .symbols
+            .iter()
+            .flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()))
+            .map(|(pin, at)| (WireEndpoint::Terminal(pin), at))
+            .chain(self.before.hierarchy_endpoints())
+            .collect();
+        for (_, appearances) in shared.into_iter().filter(|(_, appearances)| appearances.len() > 1) {
+            let Some(net) = after.net_index_for(appearances[0].0) else { continue };
+            let points: BTreeSet<(i64, i64)> = appearances.iter().map(|(_, at)| (at.x_nm, at.y_nm)).collect();
+            let mut reached: BTreeMap<usize, Point> = BTreeMap::new();
+            for &(end, at) in &stationary {
+                if points.contains(&(at.x_nm, at.y_nm))
+                    && after.net_index_for_endpoint(end) == Some(net)
+                    && let Some(index) = old.net_index_for_endpoint(end)
+                    && established_net(&self.before, index)
+                {
+                    reached.entry(index).or_insert(at);
+                }
+            }
+            let mut nets: Vec<(Option<String>, Point, Vec<String>)> =
+                reached.iter().map(|(&index, &at)| (net_label(&self.before, index), at, old.net_names(index).to_vec())).collect();
+            // A wired net the paste brought along to one of the appearances.
+            let added = self.added();
+            let brought = appearances.iter().find_map(|&(pin, at)| {
+                let end = WireEndpoint::Terminal(pin);
+                added.wires.iter().any(|wire| wire.endpoints.contains(&end)).then_some(())?;
+                let graph = added.borrowed_electrical_connectivity();
+                let index = graph.net_index_for(pin).filter(|&index| established_net(added, index))?;
+                Some((net_label(added, index), at, graph.net_names(index).to_vec()))
+            });
+            nets.extend(brought);
+            let pin = WireEndpoint::Terminal(appearances[0].0);
+            for i in 0..nets.len() {
+                for j in i + 1..nets.len() {
+                    let ((a, at, names_a), (b, _, names_b)) = (&nets[i], &nets[j]);
+                    let pair = [a.clone(), b.clone()];
+                    let reversed = [b.clone(), a.clone()];
+                    let known = self.merges.iter().any(|merge| merge.nets == pair || merge.nets == reversed)
+                        || joins.iter().any(|(nets, _, _)| *nets == pair || *nets == reversed);
+                    if !known && !names_a.iter().any(|name| names_b.contains(name)) {
+                        joins.push((pair, pin, *at));
+                    }
+                }
+            }
+        }
+        for (nets, pin, at) in joins {
+            self.note(nets, pin, at);
+        }
+    }
+
     /// Refuse the edit when it merges nets and `landing` does not accept that. The error lists every
     /// merge, so that they can be reviewed together and accepted at the same revision.
     pub(super) fn review(self, landing: Landing) -> Result<(), CommandError> {
@@ -436,7 +458,13 @@ impl Project {
     pub(crate) fn landed(&self, before: &Project, landing: Landing) -> Result<Project, CommandError> {
         let old: BTreeSet<u64> = before.symbols.iter().map(|symbol| symbol.ordinal).collect();
         let new: BTreeSet<u64> = self.symbols.iter().map(|symbol| symbol.ordinal).filter(|ordinal| !old.contains(ordinal)).collect();
-        self.linked_where_moved(before, &new, 0, landing)
+        let result = self.linked_where_moved(before, &new, 0, landing)?;
+        if !landing.join_nets {
+            let mut connections = Connections::new(self, before);
+            connections.note_shared_pins(&result);
+            connections.review(landing)?;
+        }
+        Ok(result)
     }
 
     /// Connect the pins of the `moved` symbols, by ordinal, to the pins of the other symbols at
