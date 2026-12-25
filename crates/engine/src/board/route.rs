@@ -85,7 +85,7 @@ pub enum Outcome {
     /// The points run from the head to the target.
     Reached,
     /// The requested target is obstructed or no legal way round was found. Points end at the
-    /// last legal point; `adjusted_target` identifies a certified placeable endpoint when available.
+    /// nearest legal point the walk reached; `adjusted_target` identifies a certified placeable endpoint when available.
     /// When the head itself is illegal, points are the head alone and nothing can be added.
     Blocked { last_legal: Point },
     /// The probe budget or a search bound ran out first; the points are the head alone.

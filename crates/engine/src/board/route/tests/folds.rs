@@ -17,6 +17,7 @@ fn on_side(s: &Session, side: usize, posture: Posture, from: (i64, i64), to: (i6
     Request { layer: copper_layers(s)[side], posture, width_nm, ..request(s, at(from), at(to)) }
 }
 
+/// No corner turns by more than 90 degrees, and no two legs meet but neighbours at their corner.
 fn assert_simple(points: &[Point]) {
     for corner in points.windows(3) {
         let (ax, ay) = (corner[1].x_nm - corner[0].x_nm, corner[1].y_nm - corner[0].y_nm);
@@ -43,7 +44,10 @@ fn a_blocked_route_does_not_retrace_its_legs() {
     assert_eq!(planned.adjusted_target, Some(last_legal));
     assert_eq!(last_legal.y_nm, request.head.y_nm);
     assert!(last_legal.x_nm > request.head.x_nm && last_legal.x_nm < request.target.x_nm, "{planned:?}");
-    assert!(planned.blocker.is_some());
+    // It names the copper beside its end, not what stopped the walk on the far side of the board.
+    let blocker = planned.blocker.clone().unwrap();
+    let clearance = view(&s).effective_rules().values.clearance_nm as f64;
+    assert!(gap_to(&s, &planned, &blocker) < clearance * 2., "{planned:?}");
     commit_and_agree(&mut s, &planned, request.layer, request.width_nm);
 }
 

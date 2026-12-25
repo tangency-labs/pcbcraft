@@ -10,48 +10,68 @@ const MAX_CUTS: usize = 16;
 
 impl Walker<'_> {
     /// Remove loops and retraced legs from `points`, then cut every corner that turns by more
-    /// than 90 degrees. Both ends stay. Removing a loop keeps only copper the walk already
-    /// checked; each cut adds one leg, kept only when the exact probe accepts it. A corner with
-    /// no legal cut stays, as does a loop that crosses itself between lattice points.
+    /// than 90 degrees. Both ends stay. What a removed loop leaves lies on the walked legs; each
+    /// cut adds one leg, kept only when the exact probe accepts it. A corner with no legal cut
+    /// stays, as does a loop that crosses itself between lattice points. The cuts are optional:
+    /// they leave the budget one probe for each leg still to confirm, and stop when it runs out.
     pub(super) async fn unfold(&mut self, points: &[Point]) -> Result<Vec<Point>, Stop> {
         let mut path = without_loops(points);
+        // A refused cut is not what stopped the walk, so it names no obstacle.
+        let (budget, met) = (self.budget, self.met.len());
+        self.budget = budget.saturating_sub(path.len() + MAX_CUTS);
+        let result = self.cut_corners(&mut path).await;
+        self.budget = budget;
+        self.met.truncate(met);
+        match result {
+            Ok(()) | Err(Stop::Exhausted) => Ok(path),
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// Cut the sharp corners of `path` in order, leaving a complete path whenever it stops.
+    async fn cut_corners(&mut self, path: &mut Vec<Point>) -> Result<(), Stop> {
         let mut kept = Vec::new();
         for _ in 0..MAX_CUTS {
+            if path.len() >= MAX_PATH_POINTS {
+                break;
+            }
             let mut corners = 1..path.len().saturating_sub(1);
             let Some(corner) = corners.find(|&i| sharp(path[i - 1], path[i], path[i + 1]) && !kept.contains(&path[i])) else { break };
             match self.cut(path[corner - 1], path[corner], path[corner + 1]).await? {
                 Some(leg) => {
                     path.splice(corner..=corner, leg);
-                    path = without_loops(&path);
+                    *path = without_loops(path);
                 }
                 None => kept.push(path[corner]),
             }
         }
-        Ok(path)
+        Ok(())
     }
 
     /// The longest legal leg found that replaces the sharp corner `b` between `a` and `c`. Equal
     /// steps back along both legs meet it at a right angle on one and at 45 degrees on the other,
-    /// so it stays in the posture. A blocked leg is halved until it is too short to matter.
+    /// so it stays in the posture. A blocked leg is halved while it is at least a track width.
     async fn cut(&mut self, a: Point, b: Point, c: Point) -> Result<Option<[Point; 2]>, Stop> {
         let ((before, _), (after, _)) = (lattice(b, a), lattice(b, c));
-        let shortest = (self.half as i64 / 4).max(MIN_REACH_NM);
         let mut steps = before.min(after);
-        while steps >= shortest {
+        loop {
             let leg = [along(b, a, steps, before), along(b, c, steps, after)];
             if self.check(leg[0], leg[1]).await?.legal {
                 return Ok(Some(leg));
             }
             steps /= 2;
+            if (steps as f64) < self.half * 2. {
+                return Ok(None);
+            }
         }
-        Ok(None)
     }
 }
 
-/// The part of a blocked path up to its nearest point to `to`. A walk that blocks can end far
-/// past that point, on its way round copper it never cleared; the rest is not progress.
-pub(super) fn nearest_prefix(points: &[Point], to: Point) -> Vec<Point> {
-    let Some(&head) = points.first() else { return Vec::new() };
+/// The part of a blocked path up to its nearest point to `to`, and the index of the last of
+/// `points` it includes. A walk that blocks can end far past that point, on its way round copper
+/// it never cleared; the rest is not progress.
+pub(super) fn nearest_prefix(points: &[Point], to: Point) -> (Vec<Point>, usize) {
+    let Some(&head) = points.first() else { return (Vec::new(), 0) };
     let mut nearest = (distance(head, to), 0, head);
     for (i, leg) in points.windows(2).enumerate() {
         let at = project(to, leg[0], leg[1]);
@@ -64,7 +84,8 @@ pub(super) fn nearest_prefix(points: &[Point], to: Point) -> Vec<Point> {
     }
     let mut prefix = points[..nearest.1].to_vec();
     prefix.push(nearest.2);
-    simplify(&prefix)
+    let last = if points.get(nearest.1) == Some(&nearest.2) { nearest.1 } else { nearest.1.saturating_sub(1) };
+    (simplify(&prefix), last)
 }
 
 /// Whether the path turns by more than 90 degrees at `b`.
@@ -109,6 +130,7 @@ fn meet(leg: [Point; 2], later: [Point; 2]) -> Option<Point> {
 mod tests {
     use super::*;
 
+    /// Points given in micrometres.
     fn path(points: &[(i64, i64)]) -> Vec<Point> {
         points.iter().map(|&(x, y)| Point { x_nm: x * 1_000, y_nm: y * 1_000 }).collect()
     }
@@ -135,17 +157,18 @@ mod tests {
     }
 
     /// A blocked path stops beside the target, even part way along a leg, and never beyond the
-    /// first of two equally near points. A path that only leaves the target keeps its head.
+    /// first of two equally near points. A path that only leaves the target keeps its head. The
+    /// index names the last walked point the prefix includes.
     #[test]
     fn a_blocked_path_ends_at_its_nearest_point() {
-        for (walked, to, prefix) in [
-            (vec![(0, 0), (100, 0), (100, 90), (-50, 90)], (40, -30), vec![(0, 0), (40, 0)]),
-            (vec![(0, 0), (50, 0), (90, 40), (90, 90)], (90, 20), vec![(0, 0), (50, 0), (80, 30)]),
-            (vec![(0, 0), (50, 0), (50, 50)], (80, 80), vec![(0, 0), (50, 0), (50, 50)]),
-            (vec![(0, 0), (50, 0), (30, 0)], (50, 10), vec![(0, 0), (50, 0)]),
-            (vec![(0, 0), (-50, 0), (-50, 50)], (40, 0), vec![(0, 0)]),
+        for (walked, to, prefix, last) in [
+            (vec![(0, 0), (100, 0), (100, 90), (-50, 90)], (40, -30), vec![(0, 0), (40, 0)], 0),
+            (vec![(0, 0), (50, 0), (90, 40), (90, 90)], (90, 20), vec![(0, 0), (50, 0), (80, 30)], 1),
+            (vec![(0, 0), (50, 0), (50, 50)], (80, 80), vec![(0, 0), (50, 0), (50, 50)], 2),
+            (vec![(0, 0), (50, 0), (30, 0)], (50, 10), vec![(0, 0), (50, 0)], 1),
+            (vec![(0, 0), (-50, 0), (-50, 50)], (40, 0), vec![(0, 0)], 0),
         ] {
-            assert_eq!(nearest_prefix(&path(&walked), path(&[to])[0]), path(&prefix), "{walked:?}");
+            assert_eq!(nearest_prefix(&path(&walked), path(&[to])[0]), (path(&prefix), last), "{walked:?}");
         }
     }
 }

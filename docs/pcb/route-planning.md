@@ -46,7 +46,7 @@ that joins distinct nets on different legs.
 | Outcome | Points |
 | --- | --- |
 | `reached` | From the head to the target |
-| `blocked` | From the head to `last_legal`, the nearest point to the target that the reported try reached; `blocker` names the copper that stopped it, absent for the board edge. When the head itself breaks clearance, the head alone |
+| `blocked` | From the head to `last_legal`, the nearest point to the target that the reported try reached; `blocker` names the copper it was going round or toward there, absent for the board edge. When the head itself breaks clearance, the head alone |
 | `incomplete` | The head alone: the probe budget or a search bound ran out first |
 | `canceled` | The head alone: the caller's cancellation flag was raised |
 | `stale` | None: the query no longer describes the session's current board |
@@ -189,7 +189,7 @@ that is clear is kept as traced. Where the trace crosses other copper or the boa
 edge clearance, the route walks round from the last kept point to the next guide
 vertex that is clear in itself, at the effective clearance, and follows the trace
 again from there. It tries at most four such vertices per obstruction; when none is
-reached, the route is `blocked` at the first try's last legal point and names the
+reached, the route is `blocked` at the first try's nearest point to that vertex and names the
 blocking copper. The whole path is confirmed with its complete membership, like a
 walkaround plan. A trace that loops back within its own track spacing keeps its
 longest prefix that a track path may carry and is `blocked` there without a
