@@ -54,6 +54,13 @@ fn assert_edge_gap(fill: &Fill, zone: Uuid, rule_nm: i64) {
     assert!(gap >= rule_nm as f64 && gap < rule_nm as f64 + SLACK_NM, "copper is {gap} nm from the board edge, rule {rule_nm} nm");
 }
 
+/// The zone check ran to its end: no finding in the whole result says it was unavailable. A
+/// failed check is reported on one zone only, so a test that accepts copper asks this first.
+#[track_caller]
+fn assert_checked(problems: &[Problem]) {
+    assert!(problems.iter().all(|problem| problem.kind != ProblemKind::Unavailable), "{problems:?}");
+}
+
 /// Board-edge findings of the zone check for `zone` under `rules`.
 fn edge_findings(s: &Session, zone: Uuid, rules: super::super::rules::Values) -> usize {
     let v = view(s);
@@ -147,6 +154,7 @@ fn drc_reports_copper_poured_before_the_class_edge_rule() {
     let stale = diagnostics_for_fill(v, &geometry, rules, &poured);
     assert!(stale.iter().any(|problem| problem.zone == zone && problem.kind == ProblemKind::BoardEdge), "{stale:?}");
     let current = diagnostics_for_fill(v, &geometry, rules, &compute(v).unwrap());
+    assert_checked(&current);
     assert!(current.iter().all(|problem| problem.kind != ProblemKind::BoardEdge), "{current:?}");
 }
 
@@ -165,6 +173,7 @@ fn drc_accepts_an_older_pour_that_already_keeps_the_class_edge_rule() {
     assert!(!filled.islands.is_empty());
     assert!(filled.edge_clearance_nm < CLASS_EDGE_NM, "poured at the board rule");
     let stale = diagnostics_for_fill(v, &BoardGeometry::new(v), v.effective_rules().values, &poured);
+    assert_checked(&stale);
     assert!(stale.iter().all(|problem| problem.zone != inner || problem.kind != ProblemKind::BoardEdge), "{stale:?}");
 }
 
