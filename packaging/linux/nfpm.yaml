@@ -1,5 +1,5 @@
 name: pcbcraft
-arch: amd64
+arch: ${PCBCRAFT_PACKAGE_ARCH}
 platform: linux
 version: ${PCBCRAFT_PACKAGE_VERSION}
 version_schema: semver

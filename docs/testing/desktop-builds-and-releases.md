@@ -131,10 +131,23 @@ cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundl
 python3 -B scripts/package-desktop.py linux-x86_64 --bin-dir target/release --output dist/preview
 ```
 
-Use `windows-x64` or `macos-aarch64` for those native platforms. On Windows,
-use `python` if the interpreter is installed under that name. If Cargo uses a
-different target directory, point `--bin-dir` at its release directory. Choose
-a new output directory for each run.
+Use `linux-aarch64`, `windows-x64` or `macos-aarch64` for those native platforms.
+On Windows, use `python` if the interpreter is installed under that name. If Cargo
+uses a different target directory, point `--bin-dir` at its release directory.
+Choose a new output directory for each run.
+
+### Linux on AArch64
+
+PCBcraft builds for 64-bit Arm Linux (`aarch64-unknown-linux-gnu`) from the same
+sources and locked dependencies as Linux x86-64. No download is published for
+it yet, so build it on an AArch64 host with the two commands above and
+`linux-aarch64` as the platform. Install the arm64 build of nFPM first. The
+result has the same package set as Linux x86-64, built for AArch64: an AppImage,
+RPM, DEB, a portable tarball and the standalone CLI tarball. The DEB is marked
+`arm64` and the RPM `aarch64`.
+
+The update check offers no package on this platform, because a release has
+none. Build the newer revision from source to update.
 
 ## Qualify the downloads
 

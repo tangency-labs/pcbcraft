@@ -17,9 +17,12 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {
     "linux-x86_64": "x86_64-unknown-linux-gnu",
+    "linux-aarch64": "aarch64-unknown-linux-gnu",
     "windows-x64": "x86_64-pc-windows-msvc",
     "macos-aarch64": "aarch64-apple-darwin",
 }
+# nFPM takes Go architecture names and writes each package format's own name for them.
+LINUX_PACKAGE_ARCHITECTURES = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 PROGRAMS = ("pcbcraft", "pcbcraft-cli")
 NOTICE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT", "OFL")
 REPO_NOTICES = (
@@ -182,8 +185,8 @@ def optional_macos_cli(work, artifacts, resources, cli, standalone, version):
         print(f"Warning: omitting optional macOS CLI archive. {error}", file=sys.stderr)
 
 
-def package_linux(artifacts, resources, portable, version):
-    """Package the same Linux binaries as a DEB and RPM with runtime dependencies."""
+def package_linux(platform, artifacts, resources, portable, version):
+    """Package the same Linux binaries as a DEB and RPM for the platform's processor, with runtime dependencies."""
     glibc_versions = []
     for program in PROGRAMS:
         requirements = command("readelf", "--version-info", portable / program, capture=True)
@@ -194,6 +197,7 @@ def package_linux(artifacts, resources, portable, version):
     env = dict(
         os.environ,
         PCBCRAFT_GLIBC_MIN=glibc_minimum,
+        PCBCRAFT_PACKAGE_ARCH=LINUX_PACKAGE_ARCHITECTURES[platform],
         PCBCRAFT_PACKAGE_VERSION=version,
         PCBCRAFT_PACKAGE_RELEASE=os.environ.get("PCBCRAFT_PACKAGE_RELEASE", "1"),
         PCBCRAFT_PACKAGE_BIN=str(portable),
@@ -205,8 +209,8 @@ def package_linux(artifacts, resources, portable, version):
                 "--packager", packager, "--target", destination, env=env)
 
 
-def package_appimage(work, artifacts, resources, portable, packager, version):
-    """Build the AppImage and smoke-test its extracted CLI through the shipped launcher."""
+def package_appimage(work, artifacts, resources, portable, packager, version, target):
+    """Build the AppImage for the Rust target and smoke-test its extracted CLI through the shipped launcher."""
     appdir = work / "PCBcraft.AppDir"
     binaries = appdir / "usr" / "bin"
     binaries.mkdir(parents=True)
@@ -215,7 +219,7 @@ def package_appimage(work, artifacts, resources, portable, packager, version):
     notices = appdir / "usr" / "share" / "doc" / "pcbcraft"
     shutil.copytree(resources, notices)
     (notices / "THIRD-PARTY-LICENSES.txt").write_text(
-        dependency_notices(TARGETS["linux-x86_64"], (*PROGRAMS, "pcbcraft-appimage")), encoding="utf-8",
+        dependency_notices(target, (*PROGRAMS, "pcbcraft-appimage")), encoding="utf-8",
     )
     shutil.copy2(ROOT / "packaging/linux/io.tangencylabs.pcbcraft.desktop", appdir)
     # The desktop entry's Icon= names this file; AppImage tools look for it beside the entry.
@@ -283,9 +287,9 @@ def package(platform, bin_dir, output):
             smoke_cli(portable / cli.name, version, work)
             smoke_cancellation(portable / cli.name, work)
             shutil.make_archive(str(artifacts / stem), archive_format, work, stem)
-            if platform == "linux-x86_64":
-                package_linux(artifacts, resources, portable, version)
-                package_appimage(work, artifacts, resources, portable, bin_dir / "pcbcraft-appimage", version)
+            if platform in LINUX_PACKAGE_ARCHITECTURES:
+                package_linux(platform, artifacts, resources, portable, version)
+                package_appimage(work, artifacts, resources, portable, bin_dir / "pcbcraft-appimage", version, target)
 
         checksums = []
         for path in sorted(artifacts.iterdir()):

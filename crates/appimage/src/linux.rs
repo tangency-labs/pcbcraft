@@ -18,13 +18,15 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const MARKER: &[u8] = b"AI\x02";
+/// ELF `e_machine` of the processor this runtime is compiled for (x86-64 or AArch64).
+const MACHINE: u16 = if cfg!(target_arch = "aarch64") { 183 } else { 62 };
 
 /// Package the supplied AppDir when run as a build tool, or unpack and launch our own payload.
 pub(super) fn run() -> Result<u8> {
     let mut image = File::open("/proc/self/exe")?;
     let mut header = [0u8; 64];
     image.read_exact(&mut header)?;
-    let offset = payload_offset(&header)?;
+    let offset = payload_offset(&header, MACHINE)?;
     let exe = std::env::current_exe()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if &header[8..11] == MARKER {
@@ -55,10 +57,11 @@ pub(super) fn run() -> Result<u8> {
     }
 }
 
-/// A type 2 AppImage payload starts just after the ELF64 section table.
-fn payload_offset(header: &[u8; 64]) -> Result<u64> {
-    if !header.starts_with(b"\x7fELF\x02\x01") || header[18..20] != [62, 0] {
-        return Err("Expected a little-endian x86-64 ELF runtime.".into());
+/// A type 2 AppImage payload starts just after the ELF64 section table. The header must be a
+/// little-endian ELF64 file for `machine`; a runtime built for another processor is refused.
+fn payload_offset(header: &[u8; 64], machine: u16) -> Result<u64> {
+    if !header.starts_with(b"\x7fELF\x02\x01") || header[18..20] != machine.to_le_bytes() {
+        return Err("Expected a little-endian 64-bit ELF runtime built for this processor.".into());
     }
     let section_offset = u64::from_le_bytes(header[40..48].try_into()?);
     let entry_size = u64::from(u16::from_le_bytes(header[58..60].try_into()?));
@@ -153,4 +156,42 @@ fn launch(image: File, offset: u64, exe: &Path, args: &[impl AsRef<OsStr>]) -> R
         .env("PCBCRAFT_APPIMAGE_INODE", format!("{}:{}", metadata.dev(), metadata.ino()))
         .status()?;
     Ok(status.code().or_else(|| status.signal().map(|signal| 128 + signal)).and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::payload_offset;
+
+    const X86_64: u16 = 62;
+    const AARCH64: u16 = 183;
+
+    /// The ELF64 header fields the runtime reads, with five section entries at offset 4096.
+    fn header(machine: u16) -> [u8; 64] {
+        let mut header = [0u8; 64];
+        header[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        header[18..20].copy_from_slice(&machine.to_le_bytes());
+        header[40..48].copy_from_slice(&4096u64.to_le_bytes());
+        header[58..60].copy_from_slice(&64u16.to_le_bytes());
+        header[60..62].copy_from_slice(&5u16.to_le_bytes());
+        header
+    }
+
+    /// An x86-64 header read by an x86-64 runtime, and an AArch64 header read by an AArch64 runtime,
+    /// both give the offset just past the section table.
+    #[test]
+    fn each_supported_processor_finds_the_payload_after_its_own_section_table() {
+        for machine in [X86_64, AARCH64] {
+            assert_eq!(payload_offset(&header(machine), machine).unwrap(), 4096 + 5 * 64);
+        }
+    }
+
+    /// An x86-64 header read by an AArch64 runtime, and an AArch64 header read by an x86-64 runtime,
+    /// are both refused with the processor error.
+    #[test]
+    fn a_runtime_built_for_another_processor_is_refused() {
+        for (found, built_for) in [(X86_64, AARCH64), (AARCH64, X86_64)] {
+            let error = payload_offset(&header(found), built_for).unwrap_err();
+            assert_eq!(error.to_string(), "Expected a little-endian 64-bit ELF runtime built for this processor.");
+        }
+    }
 }
