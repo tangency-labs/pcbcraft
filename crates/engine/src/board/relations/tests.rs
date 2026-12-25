@@ -2342,6 +2342,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             board::route::PLAN_ROUTE => {
                 assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
             }
+            // Sheet pins that land on another net ask first, as part pins do (#1903).
+            crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
+                assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");

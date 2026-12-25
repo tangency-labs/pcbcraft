@@ -52,7 +52,8 @@ impl Review {
     }
 }
 
-/// The joins that a refusal lists, one line each; `None` for any other error.
+/// The joins that a refusal lists, one line each; `None` for any other error. A part's pin goes
+/// by its number, a sheet symbol's pin by its `pin_name`, with the child sheet as its part.
 pub(super) fn joins(error: &CommandError) -> Option<Vec<String>> {
     let details = error.details();
     if details["reason"] != "joins_nets" {
@@ -60,8 +61,11 @@ pub(super) fn joins(error: &CommandError) -> Option<Vec<String>> {
     }
     let net = |name: &Value| name.as_str().unwrap_or("an unnamed net").to_owned();
     let line = |merge: &Value| {
-        let pin = merge["pin"]["terminal"].as_str().unwrap_or_default();
-        format!("{} and {}, at pin {pin} of {}", net(&merge["nets"][0]), net(&merge["nets"][1]), merge["part"].as_str().unwrap_or_default())
+        let (kind, pin) = match merge["pin_name"].as_str() {
+            Some(name) => ("sheet pin", name),
+            None => ("pin", merge["pin"]["terminal"].as_str().unwrap_or_default()),
+        };
+        format!("{} and {}, at {kind} {pin} of {}", net(&merge["nets"][0]), net(&merge["nets"][1]), merge["part"].as_str().unwrap_or_default())
     };
     Some(details["merges"].as_array()?.iter().map(line).collect())
 }

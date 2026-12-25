@@ -498,8 +498,12 @@ impl Validation {
                     let Some(collisions) = &mut self.collisions else {
                         let message = if self.route_landing.is_some() {
                             format!(
-                                "The compound route violates copper clearance or intended net membership: {} against {} (gap {:.0} nm, required {} nm; conflicting nets {}).",
-                                object.name, other.name, decision.gap_nm, decision.clearance_nm, decision.conflicting_nets
+                                "The compound route violates copper clearance or intended net membership: {} against {} (gap {} nm, required {} nm; conflicting nets {}).",
+                                object.name,
+                                other.name,
+                                crate::board::gap_text::whole_nm(decision.gap_nm),
+                                decision.clearance_nm,
+                                decision.conflicting_nets
                             )
                         } else {
                             "The compound route violates copper clearance or intended net membership.".into()

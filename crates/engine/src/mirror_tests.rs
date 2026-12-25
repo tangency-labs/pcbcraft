@@ -468,6 +468,101 @@ fn turning_or_mirroring_a_part_never_puts_a_label_on_another_pin() {
     }
 }
 
+/// A transistor at the origin whose base, at (-4, 0) grid steps, is wired to pin 2 of a resistor
+/// at (-20, -8) along the derived route (-4, 0), (-10, 0), (-10, -8), (-16, -8), with a local
+/// label MID partway along it at (-7, 0). Returns the session and the transistor's ID.
+fn label_on_followed_wire() -> (Session, String) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Label on a followed wire"})).unwrap();
+    for (definition, x, y) in [("npn", 0, 0), ("resistor", -20, -8)] {
+        apply(&mut session, PLACE_SYMBOL, json!({"definition":definition,"x_nm":x * GRID_NM,"y_nm":y * GRID_NM}));
+    }
+    let project = session.project().unwrap();
+    let (base, end) = (project.symbols()[0].terminals()[0], project.symbols()[1].terminals()[1]);
+    let transistor = project.symbols()[0].id();
+    apply(&mut session, CONNECT_PINS, json!({"from":base.inspect(),"to":end.inspect()}));
+    apply(&mut session, net_labels::ADD, json!({"name":"MID","style":"local","x_nm":-7 * GRID_NM,"y_nm":0}));
+    (session, transistor)
+}
+
+/// Turning or mirroring a part in place keeps a label that sat partway along a wire following
+/// one of its pins: Rotate Symbol, Mirror Symbol and a group mirror of the part alone keep the
+/// wire's old route through the label, with a short leg to the pin's new place, as a move does.
+/// Redrawn from its ends alone, the wire would miss the label, which would silently leave the net.
+#[test]
+fn turning_or_mirroring_a_part_keeps_labels_on_its_following_wires() {
+    for (command, axis) in [(ROTATE_SYMBOL, None), (MIRROR_SYMBOL, Some("horizontal")), (MIRROR_ITEMS, Some("horizontal"))] {
+        let (mut session, transistor) = label_on_followed_wire();
+        let before = session.snapshot().unwrap();
+        let label = before.net_labels()[0].clone();
+        let base = before.symbols()[0].terminals()[0];
+        let (label_end, base_end) = (schematic::WireEndpoint::NetLabel(label.id), schematic::WireEndpoint::Terminal(base));
+        assert!(crate::wire::path_contains_point(&before.wire_path(&before.wires()[0]), label.at));
+        let nets = before.connectivity();
+        assert!(nets.net_index_for_endpoint(label_end).is_some());
+        assert_eq!(nets.net_index_for_endpoint(label_end), nets.net_index_for_endpoint(base_end));
+
+        let mut params = if command == MIRROR_ITEMS { json!({"items":{"symbols":[transistor],"wires":[]}}) } else { json!({"symbol":transistor}) };
+        if let Some(axis) = axis {
+            params["axis"] = json!(axis);
+        }
+        apply(&mut session, command, params);
+        let after = session.snapshot().unwrap();
+        assert_ne!(after.terminal_position(base), before.terminal_position(base), "{command}");
+        let path = after.wire_path(&after.wires()[0]);
+        assert!(crate::wire::path_contains_point(&path, label.at), "{command}: {path:?}");
+        assert!(after.terminal_position(base).is_some_and(|at| path.first() == Some(&at) || path.last() == Some(&at)), "{command}: {path:?}");
+        let nets = after.connectivity();
+        assert!(nets.net_index_for_endpoint(label_end).is_some(), "{command}");
+        assert_eq!(nets.net_index_for_endpoint(label_end), nets.net_index_for_endpoint(base_end), "{command}");
+        assert_eq!(before.inspect_schematic()["netlist"], after.inspect_schematic()["netlist"], "{command}");
+    }
+}
+
+/// Mirroring a part back, or turning it full circle, restores the following wire's route through
+/// the label instead of stacking a leg to each earlier pin place on it.
+#[test]
+fn mirroring_back_or_turning_full_circle_restores_a_kept_route() {
+    for (command, axis, times) in [(MIRROR_SYMBOL, Some("horizontal"), 2), (MIRROR_ITEMS, Some("horizontal"), 2), (ROTATE_SYMBOL, None, 4)] {
+        let (mut session, transistor) = label_on_followed_wire();
+        let before = session.snapshot().unwrap();
+        let route = before.wire_path(&before.wires()[0]);
+        for _ in 0..times {
+            let mut params =
+                if command == MIRROR_ITEMS { json!({"items":{"symbols":[transistor],"wires":[]}}) } else { json!({"symbol":transistor}) };
+            if let Some(axis) = axis {
+                params["axis"] = json!(axis);
+            }
+            apply(&mut session, command, params);
+        }
+        let after = session.snapshot().unwrap();
+        assert_eq!(after.wire_path(&after.wires()[0]), route, "{command}");
+        assert_eq!(before.inspect_schematic()["netlist"], after.inspect_schematic()["netlist"], "{command}");
+    }
+}
+
+/// The reported case in the bundled two-LED example: D1's anode wire from R1 carries LED_A partway
+/// along. Turning D1 in place keeps that wire on LED_A, so R1 pin 2 and D1 pin 1 stay on LED_A.
+#[test]
+fn turning_an_example_led_keeps_its_anode_label() {
+    let mut session = Session::default();
+    session.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../examples/dual-led.pc")).unwrap().project);
+    let before = session.snapshot().unwrap();
+    let led = before.symbols().iter().find(|symbol| before.reference(symbol) == "D1").unwrap().clone();
+    let label = before.net_labels().iter().find(|label| label.name == "LED_A").unwrap().clone();
+    let (label_end, anode) = (schematic::WireEndpoint::NetLabel(label.id), schematic::WireEndpoint::Terminal(led.terminals()[0]));
+    let nets = before.connectivity();
+    assert_eq!(nets.net_index_for_endpoint(label_end), nets.net_index_for_endpoint(anode));
+
+    apply(&mut session, ROTATE_SYMBOL, json!({"symbol":led.id()}));
+    let after = session.snapshot().unwrap();
+    assert_ne!(after.symbols().iter().find(|symbol| symbol.id() == led.id()).unwrap().rotation, led.rotation);
+    let nets = after.connectivity();
+    assert!(nets.net_index_for_endpoint(label_end).is_some());
+    assert_eq!(nets.net_index_for_endpoint(label_end), nets.net_index_for_endpoint(anode));
+    assert_eq!(before.inspect_schematic()["netlist"], after.inspect_schematic()["netlist"]);
+}
+
 /// A hierarchical label on a pin connects it, and it stays put like a text label when its part
 /// mirrors or turns in place. With label A on pin 1 and B on pin 2 and no wires, a mirror would
 /// swap the pins' nets, so Mirror Symbol, a group mirror of the part alone and a half turn by
