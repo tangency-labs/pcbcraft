@@ -436,7 +436,9 @@ impl Selection {
     /// their pose as Mirror Symbol does, named-net anchors flip their text direction, selected
     /// routes whose ends both move with the group reflect their authored bends, and every other
     /// wire keeps its bends and follows its pins, as attached wires do under Mirror Symbol.
-    /// Keeping those bends makes the mirror its own inverse even when an end stays fixed.
+    /// Keeping those bends makes the mirror its own inverse even when an end stays fixed. An
+    /// unselected wire that passed a fixed label or power pin instead keeps its old route to it,
+    /// as in a move, so the label stays on its net.
     /// Refuse to move a label off a directly contacted pin or a selected route off a power pin outside the selection,
     /// refuse to leave an unselected net or hierarchical label on another pin of a mirrored symbol, and refuse
     /// when a wire following its pins would run over a label or power pin of another net.
@@ -534,6 +536,8 @@ impl Selection {
             let bends = bends.iter().map(|&point| reflect(point)).collect::<Result<Vec<_>, _>>()?;
             Arc::make_mut(&mut next.sheet_mut().wires)[index].bends = Some(bends);
         }
+        // Unselected wires that follow the reflected pins keep the fixed labels they passed.
+        let next = next.kept_anchor_routes_except(project, &self.wires)?;
         let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
         // `base` already has the reflected symbols, so their pins land against the original sheet.
         let reflected = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();

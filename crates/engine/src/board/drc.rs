@@ -725,7 +725,8 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
         return if distance <= 0. {
             "Non-plated hole touches copper".into()
         } else {
-            format!("Non-plated hole to copper clearance {} is below the {} rule", mm(distance), mm(clearance_nm as f64))
+            let (gap, rule) = crate::board::gap_text::gap_and_rule_mm(distance, clearance_nm as f64);
+            format!("Non-plated hole to copper clearance {gap} is below the {rule} rule")
         };
     }
     let nets = match (&a.net, &b.net) {
@@ -735,7 +736,8 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
     if distance <= 0. {
         format!("Copper touches{nets}")
     } else {
-        format!("Clearance {} is below the {} rule{nets}", mm(distance), mm(clearance_nm as f64))
+        let (gap, rule) = crate::board::gap_text::gap_and_rule_mm(distance, clearance_nm as f64);
+        format!("Clearance {gap} is below the {rule} rule{nets}")
     }
 }
 
@@ -1766,7 +1768,8 @@ impl BoardView<'_> {
                     message: if crosses {
                         format!("{subject} crosses the Board Outline")
                     } else {
-                        format!("{subject} is {} from the board edge, below the {} rule", mm(distance.max(0.)), mm(rules.edge_clearance_nm as f64))
+                        let (gap, rule) = crate::board::gap_text::gap_and_rule_mm(distance.max(0.), rules.edge_clearance_nm as f64);
+                        format!("{subject} is {gap} from the board edge, below the {rule} rule")
                     },
                     at: edge_marker(edges, &item.contour).unwrap_or(item.at),
                     items: vec![item.name.clone()],
