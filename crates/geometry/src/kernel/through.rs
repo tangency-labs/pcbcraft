@@ -6,16 +6,17 @@ use solidcore_ops::{Body, BooleanOp, prism};
 use solidcore_record::{Loop2, Plane, Region2, Vec2};
 
 use super::ops_error;
-use crate::planar::Regions;
+use crate::planar::{Regions, TOLERANCE_NM};
 use crate::substrate::{
     BoardPoint, RoundDrill, SlotDrill,
     preview::{Opening, path_distance},
 };
 use crate::{ErrorCode, GeometryError, NM_PER_MM, Result};
 
-/// How far two openings must reach into each other to be joined, in nanometres. Openings that
-/// only touch have no common area, so their union would be pinched to a point.
-const OVERLAP_NM: f64 = 1.0;
+/// How far two openings must reach into each other to be joined, in nanometres: the planar
+/// kernel's tolerance. Openings that only touch have no common area, so their union would be
+/// pinched to a point.
+const OVERLAP_NM: f64 = TOLERANCE_NM;
 /// How much stock surrounds a group of openings that is tried on its own.
 const MARGIN_NM: f64 = 1_000_000.0;
 
@@ -54,6 +55,9 @@ impl Through {
 pub(super) fn cut(stock: &[Region2], openings: &[Through], thickness_nm: i64) -> Result<Body> {
     let groups = overlapping(openings);
     cut_groups(stock, openings, &groups, thickness_nm).map_err(|error| {
+        if error.code() == ErrorCode::InvalidParams {
+            return error;
+        }
         let refused = groups.iter().filter(|group| group.len() > 1).map(|group| members(openings, group)).filter(|group| {
             let whole = [(0..group.len()).collect()];
             block_around(group).is_some_and(|block| cut_groups(&[block], group, &whole, thickness_nm).is_err())
@@ -65,16 +69,19 @@ pub(super) fn cut(stock: &[Region2], openings: &[Through], thickness_nm: i64) ->
 
 /// Cut each group of overlapping openings as one joined profile. The kernel's own union of
 /// overlapping circles can leave a boundary that fails the solid's validity check, depending
-/// on where the circles lie (#1962). If the joined profiles are refused, cut the openings
-/// separately instead, and report the first refusal when that fails too.
+/// on where the circles lie (#1962). If the openings cannot be joined, or the kernel refuses
+/// the joined profiles, cut them separately instead. When that fails too, a refusal of the
+/// joined profiles is the one reported. Openings that leave no material are not tried again.
 fn cut_groups(stock: &[Region2], openings: &[Through], groups: &[Vec<usize>], thickness_nm: i64) -> Result<Body> {
     let separate = || -> Vec<_> { openings.iter().flat_map(|opening| opening.profile.clone().into_profiles()).collect() };
     if groups.iter().all(|group| group.len() < 2) {
         return extrude(stock, &separate(), thickness_nm);
     }
-    joined(openings, groups)
-        .and_then(|cutters| extrude(stock, &cutters, thickness_nm))
-        .or_else(|error| extrude(stock, &separate(), thickness_nm).map_err(|_| error))
+    let Ok(cutters) = joined(openings, groups) else { return extrude(stock, &separate(), thickness_nm) };
+    match extrude(stock, &cutters, thickness_nm) {
+        Err(error) if error.code() != ErrorCode::InvalidParams => extrude(stock, &separate(), thickness_nm).map_err(|_| error),
+        result => result,
+    }
 }
 
 /// One cutter profile per group, with the profiles of overlapping openings united.
@@ -103,6 +110,7 @@ fn extrude(stock: &[Region2], cutters: &[Region2], thickness_nm: i64) -> Result<
         .map_err(|e| ops_error("extrude board substrate", e))
 }
 
+/// Copies of the openings in one group, in the group's order.
 fn members(openings: &[Through], group: &[usize]) -> Vec<Through> {
     group.iter().filter_map(|&index| openings.get(index).cloned()).collect()
 }

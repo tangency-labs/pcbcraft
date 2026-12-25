@@ -73,7 +73,7 @@ fn overlapping_drills_and_slots_build_a_substrate() {
     let expected = BoundingBox { min_nm: [0; 3], max_nm: [30 * mm, 20 * mm, 1_600_000] };
     assert!(body.bounding_box().unwrap().max_deviation_nm(&expected) <= ROUND_TRIP_TOLERANCE_NM);
 
-    let mesh = substrate::tessellate(&body, 1_000).unwrap();
+    let mesh = substrate::tessellate(&body, 100).unwrap();
     // The top face's area is the outline less the union of the openings.
     let top: f64 = mesh
         .triangles
@@ -89,7 +89,7 @@ fn overlapping_drills_and_slots_build_a_substrate() {
     let (r, h) = (0.4_f64, 0.1_f64);
     let beyond = circle(0.8) - (r * r * (h / r).acos() - h * (r * r - h * h).sqrt());
     let openings = 2.0 * circle(0.2) - lens(0.1, 0.106_065 * 2.0_f64.sqrt()) + circle(1.0) + circle(1.0) + 4.0 + beyond;
-    assert!((top - (600.0 - openings)).abs() < 0.02, "{top} mm² of board, expected {}", 600.0 - openings);
+    assert!((top - (600.0 - openings)).abs() < 0.003, "{top} mm² of board, expected {}", 600.0 - openings);
 }
 
 /// Overlapping drills too small for the kernel are refused with their centres; a refusal that no
