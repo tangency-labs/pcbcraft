@@ -85,7 +85,7 @@ pub enum Outcome {
     /// The points run from the head to the target.
     Reached,
     /// The requested target is obstructed or no legal way round was found. Points end at the
-    /// last legal point; `adjusted_target` identifies a certified placeable endpoint when available.
+    /// nearest legal point the walk reached; `adjusted_target` identifies a certified placeable endpoint when available.
     /// When the head itself is illegal, points are the head alone and nothing can be added.
     Blocked { last_legal: Point },
     /// The probe budget or a search bound ran out first; the points are the head alone.
@@ -132,7 +132,9 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub narrowed: Option<NarrowedLeg>,
     pub outcome: Outcome,
-    /// Query address of the copper that stopped a blocked route, absent for the board edge.
+    /// Query address of the copper that stopped a blocked route, absent for the board edge. For
+    /// walkaround it is the copper the route was going round or toward where its points end; the
+    /// walk itself may have stopped later, at other copper.
     pub blocker: Option<String>,
     /// Source addresses of the existing obstacles touched by a Highlight proposal.
     #[serde(skip)]

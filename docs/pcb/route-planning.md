@@ -19,8 +19,11 @@ an octagon (or rectangle for 90°) grown by the copper's radius, half the route
 width and the pair's clearance, round the cheaper side until the elbow to the
 target is clear. Copper met while following a hull joins it. When the walk blocks
 further on, it returns to the most recent obstacle and goes round its other side;
-a route that blocks either way reports its first try. A final pass replaces runs of
-corners with elbows where they are legal. All coordinates stay
+a route that blocks either way reports its first try, up to that try's nearest point
+to the target. Final passes replace runs of corners with elbows where they are legal,
+drop loops and retraced legs, and cut corners that turn by more than 90° where the
+cut is legal. A loop whose diagonal legs cross between whole nanometres stays, because
+the crossing has no exact point. All coordinates stay
 whole nanometres and every leg stays in the posture.
 
 Every kept leg is confirmed with the captured [snapshot copper query](copper-clearance-query.md):
@@ -44,7 +47,7 @@ that joins distinct nets on different legs.
 | Outcome | Points |
 | --- | --- |
 | `reached` | From the head to the target |
-| `blocked` | From the head to `last_legal`, the farthest legal point; `blocker` names the copper that stopped it, absent for the board edge. When the head itself breaks clearance, the head alone |
+| `blocked` | From the head to `last_legal`, the nearest point to the target that the reported try reached; `blocker` names the copper it was going round or toward there, absent for the board edge; the walk itself may have stopped later, at other copper. When the head itself breaks clearance, the head alone |
 | `incomplete` | The head alone: the probe budget or a search bound ran out first |
 | `canceled` | The head alone: the caller's cancellation flag was raised |
 | `stale` | None: the query no longer describes the session's current board |
@@ -187,7 +190,7 @@ that is clear is kept as traced. Where the trace crosses other copper or the boa
 edge clearance, the route walks round from the last kept point to the next guide
 vertex that is clear in itself, at the effective clearance, and follows the trace
 again from there. It tries at most four such vertices per obstruction; when none is
-reached, the route is `blocked` at the first try's last legal point and names the
+reached, the route is `blocked` at the first try's nearest point to that vertex and names the
 blocking copper. The whole path is confirmed with its complete membership, like a
 walkaround plan. A trace that loops back within its own track spacing keeps its
 longest prefix that a track path may carry and is `blocked` there without a

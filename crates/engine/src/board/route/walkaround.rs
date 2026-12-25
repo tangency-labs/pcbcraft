@@ -2,14 +2,16 @@
 //! where a leg would break clearance, it follows the blocking copper's hull round, in the
 //! cheaper sense, until the posture elbow to the target no longer enters the hull. Copper met
 //! while following a hull joins it. Every kept leg is confirmed by the exact clearance probe and
-//! the board-outline predicates that DRC uses; where no way round exists the head stops at the
-//! last legal point. A final pass replaces runs of corners with elbows where they are clear.
+//! the board-outline predicates that DRC uses; where no way round exists the route ends at the
+//! walk's nearest legal point to the target. Final passes replace runs of corners with elbows
+//! where they are clear, drop loops and retraced legs and cut hairpin corners.
 mod alternatives;
 mod approach;
 mod follow;
 mod neck_down;
 mod portals;
 mod tidy;
+mod unfold;
 
 use super::{
     Outcome, Plan, Request,
@@ -616,13 +618,17 @@ impl<'a> Walker<'a> {
     /// Walk from `from` toward `to`, going round blocking hulls, then shorten and re-confirm.
     /// Each obstacle is gone round on the preferred side first. Should the walk then block,
     /// it resumes from the most recent obstacle's other side, at most [`MAX_RETRIES`] times;
-    /// when every try blocks, the first try's legal prefix and blocker are reported.
+    /// when every try blocks, the first try's legal prefix is reported up to its nearest point to
+    /// `to`, with the obstacle it was going round or toward there. Either way [`Self::unfold`]
+    /// then drops loops and retraced legs and cuts hairpin corners.
     async fn walk(&mut self, from: Point, to: Point, flipped: bool) -> Result<Walked, Stop> {
         let mut points = vec![from];
         let (mut cur, mut flip, mut reached, mut blocker) = (from, flipped, false, None);
         let (mut blocks, mut retries) = (0, 0);
         let mut branches: Vec<Branch> = Vec::new();
-        let mut first_block: Option<(Vec<Point>, Option<usize>)> = None;
+        // Where each block of the first try began, as an index into its points, and the blocker.
+        let mut stops: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut first_try: Option<Vec<Point>> = None;
         loop {
             let ended = if blocks >= MAX_BLOCKS {
                 return Err(Stop::Exhausted);
@@ -657,6 +663,10 @@ impl<'a> Walker<'a> {
                         Some((t, index, hull))
                     })
                     .min_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+                if first_try.is_none() {
+                    let ahead = first.as_ref().map(|(_, index, _)| *index).filter(|&index| self.query.names_board_object(index));
+                    stops.push((points.len() - 1, ahead.or(blocker)));
+                }
                 let mut detours = Vec::new();
                 if let Some((_, index, hull)) = first {
                     for ccw in [true, false] {
@@ -693,8 +703,8 @@ impl<'a> Walker<'a> {
             if !ended {
                 continue;
             }
-            if first_block.is_none() {
-                first_block = Some((points.clone(), blocker));
+            if first_try.is_none() {
+                first_try = Some(points.clone());
             }
             if !branches.is_empty() && retries >= MAX_RETRIES {
                 return Err(Stop::Exhausted);
@@ -707,14 +717,19 @@ impl<'a> Walker<'a> {
             flip = branch.flip;
             blocks = branch.blocks;
         }
-        if !reached && let Some((first, first_blocker)) = first_block {
-            points = first;
-            blocker = first_blocker;
-        }
-        let mut points = simplify(&points);
-        if reached {
-            points = self.shortcut(&points, flipped).await?;
-        }
+        let points = if reached {
+            let short = self.shortcut(&simplify(&points), flipped).await?;
+            self.unfold(&short).await?
+        } else {
+            let walked = first_try.unwrap_or(points);
+            let unfolded = self.unfold(&unfold::nearest_prefix(&walked, to).0).await?;
+            // A cut can pass nearer to the target than the walk did, so the end is taken again and
+            // the obstacle looked up where the walk came nearest to that end.
+            let path = unfold::nearest_prefix(&unfolded, to).0;
+            let last = path.last().map_or(0, |&end| unfold::nearest_prefix(&walked, end).1);
+            blocker = stops.iter().rev().find(|(start, _)| *start <= last).and_then(|stop| stop.1);
+            path
+        };
         let mut confirmed = self.confirm(points).await?;
         confirmed.reached &= reached && confirmed.points.last() == Some(&to);
         if !confirmed.reached && confirmed.blocker.is_none() {

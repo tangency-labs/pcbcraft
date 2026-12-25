@@ -9,8 +9,8 @@ impl Walker<'_> {
     /// Follow `guide`, which runs from the head to the target in posture legs. A leg the exact
     /// probe accepts is kept as traced. Where a leg is obstructed, the walk goes round from the
     /// last kept point to the first later guide vertex that is clear in itself, trying at most
-    /// [`MAX_REJOINS`] of them; if none is reached, the route ends at the first attempt's legal
-    /// prefix (or as far along the obstructed leg as is legal) and is blocked. The kept path is
+    /// [`MAX_REJOINS`] of them; if none is reached, the route ends where the first attempt
+    /// came nearest to its vertex (or as far along the obstructed leg as is legal) and is blocked. The kept path is
     /// then confirmed with its complete membership, and a trace that returns too close to itself
     /// or to fixed gesture copper keeps its longest consistent prefix.
     pub(in crate::board::route) async fn follow(&mut self, request: &Request, guide: &[Point]) -> Result<Plan, Stop> {
