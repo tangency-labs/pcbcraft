@@ -993,8 +993,9 @@ fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vert
             let (gap, at) = gap(&parts[i], &parts[j]);
             if gap < MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz {
                 let reason = format!(
-                    "Two of its edges that do not meet are {gap:.0} nm apart. Gerber §4.14.2 lets processing move each coordinate by 0.5 µm and still requires 1 µm between them, so they need {:.0} nm.",
-                    MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz
+                    "Two of its edges that do not meet are {} nm apart. Gerber §4.14.2 lets processing move each coordinate by 0.5 µm and still requires 1 µm between them, so they need {} nm.",
+                    crate::board::gap_text::whole_nm(gap),
+                    crate::board::gap_text::whole_nm_up(MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz)
                 );
                 return Err(Refusal::at(reason, at));
             }
