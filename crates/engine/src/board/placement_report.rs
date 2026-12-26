@@ -464,17 +464,13 @@ impl BoardView<'_> {
     /// Add up `nets`, keyed by accepted-net index with (airwires, length, crossings), per net
     /// class: longest first, then by name and class ID, with the groups that are not a class last
     /// among equals. A board net takes the classes of the current schematic net its terminals
-    /// match; one without such a net is [`ClassGroup::Unresolved`], never guessed by name. A
-    /// project without classes skips that match and has one unclassified row.
+    /// match; one without such a net is [`ClassGroup::Unresolved`], never guessed by name.
     fn net_class_rows(self, nets: &BTreeMap<usize, (usize, i64, usize)>) -> Vec<ClassRow> {
-        let has_classes = self.net_class_names().next().is_some();
-        let registered =
-            if has_classes { super::route_length::signal_path::persistent_nets(self.project(), &self.net_counterparts()) } else { BTreeMap::new() };
+        let registered = super::route_length::signal_path::persistent_nets(self.project(), &self.net_counterparts());
         let mut totals = BTreeMap::<(ClassGroup, Option<uuid::Uuid>), (usize, usize, i64)>::new();
         for (net, &(airwires, length_nm, _)) in nets {
             let groups: Vec<_> = match registered.get(net) {
-                None if has_classes => vec![(ClassGroup::Unresolved, None)],
-                None => vec![(ClassGroup::Unclassified, None)],
+                None => vec![(ClassGroup::Unresolved, None)],
                 Some(&id) => match self.net_class_ids(id) {
                     classes if classes.is_empty() => vec![(ClassGroup::Unclassified, None)],
                     classes => classes.into_iter().map(|class| (ClassGroup::Class, Some(class))).collect(),

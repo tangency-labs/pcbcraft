@@ -551,11 +551,11 @@ fn assign_classes(session: &mut Session, terminal: &str, classes: &[uuid::Uuid])
 }
 
 /// Without classes every net is unclassified. A net counts in each of its classes, the limit cuts
-/// the list, a footprint filter applies, and a net split off by a pending schematic change is
+/// the list, and a net split off by a pending schematic change is
 /// reported as unresolved.
 #[test]
 fn net_class_rows_add_up_the_nets_of_each_class() {
-    let (mut session, [lower, upper]) = two_resistors();
+    let (mut session, [_, upper]) = two_resistors();
     let row = |group: &str, class: Option<(uuid::Uuid, &str)>, nets: usize, length: i64| json!({"group":group,"class":class.map(|class| class.0),"name":class.map(|class| class.1),"nets":nets,"airwires":nets,"length_nm":length});
     let classes = |report: &Value| report["net_classes"].clone();
     assert_eq!(classes(&report(&mut session, json!({}))), json!({"rows":[row("unclassified", None, 2, 8_000_000)],"omitted":0}));
@@ -571,7 +571,6 @@ fn net_class_rows_add_up_the_nets_of_each_class() {
     assert_eq!(classes(&mixed), json!({"rows":expected,"omitted":0}));
     assert_eq!(mixed["length_nm"], 8_000_000, "a net in two classes counts once in the total");
     assert_eq!(classes(&report(&mut session, json!({"limit":1}))), json!({"rows":[expected[0].clone()],"omitted":2}));
-    assert_eq!(classes(&report(&mut session, json!({"footprints":[lower]}))), classes(&mixed));
 
     assign_classes(&mut session, "2", &[signal]);
     let expected = [row("class", Some((signal, "Signal")), 2, 8_000_000), row("class", Some((power, "Power")), 1, 4_000_000)];
@@ -586,4 +585,30 @@ fn net_class_rows_add_up_the_nets_of_each_class() {
     let pending = report(&mut session, json!({}));
     assert_eq!(pending["airwires"], 2);
     assert!(pending["net_classes"]["rows"].as_array().unwrap().contains(&row("unresolved", None, 1, 4_000_000)), "{}", pending["net_classes"]);
+}
+
+/// Without any net class, a net split off by a pending schematic change is still told apart from
+/// the unclassified ones.
+#[test]
+fn a_pending_net_is_unresolved_without_any_class() {
+    let (mut session, _) = two_resistors();
+    let wire = session.project().unwrap().wires()[0].id();
+    session.apply(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":session.revision()})).unwrap();
+    let rows = report(&mut session, json!({}))["net_classes"]["rows"].clone();
+    let groups: Vec<_> = rows.as_array().unwrap().iter().map(|row| (row["group"].clone(), row["length_nm"].clone())).collect();
+    assert_eq!(groups, [(json!("unclassified"), json!(4_000_000)), (json!("unresolved"), json!(4_000_000))]);
+}
+
+/// A footprint filter leaves the airwires of other parts out of the class rows.
+#[test]
+fn a_footprint_filter_narrows_the_class_rows() {
+    let mut session = decoupled_amplifier();
+    let whole = report(&mut session, json!({}));
+    let narrowed = whole["footprints"]["rows"].as_array().unwrap().iter().map(|row| row["footprint"].clone()).any(|footprint| {
+        let scoped = report(&mut session, json!({"footprints":[footprint]}));
+        let sum = |report: &Value| report["net_classes"]["rows"].as_array().unwrap().iter().map(|row| row["airwires"].as_u64().unwrap()).sum::<u64>();
+        assert_eq!(json!(sum(&scoped)), scoped["airwires"], "without classes the rows add up to the total");
+        sum(&scoped) < sum(&whole)
+    });
+    assert!(narrowed, "no part of the fixture leaves out an airwire: {whole}");
 }
