@@ -2,7 +2,7 @@
 //! markers, and a status summary. Running the check never edits the project.
 use egui::{Rect, Ui};
 pub(crate) mod jobs;
-use pcbcraft_chrome::{automation, properties, shell, units, workspace};
+use pcbcraft_chrome::{automation, controls, properties, shell, units, workspace};
 use pcbcraft_engine::{
     board::{
         clipboard::BoardSelection,
@@ -198,6 +198,9 @@ pub(super) struct Drc {
     #[cfg(test)]
     pub(super) page_limit: Option<usize>,
     result: Option<Ran>,
+    /// Presentation only: neither the checker filter nor the navigation cursor sees folds.
+    folded: BTreeSet<Kind>,
+    fold_board: Option<BoardTarget>,
     focus: Option<usize>,
     draft: Filter,
     net: String,
@@ -233,6 +236,8 @@ impl Default for Drc {
             #[cfg(test)]
             page_limit: None,
             result: None,
+            folded: BTreeSet::new(),
+            fold_board: None,
             focus: None,
             draft: Filter::default(),
             net: String::new(),
@@ -337,6 +342,41 @@ pub(super) fn label(kind: Kind) -> &'static str {
         Kind::RuleArea => "Rule area",
         Kind::JumperNets => "Jumper joins nets",
     }
+}
+
+/// The page slice is still complete when collapsed. Only the report knows how many
+/// matches this kind has on other pages.
+fn group_title(kind: Kind, listed: usize, matches: usize) -> String {
+    let severity = match kind.severity() {
+        Severity::Error => "Error",
+        Severity::Warning => "Warning",
+    };
+    let page = if listed < matches { format!("{listed} on this page of ") } else { String::new() };
+    let noun = if matches == 1 { "match" } else { "matches" };
+    format!("{} · {severity} · {page}{matches} {noun}", label(kind))
+}
+
+/// Use all matching kinds, including those not listed here. Leave filtered-out choices alone.
+fn group_controls(ui: &mut Ui, report: &Report, view: crate::ViewId, folded: &mut BTreeSet<Kind>) {
+    if report.total == 0 {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (title, id, collapse) in [("Expand all", "expand_all", false), ("Collapse all", "collapse_all", true)] {
+            let handle = format!("board_drc:{}:{id}", view.0);
+            if ui.push_id(&handle, |ui| controls::named_button(ui, true, title, &handle)).inner.clicked() {
+                for (&kind, &count) in &report.counts {
+                    if count > 0 {
+                        if collapse {
+                            folded.insert(kind);
+                        } else {
+                            folded.remove(&kind);
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// With no focus, enter at the visible page's near edge. Otherwise step in the full
@@ -483,6 +523,10 @@ impl Drc {
             self.net.clear();
         }
         let filter = self.criteria();
+        if self.fold_board != Some(target) || self.opening != session.history_root_revision() {
+            self.folded.clear();
+            self.fold_board = Some(target);
+        }
         self.opening = session.history_root_revision();
         self.restoring = self.bookmark.as_ref().is_some_and(|b| b.board == target && b.opening == self.opening && b.filter == filter);
         if !self.restoring {
@@ -600,6 +644,10 @@ impl Drc {
             self.notice = Some("Board changed; check discarded".into());
         } else {
             match completion.report {
+                Ok(Some(report)) if report.stale == Some(true) => {
+                    self.restoring = false;
+                    self.notice = Some(OUT_OF_DATE.into());
+                }
                 Ok(Some(report)) => {
                     self.destination = destination.filter(|&index| index < report.total);
                     if self.restoring {
@@ -937,7 +985,7 @@ impl Drc {
         let mut action = Action::None;
         let mut close = false;
         let mut cancel_deferred_frame = false;
-        let short = area.height() < 300. && self.lower_strip(self.canvas).is_none();
+        let short = area.height() < 300. || self.lower_strip(self.canvas).is_some();
         let mut panel = std::mem::take(&mut self.panel);
         let summary = self.result.as_ref().filter(|ran| ran.current(session, board)).map(|ran| Self::report_summary(&ran.report));
         let collapsed_summary = if self.collapsed { self.collapsed_summary_candidates(board, session) } else { Vec::new() };
@@ -1108,34 +1156,61 @@ impl Drc {
                         }
                     });
                 });
+                group_controls(ui, report, view, &mut self.folded);
                 // Manual page turns and new filters start at the first row, even after
                 // stepping backwards scrolled this page to its last finding.
-                let list_height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 4.).max(56.);
+                let list_height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 4.).max(96.);
                 let mut list = egui::ScrollArea::vertical().id_salt("board_drc_list").min_scrolled_height(0.).max_height(list_height);
                 if std::mem::take(&mut self.reset_scroll) {
                     list = list.vertical_scroll_offset(0.);
                 }
-                list.show(ui, |ui| {
-                    for (position, violation) in report.violations.iter().enumerate() {
-                        let index = report.offset + position;
-                        let text = format!("{} · {}", label(violation.kind), violation.message);
-                        let row = ui.add_enabled(!self.waiting, egui::Button::selectable(self.focus == Some(index), text));
-                        automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
-                        if scroll_to == Some(index) {
-                            row.scroll_to_me(Some(egui::Align::Center));
+                let shown = list.show(ui, |ui| {
+                    // The checker orders by kind first. Advance past hidden slices too: neither
+                    // automation nor a waiver may acquire a different absolute row on folding.
+                    let mut start = report.offset;
+                    for group in report.violations.chunk_by(|a, b| a.kind == b.kind) {
+                        let kind = group[0].kind;
+                        let indices = start..start + group.len();
+                        start = indices.end;
+                        // Only an actual focus action reveals a group, never a cursor en route
+                        // to a bookmark or a selection retained from a previous frame.
+                        if scroll_to.is_some_and(|index| indices.contains(&index)) {
+                            self.folded.remove(&kind);
                         }
-                        if row.clicked() && !self.waiting {
-                            self.restoring = false;
-                            self.destination = None;
-                            self.focus = Some(index);
-                            self.waiver = None;
-                            action = Action::Focus { at: violation.at, board: ran.source.target(), index };
+                        let title = group_title(kind, group.len(), report.counts[&kind]);
+                        let handle = format!("board_drc:{}:group:{kind:?}", view.0);
+                        let open = !self.folded.contains(&kind);
+                        if controls::disclosure_heading(ui, handle, &title, open).clicked() && !self.folded.remove(&kind) {
+                            self.folded.insert(kind);
                         }
-                        if self.focus == Some(index)
-                            && violation.can_be_waived()
-                            && pcbcraft_chrome::controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
-                        {
-                            action = Action::Waive { index };
+                        if self.folded.contains(&kind) {
+                            continue;
+                        }
+                        for (index, violation) in indices.zip(group) {
+                            let text = format!("{} · {}", label(violation.kind), violation.message);
+                            let handle = format!("board_drc:{}:finding:{index}", view.0);
+                            let row = ui
+                                .push_id(&handle, |ui| {
+                                    ui.add_enabled(!self.waiting, egui::Button::selectable(self.focus == Some(index), text).wrap())
+                                })
+                                .inner;
+                            automation::publish(ui, &row, handle);
+                            if scroll_to == Some(index) {
+                                row.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if row.clicked() && !self.waiting {
+                                self.restoring = false;
+                                self.destination = None;
+                                self.focus = Some(index);
+                                self.waiver = None;
+                                action = Action::Focus { at: violation.at, board: ran.source.target(), index };
+                            }
+                            if self.focus == Some(index)
+                                && violation.can_be_waived()
+                                && controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
+                            {
+                                action = Action::Waive { index };
+                            }
                         }
                     }
                     let usable = !self.waiting;
@@ -1151,6 +1226,9 @@ impl Drc {
                         action = picked;
                     }
                 });
+                if scroll_to.is_some() && !ui.clip_rect().contains_rect(shown.inner_rect) {
+                    ui.scroll_to_rect(shown.inner_rect, Some(egui::Align::Center));
+                }
                 if short {
                     details(ui);
                     if self.filter_section(ui, &header, view) {
@@ -2272,6 +2350,7 @@ mod tests {
         assert_eq!(drc.result.as_ref().unwrap().report.offset, 2);
         drc.set_focus_hints(2, None, &BTreeSet::new(), false);
 
+        drc.folded.insert(Kind::TrackWidth);
         // 1. Worker error on page 1 during multi-page restore clears `restoring` so manual page
         //    turns and cross-page keyboard steps are honored.
         drc.run(&session, target).unwrap();
@@ -2297,6 +2376,7 @@ mod tests {
         assert!(!drc.restoring);
         assert_eq!(drc.destination, None);
         assert_eq!(drc.notice.as_deref(), Some("worker disconnected"));
+        assert!(drc.folded.contains(&Kind::TrackWidth));
 
         drc.turn_page(&session, target, vec![page0_next.clone()]).unwrap();
         poll_done(&mut drc, &session);
@@ -2337,6 +2417,7 @@ mod tests {
         assert!(!drc.restoring);
         assert_eq!(drc.destination, None);
         assert_eq!(drc.notice.as_deref(), Some("Check canceled"));
+        assert!(drc.folded.contains(&Kind::TrackWidth));
 
         drc.turn_page(&session, target, vec![page0_next]).unwrap();
         poll_done(&mut drc, &session);
@@ -2344,7 +2425,27 @@ mod tests {
         assert!(!drc.restoring);
         assert_eq!(drc.destination, None);
 
-        // 3. Stale completion, `turn_page` error, and obsolete report while idle all clear
+        // 3. An unrecoverable cursor cannot reveal its replacement page's row.
+        let mut stale = drc.report().unwrap().clone();
+        stale.stale = Some(true);
+        drc.destination = Some(stale.offset);
+        drc.finish_completion(
+            &session,
+            Some(target),
+            jobs::Completion {
+                id: drc.generation,
+                source: page0_source.clone(),
+                report: Ok(Some(stale)),
+                schedule_failure: None,
+                queue_wait_ns: 0,
+                run_ns: 0,
+            },
+        );
+        assert_eq!(drc.notice.as_deref(), Some(OUT_OF_DATE));
+        assert_eq!(drc.destination, None);
+        assert!(drc.folded.contains(&Kind::TrackWidth));
+
+        // 4. Stale completion, `turn_page` error, and obsolete report while idle all clear
         //    `restoring`.
         drc.restoring = true;
         drc.waiting = true;

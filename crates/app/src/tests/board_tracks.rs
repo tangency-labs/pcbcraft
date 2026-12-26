@@ -3645,6 +3645,170 @@ fn drc_drops_displayed_and_pending_findings_after_edits() {
     assert!(h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "closing the card clears its markers");
 }
 
+/// A heading contains the same kind label as its rows. Click the actual finding.
+fn click_drc_row(h: &mut Harness<'_, PcbApp>, kind: engine::board::drc::Kind) {
+    let row = h.state().views.active.board.drc.report().unwrap().violations.iter().find(|row| row.kind == kind).unwrap();
+    let text = format!("{} · {}", crate::board_drc::label(kind), row.message);
+    h.get_all_by_label(&text).next().unwrap().click();
+}
+
+#[test]
+fn drc_groups_preserve_selection_counts_and_other_views() {
+    use egui::accesskit::Role;
+    let mut h = routable();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let error = "Unconnected · Error · 1 match";
+    let warning = "No outline · Warning · 1 match";
+    let row = "Unconnected · Unrouted connection";
+    let heading = h.get_by_role_and_label(Role::DisclosureTriangle, error);
+    assert!(heading.rect().top() < h.get_by_role_and_label(Role::DisclosureTriangle, warning).rect().top());
+    assert!(h.query_by_label_contains(row).is_some());
+    h.key_press(Key::F3);
+    h.run();
+    let snapshot = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        let board = &app.views.active.board;
+        (json!(board.drc.report().unwrap()), board.drc.focused(), board.drc.markers(board.target, &app.session), board.selection.clone())
+    };
+    let selected = snapshot(&h);
+    assert_eq!(selected.1, Some(0));
+    click(&mut h, error);
+    assert!(h.get_by_label(error).is_focused());
+    assert!(h.query_by_label_contains(row).is_none());
+    assert!(h.query_by_label_contains("No outline · The board").is_some());
+    assert_eq!(snapshot(&h), selected);
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.query_by_label_contains(row).is_some());
+    h.key_press(Key::Enter);
+    h.run();
+    click(&mut h, "Collapse DRC");
+    click(&mut h, "Expand DRC");
+    assert!(h.query_by_label_contains(row).is_none());
+    assert_eq!(snapshot(&h), selected);
+    let owner = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    assert_ne!(h.state().views.active.id(), owner);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert!(h.query_by_label_contains(row).is_some());
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    assert!(h.query_by_label_contains(row).is_none());
+    assert_eq!(snapshot(&h), selected);
+}
+
+#[test]
+fn drc_groups_split_pages_bulk_folds_and_bidirectional_navigation() {
+    let mut h = routable();
+    let layer = layer_named(&h, "Top");
+    for x_nm in [20_000_000, 30_000_000, 40_000_000] {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    }
+    h.run();
+    h.state_mut().views.active.board.drc.page_limit = Some(2);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let first = "Track width · Error · 2 on this page of 3 matches";
+    let second = "Track width · Error · 1 on this page of 3 matches";
+    assert_eq!(h.state().views.active.board.drc.report().unwrap().total, 5);
+    assert!(h.query_by_label(first).is_some());
+    click(&mut h, "Collapse all");
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+    click(&mut h, "Next page");
+    finish_drc(&mut h);
+    assert!(h.query_by_label(second).is_some());
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+    click(&mut h, "Expand all");
+    click(&mut h, "Next page");
+    finish_drc(&mut h);
+    assert!(h.query_by_label_contains("No outline · The board").is_some());
+    for _ in 0..2 {
+        click(&mut h, "Previous page");
+        finish_drc(&mut h);
+    }
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 3);
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_PREVIOUS_FINDING, "Shift+F8", true).unwrap();
+    for keys in [false, true] {
+        for (back, indices) in [(false, [0, 1, 2, 3, 4, 0]), (true, [4, 3, 2, 1, 0, 4])] {
+            for index in indices {
+                click(&mut h, "Collapse all");
+                if keys {
+                    h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, Key::F8);
+                    h.run();
+                } else {
+                    click(&mut h, if back { "Previous" } else { "Next" });
+                }
+                finish_drc(&mut h);
+                let drc = &h.state().views.active.board.drc;
+                assert_eq!(drc.focused(), Some(index));
+                let report = drc.report().unwrap();
+                let row = &report.violations[index - report.offset];
+                let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
+                assert!(h.query_all_by_label(&text).next().is_some(), "missing {index}");
+                if index == 2 {
+                    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn drc_groups_fit_wide_lower_and_explicit_panels() {
+    let mut h = routable();
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let title = "Unconnected · Error · 1 match";
+    let check = |h: &mut Harness<'_, PcbApp>| {
+        let rect = h.state().views.active.board.drc.rect;
+        assert!(painted_visible_texts(h, rect).iter().any(|text| text == title));
+        click(h, "Collapse all");
+        assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+        click(h, title);
+        assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_some());
+    };
+    check(&mut h);
+    let owner = h.state().views.active.id();
+    h.state_mut().views.open_at(owner, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(owner);
+    h.set_size(egui::vec2(1160., 940.));
+    h.run();
+    h.get_by_label("Resize DRC height").focus();
+    h.run();
+    h.key_press(Key::ArrowUp);
+    h.run();
+    check(&mut h);
+    click(&mut h, "DRC position");
+    click(&mut h, "Dock right");
+    h.run();
+    check(&mut h);
+}
+
+#[test]
+fn drc_groups_absent_on_clean_board() {
+    let mut h = routable_connected("resistor-0402", 10_160_000, &[], 2);
+    let layer = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    let points = [(-10, -10), (30, -10), (30, 10), (-10, 10)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"expected_revision":revision}));
+    h.run();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert!(h.state().views.active.board.drc.report().unwrap().review.overall.passed);
+    assert!(h.query_by_label("0 matching of 0 total").is_some());
+    assert!(h.query_by_label("Expand all").is_none() && h.query_by_label("Collapse all").is_none());
+}
+
 /// Insert an earlier width error, then remove the selected one. A rerun must
 /// relocate by object identity before considering any replacement row.
 #[test]
@@ -3661,8 +3825,9 @@ fn drc_rerun_relocates_and_replaces_stale_selection() {
     add(&mut h, 40_000_000);
     h.state_mut().run_drc();
     finish_drc(&mut h);
-    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
+    click(&mut h, "Collapse all");
     let selected = h.state().views.active.board.tracks.selected.clone();
     assert_eq!(selected.len(), 1);
     let index = h.state().views.active.board.drc.focused().unwrap();
@@ -3671,16 +3836,20 @@ fn drc_rerun_relocates_and_replaces_stale_selection() {
     h.state_mut().run_drc();
     finish_drc(&mut h);
     assert_eq!(h.state().views.active.board.drc.focused(), Some(index + 1));
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 3);
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
     assert_eq!(h.state().views.active.board.tracks.selected, selected);
     // Select the just-inserted predecessor, then undo that insertion.
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
     h.run();
     assert_eq!(h.state().views.active.board.drc.focused(), Some(index));
+    click(&mut h, "Collapse all");
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     h.state_mut().run_drc();
     finish_drc(&mut h);
     assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 2);
 }
 
 #[test]
@@ -3744,7 +3913,8 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     finish_drc(&mut h);
     let report = |h: &Harness<'_, PcbApp>| json!(h.state().views.active.board.drc.report().unwrap());
     assert_eq!(report(&h), expected);
-    assert_eq!(h.get_all_by_label_contains("Clearance · ").count(), 2);
+    assert!(h.query_by_label("Clearance · Error · 2 matches").is_some());
+    assert_eq!(h.get_all_by_label_contains("Clearance · ").filter(|n| n.accesskit_node().role() != Role::DisclosureTriangle).count(), 2);
     let board = h.state().views.active.board.target;
     for (modifiers, index) in [(egui::Modifiers::NONE, 0), (egui::Modifiers::NONE, 1), (egui::Modifiers::SHIFT, 0), (egui::Modifiers::SHIFT, 1)] {
         h.key_press_modifiers(modifiers, egui::Key::F3);
@@ -3770,6 +3940,7 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     assert_eq!(report(&h), expected);
     assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
     assert_eq!(h.state().views.active.board.drc.rect.width(), width);
+    click(&mut h, "Collapse all");
     click(&mut h, "Collapse Properties");
     h.get_by_role_and_label(Role::TextInput, "Net").scroll_to_me();
     h.run();
@@ -3782,6 +3953,8 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     assert_eq!(report(&h)["total"], 0);
     assert_eq!(report(&h)["violations"], json!([]));
     assert_eq!(report(&h)["overall"], expected["overall"]);
+    assert!(h.query_by_label("Expand all").is_none() && h.query_by_label("Collapse all").is_none());
+    assert!(h.query_by_label_contains("Clearance · Error").is_none());
     assert!(h.query_by_label_contains("0 matching of").is_some());
     assert!(h.query_by_label_contains("Not passed ·").is_some());
     h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
@@ -3811,6 +3984,7 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     click(&mut h, "Clear filters");
     finish_drc(&mut h);
     assert_eq!(report(&h)["total"], expected["overall"]["total"]);
+    assert_eq!(h.get_all_by_label_contains("Clearance · ").count(), 1, "the filter did not reset the fold");
     assert_eq!(h.state().session.revision(), revision);
 }
 
@@ -4662,7 +4836,7 @@ fn drc_pad_finding_frames_only_pad_and_track_tighter_than_whole_footprint() {
     };
     let before = state(&h);
 
-    h.get_all_by_label_contains("Clearance ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::Clearance);
     h.run();
     let app = h.state();
     assert_eq!(app.views.active.board.selection, BTreeSet::from([fp_id]), "owning footprint stays selected for editing");
@@ -4723,7 +4897,7 @@ fn drc_arc_track_finding_selects_the_arc_and_frames_its_extent() {
         encode_documents(h.state().session.snapshot().unwrap()).unwrap(),
     );
 
-    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
     let app = h.state();
     assert_eq!(app.views.active.board.tracks.selected, BTreeSet::from([arc.id]), "the arc is selected for editing");
@@ -4865,7 +5039,7 @@ fn drc_hidden_layer_cue_refreshes_on_layer_visibility_toggle() {
     };
     let before = state(&h);
 
-    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
     assert!(h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some());
 
@@ -4924,7 +5098,7 @@ fn drc_settled_focus_stays_visible_beside_a_stationary_float_on_resize() {
     app.run_drc();
     finish_drc(&mut h);
     h.run();
-    h.get_by_label_contains("Track width · ").click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
     let canvas = h.get_by_label("PCB canvas").rect();
     let view = &h.state().views.active;
@@ -5709,7 +5883,7 @@ fn drc_bare_footprint_courtyard_overlap_shows_read_only_hidden_layer_cue() {
     };
     let before = state(&h);
 
-    h.get_all_by_label_contains("Courtyard overlap ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::CourtyardOverlap);
     h.run();
     assert!(camera_shows(&h.state().views.active.camera, Point { x_nm: 0, y_nm: 0 }), "bare footprint finding is framed");
     assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "focus never auto-unhides layers");

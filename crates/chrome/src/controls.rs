@@ -165,6 +165,38 @@ fn panel_disclosure_button(ui: &mut Ui, rect: egui::Rect, open: bool, accessible
     response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(tooltip_label)
 }
 
+/// A wrapping disclosure with one keyboard stop for the whole heading. The caller owns
+/// expansion, so temporary lists need neither persisted state nor a collapsing animation.
+pub fn disclosure_heading(ui: &mut Ui, handle: String, title: &str, open: bool) -> Response {
+    let t = crate::Tokens::get();
+    let side = t.control_height;
+    let width = ui.available_width();
+    let text = ui.painter().layout(title.to_owned(), egui::TextStyle::Button.resolve(ui.style()), t.text, (width - side).max(1.));
+    let (_, rect) = ui.allocate_space(egui::vec2(width, side.max(text.size().y + 4.)));
+    let response = ui.interact(rect, ui.make_persistent_id(&handle), egui::Sense::click());
+    if response.clicked() {
+        response.request_focus();
+    }
+    let expanded = open ^ response.clicked();
+    if response.hovered() {
+        kit::panel_header_hover(ui.painter(), rect);
+    }
+    if response.has_focus() {
+        ui.painter().add(kit::native_button_focus(ui, &response, rect.shrink(1.)));
+    }
+    let (arrow_x, text_x) = if crate::i18n::is_rtl() {
+        (rect.right() - side / 2., rect.right() - side - text.size().x)
+    } else {
+        (rect.left() + side / 2., rect.left() + side)
+    };
+    kit::disclosure(ui.painter(), egui::pos2(arrow_x, rect.center().y), expanded, t.text);
+    ui.painter().galley(egui::pos2(text_x, rect.center().y - text.size().y / 2.), text, t.text);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), expanded, title));
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(expanded));
+    crate::automation::publish(ui, &response, handle);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Shared bounded multiline text input with an accessible label; the caller owns validation.
 pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, rows: usize, limit: usize) -> Response {
     kit::text_area(ui, label, id, value, rows, limit)
