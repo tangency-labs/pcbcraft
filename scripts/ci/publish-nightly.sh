@@ -68,6 +68,11 @@ if compgen -G "packages/pcbcraft-nightly-$GITHUB_SHA-macos-aarch64/pcbcraft-*-ma
     mac_packages+=('pcbcraft-*-macos-aarch64-cli.zip')
 fi
 collect macos-aarch64 "${mac_packages[@]}"
+mac_packages=('pcbcraft-*-macos-x86_64.dmg')
+if compgen -G "packages/pcbcraft-nightly-$GITHUB_SHA-macos-x86_64/pcbcraft-*-macos-x86_64-cli.zip" >/dev/null; then
+    mac_packages+=('pcbcraft-*-macos-x86_64-cli.zip')
+fi
+collect macos-x86_64 "${mac_packages[@]}"
 (cd nightly-assets && sha256sum -- * > "$prefix-SHA256SUMS.txt")
 
 verified_at="$(date -u '+%Y-%m-%d %H:%M UTC')"

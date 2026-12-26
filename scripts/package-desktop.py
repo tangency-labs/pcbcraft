@@ -19,6 +19,7 @@ TARGETS = {
     "linux-x86_64": "x86_64-unknown-linux-gnu",
     "windows-x64": "x86_64-pc-windows-msvc",
     "macos-aarch64": "aarch64-apple-darwin",
+    "macos-x86_64": "x86_64-apple-darwin",
 }
 PROGRAMS = ("pcbcraft", "pcbcraft-cli")
 NOTICE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT", "OFL")
@@ -153,15 +154,16 @@ def smoke_cancellation(cli, work):
             reader.join(timeout=10)
 
 
-def package_macos(work, artifacts, resources, desktop, launcher):
+def package_macos(work, artifacts, resources, desktop, launcher, platform):
     """Use the existing signed bundle and DMG pipeline with the generated preview resources."""
+    architecture = "aarch64" if platform == "macos-aarch64" else "x86_64"
     target_dir = work / "macos"
-    binaries = target_dir / TARGETS["macos-aarch64"] / "release"
+    binaries = target_dir / TARGETS[platform] / "release"
     binaries.mkdir(parents=True)
     for binary in (desktop, launcher):
         (binaries / binary.name).symlink_to(binary)
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), DIST=str(artifacts), PCBCRAFT_PACKAGE_RESOURCES=str(resources))
-    command("bash", "packaging/macos/package.sh", "--arch", "aarch64", "--skip-build", env=env)
+    command("bash", "packaging/macos/package.sh", "--arch", architecture, "--skip-build", env=env)
     return target_dir / "macos-package/dmg/PCBCraft.app/Contents/MacOS/pcbcraft-cli"
 
 
@@ -180,6 +182,17 @@ def optional_macos_cli(work, artifacts, resources, cli, standalone, version):
         archive.rename(artifacts / archive.name)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Warning: omitting optional macOS CLI archive. {error}", file=sys.stderr)
+
+
+def validate_host(platform, host):
+    """Require a native runner, except Intel macOS builds checked through Rosetta."""
+    target = TARGETS[platform]
+    if host == target:
+        return
+    if platform == "macos-x86_64" and host == "aarch64-apple-darwin":
+        command("arch", "-x86_64", "/usr/bin/true")
+        return
+    raise ValueError(f"{platform} preview requires a native {target} runner, got {host}")
 
 
 def package_linux(artifacts, resources, portable, version):
@@ -244,8 +257,7 @@ def package(platform, bin_dir, output):
     """Publish complete artifacts and checksums only after packaging and CLI smoke checks."""
     target = TARGETS[platform]
     host = next(line.removeprefix("host: ") for line in command("rustc", "-vV", capture=True).splitlines() if line.startswith("host: "))
-    if host != target:
-        raise ValueError(f"{platform} preview requires a native {target} runner, got {host}")
+    validate_host(platform, host)
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     suffix = ".exe" if platform.startswith("windows-") else ""
     desktop, cli = (bin_dir / (program + suffix) for program in PROGRAMS)
@@ -264,7 +276,7 @@ def package(platform, bin_dir, output):
         standalone = work / (stem + "-cli")
         archive_format = "zip" if suffix else "gztar"
         if platform.startswith("macos-"):
-            signed_cli = package_macos(work, artifacts, resources, desktop, launcher)
+            signed_cli = package_macos(work, artifacts, resources, desktop, launcher, platform)
             smoke_cli(signed_cli, version, work)
             optional_macos_cli(work, artifacts, resources, cli, standalone, version)
         else:
