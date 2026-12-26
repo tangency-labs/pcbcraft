@@ -26,6 +26,17 @@ static BUNDLED: LazyLock<Option<Bundled>> = LazyLock::new(|| {
     Some(Bundled { old, current: NativeSource::load(&documents).ok()? })
 });
 
+/// Match a pinned symbol against its original bundled revision, accepting missing legacy attribution
+/// but not a different definition at the same address. Never consult personal library registrations.
+pub(crate) fn matches_bundled_symbol(symbol: &SymbolDefinition) -> bool {
+    if super::current_id(&symbol.library) != "basic-components" {
+        return false;
+    }
+    let Some(bundled) = BUNDLED.as_ref() else { return false };
+    let source = if symbol.library == "starter" { &bundled.old } else { &bundled.current };
+    source.items().iter().any(|item| item.key.id == symbol.id && item.key.revision == symbol.revision() && item.matches_symbol(symbol))
+}
+
 /// A per-project plan excludes destinations already occupied by different pinned content.
 #[derive(Default)]
 pub(crate) struct Replacements {

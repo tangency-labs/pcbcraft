@@ -89,6 +89,8 @@ pub enum Finding {
     VoltageRating(super::voltage_rating::Finding),
     /// A reversed polarized capacitor finding.
     CapacitorPolarity(super::capacitor_polarity::Finding),
+    /// A net with open-collector or open-emitter pins that lacks a pull resistor or other drive.
+    MissingPull(super::missing_pull::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {
@@ -100,6 +102,12 @@ impl From<super::undriven_input::Finding> for Finding {
 impl From<super::multiply_driven::Finding> for Finding {
     fn from(finding: super::multiply_driven::Finding) -> Self {
         Self::MultiplyDriven(finding)
+    }
+}
+
+impl From<super::missing_pull::Finding> for Finding {
+    fn from(finding: super::missing_pull::Finding) -> Self {
+        Self::MissingPull(finding)
     }
 }
 

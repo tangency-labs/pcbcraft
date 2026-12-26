@@ -180,7 +180,8 @@ separate ERC rules:
   the net has at least one driving source is a net-level rule.
 - **Pull-up / pull-down presence:** `open_collector:open_collector` and
   `open_emitter:open_emitter` are `ok` pairwise for wired-AND/wired-OR buses;
-  checking for a pull resistor is a net-level rule.
+  checking for a pull resistor is the net-level `missing_pull` rule, described
+  in the [ERC command reference](../automation/board-commands.md).
 - **Unpowered supply rails:** `power_in:power_in` is `ok` pairwise; checking
   that a `power_in` net is supplied by a `power_out` pin or an explicit external
   supply declaration is a net-level rule.

@@ -415,6 +415,27 @@ The rules, in this order, are:
   net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
   `not_checked` gives reasons separately. Each list holds up to 256 entries
   before the shared reply budget; totals count beyond the lists.
+- `missing_pull`: `result.missing_pull_check` warns once per wired or named net
+  with an `open_collector` or `open_emitter` pin and no pull resistor. An
+  `output` or `power_out` pin on the net exempts it, since it drives both
+  levels; `tri_state` and `bidirectional` pins do not. A net with a declared
+  supply is held by it. A pull resistor is a part with exactly two `passive`
+  pins and positive resistor identity — either an explicit `simulation` binding
+  with `model: "resistor"`, or a bundled `resistor` / `resistor-iec` definition
+  from `basic-components` (including legacy `starter` saves) — with one pin on
+  the net and the other on a net with a declared supply. Without a simulation
+  binding, the saved definition must match the bundled revision, not just its
+  library address. Older copies can omit source attribution. An explicit
+  non-resistor model disqualifies the part. A declared supply is a power
+  symbol's terminal or a `power_out` pin, never a net or label name.
+  Non-resistive two-terminal passives (such as capacitors, inductors, diodes,
+  fuses and switches), custom symbols without a `resistor` simulation binding,
+  and passives with more than two pins (such as resistor arrays) are not
+  recognised, regardless of reference prefix or display name. Rail polarity and
+  `do_not_populate` are not checked. Each finding lists up to 64 open pins with
+  sheet positions,
+  `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
+  findings with exact totals.
 
 Two runs on one revision return identical bytes.
 

@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Missing pull resistors"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1010,7 +1010,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Missing pull resistors"
     ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);
@@ -1091,6 +1091,13 @@ fn erc_dialog_navigates_to_conflicting_outputs() {
     check_driver_row("output", "2 conflicting drivers (error)");
 }
 
+#[test]
+fn erc_dialog_navigates_to_open_collectors_without_a_pull() {
+    check_driver_row("open_collector", "2 open-collector/emitter pin(s) without a pull resistor (warning)");
+}
+
+/// Check Show navigation for a pair of `input` pins (undriven input), `output` pins (multiple
+/// drivers) or `open_collector` pins (missing pull), using the corresponding report's net name.
 fn check_driver_row(kind: &str, summary: &str) {
     use pcbcraft_engine::{CONNECT_PINS, library::sources};
 
@@ -1124,12 +1131,12 @@ fn check_driver_row(kind: &str, summary: &str) {
     let (report, status) = h.state().session.erc_report().unwrap();
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
     assert_eq!(report.no_connect().unwrap().total_findings, 0);
-    let expected = if kind == "input" { 1 } else { 2 };
+    let expected = if kind == "output" { 2 } else { 1 };
     assert_eq!(report.total_findings, expected);
-    let name = if kind == "input" {
-        &report.undriven_input().unwrap().findings[0].net_name
-    } else {
-        &report.multiply_driven().unwrap().findings[0].net_name
+    let name = match kind {
+        "input" => &report.undriven_input().unwrap().findings[0].net_name,
+        "open_collector" => &report.missing_pull().unwrap().findings[0].net_name,
+        _ => &report.multiply_driven().unwrap().findings[0].net_name,
     };
     h.get_by_label(&format!("No-connect markers: 0 · Findings: {expected}"));
     h.get_by_label(&format!("{name} · {summary}"));

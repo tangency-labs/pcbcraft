@@ -19,7 +19,17 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
     assert_eq!(
         ids,
-        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating", "capacitor_polarity"]
+        [
+            "no_connect",
+            "bus",
+            "hierarchy_pairing",
+            "undriven_input",
+            "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "capacitor_polarity",
+            "missing_pull",
+        ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
@@ -45,6 +55,15 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[5].title, rules()[5].title);
     assert_eq!(report.rules[5].total_findings, 0);
     assert!(!report.rules[5].truncated);
+    assert_eq!(report.rules[6].title, "Voltage ratings");
+    assert_eq!(report.rules[6].total_findings, 0);
+    assert!(!report.rules[6].truncated);
+    assert_eq!(report.rules[7].title, "Capacitor polarity");
+    assert_eq!(report.rules[7].total_findings, 0);
+    assert!(!report.rules[7].truncated);
+    assert_eq!(report.rules[8].title, "Missing pull resistors");
+    assert_eq!(report.rules[8].total_findings, 0);
+    assert!(!report.rules[8].truncated);
     assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
