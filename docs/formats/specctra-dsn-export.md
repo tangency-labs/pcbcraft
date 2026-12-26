@@ -99,9 +99,10 @@ Lock complete connections, therefore, and leave a stub that the router has to co
 unlocked. `fixed_tracks` and `fixed_vias` in `counts` say how many
 were written.
 
-The net is the one that the track or via reaches through pads and other routed copper;
-zone fill is not considered. Locked copper on no exported net, such as an unconnected
-piece or one on a net with a single pad, is not written and is reported as
+The net is the one that the track or via reaches through pads and other routed copper,
+or the one that a via is assigned to; zone fill is not considered. Only nets with at
+least two pads on the board are exported. Locked copper on any other net, on none, or on
+a via assignment whose net no longer exists is not written and is reported as
 `locked_copper`. On a board with teardrops this applies to all locked copper. The router
 does not see reported copper and may route across it.
 
@@ -123,7 +124,7 @@ Nothing is dropped silently. A Board Outline with arc edges is refused. These ar
 | Kind | Content |
 | --- | --- |
 | `track`, `via` | Unlocked tracks and vias, which the router is free to replace |
-| `locked_copper` | Locked tracks and vias on no exported net, or on a board whose nets cannot be resolved because of teardrops |
+| `locked_copper` | Locked tracks and vias on no net with at least two pads, or on a board whose nets cannot be resolved because of teardrops |
 | `arc`, `teardrop` | Circular tracks, which cannot be locked, and teardrops |
 | `zone`, `pour_keepout`, `footprint_rule_area` | Zones and keepouts; Specctra keepouts are a follow-up |
 | `outline_contour`, `open_outline` | Further closed outline contours (cut-outs or separate pieces) and open outline paths |
