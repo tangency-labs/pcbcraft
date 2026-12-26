@@ -6707,7 +6707,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: rule_set::DIFF,
         title: "Diff Rule Sets",
-        summary: "Compare two rule-set documents without opening or editing a project. Lists each added, changed or removed board rule section, net class and scoped design rule once, with field-level differences and ID mapping.",
+        summary: "Compare two rule-set documents without opening a project. Lists each added, changed or removed board rule section, net class and scoped design rule once, with field-level differences and ID mapping.",
         params: &[
             Param { required: true, name: "before", summary: "The baseline pcbcraft-rule-set/1, /2 or /3 document", kind: ParamKind::RuleSet },
             Param { required: true, name: "after", summary: "The comparison pcbcraft-rule-set/1, /2 or /3 document", kind: ParamKind::RuleSet },
