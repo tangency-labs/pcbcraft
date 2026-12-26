@@ -693,6 +693,11 @@ writes no file, changes no project, source registration or history, and runs in
 read-only headless MCP sessions with either `inspect` setting. Live editor MCP
 and the in-app Assistant do not offer the synchronous command.
 
+For a `.pcrelease.json` release record, the checker reads the enclosed symbol,
+footprint or part and reports findings against the original file path. An invalid
+reason or note is a file error, not a clean report. When the enclosed part still
+declares its address, `library.resolve_part` can report that error too.
+
 In the desktop **Parts Library**, open **Manage**, select a registered native
 folder, and choose **Check library**. The report lists the rule, exact item and
 pad, hole, terminal or symbol contact, measured value, limit and standard clause when present. Hover over a clipped row for its

@@ -757,6 +757,59 @@ fn adoption_advances_generic_part_name_with_the_exact_same_dependencies() {
     assert_eq!(new.part.as_ref().unwrap().resolved.definition.revision, 2);
 }
 
+/// Review the intervening publisher notes for a native part, then update just one of two
+/// instances. The project pins the part, not its release record, across history and offline saves.
+#[test]
+fn noted_part_history_is_reviewed_but_not_saved_with_the_selected_instance() {
+    use crate::{
+        library::revision_change::{Change, Reason},
+        library::sources::part_digest,
+        part_instances::PLACE_PART,
+    };
+
+    let (mut session, mut documents, _, mut part) = pinned_part_fixture();
+    let digest = part_digest(session.libraries().resolve_part(&part.reference()).unwrap());
+    session
+        .apply(
+            PLACE_PART,
+            &json!({
+                "library":part.library,"definition":part.id,"definition_revision":1,"definition_digest":digest,
+                "x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()
+            }),
+        )
+        .unwrap();
+    for revision in [4, 2, 3] {
+        part.revision = revision;
+        part.name = format!("New title {revision}");
+        let change = Change { reason: Reason::Customer, note: format!("Publisher request {revision}") };
+        documents.insert(format!("parts/owned-r{revision}.pcrelease.json"), change.encode_record(&part.encode().unwrap()).unwrap());
+    }
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let ids: Vec<_> = before.components().map(|instance| instance.id()).collect();
+    let available = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(available["outdated_instances"], json!(ids));
+    let mut params = json!({"instances":[ids[0]],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    let expected: Vec<_> = (2..=4).map(|r| json!({"revision":r,"reason":"customer","note":format!("Publisher request {r}")})).collect();
+    assert_eq!(preview["publisher_notes"], json!([expected]));
+    params["preview"] = preview["preview"].clone();
+    let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+    assert_eq!(applied["publisher_notes"], preview["publisher_notes"]);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(!saved.values().any(|bytes| String::from_utf8_lossy(bytes).contains("Publisher request")));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    let mut offline = Session::default();
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened = offline.snapshot().unwrap();
+    let revisions: Vec<_> = reopened.components().map(|instance| instance.part.as_ref().unwrap().resolved.definition.revision).collect();
+    assert_eq!(revisions, [4, 1]);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+}
+
 /// The example resistor with integrated pin leads, so its pins carry an appearance of their own.
 fn resistor() -> Value {
     let raw = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-library/symbols/resistor.json"));

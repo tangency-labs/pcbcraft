@@ -51,7 +51,7 @@ pub struct Change {
 }
 
 const RECORD_FORMAT: &str = "pcbcraft-library-release/1";
-pub(crate) const RECORD_FORMAT_PREFIX: &str = "pcbcraft-library-release/";
+const RECORD_FORMAT_PREFIX: &str = "pcbcraft-library-release/";
 const MAX_NOTE_CHARS: usize = 1024;
 /// An explicit opted-in source record, stored atomically with the exact native document.
 pub(crate) const SUFFIX: &str = ".pcrelease.json";
@@ -130,6 +130,22 @@ impl Change {
     }
 }
 
+/// Recognize the release family even if the version is unsupported.
+fn is_release_format(format: &str) -> bool {
+    format.starts_with(RECORD_FORMAT_PREFIX)
+}
+
+/// Recover only the document that declares a rejected item's identity. A bad reason or note
+/// must not hide the file diagnostic. Never use this lossy JSON view to accept an item.
+pub(super) fn rejected_document(file: &str, text: &str) -> Option<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if file.ends_with(SUFFIX) && value.get("format").and_then(serde_json::Value::as_str).is_some_and(is_release_format) {
+        serde_json::from_str(value.get("native")?.as_str()?).ok()
+    } else {
+        Some(value)
+    }
+}
+
 /// A suffix is not enough to opt in: older sources could use it for ordinary native items.
 /// Probe only the discriminator; the full decoder still reports malformed wrapper fields.
 pub(crate) fn decode_source_record(file: &str, text: &str) -> Result<Option<(Change, String)>, String> {
@@ -141,7 +157,7 @@ pub(crate) fn decode_source_record(file: &str, text: &str) -> Result<Option<(Cha
         format: Option<String>,
     }
     let Keyed(header): Keyed<Header> = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    if header.format.is_some_and(|format| format.starts_with(RECORD_FORMAT_PREFIX)) { decode_record(text).map(Some) } else { Ok(None) }
+    if header.format.as_deref().is_some_and(is_release_format) { decode_record(text).map(Some) } else { Ok(None) }
 }
 
 /// Unwrap metadata without asserting that the supplied record passed any check. The caller must

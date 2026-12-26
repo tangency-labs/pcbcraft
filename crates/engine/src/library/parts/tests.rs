@@ -1876,24 +1876,32 @@ fn noted_part_refusal_reports_same_reason_through_resolve_part() {
     let Err(CommandError::InvalidParams(check)) = checked else { panic!("library.check must refuse noted 1.0: {checked:?}") };
     assert!(check.starts_with("parts/resistor.pcrelease.json: ") && check.contains(reason), "{check}");
 
-    // Even when the release wrapper itself is invalid (e.g. invalid reason), a readable enclosed
-    // native document still preserves the diagnostic at the part's declared address.
-    let mut bad_wrapper_docs = documents();
-    let valid_native = bad_wrapper_docs.remove("parts/resistor.json").unwrap();
-    let bad_wrapper = json!({
-        "format": "pcbcraft-library-release/1",
-        "change": {"reason": "typo", "note": "Bad wrapper reason"},
-        "native": valid_native
-    })
-    .to_string();
-    bad_wrapper_docs.insert("parts/resistor.pcrelease.json".into(), bad_wrapper);
-    let mut session = crate::Session::default();
-    session.execute("library.load_source", &json!({"source":"parts-demo","documents":bad_wrapper_docs})).unwrap();
-    let Err(CommandError::InvalidParams(resolve)) = session.execute("library.resolve_part", &reference) else {
-        panic!("part with invalid release wrapper must not resolve")
-    };
-    let prefix = "Unavailable Part parts-demo/resistor r1: parts/resistor.pcrelease.json: ";
-    assert!(resolve.starts_with(prefix) && resolve.contains("release change reason"), "{resolve}");
+    // An invalid change still has an address, but a foreign library must not claim this one.
+    let mut docs = documents();
+    let native = docs.remove("parts/resistor.json").unwrap();
+    let mut foreign: serde_json::Value = serde_json::from_str(&native).unwrap();
+    foreign["library"] = json!("other-library");
+    for (text, reason, note, diagnostic) in [
+        (native.clone(), "typo", "Bad reason", Some("release change reason")),
+        (native, "other", "two\nlines", Some("change note")),
+        (foreign.to_string(), "other", "two\nlines", None),
+    ] {
+        let wrapper = json!({"format":"pcbcraft-library-release/1", "change":{"reason":reason,"note":note}, "native":text});
+        docs.insert("parts/resistor.pcrelease.json".into(), wrapper.to_string());
+        let mut session = crate::Session::default();
+        session.execute("library.load_source", &json!({"source":"parts-demo","documents":docs})).unwrap();
+        let Err(CommandError::InvalidParams(resolve)) = session.execute("library.resolve_part", &reference) else {
+            panic!("part with invalid release wrapper must not resolve")
+        };
+        if let Some(diagnostic) = diagnostic {
+            assert!(
+                resolve.starts_with("Unavailable Part parts-demo/resistor r1: parts/resistor.pcrelease.json: ") && resolve.contains(diagnostic),
+                "{resolve}"
+            );
+        } else {
+            assert_eq!(resolve, "Unavailable Part parts-demo/resistor r1.");
+        }
+    }
 }
 
 /// A model binding on the `0603` package, aligned with a quarter turn and a seating offset.

@@ -502,7 +502,11 @@ mod tests {
     /// enclosed native document, reports its findings, and passes cleanly once the defect is fixed.
     #[test]
     fn check_folder_unwraps_noted_release_record() {
-        use pcbcraft_engine::{Session, authoring::publishing, library::revision_change::{Change, Reason}};
+        use pcbcraft_engine::{
+            Session,
+            authoring::publishing,
+            library::revision_change::{Change, Reason},
+        };
         use serde_json::json;
         use std::fs;
 

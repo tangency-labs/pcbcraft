@@ -3132,6 +3132,10 @@ fn library_check_unwraps_noted_symbol_footprint_and_part_and_refuses_malformed_w
         "native": "{}"
     })
     .to_string();
+    // An unrelated directory is still outside the checker, even with the release suffix.
+    let mut unrelated = noted_docs.clone();
+    unrelated.insert("categories/ignored.pcrelease.json".into(), bad_wrapper.clone());
+    assert_eq!(check(&Capture::from_documents(&unrelated, &catalog).unwrap()).findings(), plain_report.findings());
     for path in [&sym_path, &fp_path, &part_path] {
         let mut bad_docs = noted_docs.clone();
         bad_docs.insert(path.clone(), bad_wrapper.clone());

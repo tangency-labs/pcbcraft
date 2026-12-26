@@ -1599,14 +1599,7 @@ impl NativeSource {
             "models" => Kind::Model,
             _ => return None,
         };
-        let value: Value = serde_json::from_str(text).ok()?;
-        let value = if path.ends_with(super::revision_change::SUFFIX)
-            && value.get("format").and_then(Value::as_str).is_some_and(|format| format.starts_with(super::revision_change::RECORD_FORMAT_PREFIX))
-        {
-            serde_json::from_str(value.get("native")?.as_str()?).ok()?
-        } else {
-            value
-        };
+        let value = super::revision_change::rejected_document(path, text)?;
         if value.get("library").is_some_and(|library| library.as_str() != Some(self.library.as_str())) {
             return None;
         }
