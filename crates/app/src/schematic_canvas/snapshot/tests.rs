@@ -331,3 +331,31 @@ fn a_symbol_picture_reports_missing_text_and_units() {
     assert!(refused.contains("gate-z") && refused.contains(unit), "{refused}");
     assert!(render_symbol(definition, unit, [0, 20], false).is_err());
 }
+
+/// Long drawing text, whose font has a minimum size, still fits at the scale that is painted. When
+/// no readable scale fits it, the picture says that it has no text.
+#[test]
+fn long_drawing_text_fits_at_the_painted_scale() {
+    let file = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../libraries/basic-components/symbols/op-amp.json"));
+    let manifest = json!({"format": "pcbcraft-library/1", "id": "long-text", "name": "Long text", "license": "CC0-1.0"}).to_string();
+    let mut readable = Vec::new();
+    for length in [1, 8, 16] {
+        let long = file.replace(r#""text": "+""#, &format!(r#""text": "{}""#, "W".repeat(length)));
+        let library = pcbcraft_engine::library::Library::load(&manifest, &[("op-amp.json", &long)]);
+        let definition = library.symbols().first().unwrap_or_else(|| panic!("{:?}", library.problems()));
+        let symbol = SymbolPlacement::preview_unit(definition.clone(), "main", 0, Default::default()).unwrap();
+        for size in [vec2(800., 600.), vec2(120., 600.), vec2(300., 60.)] {
+            let ctx = egui::Context::default();
+            ctx.begin_pass(begin(&ctx));
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let (step, extent) = fit_symbol(&painter, &symbol, "U?", size);
+            assert_eq!(symbol_extent(&painter, &symbol, "U?", step), extent, "{length} {size:?}");
+            assert!(extent.width() * step <= size.x && extent.height() * step <= size.y, "{length} {size:?}: {extent:?} at {step}");
+            let _ = shapes(ctx.end_pass());
+            let picture = render_symbol(definition, "main", [size.x as u32, size.y as u32], false).unwrap();
+            assert_eq!(picture.symbol_text, step >= theme::SCHEMATIC_MIN_GRID_SPACING, "{length} {size:?}");
+            readable.push(picture.symbol_text);
+        }
+    }
+    assert!(readable.contains(&true) && readable.contains(&false), "{readable:?}");
+}

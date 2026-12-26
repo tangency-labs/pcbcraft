@@ -133,7 +133,16 @@ fn an_addressed_symbol_is_the_one_the_command_describes() {
     let (pinned, unit) = session.addressed_symbol(&json!({"symbol":placed.id()})).unwrap();
     assert!(Arc::ptr_eq(&pinned, &placed.definition));
     assert_eq!(unit.as_deref(), Some(placed.unit_id()));
-    for params in [json!({}), json!({"symbol":"symbol-999"}), json!({"library":"basic-components","definition":"none","definition_revision":1})] {
+    let mut with_null = record.clone();
+    with_null["symbol"] = Value::Null;
+    for params in [
+        json!({}),
+        with_null,
+        json!({"symbol":"not-a-symbol"}),
+        json!({"symbol":placed.id(),"unit":"main"}),
+        json!({"symbol":"symbol-999"}),
+        json!({"library":"basic-components","definition":"none","definition_revision":1}),
+    ] {
         let error = session.addressed_symbol(&params).unwrap_err();
         assert_eq!(error.code(), session.execute(READ_SYMBOL, &params).unwrap_err().code(), "{params}");
     }

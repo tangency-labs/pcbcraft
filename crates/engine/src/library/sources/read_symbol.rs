@@ -74,11 +74,14 @@ impl Session {
     }
 
     /// The definition that `library.read_symbol` describes for the same address parameters, and
-    /// the unit that a placed symbol shows. Nothing changes.
+    /// the unit that a placed symbol shows. `params` holds only address parameters and is checked
+    /// like the command's. Nothing changes.
     ///
     /// # Errors
     /// The address errors of `library.read_symbol`: `InvalidParams`, `Unavailable` or `NotFound`.
     pub fn addressed_symbol(&self, params: &Value) -> Result<(Arc<SymbolDefinition>, Option<String>), CommandError> {
+        let command = crate::command(super::READ_SYMBOL).ok_or_else(|| CommandError::Unknown(super::READ_SYMBOL.to_owned()))?;
+        crate::check_params(command, params)?;
         match address(params)? {
             Address::Placed(symbol) => {
                 self.placed_symbol(symbol).map(|placement| (placement.definition.clone(), Some(placement.unit_id().to_owned())))

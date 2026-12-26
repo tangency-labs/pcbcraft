@@ -629,13 +629,13 @@ impl CliHeadless {
         )?;
         let size = picture_size(&params, DEFAULT_SYMBOL_SIZE)?;
         let dark = picture_dark(&params)?;
-        for name in ["library", "definition", "symbol", "unit"] {
-            if params.get(name).is_some_and(|value| !value.is_null() && !value.is_string()) {
-                return Err(invalid(format!("`{name}` must be a string")));
-            }
-        }
-        let (definition, placed_unit) = self.inner.addressed_symbol(&Value::Object(params.clone()))?;
-        let unit = params.get("unit").and_then(Value::as_str).or(placed_unit.as_deref()).unwrap_or_else(|| definition.unit_id());
+        // Null means omitted, as for the other pictures.
+        let given = |name: &str| params.get(name).filter(|value| !value.is_null());
+        let unit = given("unit").map(|value| value.as_str().ok_or_else(|| invalid("`unit` must be a unit ID string".into()))).transpose()?;
+        let address = ["library", "definition", "definition_revision", "symbol"];
+        let address: serde_json::Map<_, _> = address.iter().filter_map(|name| Some(((*name).to_owned(), given(name)?.clone()))).collect();
+        let (definition, placed_unit) = self.inner.addressed_symbol(&Value::Object(address))?;
+        let unit = unit.or(placed_unit.as_deref()).unwrap_or_else(|| definition.unit_id());
         let snapshot = render_symbol(&definition, unit, size, dark).map_err(invalid)?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let [min, max] = snapshot.region;

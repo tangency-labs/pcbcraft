@@ -638,6 +638,7 @@ fn headless_mcp_renders_a_symbol_without_changing_the_project() -> Result<(), Bo
         json!({}),
         json!({"symbol": placed.id(), "library": "basic-components"}),
         json!({"symbol": 1}),
+        json!({"symbol": placed.id(), "unit": 1}),
         json!({"symbol": "symbol-999"}),
         json!({"symbol": placed.id(), "unit": "no-such-unit"}),
         json!({"symbol": placed.id(), "region": {}}),

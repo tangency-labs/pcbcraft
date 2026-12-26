@@ -62,6 +62,8 @@ pub const DEFAULT_SYMBOL_SIZE: [u32; 2] = [800, 600];
 const MAX_SYMBOL_STEP: f32 = 40.0;
 /// Free space around a symbol and its text, in grid steps.
 const SYMBOL_MARGIN: f32 = 1.0;
+/// The part of the fitting scale given up in each pass of [`fit_symbol`].
+const FIT_SLACK: f32 = 0.01;
 
 /// One unit of a symbol definition and what its picture shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,15 +93,11 @@ pub fn render_symbol(definition: &Arc<SymbolDefinition>, unit: &str, size: [u32;
     })?;
     let reference = format!("{}?", definition.reference_prefix());
     let mut shown = [Point { x_nm: 0, y_nm: 0 }; 2];
-    let mut step = MAX_SYMBOL_STEP;
+    let mut step = 0.0;
     let image = crate::offscreen::render(size, dark, |ui| {
         let (painter, rect) = (ui.painter(), ui.max_rect());
-        let mut extent = Rect::NOTHING;
-        // Text does not shrink in proportion at every scale, so measure it again at the smaller one.
-        for _ in 0..3 {
-            extent = symbol_extent(painter, &symbol, &reference, step);
-            step = (rect.width() / extent.width()).min(rect.height() / extent.height()).min(MAX_SYMBOL_STEP);
-        }
+        let extent;
+        (step, extent) = fit_symbol(painter, &symbol, &reference, rect.size());
         let center = rect.center() - extent.center().to_vec2() * step;
         shown = [rect.min, rect.max].map(|corner| {
             let at = (corner - center) / step * GRID;
@@ -121,6 +119,22 @@ fn paint_definition(painter: &Painter, symbol: &SymbolPlacement, reference: &str
     let defaults = symbol.definition.defaults.clone().unwrap_or_default();
     let content = fields::Content { reference, value: symbol.definition.default_value(), metadata: &defaults.metadata };
     fields::paint_labels(painter, symbol, content, center, step, ink);
+}
+
+/// The largest scale found at which a symbol and its text fit into `size`, in points per grid step,
+/// and its [`symbol_extent`] at exactly that scale. Some text keeps a minimum size, so each smaller
+/// scale is measured again. Every pass shrinks by at least [`FIT_SLACK`], and below the scale where
+/// the editor draws text the extent no longer changes, so the search ends.
+fn fit_symbol(painter: &Painter, symbol: &SymbolPlacement, reference: &str, size: Vec2) -> (f32, Rect) {
+    let mut step = MAX_SYMBOL_STEP;
+    loop {
+        let extent = symbol_extent(painter, symbol, reference, step);
+        let fitting = (size.x / extent.width()).min(size.y / extent.height());
+        if fitting >= step {
+            return (step, extent);
+        }
+        step = fitting * (1.0 - FIT_SLACK);
+    }
 }
 
 /// The area that an unturned symbol covers with its strokes, pins and text drawn at `step`, with
