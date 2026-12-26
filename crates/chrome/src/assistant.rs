@@ -168,9 +168,14 @@ fn dock_bounds(bounds: Rect, dock: Dock) -> Rect {
 /// Use the conversation header as the native title bar only in an undecorated viewport.
 pub fn window(ui: &mut Ui, status: Status, integrated: bool, add: impl FnOnce(&mut Ui)) -> Option<Action> {
     let t = Tokens::get();
+    let mut margin = Margin::same(t.space_12 as i8);
+    if integrated && titlebar::system_buttons_room(ui).is_some() {
+        // Raise the header to the OS window buttons, as high as in the app bar.
+        margin.top = t.space_3 as i8;
+    }
     let action = Frame::new()
         .fill(t.panel)
-        .inner_margin(Margin::same(t.space_12 as i8))
+        .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size().max(vec2(0.0, 0.0)));
             let action = header(ui, status, None, integrated);
@@ -191,6 +196,9 @@ fn header(ui: &mut Ui, status: Status, dock: Option<(&mut Dock, Rect)>, integrat
     let size = vec2(ui.available_width(), t.control_height);
     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
         let attached = dock.is_some();
+        if integrated {
+            titlebar::skip_system_buttons(ui);
+        }
         let (grip, _) = ui.allocate_exact_size(vec2(t.space_8, t.space_16), Sense::hover());
         if attached {
             for x in [-1.5, 1.5] {
