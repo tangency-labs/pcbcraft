@@ -58,6 +58,13 @@ fn two_pad_footprint(id: &str, pitch_nm: i64, jumpered: bool) -> Value {
     footprint_def("jumper-fixture", id, &[("1", -half, 0), ("2", half, 0)], groups)
 }
 
+/// One outlined board whose internal jumper joins distinct intended nets for the schema inventory.
+pub(super) fn report_board() -> Session {
+    let mut s = fixture(&two_pad_footprint("jumper-2", 5_000_000, true), &[["GND_A", "GND_B"]], true, true);
+    super::tests::outline(&mut s);
+    s
+}
+
 /// Use shared commands to place copies of one two-pad footprint, each with the given pin nets.
 fn fixture(footprint: &Value, names: &[[&str; 2]], setup: bool, accept: bool) -> Session {
     fixture_with_layers(footprint, names, setup.then_some(2), accept)
@@ -238,6 +245,7 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
     super::tests::outline(&mut s);
     let board = view(&s).target.board;
     let before = s.check_design(&json!({})).unwrap();
+    super::finding_tests::validate_report(&before);
     let original = findings(&before)[0];
     let plain = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = crate::persistence::test_board_path(&plain);
@@ -250,6 +258,7 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
     assert!(waive(&mut s, &missing).is_err());
     waive(&mut s, original).unwrap();
     let accepted = s.check_design(&json!({})).unwrap();
+    super::finding_tests::validate_report(&accepted);
     assert_eq!(accepted["waived"][0]["finding"], *original);
     assert!(view(&s).etched_footprint_copper().is_err());
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -271,6 +280,7 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
     let unbound = encode_documents(Arc::new(legacy)).unwrap();
     reader.open_snapshot(decode_documents(&unbound).unwrap());
     let stale = reader.check_design(&json!({})).unwrap();
+    super::finding_tests::validate_report(&stale);
     assert_eq!(stale["counts"]["jumper_nets"], 1);
     assert_eq!(stale["stale_waivers"][0]["status"], "nets_changed");
 
@@ -283,6 +293,7 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
         .unwrap();
         accept_update(&mut s);
         let report = s.check_design(&json!({})).unwrap();
+        super::finding_tests::validate_report(&report);
         if name == "GND" {
             assert_eq!(report["stale_waivers"][0]["status"], "resolved", "{report}");
             let stale = encode_documents(s.snapshot().unwrap()).unwrap();

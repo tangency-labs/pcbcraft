@@ -48,6 +48,9 @@ pub(super) struct Placement {
     pub(super) candidate: std::sync::Arc<pcbcraft_engine::Project>,
     /// Await the originating native host's first focused frame without starting a gesture there.
     pub(super) handoff: bool,
+    /// The anchor `candidate` was laid out at, unturned: its footprints are drawn moved from
+    /// there to `position` and turned by `rotation` about it.
+    pub(super) origin: Point,
     pub(super) position: Point,
     pub(super) rotation: u16,
 }
@@ -1254,6 +1257,8 @@ pub(super) fn show(
                 paint_line(line, net_id, false, false);
             }
         }
+    } else if state.force_vectors_visible() && ratsnest.is_some() && shown.is_some() {
+        state.live_ratsnest_cache.clear_route();
     } else {
         state.live_ratsnest_cache.clear();
     }
@@ -1435,6 +1440,55 @@ pub(super) fn show(
     crate::board_tracks::paint_collisions(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
     if !pad_outlines.is_empty() {
         p.extend(pad_outlines);
+    }
+    // Force vectors are advice over the placed parts, from each footprint's origin to where its
+    // airwires would be shortest. A footprint being moved shows its live airwires instead.
+    if state.force_vectors_visible()
+        && let Some(ratsnest) = &ratsnest
+    {
+        let draft_footprint = shown.map(|draft| draft.footprint.as_str());
+        let forces = state.placement_forces(project, ratsnest, footprints, draft_footprint);
+        // A single-part draft leaves the accepted ratsnest unchanged. Stationary parts on any
+        // net affected by the draft would otherwise keep stale arrows pointing at the old pose,
+        // unlike those in a group preview.
+        let mut dependents = BTreeSet::new();
+        if let Some(draft) = shown {
+            if let Some(footprint) = footprints.iter().find(|footprint| footprint.id == draft.footprint) {
+                let affected = state.live_ratsnest_cache.move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
+                if !affected.is_empty() {
+                    for line in &ratsnest.lines {
+                        if affected.binary_search(&line.net).is_ok() {
+                            dependents.insert(line.from.footprint.as_str());
+                            dependents.insert(line.to.footprint.as_str());
+                        }
+                    }
+                    let conn = connectivity.as_deref();
+                    for fp in footprints {
+                        if fp.pads.iter().any(|pad| {
+                            let hit = |net| affected.binary_search(&net).is_ok();
+                            pad.net_membership.is_some_and(hit) || conn.and_then(|c| c.pad_membership(&fp.id, &pad.number)).is_some_and(hit)
+                        }) {
+                            dependents.insert(fp.id.as_str());
+                        }
+                    }
+                }
+            } else {
+                state.live_ratsnest_cache.clear_move();
+                for line in &ratsnest.lines {
+                    if line.from.footprint == draft.footprint {
+                        dependents.insert(line.to.footprint.as_str());
+                    } else if line.to.footprint == draft.footprint {
+                        dependents.insert(line.from.footprint.as_str());
+                    }
+                }
+            }
+        }
+        for force in forces.iter() {
+            if force.length_nm == 0 || state.is_moving_footprint(draft_footprint, &force.footprint) || dependents.contains(force.footprint.as_str()) {
+                continue;
+            }
+            board::force_vector(&p, camera.screen(force.position, rect), camera.screen(force.target, rect));
+        }
     }
     // Dimensions follow a moved footprint's shown pose, as its airwires do.
     let moved = shown.and_then(|draft| Some((draft, footprints.iter().find(|footprint| footprint.id == draft.footprint)?)));
@@ -1748,7 +1802,7 @@ fn place_group(
         placement.position = camera.snap(pointer, response.rect);
     }
     let transform = |point: Point| {
-        let (x, y) = rotate(point.x_nm, point.y_nm, (placement.rotation / 90) as u8);
+        let (x, y) = rotate(point.x_nm - placement.origin.x_nm, point.y_nm - placement.origin.y_nm, (placement.rotation / 90) as u8);
         Point { x_nm: placement.position.x_nm + x, y_nm: placement.position.y_nm + y }
     };
     if let Some(board) = placement.candidate.board_view(project.target) {
@@ -3410,6 +3464,7 @@ mod tests {
                     components: footprints.iter().map(|f| f.component.clone()).collect(),
                     candidate: s.snapshot().unwrap(),
                     handoff: false,
+                    origin: Point { x_nm: 0, y_nm: 0 },
                     position: shift,
                     rotation: 90,
                 });
@@ -3499,6 +3554,7 @@ mod tests {
                     components: footprints.iter().map(|f| f.component.clone()).collect(),
                     candidate: s.snapshot().unwrap(),
                     handoff: false,
+                    origin: Point { x_nm: 0, y_nm: 0 },
                     position: shift,
                     rotation: 90,
                 });
@@ -3682,7 +3738,9 @@ mod tests {
         }
     }
 
-    /// The placement painter draws the imported guide at its rotated group destination.
+    /// The placement painter draws the imported guide at its rotated group destination, moved
+    /// from the anchor the candidate was laid out at: a large Update PCB group starts centred on
+    /// the board origin rather than at it.
     #[test]
     fn footprint_user_artwork_moves_in_group_placement_preview() {
         use crate::editor_view::{EditorView, ViewId};
@@ -3695,11 +3753,13 @@ mod tests {
         let source = editor.input(&session).unwrap();
         let mut state = BoardState::default();
         let shift = Point { x_nm: 7_000_000, y_nm: -8_000_000 };
+        let origin = Point { x_nm: 2_000_000, y_nm: -3_000_000 };
         state.placement = Some(Placement {
             source,
             components: vec![footprint.component],
             candidate: session.snapshot().unwrap(),
             handoff: false,
+            origin,
             position: shift,
             rotation: 90,
         });
@@ -3737,7 +3797,7 @@ mod tests {
                 false,
             );
             let moved = |point: Point| {
-                let (x, y) = rotate(point.x_nm, point.y_nm, 1);
+                let (x, y) = rotate(point.x_nm - origin.x_nm, point.y_nm - origin.y_nm, 1);
                 camera.screen(Point { x_nm: shift.x_nm + x, y_nm: shift.y_nm + y }, rect)
             };
             expected = GUIDE_POINTS.map(moved);

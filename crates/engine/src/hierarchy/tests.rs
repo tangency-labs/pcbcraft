@@ -320,4 +320,5 @@ fn hierarchy_and_physical_footprints_round_trip_together() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 }
 
+mod net_joins;
 mod sheet_pins;

@@ -3380,6 +3380,12 @@ impl PcbApp {
                 self.select(Selection::one_symbol(symbol.clone()));
                 self.message = self.request_placed_library_item(&ctx, source.view(), library_editors::placed::Placed::Symbol(symbol)).err();
             }
+            (None, Click::EditSymbolInProject(symbols)) => {
+                if let [symbol] = symbols.as_slice() {
+                    self.select(Selection::one_symbol(symbol.clone()));
+                }
+                self.message = self.fork_library_selection(pcbcraft_engine::authoring::Kind::Symbol).err();
+            }
             (None, Click::Edit(action, symbol)) => {
                 self.select(Selection::one_symbol(symbol));
                 self.edit_selected(action);

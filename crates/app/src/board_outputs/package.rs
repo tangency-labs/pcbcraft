@@ -168,7 +168,11 @@ mod native {
         *,
     };
     use pcbcraft_engine::{
-        board::{fabrication::RunRecord, origin::Anchor, view::BoardTarget},
+        board::{
+            fabrication::RunRecord,
+            origin::{Anchor, Axes, BottomSide, OriginKind, OriginRecord, Units},
+            view::BoardTarget,
+        },
         schematic::Point,
     };
     use rustix::{
@@ -251,6 +255,9 @@ mod native {
     struct DrillEntry {
         #[serde(rename = "plating")]
         _plating: Plating,
+        /// The copper layers of a blind or buried via file; absent for the through files.
+        #[serde(default, rename = "layers")]
+        _layers: Option<[usize; 2]>,
         #[serde(rename = "tool")]
         _tool: usize,
         #[serde(rename = "diameter_nm")]
@@ -298,8 +305,27 @@ mod native {
         // Older records omit this field; runs without drill output serialize null.
         #[serde(default, rename = "drill_census")]
         _drill_census: Option<Keyed<DrillCensus>>,
+        /// Canonical coordinate origin for package members other than an optional test netlist.
+        /// Older records omit this field.
+        #[serde(default)]
+        origin_record: Option<Keyed<RecordedOrigin>>,
+        /// IPC-D-356A test netlist origin in ten-thousandths of an inch. Older records and runs
+        /// without a test netlist omit this field.
+        #[serde(default)]
+        test_netlist_origin: Option<Keyed<RecordedOrigin>>,
         #[serde(deserialize_with = "keyed_vec")]
         files: Vec<Member>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecordedOrigin {
+        kind: OriginKind,
+        #[serde(deserialize_with = "keyed")]
+        at: Point,
+        units: Units,
+        axes: Axes,
+        bottom_side: BottomSide,
     }
 
     #[derive(Deserialize)]
@@ -653,6 +679,25 @@ mod native {
             Source::Board { origin } => !origin.is_nil(),
             Source::Recipe { recipe } => *recipe == record.recipe,
         };
+        let expected_kind = match anchor {
+            Anchor::BoardZero => OriginKind::BoardOrigin,
+            Anchor::OutlineLowerLeft | Anchor::Point { .. } => OriginKind::PlacementOrigin,
+        };
+        let origin_record_matches = |entry: &RecordedOrigin, expected_units: Units| {
+            let candidate = OriginRecord {
+                kind: entry.kind,
+                at: entry.at,
+                units: Some(entry.units),
+                axes: Some(entry.axes),
+                bottom_side: Some(entry.bottom_side),
+            };
+            candidate.validate().is_ok()
+                && entry.kind == expected_kind
+                && entry.at == *at
+                && entry.units == expected_units
+                && entry.axes == Axes::RightUp
+                && entry.bottom_side == BottomSide::ViewedFromTop
+        };
         let mut digest = [0; 32];
         if !record.selected_outputs
             || record.files.is_empty()
@@ -666,6 +711,11 @@ mod native {
             || axes != "x_right_y_up"
             || !at_matches
             || !source_matches
+            || record.origin_record.as_ref().is_some_and(|Keyed(entry)| !origin_record_matches(entry, Units::Mm))
+            || record
+                .test_netlist_origin
+                .as_ref()
+                .is_some_and(|Keyed(entry)| record.origin_record.is_none() || !origin_record_matches(entry, Units::TenThousandthInch))
             || match &record.drc {
                 Drc::Clean { checked_revision, .. } => *checked_revision != record.revision,
                 Drc::Failed { checked_revision, violation_count, .. } => *checked_revision != record.revision || *violation_count == 0,

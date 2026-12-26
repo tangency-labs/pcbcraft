@@ -31,7 +31,8 @@ pub const MEASURE_ROUTES: &str = "pcb.measure_routes";
 /// Version of the route-length report contract, raised when the report shape changes.
 pub(crate) const REPORT_VERSION: u8 = 1;
 
-/// Path objects listed before the list is truncated; the total stays reported.
+/// Path objects a command reply lists before the list is truncated; the total stays reported.
+/// Internal measurements keep every object ([`cap_path_objects`] applies the cap on output).
 const MAX_PATH_OBJECTS: usize = 1000;
 
 /// Stubs listed before the list is truncated; the total stays reported.
@@ -43,7 +44,7 @@ const MAX_STUB_OBJECTS: usize = 32;
 /// The stated measurement conventions, repeated in every report.
 fn conventions() -> Value {
     json!({
-        "pad_entry": "a track or arc ending inside a pad or via is measured from its own end; the pad centre and copper inside the land are not counted",
+        "pad_entry": "a track or arc ending inside a pad or via is measured from its own end; the pad centre and the land's own copper are not counted, while track pieces drawn wholly inside the land on the way to the route's end are",
         "arcs": "arc tracks count their swept centerline length",
         "junctions": "tracks split where another track meets them, so a T-junction counts each side once",
         "via_barrels": "reported separately per contacted layer pair from the stackup distance; null when a stratum between the layers has no thickness; with_vias_nm adds them",
@@ -192,6 +193,10 @@ type PathEdge = (usize, usize, usize);
 /// `measured`.
 /// Model refusals from the topology are `unsupported`. Pads off the net are a
 /// `NotFound` error.
+///
+/// A measured report lists every path object in `objects`, so internal callers (matching-group
+/// members, the length tuner) see the whole path; a command reply caps the list with
+/// [`cap_path_objects`], and `object_total` keeps the full count.
 fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, String)]) -> Result<Value, CommandError> {
     let indexed: Vec<PathEdge> = topology.edges.iter().enumerate().map(|(index, edge)| (edge.from, edge.to, index)).collect();
     let (node_count, edges, pads) = topology.compact(indexed);
@@ -279,11 +284,16 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     steps.reverse();
     let mut path_position: BTreeMap<usize, usize> = BTreeMap::new();
     path_position.insert(source, 0);
+    let step_barrels = step_barrels(topology, &edges, &steps);
     let mut offsets = vec![0.];
     for (position, &(index, before)) in steps.iter().enumerate() {
-        let (from, to, _) = edges[index];
+        let (from, to, original) = edges[index];
         path_position.insert(if from == before { to } else { from }, position + 1);
-        offsets.push(offsets[position] + weight(index));
+        let step = match topology.edges[original].kind {
+            EdgeKind::ViaBarrel => step_barrels[position].unwrap_or(0) as f64,
+            _ => topology.edges[original].length_nm,
+        };
+        offsets.push(offsets[position] + step);
     }
     let last = steps.len();
     let on_path: BTreeSet<usize> = steps.iter().map(|(index, _)| *index).collect();
@@ -303,7 +313,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
                 continue;
             }
             let mut length_nm = 0.;
-            let mut barrel_nm = Some(0_i64);
+            let mut barrel_spans: BTreeMap<Uuid, (Uuid, Uuid)> = BTreeMap::new();
             let mut objects: Vec<Uuid> = Vec::new();
             let mut reached_pads: Vec<String> = Vec::new();
             let mut reconnects = false;
@@ -313,7 +323,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
                 let (from, to, original) = edges[index];
                 let edge = &topology.edges[original];
                 match edge.kind {
-                    EdgeKind::ViaBarrel => barrel_nm = add_height(barrel_nm, edge.height_nm),
+                    EdgeKind::ViaBarrel => widen_span(&mut barrel_spans, topology, edge.object, edge.layer, edge.barrel_to.unwrap_or(edge.layer)),
                     _ => length_nm += edge.length_nm,
                 }
                 if !objects.contains(&edge.object) {
@@ -334,6 +344,8 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
                 }
             }
             parallel |= reconnects;
+            let barrel_nm =
+                barrel_spans.values().try_fold(0_i64, |total, (upper, lower)| topology.stackup.distance(*upper, *lower).map(|height| total + height));
             // Every branch joins the zone check: two end-pad branches touching one
             // pour connect the pads around the path, though they are not stubs.
             stub_objects.extend(objects.iter().map(Uuid::to_string));
@@ -390,22 +402,23 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
             }));
         }
     };
-    for &(index, before) in &steps {
+    for (position, &(index, before)) in steps.iter().enumerate() {
         let (from, _, original) = edges[index];
         let edge = &topology.edges[original];
         match edge.kind {
             EdgeKind::ViaBarrel => {
                 let lower = edge.barrel_to.unwrap_or(edge.layer);
                 let (enter, exit) = if from == before { (edge.layer, lower) } else { (lower, edge.layer) };
-                barrel_nm = add_height(barrel_nm, edge.height_nm);
+                let step = step_barrels[position];
+                barrel_nm = add_height(barrel_nm, step);
                 match &mut crossing {
                     Some((via, _, current_exit, height)) if *via == edge.object => {
                         *current_exit = exit;
-                        *height = add_height(*height, edge.height_nm);
+                        *height = add_height(*height, step);
                     }
                     _ => {
                         flush(&mut crossing, &mut vias);
-                        crossing = Some((edge.object, enter, exit, edge.height_nm));
+                        crossing = Some((edge.object, enter, exit, step));
                     }
                 }
             }
@@ -438,12 +451,65 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
         "vias": vias,
         "barrel_length_nm": barrel_nm,
         "with_vias_nm": barrel_nm.map(|barrels| length + barrels),
-        "objects": path_objects.iter().take(MAX_PATH_OBJECTS).collect::<Vec<_>>(),
+        "objects": path_objects,
         "object_total": path_objects.len(),
         "stubs": stubs,
         "stub_total": stub_count,
         "stubs_omitted": stub_count - stubs.len().min(stub_count)
     }))
+}
+
+/// Truncate a path report's `objects` to [`MAX_PATH_OBJECTS`] for a command reply; its
+/// `object_total` still counts them all. A report without an object list is left as it is.
+pub(super) fn cap_path_objects(path: &mut Value) {
+    if let Some(objects) = path.get_mut("objects").and_then(Value::as_array_mut) {
+        objects.truncate(MAX_PATH_OBJECTS);
+    }
+}
+
+/// The barrel height each path step adds, `Some(0)` for track and arc steps.
+///
+/// Consecutive barrel steps through one via form a run, measured from the layer
+/// the path enters the via on: each step adds the run's stackup distance to its
+/// exit layer less the distance already counted. A run therefore totals the
+/// distance between its entry and exit layers, including the copper of inner
+/// layers the via also contacts, whatever other copper touches it there. A step
+/// is `None` once the run's distance is unknown.
+fn step_barrels(topology: &Topology, edges: &[PathEdge], steps: &[(usize, usize)]) -> Vec<Option<i64>> {
+    let mut run: Option<(Uuid, Uuid, Option<i64>)> = None;
+    steps
+        .iter()
+        .map(|&(index, before)| {
+            let (from, _, original) = edges[index];
+            let edge = &topology.edges[original];
+            if edge.kind != EdgeKind::ViaBarrel {
+                run = None;
+                return Some(0);
+            }
+            let lower = edge.barrel_to.unwrap_or(edge.layer);
+            let (enter, exit) = if from == before { (edge.layer, lower) } else { (lower, edge.layer) };
+            let (entry, counted) = match run {
+                Some((via, entry, counted)) if via == edge.object => (entry, counted),
+                _ => (enter, Some(0)),
+            };
+            let reached = topology.stackup.distance(entry, exit);
+            run = Some((edge.object, entry, reached));
+            reached.zip(counted).map(|(reached, counted)| reached - counted)
+        })
+        .collect()
+}
+
+/// Widen a via's span within one stub to cover a barrel edge from `upper` to
+/// `lower`, keeping the outermost layers by copper position.
+fn widen_span(spans: &mut BTreeMap<Uuid, (Uuid, Uuid)>, topology: &Topology, via: Uuid, upper: Uuid, lower: Uuid) {
+    let position = |layer: Uuid| topology.stackup.copper_position(layer).unwrap_or(usize::MAX);
+    let span = spans.entry(via).or_insert((upper, lower));
+    if position(upper) < position(span.0) {
+        span.0 = upper;
+    }
+    if position(lower) > position(span.1) {
+        span.1 = lower;
+    }
 }
 
 /// The board's layers with their names, in stackup order from the top; layers outside the
@@ -476,14 +542,60 @@ pub(crate) struct MemberLength {
     pub series_parts: Vec<String>,
     /// Tracks, arcs and vias on the measured path, over every segment; empty unless measured.
     pub objects: Vec<Uuid>,
-    /// Whether `objects` lists the whole path; a long path's report lists only the first
-    /// objects of each segment.
+    /// Whether `objects` lists the whole path. Measurements list every object, so this is
+    /// `false` only when nothing was measured; callers still treat `false` as "cannot rule out".
     pub objects_complete: bool,
     /// Persistent nets the measured path runs on, in walking order: the member's own net, or
     /// each path segment's net that has a registered identity; empty unless measured.
     pub nets: Vec<Uuid>,
     /// A pair member's name, skew and per-side measurements; `None` for a net or a path.
     pub pair: Option<Value>,
+    /// A signal path's nets in walking order, each with its own routed length; empty for a net,
+    /// a pair, or a path whose series chain could not be chosen.
+    pub segments: Vec<PathSegment>,
+}
+
+/// One net a signal path crosses, as `pcb.measure_signal_path` reports it in `segments`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PathSegment {
+    /// Position along the path from the `from` pad, starting at 0.
+    pub index: usize,
+    /// The net's board name, when it has one.
+    pub net_name: Option<String>,
+    /// The net's persistent identity, when it has a registered one.
+    pub net: Option<Uuid>,
+    /// The pad the path enters the net on, as `{footprint, pad}`.
+    pub from: Value,
+    /// The pad the path leaves the net by, as `{footprint, pad}`.
+    pub to: Value,
+    /// `measured`, or why not, as the segment report gives it.
+    pub status: String,
+    /// Routed track and arc length between the segment's two pads; `None` unless measured.
+    pub length_nm: Option<i64>,
+    /// Tracks, arcs and vias on the segment's measured route; empty unless measured.
+    pub objects: Vec<Uuid>,
+}
+
+impl PathSegment {
+    /// Read one entry of a signal-path report's `segments`; missing fields read as unknown.
+    fn from_report(segment: &Value) -> Self {
+        Self {
+            index: segment["index"].as_u64().unwrap_or_default() as usize,
+            net_name: segment["net"]["name"].as_str().map(str::to_owned),
+            net: segment["net"]["target"]["net"].as_str().and_then(|net| net.parse().ok()),
+            from: segment["from"].clone(),
+            to: segment["to"].clone(),
+            status: segment["status"].as_str().unwrap_or("unsupported").to_owned(),
+            length_nm: segment["length_nm"].as_i64().filter(|_| segment["status"] == "measured"),
+            objects: path_objects(segment),
+        }
+    }
+
+    /// The report row of the segment, without its object list.
+    pub(crate) fn to_json(&self) -> Value {
+        json!({"index": self.index, "net_name": self.net_name, "net": self.net, "from": self.from, "to": self.to,
+            "status": self.status, "length_nm": self.length_nm})
+    }
 }
 
 impl MemberLength {
@@ -502,6 +614,7 @@ impl MemberLength {
             objects_complete: false,
             nets: Vec::new(),
             pair: None,
+            segments: Vec::new(),
         }
     }
 }
@@ -578,6 +691,7 @@ pub(crate) fn measure_two_pad_net_in(
         objects_complete: objects_complete(&path),
         nets: vec![net],
         pair: None,
+        segments: Vec::new(),
     }
 }
 
@@ -646,15 +760,14 @@ pub(crate) fn measure_path_member(
             Vec::new()
         },
         pair: None,
+        segments: segments.iter().copied().map(PathSegment::from_report).collect(),
     }
 }
 
 /// How many pieces of the addressed net's routed copper the track or arc `object` forms, by
 /// the same zone-free topology the measurement uses: `0` when it is not part of the net, `1`
 /// when other copper joins it only at its ends, and more when a pad, via or track meets it
-/// partway along, so that a path can walk only part of it. A net over the copper cap has no
-/// edges and is refused, since membership cannot be decided. `copper` is the board's prepared
-/// copper, which a caller asking about several nets prepares once.
+/// partway along, so that a path can walk only part of it. Fails as [`net_piece_counts`] does.
 pub(crate) fn net_pieces(
     project: &Project,
     view: BoardView<'_>,
@@ -662,12 +775,31 @@ pub(crate) fn net_pieces(
     target: &ClassTarget,
     object: Uuid,
 ) -> Result<usize, CommandError> {
+    Ok(net_piece_counts(project, view, copper, target)?.get(&object).copied().unwrap_or(0))
+}
+
+/// The piece count ([`net_pieces`]) of every track, arc and via of the addressed net, from one
+/// topology build, for a caller judging many objects of the net. Objects off the net are
+/// absent. A net over the copper cap has no edges and is refused (`Unavailable`), since
+/// membership cannot be decided; a target that does not resolve fails as
+/// [`resolve_net_membership`] does. `copper` is the board's prepared copper, which a caller
+/// asking about several nets prepares once.
+pub(crate) fn net_piece_counts(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: &graph::BoardCopper<'_>,
+    target: &ClassTarget,
+) -> Result<BTreeMap<Uuid, usize>, CommandError> {
     let (membership, persistent) = resolve_net_membership(project, view, target)?;
     let topology = graph::topology_in(copper, membership, persistent, ZoneCopper::Ignore)?;
     if topology.capped {
         return Err(CommandError::Unavailable(topology.refusals().join("; ")));
     }
-    Ok(topology.edges.iter().filter(|edge| edge.object == object).count())
+    let mut counts: BTreeMap<Uuid, usize> = BTreeMap::new();
+    for edge in &topology.edges {
+        *counts.entry(edge.object).or_default() += 1;
+    }
+    Ok(counts)
 }
 
 /// A geometry pad name `footprint:pad` as a `{footprint, pad}` address.
@@ -683,15 +815,19 @@ impl Session {
     /// `target` is one scoped net target of the explicit or only board. With
     /// `from` and `to` pads — both or neither — the report adds the routed path
     /// between them; a pad off the net is a `NotFound` error and a lone `from` or
-    /// `to` is refused. The result remains available when MCP suppresses
+    /// `to` is refused. The path lists at most [`MAX_PATH_OBJECTS`] objects, with
+    /// `object_total` counting all of them. The result remains available when MCP suppresses
     /// ordinary project inspection.
     pub(crate) fn measure_routes_query(&self, params: &Value) -> Result<Value, CommandError> {
-        Ok(json!({"revision": self.revision(), "route_length": measure_routes(self.open_project()?, params)?}))
+        let mut report = measure_routes(self.open_project()?, params)?;
+        cap_path_objects(&mut report["path"]);
+        Ok(json!({"revision": self.revision(), "route_length": report}))
     }
 }
 
 /// The `route_length` report of [`Session::measure_routes_query`] for one project snapshot,
-/// so a background job can measure the snapshot it captured; errors are the same.
+/// so a background job can measure the snapshot it captured; errors are the same. Unlike the
+/// reply, the path lists every object it crosses.
 pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value, CommandError> {
     let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
     let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;

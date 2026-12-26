@@ -230,6 +230,7 @@ impl Connectivity {
     }
 
     /// Report terminal groups, junction/interface identities and any resolved authored names.
+    /// A group without an authored or generated name is marked `placeholder`.
     pub(crate) fn inspect(&self) -> Value {
         let nets: Vec<_> = self
             .nets
@@ -241,6 +242,11 @@ impl Connectivity {
                 let mut net = json!({"name":self.net_name(index),"terminals": group.iter().copied().map(Terminal::inspect).collect::<Vec<_>>()});
                 if !self.names[index].is_empty() {
                     net["names"] = json!(self.names[index]);
+                }
+                // Its name is status text, not a net name: the netlist lists its terminals as
+                // unconnected, and an authored net may use the same literal.
+                if self.borrowed_net_name(index).is_none() {
+                    net["placeholder"] = json!(true);
                 }
                 if !junctions.is_empty() {
                     net["junctions"] = json!(junctions.iter().map(|id| format!("junction-{id}")).collect::<Vec<_>>());

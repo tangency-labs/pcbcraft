@@ -9,7 +9,7 @@
 use crate::{
     CommandError, Project, Session,
     board::{
-        drc::{Kind, Measure, Violation},
+        drc::{Kind, Measure, Origin, Violation},
         geometry::Contour,
         view::{BoardView, FootprintView, PadView},
     },
@@ -498,8 +498,10 @@ impl<'a> BoardView<'a> {
         for tie in &self.project().decoupling.ties {
             let (Some(row), Some(Placed { view: footprint, .. })) = (self.measure(tie, &placed), placed.get(&tie.capacitor)) else { continue };
             let name = &row.capacitor_reference;
-            let mut push =
-                |kind, message, at, items, measure| found.push(Violation { kind, message, at, items, clearance: None, nets: Vec::new(), measure });
+            let origin = if row.default_limit { Origin::Project } else { Origin::Tie };
+            let mut push = |kind, message, at, items, measure| {
+                found.push(Violation { origin, kind, message, at, items, clearance: None, nets: Vec::new(), measure });
+            };
             let own = || vec![footprint.id.clone()];
             // A part that is not placed yet gives no finding, also for its missing pins.
             if !row.missing_pins.is_empty() && !matches!(row.state, State::NotPlaced) {

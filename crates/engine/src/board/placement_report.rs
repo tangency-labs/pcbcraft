@@ -571,19 +571,7 @@ impl crate::Session {
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| crate::CommandError::Unavailable("Board unavailable.".into()))?;
         let limit = params.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, |limit| limit as usize);
-        let footprints = match params.get("footprints").and_then(Value::as_array) {
-            None => None,
-            Some(ids) => Some(
-                ids.iter()
-                    .map(|id| {
-                        let id = id.as_str().unwrap_or_default();
-                        view.placement(id)
-                            .map(|placement| placement.id)
-                            .ok_or_else(|| crate::CommandError::NotFound(format!("unknown footprint `{id}`")))
-                    })
-                    .collect::<Result<BTreeSet<u64>, _>>()?,
-            ),
-        };
+        let footprints = footprint_filter(view, params)?;
         let report =
             view.placement_report(footprints.as_ref(), limit, &|state| self.libraries.symbol(&state.library, &state.definition, state.revision))?;
         let mut value = serde_json::to_value(&report).map_err(|error| crate::CommandError::Unavailable(error.to_string()))?;
@@ -593,6 +581,19 @@ impl crate::Session {
         value["footprint_filter"] = params.get("footprints").cloned().unwrap_or(Value::Null);
         Ok(json!({"revision": self.revision(), "placement_report": value}))
     }
+}
+
+/// The placements named by the optional `footprints` parameter, `None` when it is omitted. An
+/// entry that names no placement on the board is `not_found`.
+pub(super) fn footprint_filter(view: BoardView<'_>, params: &Value) -> Result<Option<BTreeSet<u64>>, crate::CommandError> {
+    let Some(ids) = params.get("footprints").and_then(Value::as_array) else { return Ok(None) };
+    ids.iter()
+        .map(|id| {
+            let id = id.as_str().unwrap_or_default();
+            view.placement(id).map(|placement| placement.id).ok_or_else(|| crate::CommandError::NotFound(format!("unknown footprint `{id}`")))
+        })
+        .collect::<Result<BTreeSet<u64>, _>>()
+        .map(Some)
 }
 
 #[cfg(test)]

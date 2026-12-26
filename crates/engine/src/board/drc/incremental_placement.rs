@@ -11,7 +11,7 @@
 use super::{
     Contour, Findings, MAX_LISTED, MAX_PAGE_OFFSET, Page, Report, Violation,
     courtyard::Courtyard,
-    holes::{self, HoleCheck},
+    holes::{self, Hole, HoleCheck},
     silkscreen,
 };
 use crate::{
@@ -376,8 +376,8 @@ fn changed_openings(before: &[silkscreen::Shape], after: &[silkscreen::Shape]) -
 struct Holes {
     rules: HoleSpacing,
     copper_layers: Vec<Uuid>,
-    /// Hole name and occurrence of that name, with the drilled contour.
-    holes: Vec<((String, usize), Contour)>,
+    /// Hole name and occurrence of that name, with the hole.
+    holes: Vec<((String, usize), Hole)>,
     pairs: Pairs,
     copper: Vec<Vec<Violation>>,
 }
@@ -385,7 +385,7 @@ struct Holes {
 impl Holes {
     fn check(query: &ClearanceQuery, view: BoardView<'_>) -> (HoleSpacing, HoleCheck) {
         let rules = query.authority().rules().hole_spacing;
-        let check = HoleCheck::new(view, query.geometry(), holes::board_holes(view, &rules), &rules);
+        let check = HoleCheck::new(view, query.geometry(), holes::board_holes(view), &rules);
         (rules, check)
     }
 
@@ -396,7 +396,8 @@ impl Holes {
         Self::with(rules, &check, query, &Vec::new(), &previous, copper)
     }
 
-    /// A hole pair depends only on the two drilled contours and the rule. A hole's copper
+    /// A hole pair depends only on the two holes (their drilled contours and layers and, for
+    /// vias, everything that can make them copies) and the rule. A hole's copper
     /// findings depend on its contour, its own copper and the copper in its window, with
     /// their kinds, layers, intended nets and contact islands; they are kept when none of that
     /// copper changed. Changed copper is expanded to its whole old and new islands, since a
@@ -448,7 +449,7 @@ impl Holes {
 }
 
 /// Key each hole by its name and the occurrence of that name, as one object can drill several.
-fn keyed(check: &HoleCheck) -> Vec<((String, usize), Contour)> {
+fn keyed(check: &HoleCheck) -> Vec<((String, usize), Hole)> {
     let mut seen = HashMap::<&str, usize>::new();
     check
         .holes()
@@ -456,7 +457,7 @@ fn keyed(check: &HoleCheck) -> Vec<((String, usize), Contour)> {
         .map(|hole| {
             let occurrence = seen.entry(&hole.name).or_default();
             *occurrence += 1;
-            ((hole.name.clone(), *occurrence - 1), hole.contour.clone())
+            ((hole.name.clone(), *occurrence - 1), hole.clone())
         })
         .collect()
 }

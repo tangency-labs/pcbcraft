@@ -28,7 +28,10 @@ moves the complete label; cancellation leaves the document unchanged.
 
 A local or global text label, or a definition-declared power terminal, connects
 exact coincident pins and every wire segment through its anchor, so either contact
-at a crossing joins all routes there. A [bus label](#buses) is not a contact.
+at a crossing joins all routes there. A
+[hierarchical label](hierarchical-sheets.md) connects the same way, except that it
+does not join another hierarchical label or sheet pin at its anchor. A
+[bus label](#buses) is not a contact.
 Wire legs referencing the same electrical endpoint, such as a junction or symbol
 terminal, also connect without a named contact; a geometric crossing alone creates
 no connection.
@@ -108,7 +111,8 @@ Whole-project inspection includes each bus label's name and range.
 `schematic.inspect_bus_members` takes its `id` and the sheet UUID when the
 project has multiple sheets. It returns the label's members in range order,
 with the net each one joins on that sheet. A member has a `null` net when no
-ordinary label, hierarchical label or power symbol of that name exists there.
+ordinary label, hierarchical label, power symbol or sheet pin of that name
+exists there.
 
 ### Bus wires and entries
 
@@ -130,7 +134,11 @@ placed on a wire end marked no-connect; remove the mark first.
 
 A bus never merges nets and never connects to a pin, wire, junction or label.
 Each entry reaches the member whose net its wire is on, so name the wire with an
-ordinary label such as D3, as for a bus label alone. Inspection and the
+ordinary label such as D3, as for a bus label alone, or run it to a sheet pin
+named D3 on that sheet. A sheet pin supplies the member only when no label,
+hierarchical label or power symbol on that sheet has the same name; otherwise
+that anchor's net is the member. If several sheet pins have the name, the first
+sheet symbol's pin is used. Inspection and the
 electrical rules check report what does not fit:
 
 | Rule | Severity | Meaning |
@@ -169,7 +177,10 @@ Meaningful unnamed nets use neutral names such as **Net-0001**. The number belon
 to the persistent net identity, rather than a component or pin. Renaming or deleting
 its representative component does not rename a surviving net. An authored signal
 name takes precedence, while the saved number remains available if that name is
-removed. Bare unused pins and unnamed one-pin/orphan stubs remain unconnected.
+removed. Bare unused pins and unnamed one-pin/orphan stubs remain unconnected:
+the netlist export lists a pin with only a dangling wire under `unconnected`, and
+schematic inspection marks its wire group `placeholder`, so its **Unconnected**
+status text is never confused with an authored net of that name.
 
 New or changed electrical networks receive numbers in the same shared transaction
 that reconciles their identities. Continuations keep their number; a split keeps
