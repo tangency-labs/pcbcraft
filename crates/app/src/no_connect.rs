@@ -593,11 +593,6 @@ impl PcbApp {
     /// project data, history or revision; MCP's `schematic.erc_report` then returns the same report.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run_erc_from(source);
-    }
-
-    /// Run ERC and show its report as [`Self::run_erc`] does, for a given sheet view.
-    pub(super) fn run_erc_from(&mut self, source: ViewInput) {
         self.run_erc_strict(source, false);
     }
 
@@ -673,7 +668,11 @@ impl PcbApp {
                     let rule_titles = ran
                         .rules
                         .iter()
-                        .filter(|rule| ratings.is_some() || rule.result.voltage_rating().is_none())
+                        .filter(|rule| match &rule.result {
+                            erc::RuleResult::VoltageRating(_) => ratings.is_some(),
+                            erc::RuleResult::PassiveOnlyNetCheck(report) => report.enabled,
+                            _ => true,
+                        })
                         .map(|rule| rule.title)
                         .collect::<Vec<_>>()
                         .join(" · ");

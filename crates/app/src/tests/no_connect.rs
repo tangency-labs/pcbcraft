@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Missing pull resistors · Single-pin nets · Passive-only nets"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Missing pull resistors · Single-pin nets"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1010,7 +1010,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Missing pull resistors · Single-pin nets · Passive-only nets"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Missing pull resistors · Single-pin nets"
     ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);
@@ -1135,7 +1135,13 @@ fn check_driver_row(kind: &str, summary: &str) {
     open_erc(&mut h);
     if kind == "passive" {
         h.get_by_label("No problems found.");
+        assert!(h.query_by_label_contains("· Passive-only nets").is_none());
         click(&mut h, "Strict (passive-only nets)");
+        h.get_by_label_contains("· Passive-only nets");
+        click(&mut h, "Voltage ratings…");
+        click(&mut h, "OK");
+        assert!(h.state().session.erc_report().unwrap().0.strict);
+        h.get_by_label_contains("· Passive-only nets");
     }
     let (report, status) = h.state().session.erc_report().unwrap();
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
