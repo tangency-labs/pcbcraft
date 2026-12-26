@@ -517,7 +517,7 @@ fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bo
         rows_by_part.get(id).copied()
     };
     let claimant_sheets = |ids: &[Value]| -> (Vec<&str>, bool) {
-        let mut matched: Vec<(usize, &Value)> = ids.iter().filter_map(|id| id.as_str().and_then(&lookup)).collect();
+        let mut matched: Vec<(usize, &Value)> = ids.iter().filter_map(|id| id.as_str().and_then(lookup)).collect();
         let outside_scope = matched.is_empty();
         matched.sort_unstable_by_key(|&(index, _)| index);
         let mut seen = BTreeSet::new();
@@ -569,7 +569,7 @@ fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bo
                     let sheet = error["sheet"].as_str().and_then(|id| names.get(id).copied()).unwrap_or("This sheet");
                     format!("{sheet}: the requested start would use {}, which is already reserved.", text(error, "reference"))
                 }
-                Some("no_available_reference") => match error["part_instance"].as_str().and_then(&lookup) {
+                Some("no_available_reference") => match error["part_instance"].as_str().and_then(lookup) {
                     Some((_, row)) => format!("No free number for {}{}.", text(row, "current"), sheet(row)),
                     None => "No free number for a part.".into(),
                 },

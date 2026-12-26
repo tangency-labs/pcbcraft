@@ -648,7 +648,7 @@ pub(super) fn show(
         let via = || copper.filter(|id| project.vias().iter().any(|via| via.id == *id)).map(crate::board_test_points::marks::Object::Via);
         // Like picking: a via in a pad comes first unless pads are selectable.
         state.test_point_menu = source.zip(via().or(test_pad));
-        let footprint = || properties_pointer.filter(|_| context_click).and_then(&hit).map(|footprint| footprint.id.clone());
+        let footprint = || properties_pointer.filter(|_| context_click).and_then(hit).map(|footprint| footprint.id.clone());
         state.matching_menu = source.zip(copper.map(|id| id.to_string()).or_else(footprint).or_else(|| sole_selected(state)));
     }
     let properties = if secondary_click {
