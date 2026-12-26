@@ -15,6 +15,9 @@ const ORDERS: &[(&str, &str)] = &[
 ];
 const ORIGINS: &[(&str, &str)] = &[("part_center", "Part center"), ("designator", "Designator anchor")];
 
+/// Wide enough for the longest order and reference point beside the dropdown's arrow.
+const CHOICE_WIDTH: f32 = 180.0;
+
 /// Which parts the review previews.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scope {
@@ -160,7 +163,7 @@ impl Edit {
 /// Draw one dropdown through shared Craft controls and say whether its value changed.
 fn choose(ui: &mut egui::Ui, label: &str, index: &mut usize, choices: &[(&str, &str)]) -> bool {
     let old = *index;
-    controls::Choice::from_label(label).selected_text(choices.get(old).map_or("", |choice| choice.1)).show_ui(ui, |ui| {
+    controls::Choice::from_label(label).width(CHOICE_WIDTH).selected_text(choices.get(old).map_or("", |choice| choice.1)).show_ui(ui, |ui| {
         for (i, (_, name)) in choices.iter().enumerate() {
             if ui.selectable_value(index, i, *name).changed() {
                 ui.close();

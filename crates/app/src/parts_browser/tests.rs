@@ -742,6 +742,8 @@ fn native_part_catalog_and_requirements_use_shared_transactions() {
     h.state_mut().begin_footprint_assignment(None);
     h.run();
     assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)));
+    let label = h.get_by_role_and_label(egui::Role::Label, "Manufacturer part").rect().width();
+    assert!(label > 72.0, "the label is not cut off at the default column width, {label}");
     h.get_by_role_and_label(egui::Role::ComboBox, "Tolerance").click();
     h.run();
     click(&mut h, "At most");
