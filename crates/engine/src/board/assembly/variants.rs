@@ -101,6 +101,11 @@ impl Variant {
         self.choice(part).unwrap_or(!part.metadata.attributes.do_not_populate)
     }
 
+    /// Whether `part` is fitted in `variant`, or in Base when no variant is given.
+    pub(crate) fn fits(variant: Option<&Self>, part: &PartInstance) -> bool {
+        variant.map_or(!part.metadata.attributes.do_not_populate, |build| build.fitted(part))
+    }
+
     /// Component IDs of choices, overrides and substitutions whose part no longer exists in
     /// `project`, in ordinal order.
     pub fn stale(&self, project: &Project) -> Vec<String> {

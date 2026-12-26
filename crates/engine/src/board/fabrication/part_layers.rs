@@ -71,7 +71,7 @@ impl BoardView<'_> {
             if let Some(first) = references.insert(reference, placement.id) {
                 return Err(format!("Duplicate Gerber reference {reference:?} on placements footprint-{first} and footprint-{}.", placement.id));
             }
-            if part.is_some_and(|part| !variant.map_or(!part.metadata.attributes.do_not_populate, |build| build.fitted(part))) {
+            if part.is_some_and(|part| !Variant::fits(variant, part)) {
                 continue;
             }
             let definition = project.board.definition_for(placement);

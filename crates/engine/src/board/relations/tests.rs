@@ -2157,6 +2157,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("variant").is_some());
+                // Optional paste without the parts a build leaves off (#84).
+                assert_eq!(props.remove("skip_unfitted_paste"), Some(json!({"type": "boolean"})));
                 assert!(props.remove("recipe").is_some());
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();

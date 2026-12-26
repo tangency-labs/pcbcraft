@@ -16276,6 +16276,9 @@
             },
             "type": "string"
           },
+          "skip_unfitted_paste": {
+            "type": "boolean"
+          },
           "variant": {
             "oneOf": [
               {

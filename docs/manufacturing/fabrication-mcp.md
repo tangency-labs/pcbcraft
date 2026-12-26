@@ -116,6 +116,12 @@ assembly layers are requested. Base omits this field. Only Gerber X3 assembly
 layers omit unfitted parts. Silkscreen (including reference designators), paste
 openings, copper, solder mask, outline and drill files stay unchanged.
 
+For a stencil that matches the build, add `skip_unfitted_paste: true`. The paste layers then
+leave out the pads and paste artwork of parts the variant does not fit. Without a variant, Base
+applies, so parts marked **Do not populate** are left out. Paste drawn on the board itself stays,
+and so does every other file. The report and manifest record `skip_unfitted_paste`; it is off by
+default, and an export without it is unchanged. **Output Setup** has no control for it yet.
+
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
 `<stem>-Assembly_Bottom.gbr`, after the drill files and in the same integrity
