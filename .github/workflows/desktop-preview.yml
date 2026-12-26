@@ -33,16 +33,24 @@ jobs:
         include:
           - platform: linux-x86_64
             runner: blacksmith-8vcpu-ubuntu-2204
+            target: x86_64-unknown-linux-gnu
           - platform: windows-x64
             runner: blacksmith-8vcpu-windows-2025
+            target: x86_64-pc-windows-msvc
           - platform: macos-aarch64
             runner: blacksmith-6vcpu-macos-15
+            target: aarch64-apple-darwin
+          - platform: macos-x86_64
+            runner: blacksmith-6vcpu-macos-15
+            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
@@ -57,7 +65,10 @@ jobs:
         run: |
           revision="$(git rev-parse --short HEAD)"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      - run: cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle
+      - name: Install Rosetta for Intel macOS package checks
+        if: matrix.platform == 'macos-x86_64'
+        run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle
         env:
           MACOSX_DEPLOYMENT_TARGET: '11.0'
           PCBCRAFT_PACKAGED_BUILD: "1"
@@ -65,7 +76,7 @@ jobs:
           PCBCRAFT_NIGHTLY_REVISION: ${{ steps.nightly.outputs.revision }}
       - name: Build the Linux AppImage packager
         if: matrix.platform == 'linux-x86_64'
-        run: cargo build --locked --release -p pcbcraft-appimage
+        run: cargo build --locked --release --target ${{ matrix.target }} -p pcbcraft-appimage
       - name: Install nFPM for Linux packages
         if: matrix.platform == 'linux-x86_64'
         shell: bash
@@ -83,7 +94,7 @@ jobs:
         run: |
           mkdir -p dist/symbols
           for program in pcbcraft pcbcraft-cli pcbcraft-cli-bundle; do
-            objcopy --only-keep-debug "target/release/$program" "dist/symbols/$program.debug"
+            objcopy --only-keep-debug "target/${{ matrix.target }}/release/$program" "dist/symbols/$program.debug"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: matrix.platform == 'linux-x86_64'
@@ -93,7 +104,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           overwrite: true
-      - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview
+      - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/${{ matrix.target }}/release --output dist/preview
         env:
           PCBCRAFT_PACKAGE_RELEASE: ${{ inputs.nightly && format('0.{0}.{1}', github.run_id, github.run_attempt) || '1' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

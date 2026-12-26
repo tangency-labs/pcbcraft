@@ -13,6 +13,43 @@ from unittest.mock import Mock, patch
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires native Bash")
 class MacCliTests(unittest.TestCase):
+    def test_intel_macos_package_uses_x86_64_binaries_and_dmg_pipeline(self):
+        module = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))
+        self.assertEqual(module["TARGETS"]["macos-x86_64"], "x86_64-apple-darwin")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, artifacts, resources = root / "work", root / "artifacts", root / "resources"
+            binaries = work / "macos" / "x86_64-apple-darwin" / "release"
+            binaries.parent.mkdir(parents=True)
+            artifacts.mkdir()
+            resources.mkdir()
+            desktop, launcher = root / "pcbcraft", root / "pcbcraft-cli-bundle"
+            desktop.touch()
+            launcher.touch()
+            command = Mock()
+            with patch.dict(module["package_macos"].__globals__, command=command):
+                module["package_macos"](work, artifacts, resources, desktop, launcher, "macos-x86_64")
+
+            self.assertEqual(
+                command.call_args.args,
+                ("bash", "packaging/macos/package.sh", "--arch", "x86_64", "--skip-build"),
+            )
+            self.assertEqual(command.call_args.kwargs["env"]["CARGO_TARGET_DIR"], str(work / "macos"))
+            self.assertTrue((binaries / desktop.name).is_symlink())
+            self.assertTrue((binaries / launcher.name).is_symlink())
+
+    def test_intel_macos_cross_build_requires_rosetta_on_apple_silicon(self):
+        module = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))
+        command = Mock()
+        with patch.dict(module["validate_host"].__globals__, command=command):
+            module["validate_host"]("macos-x86_64", "aarch64-apple-darwin")
+        command.assert_called_once_with("arch", "-x86_64", "/usr/bin/true")
+
+    def test_non_intel_cross_targets_still_require_native_runners(self):
+        module = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))
+        with self.assertRaisesRegex(ValueError, "requires a native x86_64-pc-windows-msvc runner"):
+            module["validate_host"]("windows-x64", "aarch64-apple-darwin")
+
     def test_only_accepted_zip_joins_verified_dmg(self):
         package = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))["optional_macos_cli"]
         for outcome in ("adhoc", "sign", "verify", "reject", "smoke", "accept"):
