@@ -2738,6 +2738,7 @@ mod live {
                 entry["highlighted_net"] = crate::net_highlight::probe_target(view).and_then(|target| {
                     app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
                 }).unwrap_or(Value::Null);
+                entry["inspection_counterparts"] = app.views.inspect_counterparts(id, &app.session);
                 Some(entry)
             })
             .collect();

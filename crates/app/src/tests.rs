@@ -2515,6 +2515,7 @@ mod live_mcp {
     mod describe_commands;
     mod file_commands;
     mod net_names_lost;
+    mod pin_pad_counterparts;
     mod sheet_pins;
 
     use std::{

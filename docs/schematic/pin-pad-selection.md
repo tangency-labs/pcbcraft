@@ -56,8 +56,7 @@ beside an added inspection is neither framed nor followed. Zoom, keyboard focus 
 were. A pending reveal is dropped when the project revision, the source
 selection or the receiving view changes. When the counterpart is unavailable,
 nothing moves and no owner is framed instead; Reveal shows the state in the
-status bar, as above. Detached windows and live MCP reporting of the received
-highlight remain open #398 work.
+status bar, as above. Detached windows remain open #398 work.
 
 ## Live commands
 
@@ -92,3 +91,45 @@ revision/opening requests are refused atomically. `inspect_editor.views` reports
 the qualified addresses in `inspection_selection`, separately from editable
 owner selections. No native format, project revision, dirty state or document
 Undo/Redo entry changes during inspection or filter updates.
+
+Each schematic and PCB editor view also reports what it receives from the latest
+inspection in `inspect_editor.views[].inspection_counterparts`. It is `null`
+when the view receives nothing: no pin or pad is inspected, the view is the
+source itself, or it is another kind of pane. Otherwise it holds:
+
+- `source_view`: the ID of the view that holds the inspection.
+- `targets`: one entry per inspected pin or pad, in selection order, with its
+  `source` address, the [resolver's `status`](../formats/pin-pad-correspondence.md#unavailable-results)
+  and the complete exact `terminals` and `pads` of that logical terminal on any
+  sheet or board. One pin mapped to several pads lists every pad. A target whose
+  status is not `resolved` has empty arrays: no owner, other pad or source-side
+  endpoint stands in.
+- `highlighted`: the addresses this view paints, which are the exact endpoints
+  on its displayed sheet or on its board's shown copper layers. The receiving
+  Pins and Pads selection filters do not change it.
+
+```json
+{
+  "source_view": 0,
+  "targets": [{
+    "source": {"kind": "terminal", "project": "<project UUID>", "sheet": "<sheet UUID>", "symbol": "symbol-2", "terminal": "1"},
+    "status": "resolved",
+    "terminals": [{"kind": "terminal", "project": "<project UUID>", "sheet": "<sheet UUID>", "symbol": "symbol-2", "terminal": "1"}],
+    "pads": [
+      {"kind": "pad", "project": "<project UUID>", "board": "<board UUID>", "footprint": "footprint-4", "pad": "1"},
+      {"kind": "pad", "project": "<project UUID>", "board": "<board UUID>", "footprint": "footprint-4", "pad": "3"}
+    ]
+  }],
+  "highlighted": [
+    {"kind": "pad", "project": "<project UUID>", "board": "<board UUID>", "footprint": "footprint-4", "pad": "1"},
+    {"kind": "pad", "project": "<project UUID>", "board": "<board UUID>", "footprint": "footprint-4", "pad": "3"}
+  ]
+}
+```
+
+The report uses the projection that paints the highlight, so it clears with it:
+when the source inspection clears or another view becomes the source, after an
+authored revision, including Undo and Redo, and when the project is replaced.
+An inspection never outlives its revision, so `stale` and `missing_target` do
+not appear here. Reading the report, like Reveal and Follow selection, changes
+no focus, selection or inspection, and reading it moves no camera.

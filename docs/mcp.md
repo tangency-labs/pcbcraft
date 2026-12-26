@@ -557,6 +557,12 @@ source view, display name, and counterpart state for panes showing the net.
 The command uses the same probe handler and **Follow selection** preference as
 the canvas. It preserves zoom, focus, edit selection, revision and history.
 
+After `view.select_inspection` or a canvas pick of a pin or pad,
+`inspect_editor.views[].inspection_counterparts` reports what each other
+schematic or PCB view receives: the source view, every inspected target with
+the resolver's status and its exact pin and pad addresses, and the addresses
+that view paints. See [pin and pad counterparts](schematic/pin-pad-selection.md#live-commands).
+
 Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason. The exceptions are
 `file.save`, which an editable `pcbcraft-cli mcp --project` session runs to write
