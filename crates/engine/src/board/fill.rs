@@ -23,6 +23,7 @@ use uuid::Uuid;
 pub(in crate::board) mod arcs;
 mod batch;
 mod cache;
+mod connectivity;
 pub(in crate::board) mod coverage;
 mod cuts;
 mod hatch;
@@ -34,6 +35,7 @@ pub mod worker;
 pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
 pub(crate) use cache::{Cache, CapturedZoneFill, Observation as FillObservation, SlotStamp};
+pub use connectivity::{IslandConnectivity, IslandStatus};
 use cuts::{Cuts, near};
 pub use inspect::{ZoneMetrics, summarize_fill};
 use templates::{Keepout, Memo, Thermal};
@@ -154,13 +156,20 @@ pub struct Fill {
     pub copper: Copper,
     pub(crate) members: Vec<Vec<usize>>,
     island_components: Vec<Vec<IslandComponent>>,
+    connectivity: Vec<Vec<IslandConnectivity>>,
 }
 
 impl Fill {
     /// Return the completed graph component at these positions in `zones` and `ZoneFill::islands`.
-    /// Missing positions and browser v1 results, which do not carry this partition, return `None`.
+    /// Legacy graph consumers retain their native-only evidence. For both native and isolated
+    /// fills, read the display partition via [`Self::island_connectivity`] instead.
     pub fn island_component(&self, zone: usize, island: usize) -> Option<IslandComponent> {
         self.island_components.get(zone)?.get(island).copied()
+    }
+
+    /// Read the modeled connectivity of a retained island without doing graph work.
+    pub fn island_connectivity(&self, zone: usize, island: usize) -> Option<IslandConnectivity> {
+        self.connectivity.get(zone)?.get(island).copied()
     }
 }
 
@@ -878,7 +887,15 @@ pub(in crate::board) fn compute_cancellable(
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: Vec::new(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+        connectivity: Vec::new(),
+    };
     if view.zones().is_empty() {
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
@@ -1001,6 +1018,9 @@ pub(in crate::board) fn compute_cancellable(
         }
     }
     join_contacts(&geometry.members, root, &mut fill, canceled)?;
+    check_cancel(canceled)?;
+    connectivity::classify(&mut fill, view, &geometry.lands, false)?;
+    check_cancel(canceled)?;
     Ok(Arc::new(fill))
 }
 
@@ -1010,7 +1030,15 @@ pub(super) fn preview_copper(view: BoardView<'_>, ready: &Fill) -> Result<Copper
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     // Direct pad contacts need no persistent zone-net lookup on a zero-zone fill.
     let membership = if ready.zones.is_empty() { BTreeMap::new() } else { persistent_memberships(view)? };
-    let mut fill = Fill { board: view.target, zones: ready.zones.clone(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: ready.zones.clone(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+        connectivity: Vec::new(),
+    };
     for zone in &mut fill.zones {
         for island in &mut zone.islands {
             island.contacts.clear();

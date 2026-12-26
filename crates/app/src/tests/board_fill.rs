@@ -118,6 +118,86 @@ fn cancel_pour_dialog_retires_pending_material_and_allows_retry() {
     }
 }
 
+/// The canvas is shared: drive it first from a native fill and then from the isolated worker's
+/// actual encoded result, comparing its warning triangles, texture coordinates and legend.
+#[test]
+fn retained_connectivity_canvas_matches_on_native_and_worker_refill() {
+    use pcbcraft_engine::board::fill::{IslandStatus, worker};
+    let mut h = board();
+    let project = h.state().session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let zone = project.board_view(target).unwrap().zones()[0].clone();
+    let front = zone.layers[0].to_string();
+    let rect = |left, right, top, bottom| {
+        [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x, y]: [i64; 2]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 })
+    };
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::board::zones::SET_ZONE,
+            &json!({"zone":zone.id,"points":rect(-6,16,-7,9),"holes":[rect(2,3,-6,8),rect(6,7,-6,8)],"expected_revision":revision}),
+        )
+        .unwrap();
+    let session = &h.state().session;
+    let v = session.project().unwrap().board_view(target).unwrap();
+    let native = v.fill_for_check().unwrap();
+    let statuses = (0..3).map(|i| native.island_connectivity(0, i).unwrap()).collect::<Vec<_>>();
+    for status in [IslandStatus::Connected, IslandStatus::Floating, IslandStatus::Split] {
+        assert!(statuses.iter().any(|info| info.status == status && info.direct_pad == (status != IslandStatus::Floating)), "{statuses:?}");
+    }
+    let shown = |h: &Harness<'_, PcbApp>| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let mut labels = Vec::new();
+        let mut meshes = Vec::new();
+        for shape in h.output().shapes.iter().filter(|shape| shape.clip_rect == canvas) {
+            match &shape.shape {
+                egui::Shape::Text(text) if matches!(text.galley.text(), "Floating copper" | "Split / unanchored") => {
+                    labels.push(text.galley.text().to_owned())
+                }
+                egui::Shape::Mesh(mesh)
+                    if mesh.texture_id != egui::TextureId::default() && mesh.vertices.iter().any(|v| v.uv.x.abs() > 2. || v.uv.y.abs() > 2.) =>
+                {
+                    meshes.push(mesh.clone())
+                }
+                _ => {}
+            }
+        }
+        (labels, meshes)
+    };
+    h.run();
+    let native_canvas = shown(&h);
+    assert_eq!(native_canvas.0, ["Floating copper", "Split / unanchored"]);
+    assert_eq!(native_canvas.1.len(), 2);
+    assert_ne!(native_canvas.1[0].texture_id, native_canvas.1[1].texture_id);
+    // No rectangular warning masks: the warning mesh must use exactly the original
+    // retained triangles, including the holes around foreign pads.
+    let warned = native.zones[0].islands.iter().zip(&statuses).filter(|(_, info)| info.status != IslandStatus::Connected);
+    for ((island, _), painted) in warned.zip(&native_canvas.1) {
+        assert_eq!(painted.vertices.len(), island.mesh.vertices_nm.len());
+        assert!(painted.indices.iter().eq(island.mesh.triangles.iter().flatten()));
+    }
+    h.run();
+    assert_eq!(shown(&h), native_canvas);
+    let mut job = h.state().session.prepare_zone_fill(target, true).unwrap();
+    let response = worker::execute(&job.worker_request().unwrap());
+    job.accept_worker_response(&response).unwrap().unwrap();
+    h.run();
+    assert_eq!(shown(&h), native_canvas);
+    h.state_mut().views.active.camera.set_mirrored(true);
+    h.run();
+    let mirrored = shown(&h);
+    assert_eq!(mirrored.0, native_canvas.0);
+    assert_ne!(mirrored.1, native_canvas.1);
+    h.state_mut().views.active.board.hidden_layers.insert(front.clone());
+    h.run();
+    assert_eq!(shown(&h), (vec![], vec![]));
+    h.state_mut().views.active.board.hidden_layers.remove(&front);
+    h.state_mut().session.execute(pcbcraft_engine::UNFILL_ZONES, &json!({})).unwrap();
+    h.run();
+    assert_eq!(shown(&h), (vec![], vec![]));
+}
+
 /// Count the actual canvas fill triangles, independently from pads, traces and chrome.
 fn poured_triangles(h: &Harness<'_, PcbApp>) -> usize {
     let canvas = h.get_by_label("PCB canvas").rect();

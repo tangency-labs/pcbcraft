@@ -12,6 +12,8 @@ use crate::{
 };
 use serde_json::json;
 
+mod retained;
+
 #[test]
 fn pour_center_avoids_concavities_holes_and_removed_copper() {
     let session = fixture(Connection::Solid, 0);
@@ -701,7 +703,8 @@ fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     assert_eq!(completed, vec![1]);
     let filled = job.accept_worker_response(&response).unwrap().unwrap();
     assert!(!filled.zones[0].islands.is_empty());
-    assert_eq!(filled.island_component(0, 0), None);
+    assert_eq!(filled.island_component(0, 0), None, "legacy browser preview inputs stay unchanged");
+    assert_eq!(filled.connectivity, compute(view(&s)).unwrap().connectivity);
     assert!(view(&s).ratsnest_with_copper(&filled.copper).unwrap().lines.len() < 3);
     let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
     wrong["source"] = json!("another immutable source");
@@ -1539,6 +1542,9 @@ fn assigned_via_only_net_joins_its_zone_and_survives_report_worker_transport() {
     );
     let index = geometry.lands.len() + v.tracks().len() + v.vias().iter().position(|v| v.id == via.id).unwrap();
     assert!(fill.zones.iter().any(|z| z.islands.iter().any(|i| i.contacts.contains(&index))));
+    let info = fill.island_connectivity(0, 0).unwrap();
+    assert_eq!(info.status, IslandStatus::Unanchored);
+    assert!(info.direct_via && !info.direct_pad);
     assert_eq!(v.copper_nets().unwrap().get(&via.id).map(String::as_str), Some("Via only fill"));
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
@@ -2466,6 +2472,7 @@ fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {
     let response = super::worker::execute(&request);
     let accepted = job.accept_worker_response(&response).unwrap().unwrap();
     assert_eq!(accepted.copper, native.copper);
+    assert_eq!(accepted.connectivity, native.connectivity);
     assert_eq!(accepted.zones[0].islands[0].contacts, native.zones[0].islands[0].contacts);
     let mut corrupted: serde_json::Value = serde_json::from_str(&response).unwrap();
     corrupted["result"]["Ok"]["arcs"] = json!({});
