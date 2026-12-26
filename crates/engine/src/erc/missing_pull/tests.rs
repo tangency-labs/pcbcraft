@@ -564,6 +564,18 @@ fn bundled_capacitor_and_other_non_resistor_passives_to_supply_still_warn() {
     }
 }
 
+/// Older saves may lack source attribution but still carry a retained bundled resistor revision.
+#[test]
+fn bundled_pulls_without_source_attribution_still_match() {
+    for library in [library::basic_components(), library::compatibility::starter()] {
+        for (id, revision) in [("resistor", 1), ("resistor", 2), ("resistor", 3), ("resistor-iec", 1)] {
+            let stock = library.symbol_revision(id, revision).unwrap();
+            assert!(stock.provenance.is_none());
+            assert!(is_resistor_definition(stock), "{id} revision {revision}");
+        }
+    }
+}
+
 /// The saved definition, not its library address, decides whether an unmodelled part is a bundled pull.
 #[test]
 fn changed_pinned_resistor_at_a_bundled_address_still_warns() {
