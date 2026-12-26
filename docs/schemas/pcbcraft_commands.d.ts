@@ -919,6 +919,14 @@ export interface CommandSignatures {
     "expected_revision": number;
     "instances": Array<string>;
   }): unknown;
+  "library.preview_bsdl"(options: {
+    "footprints"?: Record<string, {
+      "id": string;
+      "library": string;
+      "revision": number;
+    }>;
+    "text": string;
+  }): unknown;
   "library.preview_footprint_revision"(options: {
     "board": string;
     "pad"?: string;

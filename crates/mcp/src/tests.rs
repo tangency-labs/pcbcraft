@@ -1746,6 +1746,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.prepare_part_publication",
         "library.prepare_publication",
         "library.preview_adoption",
+        "library.preview_bsdl",
         "library.preview_footprint_revision",
         "library.preview_pin_remap",
         "library.preview_pin_table",
