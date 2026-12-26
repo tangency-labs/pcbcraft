@@ -4113,6 +4113,10 @@ fn footprint_assignment_is_discoverable_and_separate_from_placement() {
     );
     assert_ne!(placed["isError"], true);
     assert_eq!(body(&placed)["project"]["board"]["footprints"][0]["mapping"], json!({"1":"2","2":"1"}));
+    // The placement also reports courtyard overlaps, which project inspection does not carry.
+    let mut inspected = body(&placed);
+    let overlaps = inspected.as_object_mut().unwrap().remove("courtyard_overlaps").unwrap();
+    assert_eq!((&overlaps["count"], &overlaps["overlaps"]), (&json!(0), &json!([])));
     let stale = call(
         &mut s,
         "execute",
@@ -4120,8 +4124,8 @@ fn footprint_assignment_is_discoverable_and_separate_from_placement() {
         "component":component,"x_nm":1,"y_nm":0,"expected_revision":3}}),
     );
     assert_eq!(stale["isError"], true);
-    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), body(&placed));
-    assert_eq!(body(&call(&mut s, "inspect_project", json!({"board_view":"compatibility"}))), body(&placed));
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), inspected);
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({"board_view":"compatibility"}))), inspected);
 }
 
 /// `inspect_project` places footprints under the addressed board on request, without the

@@ -1015,6 +1015,9 @@ optional whole-degree `rotation` and `side` (`front` or `back`) with the same
 short check, in one undo step. The native
 Update PCB cursor handoff commits through this same command. Inspect and describe
 the command before supplying IDs or coordinates; spacing is not a DRC result.
+The reply of both commands and of `pcb.place_footprint` lists the
+[courtyard overlaps](board-commands.md#footprint-moves-and-dragged-tracks) of the placed
+footprints as warnings.
 
 ## Headless recovery
 

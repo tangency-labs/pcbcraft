@@ -4426,7 +4426,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_FOOTPRINT,
         title: "Place Footprint",
-        summary: "Place a built-in footprint for a schematic component with validated terminal-to-pad mapping. Refused if its pads would join two nets. Undoable.",
+        summary: "Place a built-in footprint for a schematic component with validated terminal-to-pad mapping. Refused if its pads would join two nets. Courtyard overlaps with neighbours are reported as warnings. Undoable.",
         params: &[
             BOARD,
             Param { required: true, name: "symbol", summary: "Placed symbol ID from project inspection", kind: ParamKind::SymbolId },
@@ -4471,7 +4471,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_ASSIGNED_FOOTPRINT,
         title: "Place Assigned Footprint",
-        summary: "Place an assigned component using only its project-pinned package and mapping, optionally in its final orientation and side. Refused if its pads would join two nets, the same rule as moving or rotating it. Undoable.",
+        summary: "Place an assigned component using only its project-pinned package and mapping, optionally in its final orientation and side. Refused if its pads would join two nets, the same rule as moving or rotating it. Courtyard overlaps with neighbours are reported as warnings. Undoable.",
         params: &[
             BOARD,
             Param { required: true, name: "component", summary: "Assigned component ID", kind: ParamKind::Text },
@@ -4495,7 +4495,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_ASSIGNED_FOOTPRINTS,
         title: "Place Assigned Footprints",
-        summary: "Place a group of accepted assigned packages in a spaced grid at the given anchor. One atomic undo step; existing placements stay fixed. Refused if the placed pads would join two nets.",
+        summary: "Place a group of accepted assigned packages in a spaced grid at the given anchor. One atomic undo step; existing placements stay fixed. Refused if the placed pads would join two nets. Courtyard overlaps of the placed footprints are reported as warnings.",
         params: &[
             BOARD,
             Param { required: true, name: "components", summary: "Unique assigned component IDs, in placement order", kind: ParamKind::PartIds },
@@ -10871,6 +10871,13 @@ impl Session {
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()), inspect);
         }
+        if places_footprints(id) {
+            let before = self.newest_footprint();
+            self.apply(id, params)?;
+            let mut result = inspect(self);
+            result["courtyard_overlaps"] = self.placement_overlaps(before);
+            return Ok(result);
+        }
         if id == part_instances::PLACE_PART {
             let before = self.newest_part();
             self.apply(id, params)?;
@@ -10960,7 +10967,7 @@ impl Session {
     /// clients that asked for none. Creating a differential pair returns the stored record in
     /// `pair`. Footprint moves (see [`reports_dragged_tracks`]) return `dragged_tracks` and
     /// `courtyard_overlaps`, `pcb.place_near_pad` also returns `placement`,
-    /// `pcb.copy_block_layout` also returns `block_layout`, and a footprint-move dry run adds `"dry_run": true`. `schematic.draw_wire` adds `wire_changes`. Schematic moves
+    /// `pcb.copy_block_layout` also returns `block_layout`, and a footprint-move dry run adds `"dry_run": true`. Footprint placements return `courtyard_overlaps`. `schematic.draw_wire` adds `wire_changes`. Schematic moves
     /// and transforms (see [`schematic::net_changes::reports_net_changes`]) add `net_changes`, and
     /// their dry runs add `"dry_run": true` without publishing. Creating board
     /// commands include the identities they created (see [`Self::create_with_ids`]). Wire cleanup
@@ -11001,6 +11008,11 @@ impl Session {
         if id == nets::CREATE_PAIR && params["dry_run"].as_bool() != Some(true) {
             let revision = self.apply(id, params)?;
             return Ok(json!({"revision":revision,"pair":self.created_pair_reply(params)?}));
+        }
+        if places_footprints(id) {
+            let before = self.newest_footprint();
+            let revision = self.apply(id, params)?;
+            return Ok(json!({"revision":revision,"courtyard_overlaps":self.placement_overlaps(before)}));
         }
         if id == part_instances::PLACE_PART {
             let before = self.newest_part();
@@ -11312,6 +11324,25 @@ impl Session {
             fields.insert(field.into(), json!(created));
         }
         Ok(fields)
+    }
+
+    /// The highest footprint placement ID in the open project, if any. New placements always take
+    /// higher ones, so comparing before and after a placement finds the footprints it created.
+    fn newest_footprint(&self) -> Option<u64> {
+        self.project.as_ref()?.board.footprints().last().map(|footprint| footprint.id)
+    }
+
+    /// The courtyard overlaps of the footprints a placement command created, given
+    /// [`Self::newest_footprint`] from before it ran, as footprint moves report them: warnings with
+    /// the design check's findings, bounded to its first entries. Edits nothing.
+    fn placement_overlaps(&self, before: Option<u64>) -> Value {
+        let view = self.project.as_ref().and_then(|project| project.board_view(project.board_target()?));
+        let overlaps = view.map(|view| {
+            let placed = view.project().board.footprints().iter().filter(|footprint| before.is_none_or(|before| footprint.id > before));
+            let placed = placed.map(|footprint| format!("footprint-{}", footprint.id)).collect();
+            board::drc::CourtyardOverlaps { board: Some(view.target.board), ..view.courtyard_overlaps_involving(&placed) }
+        });
+        overlaps.unwrap_or_default().report()
     }
 
     /// The highest part instance ID in the open project, if any. A new part always takes a
@@ -13682,6 +13713,11 @@ pub fn is_document_preview(id: &str, params: &Value) -> bool {
 /// `pcb.add_zone`, `pcb.add_drawing` and the commands that split, merge, cut and copy zones.
 fn returns_created_ids(id: &str) -> bool {
     matches!(id, ADD_TRACKS | ADD_VIA | board::zones::ADD_ZONE | ADD_DRAWING) || board::zones::reshape::handles(id)
+}
+
+/// Whether a command creates footprint placements and answers with their `courtyard_overlaps`.
+fn places_footprints(id: &str) -> bool {
+    matches!(id, PLACE_FOOTPRINT | PLACE_ASSIGNED_FOOTPRINT | PLACE_ASSIGNED_FOOTPRINTS)
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:

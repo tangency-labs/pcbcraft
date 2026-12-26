@@ -695,8 +695,13 @@ reports) would exceed the 16 MiB live reply limit is refused with
 `cap_exceeded` before anything changes; retry it with `inspect: false`.
 Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
 report its dragged tracks or courtyard overlaps yet; a set-pitch `dry_run`
-does report both. `pcb.move_items` and footprint placement commands
-(`pcb.place_footprint` and the assigned-footprint placements) report neither.
+does report both. `pcb.move_items` reports neither.
+
+Placing footprints drags no tracks, so `pcb.place_footprint`,
+`pcb.place_assigned_footprint` and `pcb.place_assigned_footprints` add only
+`courtyard_overlaps`, with or without inspection. It lists the pairs that include a
+footprint the command placed, also two of one group, in the same form and with the same
+limit. The placement is still made.
 
 ## Placing a footprint next to a pad
 
