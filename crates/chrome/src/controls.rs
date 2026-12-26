@@ -584,6 +584,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drc_disclosure_wraps_and_reports_the_callers_expansion_state() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::install(&ctx);
+        let title = "Unrouted connections not checked · Warning · 2 on this page of 14 matches";
+        let mut id = None;
+        for open in [false, true] {
+            let output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(220., 200.))), ..Default::default() },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let row = disclosure_heading(ui, "test_group".into(), title, open);
+                        assert_eq!(row.id, *id.get_or_insert(row.id));
+                        assert!(row.rect.height() > crate::Tokens::get().control_height);
+                        assert!(ui.clip_rect().contains_rect(row.rect));
+                    });
+                },
+            );
+            let update = output.platform_output.accesskit_update.unwrap();
+            let (_, node) = update.nodes.iter().find(|(_, node)| node.label() == Some(title)).unwrap();
+            assert_eq!(node.role(), egui::Role::DisclosureTriangle);
+            assert_eq!(node.is_expanded(), Some(open));
+        }
+    }
+
+    #[test]
     fn collapsing_disclosure_uses_logical_hebrew_accessible_name() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();

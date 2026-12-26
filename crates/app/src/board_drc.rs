@@ -1079,12 +1079,6 @@ impl Drc {
                 if !short {
                     details(ui);
                 }
-                if let Some(hint) = &self.hidden_layers_hint {
-                    ui.label(shell::dim(hint));
-                }
-                if self.deferred_frame_hint {
-                    ui.label(shell::dim(NARROW_PANE_HINT));
-                }
                 if report.offset > 0 || report.next_offset.is_some() {
                     let pageable = !self.waiting;
                     ui.horizontal_wrapped(|ui| {
@@ -1168,6 +1162,13 @@ impl Drc {
                         action = Action::Page { trail };
                     }
                 });
+                // Keep the controls still when a new selection replaces a framing hint.
+                if let Some(hint) = &self.hidden_layers_hint {
+                    ui.label(shell::dim(hint));
+                }
+                if self.deferred_frame_hint {
+                    ui.label(shell::dim(NARROW_PANE_HINT));
+                }
                 // In very short columns put bulk actions below the list so the heading and
                 // first row can still be used without scrolling the containing card.
                 if !compact {
