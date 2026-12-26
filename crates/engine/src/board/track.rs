@@ -2045,6 +2045,48 @@ pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSe
     Ok(dragged)
 }
 
+/// Leave routed copper where it is while the `moved` footprints (by footprint ID) of `next` move
+/// away from it. Refuses the edit when a moved pad would join two nets, as [`carry_copper`] does.
+/// Circular tracks may end on a moved pad, since nothing has to follow it. No track is dragged.
+pub(super) fn leave_copper(next: &Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
+    if let Some(join) = short_for_copper_edit(next, &BTreeSet::new(), moved).map_err(CommandError::InvalidParams)? {
+        return Err(join.refuse(|a, b| format!("this move would connect nets {a} and {b}"), &RouteIndex::new()));
+    }
+    Ok(DraggedTracks { board: next.board_target().map(|target| target.board), tracks: Vec::new() })
+}
+
+/// The most track ends a footprint move without dragging lists; more are only counted.
+pub const MAX_REPORTED_DETACHED_ENDS: usize = 256;
+
+/// The track and circular track ends that touched a pad of the `moved` footprints in `before` and
+/// no longer do in `after`, as `detached_tracks` reports them: the `track`, which `end`, its
+/// position `at`, and the `footprint` and `pad` it left. Ordered by track, end and pad, and cut
+/// after [`MAX_REPORTED_DETACHED_ENDS`] entries with the full `count`.
+pub(super) fn detached_report(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSet<String>) -> Value {
+    let (old, new) = (PadContacts::new(carrying_lands(before, moved)), PadContacts::new(carrying_lands(after, moved)));
+    let straight = before.tracks().iter().map(|track| (track.id, track.layer, track.width_nm, [track.start, track.end]));
+    let circular = before.arc_tracks().iter().map(|arc| (arc.id, arc.layer, arc.width_nm, [arc.start, arc.end]));
+    let mut detached = BTreeSet::new();
+    for (id, layer, width_nm, ends) in straight.chain(circular) {
+        for (index, at) in ends.into_iter().enumerate() {
+            let pads = |contacts: &PadContacts| contacts.holding(layer, width_nm, at).map(|land| land.key.clone()).collect::<BTreeSet<_>>();
+            let held = pads(&old);
+            if !held.is_empty() {
+                detached.extend(held.difference(&pads(&new)).map(|(footprint, pad)| (id, index, (at.x_nm, at.y_nm), footprint.clone(), pad.clone())));
+            }
+        }
+    }
+    let ends: Vec<_> = detached
+        .iter()
+        .take(MAX_REPORTED_DETACHED_ENDS)
+        .map(|(track, index, (x_nm, y_nm), footprint, pad)| {
+            let end = if *index == 0 { "start" } else { "end" };
+            json!({"track":track,"end":end,"at":{"x_nm":x_nm,"y_nm":y_nm},"footprint":footprint,"pad":pad})
+        })
+        .collect();
+    json!({"board":before.target.board,"count":detached.len(),"truncated":detached.len() > ends.len(),"ends":ends})
+}
+
 /// Update attached track ends in a private placement candidate before validating its contacts.
 /// Returns the installed tracks; without a board view nothing is carried and the list is empty.
 /// Circular tracks stay where they are, so the caller first refuses a moved part that holds one

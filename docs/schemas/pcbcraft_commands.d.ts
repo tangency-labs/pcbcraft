@@ -3944,6 +3944,7 @@ export interface CommandSignatures {
       "command": "pcb.set_footprint_transform";
       "params": {
         "board"?: string;
+        "drag_tracks"?: boolean;
         "footprint": string;
         "rotation": number;
         "side"?: ("front" | "back");
@@ -5057,6 +5058,7 @@ export interface CommandSignatures {
   }): unknown;
   "pcb.set_footprint_transform"(options: {
     "board"?: string;
+    "drag_tracks"?: boolean;
     "dry_run"?: boolean;
     "expected_revision": number;
     "footprint": string;

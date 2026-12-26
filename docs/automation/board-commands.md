@@ -651,6 +651,22 @@ number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.
 
+To move one part and leave its tracks as drawn, add `drag_tracks: false` to
+`pcb.set_footprint_transform`. `dragged_tracks` is then empty, and `detached_tracks`
+lists the track ends that lost a pad:
+
+```json
+{"detached_tracks": {"board": "<board uuid>", "count": 1, "truncated": false,
+  "ends": [{"track": "<track uuid>", "end": "start", "at": {"x_nm": 1000000, "y_nm": 1000000},
+            "footprint": "footprint-3", "pad": "1"}]}}
+```
+
+An end that still touches its pad after the move is not listed. The list stops at 256
+ends, with `count` and `truncated` as above. Circular tracks stay in place too, so a part
+that holds one can move this way. A move whose pads would join two nets is still refused.
+The gap shows as an airwire and in the design check until you route it. Add
+`dry_run: true` to see the list before moving.
+
 The same result lists courtyard overlaps between the moved footprints and
 their neighbours in `courtyard_overlaps`. These are warnings: the move is still
 made. Each entry is the `courtyard_overlap` finding that `pcb.check_design`

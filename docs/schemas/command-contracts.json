@@ -21430,6 +21430,9 @@
                         "format": "uuid",
                         "type": "string"
                       },
+                      "drag_tracks": {
+                        "type": "boolean"
+                      },
                       "footprint": {
                         "pattern": "^footprint-[1-9][0-9]*$",
                         "type": "string"
@@ -30199,6 +30202,9 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "drag_tracks": {
+            "type": "boolean"
           },
           "footprint": {
             "pattern": "^footprint-[1-9][0-9]*$",

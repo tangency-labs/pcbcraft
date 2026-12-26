@@ -4613,7 +4613,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_FOOTPRINT_TRANSFORM,
         title: "Move, Rotate or Flip Footprint",
-        summary: "Set one footprint's center, counterclockwise orientation and optionally its board side, keeping its pad mapping. Track ends on its pads follow them; refused if the moved pads or tracks would join two nets. Courtyard overlaps with neighbours are reported as warnings, not refused. One undoable edit; unchanged values are a no-op.",
+        summary: "Set one footprint's center, counterclockwise orientation and optionally its board side, keeping its pad mapping. Track ends on its pads follow them unless drag_tracks is false; refused if the moved pads or tracks would join two nets. Courtyard overlaps with neighbours are reported as warnings, not refused. One undoable edit; unchanged values are a no-op.",
         params: &[
             BOARD,
             Param { required: true, name: "footprint", summary: "Placed footprint ID from board inspection", kind: ParamKind::FootprintId },
@@ -4630,6 +4630,12 @@ const CATALOG: &[Command] = &[
                 name: "side",
                 summary: "front or back; a back footprint is mirrored and uses the back copper and technical layers. Omitted keeps the side",
                 kind: ParamKind::BoardSide,
+            },
+            Param {
+                required: false,
+                name: "drag_tracks",
+                summary: "false leaves attached tracks where they are and lists the ends that lose their pad in detached_tracks. Defaults to true",
+                kind: ParamKind::Flag,
             },
             MOVE_DRY_RUN,
             EXPECTED_REVISION,
@@ -11119,7 +11125,11 @@ impl Session {
     ) -> Result<board::transform::MoveFeedback, E> {
         self.validate_project_command(id, params)?;
         let (planned, report) = match id {
-            SET_FOOTPRINT_TRANSFORM => (self.transformed_footprint(params)?, None),
+            SET_FOOTPRINT_TRANSFORM => {
+                let planned = self.transformed_footprint(params)?;
+                let detached = if board::transform::leaves_tracks(params) { Some(self.detached_tracks(&planned)?) } else { None };
+                (planned, detached.map(|detached| ("detached_tracks", detached)))
+            }
             PLACE_NEAR_PAD => {
                 let (planned, placement) = self.placed_near_pad(params)?;
                 (planned, Some(("placement", placement)))

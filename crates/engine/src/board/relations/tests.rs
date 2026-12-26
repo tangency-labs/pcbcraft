@@ -2124,8 +2124,13 @@ fn a_eco_compat_exact_base_command_contracts() {
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
             }
-            crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
+            crate::board::transform::ALIGN_FOOTPRINTS => {
                 assert!(props.remove("dry_run").is_some());
+            }
+            crate::SET_FOOTPRINT_TRANSFORM => {
+                assert!(props.remove("dry_run").is_some());
+                // Optional move without dragging tracks (#898).
+                assert_eq!(props.remove("drag_tracks"), Some(json!({"type": "boolean"})));
             }
             // The placement catalog now includes both larger bundled chip capacitors.
             crate::PLACE_FOOTPRINT => {
