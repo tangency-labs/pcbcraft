@@ -19,6 +19,16 @@ pub(crate) fn cuboid(_origin: [f64; 3], _size: [f64; 3]) -> Result<KernelBody> {
     Err(unavailable("cuboid"))
 }
 
+/// Exact board material still cannot produce a substrate without a kernel.
+pub(crate) fn material_substrate(
+    _material: &crate::planar::Regions,
+    _drills: BTreeSet<RoundDrill>,
+    _slots: &[SlotDrill],
+    _thickness_nm: i64,
+) -> Result<KernelBody> {
+    Err(unavailable("build board substrate"))
+}
+
 /// Valid geometry still cannot produce a substrate without a kernel.
 pub(crate) fn substrate(_regions: &[Region], _drills: BTreeSet<RoundDrill>, _slots: &[SlotDrill], _thickness_nm: i64) -> Result<KernelBody> {
     Err(unavailable("build board substrate"))

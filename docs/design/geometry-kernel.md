@@ -103,12 +103,17 @@ The UI toolkit shares the same dependency revision; that does not expose kernel 
 the solid-body adapter. It uses the centre lines of Board
 Outline drawings, mapped into the board/1 frame described below. Open paths can join only at exactly
 coincident endpoints. Nested contours alternate material and void regardless of
-winding; crossings, touches and unfinished contours are refused. Board Outline
-drawings with circular-arc edges are refused with `invalid_params` by both
-exact and display substrate generation; graphics on other layers are not
-substrate inputs. This limitation concerns solid generation only. The editor and
-`pcb.set_outline_from_drawings` retain circular arcs, including circles drawn as
-complementary arcs, when copying graphics to Board Outline.
+winding; crossings, touches and unfinished contours are refused. Graphics on
+other layers are not substrate inputs.
+
+A circular arc of a closed Board Outline drawing, including a cut-out, stays a
+true arc in the exact solid: its wall is a cylindrical face with the authored
+centre and radius, and STEP output writes it as a cylinder, not as a row of flat
+faces. The display mesh samples the same arcs into chords for drawing only. A
+curved outline that is left as open paths, or whose contours cross or touch, is
+refused with `invalid_params`; the exact solid never falls back to chords.
+Footprint-owned outline paths on a board with a curved outline are still
+refused.
 Round through pad and via drills are removed at their resolved
 board centres, using drill rather than copper-land diameters. Circular footprint
 non-plated holes are removed at their resolved board centres using their

@@ -59,14 +59,25 @@ impl BoardSolid {
     /// Use the stackup's finished thickness declaration, not the minimum or sum of stock plies.
     /// The solid is in the shared board/1 frame: the origin at board zero, +X along board X, +Y
     /// along board −Y, and Z = 0 at the finished top surface, so the body spans −thickness..0.
-    /// An invalid outline, curved Board Outline drawing, or unavailable kernel is returned to
-    /// the caller without changing board state or undo.
+    /// A circular arc of a closed Board Outline drawing, cut-outs included, stays a true arc: its
+    /// wall is a cylinder, never a row of chords. A curved outline must be made of closed
+    /// drawings; one left as open paths is refused. An invalid outline or unavailable kernel is
+    /// returned to the caller without changing board state or undo.
     pub fn build(board: BoardView<'_>) -> Result<Self> {
-        let (thickness, outline, drills) = board_profile(board, Profile::Exact)?;
+        let invalid = |message: String| GeometryError::new(ErrorCode::InvalidParams, message);
+        let thickness = finished_thickness(board);
+        let curved = board.profile_drawings().map_err(invalid)?.iter().any(|drawing| !drawing.arcs.is_empty());
+        let (drills, slots, recesses) = (round_drills(board), slot_drills(board), recesses(board));
+        let body = if curved {
+            // The engine resolves the material with its true arcs in editor coordinates; board/1 negates Y.
+            let material = board.exact_outline_material().map_err(invalid)?.reflect_y()?;
+            substrate::build_from_material(&material, &drills, &slots, &recesses, &depth_drills(board, thickness.nm()), thickness.nm())?
+        } else {
+            let outline = outline_paths(board, Profile::Exact)?;
+            substrate::build_with_depth_drills(&outline, &drills, &slots, &recesses, &depth_drills(board, thickness.nm()), thickness.nm())?
+        };
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
-        let depths = depth_drills(board, thickness.nm());
-        let body = substrate::build_with_depth_drills(&outline, &drills, &slot_drills(board), &recesses(board), &depths, thickness.nm())?
-            .transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
+        let body = body.transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
         Ok(Self { target: board.target, thickness, body })
     }
 }
@@ -157,7 +168,8 @@ fn sample_cap(mut requests: Vec<usize>, mut available: usize) -> Result<usize> {
 }
 
 /// Substrate and artwork use the same 500 nm chord tolerance when the profile fits.
-/// Only the display may relax it. Exact solids still refuse curved profiles.
+/// Only the display may relax it. Exact solids take curved profiles as true arcs in
+/// [`BoardSolid::build`] and never sample them here.
 fn outline_paths(board: BoardView<'_>, profile: Profile) -> Result<Vec<OutlinePath>> {
     let invalid = |message: String| GeometryError::new(ErrorCode::InvalidParams, message);
     let drawings = board.profile_drawings().map_err(invalid)?;
@@ -205,7 +217,7 @@ fn sample_paths(drawings: &[Drawing], profile: Profile, tolerance_nm: f64) -> Re
     let mut requests = Vec::new();
     for d in drawings {
         if !d.arcs.is_empty() && matches!(profile, Profile::Exact) {
-            return Err(invalid("Exact board solids do not yet support curved Board Outline drawings".into()));
+            return Err(invalid("Exact board solids never sample curved Board Outline drawings".into()));
         }
         for edge in &d.arcs {
             requests.push(d.arc_geometry(edge).map_err(invalid)?.display_segments(tolerance_nm) - 1);
@@ -242,10 +254,13 @@ fn sample_paths(drawings: &[Drawing], profile: Profile, tolerance_nm: f64) -> Re
 
 /// Collect precisely the same outline and round openings for both substrate geometry paths.
 fn board_profile(board: BoardView<'_>, profile: Profile) -> Result<(Thickness, Vec<OutlinePath>, Vec<RoundDrill>)> {
-    let thickness =
-        board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm);
     let outline = outline_paths(board, profile)?;
-    Ok((thickness, outline, round_drills(board)))
+    Ok((finished_thickness(board), outline, round_drills(board)))
+}
+
+/// The stackup's declared finished thickness, or the labelled nominal fallback without one.
+fn finished_thickness(board: BoardView<'_>) -> Thickness {
+    board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm)
 }
 
 /// Round openings shared by exact solids and display meshes, before tessellation.

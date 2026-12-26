@@ -658,9 +658,39 @@ fn component_pose_composes_in_the_documented_order() {
     assert_eq!(quarter.translation_nm, [5_000_000, -2_000_000, 0]);
 }
 
-/// Display preserves the round void on both caps and in the artwork clipping region.
+/// The radius, in millimetres, of every cylindrical surface a STEP file declares.
+fn step_cylinder_radii_mm(step: &str) -> Vec<f64> {
+    let mut radii: Vec<f64> = step
+        .split(';')
+        .filter(|entity| entity.contains("CYLINDRICAL_SURFACE("))
+        .filter_map(|entity| entity.rsplit(',').next()?.trim().trim_end_matches(')').trim().parse().ok())
+        .collect();
+    radii.sort_by(f64::total_cmp);
+    radii
+}
+
+/// The number of flat surfaces a STEP file declares.
+fn step_plane_count(step: &str) -> usize {
+    step.split(';').filter(|entity| entity.split('=').nth(1).is_some_and(|value| value.trim_start().starts_with("PLANE("))).count()
+}
+
+/// The volume a closed triangle mesh encloses, in cubic nanometres.
+fn mesh_volume_nm3(mesh: &substrate::BoardMesh) -> f64 {
+    let six: f64 = mesh
+        .triangles
+        .iter()
+        .map(|triangle| {
+            let [a, b, c] = triangle.map(|i| mesh.positions_nm[i as usize].map(|v| v as f64));
+            a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+        })
+        .sum();
+    six.abs() / 6.0
+}
+
+/// The viewer shows a round cut-out by chords. The exact solid keeps the authored circle: its
+/// STEP has 5 mm cylinders and the six flat faces of the rectangle, never a faceted wall.
 #[test]
-fn circular_cutout_is_displayed_but_not_exported_as_a_faceted_solid() {
+fn circular_cutout_is_displayed_by_chords_and_exported_as_an_exact_cylinder() {
     let mut session = board(Some(1_600_000));
     add_rectangle(&mut session);
     let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
@@ -678,9 +708,6 @@ fn circular_cutout_is_displayed_but_not_exported_as_a_faceted_solid() {
         }),
     );
     let before = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
-    let exact = BoardSolid::build(view(&session)).err().unwrap();
-    assert_eq!(exact.code(), ErrorCode::InvalidParams);
-    assert!(exact.message().contains("curved Board Outline"));
     let (mesh, _) = display_board(view(&session), 50_000).unwrap();
     let stock = display_outline(view(&session)).unwrap();
     for (point, inside) in
@@ -689,7 +716,127 @@ fn circular_cutout_is_displayed_but_not_exported_as_a_faceted_solid() {
         assert_eq!(vertical_hits(&mesh, point), [inside; 2]);
         assert_eq!(stock.contains([point[0], -point[1]]).unwrap(), Some(inside));
     }
+    let solid = BoardSolid::build(view(&session));
     assert_eq!(pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+        assert_eq!(solid.unwrap_err().code(), ErrorCode::KernelUnavailable);
+        return;
+    }
+    let solid = solid.unwrap();
+    assert_box(&solid.body.bounding_box().unwrap(), [5_000_000, -27_000_000, -1_600_000], [55_000_000, 3_000_000, 0]);
+    let exact = substrate::tessellate(&solid.body, 1_000).unwrap();
+    // 2 µm inside the authored circle is open and 2 µm outside is board, away from its vertices.
+    for (radius, inside) in [(4_998_000.0_f64, false), (5_002_000.0, true)] {
+        let (sin, cos) = 37_f64.to_radians().sin_cos();
+        let point = [20_000_000 + (radius * cos) as i64, 15_000_000 + (radius * sin) as i64];
+        assert_eq!(vertical_hits(&exact, point), [inside; 2], "{radius}");
+    }
+    let step = write_step("Curved board", &[solid.body]).unwrap();
+    let text = String::from_utf8(step.clone()).unwrap();
+    let radii = step_cylinder_radii_mm(&text);
+    assert!((1..=2).contains(&radii.len()) && radii.iter().all(|radius| (radius - 5.0).abs() < 1e-9), "{radii:?}");
+    assert_eq!(step_plane_count(&text), 6);
+    let read = read_step(&step).unwrap();
+    assert_eq!(read.bodies.len(), 1);
+    assert_box(&read.bodies[0].bounding_box().unwrap(), [5_000_000, -27_000_000, -1_600_000], [55_000_000, 3_000_000, 0]);
+}
+
+/// A 40 × 20 mm outline with 3 mm rounded corners and a 2 mm round cut-out, drawn through the
+/// shared command. The exact solid has one cylinder per corner and the cut-out's cylinders, lies
+/// in the board/1 frame, and encloses the analytic volume.
+#[test]
+fn rounded_outline_and_round_cutout_keep_exact_arcs_in_the_board1_frame() {
+    let mut session = board(Some(1_600_000));
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let mm = |x: i64, y: i64| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000});
+    let corner = |edge: usize, x: i64, y: i64| json!({"edge":edge,"center":mm(x, y),"direction":"clockwise"});
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({
+            "layer":layer,
+            "points":[mm(3, 0), mm(37, 0), mm(40, 3), mm(40, 17), mm(37, 20), mm(3, 20), mm(0, 17), mm(0, 3)],
+            "arcs":[corner(1, 37, 3), corner(3, 37, 17), corner(5, 3, 17), corner(7, 3, 3)],
+            "closed":true
+        }),
+    );
+    // The circle's two authored points lie on a diagonal, so no vertex marks its extremes.
+    let centre = json!({"x_nm":10_000_000,"y_nm":5_000_000});
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({
+            "layer":layer,
+            "points":[{"x_nm":8_800_000,"y_nm":3_400_000},{"x_nm":11_200_000,"y_nm":6_600_000}],
+            "arcs":[{"edge":0,"center":centre,"direction":"clockwise"},{"edge":1,"center":centre,"direction":"clockwise"}],
+            "closed":true
+        }),
+    );
+    let before = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let solid = BoardSolid::build(view(&session));
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+        assert_eq!(solid.unwrap_err().code(), ErrorCode::KernelUnavailable);
+        return;
+    }
+    let solid = solid.unwrap();
+    assert_eq!(solid.thickness, Thickness::SpecifiedFinishedNm(1_600_000));
+    assert_box(&solid.body.bounding_box().unwrap(), [0, -20_000_000, -1_600_000], [40_000_000, 0, 0]);
+    let mesh = substrate::tessellate(&solid.body, 1_000).unwrap();
+    // Authored points: the cut-out centre, the square corner the fillet removes, and board
+    // just inside that fillet.
+    assert_eq!(vertical_hits(&mesh, [10_000_101, 5_000_203]), [false; 2]);
+    assert_eq!(vertical_hits(&mesh, [500_000, 500_000]), [false; 2]);
+    assert_eq!(vertical_hits(&mesh, [1_200_000, 1_200_000]), [true; 2]);
+    // Rectangle less the four corner remainders and the circle, times the thickness. A 1 µm
+    // chord over 31.4 mm of arc removes at most 5e16 nm³; a lost cut-out would be 2e19 nm³.
+    let pi = std::f64::consts::PI;
+    let expected = (40e6 * 20e6 - (4.0 - pi) * 3e6 * 3e6 - pi * 2e6 * 2e6) * 1.6e6;
+    let volume = mesh_volume_nm3(&mesh);
+    assert!((volume - expected).abs() < 1e17, "{volume} != {expected}");
+    let text = String::from_utf8(write_step("Rounded board", &[solid.body]).unwrap()).unwrap();
+    let radii = step_cylinder_radii_mm(&text);
+    let corners = radii.iter().filter(|radius| (**radius - 3.0).abs() < 1e-9).count();
+    let cutout = radii.iter().filter(|radius| (**radius - 2.0).abs() < 1e-9).count();
+    assert_eq!((corners, radii.len() - corners), (4, cutout), "{radii:?}");
+    assert!((1..=2).contains(&cutout), "{radii:?}");
+    assert_eq!(step_plane_count(&text), 6);
+}
+
+/// An exact solid never falls back to chords: a curved cut-out that reaches across the board
+/// edge and a curved outline left as open paths are both refused, on every build.
+#[test]
+fn curved_outlines_that_cross_or_stay_open_are_refused() {
+    let arcs = |x: i64, y: i64| [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":x,"y_nm":y},"direction":"clockwise"}));
+    let mut session = board(Some(1_600_000));
+    add_rectangle(&mut session);
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({
+            "layer":layer,
+            "points":[{"x_nm":15_000_000,"y_nm":25_000_000},{"x_nm":25_000_000,"y_nm":25_000_000}],
+            "arcs":arcs(20_000_000, 25_000_000),
+            "closed":true
+        }),
+    );
+    let error = BoardSolid::build(view(&session)).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    assert!(error.message().contains("cross or touch"), "{error}");
+
+    let mut session = board(Some(1_600_000));
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    draw(&mut session, &[[0, 0], [10_000_000, 0]], false);
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":layer,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0}],"closed":false,
+        "arcs":[{"edge":0,"center":{"x_nm":5_000_000,"y_nm":0},"direction":"clockwise"}]}),
+    );
+    let error = BoardSolid::build(view(&session)).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    assert!(error.message().contains("closed Board Outline drawings"), "{error}");
 }
 
 /// Curved artwork is not a substrate edge and does not change the straight substrate profile.
@@ -794,7 +941,13 @@ fn refine_chords_that_cross_a_valid_cutout() {
         assert_eq!(stock.contains([101, y]).unwrap(), Some(inside));
         assert_eq!(frame_hits(&mesh, [101, y]), [inside; 2]);
     }
-    assert!(BoardSolid::build(board).is_err());
+    // The exact solid has no chords to refine: it keeps the true circle around the slot.
+    if !cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+        let solid = BoardSolid::build(board).unwrap();
+        assert_box(&solid.body.bounding_box().unwrap(), [-4_400_000, -4_400_000, -NOMINAL_THICKNESS_NM], [4_400_000, 4_400_000, 0]);
+        let exact = substrate::tessellate(&solid.body, 1_000).unwrap();
+        assert_eq!(frame_hits(&exact, [101, 4_200_000]), [false; 2]);
+    }
 }
 
 /// The coarse polygon is valid but puts an entire opening outside the circular board.
