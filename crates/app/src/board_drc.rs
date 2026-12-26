@@ -129,11 +129,7 @@ enum Preference {
 impl Preference {
     /// A default land is one group, separate from each layer-specific override.
     fn of(row: &Violation) -> Self {
-        if row.kind == Kind::AnnularRing {
-            Self::RingLand(row.ring_land_layer())
-        } else {
-            Self::Value(row.measure.map(|measure| measure.value))
-        }
+        if row.kind == Kind::AnnularRing { Self::RingLand(row.ring_land_layer()) } else { Self::Value(row.measure.map(|measure| measure.value)) }
     }
 }
 

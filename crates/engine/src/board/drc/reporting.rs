@@ -11,7 +11,10 @@ pub(crate) enum Origin {
     Class,
     Pad,
     /// A layer-specific land, distinct from the pad's default group even at equal ring width.
-    Land { layer: uuid::Uuid, class: bool },
+    Land {
+        layer: uuid::Uuid,
+        class: bool,
+    },
     Parallel(usize),
     Project,
     Tie,
