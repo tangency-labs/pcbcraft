@@ -154,10 +154,21 @@ impl Project {
         &self.model_storage
     }
 
-    /// Every model record pinned by a placed part, by exact identity.
+    /// Base and substitute selections pin their models even when not fitted in the current build.
+    pub(crate) fn model_records(&self) -> impl Iterator<Item = &Arc<ModelRecord>> {
+        let base = self.components.values().filter_map(|component| component.part.as_ref());
+        let substitutes = self.assembly_variants.iter().flat_map(|variant| variant.substitutions.values());
+        base.chain(substitutes).flat_map(|part| part.resolved.models.values())
+    }
+
+    /// Every model record pinned by the project, by exact identity.
     pub(crate) fn pinned_models(&self) -> BTreeMap<Reference, Arc<ModelRecord>> {
-        let parts = self.components.values().filter_map(|component| component.part.as_ref());
-        parts.flat_map(|part| part.resolved.models.iter().map(|(reference, record)| (reference.clone(), record.clone()))).collect()
+        self.model_records().map(|record| (record.reference(), record.clone())).collect()
+    }
+
+    fn needs_pin_update(&self, previous: &Self) -> bool {
+        self.model_storage.has_embed()
+            && (!Arc::ptr_eq(&previous.components, &self.components) || !Arc::ptr_eq(&previous.assembly_variants, &self.assembly_variants))
     }
 }
 
@@ -258,11 +269,11 @@ fn embed(catalog: &Catalog, known: &assets::Payloads, payloads: &mut assets::Pay
 /// holds its bytes, or a size limit is reached) keeps its Embed setting without bytes, and the
 /// edit is not refused for it: the reason is returned for the edit's warnings. Models pinned
 /// before are left alone. Bytes that no allowed Embed record uses are dropped first, so they never
-/// count against the total. Opening another project, edits that leave the parts unchanged and
-/// all-Link projects cost nothing.
+/// count against the total. Opening another project, edits that leave components and variants
+/// untouched and all-Link projects skip the pin scan.
 pub(crate) fn embed_new_pins(previous: Option<&Project>, project: &mut Project, catalog: &Catalog) -> Vec<(Reference, String)> {
     let Some(previous) = previous.filter(|previous| previous.same_document(project)) else { return Vec::new() };
-    if Arc::ptr_eq(&previous.components, &project.components) || !project.model_storage.has_embed() {
+    if !project.needs_pin_update(previous) {
         return Vec::new();
     }
     let before = previous.pinned_models();
@@ -291,7 +302,7 @@ pub(crate) fn embed_new_pins(previous: Option<&Project>, project: &mut Project, 
 /// the record's own.
 pub(crate) fn notices(previous: Option<&Project>, project: Option<&Project>, refused: &[(Reference, String)]) -> Vec<Value> {
     let (Some(previous), Some(project)) = (previous, project) else { return Vec::new() };
-    if !previous.same_document(project) || Arc::ptr_eq(&previous.components, &project.components) || !project.model_storage.has_embed() {
+    if !previous.same_document(project) || !project.needs_pin_update(previous) {
         return Vec::new();
     }
     let before = previous.pinned_models();

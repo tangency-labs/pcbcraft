@@ -281,6 +281,70 @@ fn variant_step_uses_fitted_parts_and_substitute_geometry() {
     assert_eq!(run(&session, Options::default()).unwrap().components.len(), 14);
 }
 
+/// No Base part pins this body. The substitution edit must bring it into the Embed project,
+/// and the saved build must still export its geometry without the source library.
+#[test]
+fn variant_step_reopens_a_substitute_only_body_offline() {
+    use pcbcraft_engine::library::{parts::Reference, sources};
+    use pcbcraft_geometry::{Body, read_step, write_step};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let mut session = example();
+    let variant = "11110000-0000-4000-8000-000000000001";
+    apply(&mut session, "project.create_variant", json!({"variant":variant,"name":"Tall"}));
+    let mut population = json!({});
+    for fp in board_view(&session).footprints() {
+        population[&fp.component] = json!(fp.reference == "R1");
+    }
+    apply(&mut session, "project.set_variant_population", json!({"variant":variant,"population":population}));
+    let base = run(&session, Options::default()).unwrap();
+    let body = Body::cuboid("Tall resistor", [0; 3], [1_600_000, 800_000, 3_700_000]).unwrap();
+    let expected = body.bounding_box().unwrap();
+    let bytes = write_step("Tall", &[body]).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let path = format!("assets/{digest}.step");
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(!docs.contains_key(&path));
+    let mut alternate: Value = serde_json::from_slice(&docs["library/parts/pcbcraft-demos/resistor.r1.json"]).unwrap();
+    alternate["id"] = json!("alternate");
+    alternate["packages"]["default"]["model"]["definition"]["id"] = json!("tall");
+    let manifest = json!({"format":"pcbcraft-library/1","id":"pcbcraft-demos","name":"Demo","license":"MIT"});
+    let model = json!({"format":"pcbcraft-model/1","library":"pcbcraft-demos","id":"tall","revision":1,
+        "name":"Tall resistor","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+        "redistribution":"allowed","geometry":{"kind":"step","sha256":digest,"size_bytes":bytes.len()}});
+    let files = [
+        ("library.json".into(), manifest.to_string()),
+        ("parts/alternate.json".into(), alternate.to_string()),
+        ("models/tall.json".into(), model.to_string()),
+    ];
+    let source = sources::NativeSource::load(&files.into()).unwrap().with_model_reader(move |_| Ok(bytes.clone()));
+    session.install_library_source("alternate", Arc::new(source)).unwrap();
+    let reference = Reference { library: "pcbcraft-demos".into(), id: "alternate".into(), revision: 1 };
+    let part_digest = sources::part_digest(session.libraries().resolve_part(&reference).unwrap());
+    let substitute = json!({"library":"pcbcraft-demos","definition":"alternate","definition_revision":1,"definition_digest":part_digest});
+    apply(&mut session, "project.set_variant_substitution", json!({"variant":variant,"component":"component-8","substitute":substitute}));
+    let mut saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(saved.contains_key(&path));
+    let mut offline = Session::default();
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(offline.snapshot().unwrap()).unwrap(), saved);
+    let options = Options { variant: Some("Tall".into()), ..Options::default() };
+    let output = run(&offline, options.clone()).unwrap();
+    assert_eq!(occurrences(&output), ["board", "R1"]);
+    let read = read_step(&output.step).unwrap();
+    assert!(read.refused.is_empty());
+    assert_eq!(read.placements.len(), 2);
+    let resistor = read.bodies.iter().find(|body| body.name() != "Board substrate").unwrap();
+    assert!(resistor.bounding_box().unwrap().max_deviation_nm(&expected) <= 1_000);
+    assert!(run(&offline, Options::default()).unwrap().step == base.step);
+    saved.get_mut(&path).unwrap()[0] ^= 1;
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    assert!(matches!(run(&offline, options), Err(AssemblyError::ModelIntegrity(reason)) if reason.contains(&path)));
+    apply(&mut session, "project.set_variant_substitution", json!({"variant":variant,"component":"component-8","substitute":null}));
+    assert!(session.project().unwrap().asset_payload(&path).is_none());
+}
+
 /// A do-not-populate part is reported as excluded and has no occurrence; the others stay.
 #[test]
 fn exclude_dnp_removes_do_not_populate_parts() {

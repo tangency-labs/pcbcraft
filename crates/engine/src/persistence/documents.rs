@@ -3223,9 +3223,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     project_data.numeric_id_high_water = numeric_id_high_water;
     // A pinned model or a packaged footprint body must verify each model asset; any other model
     // asset never blocks the open and is left out of the next save.
-    let mut embedded =
-        crate::part_instances::model_storage::embedded_assets(&model_storage, selections.values().flat_map(|part| part.resolved.models.values()));
     let parts = selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
+    let models = parts.clone().flat_map(|part| part.resolved.models.values());
+    let mut embedded = crate::part_instances::model_storage::embedded_assets(&model_storage, models);
     let local_footprints = local_library.footprints().collect::<Result<Vec<_>, _>>()?;
     for definition in project_data
         .board
@@ -3233,7 +3233,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         .values()
         .chain(project_data.schematic_packages.definitions.values())
         .chain(local_footprints.iter())
-        .chain(parts.flat_map(|part| part.resolved.footprints.values()))
+        .chain(parts.clone().flat_map(|part| part.resolved.footprints.values()))
     {
         for path in super::assets::footprint_steps(definition) {
             if let Some(bytes) = documents.get(path) {
@@ -3271,7 +3271,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         super::assets::check_references(definition, &payloads)?;
     }
     let mut checked_parts = BTreeSet::new();
-    for selection in selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values())) {
+    for selection in parts {
         if checked_parts.insert(selection.resolved.definition.reference()) {
             for definition in selection.resolved.footprints.values() {
                 super::assets::check_references(definition, &payloads)?;
@@ -5133,10 +5133,9 @@ impl DocumentsEncoder {
                 }
                 ASSET_PAYLOADS => {
                     let p = &self.project;
-                    let embedded = self.embedded_models.get_or_insert_with(|| {
-                        let models = p.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.models.values());
-                        crate::part_instances::model_storage::embedded_assets(&p.model_storage, models)
-                    });
+                    let embedded = self
+                        .embedded_models
+                        .get_or_insert_with(|| crate::part_instances::model_storage::embedded_assets(&p.model_storage, p.model_records()));
                     let assets = &p.asset_payloads;
                     let next = self.document_cursor.as_ref().map_or_else(
                         || assets.first_key_value(),
