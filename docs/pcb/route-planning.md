@@ -708,6 +708,11 @@ coupled runs. `skew_nm` is the positive minus the negative length. It includes v
 when both lengths are known and uses planar lengths for both members otherwise. `end_layer` is the layer the route ends
 on. `dry_run` runs every check and changes nothing.
 
+To see which bends of a routed pair add skew, measure it with
+[`pcb.measure_routes`](route-length.md#pair-bend-skew) and its `pair`: each bend both tracks take
+together reports its inner and outer length and the skew it adds, signed to the positive track,
+so mirrored bends cancel in the total.
+
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
 Not yet covered: blind and buried via pairs, routing around obstacles, and skew tuning between
 the members. To lengthen the whole pair, meander both tracks together with
