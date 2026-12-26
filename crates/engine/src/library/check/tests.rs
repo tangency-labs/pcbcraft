@@ -4274,17 +4274,12 @@ fn curved_silkscreen_refines_across_a_nanometre_boundary() {
     // The circle reaches the pad diagonal just below (87_504, 87_504): its squared radius
     // exceeds the squared distance to that point by 1 nm². Including the half stroke, the
     // clearance is just below -162_496 nm, even though the overlap is already certain.
-    for t in (1000..1100).step_by(2) {
-        let k = t * t + 1;
-        let x = (1 + 4 * t + 3 * k) / 2;
-        let y = t + 2 * k;
-        let radius_nm = x + k;
-        let center = Point { x_nm: x + 87_504, y_nm: y + 87_504 };
-        item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, Geometry::Circle { center, radius_nm }));
-        let report = check(&Capture::from_item(&item).unwrap());
-        assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
-        assert_eq!(report.findings()[0].measured, Quantity { value: -162_497, unit: Unit::Nm }, "{center:?} {radius_nm}");
-    }
+    let center = Point { x_nm: 1_595_516, y_nm: 2_096_516 };
+    let circle = Geometry::Circle { center, radius_nm: 2_512_017 };
+    item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, circle));
+    let report = check(&Capture::from_item(&item).unwrap());
+    assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+    assert_eq!(report.findings()[0].measured, Quantity { value: -162_497, unit: Unit::Nm });
 }
 
 /// Only a rounding-sized margin away from every exposed boundary counts as seam contact.

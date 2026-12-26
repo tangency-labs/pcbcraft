@@ -496,8 +496,8 @@ impl CircularPath {
             let ends = [self.at(lo), self.at(hi)];
             let lower = -edges.iter().map(|&edge| farthest_from_edge(edge, ends, p)).fold(f64::INFINITY, f64::min) - radius;
             let settled = lower >= (best - half_stroke).floor() + half_stroke;
-            // The overlap itself is certain here. Stop once its depth is resolved to rounding.
-            if settled || best - lower <= SEAM_ROUNDING_NM || !(mid > lo && mid < hi) {
+            // Even a tiny gap can straddle the floor used to report the ink clearance.
+            if settled || !(mid > lo && mid < hi) {
                 continue;
             }
             spans.extend([(lo, mid), (mid, hi)]);
