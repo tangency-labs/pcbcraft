@@ -54,6 +54,34 @@ impl Session {
     }
 }
 
+impl Catalog {
+    /// Placement candidates include the usual latest definitions plus explicitly reviewed
+    /// older revisions. Omit stale reviews even from package filters. As with ordinary search,
+    /// callers must resolve a candidate before placing it.
+    pub fn placement_parts(&self, query: &str) -> Vec<Arc<PartDefinition>> {
+        let mut items: Vec<_> = self.search(query, Some(Kind::Part)).into_iter().map(|(_, item)| item).collect();
+        if !self.fetched_parts.is_empty() {
+            let shown: BTreeSet<_> = items.iter().copied().map(|item| &item.key).collect();
+            let query = query.trim().to_lowercase();
+            for key in self.fetched_parts.keys() {
+                if !shown.contains(key)
+                    && let Ok(item) = self.item(key)
+                    && item.matches(&query)
+                {
+                    items.push(item);
+                }
+            }
+        }
+        items
+            .into_iter()
+            .filter_map(|item| {
+                let part = item.part()?;
+                (!self.fetched_parts.contains_key(&item.key) || self.resolve_part(&part.reference()).is_ok()).then_some(part)
+            })
+            .collect()
+    }
+}
+
 impl PartFetch {
     /// Stage all chosen providers together so mutually dependent snapshots can validate.
     pub fn preview(self, providers: BTreeMap<String, Arc<NativeSource>>) -> Result<PartPreview, String> {

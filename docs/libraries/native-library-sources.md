@@ -129,8 +129,12 @@ disconnect it first.
 
 **Use connections in Parts Catalog** makes the validated connections available
 together. It doesn't place a part, publish a definition or update any project
-pins. Place the part as usual and save to carry its definitions offline. The
-workspace, Parts Catalog and `library.resolve_part` use the same catalog.
+pins. If you accept an older revision, Parts Catalog lists it alongside the
+latest one for this session. Choose the row with the reviewed revision number.
+If another source takes precedence for a reviewed record, even an identical
+folder copy, new placement is blocked until you restore the reviewed sources
+or review the new Git selection. Place the part and save to carry its definitions
+offline. The workspace, Parts Catalog and `library.resolve_part` use the same catalog.
 
 Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients with an enabled local connection and credential use `app.library_source`
 with the required `view` ID (from `inspect_editor`), `action: git`, `origin`, `reference` and optional `folder` to register a Git source directly without the GUI preview (bounded by the desktop account's Git access and the connector's transport checks); `action: refresh` (with `view` and `source`) and `action: cancel_git` (with `view`) also require `view` to refresh a registered connection or stop the active fetch. Follow `inspect_editor.library_git`
@@ -1361,7 +1365,8 @@ loaded libraries, part names/IDs and manufacturer/MPN metadata. The number of na
 sources is not capped; each source keeps its bounds of 8,192 files and 32 MiB,
 with the existing 1 MiB per-file limit, within the 1 GiB total described above.
 
-The Parts Catalog is one list with one row per reusable part. Expanded results
+The Parts Catalog is one list with one row per reusable part, plus any older
+revisions explicitly accepted through **Fetch part with dependencies**. Expanded results
 use a dense table with Part, Default value and Library source columns, with the
 selected symbol and package details on the right. A part's orderable
 manufacturer parts are its options in the details pane's **Manufacturer part**

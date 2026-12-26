@@ -173,6 +173,98 @@ fn round_trip(split: bool) {
 }
 
 #[test]
+fn reviewed_historical_revision_places_the_same_part_and_pins_as_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("parts");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--quiet", "--template="], "");
+    let write = |file: &str, text: &str| {
+        let path = repo.join("native").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("library.json", include_str!("../../../../../examples/native-parts/library.json"));
+    write("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json"));
+    write("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json"));
+    let footprint = include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json");
+    write("footprints/resistor-0603.json", footprint);
+    write("footprints/alternate.json", &footprint.replace("resistor-0603", "alternate"));
+    let first = include_str!("../../../../../examples/native-parts/parts/resistor.json");
+    write("parts/resistor.json", first);
+    let mut second: serde_json::Value = serde_json::from_str(first).unwrap();
+    second["revision"] = json!(2);
+    second["packages"]["0603"]["footprint"]["id"] = json!("alternate");
+    write("parts/resistor-v2.json", &second.to_string());
+    let commit = revision(&repo, None);
+    let cache = root.join("cache");
+    let selection = Selection { origin: repo.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let (source, pin) = fetch(&cache, selection, None, &AtomicBool::new(false), |_| {}).unwrap();
+    let mut app = PcbApp::default();
+    app.parts.set_repeat(false);
+    app.run("project.new", &json!({"create_board":true}));
+    app.session.install_library_source("parts", Arc::new(source)).unwrap();
+    let ordinary = app.session.libraries().placement_parts("parts-demo");
+    assert_eq!(ordinary.iter().map(|part| part.revision).collect::<Vec<_>>(), [2]);
+    let manager = &mut app.library_sources;
+    manager.git.test_cache = Some(cache.clone());
+    manager.git.lease = Some(git::CacheLease::open(cache).unwrap());
+    let path = format!("git-snapshot:{}", serde_json::to_string(&pin).unwrap());
+    manager.registered.push(Registration { source: "parts".into(), path, name: "parts".into(), writable: false });
+    manager.fetch.chosen.insert("parts".into());
+
+    let mut mcp = Session::default();
+    mcp.apply("project.new", &json!({"create_board":true})).unwrap();
+    for session in [&mut app.session, &mut mcp] {
+        run_fetch(manager, session, false);
+        let preview = manager.fetch.preview.as_ref().unwrap();
+        assert_eq!(preview.parts().iter().map(|key| key.revision).collect::<Vec<_>>(), [1, 2]);
+        manager.fetch.part = 0;
+        manager.accept_part(session).unwrap();
+        let latest = session.libraries().search("parts-demo", Some(sources::Kind::Part));
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].1.key.revision, 2);
+    }
+    let params = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let resolved = mcp.execute("library.resolve_part", &params).unwrap();
+    assert_eq!(resolved["footprints"]["0603"]["id"], "resistor-0603");
+    mcp.apply(
+        "schematic.place_part",
+        &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+            "definition_digest":resolved["digest"],"x_nm":0,"y_nm":0,"expected_revision":mcp.revision()}),
+    )
+    .unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 1000.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.key_press(egui::Key::A);
+    h.run();
+    click(&mut h, "Native Parts Demo");
+    h.get_by_label("r2 · Generic resistor · parts-demo/resistor");
+    click(&mut h, "r1 · Generic resistor · parts-demo/resistor");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let expected = encode_documents(mcp.snapshot().unwrap()).unwrap();
+    assert_eq!(saved["library/project-items.json"], expected["library/project-items.json"]);
+    let local: serde_json::Value = serde_json::from_slice(&saved["library/project-items.json"]).unwrap();
+    let pins = local["git_pins"].as_array().unwrap();
+    assert_eq!(pins.len(), 4);
+    for pin in pins {
+        assert_eq!(pin["repository"]["commit"], commit);
+        assert_eq!(pin["key"]["revision"], 1);
+        assert_ne!(pin["key"]["id"], "alternate");
+    }
+    drop(h);
+    dir.close().unwrap();
+    let project = decode_documents(&saved).unwrap();
+    let inventory = sources::inventory::Inventory::for_browser(&project).unwrap();
+    let reference = pcbcraft_engine::library::parts::Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let offline = inventory.resolve_part(&reference).unwrap().inspect();
+    assert_eq!(offline["part"], resolved["part"]);
+    assert_eq!(offline["footprints"], resolved["footprints"]);
+}
+
+#[test]
 fn missing_or_unsupported_unselected_footprint_and_conflicting_sources_do_not_publish() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -580,20 +672,36 @@ fn alternate_package_model_provider_removal_refuses_until_restored() {
     let before_rev = session.revision();
     let before_saved = encode_documents(session.snapshot().unwrap()).unwrap();
 
+    let assert_refused = |session: &mut Session, reason: &str| {
+        let resolve_err = session.execute("library.resolve_part", &params).unwrap_err().to_string();
+        assert!(resolve_err.contains(reason), "{resolve_err}");
+        assert!(session.libraries().placement_parts("parts-demo").is_empty());
+        let place_err = session
+            .apply(
+                "schematic.place_part",
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                    "package":"0603","definition_digest":resolved["digest"],"x_nm":0,"y_nm":0,"expected_revision":before_rev}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(place_err.contains(reason), "{place_err}");
+        assert_eq!(session.revision(), before_rev);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_saved);
+    };
+    // Identical content does not conflict, but the folder sorts ahead of the reviewed Git root.
+    let folder = Arc::new(
+        NativeSource::load(&BTreeMap::from([
+            ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").into()),
+            ("parts/resistor.json".into(), part.to_string()),
+        ]))
+        .unwrap(),
+    );
+    session.install_library_source("aaa", folder.clone()).unwrap();
+    assert_refused(session, "reviewed Git source parts");
     session.execute("library.remove_source", &json!({"source": "models"})).unwrap();
-    let resolve_err = session.execute("library.resolve_part", &params).unwrap_err().to_string();
-    assert!(resolve_err.contains("alternate-body"), "{resolve_err}");
-    let place_err = session
-        .apply(
-            "schematic.place_part",
-            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
-                "package":"0603","definition_digest":resolved["digest"],"x_nm":0,"y_nm":0,"expected_revision":before_rev}),
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(place_err.contains("alternate-body"), "{place_err}");
-    assert_eq!(session.revision(), before_rev);
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_saved);
+    assert_refused(session, "alternate-body");
+    session.execute("library.remove_source", &json!({"source": "aaa"})).unwrap();
+    assert_refused(session, "alternate-body");
 
     run_fetch(manager, session, false);
     manager.accept_part(session).unwrap();
@@ -615,6 +723,14 @@ fn alternate_package_model_provider_removal_refuses_until_restored() {
     assert_eq!(offline, saved);
     let model_key = sources::Key { library: "parts-demo".into(), kind: sources::Kind::Model, id: "alternate-body".into(), revision: 1 };
     assert_eq!(inventory.item(&model_key).unwrap().model().as_deref(), Some(&expected_model));
+    // A project-only draft can still use its saved closure while live placement is blocked.
+    session.install_library_source("aaa", folder).unwrap();
+    session.execute("library.remove_source", &json!({"source": "models"})).unwrap();
+    let reference = pcbcraft_engine::library::parts::Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    assert!(session.libraries().resolve_part(&reference).is_err());
+    let draft = inventory.draft_catalog(session.libraries());
+    assert_eq!(draft.resolve_part(&reference).unwrap().models.len(), 1);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
     let local: serde_json::Value = serde_json::from_slice(&offline["library/project-items.json"]).unwrap();
     let pins = local["git_pins"].as_array().unwrap();
     assert_eq!(pins.len(), 6);

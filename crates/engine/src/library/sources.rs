@@ -1559,8 +1559,9 @@ impl Catalog {
     fn resolve_part_uncached(&self, reference: &Reference) -> Result<ResolvedPart, String> {
         let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
         let mut resolved = self.resolve_part_structural(reference)?;
-        let part_is_git = self.index.get(&key).and_then(|(id, _)| self.sources.get(id)).is_some_and(|s| s.git.is_some());
-        if part_is_git && let Some(reviewed) = self.fetched_parts.get(&key) {
+        // A review binds the key, even if an identical folder copy now wins the index.
+        // Project draft catalogs explicitly discard live reviews before rebuilding their index.
+        if let Some(reviewed) = self.fetched_parts.get(&key) {
             if let Some(binding) = resolved.symbol.as_ref().and_then(|symbol| symbol.category.as_ref()) {
                 let category = self.category(&binding.definition)?;
                 binding.validate_category(&category)?;
