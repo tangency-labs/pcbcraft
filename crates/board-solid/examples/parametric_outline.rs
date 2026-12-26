@@ -131,7 +131,8 @@ fn snapshot(source: &Path, step: &Path) -> Result<()> {
 
 /// Describe each Board Outline drawing in the board/1 frame, in millimetres. A circular-arc
 /// edge keeps its centre and sweep, so the payload states the same boundary as the STEP body.
-/// The frame negates Y, which reverses each sweep. A straight drawing has no `arcs` member.
+/// The sweep keeps its authored name: the editor looks at the board top with Y down and board/1
+/// with Y up, so the picture and its turn are the same. A straight drawing has no `arcs` member.
 fn outline_payload(board: BoardView<'_>) -> Vec<Value> {
     outlines(board)
         .into_iter()
@@ -139,10 +140,7 @@ fn outline_payload(board: BoardView<'_>) -> Vec<Value> {
             let points = drawing.points.into_iter().map(|p| board1_xy(p).map(mm)).collect::<Vec<_>>();
             let mut path = json!({"id":drawing.id,"points":points,"closed":drawing.closed});
             if !drawing.arcs.is_empty() {
-                let arcs = drawing
-                    .arcs
-                    .iter()
-                    .map(|arc| json!({"edge":arc.edge,"center":board1_xy(arc.center).map(mm),"direction":arc.direction.flipped()}));
+                let arcs = drawing.arcs.iter().map(|arc| json!({"edge":arc.edge,"center":board1_xy(arc.center).map(mm),"direction":arc.direction}));
                 path["arcs"] = arcs.collect();
             }
             path
@@ -278,8 +276,9 @@ fn preview_and_step_follow_the_same_outline_resize() -> Result<()> {
     Ok(())
 }
 
-/// A rounded corner reaches the metadata as an arc in the board/1 frame, whose Y flip reverses
-/// the sweep. A straight cut-out keeps the payload it had before arcs were published.
+/// A rounded corner reaches the metadata as an arc in the board/1 frame. Read back as the
+/// contract says, with a clockwise sweep being a negative turn about +Z, its midpoint lies on
+/// the substrate edge. A straight cut-out keeps the payload it had before arcs were published.
 #[test]
 fn snapshot_metadata_keeps_outline_arcs_in_the_board1_frame() -> Result<()> {
     let (mut session, layer) = outline_board()?;
@@ -301,7 +300,14 @@ fn snapshot_metadata_keeps_outline_arcs_in_the_board1_frame() -> Result<()> {
     let [curved] = curved.as_slice() else { return Err("expected one rounded outline path".into()) };
     let [straight] = straight.as_slice() else { return Err("expected one straight cut-out path".into()) };
     assert_eq!(curved["points"][2], json!([20.0, -2.0]));
-    assert_eq!(curved["arcs"], json!([{"edge":1,"center":[18.0, -2.0],"direction":"counterclockwise"}]));
+    assert_eq!(curved["arcs"], json!([{"edge":1,"center":[18.0, -2.0],"direction":"clockwise"}]));
+    // The quarter turn from (18, 0) about (18, -2): its midpoint is on the sampled board edge
+    // only for the published direction; the opposite sweep passes through board material.
+    let turn = if curved["arcs"][0]["direction"] == "clockwise" { -1.0 } else { 1.0 };
+    let (sin, cos) = (turn * std::f64::consts::FRAC_PI_4).sin_cos();
+    let middle = [18.0 - 2.0 * sin, -2.0 + 2.0 * cos];
+    let (preview, _) = pcbcraft_board_solid::display_board(board, 10_000)?;
+    assert!(preview.positions_nm.iter().any(|at| (mm(at[0]) - middle[0]).hypot(mm(at[1]) - middle[1]) < 0.1), "{middle:?}");
     assert_eq!(straight.as_object().map(|path| path.keys().map(String::as_str).collect::<Vec<_>>()), Some(vec!["closed", "id", "points"]));
     Ok(())
 }
